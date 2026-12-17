@@ -1,0 +1,24 @@
+fs=btrfs rep=1 protocol=cwal stores=0 members=1 wal_before_kb=305 recover_open_us=13545.8 open_us=20669.6
+fs=btrfs rep=1 protocol=plain stores=0 members=1 wal_before_kb=901 recover_open_us=10710.0 open_us=6086.3
+fs=btrfs rep=1 protocol=cwal stores=3 members=4 wal_before_kb=4470 recover_open_us=68081.0 open_us=24391.1
+fs=btrfs rep=1 protocol=plain stores=3 members=4 wal_before_kb=3758 recover_open_us=24499.9 open_us=7775.4
+fs=btrfs rep=2 protocol=cwal stores=0 members=1 wal_before_kb=901 recover_open_us=28224.2 open_us=22050.7
+fs=btrfs rep=2 protocol=plain stores=0 members=1 wal_before_kb=1038 recover_open_us=10884.1 open_us=4876.5
+fs=btrfs rep=2 protocol=cwal stores=3 members=4 wal_before_kb=4365 recover_open_us=75037.9 open_us=24345.1
+fs=btrfs rep=2 protocol=plain stores=3 FAILED: error: BoundStoreInvalid
+fs=btrfs rep=3 protocol=cwal stores=0 members=1 wal_before_kb=800 recover_open_us=27271.4 open_us=24945.4
+fs=btrfs rep=3 protocol=plain stores=0 members=1 wal_before_kb=848 recover_open_us=10618.6 open_us=4606.0
+fs=btrfs rep=3 protocol=cwal stores=3 members=4 wal_before_kb=4647 recover_open_us=77581.0 open_us=24038.4
+fs=btrfs rep=3 protocol=plain stores=3 members=4 wal_before_kb=3834 recover_open_us=26324.6 open_us=8786.5
+fs=tmpfs rep=1 protocol=cwal stores=0 members=1 wal_before_kb=4023 recover_open_us=8711.9 open_us=3724.0
+fs=tmpfs rep=1 protocol=plain stores=0 members=1 wal_before_kb=4023 recover_open_us=3415.4 open_us=2283.8
+fs=tmpfs rep=1 protocol=cwal stores=3 members=4 wal_before_kb=12842 recover_open_us=25157.2 open_us=12088.0
+fs=tmpfs rep=1 protocol=plain stores=3 members=4 wal_before_kb=16182 recover_open_us=12218.4 open_us=7049.0
+fs=tmpfs rep=2 protocol=cwal stores=0 members=1 wal_before_kb=4023 recover_open_us=6066.6 open_us=3616.9
+fs=tmpfs rep=2 protocol=plain stores=0 members=1 wal_before_kb=4023 recover_open_us=2830.3 open_us=2322.1
+fs=tmpfs rep=2 protocol=cwal stores=3 members=4 wal_before_kb=12006 recover_open_us=24214.5 open_us=12227.3
+fs=tmpfs rep=2 protocol=plain stores=3 members=4 wal_before_kb=16182 recover_open_us=11744.4 open_us=7088.6
+fs=tmpfs rep=3 protocol=cwal stores=0 members=1 wal_before_kb=4023 recover_open_us=9175.6 open_us=3692.0
+fs=tmpfs rep=3 protocol=plain stores=0 members=1 wal_before_kb=4023 recover_open_us=3477.3 open_us=2298.1
+fs=tmpfs rep=3 protocol=cwal stores=3 members=4 wal_before_kb=10839 recover_open_us=22517.0 open_us=12144.4
+fs=tmpfs rep=3 protocol=plain stores=3 members=4 wal_before_kb=16182 recover_open_us=11520.4 open_us=7076.5

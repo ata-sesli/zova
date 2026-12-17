@@ -1,0 +1,551 @@
+== R2 scripted: wal-index growth failure after the WAL sync (shm-map) or SQLITE_BUSY on the WAL-restart lock in a commit (shm-lock-commit), at each hit; clean exit, process kill, or simulated power loss (seeds 1-4); four transactions (cross, solo, cross, solo); whole-transaction check of the recovered set
+  [R2 scripted] 1/72 (1s)
+  [R2 scripted] 25/72 (7s)
+  [R2 scripted] 33/72 (12s)
+  [R2 scripted] 49/72 (27s)
+  [R2 scripted] 53/72 (45s)
+  [R2 scripted] 57/72 (66s)
+  [R2 scripted] 72/72 (69s)
+R2SCRIPT files=2 fault=shm-map order=cross-first end=clean seed=0 runs=2 injected=2 acked=0 failed_commits=8 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[1, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=cross-first end=crash seed=0 runs=2 injected=2 acked=0 failed_commits=8 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[1, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=cross-first end=powerloss seed=1 runs=2 injected=2 acked=0 failed_commits=8 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[1, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=cross-first end=powerloss seed=2 runs=2 injected=2 acked=0 failed_commits=8 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[1, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=cross-first end=powerloss seed=3 runs=2 injected=2 acked=0 failed_commits=8 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[1, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=cross-first end=powerloss seed=4 runs=2 injected=2 acked=0 failed_commits=8 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[1, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=solo-first end=clean seed=0 runs=2 injected=2 acked=4 failed_commits=4 failed_present_after_recovery=1 broken=1 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[2, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=solo-first end=crash seed=0 runs=2 injected=2 acked=4 failed_commits=4 failed_present_after_recovery=1 broken=1 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[2, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=solo-first end=powerloss seed=1 runs=2 injected=2 acked=4 failed_commits=4 failed_present_after_recovery=1 broken=1 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[2, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=solo-first end=powerloss seed=2 runs=2 injected=2 acked=4 failed_commits=4 failed_present_after_recovery=1 broken=1 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[2, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=solo-first end=powerloss seed=3 runs=2 injected=2 acked=4 failed_commits=4 failed_present_after_recovery=1 broken=1 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[2, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-map order=solo-first end=powerloss seed=4 runs=2 injected=2 acked=4 failed_commits=4 failed_present_after_recovery=1 broken=1 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[2, 1] failed_present=1
+R2SCRIPT files=2 fault=shm-lock-commit order=cross-first end=clean seed=0 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=cross-first end=crash seed=0 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=cross-first end=powerloss seed=1 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=cross-first end=powerloss seed=2 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=cross-first end=powerloss seed=3 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=cross-first end=powerloss seed=4 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=solo-first end=clean seed=0 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=solo-first end=crash seed=0 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=solo-first end=powerloss seed=1 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=solo-first end=powerloss seed=2 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=solo-first end=powerloss seed=3 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=2 fault=shm-lock-commit order=solo-first end=powerloss seed=4 runs=4 injected=4 acked=16 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-map order=cross-first end=clean seed=0 runs=3 injected=3 acked=0 failed_commits=12 failed_present_after_recovery=1 broken=3 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[1, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=cross-first end=crash seed=0 runs=3 injected=3 acked=0 failed_commits=12 failed_present_after_recovery=1 broken=3 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[1, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=cross-first end=powerloss seed=1 runs=3 injected=3 acked=0 failed_commits=12 failed_present_after_recovery=1 broken=3 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[1, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=cross-first end=powerloss seed=2 runs=3 injected=3 acked=0 failed_commits=12 failed_present_after_recovery=1 broken=3 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[1, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=cross-first end=powerloss seed=3 runs=3 injected=3 acked=0 failed_commits=12 failed_present_after_recovery=1 broken=3 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[1, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=cross-first end=powerloss seed=4 runs=3 injected=3 acked=0 failed_commits=12 failed_present_after_recovery=1 broken=3 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[1, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=solo-first end=clean seed=0 runs=3 injected=3 acked=5 failed_commits=7 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[2, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=solo-first end=crash seed=0 runs=3 injected=3 acked=5 failed_commits=7 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[2, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=solo-first end=powerloss seed=1 runs=3 injected=3 acked=5 failed_commits=7 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[2, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=solo-first end=powerloss seed=2 runs=3 injected=3 acked=5 failed_commits=7 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[2, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=solo-first end=powerloss seed=3 runs=3 injected=3 acked=5 failed_commits=7 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[2, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-map order=solo-first end=powerloss seed=4 runs=3 injected=3 acked=5 failed_commits=7 failed_present_after_recovery=1 broken=2 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[2, 1, 1] failed_present=1
+R2SCRIPT files=3 fault=shm-lock-commit order=cross-first end=clean seed=0 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=cross-first end=crash seed=0 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=cross-first end=powerloss seed=1 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=cross-first end=powerloss seed=2 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=cross-first end=powerloss seed=3 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=cross-first end=powerloss seed=4 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=solo-first end=clean seed=0 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=solo-first end=crash seed=0 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=solo-first end=powerloss seed=1 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=solo-first end=powerloss seed=2 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=solo-first end=powerloss seed=3 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=3 fault=shm-lock-commit order=solo-first end=powerloss seed=4 runs=6 injected=6 acked=24 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-map order=cross-first end=clean seed=0 runs=8 injected=8 acked=0 failed_commits=32 failed_present_after_recovery=1 broken=8 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=0 failed=4 broken=1 final=[1, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=cross-first end=crash seed=0 runs=8 injected=8 acked=0 failed_commits=32 failed_present_after_recovery=1 broken=8 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=0 failed=4 broken=1 final=[1, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=cross-first end=powerloss seed=1 runs=8 injected=8 acked=0 failed_commits=32 failed_present_after_recovery=1 broken=8 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=0 failed=4 broken=1 final=[1, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=cross-first end=powerloss seed=2 runs=8 injected=8 acked=0 failed_commits=32 failed_present_after_recovery=1 broken=8 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=0 failed=4 broken=1 final=[1, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=cross-first end=powerloss seed=3 runs=8 injected=8 acked=0 failed_commits=32 failed_present_after_recovery=1 broken=8 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=0 failed=4 broken=1 final=[1, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=cross-first end=powerloss seed=4 runs=8 injected=8 acked=0 failed_commits=32 failed_present_after_recovery=1 broken=8 torn=0 failures=0
+    at=1 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=2 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=0 failed=4 broken=1 final=[0, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=0 failed=4 broken=1 final=[1, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=solo-first end=clean seed=0 runs=8 injected=8 acked=10 failed_commits=22 failed_present_after_recovery=1 broken=7 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=1 failed=3 broken=1 final=[2, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=solo-first end=crash seed=0 runs=8 injected=8 acked=10 failed_commits=22 failed_present_after_recovery=1 broken=7 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=1 failed=3 broken=1 final=[2, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=solo-first end=powerloss seed=1 runs=8 injected=8 acked=10 failed_commits=22 failed_present_after_recovery=1 broken=7 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=1 failed=3 broken=1 final=[2, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=solo-first end=powerloss seed=2 runs=8 injected=8 acked=10 failed_commits=22 failed_present_after_recovery=1 broken=7 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=1 failed=3 broken=1 final=[2, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=solo-first end=powerloss seed=3 runs=8 injected=8 acked=10 failed_commits=22 failed_present_after_recovery=1 broken=7 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=1 failed=3 broken=1 final=[2, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-map order=solo-first end=powerloss seed=4 runs=8 injected=8 acked=10 failed_commits=22 failed_present_after_recovery=1 broken=7 torn=0 failures=0
+    at=1 acked=3 failed=1 broken=0 final=[2, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=3 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=4 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=5 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=6 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=7 acked=1 failed=3 broken=1 final=[1, 0, 0, 0, 0, 0, 0, 0] failed_present=0
+    at=8 acked=1 failed=3 broken=1 final=[2, 1, 1, 1, 1, 1, 1, 1] failed_present=1
+R2SCRIPT files=8 fault=shm-lock-commit order=cross-first end=clean seed=0 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=cross-first end=crash seed=0 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=cross-first end=powerloss seed=1 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=cross-first end=powerloss seed=2 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=cross-first end=powerloss seed=3 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=cross-first end=powerloss seed=4 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=solo-first end=clean seed=0 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=solo-first end=crash seed=0 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=solo-first end=powerloss seed=1 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=solo-first end=powerloss seed=2 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=solo-first end=powerloss seed=3 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+R2SCRIPT files=8 fault=shm-lock-commit order=solo-first end=powerloss seed=4 runs=16 injected=16 acked=64 failed_commits=0 failed_present_after_recovery=0 broken=0 torn=0 failures=0
+    at=1 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=2 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=3 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=4 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=5 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=6 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=7 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=8 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=9 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=10 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=11 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=12 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=13 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=14 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=15 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+    at=16 acked=4 failed=0 broken=0 final=[3, 2, 2, 2, 2, 2, 2, 3] failed_present=0
+r2script total: {'runs': 468, 'injected': 468, 'failures': 0, 'torn': 0}
+RESULT PASS
+# rc=0 elapsed_s=69 build=R2 hooks ReleaseSafe 0a7b37a6 (iprime-r2 0a7ece4) torture.py=iprime-r2 0a7ece4 tmpfs eatmydata jobs=4 (concurrent with R1)

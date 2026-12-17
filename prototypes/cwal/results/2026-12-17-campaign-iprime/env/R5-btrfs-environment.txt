@@ -1,0 +1,24 @@
+item: R5-btrfs
+date: 2026-12-17T15:16:47+03:00
+kernel: Linux 7.2.15-300.fc45.x86_64 x86_64
+cpu:  Intel(R) Core(TM) i7-6700HQ CPU @ 2.60GHz (8 CPUs)
+governor: powersave driver=intel_pstate epp=balance_performance
+memory: 11.5579 GiB available=9.59721 GiB
+filesystem: /dev/sda5[/home] btrfs rw,relatime,seclabel,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/home
+device: /dev/sda model=KIOXIA-EXCERIA S write_cache=write back rotational=0
+hdparm: not installed
+zig: 0.16.0
+python: Python 3.15.0
+eatmydata in environment: none
+loadavg: 1.15 3.33 4.77 1/678 553343
+k3s: inactive
+top processes by CPU:
+      PID %CPU %MEM COMMAND
+     1076  0.6  1.0 warp-svc
+     5715  0.4  0.9 warp-svc
+    68885  0.4  2.0 2.1.347-9e92439
+     5093  0.3  0.5 metrics-server
+     1278  0.3  0.2 NetworkManager
+     1610  0.2  0.3 rsyslogd
+     5036  0.2  0.5 coredns
+containerd-shim processes (k3s pods left after k3s stop): 10

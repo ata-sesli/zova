@@ -1,0 +1,69 @@
+[1/68 4s] btrfs syncs cwal stores=0 single-main commits=567
+[2/68 7s] btrfs syncs cwal stores=0 batch-1 commits=230
+[3/68 9s] btrfs open-writer cwal stores=0
+[4/68 9s] btrfs open-reader cwal stores=0
+[5/68 13s] btrfs syncs plain stores=0 single-main commits=537
+[6/68 16s] btrfs syncs plain stores=0 batch-1 commits=221
+[7/68 17s] btrfs open-writer plain stores=0
+[8/68 17s] btrfs open-reader plain stores=0
+[9/68 23s] btrfs syncs cwal stores=1 single-main commits=455
+[10/68 27s] btrfs syncs cwal stores=1 single-store commits=196
+[11/68 31s] btrfs syncs cwal stores=1 cross-2 commits=202
+[12/68 35s] btrfs syncs cwal stores=1 batch-2 commits=33
+[13/68 37s] btrfs open-writer cwal stores=1
+[14/68 38s] btrfs open-reader cwal stores=1
+[15/68 43s] btrfs syncs plain stores=1 single-main commits=513
+[16/68 47s] btrfs syncs plain stores=1 single-store commits=237
+[17/68 50s] btrfs syncs plain stores=1 cross-2 commits=232
+[18/68 54s] btrfs syncs plain stores=1 batch-2 commits=77
+[19/68 55s] btrfs open-writer plain stores=1
+[20/68 56s] btrfs open-reader plain stores=1
+[21/68 64s] btrfs syncs cwal stores=3 single-main commits=497
+[22/68 68s] btrfs syncs cwal stores=3 single-store commits=234
+[23/68 71s] btrfs syncs cwal stores=3 cross-2 commits=216
+[24/68 76s] btrfs syncs cwal stores=3 cross-4 commits=111
+[25/68 81s] btrfs syncs cwal stores=3 batch-4 commits=7
+[26/68 85s] btrfs open-writer cwal stores=3
+[27/68 87s] btrfs open-reader cwal stores=3
+[28/68 94s] btrfs syncs plain stores=3 single-main commits=453
+[29/68 98s] btrfs syncs plain stores=3 single-store commits=233
+[30/68 101s] btrfs syncs plain stores=3 cross-2 commits=234
+[31/68 105s] btrfs syncs plain stores=3 cross-4 commits=111
+[32/68 110s] btrfs syncs plain stores=3 batch-4 commits=9
+[33/68 111s] btrfs open-writer plain stores=3
+[34/68 112s] btrfs open-reader plain stores=3
+[35/68 113s] tmpfs syncs cwal stores=0 single-main commits=3000
+[36/68 116s] tmpfs syncs cwal stores=0 batch-1 commits=465
+[37/68 116s] tmpfs open-writer cwal stores=0
+[38/68 117s] tmpfs open-reader cwal stores=0
+[39/68 118s] tmpfs syncs plain stores=0 single-main commits=3000
+[40/68 121s] tmpfs syncs plain stores=0 batch-1 commits=490
+[41/68 121s] tmpfs open-writer plain stores=0
+[42/68 121s] tmpfs open-reader plain stores=0
+[43/68 123s] tmpfs syncs cwal stores=1 single-main commits=3000
+[44/68 126s] tmpfs syncs cwal stores=1 single-store commits=3000
+[45/68 128s] tmpfs syncs cwal stores=1 cross-2 commits=3000
+[46/68 132s] tmpfs syncs cwal stores=1 batch-2 commits=75
+[47/68 133s] tmpfs open-writer cwal stores=1
+[48/68 134s] tmpfs open-reader cwal stores=1
+[49/68 136s] tmpfs syncs plain stores=1 single-main commits=3000
+[50/68 138s] tmpfs syncs plain stores=1 single-store commits=3000
+[51/68 140s] tmpfs syncs plain stores=1 cross-2 commits=3000
+[52/68 144s] tmpfs syncs plain stores=1 batch-2 commits=101
+[53/68 144s] tmpfs open-writer plain stores=1
+[54/68 145s] tmpfs open-reader plain stores=1
+[55/68 147s] tmpfs syncs cwal stores=3 single-main commits=3000
+[56/68 150s] tmpfs syncs cwal stores=3 single-store commits=3000
+[57/68 153s] tmpfs syncs cwal stores=3 cross-2 commits=3000
+[58/68 156s] tmpfs syncs cwal stores=3 cross-4 commits=1183
+[59/68 161s] tmpfs syncs cwal stores=3 batch-4 commits=9
+[60/68 162s] tmpfs open-writer cwal stores=3
+[61/68 165s] tmpfs open-reader cwal stores=3
+[62/68 167s] tmpfs syncs plain stores=3 single-main commits=3000
+[63/68 170s] tmpfs syncs plain stores=3 single-store commits=3000
+[64/68 172s] tmpfs syncs plain stores=3 cross-2 commits=3000
+[65/68 176s] tmpfs syncs plain stores=3 cross-4 commits=1456
+[66/68 180s] tmpfs syncs plain stores=3 batch-4 commits=14
+[67/68 181s] tmpfs open-writer plain stores=3
+[68/68 182s] tmpfs open-reader plain stores=3
+# rc=0 elapsed_s=182 bin sha256 76affa3ec4a176c0 (091b9eb ReleaseFast), strace strace -- version 7.3

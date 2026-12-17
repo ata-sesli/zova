@@ -1,0 +1,29 @@
+== samepage (#327): unchanged-page rewrite, kill and power loss (3 seeds) at every commit-boundary event (write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two), cap 300
+  [samepage 2 files samepage kill] 1/144 (0s)
+  [samepage 2 files samepage kill] 144/144 (2s)
+SAMEPAGE files=2 variant=samepage fault=kill events=144 runs=144 crashed=144 refusals=36 refusals_torn_page=36 confirmed_valid=36 reader_torn=0 failures=0
+  [samepage 2 files samepage powerloss] 1/300 (0s)
+  [samepage 2 files samepage powerloss] 298/300 (5s)
+  [samepage 2 files samepage powerloss] 300/300 (5s)
+SAMEPAGE files=2 variant=samepage fault=powerloss events=144 runs=300 crashed=300 refusals=72 refusals_torn_page=72 confirmed_valid=72 reader_torn=0 failures=0
+  [samepage 2 files control kill] 1/132 (0s)
+  [samepage 2 files control kill] 132/132 (2s)
+SAMEPAGE files=2 variant=control fault=kill events=132 runs=132 crashed=132 refusals=0 refusals_torn_page=0 confirmed_valid=0 reader_torn=0 failures=0
+  [samepage 2 files control powerloss] 1/300 (0s)
+  [samepage 2 files control powerloss] 300/300 (4s)
+SAMEPAGE files=2 variant=control fault=powerloss events=132 runs=300 crashed=300 refusals=0 refusals_torn_page=0 confirmed_valid=0 reader_torn=0 failures=0
+  [samepage 3 files samepage kill] 1/204 (0s)
+  [samepage 3 files samepage kill] 204/204 (4s)
+SAMEPAGE files=3 variant=samepage fault=kill events=204 runs=204 crashed=204 refusals=69 refusals_torn_page=69 confirmed_valid=69 reader_torn=0 failures=0
+  [samepage 3 files samepage powerloss] 1/300 (0s)
+  [samepage 3 files samepage powerloss] 237/300 (5s)
+  [samepage 3 files samepage powerloss] 300/300 (7s)
+SAMEPAGE files=3 variant=samepage fault=powerloss events=204 runs=300 crashed=300 refusals=113 refusals_torn_page=113 confirmed_valid=113 reader_torn=0 failures=0
+  [samepage 3 files control kill] 1/186 (0s)
+  [samepage 3 files control kill] 186/186 (3s)
+SAMEPAGE files=3 variant=control fault=kill events=186 runs=186 crashed=186 refusals=0 refusals_torn_page=0 confirmed_valid=0 reader_torn=0 failures=0
+  [samepage 3 files control powerloss] 1/300 (0s)
+  [samepage 3 files control powerloss] 300/300 (5s)
+SAMEPAGE files=3 variant=control fault=powerloss events=186 runs=300 crashed=300 refusals=0 refusals_torn_page=0 confirmed_valid=0 reader_torn=0 failures=0
+RESULT PASS
+# rc=0 elapsed_s=44 build=I′ retained hooks ReleaseSafe c4f2b96f torture.py=work/cwal-campaign-iprime-torture 63d2f7f tmpfs eatmydata jobs=4 CWAL_MUTATE=none

@@ -1,0 +1,438 @@
+building zova_commit_modes_benchmark (ReleaseFast)...
+matrix: 16 points x 2 protocols x 5 reps, 2 recovery sets x 2 x 3, on 2 filesystem(s)
+runs: 344, estimated 39 min; each run uses under 200 MB of its WORK_DIR and deletes it
+[1/344 0m04s] btrfs rep 1 cwal stores=0 shape=single-main
+[2/344 0m08s] btrfs rep 1 plain stores=0 shape=single-main
+[3/344 0m12s] btrfs rep 1 cwal stores=0 shape=batch-1
+[4/344 0m15s] btrfs rep 1 plain stores=0 shape=batch-1
+[5/344 0m21s] btrfs rep 1 cwal stores=1 shape=single-main
+[6/344 0m27s] btrfs rep 1 plain stores=1 shape=single-main
+[7/344 0m30s] btrfs rep 1 cwal stores=1 shape=single-store
+[8/344 0m33s] btrfs rep 1 plain stores=1 shape=single-store
+[9/344 0m37s] btrfs rep 1 cwal stores=1 shape=cross-2
+[10/344 0m40s] btrfs rep 1 plain stores=1 shape=cross-2
+[11/344 0m44s] btrfs rep 1 cwal stores=1 shape=batch-2
+[12/344 0m48s] btrfs rep 1 plain stores=1 shape=batch-2
+[13/344 0m56s] btrfs rep 1 cwal stores=3 shape=single-main
+[14/344 1m03s] btrfs rep 1 plain stores=3 shape=single-main
+[15/344 1m07s] btrfs rep 1 cwal stores=3 shape=single-store
+[16/344 1m10s] btrfs rep 1 plain stores=3 shape=single-store
+[17/344 1m14s] btrfs rep 1 cwal stores=3 shape=cross-2
+[18/344 1m17s] btrfs rep 1 plain stores=3 shape=cross-2
+[19/344 1m22s] btrfs rep 1 cwal stores=3 shape=cross-4
+[20/344 1m25s] btrfs rep 1 plain stores=3 shape=cross-4
+[21/344 1m30s] btrfs rep 1 cwal stores=3 shape=batch-4
+[22/344 1m34s] btrfs rep 1 plain stores=3 shape=batch-4
+[23/344 1m38s] btrfs rep 1 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[24/344 1m42s] btrfs rep 1 plain stores=3 shape=cross-all readers=2 read_rate=200
+[25/344 1m45s] btrfs rep 1 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[26/344 1m49s] btrfs rep 1 plain stores=3 shape=cross-all readers=8 read_rate=200
+[27/344 1m53s] btrfs rep 1 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[28/344 1m58s] btrfs rep 1 plain stores=3 shape=cross-all readers=16 read_rate=200
+[29/344 2m02s] btrfs rep 1 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[30/344 2m06s] btrfs rep 1 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[31/344 2m09s] btrfs rep 1 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[32/344 2m13s] btrfs rep 1 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[33/344 2m16s] btrfs rep 2 plain stores=0 shape=single-main
+[34/344 2m20s] btrfs rep 2 cwal stores=0 shape=single-main
+[35/344 2m23s] btrfs rep 2 plain stores=0 shape=batch-1
+[36/344 2m27s] btrfs rep 2 cwal stores=0 shape=batch-1
+[37/344 2m30s] btrfs rep 2 plain stores=1 shape=single-main
+[38/344 2m33s] btrfs rep 2 cwal stores=1 shape=single-main
+[39/344 2m36s] btrfs rep 2 plain stores=1 shape=single-store
+[40/344 2m40s] btrfs rep 2 cwal stores=1 shape=single-store
+[41/344 2m43s] btrfs rep 2 plain stores=1 shape=cross-2
+[42/344 2m47s] btrfs rep 2 cwal stores=1 shape=cross-2
+[43/344 2m51s] btrfs rep 2 plain stores=1 shape=batch-2
+[44/344 2m55s] btrfs rep 2 cwal stores=1 shape=batch-2
+[45/344 2m58s] btrfs rep 2 plain stores=3 shape=single-main
+[46/344 3m02s] btrfs rep 2 cwal stores=3 shape=single-main
+[47/344 3m05s] btrfs rep 2 plain stores=3 shape=single-store
+[48/344 3m09s] btrfs rep 2 cwal stores=3 shape=single-store
+[49/344 3m13s] btrfs rep 2 plain stores=3 shape=cross-2
+[50/344 3m16s] btrfs rep 2 cwal stores=3 shape=cross-2
+[51/344 3m20s] btrfs rep 2 plain stores=3 shape=cross-4
+[52/344 3m23s] btrfs rep 2 cwal stores=3 shape=cross-4
+[53/344 3m28s] btrfs rep 2 plain stores=3 shape=batch-4
+[54/344 3m32s] btrfs rep 2 cwal stores=3 shape=batch-4
+[55/344 3m36s] btrfs rep 2 plain stores=3 shape=cross-all readers=2 read_rate=200
+[56/344 3m40s] btrfs rep 2 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[57/344 3m44s] btrfs rep 2 plain stores=3 shape=cross-all readers=8 read_rate=200
+[58/344 3m48s] btrfs rep 2 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[59/344 3m51s] btrfs rep 2 plain stores=3 shape=cross-all readers=16 read_rate=200
+[60/344 3m55s] btrfs rep 2 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[61/344 3m59s] btrfs rep 2 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[62/344 4m04s] btrfs rep 2 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[63/344 4m08s] btrfs rep 2 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[64/344 4m11s] btrfs rep 2 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[65/344 4m15s] btrfs rep 3 cwal stores=0 shape=single-main
+[66/344 4m18s] btrfs rep 3 plain stores=0 shape=single-main
+[67/344 4m21s] btrfs rep 3 cwal stores=0 shape=batch-1
+[68/344 4m25s] btrfs rep 3 plain stores=0 shape=batch-1
+[69/344 4m28s] btrfs rep 3 cwal stores=1 shape=single-main
+[70/344 4m31s] btrfs rep 3 plain stores=1 shape=single-main
+[71/344 4m35s] btrfs rep 3 cwal stores=1 shape=single-store
+[72/344 4m38s] btrfs rep 3 plain stores=1 shape=single-store
+[73/344 4m42s] btrfs rep 3 cwal stores=1 shape=cross-2
+[74/344 4m45s] btrfs rep 3 plain stores=1 shape=cross-2
+[75/344 4m49s] btrfs rep 3 cwal stores=1 shape=batch-2
+[76/344 4m53s] btrfs rep 3 plain stores=1 shape=batch-2
+[77/344 4m57s] btrfs rep 3 cwal stores=3 shape=single-main
+[78/344 5m00s] btrfs rep 3 plain stores=3 shape=single-main
+[79/344 5m04s] btrfs rep 3 cwal stores=3 shape=single-store
+[80/344 5m07s] btrfs rep 3 plain stores=3 shape=single-store
+[81/344 5m11s] btrfs rep 3 cwal stores=3 shape=cross-2
+[82/344 5m14s] btrfs rep 3 plain stores=3 shape=cross-2
+[83/344 5m18s] btrfs rep 3 cwal stores=3 shape=cross-4
+[84/344 5m22s] btrfs rep 3 plain stores=3 shape=cross-4
+[85/344 5m26s] btrfs rep 3 cwal stores=3 shape=batch-4
+[86/344 5m31s] btrfs rep 3 plain stores=3 shape=batch-4
+[87/344 5m34s] btrfs rep 3 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[88/344 5m38s] btrfs rep 3 plain stores=3 shape=cross-all readers=2 read_rate=200
+[89/344 5m42s] btrfs rep 3 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[90/344 5m46s] btrfs rep 3 plain stores=3 shape=cross-all readers=8 read_rate=200
+[91/344 5m50s] btrfs rep 3 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[92/344 5m54s] btrfs rep 3 plain stores=3 shape=cross-all readers=16 read_rate=200
+[93/344 5m58s] btrfs rep 3 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[94/344 6m01s] btrfs rep 3 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[95/344 6m05s] btrfs rep 3 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[96/344 6m09s] btrfs rep 3 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[97/344 6m12s] btrfs rep 4 plain stores=0 shape=single-main
+[98/344 6m16s] btrfs rep 4 cwal stores=0 shape=single-main
+[99/344 6m19s] btrfs rep 4 plain stores=0 shape=batch-1
+[100/344 6m22s] btrfs rep 4 cwal stores=0 shape=batch-1
+[101/344 6m26s] btrfs rep 4 plain stores=1 shape=single-main
+[102/344 6m29s] btrfs rep 4 cwal stores=1 shape=single-main
+[103/344 6m32s] btrfs rep 4 plain stores=1 shape=single-store
+[104/344 6m36s] btrfs rep 4 cwal stores=1 shape=single-store
+[105/344 6m40s] btrfs rep 4 plain stores=1 shape=cross-2
+[106/344 6m43s] btrfs rep 4 cwal stores=1 shape=cross-2
+[107/344 6m47s] btrfs rep 4 plain stores=1 shape=batch-2
+[108/344 6m51s] btrfs rep 4 cwal stores=1 shape=batch-2
+[109/344 6m55s] btrfs rep 4 plain stores=3 shape=single-main
+[110/344 6m58s] btrfs rep 4 cwal stores=3 shape=single-main
+[111/344 7m01s] btrfs rep 4 plain stores=3 shape=single-store
+[112/344 7m05s] btrfs rep 4 cwal stores=3 shape=single-store
+[113/344 7m08s] btrfs rep 4 plain stores=3 shape=cross-2
+[114/344 7m12s] btrfs rep 4 cwal stores=3 shape=cross-2
+[115/344 7m15s] btrfs rep 4 plain stores=3 shape=cross-4
+[116/344 7m19s] btrfs rep 4 cwal stores=3 shape=cross-4
+[117/344 7m24s] btrfs rep 4 plain stores=3 shape=batch-4
+[118/344 7m28s] btrfs rep 4 cwal stores=3 shape=batch-4
+[119/344 7m32s] btrfs rep 4 plain stores=3 shape=cross-all readers=2 read_rate=200
+[120/344 7m36s] btrfs rep 4 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[121/344 7m40s] btrfs rep 4 plain stores=3 shape=cross-all readers=8 read_rate=200
+[122/344 7m44s] btrfs rep 4 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[123/344 7m48s] btrfs rep 4 plain stores=3 shape=cross-all readers=16 read_rate=200
+[124/344 7m51s] btrfs rep 4 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[125/344 7m55s] btrfs rep 4 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[126/344 7m59s] btrfs rep 4 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[127/344 8m03s] btrfs rep 4 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[128/344 8m07s] btrfs rep 4 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[129/344 8m10s] btrfs rep 5 cwal stores=0 shape=single-main
+[130/344 8m13s] btrfs rep 5 plain stores=0 shape=single-main
+[131/344 8m17s] btrfs rep 5 cwal stores=0 shape=batch-1
+[132/344 8m20s] btrfs rep 5 plain stores=0 shape=batch-1
+[133/344 8m24s] btrfs rep 5 cwal stores=1 shape=single-main
+[134/344 8m27s] btrfs rep 5 plain stores=1 shape=single-main
+[135/344 8m30s] btrfs rep 5 cwal stores=1 shape=single-store
+[136/344 8m34s] btrfs rep 5 plain stores=1 shape=single-store
+[137/344 8m37s] btrfs rep 5 cwal stores=1 shape=cross-2
+[138/344 8m41s] btrfs rep 5 plain stores=1 shape=cross-2
+[139/344 8m45s] btrfs rep 5 cwal stores=1 shape=batch-2
+[140/344 8m49s] btrfs rep 5 plain stores=1 shape=batch-2
+[141/344 8m53s] btrfs rep 5 cwal stores=3 shape=single-main
+[142/344 8m56s] btrfs rep 5 plain stores=3 shape=single-main
+[143/344 8m59s] btrfs rep 5 cwal stores=3 shape=single-store
+[144/344 9m03s] btrfs rep 5 plain stores=3 shape=single-store
+[145/344 9m06s] btrfs rep 5 cwal stores=3 shape=cross-2
+[146/344 9m10s] btrfs rep 5 plain stores=3 shape=cross-2
+[147/344 9m14s] btrfs rep 5 cwal stores=3 shape=cross-4
+[148/344 9m18s] btrfs rep 5 plain stores=3 shape=cross-4
+[149/344 9m22s] btrfs rep 5 cwal stores=3 shape=batch-4
+[150/344 9m27s] btrfs rep 5 plain stores=3 shape=batch-4
+[151/344 9m30s] btrfs rep 5 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[152/344 9m34s] btrfs rep 5 plain stores=3 shape=cross-all readers=2 read_rate=200
+[153/344 9m38s] btrfs rep 5 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[154/344 9m42s] btrfs rep 5 plain stores=3 shape=cross-all readers=8 read_rate=200
+[155/344 9m46s] btrfs rep 5 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[156/344 9m50s] btrfs rep 5 plain stores=3 shape=cross-all readers=16 read_rate=200
+[157/344 9m53s] btrfs rep 5 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[158/344 9m57s] btrfs rep 5 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[159/344 10m01s] btrfs rep 5 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[160/344 10m05s] btrfs rep 5 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[161/344 10m06s] btrfs rep 1 cwal recovery stores=0
+[162/344 10m07s] btrfs rep 1 plain recovery stores=0
+[163/344 10m09s] btrfs rep 1 cwal recovery stores=3
+[164/344 10m10s] btrfs rep 1 plain recovery stores=3
+[165/344 10m11s] btrfs rep 2 cwal recovery stores=0
+[166/344 10m13s] btrfs rep 2 plain recovery stores=0
+[167/344 10m14s] btrfs rep 2 cwal recovery stores=3
+fs=btrfs rep=2 protocol=plain stores=3 FAILED: error: BoundStoreInvalid
+[168/344 10m15s] btrfs rep 2 plain recovery stores=3
+[169/344 10m17s] btrfs rep 3 cwal recovery stores=0
+[170/344 10m18s] btrfs rep 3 plain recovery stores=0
+[171/344 10m19s] btrfs rep 3 cwal recovery stores=3
+[172/344 10m21s] btrfs rep 3 plain recovery stores=3
+[173/344 10m21s] tmpfs rep 1 cwal stores=0 shape=single-main
+[174/344 10m21s] tmpfs rep 1 plain stores=0 shape=single-main
+[175/344 10m24s] tmpfs rep 1 cwal stores=0 shape=batch-1
+[176/344 10m27s] tmpfs rep 1 plain stores=0 shape=batch-1
+[177/344 10m29s] tmpfs rep 1 cwal stores=1 shape=single-main
+[178/344 10m29s] tmpfs rep 1 plain stores=1 shape=single-main
+[179/344 10m30s] tmpfs rep 1 cwal stores=1 shape=single-store
+[180/344 10m30s] tmpfs rep 1 plain stores=1 shape=single-store
+[181/344 10m31s] tmpfs rep 1 cwal stores=1 shape=cross-2
+[182/344 10m31s] tmpfs rep 1 plain stores=1 shape=cross-2
+[183/344 10m35s] tmpfs rep 1 cwal stores=1 shape=batch-2
+[184/344 10m39s] tmpfs rep 1 plain stores=1 shape=batch-2
+[185/344 10m40s] tmpfs rep 1 cwal stores=3 shape=single-main
+[186/344 10m41s] tmpfs rep 1 plain stores=3 shape=single-main
+[187/344 10m41s] tmpfs rep 1 cwal stores=3 shape=single-store
+[188/344 10m42s] tmpfs rep 1 plain stores=3 shape=single-store
+[189/344 10m42s] tmpfs rep 1 cwal stores=3 shape=cross-2
+[190/344 10m43s] tmpfs rep 1 plain stores=3 shape=cross-2
+[191/344 10m45s] tmpfs rep 1 cwal stores=3 shape=cross-4
+[192/344 10m46s] tmpfs rep 1 plain stores=3 shape=cross-4
+[193/344 10m51s] tmpfs rep 1 cwal stores=3 shape=batch-4
+[194/344 10m55s] tmpfs rep 1 plain stores=3 shape=batch-4
+[195/344 10m57s] tmpfs rep 1 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[196/344 10m59s] tmpfs rep 1 plain stores=3 shape=cross-all readers=2 read_rate=200
+[197/344 11m01s] tmpfs rep 1 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[198/344 11m02s] tmpfs rep 1 plain stores=3 shape=cross-all readers=8 read_rate=200
+[199/344 11m05s] tmpfs rep 1 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[200/344 11m06s] tmpfs rep 1 plain stores=3 shape=cross-all readers=16 read_rate=200
+[201/344 11m10s] tmpfs rep 1 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[202/344 11m13s] tmpfs rep 1 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[203/344 11m16s] tmpfs rep 1 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[204/344 11m18s] tmpfs rep 1 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[205/344 11m18s] tmpfs rep 2 plain stores=0 shape=single-main
+[206/344 11m18s] tmpfs rep 2 cwal stores=0 shape=single-main
+[207/344 11m21s] tmpfs rep 2 plain stores=0 shape=batch-1
+[208/344 11m24s] tmpfs rep 2 cwal stores=0 shape=batch-1
+[209/344 11m24s] tmpfs rep 2 plain stores=1 shape=single-main
+[210/344 11m25s] tmpfs rep 2 cwal stores=1 shape=single-main
+[211/344 11m25s] tmpfs rep 2 plain stores=1 shape=single-store
+[212/344 11m25s] tmpfs rep 2 cwal stores=1 shape=single-store
+[213/344 11m26s] tmpfs rep 2 plain stores=1 shape=cross-2
+[214/344 11m26s] tmpfs rep 2 cwal stores=1 shape=cross-2
+[215/344 11m30s] tmpfs rep 2 plain stores=1 shape=batch-2
+[216/344 11m34s] tmpfs rep 2 cwal stores=1 shape=batch-2
+[217/344 11m34s] tmpfs rep 2 plain stores=3 shape=single-main
+[218/344 11m34s] tmpfs rep 2 cwal stores=3 shape=single-main
+[219/344 11m35s] tmpfs rep 2 plain stores=3 shape=single-store
+[220/344 11m35s] tmpfs rep 2 cwal stores=3 shape=single-store
+[221/344 11m36s] tmpfs rep 2 plain stores=3 shape=cross-2
+[222/344 11m36s] tmpfs rep 2 cwal stores=3 shape=cross-2
+[223/344 11m38s] tmpfs rep 2 plain stores=3 shape=cross-4
+[224/344 11m40s] tmpfs rep 2 cwal stores=3 shape=cross-4
+[225/344 11m44s] tmpfs rep 2 plain stores=3 shape=batch-4
+[226/344 11m48s] tmpfs rep 2 cwal stores=3 shape=batch-4
+[227/344 11m50s] tmpfs rep 2 plain stores=3 shape=cross-all readers=2 read_rate=200
+[228/344 11m52s] tmpfs rep 2 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[229/344 11m54s] tmpfs rep 2 plain stores=3 shape=cross-all readers=8 read_rate=200
+[230/344 11m56s] tmpfs rep 2 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[231/344 11m58s] tmpfs rep 2 plain stores=3 shape=cross-all readers=16 read_rate=200
+[232/344 12m00s] tmpfs rep 2 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[233/344 12m03s] tmpfs rep 2 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[234/344 12m06s] tmpfs rep 2 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[235/344 12m08s] tmpfs rep 2 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[236/344 12m11s] tmpfs rep 2 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[237/344 12m11s] tmpfs rep 3 cwal stores=0 shape=single-main
+[238/344 12m12s] tmpfs rep 3 plain stores=0 shape=single-main
+[239/344 12m15s] tmpfs rep 3 cwal stores=0 shape=batch-1
+[240/344 12m18s] tmpfs rep 3 plain stores=0 shape=batch-1
+[241/344 12m18s] tmpfs rep 3 cwal stores=1 shape=single-main
+[242/344 12m18s] tmpfs rep 3 plain stores=1 shape=single-main
+[243/344 12m19s] tmpfs rep 3 cwal stores=1 shape=single-store
+[244/344 12m19s] tmpfs rep 3 plain stores=1 shape=single-store
+[245/344 12m19s] tmpfs rep 3 cwal stores=1 shape=cross-2
+[246/344 12m20s] tmpfs rep 3 plain stores=1 shape=cross-2
+[247/344 12m24s] tmpfs rep 3 cwal stores=1 shape=batch-2
+[248/344 12m27s] tmpfs rep 3 plain stores=1 shape=batch-2
+[249/344 12m27s] tmpfs rep 3 cwal stores=3 shape=single-main
+[250/344 12m28s] tmpfs rep 3 plain stores=3 shape=single-main
+[251/344 12m28s] tmpfs rep 3 cwal stores=3 shape=single-store
+[252/344 12m29s] tmpfs rep 3 plain stores=3 shape=single-store
+[253/344 12m29s] tmpfs rep 3 cwal stores=3 shape=cross-2
+[254/344 12m30s] tmpfs rep 3 plain stores=3 shape=cross-2
+[255/344 12m32s] tmpfs rep 3 cwal stores=3 shape=cross-4
+[256/344 12m33s] tmpfs rep 3 plain stores=3 shape=cross-4
+[257/344 12m37s] tmpfs rep 3 cwal stores=3 shape=batch-4
+[258/344 12m42s] tmpfs rep 3 plain stores=3 shape=batch-4
+[259/344 12m44s] tmpfs rep 3 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[260/344 12m45s] tmpfs rep 3 plain stores=3 shape=cross-all readers=2 read_rate=200
+[261/344 12m48s] tmpfs rep 3 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[262/344 12m49s] tmpfs rep 3 plain stores=3 shape=cross-all readers=8 read_rate=200
+[263/344 12m52s] tmpfs rep 3 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[264/344 12m53s] tmpfs rep 3 plain stores=3 shape=cross-all readers=16 read_rate=200
+[265/344 12m57s] tmpfs rep 3 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[266/344 13m00s] tmpfs rep 3 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[267/344 13m03s] tmpfs rep 3 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[268/344 13m05s] tmpfs rep 3 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[269/344 13m05s] tmpfs rep 4 plain stores=0 shape=single-main
+[270/344 13m05s] tmpfs rep 4 cwal stores=0 shape=single-main
+[271/344 13m08s] tmpfs rep 4 plain stores=0 shape=batch-1
+[272/344 13m11s] tmpfs rep 4 cwal stores=0 shape=batch-1
+[273/344 13m11s] tmpfs rep 4 plain stores=1 shape=single-main
+[274/344 13m12s] tmpfs rep 4 cwal stores=1 shape=single-main
+[275/344 13m12s] tmpfs rep 4 plain stores=1 shape=single-store
+[276/344 13m12s] tmpfs rep 4 cwal stores=1 shape=single-store
+[277/344 13m13s] tmpfs rep 4 plain stores=1 shape=cross-2
+[278/344 13m13s] tmpfs rep 4 cwal stores=1 shape=cross-2
+[279/344 13m17s] tmpfs rep 4 plain stores=1 shape=batch-2
+[280/344 13m21s] tmpfs rep 4 cwal stores=1 shape=batch-2
+[281/344 13m21s] tmpfs rep 4 plain stores=3 shape=single-main
+[282/344 13m21s] tmpfs rep 4 cwal stores=3 shape=single-main
+[283/344 13m22s] tmpfs rep 4 plain stores=3 shape=single-store
+[284/344 13m22s] tmpfs rep 4 cwal stores=3 shape=single-store
+[285/344 13m22s] tmpfs rep 4 plain stores=3 shape=cross-2
+[286/344 13m23s] tmpfs rep 4 cwal stores=3 shape=cross-2
+[287/344 13m25s] tmpfs rep 4 plain stores=3 shape=cross-4
+[288/344 13m27s] tmpfs rep 4 cwal stores=3 shape=cross-4
+[289/344 13m31s] tmpfs rep 4 plain stores=3 shape=batch-4
+[290/344 13m35s] tmpfs rep 4 cwal stores=3 shape=batch-4
+[291/344 13m37s] tmpfs rep 4 plain stores=3 shape=cross-all readers=2 read_rate=200
+[292/344 13m39s] tmpfs rep 4 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[293/344 13m41s] tmpfs rep 4 plain stores=3 shape=cross-all readers=8 read_rate=200
+[294/344 13m43s] tmpfs rep 4 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[295/344 13m45s] tmpfs rep 4 plain stores=3 shape=cross-all readers=16 read_rate=200
+[296/344 13m47s] tmpfs rep 4 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[297/344 13m50s] tmpfs rep 4 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[298/344 13m53s] tmpfs rep 4 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[299/344 13m55s] tmpfs rep 4 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[300/344 13m58s] tmpfs rep 4 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[301/344 13m58s] tmpfs rep 5 cwal stores=0 shape=single-main
+[302/344 13m59s] tmpfs rep 5 plain stores=0 shape=single-main
+[303/344 14m02s] tmpfs rep 5 cwal stores=0 shape=batch-1
+[304/344 14m05s] tmpfs rep 5 plain stores=0 shape=batch-1
+[305/344 14m05s] tmpfs rep 5 cwal stores=1 shape=single-main
+[306/344 14m05s] tmpfs rep 5 plain stores=1 shape=single-main
+[307/344 14m06s] tmpfs rep 5 cwal stores=1 shape=single-store
+[308/344 14m06s] tmpfs rep 5 plain stores=1 shape=single-store
+[309/344 14m06s] tmpfs rep 5 cwal stores=1 shape=cross-2
+[310/344 14m07s] tmpfs rep 5 plain stores=1 shape=cross-2
+[311/344 14m11s] tmpfs rep 5 cwal stores=1 shape=batch-2
+[312/344 14m14s] tmpfs rep 5 plain stores=1 shape=batch-2
+[313/344 14m14s] tmpfs rep 5 cwal stores=3 shape=single-main
+[314/344 14m15s] tmpfs rep 5 plain stores=3 shape=single-main
+[315/344 14m15s] tmpfs rep 5 cwal stores=3 shape=single-store
+[316/344 14m16s] tmpfs rep 5 plain stores=3 shape=single-store
+[317/344 14m16s] tmpfs rep 5 cwal stores=3 shape=cross-2
+[318/344 14m17s] tmpfs rep 5 plain stores=3 shape=cross-2
+[319/344 14m19s] tmpfs rep 5 cwal stores=3 shape=cross-4
+[320/344 14m20s] tmpfs rep 5 plain stores=3 shape=cross-4
+[321/344 14m24s] tmpfs rep 5 cwal stores=3 shape=batch-4
+[322/344 14m28s] tmpfs rep 5 plain stores=3 shape=batch-4
+[323/344 14m31s] tmpfs rep 5 cwal stores=3 shape=cross-all readers=2 read_rate=200
+[324/344 14m32s] tmpfs rep 5 plain stores=3 shape=cross-all readers=2 read_rate=200
+[325/344 14m34s] tmpfs rep 5 cwal stores=3 shape=cross-all readers=8 read_rate=200
+[326/344 14m36s] tmpfs rep 5 plain stores=3 shape=cross-all readers=8 read_rate=200
+[327/344 14m38s] tmpfs rep 5 cwal stores=3 shape=cross-all readers=16 read_rate=200
+[328/344 14m40s] tmpfs rep 5 plain stores=3 shape=cross-all readers=16 read_rate=200
+[329/344 14m43s] tmpfs rep 5 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[330/344 14m47s] tmpfs rep 5 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=1
+[331/344 14m50s] tmpfs rep 5 cwal stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[332/344 14m52s] tmpfs rep 5 plain stores=3 shape=cross-all readers=2 read_rate=200 long_reader=main
+[333/344 14m53s] tmpfs rep 1 cwal recovery stores=0
+[334/344 14m54s] tmpfs rep 1 plain recovery stores=0
+[335/344 14m55s] tmpfs rep 1 cwal recovery stores=3
+[336/344 14m56s] tmpfs rep 1 plain recovery stores=3
+[337/344 14m57s] tmpfs rep 2 cwal recovery stores=0
+[338/344 14m59s] tmpfs rep 2 plain recovery stores=0
+[339/344 15m00s] tmpfs rep 2 cwal recovery stores=3
+[340/344 15m01s] tmpfs rep 2 plain recovery stores=3
+[341/344 15m02s] tmpfs rep 3 cwal recovery stores=0
+[342/344 15m03s] tmpfs rep 3 plain recovery stores=0
+[343/344 15m05s] tmpfs rep 3 cwal recovery stores=3
+[344/344 15m06s] tmpfs rep 3 plain recovery stores=3
+| fs | stores | shape | readers | CWAL p50 µs (spread) | plain p50 µs (spread) | p50 | throughput | fsyncs CWAL/plain | peak WAL | read p99 | open |
+|---|---:|---|---|---:|---:|---|---|---|---|---|---|
+| btrfs | 0 | batch-1 | 0 | 8535.3 (7909-9152) | 8485.7 (8267-10522) | 101% pass | 101% pass | -/- | 100% pass | - | 709% FAIL |
+| btrfs | 0 | single-main | 0 | 4720.9 (4320-5116) | 4937.4 (4824-13139) | 96% pass | 105% pass | -/- | 105% pass | - | 412% FAIL |
+| btrfs | 1 | batch-2 | 0 | 45702.1 (44997-46420) | 34715.0 (34585-47981) | 132% FAIL | 77% FAIL | -/- | 95% pass | - | 566% |
+| btrfs | 1 | cross-2 | 0 | 10740.7 (10272-11192) | 10439.6 (10054-10858) | 103% pass | 95% pass | -/- | 101% pass | - | 366% |
+| btrfs | 1 | single-main | 0 | 4907.9 (4502-5094) | 4802.6 (4565-5204) | 102% pass | 97% pass | -/- | 97% pass | - | 441% |
+| btrfs | 1 | single-store | 0 | 10702.8 (10480-11274) | 10140.7 (9445-10529) | 106% pass | 96% pass | -/- | 107% pass | - | 433% |
+| btrfs | 3 | batch-4 | 0 | 223792.3 (198497-268270) | 187915.0 (151311-208070) | 119% FAIL | 83% FAIL | -/- | 74% pass | - | 340% |
+| btrfs | 3 | cross-2 | 0 | 10517.8 (10420-11005) | 10495.2 (10286-10698) | 100% pass | 102% pass | -/- | 105% pass | - | 419% |
+| btrfs | 3 | cross-4 | 0 | 22447.1 (22066-23102) | 21784.9 (20956-21912) | 103% pass | 92% pass | -/- | 89% pass | - | 346% |
+| btrfs | 3 | single-main | 0 | 4839.9 (4562-5030) | 4770.9 (4520-5060) | 101% pass | 96% pass | -/- | 97% pass | - | 438% |
+| btrfs | 3 | single-store | 0 | 10566.5 (10230-26396) | 10323.2 (10178-10850) | 102% pass | 98% pass | -/- | 107% pass | - | 343% |
+| btrfs | 3 | cross-all | 2 | 22051.0 (21966-22488) | 21531.9 (21046-44340) | 102% pass | 100% pass | -/- | 99% pass | 117% FAIL | 323% |
+| btrfs | 3 | cross-all | 2 +long | 22612.4 (22492-23231) | 21413.1 (20865-22054) | 106% pass | 95% pass | -/- | 116% pass | 147% FAIL | 329% |
+| btrfs | 3 | cross-all | 2 +long-main | 22100.4 (20619-22890) | 21854.8 (21724-21965) | 101% pass | 100% pass | -/- | 137% FAIL | 133% FAIL | 415% |
+| btrfs | 3 | cross-all | 8 | 22287.4 (21829-22594) | 21913.7 (21556-41899) | 102% pass | 98% pass | -/- | 96% pass | 112% FAIL | 328% |
+| btrfs | 3 | cross-all | 16 | 20016.9 (19534-23312) | 20743.0 (20065-22043) | 96% pass | 106% pass | -/- | 102% pass | 128% FAIL | 334% |
+| tmpfs | 0 | batch-1 | 0 | 3980.4 (3948-4016) | 3641.8 (3616-3820) | 109% pass | 92% pass | -/- | 100% pass | - | 159% FAIL |
+| tmpfs | 0 | single-main | 0 | 20.1 (20-20) | 19.3 (19-20) | 104% pass | 96% pass | -/- | 100% pass | - | 159% FAIL |
+| tmpfs | 1 | batch-2 | 0 | 36069.3 (35940-37093) | 25547.1 (25208-25788) | 141% FAIL | 71% FAIL | -/- | 95% pass | - | 164% |
+| tmpfs | 1 | cross-2 | 0 | 147.8 (147-149) | 106.1 (106-107) | 139% FAIL | 72% FAIL | -/- | 100% pass | - | 166% |
+| tmpfs | 1 | single-main | 0 | 20.4 (20-21) | 28.0 (28-29) | 73% pass | 136% pass | -/- | 100% pass | - | 165% |
+| tmpfs | 1 | single-store | 0 | 123.4 (122-124) | 91.5 (91-92) | 135% FAIL | 74% FAIL | -/- | 100% pass | - | 166% |
+| tmpfs | 3 | batch-4 | 0 | 159117.5 (158006-159597) | 107288.6 (106807-107918) | 148% FAIL | 69% FAIL | -/- | 86% pass | - | 172% |
+| tmpfs | 3 | cross-2 | 0 | 149.5 (149-150) | 107.1 (106-108) | 140% FAIL | 72% FAIL | -/- | 100% pass | - | 173% |
+| tmpfs | 3 | cross-4 | 0 | 590.4 (586-593) | 451.9 (449-456) | 131% FAIL | 76% FAIL | -/- | 87% pass | - | 172% |
+| tmpfs | 3 | single-main | 0 | 20.5 (20-21) | 44.5 (44-45) | 46% pass | 209% pass | -/- | 100% pass | - | 173% |
+| tmpfs | 3 | single-store | 0 | 124.2 (123-125) | 109.6 (109-110) | 113% FAIL | 87% FAIL | -/- | 100% pass | - | 172% |
+| tmpfs | 3 | cross-all | 2 | 611.6 (610-614) | 468.6 (462-471) | 131% FAIL | 76% FAIL | -/- | 87% pass | 168% FAIL | 172% |
+| tmpfs | 3 | cross-all | 2 +long | 1386.9 (1378-1416) | 1295.3 (1286-1303) | 107% pass | 93% pass | -/- | 111% pass | 223% FAIL | 172% |
+| tmpfs | 3 | cross-all | 2 +long-main | 1385.5 (1382-1400) | 571.7 (569-573) | 242% FAIL | 42% FAIL | -/- | 569% FAIL | 209% FAIL | 173% |
+| tmpfs | 3 | cross-all | 8 | 622.4 (613-623) | 470.0 (465-482) | 132% FAIL | 75% FAIL | -/- | 91% pass | 140% FAIL | 173% |
+| tmpfs | 3 | cross-all | 16 | 641.7 (629-671) | 482.1 (472-491) | 133% FAIL | 75% FAIL | -/- | 89% pass | 159% FAIL | 174% |
+
+Gate failures: 42
+- btrfs stores=0 batch-1 readers=0: open 709% FAIL
+- btrfs stores=0 single-main readers=0: open 412% FAIL
+- btrfs stores=1 batch-2 readers=0: p50 132% FAIL
+- btrfs stores=1 batch-2 readers=0: throughput 77% FAIL
+- btrfs stores=3 batch-4 readers=0: p50 119% FAIL
+- btrfs stores=3 batch-4 readers=0: throughput 83% FAIL
+- btrfs stores=3 cross-all readers=2: read p99 117% FAIL
+- btrfs stores=3 cross-all readers=2 +long: read p99 147% FAIL
+- btrfs stores=3 cross-all readers=2 +long-main: peak WAL 137% FAIL
+- btrfs stores=3 cross-all readers=2 +long-main: read p99 133% FAIL
+- btrfs stores=3 cross-all readers=8: read p99 112% FAIL
+- btrfs stores=3 cross-all readers=16: read p99 128% FAIL
+- tmpfs stores=0 batch-1 readers=0: open 159% FAIL
+- tmpfs stores=0 single-main readers=0: open 159% FAIL
+- tmpfs stores=1 batch-2 readers=0: p50 141% FAIL
+- tmpfs stores=1 batch-2 readers=0: throughput 71% FAIL
+- tmpfs stores=1 cross-2 readers=0: p50 139% FAIL
+- tmpfs stores=1 cross-2 readers=0: throughput 72% FAIL
+- tmpfs stores=1 single-store readers=0: p50 135% FAIL
+- tmpfs stores=1 single-store readers=0: throughput 74% FAIL
+- tmpfs stores=3 batch-4 readers=0: p50 148% FAIL
+- tmpfs stores=3 batch-4 readers=0: throughput 69% FAIL
+- tmpfs stores=3 cross-2 readers=0: p50 140% FAIL
+- tmpfs stores=3 cross-2 readers=0: throughput 72% FAIL
+- tmpfs stores=3 cross-4 readers=0: p50 131% FAIL
+- tmpfs stores=3 cross-4 readers=0: throughput 76% FAIL
+- tmpfs stores=3 single-store readers=0: p50 113% FAIL
+- tmpfs stores=3 single-store readers=0: throughput 87% FAIL
+- tmpfs stores=3 cross-all readers=2: p50 131% FAIL
+- tmpfs stores=3 cross-all readers=2: throughput 76% FAIL
+- tmpfs stores=3 cross-all readers=2: read p99 168% FAIL
+- tmpfs stores=3 cross-all readers=2 +long: read p99 223% FAIL
+- tmpfs stores=3 cross-all readers=2 +long-main: p50 242% FAIL
+- tmpfs stores=3 cross-all readers=2 +long-main: throughput 42% FAIL
+- tmpfs stores=3 cross-all readers=2 +long-main: peak WAL 569% FAIL
+- tmpfs stores=3 cross-all readers=2 +long-main: read p99 209% FAIL
+- tmpfs stores=3 cross-all readers=8: p50 132% FAIL
+- tmpfs stores=3 cross-all readers=8: throughput 75% FAIL
+- tmpfs stores=3 cross-all readers=8: read p99 140% FAIL
+- tmpfs stores=3 cross-all readers=16: p50 133% FAIL
+- tmpfs stores=3 cross-all readers=16: throughput 75% FAIL
+- tmpfs stores=3 cross-all readers=16: read p99 159% FAIL
+
+| fs | stores | protocol | WAL before kB | recovery open µs | warm open µs |
+|---|---:|---|---:|---:|---:|
+| btrfs | 0 | cwal | 800 | 27271.4 | 22050.7 |
+| btrfs | 0 | plain | 901 | 10710.0 | 4876.5 |
+| btrfs | 3 | cwal | 4470 | 75037.9 | 24345.1 |
+| btrfs | 3 | plain | 3796 | 25412.2 | 8281.0 |
+| tmpfs | 0 | cwal | 4023 | 8711.9 | 3692.0 |
+| tmpfs | 0 | plain | 4023 | 3415.4 | 2298.1 |
+| tmpfs | 3 | cwal | 12006 | 24214.5 | 12144.4 |
+| tmpfs | 3 | plain | 16182 | 11744.4 | 7076.5 |
+# rc=0 elapsed_s=906 source=work/cwal-campaign-iprime-r5 091b9eb (fb2f072 + #303 bench port) ReleaseFast PRELOAD=0 REPS=5 SECONDS_PER_POINT=3

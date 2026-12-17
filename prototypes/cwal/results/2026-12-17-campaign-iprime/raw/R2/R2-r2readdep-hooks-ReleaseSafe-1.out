@@ -1,0 +1,70 @@
+== R2 read dependencies: readdep workloads after the rd_prep of each R2 fault (shm-map, shm-lock-commit), every hit; crash, power loss (16 seeds, simulated) or clean, and readers at crash and clean; serial-history oracle
+  [read-dependency histories] 1/348 (2s)
+  [read-dependency histories] 13/348 (7s)
+  [read-dependency histories] 44/348 (13s)
+  [read-dependency histories] 73/348 (18s)
+  [read-dependency histories] 87/348 (23s)
+  [read-dependency histories] 113/348 (30s)
+  [read-dependency histories] 121/348 (35s)
+  [read-dependency histories] 145/348 (41s)
+  [read-dependency histories] 153/348 (47s)
+  [read-dependency histories] 161/348 (53s)
+  [read-dependency histories] 185/348 (58s)
+  [read-dependency histories] 193/348 (64s)
+  [read-dependency histories] 217/348 (78s)
+  [read-dependency histories] 221/348 (96s)
+  [read-dependency histories] 225/348 (112s)
+  [read-dependency histories] 227/348 (117s)
+  [read-dependency histories] 229/348 (129s)
+  [read-dependency histories] 232/348 (135s)
+  [read-dependency histories] 233/348 (145s)
+  [read-dependency histories] 253/348 (158s)
+  [read-dependency histories] 255/348 (163s)
+  [read-dependency histories] 257/348 (175s)
+  [read-dependency histories] 259/348 (181s)
+  [read-dependency histories] 261/348 (192s)
+  [read-dependency histories] 263/348 (197s)
+  [read-dependency histories] 265/348 (210s)
+  [read-dependency histories] 267/348 (215s)
+  [read-dependency histories] 269/348 (226s)
+  [read-dependency histories] 289/348 (237s)
+  [read-dependency histories] 292/348 (244s)
+  [read-dependency histories] 293/348 (253s)
+  [read-dependency histories] 295/348 (258s)
+  [read-dependency histories] 297/348 (269s)
+  [read-dependency histories] 301/348 (283s)
+  [read-dependency histories] 304/348 (288s)
+  [read-dependency histories] 305/348 (296s)
+  [read-dependency histories] 333/348 (302s)
+  [read-dependency histories] 337/348 (313s)
+  [read-dependency histories] 345/348 (323s)
+  [read-dependency histories] 348/348 (323s)
+R2READDEP files=2 fault=shm-map end=crash runs=6 injected=6 with_failed_txn=6 broken=5 observations=0 reader_errs=0 failures=0
+R2READDEP files=2 fault=shm-map end=clean runs=6 injected=6 with_failed_txn=6 broken=5 observations=0 reader_errs=0 failures=0
+R2READDEP files=2 fault=shm-map end=powerloss runs=96 injected=96 with_failed_txn=96 broken=80 observations=0 reader_errs=0 failures=0
+R2READDEP files=2 fault=shm-lock-commit end=crash runs=12 injected=12 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=2 fault=shm-lock-commit end=clean runs=12 injected=12 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=2 fault=shm-lock-commit end=powerloss runs=192 injected=192 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-map end=crash runs=9 injected=9 with_failed_txn=9 broken=7 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-map end=clean runs=9 injected=9 with_failed_txn=9 broken=7 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-map end=powerloss runs=144 injected=144 with_failed_txn=144 broken=112 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-lock-commit end=crash runs=18 injected=18 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-lock-commit end=clean runs=18 injected=18 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-lock-commit end=powerloss runs=288 injected=288 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-map end=crash runs=20 injected=20 with_failed_txn=20 broken=14 observations=0 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-map end=clean runs=20 injected=20 with_failed_txn=20 broken=14 observations=0 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-map end=powerloss runs=320 injected=320 with_failed_txn=320 broken=224 observations=0 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-lock-commit end=crash runs=44 injected=44 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-lock-commit end=clean runs=44 injected=44 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-lock-commit end=powerloss runs=704 injected=704 with_failed_txn=0 broken=0 observations=0 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-map end=crash readers runs=9 injected=9 with_failed_txn=9 broken=7 observations=540 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-map end=clean readers runs=9 injected=9 with_failed_txn=9 broken=7 observations=540 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-lock-commit end=crash readers runs=18 injected=18 with_failed_txn=0 broken=0 observations=1080 reader_errs=0 failures=0
+R2READDEP files=3 fault=shm-lock-commit end=clean readers runs=14 injected=14 with_failed_txn=0 broken=0 observations=840 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-map end=crash readers runs=20 injected=20 with_failed_txn=20 broken=14 observations=1200 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-map end=clean readers runs=20 injected=20 with_failed_txn=20 broken=14 observations=1200 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-lock-commit end=crash readers runs=39 injected=39 with_failed_txn=0 broken=0 observations=2340 reader_errs=0 failures=0
+R2READDEP files=8 fault=shm-lock-commit end=clean readers runs=40 injected=40 with_failed_txn=0 broken=0 observations=2400 reader_errs=0 failures=0
+r2readdep total: {'runs': 2131, 'injected': 2131, 'failures': 0}
+RESULT PASS
+# rc=0 elapsed_s=324 build=R2 hooks ReleaseSafe 0a7b37a6 (iprime-r2 0a7ece4) torture.py=iprime-r2 0a7ece4 tmpfs eatmydata jobs=4 (concurrent with R1)

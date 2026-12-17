@@ -16,12 +16,22 @@ random subset. No physical power was cut.
 | I′ fix | 07597a0 | `work/cwal-p1-requal-iprime` | I + failed-commit discard (P1 fix) |
 | I′ harness | fb2f072 | `work/cwal-p1-requal-iprime` | the reference build of this campaign |
 | earlier results | 086e5cb | `work/cwal-p1-requal-iprime` | `results/2026-12-06-p1-requalification-iprime/` (not edited) |
-| campaign harness | c1c406f (`harness.patch`) | `work/cwal-campaign-iprime-harness` (local) | fb2f072 + `prototypes/cwal/src/workload.zig` only: per-read window waits, histograms, per-member WAL sizes, sampled WAL restarts |
-| R3 harness | 8addff7 | `work/cwal-campaign-iprime-r3` (local) | fb2f072 + cherry-pick of 2dd4a6c (`prototypes/cwal/src/main.zig`, `torture.py`); `git diff fb2f072 -- src/` is empty |
+| campaign harness | c1c406f (`harness.patch`) | `work/cwal-campaign-iprime-harness` | fb2f072 + `prototypes/cwal/src/workload.zig` only: per-read window waits, histograms, per-member WAL sizes, sampled WAL restarts |
+| R3 harness | 8addff7 | `work/cwal-campaign-iprime-r3` | fb2f072 + cherry-pick of 2dd4a6c (`prototypes/cwal/src/main.zig`, `torture.py`); `git diff fb2f072 -- src/` is empty |
+| R1/R6 torture | 2204a70, 63d2f7f | `work/cwal-campaign-iprime-torture` | fb2f072 + `prototypes/cwal/torture.py` only: 2204a70 runs the `nfiles` power-loss and recovery-crash loops for 16 and 31 members (R1); 63d2f7f adds the `samepage` section (R6) |
+| R2 hooks | 0a7ece4, e7b378b | `work/cwal-campaign-iprime-r2` | fb2f072 + two test-only fault points in `src/cwal/cwal.zig` (approved) + `torture.py` sections `r2script`, `r2readdep`, `r2crash`; e7b378b changes only a comment |
+| R5 bench | 091b9eb | `work/cwal-campaign-iprime-r5` | fb2f072 + the #303 bench ported from 60c5917 (`bench/commit_modes.zig`, `bench/commit_modes_syncs.c`, `scripts/bench-commit-modes.sh`, `scripts/analyze-commit-modes-303.py`, one `build.zig` step); `git diff fb2f072 -- src/` is empty |
 | results | this directory | `work/cwal-campaign-iprime` (from 086e5cb) | |
 
 - **D0 = D0-a (keep I′)**, decided by the maintainer on 2026-12-17. No
   VACUUM experiment; O2 is not applicable.
+- **R1, R2, R5 and R6 harness changes**, approved by the maintainer on
+  2026-12-17 after the first report ("I give you my permission for what
+  asked for and I approve, proceed"): the `torture.py` changes for R1 and
+  R6, the R2 test hooks, the R5 bench port, and pushing the campaign
+  branches. The first version of this directory (cb678c5) reported R2, R5
+  and R6 as proposals and R1 without power loss at 16/31 members; this
+  version adds those runs.
 - **Campaign harness patch**, approved by the maintainer on 2026-12-17: I′'s
   harness reports only per-run window-wait totals, and E1, E2 and R4 ask for
   per-read distributions. The patch changes `prototypes/cwal/src/workload.zig`
@@ -72,6 +82,23 @@ R3 binaries (fb2f072 + 2dd4a6c = 8addff7, hooks only, used for R3 only;
 | R3 hooks ReleaseSafe | c1222250b0fade81f171b53db7f279d9a31db497dbe5e1665897ab17eb4afa35 |
 | R3 hooks ReleaseFast | 7917a91765b72747bd460ac117dfdaa388f69cdf03a59183ff94645a23790055 |
 
+R2 binaries (`work/cwal-campaign-iprime-r2`; the runs used the hooks
+ReleaseSafe build of 0a7ece4; `logs/R2-e0d-compare.out`):
+
+| Binary | Commit | SHA-256 |
+|---|---|---|
+| R2 hooks ReleaseSafe | 0a7ece4 | 0a7b37a6f7474e18cb54169d139981581f52ebc78165a711a22aa0f7f6e36375 |
+| R2 nohooks ReleaseFast | 0a7ece4 | 378792a9522177924f1ed2b2f9f0573b2f0d6c3bbc25652c2064d6342c8b01c0 |
+| R2 nohooks ReleaseSafe | 0a7ece4 | 5dad00adb5096f735d4b50c829271aed7832dc1e51bc0880d8aaba86dcbd8e0a |
+| R2 hooks ReleaseSafe | e7b378b | d712c8e0f5c998f51428c612e150a980d4580e727ee0b70ad270ab3ab99fe444 |
+| R2 nohooks ReleaseFast | e7b378b | c8fd8c609b483691b2e0fa866d224e6947ee810489f936d7fa25ae547d463ce1 |
+| R2 nohooks ReleaseSafe | e7b378b | b9844d36bc197deff4a3c2b99272ae2fdb6185c0835cf7a29d7b9fbd7731b06f |
+
+R5 used no `cwal` binary: `zova_commit_modes_benchmark` was built by
+`scripts/bench-commit-modes.sh` (ReleaseFast, `-Dexperimental-cwal=true`)
+from 091b9eb: SHA-256
+76affa3ec4a176c0b08b8f44965dcd27f3ecd8c4116f0f02ff0795c5d612f71b.
+
 No binary is committed; `SHA256SUMS` lists every committed file.
 
 ## N1: correction of the 2026-12-06 MANIFEST
@@ -119,17 +146,25 @@ Linux x86 host only. One file per item in `env/` (`envsnap.sh`).
   `rw,relatime,seclabel,compress=zstd:1,ssd,discard=async,space_cache=v2`,
   device write cache "write back" (`/sys/block/sda/queue/write_cache`).
   `hdparm` is not installed, so the drive's own cache setting was not read.
-- E3, R1, R3: tmpfs `/tmp` (5.8 GiB).
+- E3, R1, R2, R3, R6: tmpfs `/tmp` (5.8 GiB). R5: btrfs (as E1/E2) and
+  tmpfs.
 - `synchronous=FULL` in every mode (the harness default). No eatmydata and
   no `LD_PRELOAD` in E1, E2, E3 or R3 (each driver removes `LD_PRELOAD`;
-  recorded per item). R1 ran under `eatmydata`, as the request allows.
+  recorded per item). R1, R2 and R6 are correctness runs without timing
+  and ran under `eatmydata`, as the request allows; R5 ran without
+  `eatmydata` and without `LD_PRELOAD` (`PRELOAD=0`).
 - CPU governor **powersave** (intel_pstate, EPP balance_performance) for
   every item. See deviations.
-- k3s was stopped by the maintainer before the timed items; two
-  `containerd-shim` processes and `metrics-server` kept running at about 1%
-  CPU each (listed per item).
-- Timed items ran alone, one after another. Mode order rotated per
-  repetition; every run copied a fresh set from the same seed.
+- k3s was stopped by the maintainer before the timed items. Its pods kept
+  running: ten `containerd-shim` processes, `coredns` and `metrics-server`,
+  each at 0.1–0.3% CPU averaged since boot. The per-item snapshots list
+  only the top CPU users (for example two shims at 0.7% in E1); the first
+  version of this file said "two `containerd-shim` processes" from those
+  lists, which undercounted them.
+- Timed items (E1, E2, E3, R5) ran alone, one after another. The
+  correctness runs R1 (run 3), R2 and R6 overlapped (deviation 15). Mode
+  order rotated per repetition; every run copied a fresh set from the same
+  seed.
 - Sync counts per syscall and per file come from separate `strace -f -y`
   runs (`E1-<mode>-strace`, `E2-<mode>-strace`), never from timed runs.
 
@@ -142,12 +177,12 @@ Linux x86 host only. One file per item in `env/` (`envsnap.sh`).
 | E1 | disk cost of CWAL vs plain WAL and rollback journal | see E1; every run `wcheck ok` | yes | 21 min (25 min) |
 | E2 | WAL growth and tails over 600 s | see E2; every run `wcheck ok`; CWAL final-third WAL is 0.63× plain's, so no per-member follow-up was needed | yes | 65 min (65 min) |
 | E3 | 0 mixed reads for CWAL; plain shows mixed reads | **as expected**: CWAL 0 mixed in 240 + 48 points; plain mixed in 105/120 and 20/24 points | yes | 66 min (60 min) |
-| R1 | 0 torn for CWAL at 16 and 32 members; plain torn | **CWAL 0 failures**; plain torn in every group. **32 members cannot run on I′** (max 31); ran 31 instead. No power loss at 16/31 members (section filter) | partly | 2.5 min (30–45 min) |
-| R2 | — | **proposal only** (`R-proposals.md`): needs a test-hook change in `src/cwal/cwal.zig` | no | — |
+| R1 | 0 torn for CWAL at 16 and 32 members; plain torn | **CWAL 0 failures** under process crash, simulated power loss and crash during recovery; plain torn in every group. **32 members cannot run on I′** (max 31); ran 31 instead | yes (31 for 32) | 2.5 + 32 min (30–45 min) |
+| R2 | 0 oracle failures, 0 torn | **as expected**: 0 failures and 0 torn in 10,864 runs, every run injected its fault; production code unchanged (E0d 0 differing functions). A cross commit that returned an error can be present after recovery (whole, not torn) | yes | 54 min (60 min), concurrent with R1 |
 | R3 | marker cases not vacuous; negative control fails | **as expected**: 72/72 pass in Debug, ReleaseSafe, ReleaseFast; `no-authorizer` fails 21/72 in each; "trigger writes marker" explained | yes | 7.5 min (10 min) |
 | R4 | per-read latency and window-wait histograms | **captured** from E1 and E2 (`R4-histograms.csv`) | yes (from E1/E2) | — |
-| R5 | — | **porting check only**: the #303 bench needs named stores, which I′ lacks (`R-proposals.md`) | no | — |
-| R6 | — | **proposal only**: needs a new `torture.py` section (`R-proposals.md`) | no | — |
+| R5 | #303 matrix on I′, btrfs and tmpfs, REPS=5; fixed long reader; syscall counts per open | **ran** at 0, 1 and 3 stores (I′ maximum); btrfs one-write commits 96–106% of plain, tmpfs 113–148% for store writes; #303's long reader inflates CWAL's peak WAL to 137%/569% of plain, the fixed one to 116%/111% | yes (3 stores max) | 15 + 3 min (40 min) |
+| R6 | count false refusals; 0 torn | **24–38% of samepage runs refused**, every refused state confirmed valid; 0 torn; control 0 refusals; negative control fails | yes | 1.5 min (10 min) |
 | O1 | — | not run (no go-ahead, no suitable hardware) | no | — |
 | O2 | — | not applicable under D0-a | no | — |
 
@@ -313,9 +348,10 @@ difference stands out there beyond that variation.
 
 ### R1: atomicity at 16 and 31 members (`R1.csv`, `raw/R1/`)
 
-`CWAL_BIN=<I′ hooks ReleaseSafe> eatmydata python3 -u torture.py --work
-/tmp/cwal-r1 --only nfiles crash powerloss --files 16 32 --ncap 300
---powerloss-seeds 1 --jobs 8`, from fb2f072's `prototypes/cwal`.
+Binary: I′ hooks ReleaseSafe (c4f2b96f), tmpfs, `eatmydata`, `--ncap 300
+--powerloss-seeds 1 --jobs 8`. Runs 1 and 2 used fb2f072's `torture.py`;
+run 3 used `work/cwal-campaign-iprime-torture` 2204a70 (below). Commands
+in `run.sh`.
 
 | Group | plain runs / failures | cwal runs / failures |
 |---|---|---|
@@ -324,6 +360,13 @@ difference stands out there beyond that variation.
 | simulated power loss during recovery (2 members) | — | 4,320 / 0 (20 torn states) |
 | crash at commit-boundary events, 16 members (sampled 300 of 874 / 1,355) | 300 / 129 torn | 300 / 0 (108 rollbacks) |
 | crash at commit-boundary events, 31 members (sampled 300 of 1,681 / 2,563) | 300 / 156 torn | 300 / 0 (147 rollbacks) |
+| crash during recovery, 16 members (run 3) | — | 13,504 / 0 (8 torn states) |
+| crash during recovery, 31 members (run 3) | — | 25,960 / 0 (8 torn states) |
+| simulated power loss at commit-boundary events, 16 members (run 3) | 300 / 129 torn | 300 / 0 (109 rollbacks) |
+| simulated power loss at commit-boundary events, 31 members (run 3) | 300 / 154 torn | 300 / 0 (145 rollbacks) |
+
+"torn states" in the recovery rows is the number of distinct torn starting
+states the section crashes recovery in, not a failure.
 
 - **Run 1 aborted** after the 16-member groups: the harness refuses
   `--files 32` ("--files must be 2..31", `max_members = 31` at
@@ -333,10 +376,17 @@ difference stands out there beyond that variation.
   the largest supported count.
 - The `crash` and `powerloss` sections always use their 2-member template;
   `--files` does not apply to them.
-- **Simulated power loss at 16 and 31 members was not run**: the `nfiles`
-  section's power-loss loop only takes member counts 3, 8 and 32, and its
-  recovery-crash step only 3, 8 and 32. Covering 16/31 needs a `torture.py`
-  change (not made).
+- **Run 3** covers simulated power loss and crash during recovery at 16
+  and 31 members. fb2f072's `nfiles` section runs those loops only for
+  member counts 3, 8 and 32; commit 2204a70 (`torture.py` only, approved)
+  changes that list to 3, 8, 16, 31 and 32. Run 3 used `--only nfiles
+  --files 16 31` and repeated the 16- and 31-member crash groups (same
+  results as runs 1 and 2: 129 and 156 plain torn, 0 CWAL failures; they
+  appear twice in `R1.csv`). The log's last line says the change was
+  uncommitted at run time: it was committed as 2204a70 a few minutes after
+  the run started, with the same content.
+- `R1.csv` rows are in the order of the three logs; it has no log column
+  (retained `e6_csv.py` layout).
 
 ### R3: marker-table enforcement (`R3.csv`, `raw/R3/`)
 
@@ -385,9 +435,237 @@ kept in the window-wait rows as the count of reads that did not wait).
 E1 is the request's E1 workload. Per-read raw values are not stored; the
 histograms are the per-read data.
 
-### R2, R5, R6
+### R2: failure after the WAL sync; BUSY at commit (`R2.csv`, `raw/R2/`)
 
-Not run; each needs a harness change (`R-proposals.md`).
+Branch `work/cwal-campaign-iprime-r2`: fb2f072 + 0a7ece4 + e7b378b
+(comment only). Approved by the maintainer on 2026-12-17.
+
+- `src/cwal/cwal.zig`, test hooks only. Both fault points sit under
+  `if (hooks)`, where `hooks` is the comptime `test_hooks` build option, so
+  a nohooks build compiles them out:
+  - `shm-map`: `ioShmMap` returns `SQLITE_IOERR_SHMMAP` when SQLite grows
+    the wal-index (`extend != 0`, page > 0). In SQLite 3.53.4 that happens
+    in `walIndexAppend`, after `walSyncFile` and before the WAL header is
+    written, so the member's frames are synced but not published.
+  - `shm-lock-commit`: `ioShmLock` returns `SQLITE_BUSY` when the writer
+    asks for an exclusive wal-index lock while `conn.in_commit` is set. In
+    SQLite 3.53.4 these are `walRestartLog`'s lock of read marks 1..4
+    (BUSY: the WAL is not restarted) and, after a restart,
+    `walTryBeginRead`'s lock of one read mark (BUSY: another mark is used).
+- `prototypes/cwal/torture.py`: sections `r2script`, `r2readdep`, `r2crash`
+  (run only when named in `--only`).
+- **E0d**: the nohooks ReleaseFast and ReleaseSafe builds of 0a7ece4 and of
+  e7b378b have the same functions as the retained I′ nohooks builds, and
+  none differs (1,828 and 2,286 functions; `logs/R2-e0d-compare.out`). The
+  hashes differ because the build path and, for e7b378b, line numbers
+  differ.
+
+Runs: R2 hooks ReleaseSafe (0a7b37a6, from 0a7ece4), tmpfs, `eatmydata`,
+`--jobs 4`, while R1 ran. Power loss is **simulated (harness overlay)**.
+
+Before the fault, each run prepares the set so that the next commit reaches
+the fault point. `shm-map`: one cross commit fills each member's WAL to
+4,061 frames, one short of the first wal-index page (4,062 frames), so the
+next commit's frames grow the wal-index. `shm-lock-commit`: one small cross
+commit, then a passive checkpoint of every member, so that the next commit
+restarts the WAL.
+
+| Section | What it runs | Members | Runs | Fault hit | Failures | Torn |
+|---|---|---|---|---|---|---|
+| `r2script` | 4 transactions (cross, solo, cross, solo, or solo first); fault at each hit (`at` = 1..16 where reached); then clean exit, process kill, or simulated power loss (seeds 1–4); after recovery, the final counters must equal one whole-transaction choice of the non-acknowledged transactions | 2, 3, 8 | 468 | 468 | 0 | 0 |
+| `r2readdep` | the 2026-12-06 `readdep` workloads after each fault's preparation; serial-history oracle; crash, simulated power loss (16 seeds) or clean end; with and without readers | 2, 3, 8 | 2,131 | 2,131 | 0 | — |
+| `r2crash` | as `readdepcrash` (E3 of 2026-12-06), with the `shm-map` failure in place of the WAL-sync failure: process crash at each discard step (`rollback-begin` … `rollback-truncate`), then clean, crash or simulated power-loss end, with and without a crash during recovery and readers | 3, 8 | 8,265 | 8,265 crashed at the step | 0 | — |
+
+Readers made 43,200 observations in `r2readdep` and `r2crash` without an
+error (`reader_errs` 0).
+
+What the faults did:
+
+- **`shm-lock-commit`: no commit failed.** All 1,248 transactions in
+  `r2script` were acknowledged; no `r2readdep` run had a failed
+  transaction. SQLite handles both BUSY results inside the commit.
+- **`shm-map`, solo commit**: the commit returns an error, CWAL discards
+  it, and later commits are acknowledged (`solo-first`, `at=1`: 3 of 4
+  acknowledged).
+- **`shm-map`, cross commit**: the commit returns an error and the set is
+  marked broken; later commits fail until it is reopened. After recovery
+  the failed cross commit is either absent from every member (fault on a
+  member before the last) or **present on every member** (fault on the last
+  member: `failed_present_after_recovery`, 36 of 468 runs). It was never
+  present on only some members. So an error from a cross commit does not
+  mean the commit did not happen; it means its outcome is unknown until
+  recovery. The oracle allows this (a non-acknowledged transaction may be
+  present or absent, but only as a whole).
+
+### R5: #303 commit-cost benchmark through `zova.Database` on I′ (`R5.csv`, `R5-syncs.csv`, `raw/R5/`)
+
+**Build for every number in this section: R5 = fb2f072 + 091b9eb**
+(`work/cwal-campaign-iprime-r5`), `zova_commit_modes_benchmark`
+ReleaseFast, `-Dexperimental-cwal=true`, Zig 0.17.0, SHA-256
+76affa3ec4a176c0b08b8f44965dcd27f3ecd8c4116f0f02ff0795c5d612f71b.
+`git diff fb2f072 -- src/` is empty: the port adds `bench/commit_modes.zig`,
+`bench/commit_modes_syncs.c` (unchanged from 60c5917),
+`scripts/bench-commit-modes.sh`, `scripts/analyze-commit-modes-303.py` and
+one `build.zig` step. Approved by the maintainer on 2026-12-17.
+
+Port from `origin/work/303-commit-modes-bench` (60c5917) to I′:
+
+- I′ binds at most one store per kind and has no named stores or store
+  views, so a set has at most **3 stores (4 members)**: s0 vector, s1
+  object, s2 graph, bound with `bindVectorStore`/`bindObjectStore`/
+  `bindGraphStore` and written through the `Database` methods
+  (`putVector`, `putObject`, `putGraphNode`). The matrix uses store counts
+  0, 1 and 3 (#303 on main: up to 30) and recovery sets of 0 and 3 stores.
+  The three stores therefore do different work per write, unlike #303's
+  stores of one kind.
+- I′ switches to CWAL only when every member is in WAL mode, so both
+  protocols switch every member to WAL; CWAL then sets the protocol.
+- I′ has no `BusySnapshot` error; paced readers retry on `Busy` (counted
+  as `read_waits`; 0 in every run).
+- **Long reader, both variants**: `long_reader=1` (`+long`, the fix the
+  request asks for) opens one read transaction and reads every member;
+  `long_reader=main` (`+long-main`, #303's reader) reads only main. A CWAL
+  read pins every member either way; a plain WAL read pins only the
+  members it touches. Paced readers read main's KV and the vector store.
+- `PRELOAD=0`: the timed runs did not load the benchmark's `LD_PRELOAD`
+  fsync counter (request 3.3), so `syncs_per_commit` is `-` in the timed
+  output and the "fsyncs" column of `summary.md` is `-/-`. Sync counts come
+  from separate traced runs (below).
+
+Command (`run.sh`): `PRELOAD=0 REPS=5 SECONDS_PER_POINT=3
+scripts/bench-commit-modes.sh OUT btrfs=<dir on /home> tmpfs=/tmp/r5-work`.
+16 points × 2 protocols × 5 repetitions per file system, protocol order
+alternating per repetition, each run in a fresh copy of a prepared set;
+recovery: 2 sets × 2 protocols × 3. 344 runs, rc 0, 15 min (the script
+estimated 39 min). `synchronous=FULL`, no `eatmydata`, no `LD_PRELOAD`.
+Load average during the run 1.0–3.3 (`raw/R5/load.log`).
+
+Values are medians over the 5 repetitions with min–max; ratios are CWAL /
+plain of those medians. btrfs and tmpfs are separate rows and never
+averaged together. Selected rows (all 32 in `raw/R5/summary.md`):
+
+| fs | stores | shape | readers | CWAL p50 µs | plain p50 µs | p50 ratio | CWAL / plain peak WAL | CWAL / plain read p99 |
+|---|---:|---|---|---:|---:|---:|---:|---:|
+| btrfs | 0 | single-main | 0 | 4720.9 (4320-5116) | 4937.4 (4824-13139) | 96% | 105% | - |
+| btrfs | 3 | batch-4 | 0 | 223792.3 (198497-268270) | 187915.0 (151311-208070) | 119% | 74% | - |
+| btrfs | 3 | cross-4 | 0 | 22447.1 (22066-23102) | 21784.9 (20956-21912) | 103% | 89% | - |
+| btrfs | 3 | single-main | 0 | 4839.9 (4562-5030) | 4770.9 (4520-5060) | 101% | 97% | - |
+| btrfs | 3 | single-store | 0 | 10566.5 (10230-26396) | 10323.2 (10178-10850) | 102% | 107% | - |
+| btrfs | 3 | cross-all | 2 | 22051.0 (21966-22488) | 21531.9 (21046-44340) | 102% | 99% | 117% |
+| btrfs | 3 | cross-all | 2 +long | 22612.4 (22492-23231) | 21413.1 (20865-22054) | 106% | 116% | 147% |
+| btrfs | 3 | cross-all | 2 +long-main | 22100.4 (20619-22890) | 21854.8 (21724-21965) | 101% | 137% | 133% |
+| btrfs | 3 | cross-all | 16 | 20016.9 (19534-23312) | 20743.0 (20065-22043) | 96% | 102% | 128% |
+| tmpfs | 0 | single-main | 0 | 20.1 (20-20) | 19.3 (19-20) | 104% | 100% | - |
+| tmpfs | 3 | batch-4 | 0 | 159117.5 (158006-159597) | 107288.6 (106807-107918) | 148% | 86% | - |
+| tmpfs | 3 | cross-4 | 0 | 590.4 (586-593) | 451.9 (449-456) | 131% | 87% | - |
+| tmpfs | 3 | single-main | 0 | 20.5 (20-21) | 44.5 (44-45) | 46% | 100% | - |
+| tmpfs | 3 | single-store | 0 | 124.2 (123-125) | 109.6 (109-110) | 113% | 100% | - |
+| tmpfs | 3 | cross-all | 2 | 611.6 (610-614) | 468.6 (462-471) | 131% | 87% | 168% |
+| tmpfs | 3 | cross-all | 2 +long | 1386.9 (1378-1416) | 1295.3 (1286-1303) | 107% | 111% | 223% |
+| tmpfs | 3 | cross-all | 2 +long-main | 1385.5 (1382-1400) | 571.7 (569-573) | 242% | 569% | 209% |
+| tmpfs | 3 | cross-all | 16 | 641.7 (629-671) | 482.1 (472-491) | 133% | 89% | 159% |
+
+- **btrfs** (real `fsync`, device write cache "write back"): for one write
+  per commit (`single-*`, `cross-*`), CWAL's median commit time is 96–106%
+  of plain's at 0–3 stores. Batches of 1,000 writes per member are slower
+  under CWAL (`batch-2` 132%, `batch-4` 119%). Read p99 with readers is
+  112–147% of plain's.
+- **tmpfs** (no device flush; protocol CPU cost): CWAL's median is 113–148%
+  of plain's for shapes that write a store (long-reader rows aside), and
+  104–109% at 0 stores. `single-main` is *faster* under
+  CWAL at 1 and 3 stores (73%, 46%) because plain's single-main commit time
+  grows with the number of attached stores (19 → 28 → 45 µs) while CWAL's
+  stays at 20 µs; the cause was not investigated.
+- **Long-reader asymmetry**: with #303's reader (`+long-main`), CWAL's
+  peak WAL is 137% (btrfs) and 569% (tmpfs) of plain's, and on tmpfs its
+  p50 is 242%. With the fixed reader (`+long`), the same ratios are 116%,
+  111% and 107%. This is consistent with the asymmetry the request names:
+  with #303's reader, plain WAL can still checkpoint the stores the reader
+  does not touch, and CWAL cannot.
+- **Open**: a warm CWAL writer open (median of 5 per run) takes 3.2–7.1×
+  plain's on btrfs and 1.6–1.7× on tmpfs. Recovery open after a crash
+  (`raw/R5/recovery.txt`, medians of 3): btrfs 27.3 vs 10.7 ms (0 stores)
+  and 75.0 vs 25.4 ms (3 stores); tmpfs 8.7 vs 3.4 ms and 24.2 vs 11.7 ms.
+- `summary.md` also lists the analyzer's #303 D3 gate verdicts (p50 ≤ 110%,
+  throughput ≥ 90%, peak WAL ≤ 125%, read p99 ≤ 110%, open ≤ 110% for one
+  member): 42 FAIL lines. Those gates are #303's targets for main, not an
+  acceptance criterion of this request; they are kept as the analyzer
+  printed them.
+
+**Syscall counts** (`R5-syncs.csv`, `raw/R5/R5-traced.log`;
+`scripts/r5_traced.py`): separate runs, never the timed ones. Each commit
+point and protocol ran once for 3 s under `strace -f -y -qq -e
+trace=fsync,fdatasync,sync_file_range`; counts are per syscall and per
+file. Per-commit values divide by the run's commits and include warm-up
+commits, the final checkpoint and the opens, so they are upper bounds.
+Opens: 21 writer and 21 read-only opens of a prepared set under `strace -f
+-c` (`ZOVA_OPEN=writer|reader`); per-open values include process start-up.
+
+- Only `fsync` occurred; no `fdatasync` or `sync_file_range` in either
+  protocol, and no CWAL sidecar file was synced in these runs.
+- **Per commit** (btrfs, upper bounds): both protocols make about one WAL
+  `fsync` per member written: `single-main` 1.07 (CWAL) vs 1.04–1.05
+  (plain); `single-store` and `cross-2` 2.27–2.31 vs 2.19; `cross-4`
+  4.96 vs 4.81. The CWAL excess is in database-file and directory syncs
+  (checkpoints and WAL resets): 0.01–0.09 per commit vs 0.002–0.05.
+  `batch-4` (7 and 9 commits in 3 s) is dominated by checkpoints: 9.1 WAL
+  syncs per commit vs 6.9. tmpfs counts are in the CSV.
+- **Per open** (btrfs, including process start-up): a CWAL writer open
+  makes 5 `fsync` calls, plain none. `fcntl` (locks) per writer open:
+  283 / 618 / 1,530 (CWAL) vs 232 / 402 / 868 (plain) at 0 / 1 / 3
+  stores; per read-only open 250 / 720 / 2,112 vs 229 / 398 / 862;
+  `openat` per writer open 18 / 28 / 48 vs 4 / 7 / 13.
+
+### R6: false refusal on unchanged-page rewrites (`R6.csv`, `raw/R6/`)
+
+Branch `work/cwal-campaign-iprime-torture` 63d2f7f: a new `samepage`
+section in `prototypes/cwal/torture.py` only (approved). 4346e21 was not
+ported. Binary: I′ hooks ReleaseSafe (c4f2b96f), tmpfs, `eatmydata`,
+`--ncap 300 --powerloss-seeds 3 --jobs 4`.
+
+Workload: per member a 64-row table, four rows per 4 KiB page. Three
+transactions each change row 1 of every member (the commit counter) and
+add a log row. In the `samepage` variant each transaction also changes
+another row (20, 40, 60) by +7 and back by −7, so SQLite writes that row's
+page with content equal to the database file. The `control` variant runs
+the same transactions without that rewrite. The writer is killed (`kill`)
+or loses power (`powerloss`, simulated, seeds 1–3) at every commit-boundary
+event (`write-wal`, `sync`, `shm-barrier`, `commit-hook`, `gate-acquire`,
+`phase-two`); power-loss cases are sampled to 300.
+
+After each crash a reader opens the set before recovery (it must refuse or
+read one commit), then the writer opens it. When the open is refused, the
+refused state is checked two ways: a copy read with CWAL disabled
+(`--mode plain`) must pass `integrity_check` on every member, every member
+must hold one of its commits, the members may differ by at most the torn
+commit, and no acknowledged commit may be missing; and a copy recovered
+with `CWAL_MUTATE=no-torn-page-check` must give one commit on every member,
+with every acknowledged commit present. "confirmed valid" counts refusals
+that pass both.
+
+| Members | Variant | Fault | Events | Runs | Refusals | Refusals by torn-page check | Confirmed valid | Readers torn | Failures |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | samepage | kill | 144 | 144 | 36 | 36 | 36 | 0 | 0 |
+| 2 | samepage | simulated power loss | 144 | 300 | 72 | 72 | 72 | 0 | 0 |
+| 2 | control | kill | 132 | 132 | 0 | 0 | 0 | 0 | 0 |
+| 2 | control | simulated power loss | 132 | 300 | 0 | 0 | 0 | 0 | 0 |
+| 3 | samepage | kill | 204 | 204 | 69 | 69 | 69 | 0 | 0 |
+| 3 | samepage | simulated power loss | 204 | 300 | 113 | 113 | 113 | 0 | 0 |
+| 3 | control | kill | 186 | 186 | 0 | 0 | 0 | 0 | 0 |
+| 3 | control | simulated power loss | 186 | 300 | 0 | 0 | 0 | 0 | 0 |
+
+- Every refusal came from recovery's torn-page check ("torn commit already
+  checkpointed"), and every refused state was confirmed valid: these are
+  false refusals. No reader saw a torn state, and no state was served torn
+  after recovery.
+- **Negative control** (`CWAL_MUTATE=no-marker-rollback`, same command):
+  `RESULT FAIL`, with 30–113 torn reader observations per group and no
+  refusals (`R6-negative-control.csv`,
+  `raw/R6/R6-hooks-ReleaseSafe-no-marker-rollback-1.out`). The torn-state
+  check is not vacuous.
+- One run of each; no rerun. A 3-member probe and a 2-member trial ran
+  before the full run while the section was written; they are not
+  retained.
 
 ## Deviations
 
@@ -395,8 +673,10 @@ Not run; each needs a harness change (`R-proposals.md`).
    performance mode (the host overheats and crashes). Absolute rates are
    lower and may vary more than on a fixed-frequency host; modes were
    interleaved, so comparisons share the same conditions.
-2. **Background processes**: after k3s was stopped, two `containerd-shim`
-   processes and `metrics-server` kept running (~1% CPU each).
+2. **Background processes**: after k3s was stopped, its pods kept running
+   (ten `containerd-shim` processes, `coredns`, `metrics-server`; 0.1–0.3%
+   CPU each on average). Corrected from "two `containerd-shim` processes"
+   in the first version.
 3. **No ext4 run** (optional): the only ext4 partition is `/boot`
    (`/dev/sda4`, root-owned, not writable without sudo), so the optional
    second file system was not used; only btrfs on one SATA SSD and tmpfs. `hdparm` is not installed, so the drive's cache was read only
@@ -423,8 +703,10 @@ Not run; each needs a harness change (`R-proposals.md`).
    readers instead of the section's 2 s, 2 readers added (1 process × 2
    threads), 3 and 8 members only, 5 repetitions with alternating mode
    order.
-10. **R1 at 31 members instead of 32** (I′'s maximum); first run aborted
-    (above). No simulated power loss at 16/31 members.
+10. **R1 at 31 members instead of 32** (I′'s maximum); run 1 aborted
+    (above). Simulated power loss and crash during recovery at 16/31
+    members needed a `torture.py` change (2204a70, approved) and ran in
+    run 3, which also repeated the 16/31 crash groups.
 11. **Harness defect (campaign patch)**: the `walrestarts` line overcounts
     CWAL restarts. CWAL resets a WAL with `SQLITE_CHECKPOINT_TRUNCATE`, so a
     100 ms sample can see the header go N → absent → N+1 and count two
@@ -437,9 +719,39 @@ Not run; each needs a harness change (`R-proposals.md`).
     and the scripts now pass `lineterminator="\n"`; no value changed. Raw
     logs are unchanged.
 13. **Durations**: E3 took 66 min against 60 min estimated (each point
-    needs about 8 s of setup besides its 10 s of reads). R1 took 2.5 min
-    against 30–45 min, because 32 members and the power-loss groups at 16
-    and 32 members could not run.
+    needs about 8 s of setup besides its 10 s of reads). R1 runs 1 and 2
+    took 2.5 min and run 3 took 32 min, against 30–45 min. R2 took 54 min
+    (`r2script` 69 s, `r2readdep` 5.4 min, `r2crash` 43 min) against about
+    60 min. R6 took 44 s plus 40 s for the negative control, against
+    10 min: the 2- and 3-member event counts are small.
+14. **R2 test hooks in `src/cwal/cwal.zig`** (approved): two fault points
+    under the comptime `test_hooks` option. The request allows a
+    harness-only change confined to test hooks; E0d shows the nohooks
+    builds unchanged (`logs/R2-e0d-compare.out`).
+15. **Correctness runs overlapped**: R2 ran while R1 run 3 ran, and R6
+    (both passes) ran while R2's `r2crash` ran; all on tmpfs under
+    `eatmydata`, no timing measured. The load (up to 12 jobs on 8 threads)
+    can change which interleavings occur, not the oracle.
+16. **R2 and R6 sampling**: `r2script` injects at hit `at` = 1..16 (all
+    hits reached; a probe showed at most 16 hits per run at 8 members);
+    `r2readdep`/`r2crash` reuse the 2026-12-06 `readdep`/`readdepcrash`
+    case lists for 2, 3 and 8 (`r2crash`: 3 and 8) members. R6 power-loss
+    cases are sampled to 300 of 432 (2 members) and 612 (3 members).
+17. **R2 environment snapshot taken after the runs** (`env/R2-environment.txt`):
+    the host and file system were the same as for R1 and R6.
+18. **R5 at 0, 1 and 3 stores** (sets of 1, 2 and 4 members) instead of
+    #303's up to 30: I′ binds one store per kind. The three stores are of
+    different kinds (vector, object, graph), so per-store write cost
+    differs, unlike #303's stores. Recovery sets: 0 and 3 stores.
+19. **R5 sync counts from separate `strace` runs** (`r5_traced.py`), not
+    from #303's in-run `LD_PRELOAD` counter, which the timed runs did not
+    load (`PRELOAD=0`, request 3.3). Each traced point ran once for 3 s.
+20. **R5 long reader**: both variants ran: the fixed reader (every member,
+    `+long`) and #303's (main only, `+long-main`).
+21. **Zig version in `env/R5-*` and `env/R6-*`**: these snapshots print the
+    `zig` on `PATH` (0.16.0). No item used it: R2's builds used 0.17.0 on
+    `PATH`, R5's build passed `ZIG=.../zig-x86_64-linux-0.17.0/zig`, and R6
+    used the retained binary.
 
 ## Counterexamples
 
@@ -447,18 +759,32 @@ None on I′ for CWAL: no torn state, no mixed read, no checkpoint violation,
 no `wcheck` failure in any item. Expected failures, all from plain WAL or
 from the R3 negative control:
 
-- plain torn transactions in R1 (135, 135, 129, 156) and E3 (10/120,
-  2/24 points), plain mixed reads in E3;
-- the 21 R3 cases with `CWAL_MUTATE=no-authorizer`.
+- plain torn transactions in R1 (135, 135, 129, 156; run 3: 129, 156,
+  129, 154) and E3 (10/120, 2/24 points), plain mixed reads in E3;
+- the 21 R3 cases with `CWAL_MUTATE=no-authorizer`;
+- the R6 negative control with `CWAL_MUTATE=no-marker-rollback`.
+
+Not counterexamples, but results a paper claim must allow for:
+
+- **R6 false refusals**: CWAL recovery refused 24–38% of the crashed
+  `samepage` sets, although every refused state was valid (#327). This is
+  an availability cost, not a safety failure.
+- **R2 errored-but-durable cross commit**: when wal-index growth fails on
+  the last member of a cross commit, the commit returns an error and is
+  present on every member after recovery. A commit error therefore means
+  "outcome unknown", not "not committed".
 
 ## Guarantees not checked
 
-- Atomicity at 32 members (impossible on I′: max 31) and under simulated
-  power loss at 16 or 31 members (section filter).
-- A failure inside SQLite after the WAL sync (`xShmMap` growth) and BUSY at
-  commit (R2, no hook).
-- Recovery's false refusal on unchanged-page rewrites (R6, no workload).
-- Cost through `zova.Database` on I′ (R5, bench does not build).
+- Atomicity at 32 members (impossible on I′: max 31).
+- Post-sync failures other than wal-index growth (R2 injected only
+  `xShmMap` growth; `walLimitSize` truncation was not combined with R2's
+  preparation). The error path of a commit-time BUSY was not reached:
+  SQLite handled every injected BUSY without failing the commit.
+- R6 at more than 3 members, and any fix for the false refusals (4346e21
+  was not ported, as requested).
+- R5 at more than 3 stores (impossible on I′), and the #303 sets of
+  stores of one kind.
 - Savepoint-release markers and per-statement `autoCheckpoint` cost (E1
   inspection: not exercised by the harness).
 - Whether the authorizer alone refuses a marker write from a trigger (R3).
@@ -477,17 +803,23 @@ from the R3 negative control:
 | E2 | refused restarts | not observable without hooks |
 | E3 | `scale` section | 10 s readers, readers 2 added, files 3 and 8 only, via `e3_scale.py` |
 | R1 | `--files 16 32` | `--files 16 32` (aborted at 32), then `--only nfiles --files 31` |
-| R1 | power loss at 16/32 | not run (section filter) |
+| R1 | power loss at 16/32 | power loss and recovery crash at 16/31 in run 3, with `torture.py` 2204a70 (approved) |
+| R2 | fault points for the post-sync failure and commit-time BUSY | `shm-map` (wal-index growth) and `shm-lock-commit` (exclusive wal-index lock in a commit) test hooks in `src/cwal/cwal.zig` (approved); three `torture.py` sections; ran under `eatmydata` while R1 ran |
+| R5 | #303 matrix as documented, `REPS=5`, btrfs and tmpfs | stores 0, 1, 3 only (I′); `PRELOAD=0`; sync counts from separate `strace` runs; both long-reader variants; build step needs `-Dexperimental-cwal` |
+| R6 | kill at commit-boundary events on 2 and 3 members, refusals per kill and per power loss | as requested; power loss simulated with 3 seeds, sampled to 300 cases per group; a `control` variant and a negative control added |
 
 ## Files
 
 - `MANIFEST.md`, `run.sh` (every command line), `harness.patch`
-  (`git format-patch` of c1c406f; `.gitattributes` exempts it from
-  whitespace checks so it stays byte-exact), `environment.txt`,
+  (`git format-patch` of c1c406f; `.gitattributes` exempts it and
+  `raw/` from whitespace checks so they stay byte-exact; the R6
+  negative-control log has trailing spaces), `environment.txt`,
   `R-proposals.md`.
-- `env/<item>-environment.txt`.
+- `env/<item>-environment.txt` (R5: `R5-btrfs`, `R5-tmpfs`).
 - `scripts/`: `envsnap.sh`, `e1_run.py`, `e2_run.sh`, `e3_scale.py`,
-  `e3_summary.py`, `summarize.py`, `r4_hist.py`.
+  `e3_summary.py`, `summarize.py`, `r4_hist.py`, `kv_csv.py` (R2, R6
+  CSVs from `KEY=value` summary lines), `r5_csv.py` (`R5.csv`),
+  `r5_traced.py` (R5 strace counts).
 - `raw/E1/E1-<mode>-<rep>.out` with `.diskstats` and `.check`,
   `E1-<mode>-strace.strace`, `E1-calib-<mode>-<round>.*`,
   `E1-calibration.txt`, `driver.log`.
@@ -495,13 +827,22 @@ from the R3 negative control:
   `E2-<mode>-strace.*`, `driver.log`.
 - `raw/E3/E3-nohooks-ReleaseFast.out`, `raw/E3/E3-hooks-ReleaseSafe.out`.
 - `raw/R1/R1-hooks-ReleaseSafe-1.out` (aborted),
-  `raw/R1/R1-hooks-ReleaseSafe-files31-2.out`.
+  `raw/R1/R1-hooks-ReleaseSafe-files31-2.out`,
+  `raw/R1/R1-hooks-ReleaseSafe-pl16-31-3.out`.
+- `raw/R2/R2-<r2script|r2readdep|r2crash>-hooks-ReleaseSafe-1.out`.
+- `raw/R5/`: `results.txt`, `recovery.txt`, `summary.md` (analyzer
+  output), `run.log`, `load.log` (load average every 10 s),
+  `R5-traced.log`.
+- `raw/R6/R6-hooks-ReleaseSafe-1.out`,
+  `raw/R6/R6-hooks-ReleaseSafe-no-marker-rollback-1.out`.
 - `raw/R3/R3-enforce-<Mode>-1.out`, `raw/R3/R3-enforce-<Mode>-no-authorizer-1.out`.
 - CSVs: `E1.csv`, `E1-summary.csv`, `E1-syncs.csv`, `E2.csv`,
   `E2-summary.csv`, `E2-syncs.csv`, `E2-t8_summary.txt`, `E3.csv`,
   `E3-summary.csv`, `E3-crosscheck-hooks-ReleaseSafe.csv`,
-  `E3-crosscheck-hooks-ReleaseSafe-summary.csv`, `R1.csv`, `R3.csv`,
-  `R4-histograms.csv`.
+  `E3-crosscheck-hooks-ReleaseSafe-summary.csv`, `R1.csv`, `R2.csv`,
+  `R3.csv`, `R4-histograms.csv`, `R5.csv` (one row per timed run),
+  `R5-syncs.csv` (traced counts), `R6.csv`, `R6-negative-control.csv`.
 - `logs/`: `binaries.sha256`, `R3-binaries.sha256`,
-  `N0-rebuild-compare.out`, `N0-harness-compare.out`, `N1.out`.
+  `N0-rebuild-compare.out`, `N0-harness-compare.out`, `N1.out`,
+  `R2-e0d-compare.out`.
 - `SHA256SUMS`.

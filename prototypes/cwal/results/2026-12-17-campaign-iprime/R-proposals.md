@@ -1,7 +1,10 @@
-# R2, R5 and R6: proposals (not run)
+# R2, R5 and R6: proposals (written before the runs)
 
-Each of these needs a harness change, so per the request none was started.
-Nothing below is applied on any branch.
+Each of these needs a harness change, so per the request none was started
+before approval. The maintainer approved all three on 2026-12-17; they were
+then implemented on their own branches and run. `MANIFEST.md` describes what
+was implemented and run, and how it differs from these proposals. The text
+below is kept as it was written.
 
 ## R2. Failure after the WAL sync and before publication; BUSY at commit
 

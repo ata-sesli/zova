@@ -1,0 +1,9 @@
+build,log,section,members,variant,fault,events,runs,crashed,refusals,refusals_torn_page,confirmed_valid,reader_torn,failures
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,2,samepage,kill,144,144,144,36,36,36,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,2,samepage,powerloss,144,300,300,72,72,72,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,2,control,kill,132,132,132,0,0,0,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,2,control,powerloss,132,300,300,0,0,0,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,3,samepage,kill,204,204,204,69,69,69,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,3,samepage,powerloss,204,300,300,113,113,113,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,3,control,kill,186,186,186,0,0,0,0,0
+I′ hooks ReleaseSafe c4f2b96f,R6-hooks-ReleaseSafe-1.out,SAMEPAGE,3,control,powerloss,186,300,300,0,0,0,0,0

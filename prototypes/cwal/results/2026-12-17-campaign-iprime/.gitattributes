@@ -1,1 +1,2 @@
 harness.patch -whitespace
+raw/** -whitespace

@@ -1,0 +1,32 @@
+# R2 harness change (src/cwal/cwal.zig test hooks shm-map, shm-lock-commit) vs I′, nohooks builds
+05b8e2aa05af8ee898f9e3d15e61cc8f375ea9769e823683b9bca12ff3713c26  $C/bin-retained/cwal-nohooks-ReleaseFast
+eafcc58c3ec85033871b18197f3a9795db50b34f38b1e464cfabca042a3d8951  $C/bin-retained/cwal-nohooks-ReleaseSafe
+0a7b37a6f7474e18cb54169d139981581f52ebc78165a711a22aa0f7f6e36375  $B/iprime-r2/prototypes/cwal/zig-out-integrated-hooks-ReleaseSafe/bin/cwal
+378792a9522177924f1ed2b2f9f0573b2f0d6c3bbc25652c2064d6342c8b01c0  $B/iprime-r2/prototypes/cwal/zig-out-integrated-nohooks-ReleaseFast/bin/cwal
+5dad00adb5096f735d4b50c829271aed7832dc1e51bc0880d8aaba86dcbd8e0a  $B/iprime-r2/prototypes/cwal/zig-out-integrated-nohooks-ReleaseSafe/bin/cwal
+== I′ retained nohooks ReleaseFast (A) vs R2 nohooks ReleaseFast (B)
+functions: A=1828 B=1828 common=1828
+only in A (0): []
+only in B (0): []
+different bodies (0):
+== I′ retained nohooks ReleaseSafe (A) vs R2 nohooks ReleaseSafe (B)
+functions: A=2286 B=2286 common=2286
+only in A (0): []
+only in B (0): []
+different bodies (0):
+
+# The sections above are builds of the tree of commit 0a7ece4 (the runs used its hooks ReleaseSafe build, 0a7b37a6).
+# e7b378b changes only the hook's comment, adding one line, so later line numbers move and the binary hashes change:
+e7b378b d712c8e0f5c998f51428c612e150a980d4580e727ee0b70ad270ab3ab99fe444  zig-out-integrated-hooks-ReleaseSafe/bin/cwal
+e7b378b c8fd8c609b483691b2e0fa866d224e6947ee810489f936d7fa25ae547d463ce1  zig-out-integrated-nohooks-ReleaseFast/bin/cwal
+e7b378b b9844d36bc197deff4a3c2b99272ae2fdb6185c0835cf7a29d7b9fbd7731b06f  zig-out-integrated-nohooks-ReleaseSafe/bin/cwal
+== I′ retained nohooks ReleaseFast (A) vs R2 e7b378b nohooks ReleaseFast (B)
+functions: A=1828 B=1828 common=1828
+only in A (0): []
+only in B (0): []
+different bodies (0):
+== I′ retained nohooks ReleaseSafe (A) vs R2 e7b378b nohooks ReleaseSafe (B)
+functions: A=2286 B=2286 common=2286
+only in A (0): []
+only in B (0): []
+different bodies (0):

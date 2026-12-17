@@ -1,0 +1,9 @@
+build,log,section,members,variant,fault,events,runs,crashed,refusals,refusals_torn_page,confirmed_valid,reader_torn,failures
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,2,samepage,kill,144,144,144,0,0,0,36,36
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,2,samepage,powerloss,144,300,300,0,0,0,72,72
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,2,control,kill,132,132,132,0,0,0,30,30
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,2,control,powerloss,132,300,300,0,0,0,68,68
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,3,samepage,kill,204,204,204,0,0,0,69,69
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,3,samepage,powerloss,204,300,300,0,0,0,113,113
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,3,control,kill,186,186,186,0,0,0,57,57
+"I′ hooks ReleaseSafe c4f2b96f, CWAL_MUTATE=no-marker-rollback",R6-hooks-ReleaseSafe-no-marker-rollback-1.out,SAMEPAGE,3,control,powerloss,186,300,300,0,0,0,95,95
