@@ -2307,7 +2307,7 @@ def main():
                 for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
                     print(f"    {cnt:5d}  {r}")
                 failed |= mode == "cwal" and (bool(fails) or crashed != runs)
-                if mode == "cwal" and n in (3, 8, 32) and snaps:
+                if mode == "cwal" and n in (3, 8, 16, 31, 32) and snaps:
                     nt, total_r, rfails = recovery_crash(a.work, snaps, a.jobs, cap=8, files=n)
                     print(f"{n} files cwal recovery crash: torn states={nt} runs={total_r} failures={len(rfails)}")
                     for f in rfails[:3]:
@@ -2315,7 +2315,7 @@ def main():
                     failed |= bool(rfails)
                 drop_snaps(snaps)
         print("== N files: power loss at every commit-boundary event (sampled)", flush=True)
-        for n in [x for x in a.files if x in (3, 8, 32)]:
+        for n in [x for x in a.files if x in (3, 8, 16, 31, 32)]:
             for mode in ("plain", "cwal"):
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, pl, cap=a.ncap)
                 drop_snaps(snaps)
