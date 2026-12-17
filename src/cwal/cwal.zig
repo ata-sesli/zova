@@ -1272,8 +1272,9 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
     fault.event("shm-lock");
     const conn = connFor(f);
     // Test-only: an exclusive wal-index lock the writer requests inside a
-    // commit is busy. In SQLite 3.53 that is walRestartLog's lock of read
-    // marks 1..4, whose SQLITE_BUSY means "do not restart the WAL".
+    // commit is busy. In SQLite 3.53 these are walRestartLog's lock of read
+    // marks 1..4 (SQLITE_BUSY: do not restart the WAL) and, after a restart,
+    // walTryBeginRead's lock of one read mark (SQLITE_BUSY: use another).
     if (hooks) {
         if (conn) |cn| {
             if (cn.role == .writer and cn.in_commit and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and fault.shouldFail("shm-lock-commit")) return c.SQLITE_BUSY;
