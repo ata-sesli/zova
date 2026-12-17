@@ -1,0 +1,4 @@
+plain 57.13 51.29 53.61 median=53.61
+journal 14.23 14.77 14.62 median=14.62
+cwal 49.64 57.97 51.79 median=51.79
+slowest=journal rate=7.31

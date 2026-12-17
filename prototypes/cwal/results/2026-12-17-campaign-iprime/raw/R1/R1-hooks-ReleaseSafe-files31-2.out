@@ -1,0 +1,19 @@
+== N files: process crash at every commit-boundary event (write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two)
+  [nwriter 31 files plain crash] 1/300 (0s)
+  [nwriter 31 files plain crash] 73/300 (6s)
+  [nwriter 31 files plain crash] 145/300 (11s)
+  [nwriter 31 files plain crash] 217/300 (16s)
+  [nwriter 31 files plain crash] 287/300 (21s)
+  [nwriter 31 files plain crash] 300/300 (22s)
+31 files plain: events=1681 runs=300 crashed=300 failures=156 recoveries={'none': 144, '-': 156}
+      156  FAIL torn transactions=#
+  [nwriter 31 files cwal crash] 1/300 (0s)
+  [nwriter 31 files cwal crash] 73/300 (6s)
+  [nwriter 31 files cwal crash] 145/300 (11s)
+  [nwriter 31 files cwal crash] 214/300 (16s)
+  [nwriter 31 files cwal crash] 281/300 (21s)
+  [nwriter 31 files cwal crash] 300/300 (22s)
+31 files cwal: events=2563 runs=300 crashed=300 failures=0 recoveries={'none': 153, 'rollback': 147}
+== N files: power loss at every commit-boundary event (sampled)
+RESULT PASS
+# rc=0 elapsed_s=44

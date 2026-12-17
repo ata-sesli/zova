@@ -1,0 +1,48 @@
+== plain: E2-plain-1.out
+  checkpoint runs 0, reached the WAL end on every member 0 (0%)
+  final third (6 reports): wal_mb 20.7..20.8, rss_mb 108.4..124.7, fds 178.0..178.0; peak wal_mb 20.8
+  windows that asked readers to wait 0, automatic checkpoints 0
+  snapshot reads 0 of 480040 reads, write p50/p99 10093/2063598 us, read p50/p99 299/22282 us
+  snapshot opens that waited for the window 0 (reader wait 0.0 ms in all)
+  reads that waited for the window instead of opening snapshots 0
+  write p50/p95/p99/max 10093/629146/2063598/3195366 us, read p50/p95/p99/max 299/12976/22282/108708 us
+== plain: E2-plain-2.out
+  checkpoint runs 0, reached the WAL end on every member 0 (0%)
+  final third (6 reports): wal_mb 20.7..20.7, rss_mb 109.9..123.0, fds 178.0..178.0; peak wal_mb 20.7
+  windows that asked readers to wait 0, automatic checkpoints 0
+  snapshot reads 0 of 480020 reads, write p50/p99 10355/1895825 us, read p50/p99 299/22807 us
+  snapshot opens that waited for the window 0 (reader wait 0.0 ms in all)
+  reads that waited for the window instead of opening snapshots 0
+  write p50/p95/p99/max 10355/595591/1895825/2644545 us, read p50/p95/p99/max 299/12976/22807/109645 us
+== plain: E2-plain-3.out
+  checkpoint runs 0, reached the WAL end on every member 0 (0%)
+  final third (6 reports): wal_mb 20.6..21.0, rss_mb 107.5..127.1, fds 178.0..178.0; peak wal_mb 21.0
+  windows that asked readers to wait 0, automatic checkpoints 0
+  snapshot reads 0 of 480020 reads, write p50/p99 10093/1895825 us, read p50/p99 307/22807 us
+  snapshot opens that waited for the window 0 (reader wait 0.0 ms in all)
+  reads that waited for the window instead of opening snapshots 0
+  write p50/p95/p99/max 10093/257950/1895825/2653356 us, read p50/p95/p99/max 307/13238/22807/127675 us
+== cwal: E2-cwal-1.out
+  checkpoint runs 0, reached the WAL end on every member 0 (0%)
+  final third (6 reports): wal_mb 9.9..17.5, rss_mb 112.7..121.3, fds 368.0..368.0; peak wal_mb 17.5
+  windows that asked readers to wait 0, automatic checkpoints 1063
+  snapshot reads 151349 of 480020 reads, write p50/p99 11665/2315256 us, read p50/p99 291/22282 us
+  snapshot opens that waited for the window 1 (reader wait 0.0 ms in all)
+  reads that waited for the window instead of opening snapshots 0
+  write p50/p95/p99/max 11665/1157628/2315256/3249494 us, read p50/p95/p99/max 291/12976/22282/484279 us
+== cwal: E2-cwal-2.out
+  checkpoint runs 0, reached the WAL end on every member 0 (0%)
+  final third (6 reports): wal_mb 8.9..17.6, rss_mb 109.2..118.3, fds 368.0..368.0; peak wal_mb 17.6
+  windows that asked readers to wait 0, automatic checkpoints 1045
+  snapshot reads 149639 of 480020 reads, write p50/p99 11141/2063598 us, read p50/p99 283/21758 us
+  snapshot opens that waited for the window 3 (reader wait 0.0 ms in all)
+  reads that waited for the window instead of opening snapshots 0
+  write p50/p95/p99/max 11141/763363/2063598/2581580 us, read p50/p95/p99/max 283/12976/21758/122080 us
+== cwal: E2-cwal-3.out
+  checkpoint runs 0, reached the WAL end on every member 0 (0%)
+  final third (6 reports): wal_mb 8.0..17.0, rss_mb 112.9..117.4, fds 368.0..368.0; peak wal_mb 17.0
+  windows that asked readers to wait 0, automatic checkpoints 1110
+  snapshot reads 149816 of 480020 reads, write p50/p99 11403/2030043 us, read p50/p99 291/22282 us
+  snapshot opens that waited for the window 0 (reader wait 0.0 ms in all)
+  reads that waited for the window instead of opening snapshots 0
+  write p50/p95/p99/max 11403/830472/2030043/2711855 us, read p50/p95/p99/max 291/12714/22282/443662 us

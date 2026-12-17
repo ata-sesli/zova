@@ -1,0 +1,17 @@
+11:03:07 == E2 rep 1 mode plain start
+11:13:49 == E2 rep 1 mode plain rc=0 wcheck ok docs=9079 objects=9083 vectors=9079 nodes=9079 edg peak_wal_mb=21.2
+11:13:49 == E2 rep 1 mode cwal start
+11:24:20 == E2 rep 1 mode cwal rc=0 wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg peak_wal_mb=18.7
+11:24:20 == E2 rep 2 mode cwal start
+11:34:52 == E2 rep 2 mode cwal rc=0 wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg peak_wal_mb=19.2
+11:34:52 == E2 rep 2 mode plain start
+11:45:23 == E2 rep 2 mode plain rc=0 wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg peak_wal_mb=20.7
+11:45:23 == E2 rep 3 mode plain start
+11:55:54 == E2 rep 3 mode plain rc=0 wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg peak_wal_mb=21.1
+11:55:54 == E2 rep 3 mode cwal start
+12:06:25 == E2 rep 3 mode cwal rc=0 wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg peak_wal_mb=18.9
+12:06:25 == traced runs (60 s, not timed)
+12:07:28 == traced plain wcheck ok docs=2689 objects=2693 vectors=2689 nodes=2689 edg
+12:08:32 == traced cwal wcheck ok docs=2667 objects=2671 vectors=2667 nodes=2667 edg
+12:08:32 E2 DONE
+E2 driver rc=0

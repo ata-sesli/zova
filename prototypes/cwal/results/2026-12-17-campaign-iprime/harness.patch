@@ -1,0 +1,149 @@
+From c1c406f449b111388b6152da4193943cdb7af4ce Mon Sep 17 00:00:00 2001
+From: professional-tester
+ <250027118+professional-tester@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:04:52 +0300
+Subject: [PATCH] =?UTF-8?q?bench(cwal):=20per-read=20window=20waits=20and?=
+ =?UTF-8?q?=20histograms=20for=20the=20I=E2=80=B2=20paper=20campaign?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Harness-only patch on fb2f072 for the 2026-12-17 campaign: each reader
+records its window wait per transaction, the monitor samples each member's
+WAL size and checkpoint sequence every 100 ms, and the run ends with wait,
+steady, walrestarts and hist lines. No change under src/.
+
+Co-authored-by: Ata Sesli <atasesli@protonmail.com>
+---
+ prototypes/cwal/src/workload.zig | 64 ++++++++++++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/prototypes/cwal/src/workload.zig b/prototypes/cwal/src/workload.zig
+index 0e3b2bc..08daaef 100644
+--- a/prototypes/cwal/src/workload.zig
++++ b/prototypes/cwal/src/workload.zig
+@@ -241,6 +241,26 @@ const Hist = struct {
+     }
+ };
+ 
++/// Campaign harness: `h` without its zero bucket (reads that did not wait).
++fn nonzero(h: Hist) Hist {
++    var d = h;
++    d.n -= d.counts[0];
++    d.counts[0] = 0;
++    return d;
++}
++
++/// Campaign harness: a histogram's non-empty buckets as value_ns:count.
++fn printHist(comptime kind: []const u8, tag: anytype, h: *const Hist) void {
++    out("hist mode={s} scenario={s} kind=" ++ kind ++ " n={d} sum_ns={d} max_ns={d} buckets=", tag ++ .{ h.n, h.sum, h.max });
++    var first = true;
++    for (h.counts, 0..) |cnt, i| {
++        if (cnt == 0) continue;
++        out("{s}{d}:{d}", .{ if (first) "" else ",", Hist.value(i), cnt });
++        first = false;
++    }
++    out("\n", .{});
++}
++
+ fn us(ns: u64) f64 {
+     return @as(f64, @floatFromInt(ns)) / 1000.0;
+ }
+@@ -908,6 +928,8 @@ const ReaderJob = struct {
+     snapshot_waits: u64 = 0,
+     admission_waits: u64 = 0,
+     window_wait_ns: u64 = 0,
++    /// Campaign harness: each read's publication-window wait (0 when none).
++    wait: Hist = .{},
+ };
+ 
+ /// The integrated module built with test hooks has `read_trace`.
+@@ -1045,8 +1067,10 @@ fn readerThread(job: *ReaderJob) void {
+         }
+         const begin = if (period != 0) due else cwal.monotonicNs();
+         const kind = r.pick();
++        const ww0 = conn.stats.window_wait_ns;
+         job.retries += r.transaction(kind);
+         const end = cwal.monotonicNs();
++        job.wait.add(conn.stats.window_wait_ns - ww0);
+         job.hists[@backingInt(kind)].add(end - begin);
+         job.all.add(end - begin);
+         _ = job.ops.fetchAdd(1, .monotonic);
+@@ -1191,6 +1215,13 @@ pub fn run(dir: []const u8, cfg: Config) void {
+     var warm_r: Hist = .{};
+     var warm_aw: u64 = 0;
+     var warm_sw: u64 = 0;
++    var warm_wait: Hist = .{};
++    // Campaign harness: WAL restarts per member, seen as a change of the
++    // WAL header's checkpoint sequence number between 100 ms samples (two
++    // restarts inside one sample count once).
++    var seq_prev: [files.len]u32 = undefined;
++    var seq_changes: [files.len]u64 = @splat(0);
++    for (files, &seq_prev) |f, *sp| sp.* = walCheckpointSeq(dir, f);
+     var prev_w: Hist = .{};
+     var prev_r: Hist = .{};
+     var prev_wops: u64 = 0;
+@@ -1206,6 +1237,11 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         peak_wal = @max(peak_wal, wal_now);
+         wal_sample_sum += wal_now;
+         wal_samples += 1;
++        for (files, &seq_prev, &seq_changes) |f, *sp, *sc| {
++            const seq = walCheckpointSeq(dir, f);
++            if (seq != sp.*) sc.* += 1;
++            sp.* = seq;
++        }
+         const now = cwal.monotonicNs();
+         if (!warm_taken and now >= shared.start_ns + warm_ns) {
+             warm_taken = true;
+@@ -1213,6 +1249,8 @@ pub fn run(dir: []const u8, cfg: Config) void {
+             for (rjobs) |*j| {
+                 const s = j.all.snapshot();
+                 warm_r.merge(&s);
++                const ws = j.wait.snapshot();
++                warm_wait.merge(&ws);
+             }
+             if (comptime experiments) {
+                 warm_aw = @atomicLoad(u64, &cwal.experiment.admission_waits, .monotonic);
+@@ -1242,6 +1280,13 @@ pub fn run(dir: []const u8, cfg: Config) void {
+                 mb(rssBytes()),                                       openFds(),                                        mb(walBytes(dir)),         mb(dbBytes(dir)),
+                 @atomicLoad(u64, &wjob.ckpt_runs, .monotonic),        wjob.ckpt_complete.load(.monotonic),              cwal.fault.syncs - syncs0,
+             });
++            {
++                var kb: [files.len]u64 = undefined;
++                for (files, &kb) |f, *k| k.* = fileSize(dir, f, "-wal") / 1024;
++                out("walm t_s={d:.0} m0_kb={d} m1_kb={d} m2_kb={d} m3_kb={d} m4_kb={d} m0_seq={d} m1_seq={d} m2_seq={d} m3_seq={d} m4_seq={d}\n", .{
++                    @as(f64, @floatFromInt(now - shared.start_ns)) / 1e9, kb[0], kb[1], kb[2], kb[3], kb[4], seq_prev[0], seq_prev[1], seq_prev[2], seq_prev[3], seq_prev[4],
++                });
++            }
+             prev_w = w;
+             prev_r = r;
+             prev_wops = wops;
+@@ -1337,6 +1382,25 @@ pub fn run(dir: []const u8, cfg: Config) void {
+         }
+         out("long mode={s} long_readers={d} hold_ms={d} gap_ms={d} holds={d} retries={d} held_s={d:.1}\n", .{ @tagName(cfg.mode), cfg.long_readers, cfg.hold_ms, cfg.gap_ms, lh, lr, @as(f64, @floatFromInt(lns)) / 1e9 });
+     }
++    {
++        var wall_h: Hist = .{};
++        for (rjobs) |*j| wall_h.merge(&j.wait);
++        const waited = nonzero(wall_h);
++        const sw = if (warm_taken) nonzero(wall_h.minus(&warm_wait)) else Hist{};
++        out("wait mode={s} scenario={s} reads={d} waited={d} waited_p50_us={d:.0} waited_p99_us={d:.0} waited_max_us={d:.0} all_p99_us={d:.0} all_p999_us={d:.0} total_ms={d:.1} steady_waited={d} steady_waited_p50_us={d:.0} steady_waited_p99_us={d:.0} steady_waited_max_us={d:.0}\n", tag ++ .{
++            wall_h.n, waited.n, us(waited.pct(0.5)), us(waited.pct(0.99)), us(wall_h.max), us(wall_h.pct(0.99)), us(wall_h.pct(0.999)), @as(f64, @floatFromInt(wall_h.sum)) / 1e6,
++            sw.n,     us(sw.pct(0.5)), us(sw.pct(0.99)), us(sw.pct(1.0)),
++        });
++        if (warm_taken) {
++            const sr = rall.minus(&warm_r);
++            const swr = w.minus(&warm_w);
++            out("steady mode={s} scenario={s} reads={d} read_p50_us={d:.0} read_p99_us={d:.0} writes={d} write_p50_us={d:.0} write_p99_us={d:.0}\n", tag ++ .{ sr.n, us(sr.pct(0.5)), us(sr.pct(0.99)), swr.n, us(swr.pct(0.5)), us(swr.pct(0.99)) });
++        }
++        out("walrestarts mode={s} scenario={s} m0={d} m1={d} m2={d} m3={d} m4={d}\n", tag ++ .{ seq_changes[0], seq_changes[1], seq_changes[2], seq_changes[3], seq_changes[4] });
++        printHist("read_latency", tag, &rall);
++        printHist("write_latency", tag, w);
++        printHist("read_window_wait", tag, &wall_h);
++    }
+     out("tail mode={s} scenario={s} write_p999_us={d:.0} read_p999_us={d:.0} mean_wal_mb={d:.1}\n", tag ++ .{ us(w.pct(0.999)), us(rall.pct(0.999)), mb(if (wal_samples != 0) wal_sample_sum / wal_samples else 0) });
+     if (warm_taken) {
+         const sw = w.minus(&warm_w);
+-- 
+2.56.0
+

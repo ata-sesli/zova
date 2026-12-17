@@ -1,0 +1,24 @@
+2a70d8c is an ancestor of 8825083: yes (2a70d8c fix(cwal): sync CWAL sets with F_FULLFSYNC on Apple platforms)
+28afbcb is an ancestor of 8825083: yes (28afbcb fix(cwal): enable CWAL with F_FULLFSYNC on Apple platforms)
+merge-base 2a70d8c 8825083 = 2a70d8c
+merge-base 28afbcb 8825083 = 28afbcb
+
+fb2f072:src/cwal/cwal.zig, F_FULLFSYNC users:
+46:/// only F_FULLFSYNC does both. The protocol depends on the order in which
+48:const full_fsync = @import("builtin").os.tag.isDarwin();
+50:/// Sync `fd` to stable storage. On Darwin this is F_FULLFSYNC, with fsync
+52:/// own full_fsync does).
+53:fn syncDurably(fd: c_int) c_int {
+54:    if (full_fsync and sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
+544:    if (syncDurably(fd) != 0) return error.Io;
+1966:                (full_fsync and (isName(a1, "fullfsync") or isName(a1, "checkpoint_fullfsync")))),
+2038:            // member become F_FULLFSYNC.
+2039:            if (full_fsync) try conn.exec("pragma fullfsync=1; pragma checkpoint_fullfsync=1");
+537:fn truncateDurably(fd: c_int, path: [:0]const u8, size: i64, comptime tag: []const u8) Error!void {
+1919:                try conn.discardUnpublished();
+2504:                try truncateDurably(fds[i], wal, keep[i], "recover");
+2590:    fn discardUnpublished(conn: *Conn) Error!void {
+2603:    fn discardFailedCommit(conn: *Conn) void {
+2628:            try conn.truncateUnpublished(m, tag);
+2633:    fn truncateUnpublished(conn: *Conn, m: usize, comptime tag: []const u8) Error!void {
+2655:        try truncateDurably(fd, wal, keep, tag);

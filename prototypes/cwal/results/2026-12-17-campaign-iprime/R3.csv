@@ -1,0 +1,7 @@
+build,section,files,mode,kind,events,torn_states,runs,failures,rollbacks
+"R3-8addff7","protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)","","Debug","cases","","","72","0",""
+"R3-8addff7","protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)","","ReleaseSafe","cases","","","72","0",""
+"R3-8addff7","protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)","","ReleaseFast","cases","","","72","0",""
+"R3-8addff7-no-authorizer","protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)","","Debug","cases","","","72","21",""
+"R3-8addff7-no-authorizer","protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)","","ReleaseSafe","cases","","","72","21",""
+"R3-8addff7-no-authorizer","protocol enforcement: bypass statements, ordinary SQLite connections, journal modes, lost metadata (3 files)","","ReleaseFast","cases","","","72","21",""

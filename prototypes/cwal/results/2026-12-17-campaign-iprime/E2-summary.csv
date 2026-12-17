@@ -1,0 +1,57 @@
+item,metric,plain_min,plain_median,plain_max,cwal_min,cwal_median,cwal_max,cwal_vs_plain_flag
+E2,target_write_ops_s,30,30,30,30,30,30,
+E2,write_ops_s,29.96,30,30,30,30,30,
+E2,writer_ops,1.798e+04,1.8e+04,1.8e+04,1.8e+04,1.8e+04,1.8e+04,
+E2,writer_ops_offered,1.8e+04,1.8e+04,1.8e+04,1.8e+04,1.8e+04,1.8e+04,
+E2,reader_ops_min,3e+04,3e+04,3e+04,3e+04,3e+04,3e+04,
+E2,reader_ops_offered_per_reader,3e+04,3e+04,3e+04,3e+04,3e+04,3e+04,
+E2,read_ops_s,799.8,799.9,799.9,799.9,799.9,799.9,
+E2,write_p50_us,1.009e+04,1.009e+04,1.036e+04,1.114e+04,1.14e+04,1.166e+04,differs by +1310 (range 524)
+E2,write_p99_us,1.896e+06,1.896e+06,2.064e+06,2.03e+06,2.064e+06,2.315e+06,
+E2,write_max_us,2.645e+06,2.653e+06,3.195e+06,2.582e+06,2.712e+06,3.249e+06,
+E2,read_p50_us,299,299,307,283,291,291,
+E2,read_p99_us,2.228e+04,2.281e+04,2.281e+04,2.176e+04,2.228e+04,2.228e+04,
+E2,read_max_us,1.087e+05,1.096e+05,1.277e+05,1.221e+05,4.437e+05,4.843e+05,
+E2,last3_write_p50_us,9306,9568,9568,1.009e+04,1.036e+04,1.166e+04,
+E2,last3_write_p99_us,2.097e+06,2.315e+06,2.382e+06,2.097e+06,2.181e+06,2.382e+06,
+E2,last3_write_max_us,2.645e+06,2.651e+06,3.188e+06,2.582e+06,2.712e+06,2.852e+06,
+E2,last3_read_p50_us,266,266,283,260,266,266,
+E2,last3_read_p99_us,2.333e+04,2.438e+04,2.543e+04,2.281e+04,2.281e+04,2.333e+04,
+E2,last3_read_max_us,7.655e+04,8.913e+04,8.913e+04,4.981e+04,5.924e+04,6.554e+04,differs by -2.988e+04 (range 1.573e+04)
+E2,read_retries,0,0,0,0,0,0,
+E2,write_retries,0,0,0,0,0,0,
+E2,snapshot_reads,0,0,0,1.496e+05,1.498e+05,1.513e+05,differs by +1.498e+05 (range 1710)
+E2,snapshot_waits,0,0,0,0,1,3,
+E2,admission_waits,0,0,0,0,0,0,
+E2,restart_windows,0,0,0,0,0,0,
+E2,auto_checkpoints,0,0,0,1045,1063,1110,differs by +1063 (range 65)
+E2,reads,4.8e+05,4.8e+05,4.8e+05,4.8e+05,4.8e+05,4.8e+05,
+E2,window_waited_reads,0,0,0,0,1,3,
+E2,window_wait_p50_us,0,0,0,0,0,0,
+E2,window_wait_p99_us,0,0,0,0,0,0,
+E2,window_wait_max_us,0,0,0,0,0,0,
+E2,window_wait_total_ms,0,0,0,0,0,0,
+E2,last3_window_waited_reads,0,0,0,0,0,1,
+E2,last3_window_wait_p99_us,0,0,0,0,0,0,
+E2,last3_window_wait_max_us,0,0,0,0,0,0,
+E2,cpu_s,816,821,825.8,797.3,799.6,802.4,differs by -21.47 (range 9.81)
+E2,writer_cpu_s,56.79,57.3,57.44,57.99,58.06,58.53,differs by +0.76 (range 0.65)
+E2,reader_cpu_s,757.2,761.8,766.4,735.9,738.7,741.6,differs by -23.05 (range 9.2)
+E2,peak_rss_mb,134.2,140.2,146.5,137,138.3,147,
+E2,peak_fds,178,178,178,368,368,368,differs by +190 (range 0)
+E2,wchar_mb,2441,2444,2444,2673,2674,2675,differs by +230 (range 3.6)
+E2,proc_write_bytes_mb,6726,6740,6758,6924,6928,6947,differs by +187.5 (range 32)
+E2,harness_fsyncs,5.708e+04,5.715e+04,5.716e+04,5.76e+04,5.76e+04,5.766e+04,differs by +449 (range 77)
+E2,harness_fsyncs_per_write_op,3.17,3.17,3.18,3.2,3.2,3.2,differs by +0.03 (range 0.01)
+E2,disk_written_mb,,,,,,,
+E2,disk_writes,,,,,,,
+E2,disk_flushes,,,,,,,
+E2,peak_wal_mb,20.7,21.1,21.2,18.7,18.9,19.2,differs by -2.2 (range 0.5)
+E2,last_interval_wal_mb,20.7,20.8,21,14.5,14.8,15.8,differs by -6 (range 1.3)
+E2,last3_wal_mb_mean,20.7,20.7,20.7,12.9,13,13,differs by -7.7 (range 0.1)
+E2,last3_wal_mb_max,20.7,20.8,21,17,17.5,17.6,differs by -3.3 (range 0.6)
+E2,last3_rss_mb_mean,114.9,115,117.3,111.5,114.5,114.8,
+E2,last3_fds_max,178,178,178,368,368,368,differs by +190 (range 0)
+E2,ckpt_runs,0,0,0,0,0,0,
+E2,ckpt_complete,0,0,0,0,0,0,
+E2,check,wcheck ok docs=9079 objects=9083 vectors=9079 nodes=9079 edg; wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg,wcheck ok docs=9079 objects=9083 vectors=9079 nodes=9079 edg; wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg,wcheck ok docs=9079 objects=9083 vectors=9079 nodes=9079 edg; wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg,wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg,wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg,wcheck ok docs=9089 objects=9093 vectors=9089 nodes=9089 edg,

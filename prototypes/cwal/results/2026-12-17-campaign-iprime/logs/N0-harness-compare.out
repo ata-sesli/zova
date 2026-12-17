@@ -1,0 +1,9 @@
+functions: A=1828 B=1829 common=1828
+only in A (0): []
+only in B (1): ['workload.walCheckpointSeq']
+different bodies (5):
+  Thread.PosixThreadImpl.spawn.Instance.entryFn: 6745 vs 6594 instructions in 10 vs 10 instances
+  isDate: 1539 vs 1539 instructions in 1 vs 1 instances
+  sqlite3FkOldmask: 367 vs 367 instructions in 1 vs 1 instances
+  workload.out: 2874 vs 3118 instructions in 29 vs 30 instances
+  workload.run: 21811 vs 28578 instructions in 1 vs 1 instances

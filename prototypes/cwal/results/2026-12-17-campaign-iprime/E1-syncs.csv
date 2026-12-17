@@ -1,0 +1,14 @@
+item,mode,syscall,file,count,writer_ops,per_writer_op
+E1,cwal,fsync,directory,5,439.0,0.011
+E1,cwal,fsync,member,22,439.0,0.050
+E1,cwal,fsync,member-wal,1414,439.0,3.221
+E1,cwal,all,all,1441,439.0,3.282
+E1,journal,fsync,directory,2002,412.0,4.859
+E1,journal,fsync,member,1268,412.0,3.078
+E1,journal,fsync,member-journal,2536,412.0,6.155
+E1,journal,fsync,super-journal,367,412.0,0.891
+E1,journal,all,all,6173,412.0,14.983
+E1,plain,fsync,directory,5,439.0,0.011
+E1,plain,fsync,member,21,439.0,0.048
+E1,plain,fsync,member-wal,1401,439.0,3.191
+E1,plain,all,all,1427,439.0,3.251

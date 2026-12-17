@@ -1,0 +1,55 @@
+== process crash at every writer event
+  [plain crash] 1/1340 (0s)
+  [plain crash] 962/1340 (5s)
+  [plain crash] 1340/1340 (7s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash] 1/1678 (0s)
+  [cwal crash] 646/1678 (5s)
+  [cwal crash] 1256/1678 (10s)
+  [cwal crash] 1678/1678 (14s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== power loss at every writer event, 1 seeds (unsynced writes dropped or torn)
+  [plain crash powerloss] 1/1340 (0s)
+  [plain crash powerloss] 937/1340 (5s)
+  [plain crash powerloss] 1340/1340 (7s)
+plain: events=1340 runs=1340 failures=135 recoveries={'none': 1205, '-': 135}
+      135  FAIL torn pairs main=# store=#
+  [cwal crash powerloss] 1/1678 (0s)
+  [cwal crash powerloss] 656/1678 (5s)
+  [cwal crash powerloss] 1256/1678 (10s)
+  [cwal crash powerloss] 1678/1678 (14s)
+cwal: events=1678 runs=1678 failures=0 recoveries={'none': 1527, 'rollback': 151}
+== power loss during recovery
+  [recovery crash] 1/4320 (0s)
+  [recovery crash] 724/4320 (5s)
+  [recovery crash] 1448/4320 (10s)
+  [recovery crash] 2169/4320 (15s)
+  [recovery crash] 2898/4320 (20s)
+  [recovery crash] 3621/4320 (25s)
+  [recovery crash] 4320/4320 (30s)
+cwal: torn states=20 runs=4320 failures=0
+== N files: process crash at every commit-boundary event (write-wal,sync,shm-barrier,commit-hook,gate-acquire,phase-two)
+  [nwriter 16 files plain crash] 1/300 (0s)
+  [nwriter 16 files plain crash] 129/300 (5s)
+  [nwriter 16 files plain crash] 252/300 (10s)
+  [nwriter 16 files plain crash] 300/300 (12s)
+16 files plain: events=874 runs=300 crashed=300 failures=129 recoveries={'none': 171, '-': 129}
+      129  FAIL torn transactions=#
+  [nwriter 16 files cwal crash] 1/300 (0s)
+  [nwriter 16 files cwal crash] 130/300 (5s)
+  [nwriter 16 files cwal crash] 252/300 (10s)
+  [nwriter 16 files cwal crash] 300/300 (12s)
+16 files cwal: events=1355 runs=300 crashed=300 failures=0 recoveries={'none': 192, 'rollback': 108}
+Traceback (most recent call last):
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/iprime-ref/prototypes/cwal/torture.py", line 2633, in <module>
+    main()
+    ~~~~^^
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/iprime-ref/prototypes/cwal/torture.py", line 2305, in main
+    total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, cap=a.ncap)
+                                                     ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/atawirtz/workspace/zova-17d60d492ccfd32a/iprime-ref/prototypes/cwal/torture.py", line 488, in n_crash_matrix
+    cases = [(t, seed) for seed in powerloss_seeds for t in range(1, total + 1)]
+                                                                     ~~~~~~^~~
+TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'
+# rc=1 elapsed_s=97

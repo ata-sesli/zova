@@ -1,0 +1,41 @@
+10:42:12 seed wal: wseed journal=wal docs=2000 object_kib=16 big=4 big_mib=16 payload_mb=100.5 files_mb=104.9
+10:42:15 seed delete: wseed journal=delete docs=2000 object_kib=16 big=4 big_mib=16 payload_mb=100.5 files_mb=104.9
+10:42:24 E1-calib-plain-1: rc=0 write_ops_s=57.13 write_p99_us=87032 read_p99_us=140509 disk_mb=163.8 check=wcheck ok docs=2115 objects=2119 vectors
+10:42:33 E1-calib-journal-1: rc=0 write_ops_s=14.23 write_p99_us=164025 read_p99_us=2382365 disk_mb=121.2 check=wcheck ok docs=2021 objects=2025 vectors
+10:42:42 E1-calib-cwal-1: rc=0 write_ops_s=49.64 write_p99_us=74449 read_p99_us=97518 disk_mb=147.4 check=wcheck ok docs=2102 objects=2106 vectors
+10:42:51 E1-calib-journal-2: rc=0 write_ops_s=14.77 write_p99_us=130554 read_p99_us=2516582 disk_mb=126.5 check=wcheck ok docs=2024 objects=2028 vectors
+10:43:01 E1-calib-cwal-2: rc=0 write_ops_s=57.97 write_p99_us=89129 read_p99_us=95420 disk_mb=172.7 check=wcheck ok docs=2117 objects=2121 vectors
+10:43:10 E1-calib-plain-2: rc=0 write_ops_s=51.29 write_p99_us=133169 read_p99_us=89129 disk_mb=165.3 check=wcheck ok docs=2105 objects=2109 vectors
+10:43:19 E1-calib-cwal-3: rc=0 write_ops_s=51.79 write_p99_us=82838 read_p99_us=257950 disk_mb=184.5 check=wcheck ok docs=2106 objects=2110 vectors
+10:43:28 E1-calib-plain-3: rc=0 write_ops_s=53.61 write_p99_us=99615 read_p99_us=76546 disk_mb=154.8 check=wcheck ok docs=2108 objects=2112 vectors
+10:43:37 E1-calib-journal-3: rc=0 write_ops_s=14.62 write_p99_us=190841 read_p99_us=2382365 disk_mb=120.2 check=wcheck ok docs=2023 objects=2027 vectors
+10:43:37 calibrate plain: runs [57.13, 51.29, 53.61] median 53.61
+10:43:37 calibrate journal: runs [14.23, 14.77, 14.62] median 14.62
+10:43:37 calibrate cwal: runs [49.64, 57.97, 51.79] median 51.79
+10:43:37 rate = 0.5 x median max of slowest mode (journal) = 7.31
+10:43:37 == rep 1/5 order plain,journal,cwal rate 7.31
+10:44:41 E1-plain-1: rc=0 write_ops_s=7.30 write_p99_us=1593836 read_p99_us=1124073 disk_mb=245.8 check=wcheck ok docs=2175 objects=2179 vectors
+10:45:46 E1-journal-1: rc=0 write_ops_s=7.30 write_p99_us=281018 read_p99_us=981467 disk_mb=780.0 check=wcheck ok docs=2175 objects=2179 vectors
+10:46:50 E1-cwal-1: rc=0 write_ops_s=7.30 write_p99_us=1593836 read_p99_us=1191182 disk_mb=255.1 check=wcheck ok docs=2175 objects=2179 vectors
+10:46:50 == rep 2/5 order journal,cwal,plain rate 7.31
+10:47:55 E1-journal-2: rc=0 write_ops_s=7.30 write_p99_us=1828717 read_p99_us=2248147 disk_mb=795.8 check=wcheck ok docs=2175 objects=2179 vectors
+10:48:59 E1-cwal-2: rc=0 write_ops_s=7.30 write_p99_us=1593836 read_p99_us=1191182 disk_mb=258.2 check=wcheck ok docs=2175 objects=2179 vectors
+10:50:04 E1-plain-2: rc=0 write_ops_s=7.30 write_p99_us=1593836 read_p99_us=1191182 disk_mb=248.7 check=wcheck ok docs=2175 objects=2179 vectors
+10:50:04 == rep 3/5 order cwal,plain,journal rate 7.31
+10:51:08 E1-cwal-3: rc=0 write_ops_s=7.30 write_p99_us=1627390 read_p99_us=1191182 disk_mb=259.2 check=wcheck ok docs=2175 objects=2179 vectors
+10:52:12 E1-plain-3: rc=0 write_ops_s=7.30 write_p99_us=1593836 read_p99_us=1191182 disk_mb=252.9 check=wcheck ok docs=2175 objects=2179 vectors
+10:53:17 E1-journal-3: rc=0 write_ops_s=7.30 write_p99_us=1996489 read_p99_us=3187671 disk_mb=785.7 check=wcheck ok docs=2175 objects=2179 vectors
+10:53:17 == rep 4/5 order plain,journal,cwal rate 7.31
+10:54:21 E1-plain-4: rc=0 write_ops_s=7.30 write_p99_us=148898 read_p99_us=15335 disk_mb=240.1 check=wcheck ok docs=2175 objects=2179 vectors
+10:55:25 E1-journal-4: rc=0 write_ops_s=7.30 write_p99_us=1929380 read_p99_us=2785018 disk_mb=791.5 check=wcheck ok docs=2175 objects=2179 vectors
+10:56:30 E1-cwal-4: rc=0 write_ops_s=7.30 write_p99_us=136315 read_p99_us=161481 disk_mb=251.7 check=wcheck ok docs=2175 objects=2179 vectors
+10:56:30 == rep 5/5 order journal,cwal,plain rate 7.31
+10:57:34 E1-journal-5: rc=0 write_ops_s=7.30 write_p99_us=281018 read_p99_us=465568 disk_mb=785.0 check=wcheck ok docs=2175 objects=2179 vectors
+10:58:38 E1-cwal-5: rc=0 write_ops_s=7.30 write_p99_us=140509 read_p99_us=15335 disk_mb=249.2 check=wcheck ok docs=2175 objects=2179 vectors
+10:59:43 E1-plain-5: rc=0 write_ops_s=7.30 write_p99_us=101712 read_p99_us=15073 disk_mb=242.0 check=wcheck ok docs=2175 objects=2179 vectors
+10:59:43 == traced runs (not timed)
+11:00:47 E1-plain-strace: rc=0 write_ops_s=7.30 write_p99_us=216007 read_p99_us=78643 disk_mb=241.0 check=wcheck ok docs=2175 objects=2179 vectors
+11:01:52 E1-journal-strace: rc=0 write_ops_s=6.84 write_p99_us=4194304 read_p99_us=35970351 disk_mb=729.8 check=wcheck ok docs=2163 objects=2167 vectors
+11:02:56 E1-cwal-strace: rc=0 write_ops_s=7.30 write_p99_us=120586 read_p99_us=51905 disk_mb=246.7 check=wcheck ok docs=2175 objects=2179 vectors
+11:02:56 E1 DONE
+E1 driver rc=0

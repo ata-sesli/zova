@@ -1,0 +1,15 @@
+== nohooks-ReleaseFast
+functions: A=1828 B=1828 common=1828
+only in A (0): []
+only in B (0): []
+different bodies (0):
+== hooks-ReleaseSafe
+functions: A=2309 B=2309 common=2309
+only in A (0): []
+only in B (0): []
+different bodies (0):
+== hooks-ReleaseFast
+functions: A=2170 B=2170 common=2170
+only in A (0): []
+only in B (0): []
+different bodies (0):

@@ -1,0 +1,25 @@
+item: R3
+date: 2026-12-17T13:18:17+03:00
+kernel: Linux 7.2.15-300.fc45.x86_64 x86_64
+cpu:  Intel(R) Core(TM) i7-6700HQ CPU @ 2.60GHz (8 CPUs)
+governor: powersave driver=intel_pstate epp=balance_performance
+memory: 11.5579 GiB available=9.85507 GiB
+filesystem: tmpfs tmpfs rw,nosuid,nodev,seclabel,nr_inodes=1048576,inode64,usrquota
+hdparm: not installed
+zig: 0.17.0
+python: Python 3.15.0
+eatmydata in environment: none
+loadavg: 1.30 5.09 6.98 1/672 229866
+k3s: inactive
+binary: 15ea1f7cd0c892c63ab5829e83a227cd54c1d5060fe92a041d27a94cb8f7a0e7  /home/atawirtz/workspace/zova-17d60d492ccfd32a/iprime-r3/prototypes/cwal/zig-out-integrated-hooks-Debug/bin/cwal
+binary: c1222250b0fade81f171b53db7f279d9a31db497dbe5e1665897ab17eb4afa35  /home/atawirtz/workspace/zova-17d60d492ccfd32a/iprime-r3/prototypes/cwal/zig-out-integrated-hooks-ReleaseSafe/bin/cwal
+binary: 7917a91765b72747bd460ac117dfdaa388f69cdf03a59183ff94645a23790055  /home/atawirtz/workspace/zova-17d60d492ccfd32a/iprime-r3/prototypes/cwal/zig-out-integrated-hooks-ReleaseFast/bin/cwal
+top processes by CPU:
+      PID %CPU %MEM COMMAND
+     1076  0.6  1.0 warp-svc
+     5093  0.4  0.5 metrics-server
+     5715  0.4  0.9 warp-svc
+    68885  0.3  1.9 2.1.347-9e92439
+     4848  0.3  0.1 containerd-shim
+     4866  0.3  0.1 containerd-shim
+     1278  0.3  0.2 NetworkManager

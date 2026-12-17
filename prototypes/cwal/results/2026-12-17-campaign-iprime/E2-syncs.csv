@@ -1,0 +1,9 @@
+item,mode,syscall,file,count,writer_ops,per_writer_op
+E2,cwal,fsync,directory,5,1721.0,0.003
+E2,cwal,fsync,member,21,1721.0,0.012
+E2,cwal,fsync,member-wal,8071,1721.0,4.690
+E2,cwal,all,all,8097,1721.0,4.705
+E2,plain,fsync,directory,5,1776.0,0.003
+E2,plain,fsync,member,11,1776.0,0.006
+E2,plain,fsync,member-wal,7519,1776.0,4.234
+E2,plain,all,all,7535,1776.0,4.243
