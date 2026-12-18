@@ -96,6 +96,45 @@ pub fn runWithOptions(
         return ExitCode.usage;
     }
 
+    // How each command opens a database (#299). Read-only commands run beside
+    // the application's writers. Under the multi-writer commit protocol
+    // (D17-D20) read-write commands run beside them too: they get `Busy`, and
+    // print the busy message (`writerBusyFormat`), only when something blocks
+    // them: no free writer slot, the membership gate held, or a conflicting
+    // write lock or transaction.
+    //
+    //   info, stats, objects, object, chunks, chunk,     read-only
+    //     vectors, vector-collection, graphs, graph,
+    //     graph-node, graph-neighbors, graph-walk, tables
+    //   check, doctor                                    read-only (SQLite skips CHECK
+    //                                                      constraints there, so `check`
+    //                                                      does not verify them)
+    //   format                                           raw probe, no SQLite open
+    //   backup                                           source read-only, destination new
+    //   compact                                          source read-write (compactTo needs a
+    //                                                      writer for VACUUM INTO and the
+    //                                                      vacuum gate), destination new
+    //   salvage                                          source read-only; a refused CWAL set
+    //                                                      through its salvage open
+    //   restore                                          destination new (an existing one is
+    //                                                      DestinationExists)
+    //   migrate                                          source read-only, destination new
+    //   reclaim                                          read-write
+    //   split; object-store, vector-store, graph-store   read-write (live, #295)
+    //     bind and unbind
+    //   object-store, vector-store, graph-store info     read-only
+    //   object-store, vector-store, graph-store create   a new store file
+    //   extension list, info, check                      read-only
+    //   extension drop, install, upgrade, rebuild        read-write
+    //   extension trust, untrust, trusted, scaffold,     no database
+    //     build, pack, verify
+    //   replication status, token                        read-only
+    //   replication enable, disable, set, remint,        read-write
+    //     export, ack, forget
+    //   replication produce                              the producer's own handle
+    //   replication standby create, status, promote      the standby, not the primary
+    //   tracking status, index status                    read-only
+    //   index build, resume, cancel                      read-write
     const command = parsed_args[1];
     if (std.mem.eql(u8, command, "--version")) {
         if (parsed_args.len != 2) return usageError(stderr, "unexpected argument after --version");

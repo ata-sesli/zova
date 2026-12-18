@@ -25,15 +25,19 @@ pub const ParsedGlobalArgs = struct {
     }
 };
 
+/// `store` is the `--store` name (#299), or null when none was given: the
+/// command then reads the store `default`.
 pub const BoundedCommandArgs = struct {
     format: OutputFormat,
     limit: usize,
     path: []const u8,
     id: ?[]const u8,
+    store: ?[]const u8 = null,
 };
 
 pub const GraphNodeCommandArgs = struct {
     format: OutputFormat,
+    store: ?[]const u8 = null,
     path: []const u8,
     graph_name: []const u8,
     node_id: []const u8,
@@ -41,6 +45,7 @@ pub const GraphNodeCommandArgs = struct {
 
 pub const GraphNeighborsCommandArgs = struct {
     format: OutputFormat,
+    store: ?[]const u8 = null,
     limit: usize,
     path: []const u8,
     graph_name: []const u8,
@@ -51,6 +56,7 @@ pub const GraphNeighborsCommandArgs = struct {
 
 pub const GraphWalkCommandArgs = struct {
     format: OutputFormat,
+    store: ?[]const u8 = null,
     limit: usize,
     max_depth: u32,
     path: []const u8,
@@ -86,6 +92,8 @@ pub const SplitCommandArgs = struct {
     role: SplitRole,
     main_path: []const u8,
     store_path: []const u8,
+    /// The `--name` of the new store (#299), `default` when none was given.
+    name: []const u8 = "default",
 };
 
 pub const ObjectStoreAction = enum {
@@ -117,6 +125,10 @@ pub const ObjectStoreCommandArgs = struct {
     action: ObjectStoreAction,
     main_path: ?[]const u8,
     store_path: ?[]const u8,
+    /// The `--name` of the store (#299), or null when none was given: bind
+    /// and unbind then act on the store `default`, and info lists every
+    /// store of the kind.
+    name: ?[]const u8 = null,
 };
 
 pub const ExtensionCommandArgs = struct {
@@ -138,6 +150,9 @@ pub const BoundedCommandParseError = error{
     MissingPath,
     MissingId,
     ExtraArgs,
+    DuplicateStoreName,
+    MissingStoreName,
+    InvalidStoreName,
 };
 
 pub const GraphCommandParseError = error{
@@ -156,6 +171,9 @@ pub const GraphCommandParseError = error{
     MissingGraph,
     MissingNode,
     ExtraArgs,
+    DuplicateStoreName,
+    MissingStoreName,
+    InvalidStoreName,
 };
 
 pub const SalvageCommandParseError = error{
@@ -179,6 +197,10 @@ pub const ObjectStoreCommandParseError = error{
     MissingMainPath,
     MissingStorePath,
     ExtraArgs,
+    DuplicateStoreName,
+    MissingStoreName,
+    InvalidStoreName,
+    NameNotAllowed,
 };
 
 pub const ExtensionCommandParseError = error{
@@ -208,6 +230,9 @@ pub const SplitCommandParseError = error{
     MissingStorePath,
     SamePath,
     ExtraArgs,
+    DuplicateStoreName,
+    MissingStoreName,
+    InvalidStoreName,
 };
 
 pub const ReplicationSummary = union(enum) {
@@ -251,6 +276,8 @@ pub const DatabaseSummary = struct {
     /// Temp sidecars of prepares that failed before they became durable
     /// (#410), removed by the next opener that has the set alone.
     prepared_retired: usize = 0,
+    /// Every bound store, in slot order (#299); `zova info` fills it.
+    stores: zova.StoreList = .{},
 
     /// One outstanding prepared transaction: its id, whether this
     /// installation prepared it, and the outcome recorded for it, if any
@@ -264,6 +291,7 @@ pub const DatabaseSummary = struct {
 
     pub fn deinit(self: *DatabaseSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.format_version);
+        self.stores.deinit(allocator);
     }
 };
 

@@ -16,6 +16,7 @@ const openDatabase = @import("common.zig").openDatabase;
 const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
+const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeJsonString = @import("render.zig").writeJsonString;
 
@@ -219,20 +220,20 @@ pub fn replicationCommand(
         .enable, .disable => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
-            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            var db = openDatabase(ctx, path) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, openErrorFormat);
             defer db.deinit();
             const result = if (parsed.action == .enable) db.enableReplication(parsed.options) else db.disableReplication();
-            result catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            result catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
             try writeToggleSuccess(stdout, parsed.format, command, parsed.path, db.replicationEnabled());
         },
         .set, .remint => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
-            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            var db = openDatabase(ctx, path) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, openErrorFormat);
             defer db.deinit();
             const result = if (parsed.action == .set) db.setReplicationOptions(parsed.options) else db.remintHistory();
-            result catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
-            const position = db.historyPosition() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            result catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
+            const position = db.historyPosition() catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
             try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
         },
         .status => {
@@ -265,19 +266,19 @@ pub fn replicationCommand(
         .@"export" => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
-            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            var db = openDatabase(ctx, path) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, openErrorFormat);
             defer db.deinit();
-            const position = db.exportBootstrap(parsed.bootstrap_dir, parsed.standby_name) catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            const position = db.exportBootstrap(parsed.bootstrap_dir, parsed.standby_name) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
             try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
         },
         .ack, .forget => {
             const path = try allocator.dupeSentinel(u8, parsed.path, 0);
             defer allocator.free(path);
-            var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+            var db = openDatabase(ctx, path) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, openErrorFormat);
             defer db.deinit();
             const name = parsed.standby_name.?;
             const result = if (parsed.action == .ack) db.acknowledge(name, parsed.received, parsed.applied) else db.forgetStandby(name);
-            result catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            result catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
             try writeToggleSuccess(stdout, parsed.format, command, parsed.path, null);
         },
         .standby_create => {

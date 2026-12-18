@@ -2178,7 +2178,14 @@ def macked(outs):
     keys = []
     for o in outs:
         if os.path.exists(o):
-            keys += re.findall(r"^ack (\S+)$", open(o).read(), re.M)
+            text = open(o).read()
+            keys += re.findall(r"^ack (\S+)$", text, re.M)
+            # prep-writer (#302): acknowledged prepares, and the replication
+            # state its last transition left when none began after it.
+            keys += ["prepared:" + k for k in re.findall(r"^prepared (\S+)$", text, re.M)]
+            repl = re.findall(r"^(repl-begin|repl [01])$", text, re.M)
+            if repl and repl[-1] != "repl-begin":
+                keys.append("repl:" + repl[-1][-1])
     return keys
 
 
@@ -2266,7 +2273,8 @@ def membership_powerloss(work, op, files, bound, seed, at):
     since each file's last sync dropped or kept by `seed`); then I1-I4."""
     d = os.path.join(work, f"mp-{op}-{files}-{seed}-{at}")
     mcreate(d, op, files, bound)
-    r = mrun([op, d, mtarget(op, files, bound)], env={"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed})
+    r = mrun([op, d, mtarget(op, files, bound)], env={"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed, "CWAL_PL_LOG": d + ".pl"})
+    pl_collect(d + ".pl")
     finished = r.returncode == 0
     err = mcheck(d, [])
     if err is None:
@@ -2331,6 +2339,117 @@ def membership_section(work, op, jobs, powerloss_seeds, plcap):
 
 
 
+# #302: (files, bound) of the sets the dirsync writer matrix uses, and its
+# commits per run.
+DSIZES = [(3, 2), (8, 7)]
+DCOUNT = 6
+# prep-writer: commits through prepares, an enable and a disable between them.
+DPCOUNT = 4
+
+
+def dirsync_writer(work, files, bound, seed, at):
+    """A writer on a new, closed set (main records its stores' absolute
+    paths, so a set cannot be copied), whose open creates every WAL again,
+    crashed at CWAL event `at` with power loss (directory syncs as
+    CWAL_PL_DIRSYNC says); then I1-I4 and every acknowledged commit."""
+    d = os.path.join(work, f"dw-{files}-{seed}-{at}")
+    mcreate(d, "bind", files, bound)
+    out = d + ".w0"
+    env = {"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed, "CWAL_PL_LOG": d + ".pl"}
+    with open(out, "w") as f:
+        subprocess.run([MBIN, "writer", d, "w0", str(seed), str(DCOUNT)], env=_env(env), stdout=f, stderr=subprocess.STDOUT, timeout=120)
+    pl_collect(d + ".pl")
+    acked = len(macked([out]))
+    err = mcheck(d, [out])
+    if err is None:
+        rmset(d)
+    return {"at": at, "seed": seed, "acked": acked, "err": err}
+
+
+def dirsync_prep(work, seed, at):
+    """prep-writer on a new set of main and 2 stores, crashed at CWAL event
+    `at` with power loss, then checked as `dirsync_writer`: every
+    acknowledged prepare still prepared or committed, the replication state
+    a finished transition left, I1-I4 and `zova check --deep`."""
+    d = os.path.join(work, f"dp-{seed}-{at}")
+    mcreate(d, "bind", 3, 2)
+    out = d + ".w0"
+    env = {"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed, "CWAL_PL_LOG": d + ".pl"}
+    with open(out, "w") as f:
+        subprocess.run([MBIN, "prep-writer", d, str(DPCOUNT)], env=_env(env), stdout=f, stderr=subprocess.STDOUT, timeout=120)
+    pl_collect(d + ".pl")
+    acked = len(macked([out]))
+    err = mcheck(d, [out])
+    if err is None:
+        rmset(d)
+    return {"at": at, "seed": seed, "acked": acked, "err": err}
+
+
+def dirsync_section(work, mode, jobs, seeds, cap, plcap):
+    """One CWAL_PL_DIRSYNC mode: the writer matrix on each DSIZES set, then
+    power loss at sampled events of a split. Returns whether it failed:
+    for `never` (the control) when nothing failed; otherwise on a failure,
+    or when no entry handed to the drive's cache was ever lost."""
+    control = mode == "never"
+    bad = False
+    for files, bound in DSIZES:
+        d0 = os.path.join(work, f"dfull-{files}")
+        mcreate(d0, "bind", files, bound)
+        r = mrun(["writer", d0, "w0", 1, DCOUNT])
+        rmset(d0)
+        m = re.search(r"events=(\d+)", r.stdout)
+        if r.returncode != 0 or not m:
+            raise RuntimeError(f"dirsync writer on {files} files: {r.stdout.strip()}")
+        n = int(m.group(1))
+        pts = [(seed, at) for seed in seeds for at in range(1, n + 1)]
+        if len(pts) > cap:
+            pts = sorted(random.Random(files).sample(pts, cap))
+        PL_TOTALS.clear()
+        rows = parallel(lambda it: dirsync_writer(work, files, bound, *it), pts, jobs, f"{mode} writer power loss ({files} files, {n} events)")
+        fails = [r for r in rows if r["err"]]
+        print(f"{mode}: writer {files} files power loss: events={n} runs={len(rows)} acked={sum(r['acked'] for r in rows)} failures={len(fails)} model={dict(PL_TOTALS)}", flush=True)
+        for r, cnt in Counter(reason(f["err"]) for f in fails).most_common(3):
+            print(f"    {cnt:5d}  {r}")
+        bad |= (not fails) if control else (bool(fails) or not PL_TOTALS["handed_lost"])
+    # Zova's own directory syncs: the prepares' sidecars, the replication
+    # state and the WAL renames. Under darwin-fallback they only hand their
+    # entries to the cache (APFS refusing F_FULLFSYNC on a directory).
+    d0 = os.path.join(work, "dpfull")
+    mcreate(d0, "bind", 3, 2)
+    r = mrun(["prep-writer", d0, DPCOUNT])
+    rmset(d0)
+    m = re.search(r"events=(\d+)", r.stdout)
+    if r.returncode != 0 or not m:
+        raise RuntimeError(f"dirsync prep-writer: {r.stdout.strip()}")
+    n = int(m.group(1))
+    pts = [(seed, at) for seed in seeds for at in range(1, n + 1)]
+    if len(pts) > cap:
+        pts = sorted(random.Random(302).sample(pts, cap))
+    PL_TOTALS.clear()
+    rows = parallel(lambda it: dirsync_prep(work, *it), pts, jobs, f"{mode} prep-writer power loss ({n} events)")
+    fails = [r for r in rows if r["err"]]
+    print(f"{mode}: prep-writer power loss: events={n} runs={len(rows)} acked={sum(r['acked'] for r in rows)} failures={len(fails)} model={dict(PL_TOTALS)}", flush=True)
+    for r, cnt in Counter(reason(f["err"]) for f in fails).most_common(3):
+        print(f"    {cnt:5d}  {r}")
+    if not control:
+        bad |= bool(fails) or not PL_TOTALS["handed_lost"]
+    files, bound = MSIZES["split"][0]
+    n = membership_events(work, "split", files, bound)
+    stride = max(1, n // plcap)
+    pts = [(seed, at) for seed in seeds for at in range(1, n + 1, stride)]
+    PL_TOTALS.clear()
+    rows = parallel(lambda it: membership_powerloss(work, "split", files, bound, *it), pts, jobs, f"{mode} split power loss ({n} events)")
+    fails = [r for r in rows if r["err"]]
+    print(f"{mode}: split power loss: events={n} stride={stride} runs={len(rows)} finished={sum(r['finished'] for r in rows)} failures={len(fails)} model={dict(PL_TOTALS)}", flush=True)
+    for r, cnt in Counter(reason(f["err"]) for f in fails).most_common(3):
+        print(f"    {cnt:5d}  {r}")
+    # The control may well pass here: its failures must show in the writer
+    # matrix; a split failure under the control is reported, not required.
+    if not control:
+        bad |= bool(fails) or not PL_TOTALS["handed_lost"]
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", default=os.environ.get("CWAL_WORK", "/tmp/cwal-torture"))
@@ -2345,6 +2464,7 @@ def main():
     ap.add_argument("--allcap", type=int, default=4000, help="max crash points per all-event matrix")
     ap.add_argument("--split-dirs", nargs="*", default=[], help="put N-file set members on these directories too (other filesystems)")
     ap.add_argument("--membership-plcap", type=int, default=150, help="max power-loss crash points per membership call and set size")
+    ap.add_argument("--dircap", type=int, default=1500, help="max crash points per dirsync matrix")
     ap.add_argument("--churn-rounds", type=int, default=8)
     ap.add_argument("--churn-seconds", type=float, default=3.0)
     ap.add_argument("--bind-child", action="store_true", help=argparse.SUPPRESS)
@@ -2744,6 +2864,20 @@ def main():
         if want(op):
             print(f"== #295 {op}: the caller killed at every pause point with 2 writers and a reader running; power loss at sampled events", flush=True)
             failed |= membership_section(a.work, op, a.jobs, pl, a.membership_plcap)
+
+    if want("dirsync"):
+        print("== #302 macOS directory sync (CWAL_PL_DIRSYNC): SQLite's directory fsync hands new entries to the drive cache only; power loss at every event of a writer that creates the WALs, and at sampled events of a split", flush=True)
+        # darwin: a later F_FULLFSYNC of any file flushes the cache (the
+        # argument); darwin-fallback: Zova's own directory F_FULLFSYNC fails
+        # and falls back to fsync as well; never (control): SQLite's
+        # directory sync is never durable, so lost entries must show.
+        for mode in ("darwin", "darwin-fallback", "never"):
+            os.environ["CWAL_PL_DIRSYNC"] = mode
+            try:
+                failed |= dirsync_section(a.work, mode, a.jobs, pl, a.dircap, a.membership_plcap)
+            finally:
+                del os.environ["CWAL_PL_DIRSYNC"]
+        print("(never is the negative control and must fail; darwin and darwin-fallback must not, and must lose entries a plain directory fsync handed to the drive)", flush=True)
 
     if want("churn"):
         print("== #295 churn: 2 writers, a reader and 2 binders/unbinders, all killed at once", flush=True)

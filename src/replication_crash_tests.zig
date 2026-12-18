@@ -1762,6 +1762,65 @@ test "A2 mutation: a WAL renamed without its sync is caught" {
     } else |_| {}
 }
 
+/// #527: power lost at each file sync of a disable whose main WAL holds
+/// frames when the disable checkpoints it (the job commits a table first).
+/// The TRUNCATE checkpoint does not sync the hidden WAL's truncation. If
+/// `unprotect` made the plain header durable before syncing the hidden
+/// WAL, a power loss between the two brought the checkpointed frames back
+/// beside a plain header, which names `-wal`: nothing checkpointed them
+/// again and every open refused the set (`CommitSetNeedsRepair`). With the
+/// WAL synced first, every cut leaves a set the next open finishes. Runs
+/// each seed until the disable finishes; returns the number of power-lost
+/// runs.
+fn runDisableSyncSweep(mutation: [:0]const u8) !usize {
+    var killed: usize = 0;
+    var seed: u64 = 1;
+    while (seed <= wal_rename_seeds) : (seed += 1) {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: SetPaths = .{};
+            try paths.init(&tmp);
+            try createSet(&paths, true);
+            const job: Job = .{ .kind = .disable, .main = paths.main, .write_first = true };
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_CRASH_TAG", "raw-file-sync" },
+                .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{at}, 0) },
+                .{ "CWAL_POWERLOSS", "1" },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
+                .{ "CWAL_MUTATE", mutation },
+            };
+            const outcome = runChild(&env, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            _ = checkTransition(&paths) catch |err| {
+                std.debug.print("disable with frames, power loss at file sync {d}, seed {d}: {s}\n", .{ at, seed, @errorName(err) });
+                return err;
+            };
+            if (outcome == .finished) break;
+            killed += 1;
+        } else return error.SweepTooLong;
+    }
+    return killed;
+}
+
+test "A2: power lost at each file sync of a disable whose WALs held frames leaves a set the next open finishes (#527)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const killed = try runDisableSyncSweep("");
+    std.debug.print("disable with frames, power loss at each file sync: {d} runs killed\n", .{killed});
+    try testing.expect(killed > 0);
+}
+
+test "A2 mutation: an unprotect that writes the header before it syncs the WAL is caught (#527)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (runDisableSyncSweep("unprotect-header-first")) |_| {
+        std.debug.print("mutation unprotect-header-first not caught\n", .{});
+        return error.MutationNotCaught;
+    } else |_| {}
+}
+
 // ---------------------------------------------------------------------------
 // Source copy, cut and invalidation (Gate A A1 and A2: #360, #361)
 // ---------------------------------------------------------------------------

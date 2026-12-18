@@ -127,6 +127,7 @@ pub fn doctorCommand(
     stderr: *std.Io.Writer,
 ) !u8 {
     const parsed = parseBoundedCommandArgs(args, false) catch |err| return usageErrorFormat(stderr, "doctor", boundedCommandErrorFormat(args), boundedCommandUsageMessage("doctor", err));
+    if (parsed.store != null) return usageErrorFormat(stderr, "doctor", parsed.format, "doctor takes no --store: it covers every store");
     const path = try allocator.dupeSentinel(u8, parsed.path, 0);
     defer allocator.free(path);
     // Probed before the open, with raw connections, so a database the open
@@ -219,7 +220,7 @@ fn writeBoundStoreOpenFailureCheck(
     path: [:0]const u8,
     open_err: anyerror,
 ) !?u8 {
-    var db = openManagementDatabase(ctx, path) catch return null;
+    var db = openManagementDatabase(ctx, path, .{}) catch return null;
     defer db.deinit();
 
     var has_bound_store = false;
@@ -269,7 +270,7 @@ fn writeBoundStoreOpenFailureDoctor(
     path: [:0]const u8,
     open_err: anyerror,
 ) !?u8 {
-    var db = openManagementDatabase(ctx, path) catch return null;
+    var db = openManagementDatabase(ctx, path, .{}) catch return null;
     defer db.deinit();
 
     var has_bound_store = false;

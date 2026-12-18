@@ -1413,6 +1413,15 @@ pub fn hit(name: []const u8) void {
     cwal.test_delay.hit(name);
 }
 
+/// Test builds: `path` is a store file a split just created through its
+/// own SQLite connection, outside the CWAL VFS, so the power-loss model
+/// may drop its directory entry as far as that connection's one directory
+/// sync allows (#302).
+pub fn createdOutside(path: [:0]const u8) void {
+    if (!available or !cwal.hooks) return;
+    cwal.raw_file.createdBySqlite(path);
+}
+
 pub fn mutated(name: []const u8) bool {
     if (!available) return false;
     return cwal.fault.mutated(name);
@@ -2140,6 +2149,18 @@ fn stateFileExists(main_path: []const u8) Error!bool {
     return protect.exists(path.ptr);
 }
 
+/// The detail of an `unprotect` that a WAL with frames refused. A plain
+/// header beside a hidden WAL with frames: a build before #527 synced the
+/// header before the WAL's truncation, and a power loss inside a disable
+/// brought the checkpointed frames back where nothing checkpoints them.
+/// Zova cannot tell them from frames that were never checkpointed, so the
+/// set stays refused.
+fn unprotectRefusedDetail(path: []const u8) void {
+    const state = protect.inspect(path) catch return;
+    if (state.protected or state.hidden_size == null) return;
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} has a plain header beside {s}{s}, which still holds frames: a replication disable that a power loss interrupted in a 2.0 pre-release build left it; Zova cannot tell whether the database file already holds those frames, so copy out what the files hold with zova salvage", .{ path, path, hidden_wal_suffix });
+}
+
 fn mapProtectError(err: anyerror) Error {
     return switch (err) {
         error.ProtocolViolation => error.CommitSetNeedsRepair,
@@ -2149,7 +2170,10 @@ fn mapProtectError(err: anyerror) Error {
 
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
-    if (on) protect.protect(path) catch |err| return mapProtectError(err) else protect.unprotect(path) catch |err| return mapProtectError(err);
+    if (on) protect.protect(path) catch |err| return mapProtectError(err) else protect.unprotect(path) catch |err| {
+        if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
+        return mapProtectError(err);
+    };
     cwal.setFileProtection(conn, slot, on);
     _ = db;
 }
