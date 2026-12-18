@@ -85,23 +85,35 @@ const DbFile = struct {
         const vfs = c.sqlite3_vfs_find("unix") orelse return error.Io;
         const size: usize = @intCast(vfs.*.szOsFile);
         const name_at = std.mem.alignForward(usize, size, 8);
-        const mem = std.heap.c_allocator.alloc(u8, name_at + path.len + 2) catch return error.Io;
-        @memset(mem[0..name_at], 0);
-        // unixOpen expects a name with a second terminating zero (the URI
-        // parameter list, empty here).
-        @memcpy(mem[name_at..][0..path.len], path);
-        mem[name_at + path.len] = 0;
-        mem[name_at + path.len + 1] = 0;
+        const name_cap: usize = @intCast(vfs.*.mxPathname + 1);
+        // The name, then a second terminating zero: unixOpen expects the
+        // URI parameter list (empty here) after it.
+        const mem = std.heap.c_allocator.alloc(u8, name_at + name_cap + 1) catch return error.Io;
+        @memset(mem, 0);
         const self: DbFile = .{ .mem = mem };
+        // xOpen takes the name xFullPathname gives, as the pager passes it
+        // (sqlite3PagerOpen); unixOpen asserts an absolute main-database
+        // name. SQLITE_OK_SYMLINK means a symlink was followed, which the
+        // pager accepts without SQLITE_OPEN_NOFOLLOW.
+        const given = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch {
+            std.heap.c_allocator.free(mem);
+            return error.Io;
+        };
+        const full_rc = vfs.*.xFullPathname.?(vfs, given.ptr, @intCast(name_cap), @ptrCast(mem[name_at..].ptr));
+        std.heap.c_allocator.free(given);
+        if (full_rc != c.SQLITE_OK and full_rc != c.SQLITE_OK_SYMLINK) {
+            std.heap.c_allocator.free(mem);
+            return error.Io;
+        }
         const name: [*:0]const u8 = @ptrCast(mem[name_at..].ptr);
         const flags = c.SQLITE_OPEN_MAIN_DB | if (writable) c.SQLITE_OPEN_READWRITE else c.SQLITE_OPEN_READONLY;
         var out_flags: c_int = 0;
         if (vfs.*.xOpen.?(vfs, name, self.file(), flags, &out_flags) != c.SQLITE_OK) {
             // A failed xOpen may leave methods that still need xClose.
             if (self.file().pMethods != null) _ = self.file().pMethods.*.xClose.?(self.file());
+            const missing = !exists(name);
             std.heap.c_allocator.free(mem);
-            if (!exists(name)) return null;
-            return error.Io;
+            return if (missing) null else error.Io;
         }
         // unixOpen falls back to read-only when it cannot open for writing.
         if (writable and out_flags & c.SQLITE_OPEN_READONLY != 0) {
