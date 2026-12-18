@@ -4978,9 +4978,10 @@ test "c api prepared transactions (#410)" {
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
     try std.testing.expectEqual(@as(u32, 1), status.open_prepared_records);
     try std.testing.expectEqual(@as(u32, 0), status.retired_prepared_sidecars);
-    // Refused while it is outstanding, and it stays prepared.
+    // A disable is refused while it is outstanding; a re-mint keeps it
+    // (#489). It stays prepared.
     try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_database_disable_replication(db));
-    try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_remint_history(db));
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_remint_history(db));
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_outcome(db, &replicated, &outcome));
     try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_OUTCOME_PREPARED, outcome);
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_resolve_prepared(db, &replicated, c_api_internal.ZOVA_PREPARED_COMMIT, &resolution));

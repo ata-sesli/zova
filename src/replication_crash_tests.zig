@@ -68,7 +68,7 @@ pub const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures. A write
 /// survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -167,7 +167,7 @@ pub const Job = struct {
             },
             // An injected failure (CWAL_FAIL_TAG) fails the transition, or
             // the open: a pass, so long as the parent's checks hold.
-            .enable, .disable => job.transition() catch |err| {
+            .enable, .disable, .remint => job.transition() catch |err| {
                 if (cwal.fault.failureCount() == 0) return err;
                 job.note('F', cwal.fault.failureCount());
             },
@@ -194,14 +194,18 @@ pub const Job = struct {
         }
     }
 
-    /// Enable or disable replication; then `F<n>`, the failures injected
-    /// through the handle's close.
+    /// Enable, disable or re-mint replication; then `F<n>`, the failures
+    /// injected through the handle's close.
     fn transition(job: *const Job) !void {
         {
             var db = try Database.open(job.main);
             defer db.deinit();
             if (job.write_first) try db.exec("create table w(x)");
-            if (job.kind == .enable) try db.enableReplication(.{}) else try db.disableReplication();
+            switch (job.kind) {
+                .enable => try db.enableReplication(.{}),
+                .remint => try db.remintHistory(),
+                else => try db.disableReplication(),
+            }
         }
         job.note('F', cwal.fault.failureCount());
     }
@@ -3145,7 +3149,8 @@ fn checkStandbyCopy(fx: *Fixture) !void {
     } else |err| try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
 }
 
-/// A re-mint is refused while a prepared transaction is outstanding.
+/// A re-mint over an outstanding prepared transaction (#489) keeps it: it
+/// commits in the new history.
 fn checkRemintPrepares() !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3159,8 +3164,9 @@ fn checkRemintPrepares() !void {
     try conn.beginDeclared(1, 1);
     try conn.exec("insert into main.t values (2)");
     try conn.prepare(xid);
-    defer _ = conn.resolveOutcome(xid, false) catch {};
-    try testing.expectError(error.Misuse, db.remintHistory());
+    try db.remintHistory();
+    try testing.expect((try conn.resolveOutcome(xid, true)).recorded);
+    try testing.expectEqual(@as(u64, 1), try history_fx.cut(&db));
 }
 
 pub fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
@@ -3170,7 +3176,7 @@ pub fn expectCaught(mutation: []const u8, result: anyerror!void) !void {
     } else |_| {}
 }
 
-test "#402 mutations: skipped adoption, adoption failing on a busy main, a resolver that ignores overrides or store ids, skipped installation check, ignored birth time, missing node state, a copied standby, a re-mint over a prepare and a mint that keeps a stale base are caught" {
+test "#402 mutations: skipped adoption, adoption failing on a busy main, a resolver that ignores overrides or store ids, skipped installation check, ignored birth time, missing node state, a copied standby and a mint that keeps a stale base are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
@@ -3206,8 +3212,6 @@ test "#402 mutations: skipped adoption, adoption failing on a busy main, a resol
     try expectCaught("node-missing-ok", checkMissingNode());
     cwal.fault.mutate = "standby-copy-ok";
     try expectCaught("standby-copy-ok", checkStandbyCopy(&fx));
-    cwal.fault.mutate = "remint-prepares-ok";
-    try expectCaught("remint-prepares-ok", checkRemintPrepares());
     cwal.fault.mutate = "mint-keeps-base";
     try expectCaught("mint-keeps-base", node_state_tests.checkRemintAfterAdoptedId());
 }

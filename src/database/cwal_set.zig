@@ -1732,9 +1732,15 @@ pub const Step = enum {
     repl_disable_checkpoints,
     repl_disable_unprotect_store,
     repl_disable_unprotect_main,
-    // `remintHistory` (#360 part 3).
+    // `remintHistory` (#360 part 3, #489), in order.
     repl_remint_invalidate,
+    /// After each prepare file restamped to incarnation 0.
+    repl_remint_out,
     repl_remint_mint,
+    repl_remint_restart,
+    repl_remint_start,
+    /// After each prepare file translated into the new history.
+    repl_remint_in,
 };
 
 /// Test builds only: stop the next transition after this step.
@@ -1834,6 +1840,7 @@ fn unresolvableDetail(conn: *Conn, xid: *const [16]u8) void {
 /// with the token that covers the resolution, also on a retry.
 pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
     if (!available) return error.UnsupportedZovaVersion;
+    try payOwedTranslation(conn);
     const r = conn.resolveOutcome(xid, commit_it) catch |err| {
         if (err == error.ProtocolViolation) unresolvableDetail(conn, &xid);
         return mapError(err);
@@ -2216,7 +2223,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         .interrupted => try rollBackReplication(conn, db),
         .disabled => {},
     }
-    try checkOutstandingPrepares(conn);
+    try checkOutstandingPrepares(conn, .enable);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
     var initial: repl_state.State = .{ .history_id = undefined };
@@ -2261,9 +2268,11 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
 /// set alone: each one not resolved yet must pass the checks its commit
 /// will run, so that none is carried into a history in which it could never
 /// commit. Changes nothing; `PreparedMemberChanged` names the first that
-/// fails.
-fn checkOutstandingPrepares(conn: *Conn) Error!void {
-    if (mutated("reenable-no-preflight")) return;
+/// fails. A re-mint's (#489) also takes a file still at incarnation 0,
+/// which the next translation makes current.
+fn checkOutstandingPrepares(conn: *Conn, comptime of: enum { enable, remint }) Error!void {
+    const tag = if (of == .enable) "reenable" else "remint";
+    if (mutated(tag ++ "-no-preflight")) return;
     for (conn.holdsNow()) |hold| {
         if (hold.state == 0) continue;
         // With the set alone every reservation's death check has run.
@@ -2271,7 +2280,7 @@ fn checkOutstandingPrepares(conn: *Conn) Error!void {
         conn.beginRead(0) catch |err| return mapError(err);
         defer conn.rollbackOpen();
         // The outcome first: a resolved prepare's members may have changed.
-        if ((conn.recordedOutcome(hold.xid) catch |err| return mapError(err)) != .unknown and !mutated("reenable-outcome-late")) continue;
+        if ((conn.recordedOutcome(hold.xid) catch |err| return mapError(err)) != .unknown and !mutated(tag ++ "-outcome-late")) continue;
         // A damaged or missing file could never commit. One that cannot be
         // read now says nothing about the prepare.
         const checked = if (cwal.Conn.readSidecar(conn.paths[0], &hold.xid) catch |err| switch (err) {
@@ -2280,10 +2289,11 @@ fn checkOutstandingPrepares(conn: *Conn) Error!void {
         }) |found| blk: {
             var sc = found;
             defer sc.deinit();
-            break :blk conn.checkPrepared(&sc);
+            break :blk if (of == .enable) conn.checkPrepared(&sc) else conn.checkTranslatable(&sc);
         } else error.MemberChanged;
         checked catch |err| {
-            if (err == error.MemberChanged) filesystem.setDetail(error.PreparedMemberChanged, "prepared transaction {x} does not match its members, so replication cannot be enabled; abort it or repair the set first", .{&hold.xid});
+            const what = if (of == .enable) "replication cannot be enabled" else "the history cannot be re-minted";
+            if (err == error.MemberChanged) filesystem.setDetail(error.PreparedMemberChanged, "prepared transaction {x} does not match its members, so " ++ what ++ "; abort it or repair the set first", .{&hold.xid});
             return mapError(err);
         };
     }
@@ -2329,7 +2339,7 @@ fn translatePrepare(conn: *Conn, xid: *const cwal.Xid, wmask: u32) !void {
         // wait for it.
         if (openPrepareStores(conn, xid)) |found| switch (found orelse return) {
             .current => return,
-            .original => if (mutated("reenable-untranslated")) return,
+            .original => if (mutated("reenable-untranslated") or (mutated("remint-open-skips") and try conn.replInvalidated())) return,
             .other => {
                 if (mutated("reenable-bad-silent")) return;
                 return conn.replInvalidateDiscontinuity();
@@ -2775,46 +2785,145 @@ fn optionalIdEql(a: ?node_state.Id, b: ?node_state.Id) bool {
 
 /// Start a new source history on the replication-enabled set this writer
 /// handle has open, while no other handle has it open (`Busy` otherwise),
-/// outside a transaction (F10). Main is not written (#402). Steps, each
+/// outside a transaction (F10). Main is not written (#402). Outstanding
+/// prepared transactions keep their holds and votes (#489): each one's
+/// file moves through its stores' identities at incarnation 0 into the
+/// new history's (notes/zova-2.0-remint-prepares-489.md). Steps, each
 /// durable before the next:
 ///
+/// 0. With the set alone, check every outstanding prepare
+///    (`checkOutstandingPrepares`); `PreparedMemberChanged` names one that
+///    no longer matches its members, and nothing changes.
 /// 1. Invalidate the history with reason `manual`, unless it is
 ///    invalidated already, so nothing extends it from here on.
-/// 2. Node state: a fresh current history id (`mint`; the base is the id
+/// 2. Restamp each outstanding prepare's file to its stores' identities at
+///    incarnation 0 (`translateOut`), verified against the incarnations in
+///    the state, which are kept until every file is at 0.
+/// 3. Node state: a fresh current history id (`mint`; the base is the id
 ///    main holds).
-/// 3. A new state with no envelope and no invalidation (the policy and
+/// 4. A new state with no envelope and no invalidation (the policy and
 ///    limits stay); this is the commit point. Then the old history's
-///    segments are removed and every member's stream starts at its live
-///    WAL; the first cut bootstraps every member.
+///    segments are removed.
+/// 5. Every member's stream starts at its live WAL, in one synced state
+///    store; the first cut bootstraps every member.
+/// 6. Each prepare's file takes its stores' identities in the new history
+///    (`translatePrepares`, as after an enable).
 ///
 /// A crash after step 1 leaves an invalidated history, and one after step
-/// 2 one whose id differs from the node's; either way the history stays
-/// invalidated until `remintHistory` runs again. A crash after step 3
-/// leaves an unstarted history, whose streams the next writer open starts.
+/// 3 one whose id differs from the node's; either way the history stays
+/// invalidated until `remintHistory` runs again, and the next writer open
+/// translates every file back to the old history's identities. A crash
+/// after step 4 leaves an unstarted history, whose streams the next writer
+/// open starts before it translates every file into the new history. A
+/// failure inside the call translates back or on at once; if that fails
+/// too, this handle's next resolve or re-mint does it first.
 pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     if (conn.repl == null) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
-    // A re-mint is refused while a prepared transaction is outstanding
-    // (#402). Checked before the hold, which a
-    // prepare's held members would make `Busy`, and again with the set
-    // alone.
-    const refuse = !mutated("remint-prepares-ok");
-    if (refuse) try refuseOutstandingPrepares(conn, "the history cannot be re-minted");
-    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
+    try payOwedTranslation(conn);
+    // Writes no held member, and a write of one is still refused.
+    const held = if (mutated("remint-hold-alone-plain")) conn.holdAlone() else conn.holdAloneOverPrepares();
+    if (!(held catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    if (refuse) try refuseOutstandingPrepares(conn, "the history cannot be re-minted");
+    try checkOutstandingPrepares(conn, .remint);
+    // A resolver that died after recording its outcome left its hold and
+    // file; the old history's identities in that file must not reach a
+    // cut of the new one. The writer open after an enable sweeps them; a
+    // re-mint does not reopen.
+    if (!mutated("remint-no-sweep")) conn.sweepResolved();
+    remintSteps(conn, db) catch |err| {
+        // A test's stop stands for a crash: the next open recovers.
+        if (err != error.Interrupt) settleRemint(conn);
+        return err;
+    };
+}
+
+fn remintSteps(conn: *Conn, db: *sqlite.Database) Error!void {
     conn.replInvalidateManual() catch |err| return mapError(err);
     try stopAfter(db, .repl_remint_invalidate);
+    const restart_first = mutated("remint-restart-before-out");
+    if (!restart_first) try translateOut(conn, db);
     var node = (try store_routing.nodeOf(conn.db.?)) orelse return error.CommitSetNeedsRepair;
     try mint(&node, db);
     try writeNode(conn, &node);
     try stopAfter(db, .repl_remint_mint);
     conn.replRestart(node.current.?) catch |err| return mapError(err);
+    try stopAfter(db, .repl_remint_restart);
+    if (restart_first) try translateOut(conn, db);
+    conn.replStart() catch |err| return mapError(err);
+    try stopAfter(db, .repl_remint_start);
+    for (conn.holdsNow()) |hold| {
+        if (hold.state != 2) continue;
+        conn.lockGate() catch |err| return mapError(err);
+        defer conn.unlockGate();
+        translatePrepare(conn, &hold.xid, hold.wmask) catch |err| return mapError(err);
+        try stopAfter(db, .repl_remint_in);
+    }
     // The new history bootstraps every member; the old one's retired
     // sidecars are no longer needed (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
+}
+
+/// Step 2 of `remintHistory`: each outstanding prepare's file restamped to
+/// its stores' identities at incarnation 0, under the prepare's
+/// reservations. A file is restamped only if every one of its stores is
+/// the one it records, now or at incarnation 0 (R-out-verified); a store
+/// that changed since the preflight stops the re-mint with the file
+/// untouched. A resolved prepare's file is left to the sweep.
+fn translateOut(conn: *Conn, db: *sqlite.Database) Error!void {
+    for (conn.holdsNow()) |hold| {
+        if (hold.state != 2) continue;
+        conn.lockGate() catch |err| return mapError(err);
+        defer conn.unlockGate();
+        translateOutOne(conn, &hold.xid, hold.wmask) catch |err| {
+            if (err == error.MemberChanged) filesystem.setDetail(error.PreparedMemberChanged, "prepared transaction {x} no longer matches its members, so the history cannot be re-minted; abort it or repair the set first", .{&hold.xid});
+            return mapError(err);
+        };
+        try stopAfter(db, .repl_remint_out);
+    }
+}
+
+fn translateOutOne(conn: *Conn, xid: *const cwal.Xid, wmask: u32) !void {
+    conn.resolve_xid = xid.*;
+    defer conn.resolve_xid = null;
+    try conn.beginDeclared(0, wmask);
+    defer {
+        conn.rollbackOpen();
+        conn.endCommit();
+    }
+    // The sweep released every resolved prepare; one it could not is a
+    // failure, not a file to carry into the new history.
+    if (try conn.recordedOutcome(xid.*) != .unknown) return error.Io;
+    var sc = try cwal.Conn.readSidecar(conn.paths[0], xid) orelse return error.Io;
+    defer sc.deinit();
+    if (try conn.sidecarStores(&sc) == .other and !mutated("remint-out-unverified")) return error.MemberChanged;
+    const recorded = try std.heap.c_allocator.dupe(u8, sc.bytes);
+    defer std.heap.c_allocator.free(recorded);
+    try conn.restampSidecarAt(&sc, false);
+    if (std.mem.eql(u8, recorded, sc.bytes)) return;
+    try replication_sidecar.writePrepareFile(conn.paths[0], xid, sc.bytes);
+}
+
+/// After a failed re-mint, with the set still alone: start the streams if
+/// it got past its commit point, then give every prepare file the
+/// identities of the state as it is (`translatePrepares`). If that fails
+/// too, this handle owes the translation (`payOwedTranslation`).
+fn settleRemint(conn: *Conn) void {
+    conn.translation_owed = true;
+    if (conn.replUnstarted() catch return) conn.replStart() catch return;
+    translatePrepares(conn) catch return;
+    conn.translation_owed = false;
+}
+
+/// The translation a failed re-mint left owing on this handle (#489, M6):
+/// before it resolves or re-mints, so a file not translated yet never
+/// reads as a changed member. Its error (`CantOpen`, `Busy`) is the call's.
+fn payOwedTranslation(conn: *Conn) Error!void {
+    if (!conn.translation_owed or mutated("remint-owed-ignored")) return;
+    try translatePrepares(conn);
+    conn.translation_owed = false;
 }
 
 /// Take the next cut of the source history and make its envelope durable

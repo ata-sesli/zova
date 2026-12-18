@@ -12,6 +12,7 @@ the prototype's:
 | --- | --- | --- |
 | `m1_source.py` | `src/cwal/repl_source.zig` (`reconcile`, `copy`, `sealIfCopied`, `giveUp`, `postCommit`, `checkOpen`), the gate and close rule in `src/cwal/cwal.zig`, `cut` in `src/cwal/repl_history.zig` | S1 no silent loss, S2 cut atomicity, S3 archive is the committed sequence, G generation positions (F15), FI no false invalidation |
 | `m2_standby.py` | `src/replication_standby.zig` (`open`, `applyEnvelope`, `changeMembership`), the apply record and pruning in `src/replication_sidecar.zig` | R1 readers see the published cut, R2 published k never goes back, R3 recovery and redo never fail, R8 no image in another incarnation's file |
+| `m4_remint.py` | `remintHistory`, `translatePrepares` and the owed translation in `src/database/cwal_set.zig`, the state store in `src/cwal/repl_state.zig` (#489) | V no vote lost, N every file current after an open, D no discontinuity, R no resolve finds its store changed, C no cut of an identity not the state's |
 
 Each mutation removes one rule. A mutation counts as caught only in a case
 where the unmutated protocol passes at the same bounds.
@@ -40,6 +41,8 @@ python3 -I tests/models/replication/m2_standby.py --k 2    # CI bounds
 python3 -I tests/models/replication/m1_source.py --s2 --max-states N --progress  # S2 bounds
 python3 -I tests/models/replication/m2_standby.py --k 4    # S2 bounds
 python3 -I tests/models/replication/m1_source.py --parity  # both M1 explorers agree (A6 bounds)
+python3 -I tests/models/replication/m4_remint.py           # A6 and CI bounds
+python3 -I tests/models/replication/m4_remint.py --files 3 --crashes 3 --faults 2   # S2 bounds
 ```
 
 M1 has two explorers with the same breadth-first order. The default keeps
@@ -65,8 +68,12 @@ caught. CI runs the quick bounds in the repository checks job.
 - Retention limits, acknowledgement positions and promotion: S2 work.
 - Mechanisms below SQLite's API (the VFS, the authorizer, the page module),
   which the engine tests cover.
-- Power loss and `ENOSPC` as such; an I/O failure is a copy or WAL write
-  that fails.
+- Power loss and `ENOSPC` as such in M1 and M2; an I/O failure is a copy or
+  WAL write that fails. M4 models power loss as the loss of every write not
+  yet synced.
+- In M4, the re-mint preflight, a store that changes during the call, and the
+  hold: the engine tests cover them (`remint-no-preflight`,
+  `remint-outcome-late`, `remint-out-unverified`, `remint-hold-alone-plain`).
 
 ## Findings
 

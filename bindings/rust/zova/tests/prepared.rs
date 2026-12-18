@@ -298,10 +298,6 @@ fn prepares_replicate_and_a_standby_refuses_them() {
         Some(Status::Busy)
     );
     assert_eq!(
-        db.remint_history().unwrap_err().status(),
-        Some(Status::Misuse)
-    );
-    assert_eq!(
         db.prepared_outcome(&xid).unwrap(),
         PreparedOutcome::Prepared
     );
@@ -341,4 +337,38 @@ fn prepares_replicate_and_a_standby_refuses_them() {
     )
     .unwrap();
     assert_eq!(count(&mut reader), 2);
+}
+
+#[test]
+fn a_remint_keeps_an_outstanding_prepare() {
+    let path = temp_path("remint");
+    let mut db = Database::create(&path).unwrap();
+    db.exec("create table t(x)").unwrap();
+    match db.enable_replication(ReplicationOptions::default()) {
+        // A build without CWAL (Windows) has no replication.
+        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
+            fail_if_cwal_required();
+            return;
+        }
+        other => other.unwrap(),
+    }
+    let xid = [0x53; 16];
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (1)").unwrap();
+    db.prepare_transaction(&xid).unwrap();
+
+    // The re-mint (#489) keeps the prepare, its hold and its vote.
+    db.remint_history().unwrap();
+    assert_eq!(
+        db.prepared_outcome(&xid).unwrap(),
+        PreparedOutcome::Prepared
+    );
+    assert_eq!(
+        db.exec("insert into t values (2)").unwrap_err().status(),
+        Some(Status::Busy)
+    );
+    let resolved = db.resolve_prepared(&xid, PreparedDecision::Commit).unwrap();
+    assert!(resolved.recorded);
+    assert_eq!(resolved.outcome, PreparedOutcome::Committed);
+    assert_eq!(count(&mut db), 1);
 }

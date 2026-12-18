@@ -399,9 +399,11 @@ impl Database {
     /// and of an invalidation; a valid history is given up too (reason
     /// [`InvalidationReason::Manual`]). Existing standbys cannot continue
     /// against the new history and must be created again from a bootstrap.
-    /// Needs a read-write handle outside a transaction, no outstanding
-    /// prepared transaction ([`crate::Status::Misuse`]), and no other handle
-    /// or producer on the set ([`crate::Status::Busy`]).
+    /// Needs a read-write handle outside a transaction and no other handle
+    /// or producer on the set ([`crate::Status::Busy`]). Outstanding prepared
+    /// transactions stay prepared and held, and resolve in the new history;
+    /// one whose members no longer match fails it with
+    /// [`crate::Status::PreparedMemberChanged`] before anything changes.
     pub fn remint_history(&mut self) -> Result<()> {
         let db = self.raw_ptr();
         // SAFETY: the handle stays valid for the synchronous call.

@@ -3791,6 +3791,11 @@ pub const Conn = struct {
     /// `holdAlone`: no other handle has the set open; the gates let this
     /// one write and checkpoint without reservations.
     alone_held: bool = false,
+    /// A re-mint over prepares (#489) failed and so did its own
+    /// translation back or on: some prepare file may not have the
+    /// identities now. The next resolve or re-mint on this handle
+    /// translates first (Zova's `translatePrepares`).
+    translation_owed: bool = false,
     /// `Options.replica`.
     replica: bool = false,
     /// A replica's applier: the envelope its next commit applies, published
@@ -4609,9 +4614,10 @@ pub const Conn = struct {
     }
 
     /// Start a new source history named `history_id` (re-mint, F10): a
-    /// new state, the old history's segments removed, and every member's
-    /// stream started at its live WAL. The caller holds the set alone and
-    /// wrote `history_id` to the node state as the current history.
+    /// new state, and the old history's segments removed. The caller holds
+    /// the set alone, wrote `history_id` to the node state as the current
+    /// history, and starts every member's stream next (`replStart`; a
+    /// writer's open does if the caller stops first).
     pub fn replRestart(conn: *Conn, history_id: [16]u8) ReplError!void {
         const r = conn.repl orelse return error.ProtocolViolation;
         {
@@ -4620,7 +4626,21 @@ pub const Conn = struct {
             try r.restart(history_id);
         }
         protect.removeSegments(r.dir) catch return error.Io;
-        try conn.replStart();
+    }
+
+    /// Whether the source history was enabled or re-minted and its streams
+    /// not started yet (`Source.unstarted`).
+    pub fn replUnstarted(conn: *Conn) Error!bool {
+        const r = conn.repl orelse return false;
+        return r.unstarted() catch error.Io;
+    }
+
+    /// Whether the source history is invalidated.
+    pub fn replInvalidated(conn: *Conn) Error!bool {
+        const r = conn.repl orelse return false;
+        _ = r.lock(true) catch return error.Io;
+        defer r.unlock();
+        return r.state.invalidation != null;
     }
 
     /// A reader of member m's database file through SQLite's own file
@@ -9780,7 +9800,8 @@ pub const Conn = struct {
     /// at one cut, so only a durable and published resolution counts; then
     /// the sidecar goes, then the hold, in the resolver's order. Best
     /// effort: a hold left here is still cleared by any `resolveOutcome`.
-    fn sweepResolved(conn: *Conn) void {
+    /// A re-mint runs it too (#489): it does not reopen.
+    pub fn sweepResolved(conn: *Conn) void {
         if (fault.mutated("prep-no-sweep")) return;
         for (conn.holdsNow(), 0..) |h, i| {
             if (h.state != 2) continue;
@@ -10030,8 +10051,15 @@ pub const Conn = struct {
     /// seal them again; everything else in the file stays (#416). In the
     /// open transaction, for a sidecar whose stores are `original`.
     pub fn restampSidecar(conn: *Conn, sc: *Sidecar) Error!void {
+        return conn.restampSidecarAt(sc, true);
+    }
+
+    /// `restampSidecar` with each store's identity at its incarnation in
+    /// the source history (`replicated`) or at incarnation 0: a re-mint
+    /// moves a prepare's file through incarnation 0 (#489).
+    pub fn restampSidecarAt(conn: *Conn, sc: *Sidecar, replicated: bool) Error!void {
         for (sc.members[0..sc.nmembers]) |*m| {
-            m.store = conn.storeIdentityIn(m.slot, true) orelse return error.Io;
+            m.store = conn.storeIdentityIn(m.slot, replicated) orelse return error.Io;
             @memcpy(sc.bytes[m.offset - sidecar_member_size ..][16..32], &m.store);
         }
         const body = sc.bytes[0 .. sc.bytes.len - 4];
@@ -10043,6 +10071,14 @@ pub const Conn = struct {
     /// keeps both unchanged afterwards. `MemberChanged` if not.
     pub fn checkPrepared(conn: *Conn, sc: *const Sidecar) Error!void {
         try conn.checkStores(sc, sc.wmask);
+        try conn.checkBase(sc);
+    }
+
+    /// `checkPrepared` for a file a translation may have left at
+    /// incarnation 0 (#489): its stores `current` or `original`, then its
+    /// bases.
+    pub fn checkTranslatable(conn: *Conn, sc: *const Sidecar) Error!void {
+        if (try conn.sidecarStores(sc) == .other) return error.MemberChanged;
         try conn.checkBase(sc);
     }
 

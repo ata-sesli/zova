@@ -729,6 +729,9 @@ pub const Source = struct {
             if (cwal.hooks and cwal.fault.mutated("repl-start-each")) try src.store(fds[n - 1]);
         }
         if (n == 0) return;
+        // Test mutation (#489): the new incarnations count as durable before
+        // their sync, so a re-mint translates into them early.
+        if (cwal.hooks and cwal.fault.mutated("remint-in-before-sync")) src.file.unsynced_once = true;
         try src.storeArchives(fds[0..n]);
         for (starts, 0..) |start, s| {
             const st = start orelse continue;

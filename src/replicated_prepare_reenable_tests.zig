@@ -34,9 +34,9 @@ pub const stores = std.enums.values(Store);
 
 /// The prepares of a `Set`: `on_one` writes store a, `on_two` writes b and
 /// c, `on_main` writes main. Store d has no hold.
-const on_one = store_fx.xidOf(1);
-const on_two = store_fx.xidOf(2);
-const on_main = store_fx.xidOf(3);
+pub const on_one = store_fx.xidOf(1);
+pub const on_two = store_fx.xidOf(2);
+pub const on_main = store_fx.xidOf(3);
 pub const xids = [_]Xid{ on_one, on_two, on_main };
 
 pub fn member(store: Store) zova.PreparedMember {
@@ -53,7 +53,7 @@ pub fn has(db: *Database, store: Store, key: []const u8) !bool {
     return view.hasVector("v", key);
 }
 
-fn insert(db: *Database, value: u32) !void {
+pub fn insert(db: *Database, value: u32) !void {
     var sql: [64]u8 = undefined;
     try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d})", .{value}, 0));
 }
@@ -67,7 +67,7 @@ pub fn count(db: *Database, value: u32) !i64 {
 }
 
 /// Prepare `xids` on the open set.
-fn prepareAll(db: *Database) !void {
+pub fn prepareAll(db: *Database) !void {
     try db.beginPreparable(.{ .writes = &.{member(.a)} });
     try put(db, .a, "prepared");
     _ = try db.prepareTransaction(on_one);
@@ -82,7 +82,7 @@ fn prepareAll(db: *Database) !void {
 
 /// Every held member refuses a write and the others take one; the prepared
 /// rows are not visible and each prepare is undecided.
-fn expectHeld(db: *Database) !void {
+pub fn expectHeld(db: *Database) !void {
     for (xids) |xid| try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
     for ([_]Store{ .a, .b, .c }) |store| {
         try testing.expectError(error.Busy, put(db, store, "other"));
@@ -95,7 +95,7 @@ fn expectHeld(db: *Database) !void {
 
 /// Commit `on_one` and `on_two`, abort `on_main`; then every member takes
 /// writes, and a repeat returns the recorded outcome whatever changed since.
-fn resolveAll(db: *Database) !void {
+pub fn resolveAll(db: *Database) !void {
     const outcomes = [_]zova.PreparedOutcome{ .committed, .committed, .aborted };
     for (xids, outcomes) |xid, outcome| {
         const r = try db.resolvePrepared(xid, if (outcome == .committed) .commit else .abort);
@@ -115,9 +115,9 @@ fn resolveAll(db: *Database) !void {
     }
 }
 
-const Files = [xids.len][]u8;
+pub const Files = [xids.len][]u8;
 
-fn freeFiles(files: *const Files) void {
+pub fn freeFiles(files: *const Files) void {
     for (files) |bytes| a.free(bytes);
 }
 
@@ -165,11 +165,11 @@ pub const Set = struct {
         return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ set.tmp.sub_path, name }, 0);
     }
 
-    fn open(set: *const Set) !Database {
+    pub fn open(set: *const Set) !Database {
         return fx.open(set.main);
     }
 
-    fn files(set: *const Set) !Files {
+    pub fn files(set: *const Set) !Files {
         var out: Files = undefined;
         for (&out, xids) |*bytes, xid| {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -182,7 +182,7 @@ pub const Set = struct {
     /// three) are the ones the prepares wrote. Every other one has the
     /// identities its stores have in the history and is otherwise the same,
     /// and main's file never changes.
-    fn originals(set: *const Set) !usize {
+    pub fn originals(set: *const Set) !usize {
         const now = try set.files();
         defer freeFiles(&now);
         var state: ?repl_state.State = null;
@@ -211,14 +211,14 @@ pub const Set = struct {
         return n;
     }
 
-    fn expectOriginals(set: *const Set, n: usize) !void {
+    pub fn expectOriginals(set: *const Set, n: usize) !void {
         try testing.expectEqual(n, try set.originals());
     }
 
     /// Commit the enable without the writer open that follows it, as a
     /// process that died in between: role `enabled`, no stream, no prepare
     /// file changed.
-    fn enableOnly(set: *const Set) !void {
+    pub fn enableOnly(set: *const Set) !void {
         {
             var db = try set.open();
             defer db.deinit();
@@ -230,7 +230,7 @@ pub const Set = struct {
 
     /// Enable in a process that dies after the first prepare file's
     /// replacement: the streams have started, one file is translated.
-    fn enablePartly(set: *const Set) !void {
+    pub fn enablePartly(set: *const Set) !void {
         const job: crash.Job = .{ .kind = .enable, .main = set.main, .progress = set.progress };
         try testing.expectEqual(crash.Outcome.killed, crash.runChild(&.{.{ "CWAL_KILL", "promote-prep-renamed" }}, &job));
         try set.expectOriginals(1);
@@ -238,7 +238,7 @@ pub const Set = struct {
 
     /// Invalidate the closed set's history as an open that found a
     /// discontinuity would have (`Source.invalidate`).
-    fn invalidate(set: *const Set) !void {
+    pub fn invalidate(set: *const Set) !void {
         var file = try repl_state.File.open(set.main);
         defer file.close();
         _ = try file.lock(true);
@@ -250,7 +250,7 @@ pub const Set = struct {
 
     /// Replace the identity of member `store` in the file of `xid` with
     /// one of no store.
-    fn spoil(set: *const Set, xid: *const Xid, store: Store) !void {
+    pub fn spoil(set: *const Set, xid: *const Xid, store: Store) !void {
         var sc = try cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
         defer sc.deinit();
         const slot = set.slots[@backingInt(store)];
@@ -274,7 +274,7 @@ fn storeId(path: [:0]const u8) ![32]u8 {
     return id;
 }
 
-fn invalidated(db: *Database) !bool {
+pub fn invalidated(db: *Database) !bool {
     return (try db.replicationStatus(a)).invalidated;
 }
 
@@ -373,13 +373,13 @@ test "enable: a prepare that no longer matches its members refuses it before any
     try checkPreflight();
 }
 
-fn failRead(at: u64) void {
+pub fn failRead(at: u64) void {
     cwal.fault.fail_seen = 0;
     cwal.fault.fail_at = at;
     cwal.fault.fail_tag = "prep-sidecar-open";
 }
 
-fn failNoRead() void {
+pub fn failNoRead() void {
     cwal.fault.fail_tag = null;
     cwal.fault.fail_at = 0;
 }
@@ -477,7 +477,7 @@ fn checkOutcomeFirst() !void {
     }
 }
 
-fn holds(db: *Database, xid: *const Xid) u32 {
+pub fn holds(db: *Database, xid: *const Xid) u32 {
     for (db.cwal_conn.?.holdsNow()) |h| {
         if (h.state != 0 and std.mem.eql(u8, &h.xid, xid)) return h.state;
     }
@@ -486,7 +486,7 @@ fn holds(db: *Database, xid: *const Xid) u32 {
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
-fn resolveAndDie(main: [:0]const u8) !void {
+pub fn resolveAndDie(main: [:0]const u8) !void {
     _ = setenv("CWAL_KILL", "resolve-before-unlink", 1);
     cwal.reloadHooks();
     var db = try fx.open(main);
@@ -612,10 +612,10 @@ test "enable: a reader that opens before the prepares are translated reads, and 
 
 /// Every file of the closed set that a transition writes: main, the node
 /// state, the source state and the prepare files.
-const Durable = struct {
+pub const Durable = struct {
     parts: [6][]u8,
 
-    fn read(set: *const Set) !Durable {
+    pub fn read(set: *const Set) !Durable {
         var out: Durable = undefined;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         out.parts[0] = try standby_fx.readFile(a, set.main);
@@ -625,11 +625,11 @@ const Durable = struct {
         return out;
     }
 
-    fn deinit(self: *const Durable) void {
+    pub fn deinit(self: *const Durable) void {
         for (self.parts) |bytes| a.free(bytes);
     }
 
-    fn expectSame(self: *const Durable, set: *const Set) !void {
+    pub fn expectSame(self: *const Durable, set: *const Set) !void {
         const now = try read(set);
         defer now.deinit();
         for (self.parts, now.parts) |before, after| try testing.expectEqualSlices(u8, before, after);
@@ -637,7 +637,8 @@ const Durable = struct {
 };
 
 /// A transition that writes a held member or removes what the prepares
-/// name keeps its refusal: only an enable and its rollback run over a hold.
+/// name keeps its refusal: only an enable, its rollback and a re-mint (#489)
+/// run over a hold.
 fn checkOthersRefuse() !void {
     var set: Set = undefined;
     try set.init();
@@ -666,7 +667,6 @@ fn checkOthersRefuse() !void {
     {
         var db = try set.open();
         defer db.deinit();
-        try testing.expectError(error.Misuse, db.remintHistory());
         try testing.expectError(error.Busy, db.disableReplication());
         try testing.expectError(error.Misuse, db.unbindNamedStore(.vector, "a"));
         try testing.expect(!try invalidated(&db));
@@ -675,6 +675,9 @@ fn checkOthersRefuse() !void {
     var db = try set.open();
     defer db.deinit();
     try expectHeld(&db);
+    try db.remintHistory();
+    try expectHeld(&db);
+    try set.expectOriginals(0);
     try resolveAll(&db);
     _ = try fx.cut(&db);
     try db.remintHistory();
@@ -683,7 +686,7 @@ fn checkOthersRefuse() !void {
     try testing.expect(!cwal_set.replicationEnabled(db.cwal_conn.?));
 }
 
-test "outstanding prepares: disabling CWAL or replication, a re-mint and an unbind stay refused and change nothing" {
+test "outstanding prepares: disabling CWAL or replication and an unbind stay refused and change nothing; a re-mint keeps every hold" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkOthersRefuse();
 }
@@ -736,8 +739,8 @@ const Stage = enum { not_started, partly, done };
 /// An invalidated history never keeps a valid prepare from resolving: not
 /// before the streams started (the identities are still those of the
 /// prepares), not with part of the files translated (the next open
-/// translates the rest), not afterwards. A re-mint is refused until all are
-/// resolved, and then starts a new history.
+/// translates the rest), not afterwards. A re-mint (#489) starts a new
+/// history over them, whose identities they take.
 fn checkInvalidated(stage: Stage) !void {
     var set: Set = undefined;
     try set.init();
@@ -764,7 +767,6 @@ fn checkInvalidated(stage: Stage) !void {
     {
         var db = try set.open();
         defer db.deinit();
-        try testing.expectError(error.Misuse, db.remintHistory());
         try testing.expectError(error.Busy, db.disableReplication());
         try testing.expectError(error.ReplicationHistoryDiscontinuity, fx.cut(&db));
     }
@@ -772,10 +774,11 @@ fn checkInvalidated(stage: Stage) !void {
     var db = try set.open();
     defer db.deinit();
     try expectHeld(&db);
-    try resolveAll(&db);
-    try testing.expect(try invalidated(&db));
     try db.remintHistory();
     try testing.expect(!try invalidated(&db));
+    try expectHeld(&db);
+    try set.expectOriginals(0);
+    try resolveAll(&db);
     try insert(&db, 4);
     try testing.expectEqual(@as(u64, 1), try fx.cut(&db));
 }
@@ -787,7 +790,7 @@ fn checkInvalidatedAll() !void {
     };
 }
 
-test "invalidation: before the streams start, between two prepare files and after them, every prepare resolves and then the history is re-minted" {
+test "invalidation: before the streams start, between two prepare files and after them, a re-mint keeps every prepare, which then resolves" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkInvalidatedAll();
 }
@@ -935,11 +938,11 @@ test "promotion chain: prepares made on A are open on B and on C, re-enabled eac
 
 /// The files of a closed set, put back before each run of a sweep: in place,
 /// since a main file that is another inode is another installation.
-const Snapshot = struct {
+pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     files: std.StringHashMapUnmanaged([]const u8) = .empty,
 
-    fn take(set: *const Set) !Snapshot {
+    pub fn take(set: *const Set) !Snapshot {
         var self: Snapshot = .{ .arena = .init(a) };
         errdefer self.arena.deinit();
         const keep = self.arena.allocator();
@@ -951,11 +954,11 @@ const Snapshot = struct {
         return self;
     }
 
-    fn deinit(self: *Snapshot) void {
+    pub fn deinit(self: *Snapshot) void {
         self.arena.deinit();
     }
 
-    fn restore(self: *const Snapshot, set: *const Set) !void {
+    pub fn restore(self: *const Snapshot, set: *const Set) !void {
         {
             var walker = try set.tmp.dir.walk(a);
             defer walker.deinit();
@@ -966,7 +969,14 @@ const Snapshot = struct {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         try set.tmp.dir.deleteTree(io, std.fs.path.basename(try std.fmt.bufPrint(&buffer, "{s}" ++ repl_state.dir_suffix, .{set.main})));
         var it = self.files.iterator();
-        while (it.next()) |file| try set.tmp.dir.writeFile(io, .{ .sub_path = file.key_ptr.*, .data = file.value_ptr.* });
+        while (it.next()) |file| {
+            // `<main>-repl/` of a snapshot taken with replication enabled.
+            if (std.fs.path.dirname(file.key_ptr.*)) |dir| set.tmp.dir.createDir(io, dir, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+            try set.tmp.dir.writeFile(io, .{ .sub_path = file.key_ptr.*, .data = file.value_ptr.* });
+        }
     }
 };
 
