@@ -83,14 +83,27 @@ fn queryInt(conn: *Conn, sql: [:0]const u8) i64 {
 /// view of every member. A bare statement reads each member's live WAL,
 /// which can hold a dead writer's published, fenced commit (Zova gives
 /// every autocommit query this read, database/cwal_set.zig).
+///
+/// The integrated engine reads it in an optimistic begin, as the writer's
+/// transactions begin: that begin recovers a fenced member first. A read
+/// does not, so it could leave out a dead writer's fenced commit that the
+/// writer's own first begin then completes, and the key would be taken
+/// (#550).
 fn firstKey(conn: *Conn, n: usize, buf: []u8) i64 {
-    conn.beginRead(0) catch |err| {
+    beginFirstKey(conn) catch |err| {
         out("writer-read-error {s}\n", .{@errorName(err)});
         cwal.flushPending();
         c.exit(if (err == error.Broken) 3 else 2);
     };
     defer conn.exec("rollback") catch {};
     return queryInt(conn, unionSql(buf, n, "select coalesce(max(k), 0) from u")) + 1;
+}
+
+fn beginFirstKey(conn: *Conn) cwal.Error!void {
+    if (@hasDecl(Conn, "beginOcc")) {
+        if (conn.mode == .cwal) return conn.beginOcc();
+    }
+    return conn.beginRead(0);
 }
 
 fn queryText(conn: *Conn, sql: [:0]const u8, buf: []u8) []const u8 {
