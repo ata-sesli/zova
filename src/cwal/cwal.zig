@@ -375,6 +375,7 @@ pub const fault = struct {
         if (!hooks) return;
         crash_at = envU64("CWAL_CRASH_AT") orelse 0;
         powerloss = (envU64("CWAL_POWERLOSS") orelse 0) != 0;
+        if (powerloss) overlay.readDirSync();
         trace = (envU64("CWAL_TRACE") orelse 0) != 0;
         // With CWAL_CRASH_TAG (a comma-separated list), CWAL_CRASH_AT counts
         // only events with one of those tags.
@@ -509,7 +510,34 @@ pub const fault = struct {
 /// of the file's pending writes and keeps the rest only in this process's
 /// view, never on disk, as Linux may after a writeback error. Single-threaded
 /// use only: power-loss runs use one writer process.
+///
+/// CWAL_PL_DIRSYNC sets what a directory sync makes durable (#302):
+/// `durable` (the default, Linux) as above; `darwin`, where SQLite's
+/// directory sync is a plain fsync, which hands the directory's entry
+/// changes to the drive's volatile cache only, and the next F_FULLFSYNC of
+/// any file (every sync this model sees) flushes that cache, while Zova's
+/// own directory syncs are F_FULLFSYNC; `darwin-fallback`, as `darwin`, but
+/// F_FULLFSYNC on a directory fails and Zova's directory syncs fall back
+/// to a plain fsync; `never` (a negative control), where SQLite's
+/// directory sync never makes anything durable.
 const overlay = struct {
+    const DirSync = enum { durable, darwin, darwin_fallback, never };
+    var dir_mode: DirSync = .durable;
+
+    fn readDirSync() void {
+        const value = std.mem.span(sys.getenv("CWAL_PL_DIRSYNC") orelse return);
+        dir_mode = if (std.mem.eql(u8, value, "darwin"))
+            .darwin
+        else if (std.mem.eql(u8, value, "darwin-fallback"))
+            .darwin_fallback
+        else if (std.mem.eql(u8, value, "never"))
+            .never
+        else if (std.mem.eql(u8, value, "durable"))
+            .durable
+        else
+            @panic("CWAL_PL_DIRSYNC: durable, darwin, darwin-fallback or never");
+    }
+
     const Pending = struct { offset: i64, data: []u8 };
     const Slot = struct {
         path: [:0]u8,
@@ -522,6 +550,9 @@ const overlay = struct {
         created: bool = false,
         /// Deleted without a directory sync: the file, renamed aside.
         deleted: ?[:0]u8 = null,
+        /// The creation or deletion reached the drive's cache through a
+        /// plain fsync of its directory, not stable storage (#302).
+        handed: bool = false,
         /// What a dead process wrote and did not sync (`leftUnsynced`).
         before: ?Before = null,
     };
@@ -534,6 +565,9 @@ const overlay = struct {
     const allocator = std.heap.c_allocator;
     /// What the last power loss did, for CWAL_PL_LOG.
     var lost_entries: u64 = 0;
+    /// Of the entry changes a crash lost or undid: those a plain directory
+    /// fsync had handed to the drive's cache (#302).
+    var handed_lost: u64 = 0;
     var revived: u64 = 0;
     var undone_truncates: u64 = 0;
     var scattered: u64 = 0;
@@ -639,7 +673,8 @@ const overlay = struct {
     }
 
     /// A successful sync: the file's truncation is durable, and with
-    /// `dir_sync` so is every directory change in its directory.
+    /// `dir_sync` (SQLite's directory sync after the file's) so is every
+    /// directory change in its directory.
     fn synced(path: []const u8, dir_sync: bool) void {
         if (find(path, false)) |slot| {
             if (slot.undo) |u| allocator.free(u.data);
@@ -648,6 +683,9 @@ const overlay = struct {
                 slot.before = null;
             };
         }
+        // On Darwin every file sync this model sees is F_FULLFSYNC, which
+        // flushes the drive's cache; SQLite syncs the directory after it.
+        cacheFlushed();
         if (dir_sync) dirSynced(path);
     }
 
@@ -656,16 +694,66 @@ const overlay = struct {
         return path[0..slash];
     }
 
+    /// SQLite synced the directory that holds `path`: a plain fsync on
+    /// Darwin, which ignores `PRAGMA fullfsync` there (#302).
     fn dirSynced(path: []const u8) void {
-        syncedDir(dirName(path));
+        switch (dir_mode) {
+            .durable => syncedDir(dirName(path)),
+            .darwin, .darwin_fallback => handedDir(dirName(path)),
+            .never => {},
+        }
     }
 
-    /// A successful sync of directory `dir`: every entry change in it is
-    /// durable.
-    fn syncedDir(dir: []const u8) void {
-        dirOpsSynced(dir);
+    /// Zova synced directory `dir` itself: F_FULLFSYNC on Darwin, with a
+    /// plain fsync as the fallback.
+    fn ownDirSynced(dir: []const u8) void {
+        switch (dir_mode) {
+            .durable => syncedDir(dir),
+            .darwin, .never => {
+                cacheFlushed();
+                syncedDir(dir);
+            },
+            .darwin_fallback => handedDir(dir),
+        }
+    }
+
+    /// A plain fsync of directory `dir` on Darwin: its entry changes so far
+    /// reach the drive's volatile cache, and a crash before the next cache
+    /// flush may still lose them.
+    fn handedDir(dir: []const u8) void {
+        for (dir_ops.items) |*op| {
+            if (std.mem.eql(u8, op.dir, dir)) op.handed = true;
+        }
         for (slots.items) |*slot| {
-            if (!std.mem.eql(u8, dirName(slot.path), dir)) continue;
+            if (std.mem.eql(u8, dirName(slot.path), dir) and (slot.created or slot.deleted != null)) slot.handed = true;
+        }
+    }
+
+    /// The drive flushed its cache (F_FULLFSYNC of any file): every entry
+    /// change a plain directory fsync handed to it is durable.
+    fn cacheFlushed() void {
+        if (dir_mode == .durable) return;
+        var removed: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (removed.items) |dir| allocator.free(dir);
+            removed.deinit(allocator);
+        }
+        var i: usize = 0;
+        while (i < dir_ops.items.len) {
+            const op = &dir_ops.items[i];
+            if (!op.handed) {
+                i += 1;
+                continue;
+            }
+            if (op.kind == .rmdir) removed.append(allocator, dupeZ(op.path)) catch @panic("oom");
+            freeOp(op, false);
+            _ = dir_ops.orderedRemove(i);
+        }
+        // A removed directory's own changes went before its removal.
+        for (removed.items) |dir| dirOpsSynced(dir);
+        for (slots.items) |*slot| {
+            if (!slot.handed) continue;
+            slot.handed = false;
             slot.created = false;
             if (slot.deleted) |saved| {
                 _ = sys.unlink(saved.ptr);
@@ -675,8 +763,26 @@ const overlay = struct {
         }
     }
 
+    /// A successful sync of directory `dir`: every entry change in it is
+    /// durable.
+    fn syncedDir(dir: []const u8) void {
+        dirOpsSynced(dir);
+        for (slots.items) |*slot| {
+            if (!std.mem.eql(u8, dirName(slot.path), dir)) continue;
+            slot.created = false;
+            slot.handed = false;
+            if (slot.deleted) |saved| {
+                _ = sys.unlink(saved.ptr);
+                allocator.free(saved);
+                slot.deleted = null;
+            }
+        }
+    }
+
     fn created(path: []const u8) void {
-        find(path, true).?.created = true;
+        const slot = find(path, true).?;
+        slot.created = true;
+        slot.handed = false;
     }
 
     /// Before truncating `path` to `size` (earlier writes already flushed):
@@ -748,6 +854,7 @@ const overlay = struct {
         freeList(&slot.ghosts);
         if (slot.undo) |u| allocator.free(u.data);
         slot.undo = null;
+        slot.handed = false;
         if (slot.created or slot.deleted != null) {
             // Its creation was never durable: at a crash the older file (if
             // a deletion before it was not durable either) or nothing.
@@ -785,6 +892,8 @@ const overlay = struct {
         /// works.
         saved: ?[:0]u8 = null,
         kept: bool = false,
+        /// As `Slot.handed`.
+        handed: bool = false,
     };
     var dir_ops: std.ArrayList(DirOp) = .empty;
     /// Every rename `opRename` made, in order, for the life of the process:
@@ -945,6 +1054,7 @@ const overlay = struct {
                 continue;
             }
             undone_dir_ops += 1;
+            if (op.handed) handed_lost += 1;
             switch (op.kind) {
                 .create => _ = sys.unlink(op.path.ptr),
                 .rename => {
@@ -982,6 +1092,7 @@ const overlay = struct {
                     // The deletion (and any re-creation) is lost.
                     _ = sys.rename(saved.ptr, slot.path.ptr);
                     revived += 1;
+                    if (slot.handed) handed_lost += 1;
                     continue;
                 }
                 _ = sys.unlink(saved.ptr);
@@ -989,6 +1100,7 @@ const overlay = struct {
             if (slot.created and fault.random() % 3 == 0) {
                 _ = sys.unlink(slot.path.ptr);
                 lost_entries += 1;
+                if (slot.handed) handed_lost += 1;
                 continue;
             }
             if (slot.before) |b| {
@@ -1026,7 +1138,7 @@ const overlay = struct {
             const fd = libc.open(log_path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
             if (fd >= 0) {
                 var buf: [256]u8 = undefined;
-                const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} undone_dir_ops={d} failures={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, undone_dir_ops, fault.failureCount() }) catch "";
+                const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} undone_dir_ops={d} handed_lost={d} failures={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, undone_dir_ops, handed_lost, fault.failureCount() }) catch "";
                 _ = sys.write(fd, line.ptr, line.len);
                 _ = sys.close(fd);
             }
@@ -1197,10 +1309,22 @@ pub const raw_file = struct {
         if (fault.powerLoss()) overlay.opCreated(modelPath(path, &buf));
     }
 
+    /// A file created outside the CWAL VFS by a plain SQLite connection
+    /// whose first rollback journal synced the file's directory before the
+    /// connection returned: a new store file (`createStore`, #302). Its
+    /// entry is as durable as SQLite's directory sync makes it.
+    pub fn createdBySqlite(path: [:0]const u8) void {
+        var buf: PathBuf = undefined;
+        if (!fault.powerLoss()) return;
+        const p = modelPath(path, &buf);
+        overlay.opCreated(p);
+        overlay.dirSynced(p);
+    }
+
     /// Directory `dir` was synced.
     pub fn dirSynced(dir: [:0]const u8) void {
         var buf: PathBuf = undefined;
-        if (fault.powerLoss()) overlay.syncedDir(modelDir(dir, &buf));
+        if (fault.powerLoss()) overlay.ownDirSynced(modelDir(dir, &buf));
     }
 
     fn renameIn(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) c_int {

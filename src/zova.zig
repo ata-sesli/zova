@@ -4322,7 +4322,10 @@ pub const Database = struct {
         const schema = kind.schema(name, slot);
 
         // Step 5.
-        if (mode == .split) try storage.create(path);
+        if (mode == .split) {
+            try storage.create(path);
+            cwal_set.createdOutside(path);
+        }
         var key_written = false;
         var grown = false;
         var undo = true;
