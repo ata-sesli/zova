@@ -1901,7 +1901,10 @@ fn healAcrossRecovery(s: *Scenario) !void {
 /// header is past the cut, so the open takes SQLite's checkpoint lock, and
 /// SQLite's wal-index recovery inside that open needs the same byte
 /// exclusively: it cannot run there. The read must not wait out SQLite's
-/// retries (about 10 s, then SQLITE_PROTOCOL) for it.
+/// retries (about 10 s, then SQLITE_PROTOCOL) for it, nor its own busy
+/// handler's (r's busy timeout, 1 s): the open ends at once and the
+/// rebuild runs outside it. Mutation open-rebuilds-inside keeps the
+/// rebuild inside the open.
 fn tornAtOpen(s: *Scenario) !void {
     const d = try s.proc("d", .{ .wait_ms = 1000 });
     const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000, .env = &.{.{ "CWAL_PAUSE", "snap" }} });
@@ -1929,7 +1932,7 @@ fn tornAtOpen(s: *Scenario) !void {
     const ms = (now() - t0) / std.time.ns_per_ms;
     s.note("r begin after {d} ms: {?s}", .{ ms, res });
     if (!isOk(res)) s.violation("TORN r begin: {?s}", .{res});
-    if (ms > 3000) s.violation("TORN r's snapshot open waited {d} ms for the wal-index", .{ms});
+    if (ms > 500) s.violation("TORN r's snapshot open waited {d} ms for the wal-index", .{ms});
     r.abort();
     expectView(s, r, "after its begin", &before);
     expectView(s, d, "after the reader", &before);
@@ -4003,7 +4006,7 @@ test "mw H7 reads while fence recovery waits for an outside reader (#416)" {
 }
 
 test "mw H8 a snapshot open finds a header torn after its cut (#554)" {
-    try directed("H8 torn at open", 3, tornAtOpen, &.{.declared}, &.{});
+    try directed("H8 torn at open", 3, tornAtOpen, &.{.declared}, &.{.{ .mode = .declared, .mutate = "open-rebuilds-inside" }});
 }
 
 test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
