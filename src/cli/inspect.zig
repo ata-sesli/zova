@@ -26,8 +26,7 @@ const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat
 const boundedCommandUsageMessage = @import("parse.zig").boundedCommandUsageMessage;
 const default_list_limit = @import("common.zig").default_list_limit;
 const StorePlace = @import("common.zig").StorePlace;
-const diagnosticObjectSchemaPrefix = @import("common.zig").diagnosticObjectSchemaPrefix;
-const diagnosticVectorSchemaPrefix = @import("common.zig").diagnosticVectorSchemaPrefix;
+const namedStorePlace = @import("common.zig").namedStorePlace;
 const storePlaces = @import("common.zig").storePlaces;
 const fileSize = @import("common.zig").fileSize;
 const fileSizeWithSuffix = @import("common.zig").fileSizeWithSuffix;
@@ -50,6 +49,7 @@ const scalarTextAlloc = @import("common.zig").scalarTextAlloc;
 const scalarU64 = @import("common.zig").scalarU64;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const vectorInspectErrorFormat = @import("render.zig").vectorInspectErrorFormat;
+const writeJsonErrorWithKind = @import("render.zig").writeJsonErrorWithKind;
 const writeChunkJson = @import("inspect_render.zig").writeChunkJson;
 const writeChunkText = @import("inspect_render.zig").writeChunkText;
 const writeChunksJson = @import("inspect_render.zig").writeChunksJson;
@@ -116,6 +116,7 @@ pub fn infoCommand(
     var summary = try loadDatabaseSummary(allocator, &db, path);
     defer summary.deinit(allocator);
     summary.protocol = protocol;
+    summary.stores = try db.listStores(allocator);
 
     switch (format) {
         .text => try writeInfoText(stdout, raw_path, summary),
@@ -187,8 +188,9 @@ pub fn objectsCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "objects", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.ObjectStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "objects", parsed.format, .object, parsed.store, err);
 
-    var list = try loadObjectList(allocator, &db, parsed.limit);
+    var list = try loadObjectList(allocator, &db, place.prefix(), parsed.limit);
     defer list.deinit(allocator);
 
     switch (parsed.format) {
@@ -213,8 +215,9 @@ pub fn objectCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "object", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.ObjectStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "object", parsed.format, .object, parsed.store, err);
 
-    var detail = loadObjectDetail(allocator, &db, id, parsed.limit) catch |err| return inspectErrorFormat(stderr, "object", parsed.format, err);
+    var detail = loadObjectDetail(allocator, &db, place.prefix(), id, parsed.limit) catch |err| return inspectErrorFormat(stderr, "object", parsed.format, err);
     defer detail.deinit(allocator);
 
     switch (parsed.format) {
@@ -237,8 +240,9 @@ pub fn chunksCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "chunks", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.ObjectStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "chunks", parsed.format, .object, parsed.store, err);
 
-    var list = try loadChunkList(allocator, &db, parsed.limit);
+    var list = try loadChunkList(allocator, &db, place.prefix(), parsed.limit);
     defer list.deinit(allocator);
 
     switch (parsed.format) {
@@ -263,8 +267,9 @@ pub fn chunkCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "chunk", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.ObjectStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "chunk", parsed.format, .object, parsed.store, err);
 
-    var detail = loadChunkDetail(allocator, &db, id, parsed.limit) catch |err| return inspectErrorFormat(stderr, "chunk", parsed.format, err);
+    var detail = loadChunkDetail(allocator, &db, place.prefix(), id, parsed.limit) catch |err| return inspectErrorFormat(stderr, "chunk", parsed.format, err);
     defer detail.deinit(allocator);
 
     switch (parsed.format) {
@@ -287,8 +292,9 @@ pub fn vectorsCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "vectors", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.VectorStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "vectors", parsed.format, .vector, parsed.store, err);
 
-    var list = try loadVectorCollectionList(allocator, &db, parsed.limit);
+    var list = try loadVectorCollectionList(allocator, &db, place.prefix(), parsed.limit);
     defer list.deinit(allocator);
 
     switch (parsed.format) {
@@ -316,8 +322,9 @@ pub fn vectorCollectionCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "vector-collection", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.VectorStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "vector-collection", parsed.format, .vector, parsed.store, err);
 
-    var detail = loadVectorCollectionDetail(allocator, &db, name, parsed.limit) catch |err| return vectorInspectErrorFormat(stderr, "vector-collection", parsed.format, err);
+    var detail = loadVectorCollectionDetail(allocator, &db, place.prefix(), name, parsed.limit) catch |err| return vectorInspectErrorFormat(stderr, "vector-collection", parsed.format, err);
     defer detail.deinit(allocator);
 
     switch (parsed.format) {
@@ -340,8 +347,9 @@ pub fn graphsCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "graphs", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.GraphStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "graphs", parsed.format, .graph, parsed.store, err);
 
-    var list = try db.listGraphs(allocator);
+    var list = try place.view.listGraphs(allocator);
     defer list.deinit(allocator);
     const visible_len = @min(parsed.limit, list.items.len);
     const visible = list.items[0..visible_len];
@@ -368,8 +376,9 @@ pub fn graphCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "graph", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.GraphStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "graph", parsed.format, .graph, parsed.store, err);
 
-    var info = db.graphInfo(allocator, graph_name) catch |err| return graphInspectErrorFormat(stderr, "graph", parsed.format, err);
+    var info = place.view.graphInfo(allocator, graph_name) catch |err| return graphInspectErrorFormat(stderr, "graph", parsed.format, err);
     defer info.deinit(allocator);
 
     switch (parsed.format) {
@@ -392,8 +401,9 @@ pub fn graphNodeCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "graph-node", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.GraphStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "graph-node", parsed.format, .graph, parsed.store, err);
 
-    var node = db.getGraphNode(allocator, parsed.graph_name, parsed.node_id) catch |err| return graphInspectErrorFormat(stderr, "graph-node", parsed.format, err);
+    var node = place.view.getGraphNode(allocator, parsed.graph_name, parsed.node_id) catch |err| return graphInspectErrorFormat(stderr, "graph-node", parsed.format, err);
     defer node.deinit(allocator);
 
     switch (parsed.format) {
@@ -416,9 +426,10 @@ pub fn graphNeighborsCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "graph-neighbors", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.GraphStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "graph-neighbors", parsed.format, .graph, parsed.store, err);
 
     const requested_limit = if (parsed.limit == std.math.maxInt(usize)) parsed.limit else parsed.limit + 1;
-    var neighbors = db.graphNeighbors(allocator, .{
+    var neighbors = place.view.graphNeighbors(allocator, .{
         .graph_name = parsed.graph_name,
         .node_id = parsed.node_id,
         .direction = if (parsed.incoming) .incoming else .outgoing,
@@ -451,9 +462,10 @@ pub fn graphWalkCommand(
 
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "graph-walk", parsed.format, err);
     defer db.deinit();
+    const place = namedStorePlace(zova.GraphStoreView, &db, parsed.store) catch |err| return storeErrorFormat(stderr, "graph-walk", parsed.format, .graph, parsed.store, err);
 
     const requested_limit = if (parsed.limit == std.math.maxInt(usize)) parsed.limit else parsed.limit + 1;
-    var walk = db.graphWalk(allocator, .{
+    var walk = place.view.graphWalk(allocator, .{
         .graph_name = parsed.graph_name,
         .start_node_id = parsed.node_id,
         .edge_type = parsed.edge_type,
@@ -481,6 +493,7 @@ pub fn tablesCommand(
     stderr: *std.Io.Writer,
 ) !u8 {
     const parsed = parseBoundedCommandArgs(args, false) catch |err| return usageErrorFormat(stderr, "tables", boundedCommandErrorFormat(args), boundedCommandUsageMessage("tables", err));
+    if (parsed.store != null) return usageErrorFormat(stderr, "tables", parsed.format, "tables takes no --store: SQL tables live in main");
     const path = try allocator.dupeSentinel(u8, parsed.path, 0);
     defer allocator.free(path);
 
@@ -498,6 +511,17 @@ pub fn tablesCommand(
 }
 
 /// A standby's positions, read without its lock, or a source's status.
+/// A `--store NAME` that names no place of the command's kind, or a failure
+/// to find its place (#299).
+fn storeErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, kind: zova.StoreKind, name: ?[]const u8, err: anyerror) !u8 {
+    if (err != error.BoundStoreNotFound) return inspectErrorFormat(stderr, command, format, err);
+    switch (format) {
+        .text => try stderr.print("{s}: not found: no {s} store named {s} is bound\n", .{ command, @tagName(kind), name orelse "default" }),
+        .json => try writeJsonErrorWithKind(stderr, command, "not found", @errorName(err)),
+    }
+    return ExitCode.check_failed;
+}
+
 fn loadReplicationSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]const u8) !?ReplicationSummary {
     if (try zova.replication.Standby.readPositions(allocator, path)) |positions| return .{ .standby = positions };
     const status = try db.replicationStatus(allocator);
@@ -699,8 +723,7 @@ fn loadStatsSummary(allocator: std.mem.Allocator, db: *zova.Database, path: [:0]
     };
 }
 
-fn loadObjectList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) !ObjectList {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+fn loadObjectList(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, limit: usize) !ObjectList {
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select object_id, size_bytes, chunk_count, chunker
         \\from {s}_zova_objects
@@ -735,8 +758,7 @@ fn loadObjectList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize
     };
 }
 
-fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectId, limit: usize) !ObjectDetail {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, id: zova.ObjectId, limit: usize) !ObjectDetail {
     const metadata_sql = try std.fmt.allocPrintSentinel(allocator, "select object_id, size_bytes, chunk_count, chunker from {s}_zova_objects where object_id = ?", .{prefix}, 0);
     defer allocator.free(metadata_sql);
     var metadata = try db.prepare(metadata_sql);
@@ -797,8 +819,7 @@ fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.O
     };
 }
 
-fn loadChunkList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) !ChunkList {
-    const prefix = diagnosticObjectSchemaPrefix(db);
+fn loadChunkList(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, limit: usize) !ChunkList {
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select c.chunk_hash, c.size_bytes, count(oc.chunk_hash)
         \\from {s}_zova_chunks c
@@ -835,8 +856,8 @@ fn loadChunkList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize)
     };
 }
 
-fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectChunkId, limit: usize) !ChunkDetail {
-    const metadata_sql = try std.fmt.allocPrintSentinel(allocator, "select chunk_hash, size_bytes from {s}_zova_chunks where chunk_hash = ?", .{diagnosticObjectSchemaPrefix(db)}, 0);
+fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, id: zova.ObjectChunkId, limit: usize) !ChunkDetail {
+    const metadata_sql = try std.fmt.allocPrintSentinel(allocator, "select chunk_hash, size_bytes from {s}_zova_chunks where chunk_hash = ?", .{prefix}, 0);
     defer allocator.free(metadata_sql);
     var metadata = try db.prepare(metadata_sql);
     defer metadata.deinit();
@@ -848,9 +869,9 @@ fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.Ob
     const id_hex = try lowerHexAlloc(allocator, metadata.columnBlob(0));
     errdefer allocator.free(id_hex);
     const size_bytes: u64 = std.math.cast(u64, metadata.columnInt64(1)) orelse return error.ObjectCorrupt;
-    const reference_count = try chunkReferenceCount(allocator, db, id);
+    const reference_count = try chunkReferenceCount(allocator, db, prefix, id);
 
-    const references = try loadChunkReferences(allocator, db, id, limit);
+    const references = try loadChunkReferences(allocator, db, prefix, id, limit);
     errdefer {
         for (references) |*item| item.deinit(allocator);
         allocator.free(references);
@@ -866,8 +887,8 @@ fn loadChunkDetail(allocator: std.mem.Allocator, db: *zova.Database, id: zova.Ob
     };
 }
 
-fn chunkReferenceCount(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectChunkId) !u64 {
-    const sql = try std.fmt.allocPrintSentinel(allocator, "select count(*) from {s}_zova_object_chunks where chunk_hash = ?", .{diagnosticObjectSchemaPrefix(db)}, 0);
+fn chunkReferenceCount(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, id: zova.ObjectChunkId) !u64 {
+    const sql = try std.fmt.allocPrintSentinel(allocator, "select count(*) from {s}_zova_object_chunks where chunk_hash = ?", .{prefix}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
     defer stmt.deinit();
@@ -878,14 +899,14 @@ fn chunkReferenceCount(allocator: std.mem.Allocator, db: *zova.Database, id: zov
     };
 }
 
-fn loadChunkReferences(allocator: std.mem.Allocator, db: *zova.Database, id: zova.ObjectChunkId, limit: usize) ![]ChunkReference {
+fn loadChunkReferences(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, id: zova.ObjectChunkId, limit: usize) ![]ChunkReference {
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select object_id, chunk_index, offset, size_bytes
         \\from {s}_zova_object_chunks
         \\where chunk_hash = ?
         \\order by hex(object_id), chunk_index
         \\limit ?
-    , .{diagnosticObjectSchemaPrefix(db)}, 0);
+    , .{prefix}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
     defer stmt.deinit();
@@ -954,8 +975,7 @@ fn loadVectorCollectionStats(allocator: std.mem.Allocator, db: *zova.Database) !
     return try items.toOwnedSlice(allocator);
 }
 
-fn loadVectorCollectionList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize) !VectorCollectionListSummary {
-    const prefix = diagnosticVectorSchemaPrefix(db);
+fn loadVectorCollectionList(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, limit: usize) !VectorCollectionListSummary {
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
         \\from {s}_zova_vector_collections vc
@@ -992,8 +1012,7 @@ fn loadVectorCollectionList(allocator: std.mem.Allocator, db: *zova.Database, li
     };
 }
 
-fn loadVectorCollectionDetail(allocator: std.mem.Allocator, db: *zova.Database, name: []const u8, limit: usize) !VectorCollectionDetail {
-    const prefix = diagnosticVectorSchemaPrefix(db);
+fn loadVectorCollectionDetail(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, name: []const u8, limit: usize) !VectorCollectionDetail {
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select vc.name, vc.dimensions, vc.metric, count(v.vector_id), coalesce(sum(length(v."values")), 0)
         \\from {s}_zova_vector_collections vc
@@ -1015,7 +1034,7 @@ fn loadVectorCollectionDetail(allocator: std.mem.Allocator, db: *zova.Database, 
     errdefer allocator.free(metric);
     const vector_count: u64 = @intCast(stmt.columnInt64(3));
 
-    const ids = try loadVectorIds(allocator, db, name, limit);
+    const ids = try loadVectorIds(allocator, db, prefix, name, limit);
     errdefer {
         for (ids) |id| allocator.free(id);
         allocator.free(ids);
@@ -1032,8 +1051,7 @@ fn loadVectorCollectionDetail(allocator: std.mem.Allocator, db: *zova.Database, 
     };
 }
 
-fn loadVectorIds(allocator: std.mem.Allocator, db: *zova.Database, collection_name: []const u8, limit: usize) ![][]u8 {
-    const prefix = diagnosticVectorSchemaPrefix(db);
+fn loadVectorIds(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, collection_name: []const u8, limit: usize) ![][]u8 {
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select v.vector_id
         \\from {s}_zova_vectors v

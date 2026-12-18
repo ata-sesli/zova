@@ -298,16 +298,17 @@ pub fn storePlaces(
     return buffer[0..found.len];
 }
 
-pub fn diagnosticObjectSchemaPrefix(db: *zova.Database) []const u8 {
-    var stmt = db.prepare("select 1 from object_store.sqlite_master limit 1") catch return "";
-    defer stmt.deinit();
-    return "object_store.";
-}
-
-pub fn diagnosticVectorSchemaPrefix(db: *zova.Database) []const u8 {
-    var stmt = db.prepare("select 1 from vector_store.sqlite_master limit 1") catch return "";
-    defer stmt.deinit();
-    return "vector_store.";
+/// The place `--store NAME` reads (#299): the bound store `name` of
+/// `View`'s kind, or main's own tables while no store of the kind is bound
+/// and `name` is `default`. A null `name` is `default`.
+/// `BoundStoreNotFound` when no such place exists.
+pub fn namedStorePlace(comptime View: type, db: *zova.Database, name: ?[]const u8) !StorePlace(View) {
+    const wanted = name orelse "default";
+    var buffer: [zova.max_bound_store_slot]StorePlace(View) = undefined;
+    for (try storePlaces(View, db, &buffer)) |place| {
+        if (std.mem.eql(u8, place.name() orelse "default", wanted)) return place;
+    }
+    return error.BoundStoreNotFound;
 }
 
 pub fn diagnosticGraphSchemaPrefix(db: *zova.Database) []const u8 {

@@ -79,6 +79,9 @@ pub fn writeInfoText(stdout: *std.Io.Writer, path: []const u8, summary: Database
     });
     try stdout.print("commit_protocol: {s}\n", .{@tagName(summary.commit_protocol)});
     if (summary.protocol) |protocol| try stdout.print("protocol: {s}\n", .{protocol.label()});
+    for (summary.stores.items) |store| {
+        try stdout.print("bound_store: kind={s} name={s} slot={d} path={s}\n", .{ @tagName(store.kind), store.name, store.slot, store.path });
+    }
     try writeReplicationText(stdout, summary.replication);
     try writePreparedText(stdout, summary);
 }
@@ -188,6 +191,21 @@ pub fn writeInfoJson(stdout: *std.Io.Writer, summary: DatabaseSummary) !void {
         try stdout.writeAll("  \"protocol\": ");
         try writeJsonString(stdout, protocol.label());
         try stdout.writeAll(",\n");
+    }
+    if (summary.stores.items.len != 0) {
+        try stdout.writeAll("  \"bound_stores\": [");
+        for (summary.stores.items, 0..) |store, index| {
+            try stdout.writeAll(if (index == 0) "\n    {\"kind\": " else ",\n    {\"kind\": ");
+            try writeJsonString(stdout, @tagName(store.kind));
+            try stdout.writeAll(", \"name\": ");
+            try writeJsonString(stdout, store.name);
+            try stdout.print(", \"slot\": {d}, \"path\": ", .{store.slot});
+            try writeJsonString(stdout, store.path);
+            try stdout.writeAll(", \"store_id\": ");
+            try writeJsonString(stdout, store.store_id);
+            try stdout.writeAll("}");
+        }
+        try stdout.writeAll("\n  ],\n");
     }
     if (summary.replication) |replication| {
         try stdout.writeAll("  \"replication\": ");

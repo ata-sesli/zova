@@ -483,6 +483,20 @@ Use the matching `object-store unbind`, `vector-store unbind`, or
 `graph-store unbind` command to remove binding metadata without deleting the
 store file.
 
+A database can bind up to 30 stores, several of one kind, each under a name of
+1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. `bind`,
+`unbind`, `info` and `split` take `--name <name>` and act on the store named
+`default` without it; `info` without `--name` lists every store of its kind, and
+`zova info` lists every bound store. The read commands (`objects`, `object`,
+`chunks`, `chunk`, `vectors`, `vector-collection`, `graphs`, `graph`,
+`graph-node`, `graph-neighbors`, `graph-walk`) take `--store <name>` and read
+`default` without it:
+
+```sh
+zova vector-store bind --name images main.zova images.zova
+zova vectors --store images main.zova
+```
+
 The same create, bind, split, unbind and info operations are in the C ABI
 (`zova_database_create_store`, `zova_database_bind_store`,
 `zova_database_split_store`, `zova_database_unbind_store` and
@@ -527,8 +541,7 @@ explain split-file states during open, `doctor`, and `check --deep`.
 
 This is local, manual storage placement. It is not distributed storage, cloud
 sync, automatic path repair, or a multi-file transaction guarantee. Zova
-supports at most three optional stores total: one object store, one vector
-store, and one graph store. Multiple named stores are deferred.
+binds at most 30 stores.
 
 The streaming `ObjectWriter` is the one object API that still rejects a
 caller-owned transaction for the main file, because it holds no transaction
