@@ -43,12 +43,17 @@ Checks:
 
   ./m1_source.py                 # A6: every case, mutations included
   ./m1_source.py --case none     # one case; --trace prints the trace
-  ./m1_source.py --s2            # Gate S S2 bounds (3 members, more commits)
+  ./m1_source.py --s2            # Gate S S2 bounds (3 members, 4 commits)
+  ./m1_source.py --s2 --max-states N --progress
+                                 # compact explorer: N states, levels on disk
+  ./m1_source.py --parity        # A6: both explorers agree on every case
 """
 import argparse
 import hashlib
 import marshal
+import os
 import sys
+import tempfile
 import time
 from collections import deque
 
@@ -572,7 +577,12 @@ class Model:
             raise Viol(f"FI false discontinuity via {label}")
 
     # -- search ---------------------------------------------------------
-    def run(self, trace=False, progress=None):
+    def run(self, trace=False, progress=None, max_states=None, work_dir=None):
+        """(states expanded, violation or None, trace or None, states seen).
+        With `max_states`, the compact explorer (`run_compact`); otherwise
+        the visited set is a Python set and the queue a deque in memory."""
+        if max_states is not None and not trace:
+            return self.run_compact(max_states, work_dir, progress)
         start = self.init().key()
         enc = marshal.dumps
         dig = lambda b: int.from_bytes(hashlib.blake2b(b, digest_size=16).digest(), "little")
@@ -594,7 +604,7 @@ class Model:
                         raise s
                     self.check(s, label)
                 except Viol as v:
-                    return n, str(v), self.trace(parents, b, label) if trace else None
+                    return n, str(v), self.trace(parents, b, label) if trace else None, len(visited)
                 k2 = s.key()
                 b2 = enc(k2)
                 d = dig(b2)
@@ -603,7 +613,50 @@ class Model:
                     if trace:
                         parents[b2] = (b, label)
                     q.append(b2)
-        return n, None, None
+        return n, None, None, len(visited)
+
+    def run_compact(self, max_states, work_dir, progress):
+        """`run` for bounds whose visited set does not fit a Python set: the
+        same breadth-first search, in the same order, with the visited set
+        in a `DigestTable` (about 21 bytes per state, allocated whole for
+        `max_states`) and each BFS level in a file under `work_dir`."""
+        enc = marshal.dumps
+        dig = lambda b: hashlib.blake2b(b, digest_size=16).digest()
+        visited = DigestTable(max_states)
+        b0 = enc(self.init().key())
+        visited.add(dig(b0))
+        n = 0
+        t0 = time.time()
+        with tempfile.TemporaryDirectory(prefix="m1-levels-", dir=work_dir) as tmp:
+            level = 0
+            path = os.path.join(tmp, "level-0")
+            with open(path, "wb") as f:
+                write_record(f, b0)
+            count = 1
+            while count:
+                next_path = os.path.join(tmp, f"level-{level + 1}")
+                count = 0
+                with open(path, "rb") as f, open(next_path, "wb") as out:
+                    for b in read_records(f):
+                        k = marshal.loads(b)
+                        n += 1
+                        if progress and n % 500000 == 0:
+                            progress(n, visited.n, time.time() - t0)
+                        for label, s in self.successors(k):
+                            try:
+                                if isinstance(s, Viol):
+                                    raise s
+                                self.check(s, label)
+                            except Viol as v:
+                                return n, str(v), None, visited.n
+                            b2 = enc(s.key())
+                            if visited.add(dig(b2)):
+                                write_record(out, b2)
+                                count += 1
+                os.unlink(path)
+                path = next_path
+                level += 1
+        return n, None, None, visited.n
 
     def trace(self, parents, b, label):
         out = [label]
@@ -611,6 +664,61 @@ class Model:
             b, lab = parents[b]
             out.append(lab)
         return list(reversed(out))
+
+
+class TableFull(Exception):
+    pass
+
+
+class DigestTable:
+    """A set of 16-byte digests: open addressing with linear probing over
+    one zeroed bytearray of 16-byte slots, at most 3/4 full. The all-zero
+    digest marks an empty slot; a real one (probability 2^-128) is stored
+    as the digest 1, which it would collide with in any case."""
+
+    ZERO = bytes(16)
+    ONE = (1).to_bytes(16, "little")
+
+    def __init__(self, max_states):
+        self.max = max_states
+        self.slots = max_states * 4 // 3 + 1
+        self.table = bytearray(16 * self.slots)
+        self.n = 0
+
+    def add(self, d):
+        """True if `d` was not in the set (it is now)."""
+        if d == self.ZERO:
+            d = self.ONE
+        t = self.table
+        slots = self.slots
+        i = int.from_bytes(d[:8], "little") % slots
+        while True:
+            o = i << 4
+            here = t[o:o + 16]
+            if here == d:
+                return False
+            if here == self.ZERO:
+                if self.n >= self.max:
+                    raise TableFull(f"more than --max-states {self.max} states")
+                t[o:o + 16] = d
+                self.n += 1
+                return True
+            i += 1
+            if i == slots:
+                i = 0
+
+
+def write_record(f, b):
+    f.write(len(b).to_bytes(4, "little"))
+    f.write(b)
+
+
+def read_records(f):
+    while True:
+        h = f.read(4)
+        if not h:
+            return
+        yield f.read(int.from_bytes(h, "little"))
 
 
 # The H10 process outside its residual window: it deletes member 0's WAL
@@ -636,7 +744,9 @@ def cases(s2=False, quick=False):
     """(name, kwargs, expected): expected False = must pass, True = must be
     caught, None = the documented residual, reported either way."""
     # A6: 3 commits reach every rule (the copy-lag limit is 3).
-    b = dict(members=3, commits=5) if s2 else dict(commits=3)
+    # S2 (D2, #370): 3 members and 4 commits; a case that sets its own
+    # commit count keeps it.
+    b = dict(members=3, commits=4) if s2 else dict(commits=3)
     if quick:
         b = dict(commits=2, limit=2)
     out = [
@@ -665,16 +775,28 @@ def cases(s2=False, quick=False):
     return out
 
 
+# With --max-states, --trace reruns a violating case in memory only up to
+# this many states seen (a few hundred bytes each).
+TRACE_MAX_STATES = 1_000_000
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--case", action="append", help="run only this case (repeatable)")
     ap.add_argument("--s2", action="store_true", help="Gate S S2 bounds")
-    ap.add_argument("--trace", action="store_true", help="print the trace of each violation (a second search)")
+    ap.add_argument("--trace", action="store_true", help="print the trace of each violation (a second search, in memory; with --max-states only up to TRACE_MAX_STATES states seen)")
     ap.add_argument("--quick", action="store_true", help="CI bounds: 2 commits, copy-lag limit 2")
     ap.add_argument("--members", type=int, help="override the member count")
     ap.add_argument("--commits", type=int, help="override the commit bound")
     ap.add_argument("--progress", action="store_true")
+    ap.add_argument("--max-states", type=int,
+                    help="compact explorer: room for this many states (about 21 bytes each), BFS levels on disk")
+    ap.add_argument("--work-dir", help="directory for the compact explorer's level files (default: the temporary directory)")
+    ap.add_argument("--parity", action="store_true",
+                    help="run each case with both explorers and require the same states and violation, and the expected verdict")
     a = ap.parse_args()
+    if a.parity:
+        sys.exit(parity(a))
     failed = 0
     for name, kw, expect in cases(a.s2, a.quick):
         if a.case and name not in a.case:
@@ -685,22 +807,65 @@ def main():
             kw["commits"] = a.commits
         t0 = time.time()
         prog = (lambda n, v, t: print(f"  .. {n} states expanded, {v} seen, {t:.0f} s", file=sys.stderr, flush=True)) if a.progress else None
-        n, viol, tr = Model(**kw).run(progress=prog)
+        try:
+            n, viol, tr, seen = Model(**kw).run(progress=prog, max_states=a.max_states, work_dir=a.work_dir)
+        except TableFull as e:
+            print(f"M1 {name:34} {e}", flush=True)
+            failed += 1
+            continue
+        note = ""
         if viol and a.trace:
-            _, _, tr = Model(**kw).run(trace=True)
+            # The trace search sees the same states before the violation and
+            # keeps each one's parent in memory, which a compact run's
+            # bounds may not fit.
+            if a.max_states is None or seen <= TRACE_MAX_STATES:
+                _, _, tr, _ = Model(**kw).run(trace=True)
+            else:
+                note = f" (no trace: {seen} states seen, more than the in-memory trace search's {TRACE_MAX_STATES})"
         dt = time.time() - t0
-        if expect is None:
-            verdict = ("found" if viol else "not found") + " (reported, not required)"
-        elif expect:
-            verdict = "caught" if viol else "NOT CAUGHT"
-            failed += not viol
-        else:
-            verdict = "ok" if not viol else "VIOLATION"
-            failed += bool(viol)
-        print(f"M1 {name:34} states={n:9} {dt:7.1f}s {verdict}{': ' + viol if viol else ''}", flush=True)
+        verdict, bad = verdict_of(viol, expect)
+        failed += bad
+        print(f"M1 {name:34} states={n:9} {dt:7.1f}s {verdict}{': ' + viol if viol else ''}{note}", flush=True)
         if tr:
             print("    trace:", " -> ".join(tr), flush=True)
     sys.exit(1 if failed else 0)
+
+
+def verdict_of(viol, expect):
+    """(verdict text, whether it fails) of a case's violation or None."""
+    if expect is None:
+        return ("found" if viol else "not found") + " (reported, not required)", False
+    if expect:
+        return ("caught", False) if viol else ("NOT CAUGHT", True)
+    return ("ok", False) if not viol else ("VIOLATION", True)
+
+
+def parity(a):
+    """The compact explorer against the in-memory one, case by case: the
+    same states expanded, states seen and violation, and the verdict the
+    case expects. The compact table is sized from the in-memory run's
+    states seen."""
+    failed = 0
+    for name, kw, expect in cases(a.s2, a.quick):
+        if a.case and name not in a.case:
+            continue
+        if a.members:
+            kw["members"] = a.members
+        if a.commits:
+            kw["commits"] = a.commits
+        t0 = time.time()
+        memory = Model(**kw).run()
+        t1 = time.time()
+        compact = Model(**kw).run(max_states=memory[3], work_dir=a.work_dir)
+        t2 = time.time()
+        same = (memory[0], memory[1], memory[3]) == (compact[0], compact[1], compact[3])
+        verdict, bad = verdict_of(memory[1], expect)
+        failed += (not same) or bad
+        print(f"M1 parity {name:34} states={memory[0]:9} seen={memory[3]:9} memory {t1 - t0:6.1f}s "
+              f"compact {t2 - t1:6.1f}s {'same' if same else f'DIFFERENT: compact states={compact[0]} seen={compact[3]} {compact[1]}'} "
+              f"{verdict}{': ' + memory[1] if memory[1] else ''}",
+              flush=True)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

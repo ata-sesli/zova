@@ -48,6 +48,12 @@ pub fn build(b: *std.Build) void {
     // CI runs these suites in a job of their own (.github/workflows/ci.yml).
     const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true)") orelse true;
     const package_version = packageVersion(b);
+    // Gate S S1 (#370): every power-loss sweep of the hooked suites runs
+    // once per seed round; this build runs the rounds of one shard.
+    const powerloss: PowerLossSweep = .init(
+        b.option(u32, "powerloss-seeds", "Power-loss seed rounds per event in the hooked crash sweeps (default 1)") orelse 1,
+        b.option([]const u8, "powerloss-shard", "Run shard i of n of the power-loss seed rounds, as i/n (default 1/1)") orelse "1/1",
+    );
     const enable_dynamic_extensions = b.option(bool, "enable-dynamic-extensions", "Enable dynamic .zovaext loading") orelse true;
     // Portable C/C++ plugin fixtures load on every native dynamic-loading
     // platform, including Windows. The Zig-native fixture resolves host SQLite
@@ -65,6 +71,7 @@ pub fn build(b: *std.Build) void {
     if (cwalQualified(target.result)) {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", false);
+        PowerLossSweep.default.add(cwal_options);
         cwal_modules = .{
             .sys = b.addTranslateC(.{
                 .root_source_file = b.path("src/cwal/sys.h"),
@@ -1034,17 +1041,19 @@ pub fn build(b: *std.Build) void {
         for ([_]bool{ false, true }) |test_hooks| {
             const cwal_options = b.addOptions();
             cwal_options.addOption(bool, "test_hooks", test_hooks);
+            powerloss.add(cwal_options);
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
             module.addImport("cwal_sys", cwal.sys);
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = b.addTest(.{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
-            cwal_test_step.dependOn(&b.addRunArtifact(cwal_tests).step);
+            cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
         // compiled in, so a forked handle can be killed at a membership step
         // (CWAL_KILL) or run a mutation (CWAL_MUTATE).
         const hooked_options = b.addOptions();
         hooked_options.addOption(bool, "test_hooks", true);
+        powerloss.add(hooked_options);
         const membership_module = b.createModule(.{
             .root_source_file = b.path("src/test_cwal_membership_root.zig"),
             .target = target,
@@ -1061,7 +1070,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"database_cwal_membership_tests"},
         });
         const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
-        membership_step.dependOn(&b.addRunArtifact(membership_tests).step);
+        membership_step.dependOn(&addHookedRun(b, membership_tests).step);
         if (crash_suites) cwal_test_step.dependOn(membership_step);
 
         // Replication process kills (#363, #359): the same hooked sources,
@@ -1083,7 +1092,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"replication_crash_tests"},
         });
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
-        repl_crash_step.dependOn(&b.addRunArtifact(repl_crash_tests).step);
+        repl_crash_step.dependOn(&addHookedRun(b, repl_crash_tests).step);
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
         // The same tests in two halves, which CI runs in two jobs.
         for (0..2) |part| {
@@ -1093,7 +1102,7 @@ pub fn build(b: *std.Build) void {
                 .filters = replicationCrashPart(b, part),
             });
             const part_step = b.step(b.fmt("test-replication-crash-{d}", .{part + 1}), b.fmt("Run half {d} of 2 of test-replication-crash", .{part + 1}));
-            part_step.dependOn(&b.addRunArtifact(part_tests).step);
+            part_step.dependOn(&addHookedRun(b, part_tests).step);
         }
 
         // Prepared transactions on a replication-enabled set (#416), with
@@ -1116,7 +1125,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests" },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with test hooks");
-        replicated_prepare_step.dependOn(&b.addRunArtifact(replicated_prepare_tests).step);
+        replicated_prepare_step.dependOn(&addHookedRun(b, replicated_prepare_tests).step);
         replication_test_step.dependOn(replicated_prepare_step);
 
         // Online index process kills (#417): the same hooked sources, so a
@@ -1137,7 +1146,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"online_index_crash_tests"},
         });
         const oi_crash_step = b.step("test-online-index-crash", "Run online index build process-kill tests (#417) with test hooks");
-        oi_crash_step.dependOn(&b.addRunArtifact(oi_crash_tests).step);
+        oi_crash_step.dependOn(&addHookedRun(b, oi_crash_tests).step);
         if (crash_suites) online_index_test_step.dependOn(oi_crash_step);
 
         // The process driver of prototypes/cwal/torture.py's membership
@@ -1450,6 +1459,43 @@ fn addEmbeddedSqlite(module: *std.Build.Module, b: *std.Build, sqlite_c_flags: [
 
 fn packageVersion(_: *std.Build) []const u8 {
     return @import("src/version.zig").package_version;
+}
+
+/// `-Dpowerloss-seeds=N -Dpowerloss-shard=i/n`: the power-loss sweeps of
+/// the hooked suites run seed rounds 0 to N-1, and this build runs the
+/// rounds r with r mod n = i-1 (`cwal.PowerLossRounds`). N must be a
+/// multiple of n, so that every shard runs every sweep at least once.
+const PowerLossSweep = struct {
+    seeds: u32,
+    shard: u32,
+    shards: u32,
+
+    const default: PowerLossSweep = .{ .seeds = 1, .shard = 0, .shards = 1 };
+
+    fn init(seeds: u32, shard: []const u8) PowerLossSweep {
+        const slash = std.mem.indexOfScalar(u8, shard, '/') orelse std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
+        const i = std.fmt.parseInt(u32, shard[0..slash], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
+        const n = std.fmt.parseInt(u32, shard[slash + 1 ..], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
+        if (n == 0 or i == 0 or i > n) std.debug.panic("-Dpowerloss-shard={s}: expected 1 <= i <= n", .{shard});
+        if (seeds == 0 or seeds % n != 0) std.debug.panic("-Dpowerloss-seeds={d} is not a multiple of the {d} shards", .{ seeds, n });
+        return .{ .seeds = seeds, .shard = i - 1, .shards = n };
+    }
+
+    fn add(sweep: PowerLossSweep, options: *std.Build.Step.Options) void {
+        options.addOption(u32, "powerloss_seeds", sweep.seeds);
+        options.addOption(u32, "powerloss_shard", sweep.shard);
+        options.addOption(u32, "powerloss_shards", sweep.shards);
+    }
+};
+
+/// The run of a test built with CWAL's test hooks. With CWAL_COVER_DIR set
+/// when the build is configured (scripts/crash-tag-coverage.py), it runs
+/// even when an earlier run passed, so that every hooked test leaves its
+/// coverage records (Gate S S1, #370).
+fn addHookedRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tests);
+    if (b.graph.environ_map.get("CWAL_COVER_DIR") != null) run.has_side_effects = true;
+    return run;
 }
 
 /// The filters of half `part` (0 or 1) of test-replication-crash: every
