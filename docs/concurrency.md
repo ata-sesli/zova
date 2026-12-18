@@ -560,8 +560,9 @@ outcome fail with `ObjectTransactionActive` inside an open transaction.
 
 Prepared transactions are refused on plain-WAL sets (`Misuse`), on read-only
 handles (`ReadOnly`) and on standbys (`ZOVA_REPLICATION_STANDBY`). While one
-is outstanding, CWAL cannot be disabled and a replication history cannot be
-re-minted (`Misuse`), and replication cannot be disabled (`Busy`). The browser
+is outstanding, CWAL cannot be disabled (`Misuse`) and replication cannot be
+disabled (`Busy`). Enabling replication and re-minting its history keep every
+prepare and its hold (`docs/replication-format.md`). The browser
 package does not offer prepared transactions.
 
 ### When a prepare fails
@@ -701,8 +702,9 @@ In both cases answer a late yes vote with another abort.
 
 An id is never reused on any node of the lineage. A decided commit stays
 authoritative even when no standby can be promoted: the participant is
-unavailable, not aborted. A history cannot be re-minted while a prepared
-transaction is outstanding, so resolve those first.
+unavailable, not aborted. Re-minting a history keeps every outstanding
+prepared transaction and its vote; one whose members no longer match fails the
+re-mint with `PreparedMemberChanged` before anything changes.
 
 ### No reuse after forget
 

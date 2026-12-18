@@ -725,9 +725,8 @@ test "a cut contains a durable single-member commit whose writer died before it 
     try expectCutOfDeadSolo(false);
 }
 
-test "a re-mint is refused while a prepared transaction is outstanding (#402)" {
+test "a re-mint over an outstanding prepared transaction keeps its hold and vote (#489)" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const filesystem = @import("database/filesystem.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var set: Set = .{};
@@ -740,16 +739,16 @@ test "a re-mint is refused while a prepared transaction is outstanding (#402)" {
     try db.beginPreparable(.{ .writes = &.{.main} });
     try db.exec("insert into main.t values (7, 8)");
     _ = try db.prepareTransaction(xid);
-    try testing.expectError(error.Misuse, db.remintHistory());
-    const detail = filesystem.takeDetail(error.Misuse).?;
-    try testing.expect(std.mem.indexOf(u8, detail, "the history cannot be re-minted while 1 prepared transaction(s) are outstanding; resolve them first") != null);
-    // Nothing changed: the same valid history.
+    try db.remintHistory();
+    // A new valid history; main stays held and the prepare undecided.
     const after = try db.replicationStatus(testing.allocator);
     try testing.expect(!after.invalidated);
-    try testing.expectEqualSlices(u8, &before.history_id, &after.history_id);
+    try testing.expect(!std.mem.eql(u8, &before.history_id, &after.history_id));
+    try testing.expectError(error.Busy, db.exec("insert into main.t values (9, 9)"));
+    try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
     try testing.expect((try db.resolvePrepared(xid, .commit)).recorded);
-    try db.remintHistory();
-    try testing.expect(!std.mem.eql(u8, &before.history_id, &(try db.replicationStatus(testing.allocator)).history_id));
+    try db.exec("insert into main.t values (9, 9)");
+    try testing.expectEqual(@as(u64, 1), try cut(&db));
 }
 
 test "a re-mint stopped after either commit leaves the history invalidated until it runs again" {

@@ -69,7 +69,6 @@ test "exposure: the Zig API prepares and resolves on a replicated set, a standby
             try testing.expectError(error.ReplicationStandby, reader.resolvePrepared(xid, decision));
         }
         // Refused over an outstanding prepare, which stays prepared.
-        try testing.expectError(error.Misuse, db.remintHistory());
         try testing.expectError(error.Busy, db.disableReplication());
         try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
 
