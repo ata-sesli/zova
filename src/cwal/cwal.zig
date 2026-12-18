@@ -267,6 +267,9 @@ pub const fault = struct {
     /// does not compare the marker root page with the torn commit's copy),
     /// "no-torn-page-check" (recovery does not look for a page of the torn
     /// commit that an outside checkpointer copied before it died, R6),
+    /// "open-rebuilds-inside" (a snapshot open that holds SQLite's
+    /// checkpoint lock rebuilds a torn wal-index inside the open, before
+    /// #554),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
     /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
     /// commit validates no member it read), "occ-no-generation-check" (an
