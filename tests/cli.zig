@@ -8831,11 +8831,15 @@ test "check --deep reads CHECK constraints from CREATE TABLE text, and counts ev
 /// A main file bound to a vector store, each with an ordinary table with
 /// CHECK constraints, in plain WAL or CWAL (#526). With `violations`, rows
 /// break them.
-fn createCheckViolationSet(main_path: [:0]const u8, store_path: [:0]const u8, cwal: bool, violations: bool) !void {
+/// Main, a `default` vector store and a vector store named `images`, each
+/// with a table that has CHECK constraints.
+fn createCheckViolationSet(main_path: [:0]const u8, store_path: [:0]const u8, named_path: [:0]const u8, cwal: bool, violations: bool) !void {
     try zova.createVectorStore(store_path);
+    try zova.createVectorStore(named_path);
     var db = try createPlain(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
+    try db.bindNamedStore(.vector, "images", named_path);
     if (cwal) db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
     try db.exec(
         \\create table t(
@@ -8847,6 +8851,7 @@ fn createCheckViolationSet(main_path: [:0]const u8, store_path: [:0]const u8, cw
     );
     try db.exec("alter table t add column w check (w is null or w > 10)");
     try db.exec("create table vector_store.s(v check (v <> 'bad'))");
+    try db.exec("create table vector_store_images.u(n check (n >= 0))");
     try db.exec("create table ok(a check (a > 0))");
     try db.exec("insert into ok values (1)");
     if (!violations) return;
@@ -8854,6 +8859,7 @@ fn createCheckViolationSet(main_path: [:0]const u8, store_path: [:0]const u8, cw
     try db.exec("insert into t (x, y, z) values (-1, 'a', 'a'), (2, 'too long', ')'), (3, 'b', 'b')");
     try db.exec("insert into t (x, y, z, w) values (4, 'c', 'c', 5), (-5, 'd', 'd', null)");
     try db.exec("insert into vector_store.s values ('good'), ('bad')");
+    try db.exec("insert into vector_store_images.u values (1), (2), (-3)");
     try db.exec("pragma ignore_check_constraints = off");
 }
 
@@ -8864,6 +8870,7 @@ fn expectCheckConstraintIssues(issues: []const std.json.Value) !void {
         .{ .store = null, .detail = "table t: CHECK constraint z <> ')' -- a comment fails for 1 row(s); rowids: 2" },
         .{ .store = null, .detail = "table t: CHECK constraint w is null or w > 10 fails for 1 row(s); rowids: 4" },
         .{ .store = "default", .detail = "table s: CHECK constraint v <> 'bad' fails for 1 row(s); rowids: 2" },
+        .{ .store = "images", .detail = "table u: CHECK constraint n >= 0 fails for 1 row(s); rowids: 3" },
     };
     var found: usize = 0;
     for (issues) |issue| {
@@ -8887,8 +8894,8 @@ fn expectCheckConstraintViolations(main_path: [:0]const u8) !void {
     const root = check_json.value.object;
     try expectJsonString(root, "deep_check", "failed");
     try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(root, "check_constraints", "not_verified"));
-    // t's four, s's one, ok's one, and the private tables' own.
-    try std.testing.expect(try jsonObjectInt(root, "check_constraints", "verified") > 6);
+    // t's four, s's one, u's one, ok's one, and the private tables' own.
+    try std.testing.expect(try jsonObjectInt(root, "check_constraints", "verified") > 7);
     try expectCheckConstraintIssues(root.get("issues").?.array.items);
 
     var text = try runCli(&.{ "zova", "check", "--deep", main_path });
@@ -8897,6 +8904,7 @@ fn expectCheckConstraintViolations(main_path: [:0]const u8) !void {
     try expectContains(text.stderr, "deep_check: failed\n");
     try expectContains(text.stderr, " not verified\n");
     try expectContains(text.stderr, "area=sqlite kind=check_constraint severity=error detail=table s: CHECK constraint v <> 'bad' fails for 1 row(s); rowids: 2 store=default\n");
+    try expectContains(text.stderr, "area=sqlite kind=check_constraint severity=error detail=table u: CHECK constraint n >= 0 fails for 1 row(s); rowids: 3 store=images\n");
 
     var doctor = try runCli(&.{ "zova", "doctor", "--json", "--limit", "20", main_path });
     defer doctor.deinit();
@@ -8904,7 +8912,7 @@ fn expectCheckConstraintViolations(main_path: [:0]const u8) !void {
     var doctor_json = try parseJson(doctor.stderr);
     defer doctor_json.deinit();
     try expectJsonString(doctor_json.value.object, "status", "needs_attention");
-    try expectJsonInt(doctor_json.value.object, "issue_count", 5);
+    try expectJsonInt(doctor_json.value.object, "issue_count", 6);
     try expectCheckConstraintIssues(doctor_json.value.object.get("issues").?.array.items);
 
     // Plain check runs quick_check only, which does not see them on a
@@ -8914,25 +8922,29 @@ fn expectCheckConstraintViolations(main_path: [:0]const u8) !void {
     try expectCliCode(&quick, 0);
 }
 
-test "cli check --deep and doctor report CHECK violations in main and a bound store on plain WAL (#526)" {
+test "cli check --deep and doctor report CHECK violations in main, the default store and a named store on plain WAL (#526)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "check-plain-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "check-plain-vectors.zova");
-    try createCheckViolationSet(main_path, store_path, false, true);
+    var named_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const named_path = try testingDbPath(&named_buffer, tmp.sub_path[0..], "check-plain-images.zova");
+    try createCheckViolationSet(main_path, store_path, named_path, false, true);
     try expectCheckConstraintViolations(main_path);
 }
 
-test "cli check --deep and doctor verify CHECK constraints in main and a bound store on CWAL (#526)" {
+test "cli check --deep and doctor verify CHECK constraints in main, the default store and a named store on CWAL (#526)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "check-cwal-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "check-cwal-vectors.zova");
-    try createCheckViolationSet(main_path, store_path, true, false);
+    var named_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const named_path = try testingDbPath(&named_buffer, tmp.sub_path[0..], "check-cwal-images.zova");
+    try createCheckViolationSet(main_path, store_path, named_path, true, false);
     {
         var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
         defer check.deinit();
@@ -8941,7 +8953,7 @@ test "cli check --deep and doctor verify CHECK constraints in main and a bound s
         defer json.deinit();
         try expectJsonString(json.value.object, "deep_check", "ok");
         try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(json.value.object, "check_constraints", "not_verified"));
-        try std.testing.expect(try jsonObjectInt(json.value.object, "check_constraints", "verified") > 6);
+        try std.testing.expect(try jsonObjectInt(json.value.object, "check_constraints", "verified") > 7);
     }
     {
         var db = try zova.Database.open(main_path);
