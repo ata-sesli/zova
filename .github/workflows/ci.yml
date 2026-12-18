@@ -206,6 +206,7 @@ jobs:
       # Gate A A6 (#367): the replication models at CI bounds.
       - run: python3 -I tests/models/replication/m1_source.py --quick
       - run: python3 -I tests/models/replication/m2_standby.py --k 2
+      - run: python3 -I tests/models/replication/m4_remint.py
       - name: Prepare bundled Python sources for repository version checks
         run: sh bindings/python/tools/sync-rust-source.sh
       - run: sh scripts/check-versions.sh

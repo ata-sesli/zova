@@ -413,6 +413,9 @@ pub const File = struct {
     /// sync the kernel may have dropped the error. This handle refuses every
     /// further store; the caller closes it and opens and loads a new one.
     poisoned: bool = false,
+    /// Test builds: the next store skips its sync (the `remint-in-before-sync`
+    /// mutation, #489).
+    unsynced_once: bool = false,
     /// Test observation of `store`'s sync order.
     trace: ?*const fn (Event) void = null,
     /// Test fault injection: `store` fails with `Io` right after this event.
@@ -585,7 +588,7 @@ pub const File = struct {
         try self.reached(.state_written);
         // Test builds: the store ends here, as if its writer had died.
         if (cwal.hooks and cwal.fault.shouldFail("repl-state-unsynced")) return error.Io;
-        try self.syncSlot("repl-state-sync");
+        if (cwal.hooks and self.unsynced_once) self.unsynced_once = false else try self.syncSlot("repl-state-sync");
         try self.reached(.state_synced);
         self.current = next;
         self.seq += 1;

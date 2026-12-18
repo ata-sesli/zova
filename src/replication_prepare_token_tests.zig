@@ -298,7 +298,8 @@ pub fn checkInvalidated() !void {
         const during = xidOf(35);
         try expectState(.unavailable, try prepare(&db, during, 704));
         try testing.expectEqual(zova.PreparedOutcome.prepared, try other.preparedOutcome(during));
-        try testing.expectError(error.Misuse, db.remintHistory());
+        // Another handle has the set open (#489: not the prepare).
+        try testing.expectError(error.Busy, db.remintHistory());
         try expectState(.unavailable, (try db.resolvePrepared(during, decision)).token);
         for ([_]Xid{ before, during }) |xid| {
             const retry = try db.resolvePrepared(xid, decision);

@@ -791,14 +791,16 @@ records that state in two places:
   the sidecar first.
 - A membership change cannot remove a slot a prepared transaction writes or
   reads, nor detach one it writes (`Busy`) until the prepare is resolved.
-- CWAL cannot be disabled and a replication history cannot be re-minted while
-  a prepared transaction is outstanding (`Misuse`, with a detail naming how
-  many), nor can replication be disabled (`Busy`).
+- CWAL cannot be disabled while a prepared transaction is outstanding
+  (`Misuse`, with a detail naming how many), nor can replication be disabled
+  (`Busy`). A replication history re-mint keeps every prepare (#489).
 
 A ZPREP v1 sidecar is little endian and immutable once renamed into place,
-with one exception: enabling replication replaces the store identities, and
-so the checksum, of an outstanding prepare's sidecar (#416;
-`docs/replication-format.md`, "Enabling over outstanding prepares"):
+with one exception: enabling replication (#416) and re-minting its history
+(#489) replace the store identities, and so the checksum, of an outstanding
+prepare's sidecar, with the same layout and an atomic replacement
+(`docs/replication-format.md`, "Enabling over outstanding prepares" and
+"Re-minting over outstanding prepares"):
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -852,9 +854,10 @@ original store is back resolves it. A replication promotion writes each
 outstanding prepare's sidecar with the store identities of the promoted set,
 after it has verified the source's (#416; `docs/replication-format.md`,
 "Promotion"). Enabling replication replaces identities at incarnation 0 with
-those in the new history, after it has verified them. A history re-mint is
-refused while a prepare is outstanding. Store identities are never regenerated
-from whichever store occupies a slot.
+those in the new history, after it has verified them. A history re-mint
+replaces them with those at incarnation 0 and then with those in the new
+history, after it has verified them (#489). Store identities are never
+regenerated from whichever store occupies a slot.
 
 The base identity describes
 the member as the prepare found it, as logical page content (a checkpoint

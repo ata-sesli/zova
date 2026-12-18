@@ -490,6 +490,7 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = cwal.Conn.sidecarDir(&dir_buffer, main_path) catch return error.Io;
     if (cellMkdir("prep", dir) != 0 and std.c._errno().* != sys.EEXIST) return error.Io;
+    if (cwal.hooks and cwal.fault.mutated("remint-tmp-in-place")) return writePrepareFileInPlace(main_path, dir, xid, bytes);
     var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp = cwal.Conn.sidecarPath(&tmp_buffer, main_path, xid, true) catch return error.Io;
     if (sys.access(tmp.ptr, sys.F_OK) == 0) try cellUnlink("prep", tmp);
@@ -509,6 +510,17 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
     // `<main>-prep` itself may be new, also when an attempt that failed
     // before this sync made it.
     try cellSyncDir("prep", parentOf(dir));
+}
+
+/// Test mutation (#489): the file replaced in place, unsynced.
+fn writePrepareFileInPlace(main_path: []const u8, dir: [:0]const u8, xid: *const format.Xid, bytes: []const u8) Error!void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
+    if (sys.access(path.ptr, sys.F_OK) == 0) try cellUnlink("prep", path);
+    const fd = try cellCreate("prep", path);
+    defer _ = sys.close(fd);
+    try cellWrite("prep", fd, bytes, 0);
+    try cellSyncDir("prep", dir);
 }
 
 /// Delete the prepare files in `<main>-prep` whose ids are not in `open`

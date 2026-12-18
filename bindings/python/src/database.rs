@@ -788,9 +788,11 @@ impl PyDatabase {
     /// Alpha: give up the current history and start a new one with a new
     /// history id. The way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY`
     /// and of an invalidation. Existing standbys must be created again from
-    /// a bootstrap. Needs no outstanding prepared transaction
-    /// (`ZOVA_MISUSE`) and no other handle or producer on the set
-    /// (`ZOVA_BUSY`).
+    /// a bootstrap. Needs no other handle or producer on the set
+    /// (`ZOVA_BUSY`). Outstanding prepared transactions stay prepared and
+    /// held, and resolve in the new history; one whose members no longer
+    /// match fails it with `ZOVA_PREPARED_MEMBER_CHANGED` before anything
+    /// changes.
     pub(crate) fn remint_history(&mut self) -> PyResult<()> {
         self.db_mut()?.remint_history().map_err(zova_error)
     }

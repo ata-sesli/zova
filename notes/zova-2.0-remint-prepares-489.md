@@ -400,6 +400,7 @@ added to the replication crash suite.
 |---|---|---|
 | `remint-no-preflight` | R-pre | preflight failures change nothing |
 | `remint-outcome-late` | R-pre (outcome before base) | outcome-before-base test |
+| `remint-no-sweep` (skip the re-mint's `sweepResolved`, added in implementation) | a resolved prepare's hold is released before step 2, so its old-history file never reaches a cut | outcome-before-base test: the hold of the resolver that died after its outcome commit survives, and step 2 fails with `CantOpen` (Io) |
 | `remint-out-unverified` (restamp an `.other` member to 0) | R-out-verified | a test hook (`incarnation_hook`) changes a member's identity after step 0. Correct code stops at step 2 with that file untouched and the history invalidated. The mutant restamps it. |
 | `remint-restart-before-out` (steps 2 and 3/4 swapped) | R-keep | kill sweep (a file at `I_old` under H1 is `.other`) |
 | `remint-in-before-sync` (translate in before the step 5 slot sync) | R-sync | power-loss sweep |

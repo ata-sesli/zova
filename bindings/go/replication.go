@@ -219,8 +219,10 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 // of an invalidation; a valid history is given up too (reason
 // InvalidationReasonManual). Existing standbys cannot continue against the new
 // history and must be created again from a bootstrap. It needs a read-write
-// handle outside a transaction, no outstanding prepared transaction
-// (StatusMisuse), and no other handle or producer on the set (StatusBusy).
+// handle outside a transaction and no other handle or producer on the set
+// (StatusBusy). Outstanding prepared transactions stay prepared and held, and
+// resolve in the new history; one whose members no longer match fails it with
+// StatusPreparedMemberChanged before anything changes.
 func (db *DB) RemintHistory() error {
 	return db.withLock(func() error {
 		return statusFromDB(db, C.zova_database_remint_history(db.ptr))

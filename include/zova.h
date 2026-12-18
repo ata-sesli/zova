@@ -1341,9 +1341,11 @@ typedef struct zova_database_set_commit_protocol_request {
  * new one with a new history id. Existing standbys cannot continue against
  * the new history and must bootstrap again. It is the way out of
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY and of an invalidation. It needs a
- * read-write handle outside a transaction, no outstanding prepared
- * transaction (ZOVA_MISUSE), and no other handle or producer may have the
- * set open (ZOVA_BUSY).
+ * read-write handle outside a transaction, and no other handle or producer
+ * may have the set open (ZOVA_BUSY). Outstanding prepared transactions stay
+ * prepared and held, and resolve in the new history; one whose members no
+ * longer match fails it with ZOVA_PREPARED_MEMBER_CHANGED before anything
+ * changes.
  *
  * zova_database_history_position sets the history id and the last cut k (0
  * before the first). zova_database_read_envelope returns envelope k of

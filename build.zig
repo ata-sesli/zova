@@ -1122,7 +1122,7 @@ pub fn build(b: *std.Build) void {
         const replicated_prepare_tests = b.addTest(.{
             .name = "test-replicated-prepare",
             .root_module = replicated_prepare_module,
-            .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests" },
+            .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests", "replicated_prepare_remint_tests" },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with test hooks");
         replicated_prepare_step.dependOn(&addHookedRun(b, replicated_prepare_tests).step);

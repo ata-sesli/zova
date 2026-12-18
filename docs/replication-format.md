@@ -410,11 +410,55 @@ id also differs from main's) until `remintHistory` runs again; a crash
 after step 3 leaves an unstarted history, whose streams the next read-write
 open starts.
 
-While a prepared transaction is outstanding, `remintHistory` fails with
-`Misuse` at once, without waiting for it, and changes nothing. An invalidated
-history therefore produces no envelopes until every outstanding prepare is
-resolved and the history is re-minted. Invalidation never keeps a prepare
-from being resolved, and never stops writes to members it does not hold.
+Outstanding prepared transactions keep their holds and votes across a
+re-mint (next section). Invalidation never keeps a prepare from being
+resolved, and never stops writes to members it does not hold.
+
+### Re-minting over outstanding prepares
+
+A prepare file names each of its stores by its identity in the history
+(`storeIdentity(store_id, incarnation)`). The new history gives every store a
+new incarnation, so a re-mint moves each outstanding prepare's file through
+the identities at incarnation 0, the ones a file has before any history
+(#489). Each step is durable before the next:
+
+0. The handle holds the set alone; holds do not prevent that, and stay.
+   Every outstanding prepare without a recorded outcome must pass the checks
+   its commit will run: its stores' identities (in the history or at
+   incarnation 0), then its base. One that does not fails the re-mint with
+   `PreparedMemberChanged`, and one whose file cannot be read with
+   `CantOpen`, before anything changes. A hold whose outcome is recorded (a
+   resolver that died after its outcome commit) is released, as a read-write
+   open does.
+1. Reason 4 (manual) is recorded, unless the history is invalidated already.
+2. Under the gate and each prepare's reservations, each prepare file is
+   replaced by the same file with its stores' identities at incarnation 0,
+   after checking that every store is still the one it names: a temporary
+   file, synced, renamed, and its directory synced. The state's incarnations
+   stay until every file is at 0.
+3. Main's node state gets a fresh `history_id`.
+4. The new state is stored and the old history's segments removed: the
+   commit point.
+5. Every member's stream starts, with a new incarnation, in one synced store
+   of the state file.
+6. Each file at incarnation 0 takes its stores' identities in the new
+   history, as an enable's step 6 does.
+
+Only the store identities and the checksum of a file change: the id, marker
+number, masks, images and base identities stay. A read-write open after a
+crash at any step makes every file current: one at incarnation 0 under the
+old, invalidated history goes back to that history's identities, and under
+the new one takes the new identities, after starting an unstarted history.
+A file at neither is never translated (`PreparedMemberChanged` on its
+resolution, and a discontinuity unless the history is invalidated already),
+as after an enable.
+
+A failure inside the call (`CantOpen`, `Busy`) makes every file current in
+the same way before it returns. If that fails too, the handle's next
+`resolvePrepared` or `remintHistory` does it first, and fails with its error
+rather than with `PreparedMemberChanged`. A cut or an export that meets a file
+at incarnation 0 fails with `Busy`, so no envelope or bootstrap carries an
+identity from outside the history.
 
 ### Enabling over outstanding prepares
 
