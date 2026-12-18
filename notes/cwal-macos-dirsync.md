@@ -250,7 +250,10 @@ are the same in every mode (events 1041 and 1053) and are not macOS ones:
   needs repair after a power cut in that window, on any platform. The
   existing A2 sweep of a disable does not reach it: its set's WALs are
   already empty when the disable checkpoints.
-- Fix: not decided; not implemented.
+- Fix: tracked in #527; not implemented here. Until it lands, `torture.py`
+  counts this refusal as `known_527` (expected), not as a failure, but only
+  for a writer that died inside a disable (`known_527()`); the #527 fix
+  removes the marker.
 - Evidence: reproduced from the failing runs with a Debug driver's error
   return trace; same events under `durable`, `darwin` and
   `darwin-fallback`.
