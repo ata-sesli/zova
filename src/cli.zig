@@ -109,9 +109,10 @@ pub fn runWithOptions(
     //   info, stats, objects, object, chunks, chunk,     read-only
     //     vectors, vector-collection, graphs, graph,
     //     graph-node, graph-neighbors, graph-walk, tables
-    //   check, doctor                                    read-only (SQLite skips CHECK
-    //                                                      constraints there, so `check`
-    //                                                      does not verify them)
+    //   check, doctor                                    read-only (a plain-WAL read-only
+    //                                                      connection skips CHECK constraints,
+    //                                                      so `check --deep` and `doctor`
+    //                                                      verify them themselves, #526)
     //   format                                           raw probe, no SQLite open
     //   backup                                           source read-only, destination new
     //   compact                                          source read-write (compactTo needs a
