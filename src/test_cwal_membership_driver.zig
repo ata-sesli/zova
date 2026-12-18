@@ -146,7 +146,7 @@ fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize) !void {
         say("ack {s}", .{key});
         k += 1;
     }
-    say("done {d} retried {d}", .{ k, failures });
+    say("done {d} retried {d} events={d}", .{ k, failures, cwal.fault.count() });
 }
 
 fn writePair(db: *Database, key: []const u8, store: []const u8) !void {
