@@ -1140,11 +1140,15 @@ pub const Sidecar = struct {
     }
 };
 
-/// The steps of the apply record (`record`) and the envelope store
-/// (`store`), with CWAL's test hooks for them in test builds (cwal.zig
-/// `raw_file.Cell`, #369 A2): a fault event and an injectable failure at
-/// each, and the power-loss model.
-fn cellCreate(comptime cell: []const u8, path: [:0]const u8) Error!c_int {
+/// The steps of replication's durable files, with CWAL's test hooks for
+/// them in test builds (cwal.zig `raw_file.Cell`, #369 A2): a fault event
+/// and an injectable failure at each, and the power-loss model. Cells: the
+/// apply record (`record`), the envelope store (`store`), the prepare files
+/// (`prepared`, `prep`), and (#370) the bootstrap export (`export`), the
+/// slot-to-file map (`map`), a standby's creation (`standby`), its member
+/// files (`member`), the promotion's fence (`fence`), and the promotion's
+/// rename of the sidecar directory and its directory syncs (`promote`).
+pub fn cellCreate(comptime cell: []const u8, path: [:0]const u8) Error!c_int {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).creating()) return error.Io;
     const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
     if (fd < 0) return error.Io;
@@ -1152,7 +1156,7 @@ fn cellCreate(comptime cell: []const u8, path: [:0]const u8) Error!c_int {
     return fd;
 }
 
-fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset: u64) Error!void {
+pub fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset: u64) Error!void {
     if (cwal.hooks) switch (cwal.raw_file.Cell(cell).write(fd, bytes, offset)) {
         .failed => return error.Io,
         .held => return,
@@ -1161,7 +1165,7 @@ fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset: u6
     try writeAll(fd, bytes, offset);
 }
 
-fn cellSync(comptime cell: []const u8, fd: c_int, kind: SyncKind) Error!void {
+pub fn cellSync(comptime cell: []const u8, fd: c_int, kind: SyncKind) Error!void {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).syncing(fd)) return error.Io;
     if (syncDurably(fd, kind) != 0) return error.Io;
     if (cwal.hooks) cwal.raw_file.Cell(cell).synced(fd);
@@ -1172,16 +1176,21 @@ fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) Error!void {
     if (sys.ftruncate(fd, @intCast(size)) != 0) return error.Io;
 }
 
-fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) Error!void {
+pub fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) Error!void {
     if ((if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else sys.unlink(path.ptr)) != 0) return error.Io;
 }
 
+/// `rename(2)` within one directory.
+pub fn cellRename(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) Error!void {
+    if ((if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else sys.rename(from.ptr, to.ptr)) != 0) return error.Io;
+}
+
 /// `mkdir(2)`; nonzero with errno set when it fails.
-fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) c_int {
+pub fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) c_int {
     return if (cwal.hooks) cwal.raw_file.Cell(cell).mkdir(path) else std.c.mkdir(path.ptr, 0o755);
 }
 
-fn cellSyncDir(comptime cell: []const u8, path: [:0]const u8) Error!void {
+pub fn cellSyncDir(comptime cell: []const u8, path: [:0]const u8) Error!void {
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     if (fd < 0) return error.Io;
     defer _ = sys.close(fd);
@@ -1204,13 +1213,6 @@ pub fn syncDurably(fd: c_int, kind: SyncKind) c_int {
         .data => std.c.fdatasync(fd),
         .full => sys.fsync(fd),
     };
-}
-
-pub fn syncDir(path: [:0]const u8) Error!void {
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
-    if (syncDurably(fd, .full) != 0) return error.Io;
 }
 
 /// `path`'s parent directory, NUL-terminated in place of the last separator,

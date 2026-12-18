@@ -1436,7 +1436,13 @@ pub const raw_file = struct {
     /// The test hooks of one of replication's other durable files (#369
     /// A2): `archive` (a source member's archive), `segment` (the source
     /// history's segments: the cut log), `record` (a standby's apply
-    /// record) and `store` (a standby's envelope store). Called only in
+    /// record) and `store` (a standby's envelope store); the prepare files
+    /// (`prepared`, `prep`: also a prepare's own sidecar and its retiring);
+    /// and (#370) `export` (a bootstrap export), `map` (a standby's
+    /// slot-to-file map), `standby` (a standby's creation), `member` (a
+    /// standby's member files), `fence` (the promotion's fence) and
+    /// `promote` (the promotion's rename of the sidecar directory and its
+    /// directory syncs). Called only in
     /// test builds, around the module's own system calls, on a descriptor
     /// whose path the power-loss model keys. Fault events and injectable
     /// failures `<cell>-file-create`, `-file-write`, `-file-sync`,
@@ -9409,11 +9415,21 @@ pub const Conn = struct {
         var fbuf: [1100]u8 = undefined;
         const tmp = try sidecarPath(&tbuf, conn.paths[0], xid, true);
         const final = try sidecarPath(&fbuf, conn.paths[0], xid, false);
+        // Test builds: what an interrupted write left goes first, so the
+        // power-loss model sees a new file (#370).
+        if (hooks and sys.access(tmp.ptr, sys.F_OK) == 0 and raw_file.Cell("prep").unlink(tmp) != 0) return error.Io;
+        if (hooks and !raw_file.Cell("prep").creating()) return error.Io;
         const fd = libc.open(tmp.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, @as(c_uint, 0o644));
         if (fd < 0) return error.Io;
+        if (hooks) raw_file.Cell("prep").created(fd);
         {
             defer _ = sys.close(fd);
-            var off: usize = 0;
+            const held = if (hooks) switch (raw_file.Cell("prep").write(fd, bytes, 0)) {
+                .failed => return error.Io,
+                .held => true,
+                .write => false,
+            } else false;
+            var off: usize = if (held) bytes.len else 0;
             while (off < bytes.len) {
                 const n = libc.pwrite(fd, bytes[off..].ptr, bytes.len - off, off);
                 if (n <= 0) return error.Io;
@@ -9421,7 +9437,9 @@ pub const Conn = struct {
             }
             fault.event("prep-sidecar-fsync");
             if (fault.shouldFail("prep-sidecar-fsync")) return error.Io;
+            if (hooks and !raw_file.Cell("prep").syncing(fd)) return error.Io;
             if (syncDurably(fd) != 0) return error.Io;
+            if (hooks) raw_file.Cell("prep").synced(fd);
         }
         test_delay.hit("prep-before-rename");
         named.* = true;
@@ -10142,8 +10160,8 @@ pub const Conn = struct {
         if (conn.repl != null and !fault.mutated("retire-unlinks")) {
             var rbuf: [1100]u8 = undefined;
             const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
-            if (sys.rename(path.ptr, retired.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
-        } else if (sys.unlink(path.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+            if ((if (hooks) raw_file.Cell("prep").rename(path, retired) else sys.rename(path.ptr, retired.ptr)) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        } else if ((if (hooks) raw_file.Cell("prep").unlink(path) else sys.unlink(path.ptr)) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
         test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }

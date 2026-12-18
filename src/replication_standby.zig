@@ -49,8 +49,6 @@ const node_state = @import("cwal/node_state.zig");
 const filesystem = @import("database/filesystem.zig");
 
 const Sidecar = sidecar_module.Sidecar;
-const syncDir = sidecar_module.syncDir;
-const writeAll = sidecar_module.writeAll;
 pub const Cut = sidecar_module.Cut;
 pub const Member = sidecar_module.Member;
 pub const Position = sidecar_module.Position;
@@ -134,20 +132,20 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     if (record.cut.len > 1) {
         var members_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const members_dir = std.fmt.bufPrintSentinel(&members_buffer, "{s}/" ++ members_name, .{sidecar_dir}, 0) catch return error.Io;
-        if (std.c.mkdir(members_dir.ptr, 0o755) != 0) return error.Io;
+        if (sidecar_module.cellMkdir("standby", members_dir) != 0) return error.Io;
         for (record.cut.slice()[1..]) |member| {
             var to_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try copyBootstrapMember(bootstrap_dir, member, try memberPath(&to_buffer, main_path, member.slot, member.incarnation));
             sidecar_module.crashPoint("create-member");
         }
-        try syncDir(members_dir);
+        try sidecar_module.cellSyncDir("standby", members_dir);
     }
-    try syncDir(sidecar_dir);
+    try sidecar_module.cellSyncDir("standby", sidecar_dir);
     try sidecar_module.writePrepared(sidecar_dir, record.history_id, record.k, prepared.records[0..prepared.len]);
     var main_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try copyBootstrapMember(bootstrap_dir, record.cut.members[0], try memberPath(&main_buffer, main_path, 0, record.cut.members[0].incarnation));
     sidecar_module.crashPoint("create-main");
-    try syncDir(sidecar_module.parentOf(sidecar_dir));
+    try sidecar_module.cellSyncDir("standby", sidecar_module.parentOf(sidecar_dir));
     // Before the apply record, so a standby with a record always has one.
     try writeStandbyNode(main_buffer[0..main_path.len :0], record.history_id);
     try Sidecar.createRecord(main_path, &record);
@@ -308,19 +306,18 @@ fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const 
     const stored = std.mem.readInt(u16, header[16..18], .big);
     if ((if (stored == 1) 65536 else @as(u32, stored)) != member.page_size) return error.ReplicationFormatCorrupt;
 
-    const out = sidecar_module.libc.open(to.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-    if (out < 0) return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
+    const out = sidecar_module.cellCreate("standby", to) catch |e| return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else e;
     defer _ = sys.close(out);
     var chunk: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (offset < len) {
         const n: usize = @intCast(@min(chunk.len, len - offset));
         try sidecar_module.readExact(in, chunk[0..n], offset);
-        try writeAll(out, chunk[0..n], offset);
+        try sidecar_module.cellWrite("standby", out, chunk[0..n], offset);
         offset += n;
     }
     // A new file: fsync, not fdatasync, so its size reaches the disk.
-    if (sidecar_module.syncDurably(out, .full) != 0) return error.Io;
+    try sidecar_module.cellSync("standby", out, .full);
 }
 
 pub const Applier = struct {
@@ -497,8 +494,8 @@ pub const Applier = struct {
 
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, self.main_path);
-        if (sys.rename(sidecar_dir.ptr, stores_dir.ptr) != 0) return error.Io;
-        try syncDir(sidecar_module.parentOf(sidecar_dir));
+        try sidecar_module.cellRename("promote", sidecar_dir, stores_dir);
+        try sidecar_module.cellSyncDir("promote", sidecar_module.parentOf(sidecar_dir));
         sidecar_module.crashPoint("promote-retire");
         if (!cwal.fault.mutated("promote-skip-promoting")) try finishPromotion(self.main_path);
         sidecar_module.crashPoint("promote-promoted");
@@ -659,11 +656,17 @@ pub const Applier = struct {
     fn writeFence(self: *Applier) Error!void {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try fencePath(&buffer, self.main_path);
-        const fd = sidecar_module.libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        // A fence left by an earlier attempt is kept (`open` finds it and
+        // does not come here): only a new one is a create step.
+        const fd = sidecar_module.cellCreate("fence", path) catch |e| fd: {
+            if (std.c._errno().* != sys.EEXIST) return e;
+            const existing = sidecar_module.libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+            if (existing < 0) return error.Io;
+            break :fd existing;
+        };
         defer _ = sys.close(fd);
-        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
-        try syncDir(sidecar_module.parentOf(path));
+        try sidecar_module.cellSync("fence", fd, .full);
+        try sidecar_module.cellSyncDir("fence", sidecar_module.parentOf(path));
     }
 
     fn failAt(self: *const Applier, point: Point, k: u64) Error!void {
@@ -901,19 +904,18 @@ pub const Applier = struct {
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return error.Io;
-            if (sys.unlink(name.ptr) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+            if (sys.access(name.ptr, sys.F_OK) == 0) try sidecar_module.cellUnlink("member", name);
         }
-        const fd = sidecar_module.libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        const fd = try sidecar_module.cellCreate("member", path);
         defer _ = sys.close(fd);
         var pages = entry.pages();
         while (pages.next()) |page| {
-            try writeAll(fd, page.image, @as(u64, page.pgno - 1) * entry.page_size);
+            try sidecar_module.cellWrite("member", fd, page.image, @as(u64, page.pgno - 1) * entry.page_size);
             sidecar_module.crashPoint("standby-member-page");
         }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
-        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
-        try syncDir(dir);
+        try sidecar_module.cellSync("member", fd, .full);
+        try sidecar_module.cellSyncDir("member", dir);
     }
 
     /// Open the applier's connection on the apply record's members, with
@@ -1122,7 +1124,7 @@ fn removeSidecarFiles(stores_dir: [:0]const u8) void {
     // The open prepares are in `<main>-prep` now.
     const prepared = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.prepared_name, .{stores_dir}, 0) catch return;
     removeFlatDir(prepared);
-    syncDir(stores_dir) catch {};
+    sidecar_module.cellSyncDir("promote", stores_dir) catch {};
 }
 
 /// Delete `dir` and the files in it.
