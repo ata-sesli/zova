@@ -382,7 +382,9 @@ pub const fault = struct {
         if (sys.getenv("CWAL_CRASH_TAG")) |tag| crash_tag = std.mem.span(tag);
         if (sys.getenv("CWAL_MUTATE")) |m| mutate = std.mem.span(m);
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
-        rng ^= (envU64("CWAL_SEED") orelse 1) *% 0x2545f4914f6cdd1d;
+        // Round r of a power-loss sweep (`PowerLossRounds`) adds r << 32,
+        // so round 0 is the sweep's own seed.
+        rng ^= ((envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32)) *% 0x2545f4914f6cdd1d;
         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
         if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
@@ -493,6 +495,45 @@ pub const fault = struct {
         if (powerloss) overlay.powerLoss();
         _ = sys.kill(sys.getpid(), sys.SIGKILL);
         while (true) _ = sys.pause();
+    }
+};
+
+/// Test builds only (Gate S S1, #370): the seed rounds of a power-loss
+/// sweep. `-Dpowerloss-seeds=N` gives rounds 0 to N-1 and
+/// `-Dpowerloss-shard=i/n` keeps the rounds r with r mod n = i-1. A sweep
+/// runs once per round it keeps; a forked child inherits `round`, and the
+/// power-loss model's seed is CWAL_SEED + (round << 32). Round 0 is the
+/// sweep as it ran before rounds; a mutation run keeps only round 0, since
+/// another seed need not catch it.
+pub const PowerLossRounds = struct {
+    const options = @import("cwal_options");
+    /// The round a sweep runs now, which `fault.init` adds to the seed.
+    pub var round: u64 = 0;
+
+    next_round: u64 = 0,
+    /// Whether to run every round this build keeps, or round 0 once.
+    sweep: bool,
+
+    /// The rounds of a sweep: all rounds this build keeps when `power_loss`
+    /// and the run has no mutation, otherwise round 0 alone.
+    pub fn init(power_loss: bool, mutation: []const u8) PowerLossRounds {
+        return .{ .sweep = power_loss and mutation.len == 0 };
+    }
+
+    /// The next round, set as `round`, or null after the last (`round` is
+    /// then 0 again).
+    pub fn next(rounds: *PowerLossRounds) ?u64 {
+        const last: u64 = if (rounds.sweep) options.powerloss_seeds else 1;
+        while (rounds.next_round < last) {
+            const r = rounds.next_round;
+            rounds.next_round += 1;
+            if (rounds.sweep and r % options.powerloss_shards != options.powerloss_shard) continue;
+            round = r;
+            if (rounds.sweep and options.powerloss_seeds > 1) std.debug.print("power-loss round {d} of {d}\n", .{ r + 1, options.powerloss_seeds });
+            return r;
+        }
+        round = 0;
+        return null;
     }
 };
 
