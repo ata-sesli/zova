@@ -1,8 +1,8 @@
 # Zova 2.0 replication Gate S: qualification plan (#370)
 
-Status: **proposal, for the maintainer's approval.** Nothing below runs, and no
-harness is written, until the plan is approved. S5 additionally waits for the
-maintainer to approve its criteria (section 7).
+Status: **approved 2026-12-18** with decisions D1–D7 (section 11, also
+recorded on #370). Work follows the order in section 10.1. Long runs are
+dispatched by lane C.
 
 Written 2026-12-18 against main at 6f929df. Sources:
 - #370 (body, the 2026-12-10 and 2026-12-13 comments);
@@ -35,7 +35,7 @@ Written 2026-12-18 against main at 6f929df. Sources:
 - **Platforms** (S3, section 5):
   - Linux x86-64 (`ubuntu-latest`) and Linux ARM64 (`ubuntu-24.04-arm`);
   - macOS ARM64 (`macos-latest`);
-  - one non-btrfs Linux filesystem;
+  - one non-btrfs Linux filesystem: the runners' ext4 (D3);
   - Windows x86-64 before stable only.
 
   Intel macOS was dropped in #426, so the 2026-12-10 comment's
@@ -49,11 +49,11 @@ Written 2026-12-18 against main at 6f929df. Sources:
 | Row | Covered on main | Main gap | Lane | Runner-hours per full run |
 |---|---|---|---|---|
 | S1 | A2 sweeps: every event, one power-loss seed per event, small fixtures | More seeds per event, larger fixtures, power loss during recovery everywhere, and the durable writes that only have kill sweeps | S, T (workflow) | ≈ 16 |
-| S2 | M1 and M2 at A6 bounds; `--s2` and `--k 4` exist, but nobody has run them | M1 at `--s2` is infeasible as written (4.2); retention, acknowledgement and promotion are not modelled | S | ≈ 22 (D2 option B) or ≈ 95 (option A) |
-| S3 | Gate A on Linux x86-64 and ARM64 (ext4 runners); CI crash suites on macOS on pushes to main | Gate A rows on macOS ARM64 and on a second Linux filesystem; filesystem not recorded | T (workflow), S (fixes) | ≈ 9 |
-| S4 | Nothing: #301 T4 is unimplemented | A replication soak harness and its runs | S, T (report) | ≈ 39 (decision D4) |
-| S5 | A8 (disabled overhead), G10 prepare guards | Criteria (proposal in section 7), an enabled-mode benchmark, envelope latency, producer CPU | S, T (report) | ≈ 6 |
-| S6 | Kill sweeps and mutations for tokens, retention, promotion, adoption, re-mint | Power loss for these paths (through S1), A3 coverage of tokens and acknowledgements, a testable P-R5 (decision D6) | S | included in S1 and A3 |
+| S2 | M1 and M2 at A6 bounds; `--s2` and `--k 4` exist, but nobody has run them | M1 at `--s2` is infeasible as written (4.2); retention, acknowledgement and promotion are not modelled | S | ≈ 95 (D2: option A) |
+| S3 | Gate A on Linux x86-64 and ARM64 (ext4 runners); CI crash suites on macOS on pushes to main | Gate A rows on macOS ARM64; filesystem not recorded | T (workflow), S (fixes) | ≈ 4 |
+| S4 | Nothing: #301 T4 is unimplemented | A replication soak harness and its runs | S, T (report) | ≈ 39 (D4) |
+| S5 | A8 (disabled overhead), G10 prepare guards | An enabled-mode benchmark, envelope latency, producer CPU, measured against the approved criteria (section 7) | S, T (report) | ≈ 3 |
+| S6 | Kill sweeps and mutations for tokens, retention, promotion, adoption, re-mint | Power loss for these paths (through S1), A3 coverage of tokens and acknowledgements, a P-R5 test (definition (a), D6) | S | included in S1 and A3 |
 | PL (2026-12-10) | Power loss for enable and disable, the source state slot, the record store, and prepare files during promotion and enable | Power loss at every event of prepare, resolve and forget; node-state writes; the `-repl` state's cut path | S | included in S1 |
 | SC (2026-12-10) | Membership to 30 stores (functional); `commit_modes` with `stores=30` | Replication, crashes and power loss at 31 members; large prepared images; many holds; a large change-tracking backlog | S | ≈ 4 |
 
@@ -265,8 +265,13 @@ of `none` (4.97M vs 856k); the `h10` cases have about half of `none`'s.
 
 The S2 text asks for "≥ 3 members and more commits" than A6. A6 used 3
 commits, so 3 members and 4 commits is the smallest bound that meets it
-literally. `--s2`'s 5 commits is more than the text asks. The bound per case
-is decision D2.
+literally. `--s2`'s 5 commits is more than the text asks.
+
+**D2 (approved): option A.** M1 runs at 3 members and 4 commits for every
+case, the I/O-fault cases included, and `--s2` becomes 4 commits. Cases whose
+A6 definition sets fewer commits (`none, copy-lag limit 2`, `none +2io`,
+`h10 +reader`, and the mutation cases that set commits) keep their own commit
+count, at 3 members.
 
 ### 4.3 Proposed work
 
@@ -288,8 +293,8 @@ is decision D2.
    every path starts with one first action. States that two subtrees share are
    explored twice, which wastes time but loses nothing. This is used only if
    one case does not fit a 6-hour job.
-3. **M1 and M2 at the S2 bounds**: M1 at the bounds decision D2 sets, one job
-   per case; M2 at `--k 4`, one job.
+3. **M1 and M2 at the S2 bounds**: M1 at 3 members and 4 commits (D2), one job
+   per case, split where step 2 needs it; M2 at `--k 4`, one job.
 4. **New model M3: retention and acknowledgements (lane S).** It follows the
    retention code in `src/replication_sidecar.zig` and `Database.acknowledge`
    and `forgetStandby` in `src/zova.zig`:
@@ -337,7 +342,7 @@ is decision D2.
   - fault-free and `h10` cases: about 6 to 8 CPU-hours each, which is 2 jobs
     each;
   - I/O-fault cases at the same bound: about 35 to 50 CPU-hours each, which is
-    8 to 10 jobs each, *or* a smaller commit bound for them (D2).
+    8 to 10 jobs each (D2: option A).
 - The 7 mutation cases stop at their first violation (minutes).
 - M2: 35 minutes. M3 and promotion: about 1 hour each.
 
@@ -368,13 +373,7 @@ macOS, x86_64 and aarch64), minus Intel macOS, which #426 removed:
   ext4, so every Gate A run is already on a non-btrfs filesystem. Gate A's
   `host.txt` doesn't record it: the S3 jobs add `df -T .` and `findmnt -T .`
   to `host.txt`, so the evidence shows the filesystem.
-- **XFS as a second Linux filesystem**, proposed and optional (decision D3).
-  - One job on `ubuntu-latest` creates a 20 GiB file, runs `mkfs.xfs`, and
-    mounts it at `$GITHUB_WORKSPACE/xfs` with `sudo mount -o loop`, before
-    checkout.
-  - It then checks out into that mount (`actions/checkout` with `path: xfs/src`),
-    so `.zig-cache/tmp`, where the tests create their sets, is on XFS.
-  - `xfsprogs` is preinstalled on the runner image; the job installs it if not.
+- **No XFS** (D3): ext4 is the qualified non-btrfs Linux filesystem.
 - **btrfs** is the development machine's filesystem: covered by local runs,
   never by CI.
 
@@ -391,19 +390,13 @@ content, on more platforms.
   exists) and a `sqlite3` CLI (the system one).
 - A6 is platform-independent and runs once, in S2.
 
-**XFS** (if D3 is yes): `suite` in ReleaseSafe and A8.
-
-**Also:**
-- record the filesystem in every job's `host.txt`;
-- run the S1 `torture.py` sections with `--split-dirs` across two filesystems,
-  ext4 and the XFS mount, which exercises members on different filesystems.
+**Also:** record the filesystem in every job's `host.txt`.
 
 **Run time:** macOS jobs run about 1.5× Linux. Main's CI on 6f929df took
 50 minutes for `Zig crash suites 1` on macOS, against 34 on x86-64. So:
 - `suite` on macOS: about 60 to 90 minutes per mode;
 - A5: about 30 minutes;
-- A8: about 10 minutes;
-- XFS `suite`: about 40 minutes.
+- A8: about 10 minutes.
 
 **Windows (before stable):** the same job group with `windows-latest`, once
 #304 lands and #305 has its harness adaptation (`TerminateProcess` exit codes).
@@ -502,9 +495,8 @@ plain soak) is #301's work and stays there.
 **Runs:**
 1. Calibration (lane S): 1 hour of (a) on `ubuntu-latest`. This is a CI run,
    not local: it exceeds 30 minutes.
-2. Final: each configuration for the soak length the maintainer chooses
-   (decision D4; proposed: 5.5 hours, within the 6-hour job limit) on x86-64
-   and ARM64.
+2. Final: each configuration for 5.5 hours (D4), within the 6-hour job
+   limit, on x86-64 and ARM64.
 3. One macOS run of (a).
 
 **Workflow (lane T):** job group `S4` in `replication-gate-s.yml`, with inputs
@@ -513,10 +505,10 @@ for configuration and minutes.
 **Run time:** 5.5 hours × 3 configurations × 2 architectures = 33 runner-hours,
 plus 5.5 hours on macOS. The 1-hour calibration first.
 
-## 7. S5: performance acceptance criteria (proposal)
+## 7. S5: performance acceptance criteria (approved, D5)
 
-Nothing in S5 runs before the maintainer approves the criteria. Existing
-approved limits are never relaxed:
+The maintainer approved these criteria on 2026-12-18 (D5). Existing approved
+limits are never relaxed:
 - **P-S6, disabled overhead within noise:** A8's method, `scripts/gate-a-a8.sh`
   against `e12d6f3`.
 - **G10**, the six p50 ratio guards in `bench/replicated_prepare_418.md`:
@@ -525,7 +517,7 @@ approved limits are never relaxed:
   - confirmed resolution at 1 ms ≤ 2.50×;
   - both at 50 ms ≤ 1.25×.
 
-### 7.1 Proposed metrics and thresholds
+### 7.1 Metrics and thresholds
 
 All are measured with the method in 7.2. "Enabled" means replication enabled
 with the producer running; "disabled" means the same set with replication
@@ -563,9 +555,8 @@ disabled.
 **Hardware:** `ubuntu-latest` (x86-64) and `ubuntu-24.04-arm`; for reference
 only, `macos-latest` and the development machine (btrfs, not gated).
 
-**Filesystems:** the runners' ext4 and the XFS loop mount (section 5.2). These
-are the "two filesystems" S5 asks for. Decision D5 is whether a loop mount
-counts.
+**Filesystem:** the runners' ext4 only, on x86-64 and ARM64 (D5). No XFS loop
+mount.
 
 **Noise:** shared runners are noisy.
 - Each comparison interleaves enabled and disabled points, as A8 does.
@@ -577,8 +568,7 @@ counts.
 **Report (lane T):** `scripts/analyze-commit-modes-303.py` gets the S5
 summary, and the results go to `bench/` with a `MANIFEST.md`.
 
-**Run time:** about 1.5 hours per architecture and filesystem, so about
-6 runner-hours.
+**Run time:** about 1.5 hours per architecture, so about 3 runner-hours.
 
 ## 8. S6: P-R5 and the parts not prototyped
 
@@ -607,15 +597,15 @@ summary, and the results go to `bench/` with a `MANIFEST.md`.
    the promoted set against the last applied cut.
 3. **Re-mint at every event:** a kill sweep (A1) as well as S1's power-loss
    sweep.
-4. **P-R5** needs a testable definition first (decision D6), because no API
-   returns a position together with a read snapshot. Options:
+4. **P-R5** needs a testable definition, because no API returns a position
+   together with a read snapshot. D6 approved option (a), with no API change:
    - (a) P-R5 holds as "a read transaction started after `Standby.wait`
      returned for position k sees every commit that k's token covers, and
      `Standby.positions` read inside a read transaction equals the cut that
      transaction reads". The test is a reader process doing that, under A1
      kills and S1.
-   - (b) Add an API that returns the applied position of a read snapshot. That
-     is a public API change, so it isn't proposed here.
+   - (b), an API that returns the applied position of a read snapshot, was
+     not chosen.
 
 **Run time:** inside the S1 run and the A3 tests; no separate budget.
 
@@ -624,9 +614,9 @@ summary, and the results go to `bench/` with a `MANIFEST.md`.
 | Item | On main | Proposed work (lane S) | Accept |
 |---|---|---|---|
 | 30 stores | `a set grows from main alone to 30 stores with a reader open…`; `commit_modes` `stores=30` | Enable and disable, export, standby creation, promotion and an A3 run on main + 30 stores; enable/disable and promotion kill sweeps at 31 members, events sampled every n-th; S4 configuration (c) | A1 and A2 properties at 31 members |
-| Large prepared images | none above a few pages | A prepare whose image per member is large (proposed: 256 MiB on one member, 31 × 8 MiB across all), then export, standby import, promotion and resolution, with kills and power loss at sampled events | Holds and votes survive; outcome exact; disk use reported |
+| Large prepared images | none above a few pages | A prepare whose image per member is large (D7: 256 MiB on one member, 31 × 8 MiB across all), then export, standby import, promotion and resolution, with kills and power loss at sampled events | Holds and votes survive; outcome exact; disk use reported |
 | Many concurrent holds | functional prepare tests | Every member of a 31-member set held by an open prepare at once, under enable, export, promotion and A3 writer load; then 10,000 prepare and resolve cycles. The engine's limit on holds per member is to be confirmed by reading `src/cwal/prepare.zig` before the test is written. | No lost or duplicated hold; Busy as documented (#438) |
-| Change-tracking backlog under backpressure (C3, #408) | `backpressure refuses tracked writes only above a hard limit…`, `a backpressure refusal undoes the refused statement only…`, `backpressure reaches the caller as TrackingBackpressure…` | A consumer that stops until the backlog reaches the hard limit (proposed: 1 GiB), with replication enabled, then a crash and power loss at sampled events, then catch-up | Refusals only above the limit; no tracked change lost; backlog drains; replication unaffected |
+| Change-tracking backlog under backpressure (C3, #408) | `backpressure refuses tracked writes only above a hard limit…`, `a backpressure refusal undoes the refused statement only…`, `backpressure reaches the caller as TrackingBackpressure…` | A consumer that stops until the backlog reaches the hard limit (D7: 1 GiB), with replication enabled, then a crash and power loss at sampled events, then catch-up | Refusals only above the limit; no tracked change lost; backlog drains; replication unaffected |
 
 **Workflow (lane T):** job `SC` in `replication-gate-s.yml`, on
 `ubuntu-latest` and `ubuntu-24.04-arm`, ReleaseSafe. About 1 hour each, so
@@ -641,18 +631,19 @@ stated in the job, and the runner has room.
    first.
 1. **In parallel:**
    - lane T: `replication-gate-s.yml` with the S3 group (Gate A's jobs on macOS
-     ARM64 and, if D3 is yes, XFS) and the filesystem in `host.txt`;
-   - lane S: S1 step 1 (coverage table) and step 2 (seed knob).
-2. **First CI run:** S3 on macOS and XFS. Early evidence: it needs no new
-   harness.
+     ARM64) and the filesystem in `host.txt`;
+   - lane S: S1 step 1 (coverage table) and step 2 (seed knob), then S2
+     step 1 (faster explorer, with its parity test at A6 bounds). One PR per
+     step.
+2. **First CI run:** S3 on macOS. Early evidence: it needs no new harness.
 3. **Lane S:** S1 steps 3 to 7, S6 items 1 to 3, scale tests. Meanwhile lane T
    writes the S1, S2 and SC jobs and `scripts/soak-report.py`.
 4. **Lane S:** S2 model work (M3, promotion in M2). Meanwhile, the S1
    calibration run (`-Dpowerloss-seeds=2`), then the full S1 run.
 5. **Lane S:** S4 harness, then the 1-hour calibration run, then the final
    soak runs.
-6. **S5:** after the maintainer approves section 7, lane S extends
-   `commit_modes`, lane T the report, then the runs.
+6. **S5** (criteria approved, D5): lane S extends `commit_modes`, lane T the
+   report, then the runs.
 7. **Final:** one complete Gate S run on a single main commit, every row. That
    run is the evidence for beta. Rows S3-Windows and the release-candidate
    rerun follow before stable.
@@ -662,7 +653,7 @@ stated in the job, and the runner has room.
 | Lane S (engine, harnesses, models) | Lane T (bindings, CLI, docs, workflows) |
 |---|---|
 | S1 steps 1–7, new sweeps and mutations | `replication-gate-s.yml`: groups S1, S2, S3, S4, S5, SC with shards and inputs |
-| S2: M1/M2 at S2 bounds, M3, promotion in M2 | S3: macOS job (v1.6.0 macOS CLI, system `sqlite3`), XFS loop mount, `host.txt` filesystem |
+| S2: M1/M2 at S2 bounds, M3, promotion in M2 | S3: macOS job (v1.6.0 macOS CLI, system `sqlite3`), `host.txt` filesystem |
 | S4: driver commands, `torture.py soak` | `scripts/soak-report.py`, S5 summary in `analyze-commit-modes-303.py` |
 | S5: `commit_modes` enabled mode, producer process, envelope latency | Docs: the measured S5 numbers in `docs/replication.md`, once approved |
 | S6: A3 with tokens, acknowledgements, promotion; re-mint sweep | CLI: `zova check --deep` in the soak checks is used as is |
@@ -677,12 +668,12 @@ Conflicts: lane S works in `src/` (outside `src/cli/`), `tests/models/`,
 | Row | Jobs per full run | Runner-hours per full run | Runs planned | Total |
 |---|---|---|---|---|
 | S1 | 2 arch × 8 shards × ~0.5 h + 2 Debug × ~1 h + 2 torture × ~1 h | ≈ 12–16 | calibration (≈ 2) + 1 full + 1 in the final run | ≈ 34 |
-| S2 | M1: 15 cases, the large ones split over 2–10 jobs; M2, M3, promotion: one job each | ≈ 22 (D2 option B) / ≈ 95 (option A) | 1 + final | ≈ 44 / ≈ 190 |
-| S3 | macOS: suite × 2 modes (~1.5 h), A5 (0.5 h), A8 (0.2 h); XFS: suite + A8 (0.8 h) | ≈ 4.5 | 1 + final | ≈ 9 |
+| S2 | M1: 15 cases, the large ones split over 2–10 jobs; M2, M3, promotion: one job each | ≈ 95 (D2: option A) | 1 + final | ≈ 190 |
+| S3 | macOS: suite × 2 modes (~1.5 h), A5 (0.5 h), A8 (0.2 h) | ≈ 4 | 1 + final | ≈ 8 |
 | S4 | 3 configs × 2 arch × 5.5 h + macOS 5.5 h | ≈ 39 | calibration (1) + 1 final | ≈ 40 |
-| S5 | 2 arch × 2 filesystems × 1.5 h | ≈ 6 | 1 (+1 if a gate fails once) | ≈ 6–12 |
+| S5 | 2 arch × 1.5 h, ext4 | ≈ 3 | 1 (+1 if a gate fails once) | ≈ 3–6 |
 | SC | 2 arch × (1 h + Debug 1 h) | ≈ 4 | 1 + final | ≈ 8 |
-| **Total** | | | | **≈ 140–150 runner-hours** with D2 option B (≈ 290 with option A), of which macOS ≈ 15 |
+| **Total** | | | | **≈ 285 runner-hours**, of which macOS ≈ 14 |
 
 **Scheduling:**
 - Every run is a manual dispatch started by the maintainer, never on push.
@@ -691,42 +682,30 @@ Conflicts: lane S works in `src/` (outside `src/cli/`), `tests/models/`,
   runners: 2 at a time (x86-64 and ARM64).
 - macOS jobs run at most 2 at a time, because the 5-job macOS concurrency is
   shared with PR CI.
-- The final Gate S run is about 90 runner-hours (option B) over roughly a day
-  and a half of wall time.
+- The final Gate S run is about 160 runner-hours (S2 at option A is about 95
+  of them) over roughly two to three days of wall time.
+- Lane C dispatches every long run; lane S states the run and its estimated
+  runner-hours first.
 
 **#517:** every Gate S job on ARM64 is checked for the `forgetPrepared` Busy
 stall reports (at 20 s and 60 s). A recurrence goes to lane C at once, with the
 log, and isn't investigated in Gate S.
 
-## 11. Decisions for the maintainer
+## 11. Decisions (approved 2026-12-18)
 
-- **D1 (S1).** Is "randomized" met by 16 seeds per event, all four tear modes,
-  plus exhaustive enumeration for events with at most 6 unsynced writes, after
-  the coverage table shows every durable write swept? Or do you want a higher
-  seed count, and if so, what?
-- **D2 (S2).** M1 at `--s2` (3 members, 5 commits) is about 5,000M states by
-  extrapolation and does not fit any GitHub-hosted runner. Which M1 bound do
-  you want?
-  - **Option B (recommended):** 3 members and 4 commits for the fault-free and
-    `h10` cases, and 3 members and 3 commits for the I/O-fault cases. About
-    22 runner-hours.
-  - **Option A:** 3 members and 4 commits for every case. About 95
-    runner-hours, with each I/O-fault case split over about 10 jobs.
+The maintainer approved the plan with these decisions, recorded on #370:
 
-  Either way `--s2` changes from 5 to 4 commits. That is a change to the
-  model's option, not to the engine.
-- **D3 (S3).** Is the runners' ext4 enough as the non-btrfs Linux filesystem,
-  or do you also want XFS (a loop mount on the runner) as a qualified
-  filesystem?
-- **D4 (S4).** How long is a "long soak run" per configuration: the proposed
-  5.5 hours (one CI job) on x86-64 and ARM64 plus one on macOS, or longer, split
-  over several chained jobs?
-- **D5 (S5).** Do you approve the S5 criteria in section 7.1 (P1–P7 and the
-  cut-interval rule), and does an XFS loop mount on a CI runner count as the
-  second filesystem?
-- **D6 (S6).** For P-R5, do you accept definition (a) in section 8 (no API
-  change), or do you want an API that returns a read snapshot's applied
-  position (b)?
-- **D7 (scale).** Are the proposed sizes right: 256 MiB prepared image on one
-  member, 31 × 8 MiB across all, every member held at once plus 10,000
-  prepare/resolve cycles, a 1 GiB change-tracking backlog?
+- **D1 (S1):** 16 seeds per event, all four tear modes, plus exhaustive
+  enumeration for events with at most 6 unsynced writes, after the coverage
+  table shows every durable write swept.
+- **D2 (S2):** option A. M1 at 3 members and 4 commits for every case, the
+  I/O-fault cases included. `--s2` becomes 4 commits.
+- **D3 (S3):** ext4 only (the runners' filesystem); no XFS.
+- **D4 (S4):** 5.5 hours per configuration on x86-64 and ARM64, plus one macOS
+  run.
+- **D5 (S5):** P1–P7 and the cut-interval rule approved. Measured on ext4 on
+  x86-64 and ARM64; no XFS loop mount. G10 and P-S6 (A8's limit) unchanged.
+- **D6 (S6):** P-R5 definition (a), no API change.
+- **D7 (scale):** the proposed sizes: 256 MiB prepared image on one member,
+  31 × 8 MiB across all members, every member held at once plus 10,000
+  prepare and resolve cycles, a 1 GiB change-tracking backlog.
