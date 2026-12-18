@@ -814,6 +814,12 @@ fn rootPage(conn: *cwal.Conn, comptime table: []const u8) !u32 {
 /// outside checkpointer copied transaction 2's page of `t` into main's
 /// database file and died before the marker page and before nBackfill.
 fn partialCheckpointImage(tmp: *std.testing.TmpDir, image: *Paths, checkpoint_first: bool) !void {
+    try checkpointedPageImage(tmp, image, checkpoint_first, "t");
+}
+
+/// `partialCheckpointImage` with transaction 2's root page of `table`
+/// copied instead.
+fn checkpointedPageImage(tmp: *std.testing.TmpDir, image: *Paths, checkpoint_first: bool, comptime table: []const u8) !void {
     var paths: Paths = .{};
     const main_path = try paths.add(&tmp.sub_path, "main.db");
     const s1_path = try paths.add(&tmp.sub_path, "s1.db");
@@ -822,13 +828,13 @@ fn partialCheckpointImage(tmp: *std.testing.TmpDir, image: *Paths, checkpoint_fi
     const image_main = try image.add(&tmp.sub_path, "image-main.db");
     const image_s1 = try image.add(&tmp.sub_path, "image-s1.db");
     var buf: [2][300]u8 = undefined;
-    var t_root: u32 = 0;
+    var copied_root: u32 = 0;
     {
         const conn = try cwal.Conn.open(paths.slice(), writer);
         defer conn.close();
         try crossCommit(conn, 1);
-        t_root = try rootPage(conn, "t");
-        try std.testing.expect(t_root != try rootPage(conn, "_zova_cwal_marker"));
+        copied_root = try rootPage(conn, table);
+        try std.testing.expect(try rootPage(conn, "t") != try rootPage(conn, "_zova_cwal_marker"));
         if (checkpoint_first) {
             // Only a handle alone in the set checkpoints outside R[m].
             try std.testing.expect(try conn.holdAlone());
@@ -842,7 +848,7 @@ fn partialCheckpointImage(tmp: *std.testing.TmpDir, image: *Paths, checkpoint_fi
         try copyFile(main_path, image_main);
         try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{main_path}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image_main}));
     }
-    try copyFrameToDatabase(image_main, try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image_main}), t_root);
+    try copyFrameToDatabase(image_main, try std.fmt.bufPrint(&buf[1], "{s}-wal", .{image_main}), copied_root);
 }
 
 test "R6: a torn page checkpointed without an earlier WAL copy refuses recovery" {
@@ -854,6 +860,27 @@ test "R6: a torn page checkpointed without an earlier WAL copy refuses recovery"
     // Transaction 1's version of the page is gone from both the database
     // file and the WAL, so recovery cannot roll back main.
     try expectOpenError(error.ProtocolViolation, image.slice(), writer);
+}
+
+test "R6 mutation no-torn-page-check: the partial-copy image is rolled back torn (#300)" {
+    if (!cwal.hooks) return;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "no-torn-page-check";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: Paths = .{};
+    try partialCheckpointImage(&tmp, &image, true);
+    // Without the torn-page check, recovery rolls back main's WAL and
+    // keeps transaction 2's page of `t` in main's database file, which s1
+    // never received.
+    cwal.last_recovery = "none";
+    const conn = try cwal.Conn.open(image.slice(), writer);
+    defer conn.close();
+    try std.testing.expectEqualStrings("rollback", cwal.last_recovery);
+    try std.testing.expectEqual(@as(i64, 2), try count(conn, "select count(*) from main.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t"));
 }
 
 test "R6: a torn page checkpointed over an earlier WAL copy is rolled back" {
@@ -871,6 +898,42 @@ test "R6: a torn page checkpointed over an earlier WAL copy is rolled back" {
     try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from main.t"));
     try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t"));
     try std.testing.expect(try integrityOk(conn));
+}
+
+// Only the marker root page of the torn commit reached main's database
+// file, as a power loss can leave an outside checkpoint's copies: the page
+// of `t`, below it, kept transaction 1's version, so the torn-page check
+// takes the match for an unchanged rewrite (`tornPageCheckpointed`), and
+// the image has no -shm, so nBackfill is lost. Only the root check sees it.
+test "R6: a torn commit's marker root page checkpointed alone refuses recovery (#300)" {
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: Paths = .{};
+    try checkpointedPageImage(&tmp, &image, true, cwal.marker_table);
+    try expectOpenError(error.ProtocolViolation, image.slice(), writer);
+}
+
+test "R6 mutation no-root-check: the marker-only image is rolled back with a stale marker (#300)" {
+    if (!cwal.hooks) return;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "no-root-check";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: Paths = .{};
+    try checkpointedPageImage(&tmp, &image, true, cwal.marker_table);
+    // The rollback truncates main's WAL, but transaction 2's marker stays
+    // in main's database file: main names transaction 2, which s1 never
+    // received, and the next recovery after a crash refuses the set.
+    cwal.last_recovery = "none";
+    const conn = try cwal.Conn.open(image.slice(), writer);
+    defer conn.close();
+    try std.testing.expectEqualStrings("rollback", cwal.last_recovery);
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from main.t"));
+    try std.testing.expectEqual(@as(i64, 2), try count(conn, "select txn from main." ++ cwal.marker_table ++ " where k = 0"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select txn from m1." ++ cwal.marker_table ++ " where k = 0"));
 }
 
 /// Whether the newest WAL frame of `page` holds the same bytes as the

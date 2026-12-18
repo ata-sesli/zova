@@ -43,8 +43,12 @@
 //! - solo: one writer of `t`, one-row transactions (BEGIN, UPDATE, COMMIT);
 //! - same: two threads, each its own handle, writing disjoint rows of `t`
 //!   (one member: they serialize; a Conflict or Busy is retried);
-//! - split: one thread writes `t` in main, the other puts vectors into a
-//!   bound vector store (another member);
+//! - split: one thread writes `t` in main with the UPDATE as a statement
+//!   outside a transaction (it reads only main), the other puts vectors
+//!   into a bound vector store (another member). A `begin` transaction
+//!   would count the vector member as read and starve behind the vector
+//!   writer's commits (#545), so its retries would measure starvation,
+//!   not the two members committing at once;
 //! - prepared: one writer; each transaction declares main, updates `t`,
 //!   prepares and commits by resolution (two-phase);
 //! - prepared4: as prepared, also updating a row of each of four untracked
@@ -55,6 +59,14 @@
 //! an auto checkpoint (CWAL runs it at a write's begin), p99 without them
 //! and their p50, and for prepared writers the statement, prepare and
 //! resolution phases and the median sidecar size.
+//! With `ZOVA_MW_DUMP=1` in the environment, every sample also prints one
+//! `mwop` line per operation to stderr after its timed part (#450 tail and
+//! retry attribution): latency, statement, prepare and resolution time,
+//! sidecar bytes, checkpoint, retries, the commit window (the last,
+//! successful attempt's duration from begin to the end of commit), the
+//! start, and for prepared writers the faults and context switches during
+//! `prepare`; `mwcause` (retries per stage and error) and `mwretry` (each
+//! retry's time, operation, stage and error) lines per writer.
 //!
 //! `<directory> reclaim <rows> [plain|cwal]` measures `Tracker.reclaim`
 //! (#408): for the rowid and the keyed table, with temporary files on
@@ -471,6 +483,9 @@ const mw_rows = 1000;
 /// A writer thread of an `mw` sample: its latencies (ns) and retries.
 const MwWriter = struct {
     kind: enum { table, vectors, prepared },
+    /// Table writers: run the UPDATE as a statement outside a transaction
+    /// instead of BEGIN, UPDATE, COMMIT.
+    statement: bool = false,
     /// Untracked tables `o1`.. a prepared transaction also updates.
     extra: usize = 0,
     index: usize,
@@ -484,11 +499,32 @@ const MwWriter = struct {
     resolve: [mw_ops]u64 = undefined,
     /// Prepared writers: the sidecar's size after prepare (page images).
     sidecar: [mw_ops]u64 = undefined,
+    /// #450 attribution (`ZOVA_MW_DUMP`), per operation: retries, the
+    /// last attempt's duration (begin to the end of commit) and the start
+    /// (ns since the sample's start); retries per stage and error over the
+    /// sample, and the first `retry_log.len` of them.
+    op_retries: [mw_ops]u32 = undefined,
+    window: [mw_ops]u64 = undefined,
+    t0: [mw_ops]u64 = undefined,
+    causes: [retry_stages.len * retry_errors.len]u64 = @splat(0),
+    retry_log: [8192]RetryEvent = undefined,
+    retry_logged: usize = 0,
+    epoch: std.Io.Timestamp = undefined,
+    /// Prepared writers, with `ZOVA_MW_DUMP` only: minor page faults and
+    /// context switches (voluntary plus involuntary) of this thread during
+    /// `prepare`.
+    prep_flt: [mw_ops]u64 = undefined,
+    prep_csw: [mw_ops]u64 = undefined,
     retries: u64 = 0,
     err: ?anyerror = null,
 };
 
+const RetryEvent = struct { at: u64, op: u32, stage: u8, err: u8 };
+
 const MwShared = struct {
+    epoch: std.Io.Timestamp = undefined,
+    /// `ZOVA_MW_DUMP` is set: also count faults and context switches.
+    dump: bool = false,
     path: [:0]const u8,
     tracked: bool,
     ready: std.atomic.Value(u32) = .init(0),
@@ -504,6 +540,21 @@ fn mwThread(shared: *MwShared, w: *MwWriter) void {
 
 fn retryable(err: anyerror) bool {
     return err == error.Conflict or err == error.Busy or err == error.BusySnapshot;
+}
+
+const retry_stages = [_][]const u8{ "begin", "step", "commit", "put" };
+const retry_errors = [_][]const u8{ "Conflict", "Busy", "BusySnapshot" };
+
+/// Counts one retry of `w` at `stage` (an index into `retry_stages`).
+fn noteRetry(w: *MwWriter, k: usize, stage: usize, err: anyerror) void {
+    const e: usize = if (err == error.Conflict) 0 else if (err == error.Busy) 1 else 2;
+    if (w.retry_logged < w.retry_log.len) {
+        w.retry_log[w.retry_logged] = .{ .at = @intCast(w.epoch.durationTo(now()).toNanoseconds()), .op = @intCast(k), .stage = @intCast(stage), .err = @intCast(e) };
+        w.retry_logged += 1;
+    }
+    w.causes[stage * retry_errors.len + e] += 1;
+    w.op_retries[k] += 1;
+    w.retries += 1;
 }
 
 fn mwRun(shared: *MwShared, w: *MwWriter) !void {
@@ -524,20 +575,29 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
     const base: i64 = @intCast(w.index * 100_000);
     _ = shared.ready.fetchAdd(1, .acq_rel);
     while (!shared.go.load(.acquire)) std.atomic.spinLoopHint();
+    w.epoch = shared.epoch;
     for (0..mw_ops) |k| {
         const ckpts_before = if (db.cwal_conn) |cn| cn.stats.auto_checkpoints else 0;
         w.exec[k] = 0;
         w.prep[k] = 0;
         w.resolve[k] = 0;
+        w.op_retries[k] = 0;
+        w.sidecar[k] = 0;
+        w.prep_flt[k] = 0;
+        w.prep_csw[k] = 0;
         const start = now();
+        w.t0[k] = @intCast(w.epoch.durationTo(start).toNanoseconds());
+        var attempt = start;
         const id = base + @as(i64, @intCast(k % mw_rows));
         switch (w.kind) {
             .table => while (true) {
-                db.begin() catch |err| {
+                attempt = now();
+                if (!w.statement) db.begin() catch |err| {
                     if (!retryable(err)) return err;
-                    w.retries += 1;
+                    noteRetry(w, k, 0, err);
                     continue;
                 };
+                var stage: usize = 1;
                 const ok: ?anyerror = blk: {
                     try update.bindInt64(1, id);
                     _ = update.step() catch |err| {
@@ -545,13 +605,15 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                         break :blk err;
                     };
                     try update.reset();
+                    if (w.statement) break :blk null;
+                    stage = 2;
                     db.commit() catch |err| break :blk err;
                     break :blk null;
                 };
                 if (ok) |err| {
-                    db.rollback() catch {};
+                    if (!w.statement) db.rollback() catch {};
                     if (!retryable(err)) return err;
-                    w.retries += 1;
+                    noteRetry(w, k, stage, err);
                     continue;
                 }
                 break;
@@ -561,9 +623,10 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                 const key = try std.fmt.bufPrint(&key_buf, "k{d}", .{k % mw_rows});
                 const x: f32 = @floatFromInt(k);
                 while (true) {
+                    attempt = now();
                     db.putVector("v", key, .{ .f32 = &.{ x, 1 } }) catch |err| {
                         if (!retryable(err)) return err;
-                        w.retries += 1;
+                        noteRetry(w, k, 3, err);
                         continue;
                     };
                     break;
@@ -583,10 +646,16 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                     _ = try st.step();
                     try st.reset();
                 }
+                var ru0: std.c.rusage = std.mem.zeroes(std.c.rusage);
+                if (shared.dump) _ = std.c.getrusage(std.c.rusage.THREAD, &ru0);
                 const t_prep = now();
                 w.exec[k] = @intCast(t_exec.durationTo(t_prep).toNanoseconds());
                 try conn.prepare(xid);
                 w.prep[k] = @intCast(t_prep.durationTo(now()).toNanoseconds());
+                var ru1: std.c.rusage = std.mem.zeroes(std.c.rusage);
+                if (shared.dump) _ = std.c.getrusage(std.c.rusage.THREAD, &ru1);
+                w.prep_flt[k] = @intCast(ru1.minflt - ru0.minflt);
+                w.prep_csw[k] = @intCast((ru1.nvcsw - ru0.nvcsw) + (ru1.nivcsw - ru0.nivcsw));
                 {
                     var sc_buf: [1100]u8 = undefined;
                     const sc_path = try @TypeOf(conn.*).sidecarPath(&sc_buf, shared.path, &xid, false);
@@ -601,7 +670,9 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                 w.resolve[k] = @intCast(t_res.durationTo(now()).toNanoseconds());
             },
         }
-        w.lat[k] = @intCast(start.durationTo(now()).toNanoseconds());
+        const end = now();
+        w.lat[k] = @intCast(start.durationTo(end).toNanoseconds());
+        w.window[k] = @intCast(attempt.durationTo(end).toNanoseconds());
         w.ckpt[k] = (if (db.cwal_conn) |cn| cn.stats.auto_checkpoints else 0) != ckpts_before;
     }
 }
@@ -639,9 +710,10 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
             _ = try tracker.track("t", .{ .keys = 1 << 40, .bytes = 1 << 50 });
         }
     }
-    var shared: MwShared = .{ .path = path, .tracked = tracked };
+    const dump = std.c.getenv("ZOVA_MW_DUMP") != null;
+    var shared: MwShared = .{ .path = path, .tracked = tracked, .dump = dump };
     var writers: [2]MwWriter = .{
-        .{ .kind = if (scenario == .prepared or scenario == .prepared4) .prepared else .table, .index = 0, .extra = if (scenario == .prepared4) 4 else 0 },
+        .{ .kind = if (scenario == .prepared or scenario == .prepared4) .prepared else .table, .index = 0, .extra = if (scenario == .prepared4) 4 else 0, .statement = scenario == .split },
         .{ .kind = if (scenario == .split) .vectors else .table, .index = 1 },
     };
     const count: usize = if (scenario == .same or scenario == .split) 2 else 1;
@@ -649,6 +721,7 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
     for (0..count) |i| threads[i] = try std.Thread.spawn(.{}, mwThread, .{ &shared, &writers[i] });
     while (shared.ready.load(.acquire) < count) std.atomic.spinLoopHint();
     const start = now();
+    shared.epoch = start;
     shared.go.store(true, .release);
     for (threads[0..count]) |t| t.join();
     const wall = perOp(start, count * mw_ops);
@@ -656,6 +729,20 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
         if (w.err) |err| {
             std.debug.print("mw {s} tracked={} writer {d}: {s}\n", .{ @tagName(scenario), tracked, w.index, @errorName(err) });
             return err;
+        }
+    }
+    if (dump) {
+        for (writers[0..count], 0..) |*w, i| {
+            std.debug.print("mwcause,{s},{},{d},{d}", .{ @tagName(scenario), tracked, pass, i });
+            for (w.causes) |c| std.debug.print(",{d}", .{c});
+            std.debug.print("\n", .{});
+            for (0..mw_ops) |k| std.debug.print("mwop,{s},{},{d},{d},{d},{d},{d},{d},{d},{d},{},{d},{d},{d},{d},{d}\n", .{
+                @tagName(scenario), tracked,      pass,      i,               k,           w.lat[k], w.exec[k],     w.prep[k],
+                w.resolve[k],       w.sidecar[k], w.ckpt[k], w.op_retries[k], w.window[k], w.t0[k],  w.prep_flt[k], w.prep_csw[k],
+            });
+            for (w.retry_log[0..w.retry_logged]) |ev| std.debug.print("mwretry,{s},{},{d},{d},{d},{d},{s},{s}\n", .{
+                @tagName(scenario), tracked, pass, i, ev.at, ev.op, retry_stages[ev.stage], retry_errors[ev.err],
+            });
         }
     }
     // #450: split writer 0's latencies by whether the operation checkpointed.

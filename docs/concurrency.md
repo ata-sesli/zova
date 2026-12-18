@@ -501,18 +501,30 @@ begins and keeps it until the transaction ends:
   write different members. Writes to different members commit in parallel
   when they run as Zova calls outside a transaction, or as SQL statements
   outside a transaction, which count only the members they read.
+- **A `begin` transaction can wait indefinitely.** Its commit checks every
+  member of the set, including members it never touched. While other writers
+  commit to any member continuously, for example a stream of Zova calls
+  writing a bound store, each attempt fails with `Conflict` (the member
+  changed after it began) or `Busy` (another writer holds the member), and
+  running it again can fail the same way until that stream pauses. Writes
+  that must make progress beside such a stream should use `beginImmediate`,
+  which reserves every member and waits for them instead of failing (the
+  wait can be long while the stream lasts), or run as Zova calls or SQL
+  statements outside a transaction, which count only the members they read.
 - **Choosing.** Use Zova calls outside a transaction for independent writes;
   they never conflict. Use `beginImmediate` for a transaction that must not
   fail with `Conflict` and may wait for every member instead. Use `begin` for
-  short transactions, and run them again on `Conflict`.
+  short transactions, and run them again on `Conflict`, when no other writer
+  commits continuously.
 - **The strategy never changes within a transaction.** A Zova call or a
   savepoint inside an optimistic transaction stays optimistic, and one inside
   an immediate transaction stays declared on every member.
 - **Under contention,** an optimistic writer that finds a member reserved
   waits with randomized exponential backoff within its busy timeout: the
   pause starts at 20 µs, or longer after earlier conflicts on that member, and
-  doubles up to 4 ms. It keeps making progress beside a stream of declared
-  writers.
+  doubles up to 4 ms. The backoff does not help at commit when the members
+  it read keep changing (see "A `begin` transaction can wait indefinitely"
+  above).
 - **Pools.** A pool on a CWAL set may have up to 64 writers; see
   [Pool: writers and readers](#pool-writers-and-readers). Its writers follow
   these same rules.
