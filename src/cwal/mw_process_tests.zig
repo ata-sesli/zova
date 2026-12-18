@@ -2749,6 +2749,8 @@ const Work = enum {
     close,
     /// Reads, and truncates the WAL after a checkpoint.
     truncate,
+    /// Reads, and runs a passive checkpoint.
+    checkpoint,
 };
 
 /// Do it; SQLite's result code.
@@ -2771,6 +2773,7 @@ fn workOutsideOn(s: *Scenario, work: Work, out: *?*c.sqlite3) !c_int {
         .vacuum => "create table outside(x); insert into outside values (7); vacuum",
         .read, .close => "select count(*) from log",
         .truncate => "select count(*) from log; pragma wal_checkpoint(truncate)",
+        .checkpoint => "select count(*) from log; pragma wal_checkpoint(passive)",
     }, null, null, null);
     s.note("outside {s}: rc={d}", .{ @tagName(work), rc });
     return rc;
@@ -2934,6 +2937,39 @@ fn outsideAfterAll(comptime work: Work) fn (*Scenario) anyerror!void {
             try outsideClosed(s, &before, .refuses, work == .write or work == .vacuum);
         }
     }.run;
+}
+
+/// R6 (#528): every handle dies with a commit on m0 and m1 but not m2, so
+/// the next open recovers alone and rolls the commit back. While it is
+/// paused at recover-truncate (every member checked, none truncated), an
+/// outside connection tries to checkpoint m1. Recovery's EXCLUSIVE lock on
+/// m1 must keep it out: a checkpoint that got in would copy the dead commit
+/// into m1.db after the checks that look for one, and the truncation would
+/// leave it there. Before #528 recovery dropped that lock when it read a
+/// member's header with a descriptor of its own (`raw-db-file`).
+fn outsideDuringRecovery(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
+    const before = View.of(a.read());
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    const n = try s.proc("n", .{ .wait_ms = 500, .wait_ready = false, .env = &.{.{ "CWAL_PAUSE", "recover-truncate" }} });
+    defer n.kill();
+    if (!n.reached("recover-truncate")) {
+        s.violation("HARNESS n did not pause at recover-truncate: {?s}", .{n.reply(1000)});
+        return;
+    }
+    const rc = try workOutside(s, .checkpoint);
+    if (rc == c.SQLITE_OK) s.violation("R6 an outside checkpoint ran while recovery held m1", .{});
+    n.go("recover-truncate");
+    const open = n.reply(15_000);
+    s.note("n opens: {?s}", .{open});
+    if (!eq(open, "ready")) {
+        s.violation("R6 the open: {?s}", .{open});
+        return;
+    }
+    expectView(s, n, "after the recovery", &before);
 }
 
 /// P4: once a handle is open, its transactions make no call on SQLite's WAL
@@ -4057,6 +4093,10 @@ test "mw P2 outside work on a store no live handle has mapped (#416)" {
 test "mw P3 outside work on a closed set with a torn commit (#416)" {
     try directed("P3 a write", 3, outsideAfterAll(.write), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,no-backfill-check" }});
     try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok" }});
+}
+
+test "mw R6 an outside checkpoint during recovery's truncation is kept out (#528)" {
+    try directed("R6 outside checkpoint at recover-truncate", 3, outsideDuringRecovery, &.{.declared}, &.{.{ .mode = .declared, .mutate = "raw-db-file" }});
 }
 
 test "mw P4 a transaction makes no call on SQLite's write lock (#416)" {

@@ -4,6 +4,7 @@ const std = @import("std");
 const cwal = @import("cwal.zig");
 const protect = cwal.protect;
 const c = @import("sqlite_c");
+const sys = @import("cwal_sys");
 
 var registered = false;
 
@@ -217,4 +218,98 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
     }
     try std.testing.expectError(error.ProtocolViolation, protect.protect(files.db));
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(files.db));
+}
+
+/// SQLite's SHARED lock: a read lock on its shared byte range, 510 bytes
+/// from 2 past the pending byte at 1 GiB (sqlite3.c `SHARED_FIRST`).
+const shared_first = 0x40000000 + 2;
+const shared_size = 510;
+
+/// The file a child checks (a child body takes no arguments).
+var lock_path: [:0]const u8 = undefined;
+
+/// Run in a child process: 1 if another process holds a lock on SQLite's
+/// shared range of `lock_path`, 0 if none does. F_GETLK reports only other
+/// processes' locks.
+fn sharedLockSeen() u8 {
+    const fd = std.c.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    if (fd < 0) return 2;
+    var fl = std.mem.zeroes(sys.struct_flock);
+    fl.l_type = @intCast(sys.F_WRLCK);
+    fl.l_whence = sys.SEEK_SET;
+    fl.l_start = shared_first;
+    fl.l_len = shared_size;
+    if (sys.fcntl(fd, sys.F_GETLK, &fl) != 0) return 2;
+    return @intFromBool(fl.l_type != sys.F_UNLCK);
+}
+
+/// Whether this process holds a SHARED lock on `path`, as another process
+/// sees it.
+fn holdsSharedLock(path: [:0]const u8) !bool {
+    lock_path = path;
+    const pid = std.c.fork();
+    if (pid == 0) std.c._exit(sharedLockSeen());
+    if (pid < 0) return error.ForkFailed;
+    var status: c_int = 0;
+    if (std.c.waitpid(pid, &status, 0) != pid) return error.WaitFailed;
+    return switch ((status >> 8) & 0xff) {
+        0 => false,
+        1 => true,
+        else => error.ChildFailed,
+    };
+}
+
+// #528: a POSIX lock belongs to the process and the file, so closing any
+// descriptor of the file drops all of them. The header reads and writes of
+// protect.zig go through SQLite's unix VFS, which keeps a descriptor of a
+// locked file open; a connection of this process keeps its SHARED lock
+// across them. Control: the same read with a descriptor of its own.
+test "header reads and writes keep this process's SQLite locks on the file (#528)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{};
+    try files.init(&tmp);
+    try createPlain(files.db);
+    const db = try open(files.db, null);
+    defer _ = c.sqlite3_close(db);
+    _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    // A WAL connection keeps its SHARED lock once it has read.
+    try std.testing.expectEqual(@as(i64, 3), try count(db));
+    try std.testing.expect(try holdsSharedLock(files.db));
+
+    try std.testing.expect(!try protect.isProtected(files.db));
+    try std.testing.expect(try holdsSharedLock(files.db));
+    var header: [100]u8 = undefined;
+    try std.testing.expectEqual(protect.Read.full, try protect.readDatabaseFile(files.db, &header, 0));
+    try std.testing.expect(try holdsSharedLock(files.db));
+    try std.testing.expectEqual(protect.Read.short, try protect.readDatabaseFile(files.db, &header, 1 << 20));
+    try std.testing.expect(try holdsSharedLock(files.db));
+    // The transitions write bytes 18/19 and sync them.
+    try protect.protect(files.db);
+    try std.testing.expectEqual([2]u8{ 3, 3 }, try rawVersionsKeepingLocks(files.db));
+    try std.testing.expect(try holdsSharedLock(files.db));
+    try protect.unprotect(files.db);
+    try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersionsKeepingLocks(files.db));
+    try std.testing.expect(try holdsSharedLock(files.db));
+
+    // Control: a descriptor of its own drops the lock.
+    _ = try rawVersions(files.db);
+    try std.testing.expect(!try holdsSharedLock(files.db));
+}
+
+/// Bytes 18/19 as stored, read through `protect`.
+fn rawVersionsKeepingLocks(path: [:0]const u8) ![2]u8 {
+    var bytes: [2]u8 = undefined;
+    if (try protect.readDatabaseFile(path, &bytes, protect.version_offset) != .full) return error.Read;
+    return bytes;
+}
+
+test "a missing database file reads as missing (#528)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{};
+    try files.init(&tmp);
+    var header: [100]u8 = undefined;
+    try std.testing.expectEqual(protect.Read.missing, try protect.readDatabaseFile(files.db, &header, 0));
+    try std.testing.expect(!try protect.isProtected(files.db));
 }

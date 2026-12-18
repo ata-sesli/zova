@@ -70,15 +70,16 @@ pub fn enable(db: *sqlite.Database, schema: [:0]const u8) Error!void {
 /// Whether the file header at `path` records WAL mode (bytes 18 and 19 are
 /// 2), read without SQLite, so nothing is opened, locked or converted. A
 /// switch between WAL and the rollback journal rewrites the header in the
-/// database file itself. A file without a full header is not reported.
+/// database file itself. A file without a full header is not reported. The
+/// read keeps this process's locks on the file (`cwal_set.readDatabaseBytes`,
+/// #528).
 pub fn fileIsWal(path: []const u8) Error!bool {
-    const io = @import("paths.zig").defaultIo();
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.CantOpen;
-    defer file.close(io);
     var header: [20]u8 = undefined;
-    const read = file.readPositional(io, &.{&header}, 0) catch return error.CantOpen;
-    if (read < header.len) return true;
-    return header[18] == 2 and header[19] == 2;
+    return switch (try cwal_set.readDatabaseBytes(path, &header, 0)) {
+        .missing => error.CantOpen,
+        .short => true,
+        .full => header[18] == 2 and header[19] == 2,
+    };
 }
 
 /// Refuse a native set with `member` in journal mode `mode`, not WAL

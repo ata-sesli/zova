@@ -406,6 +406,32 @@ pub fn isProtected(path: []const u8) Error!bool {
     return protect.isProtected(path) catch error.CantOpen;
 }
 
+/// What `readDatabaseBytes` found.
+pub const DatabaseRead = enum { missing, short, full };
+
+/// Read `buf.len` bytes of the database file `path` at `offset` without
+/// SQLite's pager. Where CWAL is built (Linux, macOS) the read goes through
+/// SQLite's unix VFS (`protect.readDatabaseFile`): a POSIX lock belongs to
+/// the process, and closing a descriptor of our own would drop the locks
+/// this process's connections hold on the file (#528). Elsewhere a plain
+/// open: a Windows lock belongs to its handle, and the browser build has no
+/// other connection to the file.
+pub fn readDatabaseBytes(path: []const u8, buf: []u8, offset: u64) Error!DatabaseRead {
+    if (available) return switch (protect.readDatabaseFile(path, buf, @intCast(offset)) catch return error.CantOpen) {
+        .missing => .missing,
+        .short => .short,
+        .full => .full,
+    };
+    const io = paths.defaultIo();
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound => .missing,
+        else => error.CantOpen,
+    };
+    defer file.close(io);
+    const read = file.readPositional(io, &.{buf}, offset) catch return error.CantOpen;
+    return if (read == buf.len) .full else .short;
+}
+
 /// `path`'s WAL file name: `-wal`, or the hidden name of a protected file.
 pub fn walPath(buffer: []u8, path: []const u8) Error![:0]u8 {
     const suffix = if (try isProtected(path)) hidden_wal_suffix else "-wal";

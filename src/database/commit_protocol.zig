@@ -70,21 +70,18 @@ const application_id_offset = 68;
 
 /// Whether main's raw database header holds the CWAL `application_id`.
 ///
-/// Reads the first 100 bytes without SQLite, so it sees only checkpointed
-/// content. A file shorter than a SQLite header, or one without SQLite's
-/// magic, is not a CWAL set; SQLite reports what it is.
+/// Reads the first 100 bytes without SQLite's pager, so it sees only
+/// checkpointed content. A file shorter than a SQLite header, or one
+/// without SQLite's magic, is not a CWAL set; SQLite reports what it is.
+/// Another handle of this process may have the file open: the read keeps
+/// its locks (`cwal_set.readDatabaseBytes`, #528).
 pub fn rawFlagSet(path: [:0]const u8) Error!bool {
     if (wasm_opfs) return false;
-    const io = @import("paths.zig").defaultIo();
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return error.CantOpen,
-    };
-    defer file.close(io);
     var header: [100]u8 = undefined;
-    const read = file.readPositional(io, &.{&header}, 0) catch return error.CantOpen;
-    if (read < header.len) return false;
-    return headerHasFlag(&header);
+    return switch (try @import("cwal_set.zig").readDatabaseBytes(path, &header, 0)) {
+        .missing, .short => false,
+        .full => headerHasFlag(&header),
+    };
 }
 
 pub fn headerHasFlag(header: *const [100]u8) bool {
