@@ -1,6 +1,7 @@
 //! CLI argument parsing and usage-error messages.
 
 const std = @import("std");
+const zova = @import("zova");
 
 const BoundedCommandArgs = @import("types.zig").BoundedCommandArgs;
 const BoundedCommandParseError = @import("types.zig").BoundedCommandParseError;
@@ -319,11 +320,16 @@ pub fn parseSplitCommandArgs(args: []const []const u8) SplitCommandParseError!Sp
     var role: ?SplitRole = null;
     var main_path: ?[]const u8 = null;
     var store_path: ?[]const u8 = null;
+    var name: ?[]const u8 = null;
 
-    for (args) |arg| {
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
         if (std.mem.eql(u8, arg, "--json")) {
             if (format == .json) return error.DuplicateJson;
             format = .json;
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            name = try takeStoreName(args, &index, name);
         } else if (std.mem.eql(u8, arg, "--objects")) {
             if (role != null) return error.DuplicateRole;
             role = .objects;
@@ -354,6 +360,7 @@ pub fn parseSplitCommandArgs(args: []const []const u8) SplitCommandParseError!Sp
         .role = selected_role,
         .main_path = main,
         .store_path = store,
+        .name = name orelse "default",
     };
 }
 
@@ -366,7 +373,10 @@ pub fn splitUsageMessage(err: SplitCommandParseError) []const u8 {
         error.MissingMainPath => "split requires <main.zova>",
         error.MissingStorePath => "split requires <store.zova>",
         error.SamePath => "split store path must differ from main path",
-        error.ExtraArgs => "split accepts only (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>",
+        error.ExtraArgs => "split accepts only (--objects | --vectors | --graphs) [--json] [--name <name>] <main.zova> <store.zova>",
+        error.DuplicateStoreName => "duplicate --name",
+        error.MissingStoreName => "--name requires a store name",
+        error.InvalidStoreName => invalid_store_name_message,
     };
 }
 
@@ -377,11 +387,16 @@ pub fn parseObjectStoreCommandArgs(args: []const []const u8) ObjectStoreCommandP
     var format: OutputFormat = .text;
     var first_path: ?[]const u8 = null;
     var second_path: ?[]const u8 = null;
+    var name: ?[]const u8 = null;
 
-    for (args[1..]) |arg| {
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
         if (std.mem.eql(u8, arg, "--json")) {
             if (format == .json) return error.DuplicateJson;
             format = .json;
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            name = try takeStoreName(args, &index, name);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else if (first_path == null) {
@@ -395,6 +410,8 @@ pub fn parseObjectStoreCommandArgs(args: []const []const u8) ObjectStoreCommandP
 
     switch (action) {
         .create => {
+            // A store file carries no name: the binding gives it one.
+            if (name != null) return error.NameNotAllowed;
             const store_path = first_path orelse return error.MissingStorePath;
             if (second_path != null) return error.ExtraArgs;
             return .{ .format = format, .action = action, .main_path = null, .store_path = store_path };
@@ -402,12 +419,12 @@ pub fn parseObjectStoreCommandArgs(args: []const []const u8) ObjectStoreCommandP
         .bind => {
             const main_path = first_path orelse return error.MissingMainPath;
             const store_path = second_path orelse return error.MissingStorePath;
-            return .{ .format = format, .action = action, .main_path = main_path, .store_path = store_path };
+            return .{ .format = format, .action = action, .main_path = main_path, .store_path = store_path, .name = name };
         },
         .info, .unbind => {
             const main_path = first_path orelse return error.MissingMainPath;
             if (second_path != null) return error.ExtraArgs;
-            return .{ .format = format, .action = action, .main_path = main_path, .store_path = null };
+            return .{ .format = format, .action = action, .main_path = main_path, .store_path = null, .name = name };
         },
     }
 }
@@ -560,6 +577,10 @@ pub fn objectStoreUsageMessage(err: ObjectStoreCommandParseError) []const u8 {
         error.MissingMainPath => "object-store action requires <main.zova>",
         error.MissingStorePath => "object-store action requires <objects.zova>",
         error.ExtraArgs => "object-store action received extra arguments",
+        error.DuplicateStoreName => "duplicate --name",
+        error.MissingStoreName => "--name requires a store name",
+        error.InvalidStoreName => invalid_store_name_message,
+        error.NameNotAllowed => "object-store create takes no --name: bind names the store",
     };
 }
 
@@ -572,6 +593,10 @@ pub fn vectorStoreUsageMessage(err: ObjectStoreCommandParseError) []const u8 {
         error.MissingMainPath => "vector-store action requires <main.zova>",
         error.MissingStorePath => "vector-store action requires <vectors.zova>",
         error.ExtraArgs => "vector-store action received extra arguments",
+        error.DuplicateStoreName => "duplicate --name",
+        error.MissingStoreName => "--name requires a store name",
+        error.InvalidStoreName => invalid_store_name_message,
+        error.NameNotAllowed => "vector-store create takes no --name: bind names the store",
     };
 }
 
@@ -584,7 +609,26 @@ pub fn graphStoreUsageMessage(err: ObjectStoreCommandParseError) []const u8 {
         error.MissingMainPath => "graph-store action requires <main.zova>",
         error.MissingStorePath => "graph-store action requires <graphs.zova>",
         error.ExtraArgs => "graph-store action received extra arguments",
+        error.DuplicateStoreName => "duplicate --name",
+        error.MissingStoreName => "--name requires a store name",
+        error.InvalidStoreName => invalid_store_name_message,
+        error.NameNotAllowed => "graph-store create takes no --name: bind names the store",
     };
+}
+
+/// The usage error of an invalid `--name` or `--store` value: format 16's
+/// store name rule (#308).
+pub const invalid_store_name_message = "invalid store name: a store name is 1 to 32 characters of a-z, 0-9 and _, starting with a letter";
+
+/// The value of `--name` or `--store` at `args[index.* + 1]`, a valid store
+/// name (#299). `current` is the value already given, if any.
+fn takeStoreName(args: []const []const u8, index: *usize, current: ?[]const u8) error{ DuplicateStoreName, MissingStoreName, InvalidStoreName }![]const u8 {
+    if (current != null) return error.DuplicateStoreName;
+    index.* += 1;
+    if (index.* >= args.len) return error.MissingStoreName;
+    const name = args[index.*];
+    if (!zova.isValidStoreName(name)) return error.InvalidStoreName;
+    return name;
 }
 
 pub fn parseLimit(value: []const u8, max_limit: usize) !usize {
@@ -600,6 +644,7 @@ pub fn parseBoundedCommandArgs(args: []const []const u8, expect_id: bool) Bounde
     var saw_limit = false;
     var positionals: [2][]const u8 = undefined;
     var positional_count: usize = 0;
+    var store: ?[]const u8 = null;
 
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -613,6 +658,8 @@ pub fn parseBoundedCommandArgs(args: []const []const u8, expect_id: bool) Bounde
             index += 1;
             if (index >= args.len) return error.MissingLimitValue;
             limit = parseLimit(args[index], max_list_limit) catch return error.InvalidLimit;
+        } else if (std.mem.eql(u8, arg, "--store")) {
+            store = try takeStoreName(args, &index, store);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -632,6 +679,7 @@ pub fn parseBoundedCommandArgs(args: []const []const u8, expect_id: bool) Bounde
         .limit = limit,
         .path = positionals[0],
         .id = if (expect_id) positionals[1] else null,
+        .store = store,
     };
 }
 
@@ -639,11 +687,16 @@ pub fn parseGraphNodeCommandArgs(args: []const []const u8) GraphCommandParseErro
     var format: OutputFormat = .text;
     var positionals: [3][]const u8 = undefined;
     var positional_count: usize = 0;
+    var store: ?[]const u8 = null;
 
-    for (args) |arg| {
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
         if (std.mem.eql(u8, arg, "--json")) {
             if (format == .json) return error.DuplicateJson;
             format = .json;
+        } else if (std.mem.eql(u8, arg, "--store")) {
+            store = try takeStoreName(args, &index, store);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -659,6 +712,7 @@ pub fn parseGraphNodeCommandArgs(args: []const []const u8) GraphCommandParseErro
 
     return .{
         .format = format,
+        .store = store,
         .path = positionals[0],
         .graph_name = positionals[1],
         .node_id = positionals[2],
@@ -675,6 +729,7 @@ pub fn parseGraphNeighborsCommandArgs(args: []const []const u8) GraphCommandPars
     var saw_edge_type = false;
     var positionals: [3][]const u8 = undefined;
     var positional_count: usize = 0;
+    var store: ?[]const u8 = null;
 
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -698,6 +753,8 @@ pub fn parseGraphNeighborsCommandArgs(args: []const []const u8) GraphCommandPars
             index += 1;
             if (index >= args.len) return error.MissingEdgeTypeValue;
             edge_type = args[index];
+        } else if (std.mem.eql(u8, arg, "--store")) {
+            store = try takeStoreName(args, &index, store);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -719,6 +776,7 @@ pub fn parseGraphNeighborsCommandArgs(args: []const []const u8) GraphCommandPars
         .node_id = positionals[2],
         .incoming = incoming,
         .edge_type = edge_type,
+        .store = store,
     };
 }
 
@@ -732,6 +790,7 @@ pub fn parseGraphWalkCommandArgs(args: []const []const u8) GraphCommandParseErro
     var saw_edge_type = false;
     var positionals: [3][]const u8 = undefined;
     var positional_count: usize = 0;
+    var store: ?[]const u8 = null;
 
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -759,6 +818,8 @@ pub fn parseGraphWalkCommandArgs(args: []const []const u8) GraphCommandParseErro
             index += 1;
             if (index >= args.len) return error.MissingEdgeTypeValue;
             edge_type = args[index];
+        } else if (std.mem.eql(u8, arg, "--store")) {
+            store = try takeStoreName(args, &index, store);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -776,6 +837,7 @@ pub fn parseGraphWalkCommandArgs(args: []const []const u8) GraphCommandParseErro
         .format = format,
         .limit = limit,
         .max_depth = max_depth,
+        .store = store,
         .path = positionals[0],
         .graph_name = positionals[1],
         .node_id = positionals[2],
@@ -849,6 +911,9 @@ pub fn boundedCommandUsageMessage(command: []const u8, err: BoundedCommandParseE
         else
             "vector-collection requires <file.zova> <name>",
         error.ExtraArgs => "too many arguments",
+        error.DuplicateStoreName => "duplicate --store",
+        error.MissingStoreName => "--store requires a store name",
+        error.InvalidStoreName => invalid_store_name_message,
     };
 }
 
@@ -874,6 +939,9 @@ pub fn graphCommandUsageMessage(command: []const u8, err: GraphCommandParseError
         else
             "graph-walk requires <file.zova> <graph> <node-id>",
         error.ExtraArgs => "too many arguments",
+        error.DuplicateStoreName => "duplicate --store",
+        error.MissingStoreName => "--store requires a store name",
+        error.InvalidStoreName => invalid_store_name_message,
     };
 }
 

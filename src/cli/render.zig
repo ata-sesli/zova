@@ -22,17 +22,17 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova info <file.zova>
         \\  zova info --json <file.zova>
         \\  zova stats [--json] [--limit <n>] <file.zova>
-        \\  zova objects [--json] [--limit <n>] <file.zova>
-        \\  zova object [--json] [--limit <n>] <file.zova> <object-id>
-        \\  zova chunks [--json] [--limit <n>] <file.zova>
-        \\  zova chunk [--json] [--limit <n>] <file.zova> <chunk-id>
-        \\  zova vectors [--json] [--limit <n>] <file.zova>
-        \\  zova vector-collection [--json] [--limit <n>] <file.zova> <name>
-        \\  zova graphs [--json] [--limit <n>] <file.zova>
-        \\  zova graph [--json] <file.zova> <graph>
-        \\  zova graph-node [--json] <file.zova> <graph> <node-id>
-        \\  zova graph-neighbors [--json] [--incoming] [--edge-type <type>] [--limit <n>] <file.zova> <graph> <node-id>
-        \\  zova graph-walk [--json] [--edge-type <type>] [--max-depth <n>] [--limit <n>] <file.zova> <graph> <node-id>
+        \\  zova objects [--json] [--limit <n>] [--store <name>] <file.zova>
+        \\  zova object [--json] [--limit <n>] [--store <name>] <file.zova> <object-id>
+        \\  zova chunks [--json] [--limit <n>] [--store <name>] <file.zova>
+        \\  zova chunk [--json] [--limit <n>] [--store <name>] <file.zova> <chunk-id>
+        \\  zova vectors [--json] [--limit <n>] [--store <name>] <file.zova>
+        \\  zova vector-collection [--json] [--limit <n>] [--store <name>] <file.zova> <name>
+        \\  zova graphs [--json] [--limit <n>] [--store <name>] <file.zova>
+        \\  zova graph [--json] [--store <name>] <file.zova> <graph>
+        \\  zova graph-node [--json] [--store <name>] <file.zova> <graph> <node-id>
+        \\  zova graph-neighbors [--json] [--incoming] [--edge-type <type>] [--limit <n>] [--store <name>] <file.zova> <graph> <node-id>
+        \\  zova graph-walk [--json] [--edge-type <type>] [--max-depth <n>] [--limit <n>] [--store <name>] <file.zova> <graph> <node-id>
         \\  zova tables [--json] [--limit <n>] <file.zova>
         \\  zova check [--deep] <file.zova>
         \\  zova check --json [--deep] <file.zova>
@@ -61,19 +61,19 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova index cancel [--json] <file.zova> <name>
         \\  zova index status [--json] <file.zova> [name]
         \\  zova restore [--json] [--no-verify] <backup.zova> <destination.zova>
-        \\  zova split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>
+        \\  zova split (--objects | --vectors | --graphs) [--json] [--name <name>] <main.zova> <store.zova>
         \\  zova object-store create [--json] <objects.zova>
-        \\  zova object-store bind [--json] <main.zova> <objects.zova>
-        \\  zova object-store info [--json] <main.zova>
-        \\  zova object-store unbind [--json] <main.zova>
+        \\  zova object-store bind [--json] [--name <name>] <main.zova> <objects.zova>
+        \\  zova object-store info [--json] [--name <name>] <main.zova>
+        \\  zova object-store unbind [--json] [--name <name>] <main.zova>
         \\  zova vector-store create [--json] <vectors.zova>
-        \\  zova vector-store bind [--json] <main.zova> <vectors.zova>
-        \\  zova vector-store info [--json] <main.zova>
-        \\  zova vector-store unbind [--json] <main.zova>
+        \\  zova vector-store bind [--json] [--name <name>] <main.zova> <vectors.zova>
+        \\  zova vector-store info [--json] [--name <name>] <main.zova>
+        \\  zova vector-store unbind [--json] [--name <name>] <main.zova>
         \\  zova graph-store create [--json] <graphs.zova>
-        \\  zova graph-store bind [--json] <main.zova> <graphs.zova>
-        \\  zova graph-store info [--json] <main.zova>
-        \\  zova graph-store unbind [--json] <main.zova>
+        \\  zova graph-store bind [--json] [--name <name>] <main.zova> <graphs.zova>
+        \\  zova graph-store info [--json] [--name <name>] <main.zova>
+        \\  zova graph-store unbind [--json] [--name <name>] <main.zova>
         \\  zova format [--json] <database.zova>
         \\  zova migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>
         \\  zova extension list [--json] <file.zova>
@@ -116,9 +116,15 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  reclaim release free pages of incremental auto-vacuum files in place
         \\  restore restore a backup into a new destination file
         \\  split  move existing single-file object, vector, or graph storage into a new bound store
-        \\  object-store manage one optional bound object store
-        \\  vector-store manage one optional bound vector store
-        \\  graph-store manage one optional bound graph store
+        \\  object-store manage bound object stores
+        \\  vector-store manage bound vector stores
+        \\  graph-store manage bound graph stores
+        \\
+        \\bound stores:
+        \\  a database binds at most 30 stores, each named 1 to 32 characters of a-z, 0-9 and _
+        \\  --name <name> picks the store bind, info, unbind and split act on; default: default
+        \\  info without --name lists every store of the kind
+        \\  --store <name> picks the store a read command reads; default: default
         \\  extension inspect, trust, load, and manage process-provided extensions
         \\
         \\exit codes:
@@ -218,7 +224,10 @@ pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Outp
             try stderr.print("{s} open failed: {s}: {s}\n", .{ command, @errorName(err), zova.migration_required_message })
         else
             try stderr.print("{s} open failed: {s}\n", .{ command, @errorName(err) }),
-        .json => try writeJsonError(stderr, command, @errorName(err)),
+        .json => if (err == error.MigrationRequired)
+            try writeJsonErrorWithKindAndMessage(stderr, command, "error", @errorName(err), zova.migration_required_message)
+        else
+            try writeJsonError(stderr, command, @errorName(err)),
     }
     return ExitCode.open;
 }
@@ -501,6 +510,22 @@ pub fn writeJsonErrorWithKind(stderr: *std.Io.Writer, command: []const u8, kind:
     try writeJsonString(stderr, kind);
     try stderr.writeAll(",\n  \"error\": ");
     try writeJsonString(stderr, err);
+    try stderr.writeAll("\n}\n");
+}
+
+/// `writeJsonErrorWithKind` with a `message` that says what to do.
+pub fn writeJsonErrorWithKindAndMessage(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: []const u8, message: []const u8) !void {
+    try stderr.writeAll("{\n");
+    try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+    try stderr.writeAll("  \"status\": \"error\",\n");
+    try stderr.writeAll("  \"command\": ");
+    try writeJsonString(stderr, command);
+    try stderr.writeAll(",\n  \"kind\": ");
+    try writeJsonString(stderr, kind);
+    try stderr.writeAll(",\n  \"error\": ");
+    try writeJsonString(stderr, err);
+    try stderr.writeAll(",\n  \"message\": ");
+    try writeJsonString(stderr, message);
     try stderr.writeAll("\n}\n");
 }
 

@@ -42,12 +42,12 @@ test "cli version and help are successful" {
     try std.testing.expectEqual(@as(u8, 0), help.code);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "zova [--extension <bundle.zovaext> ...] <command>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "info <file.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "objects [--json] [--limit <n>] <file.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object [--json] [--limit <n>] <file.zova> <object-id>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "chunks [--json] [--limit <n>] <file.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "chunk [--json] [--limit <n>] <file.zova> <chunk-id>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vectors [--json] [--limit <n>] <file.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-collection [--json] [--limit <n>] <file.zova> <name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "objects [--json] [--limit <n>] [--store <name>] <file.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object [--json] [--limit <n>] [--store <name>] <file.zova> <object-id>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "chunks [--json] [--limit <n>] [--store <name>] <file.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "chunk [--json] [--limit <n>] [--store <name>] <file.zova> <chunk-id>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vectors [--json] [--limit <n>] [--store <name>] <file.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-collection [--json] [--limit <n>] [--store <name>] <file.zova> <name>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "tables [--json] [--limit <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "format [--json] <database.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>") != null);
@@ -60,19 +60,19 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index build [--json] <file.zova> <create-index-sql>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index status [--json] <file.zova> [name]") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] <backup.zova> <destination.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] <main.zova> <store.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] [--name <name>] <main.zova> <store.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "doctor [--json] [--limit <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "salvage --dry-run [--json] [--limit <n>] <source.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "salvage [--json] [--limit <n>] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store create [--json] <objects.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store bind [--json] <main.zova> <objects.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store info [--json] <main.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store unbind [--json] <main.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store bind [--json] [--name <name>] <main.zova> <objects.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store info [--json] [--name <name>] <main.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store unbind [--json] [--name <name>] <main.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "object-store rebind") == null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store create [--json] <vectors.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store bind [--json] <main.zova> <vectors.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store info [--json] <main.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store unbind [--json] <main.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store bind [--json] [--name <name>] <main.zova> <vectors.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store info [--json] [--name <name>] <main.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "vector-store unbind [--json] [--name <name>] <main.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "extension list [--json] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "extension install [--json] <file.zova> <name>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "extension trust [--json] <bundle.zovaext>") != null);
@@ -1647,7 +1647,8 @@ test "cli split graphs moves graph storage and reports exact counts" {
     var parsed = try parseJson(split.stdout);
     defer parsed.deinit();
     const root = parsed.value.object;
-    try std.testing.expectEqual(@as(usize, 13), root.count());
+    try std.testing.expectEqual(@as(usize, 14), root.count());
+    try expectJsonString(root, "name", "default");
     try expectJsonInt(root, "cli_json_version", 1);
     try expectJsonString(root, "status", "ok");
     try expectJsonString(root, "command", "split");
@@ -1701,7 +1702,7 @@ test "cli split graphs text output reports exact labels and counts" {
     defer std.testing.allocator.free(store_line);
     try std.testing.expectEqual(@as(u8, 0), split.code);
     try expectContains(split.stdout, "split: ok\n");
-    try expectContains(split.stdout, "role: graphs\n");
+    try expectContains(split.stdout, "role: graphs\nname: default\n");
     try expectContains(split.stdout, main_line);
     try expectContains(split.stdout, store_line);
     try expectContains(split.stdout, "copied_graphs: 1\n");
@@ -3087,6 +3088,287 @@ test "cli backup compact and restore copy named stores into their own files" {
         try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
         try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
     }
+}
+
+test "cli --name binds, splits, lists and unbinds named stores, and --store reads each (#299)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [7][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-main.zova");
+    const default_path = try testingDbPath(&buffers[6], tmp.sub_path[0..], "named-default.zova");
+    const images_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-images.zova");
+    const text_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-text.zova");
+    const graphs_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "named-graphs.zova");
+    const objects_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "named-objects.zova");
+    const salvaged_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "named-salvaged.zova");
+    var object_id: zova.ObjectId = undefined;
+    {
+        var db = try createPlain(main_path);
+        defer db.deinit();
+        try db.createGraph("g");
+        try db.putGraphNodes(&.{
+            .{ .graph_name = "g", .node_id = "a", .kind = "item", .target_type = .external, .target_ref = "a" },
+            .{ .graph_name = "g", .node_id = "b", .kind = "item", .target_type = .external, .target_ref = "b" },
+        });
+        try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = "a", .edge_type = "next", .to_node_id = "b" });
+        object_id = try db.putObject("named store object");
+    }
+    const object_hex = try lowerHexAlloc(&object_id);
+    defer std.testing.allocator.free(object_hex);
+
+    // With no store bound, `stores` is an empty list.
+    var empty_info = try runCli(&.{ "zova", "vector-store", "info", "--json", main_path });
+    defer empty_info.deinit();
+    try expectCliCode(&empty_info, 0);
+    var empty_json = try parseJson(empty_info.stdout);
+    defer empty_json.deinit();
+    try std.testing.expect(!empty_json.value.object.get("bound").?.bool);
+    try std.testing.expectEqual(@as(usize, 0), empty_json.value.object.get("stores").?.array.items.len);
+
+    // Two vector stores, bound by name.
+    for ([_][:0]const u8{ images_path, text_path }, [_][]const u8{ "images", "text" }) |store_path, name| {
+        var create = try runCli(&.{ "zova", "vector-store", "create", store_path });
+        defer create.deinit();
+        try expectCliCode(&create, 0);
+        var bind = try runCli(&.{ "zova", "vector-store", "bind", "--json", "--name", name, main_path, store_path });
+        defer bind.deinit();
+        try expectCliCode(&bind, 0);
+        var bind_json = try parseJson(bind.stdout);
+        defer bind_json.deinit();
+        try expectJsonString(bind_json.value.object, "path", store_path);
+    }
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("i", .{ .dimensions = 2, .metric = .l2 });
+        try (try (try db.storeView(.vector, "text")).vectors()).createVectorCollection("t", .{ .dimensions = 2, .metric = .l2 });
+    }
+
+    // split moves main's graphs and objects into stores it names.
+    var split_graphs = try runCli(&.{ "zova", "split", "--graphs", "--json", "--name", "social", main_path, graphs_path });
+    defer split_graphs.deinit();
+    try expectCliCode(&split_graphs, 0);
+    var split_json = try parseJson(split_graphs.stdout);
+    defer split_json.deinit();
+    try expectJsonString(split_json.value.object, "name", "social");
+    var split_objects = try runCli(&.{ "zova", "split", "--objects", "--name", "blobs", main_path, objects_path });
+    defer split_objects.deinit();
+    try expectCliCode(&split_objects, 0);
+    try expectContains(split_objects.stdout, "role: objects\nname: blobs\n");
+
+    // --store reads the store it names, and only that store.
+    var images = try runCli(&.{ "zova", "vectors", "--json", "--store", "images", main_path });
+    defer images.deinit();
+    try expectCliCode(&images, 0);
+    try expectContains(images.stdout, "\"i\"");
+    try std.testing.expect(std.mem.indexOf(u8, images.stdout, "\"t\"") == null);
+    var text_collection = try runCli(&.{ "zova", "vector-collection", "--store", "text", main_path, "t" });
+    defer text_collection.deinit();
+    try expectCliCode(&text_collection, 0);
+    var wrong_store = try runCli(&.{ "zova", "vector-collection", "--store", "images", main_path, "t" });
+    defer wrong_store.deinit();
+    try expectCliCode(&wrong_store, 4);
+    // Without --store a read command reads `default`, which this set lacks.
+    var no_default = try runCli(&.{ "zova", "vectors", main_path });
+    defer no_default.deinit();
+    try expectCliCode(&no_default, 4);
+    try expectContains(no_default.stderr, "vectors: not found: no vector store named default is bound\n");
+    var no_default_json = try runCli(&.{ "zova", "vectors", "--json", "--store", "missing", main_path });
+    defer no_default_json.deinit();
+    try expectCliCode(&no_default_json, 4);
+    var missing_json = try parseJson(no_default_json.stderr);
+    defer missing_json.deinit();
+    try expectJsonString(missing_json.value.object, "error", "BoundStoreNotFound");
+
+    var graphs = try runCli(&.{ "zova", "graphs", "--store", "social", main_path });
+    defer graphs.deinit();
+    try expectCliCode(&graphs, 0);
+    try expectContains(graphs.stdout, "g");
+    var graph = try runCli(&.{ "zova", "graph", "--store", "social", main_path, "g" });
+    defer graph.deinit();
+    try expectCliCode(&graph, 0);
+    var node = try runCli(&.{ "zova", "graph-node", "--store", "social", main_path, "g", "a" });
+    defer node.deinit();
+    try expectCliCode(&node, 0);
+    var neighbors = try runCli(&.{ "zova", "graph-neighbors", "--json", "--store", "social", main_path, "g", "a" });
+    defer neighbors.deinit();
+    try expectCliCode(&neighbors, 0);
+    try expectContains(neighbors.stdout, "\"b\"");
+    var walk = try runCli(&.{ "zova", "graph-walk", "--json", "--store", "social", main_path, "g", "a" });
+    defer walk.deinit();
+    try expectCliCode(&walk, 0);
+    try expectContains(walk.stdout, "\"b\"");
+    var objects = try runCli(&.{ "zova", "objects", "--json", "--store", "blobs", main_path });
+    defer objects.deinit();
+    try expectCliCode(&objects, 0);
+    try expectContains(objects.stdout, object_hex);
+    var object = try runCli(&.{ "zova", "object", "--store", "blobs", main_path, object_hex });
+    defer object.deinit();
+    try expectCliCode(&object, 0);
+    var chunks = try runCli(&.{ "zova", "chunks", "--store", "blobs", main_path });
+    defer chunks.deinit();
+    try expectCliCode(&chunks, 0);
+
+    // info lists every bound store; <kind>-store info lists those of its kind.
+    var info = try runCli(&.{ "zova", "info", "--json", main_path });
+    defer info.deinit();
+    try expectCliCode(&info, 0);
+    var info_json = try parseJson(info.stdout);
+    defer info_json.deinit();
+    const bound_stores = info_json.value.object.get("bound_stores") orelse return error.MissingJsonField;
+    try std.testing.expectEqual(@as(usize, 4), bound_stores.array.items.len);
+    var info_text = try runCli(&.{ "zova", "info", main_path });
+    defer info_text.deinit();
+    try expectCliCode(&info_text, 0);
+    try expectContains(info_text.stdout, "bound_store: kind=vector name=images slot=");
+    try expectContains(info_text.stdout, "bound_store: kind=graph name=social slot=");
+    try expectContains(info_text.stdout, "bound_store: kind=object name=blobs slot=");
+
+    var vector_info = try runCli(&.{ "zova", "vector-store", "info", "--json", main_path });
+    defer vector_info.deinit();
+    try expectCliCode(&vector_info, 0);
+    var vector_info_json = try parseJson(vector_info.stdout);
+    defer vector_info_json.deinit();
+    const vector_root = vector_info_json.value.object;
+    // The top-level fields describe the `default` store, which is not bound.
+    try std.testing.expect(vector_root.get("path") == null);
+    try std.testing.expect(!vector_root.get("bound").?.bool);
+    const vector_stores = vector_root.get("stores").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), vector_stores.len);
+    try expectJsonString(vector_stores[0].object, "name", "images");
+    try expectJsonString(vector_stores[1].object, "name", "text");
+    try expectJsonString(vector_stores[1].object, "path", text_path);
+    var named_info = try runCli(&.{ "zova", "vector-store", "info", "--json", "--name", "text", main_path });
+    defer named_info.deinit();
+    try expectCliCode(&named_info, 0);
+    var named_info_json = try parseJson(named_info.stdout);
+    defer named_info_json.deinit();
+    try expectJsonString(named_info_json.value.object, "name", "text");
+    try expectJsonString(named_info_json.value.object, "path", text_path);
+    try std.testing.expect(named_info_json.value.object.get("bound").?.bool);
+    var named_text = try runCli(&.{ "zova", "vector-store", "info", "--name", "text", main_path });
+    defer named_text.deinit();
+    try expectCliCode(&named_text, 0);
+    try expectContains(named_text.stdout, "name: text\n");
+
+    // A store bound without --name is `default`: the top-level fields
+    // describe it, and `stores` lists it with the others.
+    var create_default = try runCli(&.{ "zova", "vector-store", "create", default_path });
+    defer create_default.deinit();
+    try expectCliCode(&create_default, 0);
+    var bind_default = try runCli(&.{ "zova", "vector-store", "bind", main_path, default_path });
+    defer bind_default.deinit();
+    try expectCliCode(&bind_default, 0);
+    var with_default = try runCli(&.{ "zova", "vector-store", "info", "--json", main_path });
+    defer with_default.deinit();
+    try expectCliCode(&with_default, 0);
+    var with_default_json = try parseJson(with_default.stdout);
+    defer with_default_json.deinit();
+    try expectJsonString(with_default_json.value.object, "path", default_path);
+    try std.testing.expect(with_default_json.value.object.get("bound").?.bool);
+    const all_vector_stores = with_default_json.value.object.get("stores").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), all_vector_stores.len);
+    try expectJsonString(all_vector_stores[2].object, "name", "default");
+
+    // check, doctor and salvage cover every store.
+    var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    var check_json = try parseJson(check.stdout);
+    defer check_json.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(check_json.value.object, "checked", "objects"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(check_json.value.object, "checked", "graphs"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(check_json.value.object, "checked", "graph_nodes"));
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 0);
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, salvaged_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    var salvage_json = try parseJson(salvage.stdout);
+    defer salvage_json.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(salvage_json.value.object, "copied", "vector_collections"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(salvage_json.value.object, "copied", "objects"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(salvage_json.value.object, "copied", "graphs"));
+
+    // unbind --name drops one store and keeps the others.
+    var unbind = try runCli(&.{ "zova", "vector-store", "unbind", "--name", "images", main_path });
+    defer unbind.deinit();
+    try expectCliCode(&unbind, 0);
+    var after = try runCli(&.{ "zova", "vector-store", "info", "--json", main_path });
+    defer after.deinit();
+    try expectCliCode(&after, 0);
+    var after_json = try parseJson(after.stdout);
+    defer after_json.deinit();
+    try std.testing.expectEqual(@as(usize, 2), after_json.value.object.get("stores").?.array.items.len);
+}
+
+test "cli rejects invalid, duplicate and missing store names with a usage error (#299)" {
+    const Case = struct { args: []const []const u8, message: []const u8 };
+    const invalid = "invalid store name: a store name is 1 to 32 characters of a-z, 0-9 and _, starting with a letter";
+    const cases = [_]Case{
+        .{ .args = &.{ "zova", "vectors", "--store", "Images", "main.zova" }, .message = invalid },
+        .{ .args = &.{ "zova", "graph-walk", "--store", "9g", "main.zova", "g", "a" }, .message = invalid },
+        .{ .args = &.{ "zova", "split", "--graphs", "--name", "a-b", "main.zova", "store.zova" }, .message = invalid },
+        .{ .args = &.{ "zova", "vector-store", "bind", "--name", "abcdefghijklmnopqrstuvwxyzabcdefg", "main.zova", "store.zova" }, .message = invalid },
+        .{ .args = &.{ "zova", "objects", "--store", "a", "--store", "b", "main.zova" }, .message = "duplicate --store" },
+        .{ .args = &.{ "zova", "graph-store", "unbind", "--name", "a", "--name", "b", "main.zova" }, .message = "duplicate --name" },
+        .{ .args = &.{ "zova", "graphs", "main.zova", "--store" }, .message = "--store requires a store name" },
+        .{ .args = &.{ "zova", "object-store", "create", "--name", "a", "store.zova" }, .message = "object-store create takes no --name: bind names the store" },
+        .{ .args = &.{ "zova", "tables", "--store", "a", "main.zova" }, .message = "tables takes no --store: SQL tables live in main" },
+        .{ .args = &.{ "zova", "doctor", "--store", "a", "main.zova" }, .message = "doctor takes no --store: it covers every store" },
+    };
+    for (cases) |case| {
+        var result = try runCli(case.args);
+        defer result.deinit();
+        try expectCliCode(&result, 2);
+        try expectContains(result.stderr, case.message);
+    }
+
+    var json = try runCli(&.{ "zova", "vectors", "--json", "--store", "Images", "main.zova" });
+    defer json.deinit();
+    try expectCliCode(&json, 2);
+    var parsed = try parseJson(json.stderr);
+    defer parsed.deinit();
+    try expectJsonString(parsed.value.object, "error", invalid);
+}
+
+test "cli bind past the 30 bound stores says to unbind one (#299)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "limit-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    {
+        var db = try createPlain(main_path);
+        defer db.deinit();
+        for (1..31) |index| {
+            var name_buffer: [16]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buffer, "s{d}", .{index});
+            var file_buffer: [32]u8 = undefined;
+            const file = try std.fmt.bufPrint(&file_buffer, "limit-{d}.zova", .{index});
+            const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], file);
+            try zova.createGraphStore(store_path);
+            try db.bindNamedStore(.graph, name, store_path);
+        }
+    }
+    const extra_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "limit-31.zova");
+    try zova.createGraphStore(extra_path);
+    const message = "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first, retrying the same bind does not help";
+
+    var text = try runCli(&.{ "zova", "graph-store", "bind", "--name", "s31", main_path, extra_path });
+    defer text.deinit();
+    try expectCliCode(&text, 3);
+    try expectContains(text.stderr, "graph-store-bind: failed: BoundStoreLimit\n");
+    try expectContains(text.stderr, message);
+
+    var json = try runCli(&.{ "zova", "vector-store", "bind", "--json", "--name", "v", main_path, extra_path });
+    defer json.deinit();
+    try expectCliCode(&json, 3);
+    var parsed = try parseJson(json.stderr);
+    defer parsed.deinit();
+    try expectJsonString(parsed.value.object, "error", "BoundStoreLimit");
+    try expectJsonString(parsed.value.object, "message", message);
 }
 
 fn createDatabaseWithFreedPages(path: [:0]const u8, mib: usize) !void {
@@ -4843,10 +5125,26 @@ test "cli doctor reports a 1.x database the open refuses through the raw probe" 
     try expectJsonString(root, "kind", "MigrationRequired");
     try expectJsonString(root, "error", "this database was created by Zova 1.x; run `zova migrate`");
 
-    // Other commands name the migration in their open error.
+    // Other commands name the migration in their open error, read-only and
+    // read-write ones, in text and in JSON (#299).
     var info = try runCli(&.{ "zova", "info", db_path });
     defer info.deinit();
     try expectContains(info.stderr, "MigrationRequired: this database was created by Zova 1.x; run `zova migrate`");
+    var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], "doctor-1x-backup.zova");
+    var backup = try runCli(&.{ "zova", "backup", db_path, backup_path });
+    defer backup.deinit();
+    try expectCliCode(&backup, 3);
+    try expectContains(backup.stderr, "MigrationRequired: this database was created by Zova 1.x; run `zova migrate`");
+    for ([_][]const u8{ "objects", "reclaim" }) |command| {
+        var command_json = try runCli(&.{ "zova", command, "--json", db_path });
+        defer command_json.deinit();
+        try expectCliCode(&command_json, 3);
+        var command_parsed = try parseJson(command_json.stderr);
+        defer command_parsed.deinit();
+        try expectJsonString(command_parsed.value.object, "error", "MigrationRequired");
+        try expectJsonString(command_parsed.value.object, "message", "this database was created by Zova 1.x; run `zova migrate`");
+    }
 }
 
 test "cli doctor reports healthy databases in text and json" {
