@@ -48,6 +48,12 @@ pub fn build(b: *std.Build) void {
     // CI runs these suites in a job of their own (.github/workflows/ci.yml).
     const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true)") orelse true;
     const package_version = packageVersion(b);
+    // Gate S S1 (#370): every power-loss sweep of the hooked suites runs
+    // once per seed round; this build runs the rounds of one shard.
+    const powerloss: PowerLossSweep = .init(
+        b.option(u32, "powerloss-seeds", "Power-loss seed rounds per event in the hooked crash sweeps (default 1)") orelse 1,
+        b.option([]const u8, "powerloss-shard", "Run shard i of n of the power-loss seed rounds, as i/n (default 1/1)") orelse "1/1",
+    );
     const enable_dynamic_extensions = b.option(bool, "enable-dynamic-extensions", "Enable dynamic .zovaext loading") orelse true;
     // Portable C/C++ plugin fixtures load on every native dynamic-loading
     // platform, including Windows. The Zig-native fixture resolves host SQLite
@@ -65,6 +71,7 @@ pub fn build(b: *std.Build) void {
     if (cwalQualified(target.result)) {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", false);
+        PowerLossSweep.default.add(cwal_options);
         cwal_modules = .{
             .sys = b.addTranslateC(.{
                 .root_source_file = b.path("src/cwal/sys.h"),
@@ -1034,6 +1041,7 @@ pub fn build(b: *std.Build) void {
         for ([_]bool{ false, true }) |test_hooks| {
             const cwal_options = b.addOptions();
             cwal_options.addOption(bool, "test_hooks", test_hooks);
+            powerloss.add(cwal_options);
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
             module.addImport("cwal_sys", cwal.sys);
             module.addOptions("cwal_options", cwal_options);
@@ -1045,6 +1053,7 @@ pub fn build(b: *std.Build) void {
         // (CWAL_KILL) or run a mutation (CWAL_MUTATE).
         const hooked_options = b.addOptions();
         hooked_options.addOption(bool, "test_hooks", true);
+        powerloss.add(hooked_options);
         const membership_module = b.createModule(.{
             .root_source_file = b.path("src/test_cwal_membership_root.zig"),
             .target = target,
@@ -1451,6 +1460,33 @@ fn addEmbeddedSqlite(module: *std.Build.Module, b: *std.Build, sqlite_c_flags: [
 fn packageVersion(_: *std.Build) []const u8 {
     return @import("src/version.zig").package_version;
 }
+
+/// `-Dpowerloss-seeds=N -Dpowerloss-shard=i/n`: the power-loss sweeps of
+/// the hooked suites run seed rounds 0 to N-1, and this build runs the
+/// rounds r with r mod n = i-1 (`cwal.PowerLossRounds`). N must be a
+/// multiple of n, so that every shard runs every sweep at least once.
+const PowerLossSweep = struct {
+    seeds: u32,
+    shard: u32,
+    shards: u32,
+
+    const default: PowerLossSweep = .{ .seeds = 1, .shard = 0, .shards = 1 };
+
+    fn init(seeds: u32, shard: []const u8) PowerLossSweep {
+        const slash = std.mem.indexOfScalar(u8, shard, '/') orelse std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
+        const i = std.fmt.parseInt(u32, shard[0..slash], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
+        const n = std.fmt.parseInt(u32, shard[slash + 1 ..], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
+        if (n == 0 or i == 0 or i > n) std.debug.panic("-Dpowerloss-shard={s}: expected 1 <= i <= n", .{shard});
+        if (seeds == 0 or seeds % n != 0) std.debug.panic("-Dpowerloss-seeds={d} is not a multiple of the {d} shards", .{ seeds, n });
+        return .{ .seeds = seeds, .shard = i - 1, .shards = n };
+    }
+
+    fn add(sweep: PowerLossSweep, options: *std.Build.Step.Options) void {
+        options.addOption(u32, "powerloss_seeds", sweep.seeds);
+        options.addOption(u32, "powerloss_shard", sweep.shard);
+        options.addOption(u32, "powerloss_shards", sweep.shards);
+    }
+};
 
 /// The run of a test built with CWAL's test hooks. With CWAL_COVER_DIR set
 /// when the build is configured (scripts/crash-tag-coverage.py), it runs
