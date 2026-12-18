@@ -95,7 +95,7 @@ pub fn objectStoreCommand(
             defer allocator.free(store_z);
 
             zova.createObjectStore(store_z) catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true, null);
             return ExitCode.ok;
         },
         .bind, .info, .unbind => return storeAction(ctx, allocator, parsed, .object, .objects, command_name, stdout, stderr),
@@ -122,7 +122,7 @@ pub fn vectorStoreCommand(
             defer allocator.free(store_z);
 
             zova.createVectorStore(store_z) catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true, null);
             return ExitCode.ok;
         },
         .bind, .info, .unbind => return storeAction(ctx, allocator, parsed, .vector, .vectors, command_name, stdout, stderr),
@@ -148,7 +148,7 @@ pub fn graphStoreCommand(
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
             zova.createGraphStore(store_z) catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true, null);
             return ExitCode.ok;
         },
         .bind, .info, .unbind => return storeAction(ctx, allocator, parsed, .graph, .graphs, command_name, stdout, stderr),
@@ -186,7 +186,7 @@ fn storeAction(
             };
             var info = (try db.namedStoreInfo(allocator, kind, name)).?;
             defer info.deinit(allocator);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, null);
         },
         .info => {
             var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
@@ -195,9 +195,9 @@ fn storeAction(
                 var maybe_info = try db.namedStoreInfo(allocator, kind, name);
                 if (maybe_info) |*info| {
                     defer info.deinit(allocator);
-                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
+                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, name);
                 } else {
-                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
+                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, name);
                 }
             } else {
                 var stores = try db.listStores(allocator);
@@ -209,15 +209,16 @@ fn storeAction(
             var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
             db.unbindNamedStore(kind, name) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, null);
         },
     }
     return ExitCode.ok;
 }
 
-/// info without `--name` (#299): the `default` store's fields as before, so
-/// a script written for one store per kind keeps working, then every store
-/// of `kind` in slot order. `bound` is whether any store of `kind` is bound.
+/// info without `--name` (#299): the top-level fields describe the `default`
+/// store as before, `bound` included, so a script written for one store per
+/// kind keeps working. `stores` then lists every store of `kind` in slot
+/// order, `default` included; it is empty when none is bound.
 fn writeStoreListSuccess(
     stdout: *std.Io.Writer,
     format: OutputFormat,
@@ -227,12 +228,10 @@ fn writeStoreListSuccess(
     stores: []const zova.StoreInfo,
 ) !void {
     var default_store: ?*const zova.StoreInfo = null;
-    var bound = false;
     for (stores) |*store| {
-        if (store.kind != kind) continue;
-        bound = true;
-        if (std.mem.eql(u8, store.name, "default")) default_store = store;
+        if (store.kind == kind and std.mem.eql(u8, store.name, "default")) default_store = store;
     }
+    const bound = default_store != null;
     switch (format) {
         .text => {
             try stdout.print("{s}: ok\n", .{command});
@@ -520,11 +519,13 @@ fn writeObjectStoreSuccess(
     store_id: ?[]const u8,
     created: bool,
     bound: bool,
+    name: ?[]const u8,
 ) !void {
     switch (format) {
         .text => {
             try stdout.print("{s}: ok\n", .{command});
             if (main_path) |value| try stdout.print("main_path: {s}\n", .{value});
+            if (name) |value| try stdout.print("name: {s}\n", .{value});
             if (store_path) |value| try stdout.print("path: {s}\n", .{value});
             if (store_id) |value| try stdout.print("store_id: {s}\n", .{value});
             if (created) try stdout.writeAll("created: true\n");
@@ -538,6 +539,10 @@ fn writeObjectStoreSuccess(
             try writeJsonString(stdout, command);
             if (main_path) |value| {
                 try stdout.writeAll(",\n  \"main_path\": ");
+                try writeJsonString(stdout, value);
+            }
+            if (name) |value| {
+                try stdout.writeAll(",\n  \"name\": ");
                 try writeJsonString(stdout, value);
             }
             if (store_path) |value| {

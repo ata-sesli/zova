@@ -3093,8 +3093,9 @@ test "cli backup compact and restore copy named stores into their own files" {
 test "cli --name binds, splits, lists and unbinds named stores, and --store reads each (#299)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    var buffers: [7][std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "named-main.zova");
+    const default_path = try testingDbPath(&buffers[6], tmp.sub_path[0..], "named-default.zova");
     const images_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "named-images.zova");
     const text_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "named-text.zova");
     const graphs_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "named-graphs.zova");
@@ -3114,6 +3115,15 @@ test "cli --name binds, splits, lists and unbinds named stores, and --store read
     }
     const object_hex = try lowerHexAlloc(&object_id);
     defer std.testing.allocator.free(object_hex);
+
+    // With no store bound, `stores` is an empty list.
+    var empty_info = try runCli(&.{ "zova", "vector-store", "info", "--json", main_path });
+    defer empty_info.deinit();
+    try expectCliCode(&empty_info, 0);
+    var empty_json = try parseJson(empty_info.stdout);
+    defer empty_json.deinit();
+    try std.testing.expect(!empty_json.value.object.get("bound").?.bool);
+    try std.testing.expectEqual(@as(usize, 0), empty_json.value.object.get("stores").?.array.items.len);
 
     // Two vector stores, bound by name.
     for ([_][:0]const u8{ images_path, text_path }, [_][]const u8{ "images", "text" }) |store_path, name| {
@@ -3220,9 +3230,9 @@ test "cli --name binds, splits, lists and unbinds named stores, and --store read
     var vector_info_json = try parseJson(vector_info.stdout);
     defer vector_info_json.deinit();
     const vector_root = vector_info_json.value.object;
-    // No store is named `default`, so the top-level path and store_id are absent.
+    // The top-level fields describe the `default` store, which is not bound.
     try std.testing.expect(vector_root.get("path") == null);
-    try std.testing.expect(vector_root.get("bound").?.bool);
+    try std.testing.expect(!vector_root.get("bound").?.bool);
     const vector_stores = vector_root.get("stores").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), vector_stores.len);
     try expectJsonString(vector_stores[0].object, "name", "images");
@@ -3233,7 +3243,32 @@ test "cli --name binds, splits, lists and unbinds named stores, and --store read
     try expectCliCode(&named_info, 0);
     var named_info_json = try parseJson(named_info.stdout);
     defer named_info_json.deinit();
+    try expectJsonString(named_info_json.value.object, "name", "text");
     try expectJsonString(named_info_json.value.object, "path", text_path);
+    try std.testing.expect(named_info_json.value.object.get("bound").?.bool);
+    var named_text = try runCli(&.{ "zova", "vector-store", "info", "--name", "text", main_path });
+    defer named_text.deinit();
+    try expectCliCode(&named_text, 0);
+    try expectContains(named_text.stdout, "name: text\n");
+
+    // A store bound without --name is `default`: the top-level fields
+    // describe it, and `stores` lists it with the others.
+    var create_default = try runCli(&.{ "zova", "vector-store", "create", default_path });
+    defer create_default.deinit();
+    try expectCliCode(&create_default, 0);
+    var bind_default = try runCli(&.{ "zova", "vector-store", "bind", main_path, default_path });
+    defer bind_default.deinit();
+    try expectCliCode(&bind_default, 0);
+    var with_default = try runCli(&.{ "zova", "vector-store", "info", "--json", main_path });
+    defer with_default.deinit();
+    try expectCliCode(&with_default, 0);
+    var with_default_json = try parseJson(with_default.stdout);
+    defer with_default_json.deinit();
+    try expectJsonString(with_default_json.value.object, "path", default_path);
+    try std.testing.expect(with_default_json.value.object.get("bound").?.bool);
+    const all_vector_stores = with_default_json.value.object.get("stores").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), all_vector_stores.len);
+    try expectJsonString(all_vector_stores[2].object, "name", "default");
 
     // check, doctor and salvage cover every store.
     var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
@@ -3265,7 +3300,7 @@ test "cli --name binds, splits, lists and unbinds named stores, and --store read
     try expectCliCode(&after, 0);
     var after_json = try parseJson(after.stdout);
     defer after_json.deinit();
-    try std.testing.expectEqual(@as(usize, 1), after_json.value.object.get("stores").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 2), after_json.value.object.get("stores").?.array.items.len);
 }
 
 test "cli rejects invalid, duplicate and missing store names with a usage error (#299)" {
