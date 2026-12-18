@@ -40,7 +40,7 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
     var graph_buffer: [zova.max_bound_store_slot]GraphPlace = undefined;
     const graph_places = try storePlaces(zova.GraphStoreView, db, &graph_buffer);
 
-    for (object_places) |*place| try collectObjectStorageStats(allocator, db, place, &report);
+    for (object_places) |*place| try collectObjectStorageStats(allocator, db, place, &report, &issues);
     report.stats.object_deduplicated_bytes = report.stats.object_logical_bytes -| report.stats.object_referenced_chunk_bytes;
     for (object_places) |*place| {
         try validateObjects(allocator, db, place, &report, &issues);
@@ -212,8 +212,10 @@ fn memberMarkerTxn(allocator: std.mem.Allocator, db: *zova.Database, schema: []c
     };
 }
 
-/// Add the object storage sizes of one place to `report.stats`.
-fn collectObjectStorageStats(allocator: std.mem.Allocator, db: *zova.Database, place: *const ObjectPlace, report: *DiagnosticReport) !void {
+/// Add the object storage sizes of one place to `report.stats`. A total
+/// outside 0..2^63-1, from a negative size a damaged row holds, is an issue
+/// and is not added.
+fn collectObjectStorageStats(allocator: std.mem.Allocator, db: *zova.Database, place: *const ObjectPlace, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
     const prefix = place.prefix();
     const sql = try std.fmt.allocPrintSentinel(allocator,
         \\select
@@ -236,13 +238,26 @@ fn collectObjectStorageStats(allocator: std.mem.Allocator, db: *zova.Database, p
     defer stmt.deinit();
     if ((try stmt.step()) != .row) return error.CheckFailed;
 
-    report.stats.object_logical_bytes += @intCast(stmt.columnInt64(0));
-    report.stats.object_physical_chunk_bytes += @intCast(stmt.columnInt64(1));
-    report.stats.object_referenced_chunk_bytes += @intCast(stmt.columnInt64(2));
-    report.stats.fastcdc_manifest_rows += @intCast(stmt.columnInt64(3));
-    report.stats.fixed_1m_manifest_rows += @intCast(stmt.columnInt64(4));
-    report.stats.fastcdc_chunk_rows += @intCast(stmt.columnInt64(5));
-    report.stats.fixed_1m_chunk_rows += @intCast(stmt.columnInt64(6));
+    const totals = [_]*u64{
+        &report.stats.object_logical_bytes,
+        &report.stats.object_physical_chunk_bytes,
+        &report.stats.object_referenced_chunk_bytes,
+        &report.stats.fastcdc_manifest_rows,
+        &report.stats.fixed_1m_manifest_rows,
+        &report.stats.fastcdc_chunk_rows,
+        &report.stats.fixed_1m_chunk_rows,
+    };
+    var out_of_range = false;
+    for (totals, 0..) |total, column| {
+        const value = std.math.cast(u64, stmt.columnInt64(@intCast(column))) orelse {
+            out_of_range = true;
+            continue;
+        };
+        total.* +|= value;
+    }
+    if (out_of_range) {
+        try addDiagnosticIssue(allocator, report, issues, .object, "object_size_out_of_range", "the recorded sizes of objects or chunks add up to a negative total, so a row holds a negative size; the object storage totals leave it out", place.name(), null, null, null, null);
+    }
 }
 
 fn validateExtensions(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {

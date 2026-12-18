@@ -6375,8 +6375,8 @@ const damaged_database_commands = [_][]const []const u8{
 
 /// A small database with every store populated: user rows, raw and
 /// LZ4-compressed objects, a loose chunk, vectors and a graph.
-fn createDamageTemplate(path: [:0]const u8) !void {
-    try createHealthyDatabase(path);
+fn createDamageTemplate(path: [:0]const u8, options: zova.CreateOptions) !void {
+    try createHealthyDatabaseWith(path, options);
     var db = try zova.Database.open(path);
     defer db.deinit();
     db.setObjectCompression(.lz4);
@@ -6476,6 +6476,57 @@ const row_damages = [_][:0]const u8{
 };
 
 test "cli inspection, doctor and salvage report damaged databases without crashing" {
+    // The default commit protocol, and plain WAL, whose read-only handle
+    // does not load CHECK constraints, so quick_check passes rows that
+    // break them and the deep checks read the values (#299).
+    try checkDamagedDatabases(.{});
+    try checkDamagedDatabases(.{ .commit_protocol = .plain_wal });
+}
+
+test "cli check --deep and doctor report a negative stored size instead of crashing (#299)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "negative-size.zova");
+    // Plain WAL: its read-only handle does not load the CHECK constraint
+    // that refuses a negative size, so quick_check passes the row.
+    try createHealthyDatabaseWith(path, .{ .commit_protocol = .plain_wal });
+    {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        try db.exec("pragma ignore_check_constraints = on");
+        try db.exec("update _zova_chunks set size_bytes = -1");
+        try db.exec("update _zova_objects set size_bytes = -5");
+    }
+
+    var check = try runCli(&.{ "zova", "check", "--deep", "--json", path });
+    defer check.deinit();
+    try expectCliCode(&check, 4);
+    var check_json = try parseJson(check.stderr);
+    defer check_json.deinit();
+    try expectJsonString(check_json.value.object, "kind", "deep_check");
+    try std.testing.expect(jsonIssueKindCount(check_json.value.object, "object_size_out_of_range") == 1);
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 4);
+    var doctor_json = try parseJson(doctor.stderr);
+    defer doctor_json.deinit();
+    // Doctor's summary reads the sizes first and reports them.
+    try expectJsonString(doctor_json.value.object, "status", "needs_attention");
+    try expectJsonString(doctor_json.value.object, "kind", "ObjectCorrupt");
+}
+
+fn jsonIssueKindCount(root: std.json.ObjectMap, kind: []const u8) usize {
+    const issues = (root.get("issues") orelse return 0).array.items;
+    var count: usize = 0;
+    for (issues) |issue| {
+        if (std.mem.eql(u8, issue.object.get("kind").?.string, kind)) count += 1;
+    }
+    return count;
+}
+
+fn checkDamagedDatabases(options: zova.CreateOptions) !void {
     const allocator = std.testing.allocator;
     const io = defaultIo();
     var tmp = std.testing.tmpDir(.{});
@@ -6483,7 +6534,7 @@ test "cli inspection, doctor and salvage report damaged databases without crashi
 
     var template_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const template_path = try testingDbPath(&template_buffer, tmp.sub_path[0..], "template.zova");
-    try createDamageTemplate(template_path);
+    try createDamageTemplate(template_path, options);
     const template = try tmp.dir.readFileAlloc(io, "template.zova", allocator, .limited(64 * 1024 * 1024));
     defer allocator.free(template);
     // The byte damages assume the template spans several 4 KiB pages.
@@ -6548,7 +6599,7 @@ test "fuzz: cli inspection, doctor and salvage survive arbitrary database bytes"
 
     var template_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const template_path = try testingDbPath(&template_buffer, tmp.sub_path[0..], "template.zova");
-    try createDamageTemplate(template_path);
+    try createDamageTemplate(template_path, .{});
     const template = try tmp.dir.readFileAlloc(io, "template.zova", allocator, .limited(64 * 1024 * 1024));
     defer allocator.free(template);
 
