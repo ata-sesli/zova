@@ -7,7 +7,10 @@ const c = @import("c");
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrintError![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, fmt, args, 0);
 }
-const cwal = @import("cwal");
+// The integrated build's module root is `src/` (see
+// src/cwal_prototype_root.zig), with CWAL under `integrated`.
+const cwal_module = @import("cwal");
+const cwal = if (@hasDecl(cwal_module, "integrated")) cwal_module.integrated else cwal_module;
 const Conn = cwal.Conn;
 
 /// The commit-marker table: the integrated build names it `_zova_cwal_marker`.
@@ -199,7 +202,9 @@ fn cmdWriter(dir: []const u8, args: Args) void {
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
         if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
-        if (auto) conn.autoCheckpoint();
+        if (comptime @hasDecl(Conn, "autoCheckpoint")) {
+            if (auto) conn.autoCheckpoint();
+        }
         switch (r % 6) {
             0 => {
                 execFmt(conn, "begin; insert into main.pairs values ({d}, randomblob(300))", .{pair}) catch die("explicit pair", .{});
@@ -556,7 +561,9 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
         if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
-        if (auto) conn.autoCheckpoint();
+        if (comptime @hasDecl(Conn, "autoCheckpoint")) {
+            if (auto) conn.autoCheckpoint();
+        }
         if (r % 10 == 9) {
             const modes = [_]c_int{ c.SQLITE_CHECKPOINT_PASSIVE, c.SQLITE_CHECKPOINT_RESTART, c.SQLITE_CHECKPOINT_TRUNCATE };
             writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / 10) % 3]);
