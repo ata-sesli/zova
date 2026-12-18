@@ -265,6 +265,8 @@ pub const fault = struct {
     /// each -shm instead of resetting it in place), "no-shm-dms-check" (the
     /// reset does not take the -shm's dead-man-switch byte), "no-root-check" (recovery
     /// does not compare the marker root page with the torn commit's copy),
+    /// "no-torn-page-check" (recovery does not look for a page of the torn
+    /// commit that an outside checkpointer copied before it died, R6),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
     /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
     /// commit validates no member it read), "occ-no-generation-check" (an
