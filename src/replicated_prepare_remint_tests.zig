@@ -690,7 +690,7 @@ test "power loss at each step of a re-mint over prepares, and ENOSPC or EIO at e
 
 // -- Mutations ------------------------------------------------------------------------
 
-test "re-mint mutations: no preflight, a late outcome check, an unverified restamp, a restart before the files are at 0, an open that skips them, an ignored owed translation, a plain hold, a cut before translation, and an unsynced state or an in-place file are caught" {
+test "re-mint mutations: no preflight, a late outcome check, no sweep of resolved holds, an unverified restamp, a restart before the files are at 0, an open that skips them, an ignored owed translation, a plain hold, a cut before translation, and an unsynced state or an in-place file are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     const checks = [_]*const fn () anyerror!void{ checkRemint, checkPreflight, checkOutcomeFirst, checkUnverified, checkStops, checkFailures };
     for (checks) |check| try check();
@@ -698,6 +698,7 @@ test "re-mint mutations: no preflight, a late outcome check, an unverified resta
     const mutations = [_]struct { []const u8, *const fn () anyerror!void }{
         .{ "remint-no-preflight", checkPreflight },
         .{ "remint-outcome-late", checkOutcomeFirst },
+        .{ "remint-no-sweep", checkOutcomeFirst },
         .{ "remint-out-unverified", checkUnverified },
         .{ "remint-restart-before-out", checkStops },
         .{ "remint-open-skips", checkStops },

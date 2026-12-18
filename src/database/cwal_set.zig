@@ -2832,7 +2832,7 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     // file; the old history's identities in that file must not reach a
     // cut of the new one. The writer open after an enable sweeps them; a
     // re-mint does not reopen.
-    conn.sweepResolved();
+    if (!mutated("remint-no-sweep")) conn.sweepResolved();
     remintSteps(conn, db) catch |err| {
         // A test's stop stands for a crash: the next open recovers.
         if (err != error.Interrupt) settleRemint(conn);
