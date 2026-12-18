@@ -775,11 +775,16 @@ def cases(s2=False, quick=False):
     return out
 
 
+# With --max-states, --trace reruns a violating case in memory only up to
+# this many states seen (a few hundred bytes each).
+TRACE_MAX_STATES = 1_000_000
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--case", action="append", help="run only this case (repeatable)")
     ap.add_argument("--s2", action="store_true", help="Gate S S2 bounds")
-    ap.add_argument("--trace", action="store_true", help="print the trace of each violation (a second search)")
+    ap.add_argument("--trace", action="store_true", help="print the trace of each violation (a second search, in memory; with --max-states only up to TRACE_MAX_STATES states seen)")
     ap.add_argument("--quick", action="store_true", help="CI bounds: 2 commits, copy-lag limit 2")
     ap.add_argument("--members", type=int, help="override the member count")
     ap.add_argument("--commits", type=int, help="override the commit bound")
@@ -788,7 +793,7 @@ def main():
                     help="compact explorer: room for this many states (about 21 bytes each), BFS levels on disk")
     ap.add_argument("--work-dir", help="directory for the compact explorer's level files (default: the temporary directory)")
     ap.add_argument("--parity", action="store_true",
-                    help="run each case with both explorers and require the same states and verdict")
+                    help="run each case with both explorers and require the same states and violation, and the expected verdict")
     a = ap.parse_args()
     if a.parity:
         sys.exit(parity(a))
@@ -803,34 +808,45 @@ def main():
         t0 = time.time()
         prog = (lambda n, v, t: print(f"  .. {n} states expanded, {v} seen, {t:.0f} s", file=sys.stderr, flush=True)) if a.progress else None
         try:
-            n, viol, tr, _ = Model(**kw).run(progress=prog, max_states=a.max_states, work_dir=a.work_dir)
+            n, viol, tr, seen = Model(**kw).run(progress=prog, max_states=a.max_states, work_dir=a.work_dir)
         except TableFull as e:
             print(f"M1 {name:34} {e}", flush=True)
             failed += 1
             continue
+        note = ""
         if viol and a.trace:
-            _, _, tr, _ = Model(**kw).run(trace=True)
+            # The trace search sees the same states before the violation and
+            # keeps each one's parent in memory, which a compact run's
+            # bounds may not fit.
+            if a.max_states is None or seen <= TRACE_MAX_STATES:
+                _, _, tr, _ = Model(**kw).run(trace=True)
+            else:
+                note = f" (no trace: {seen} states seen, more than the in-memory trace search's {TRACE_MAX_STATES})"
         dt = time.time() - t0
-        if expect is None:
-            verdict = ("found" if viol else "not found") + " (reported, not required)"
-        elif expect:
-            verdict = "caught" if viol else "NOT CAUGHT"
-            failed += not viol
-        else:
-            verdict = "ok" if not viol else "VIOLATION"
-            failed += bool(viol)
-        print(f"M1 {name:34} states={n:9} {dt:7.1f}s {verdict}{': ' + viol if viol else ''}", flush=True)
+        verdict, bad = verdict_of(viol, expect)
+        failed += bad
+        print(f"M1 {name:34} states={n:9} {dt:7.1f}s {verdict}{': ' + viol if viol else ''}{note}", flush=True)
         if tr:
             print("    trace:", " -> ".join(tr), flush=True)
     sys.exit(1 if failed else 0)
 
 
+def verdict_of(viol, expect):
+    """(verdict text, whether it fails) of a case's violation or None."""
+    if expect is None:
+        return ("found" if viol else "not found") + " (reported, not required)", False
+    if expect:
+        return ("caught", False) if viol else ("NOT CAUGHT", True)
+    return ("ok", False) if not viol else ("VIOLATION", True)
+
+
 def parity(a):
     """The compact explorer against the in-memory one, case by case: the
-    same states expanded, states seen and violation. The compact table is
-    sized from the in-memory run's states seen."""
+    same states expanded, states seen and violation, and the verdict the
+    case expects. The compact table is sized from the in-memory run's
+    states seen."""
     failed = 0
-    for name, kw, _ in cases(a.s2, a.quick):
+    for name, kw, expect in cases(a.s2, a.quick):
         if a.case and name not in a.case:
             continue
         if a.members:
@@ -843,9 +859,11 @@ def parity(a):
         compact = Model(**kw).run(max_states=memory[3], work_dir=a.work_dir)
         t2 = time.time()
         same = (memory[0], memory[1], memory[3]) == (compact[0], compact[1], compact[3])
-        failed += not same
+        verdict, bad = verdict_of(memory[1], expect)
+        failed += (not same) or bad
         print(f"M1 parity {name:34} states={memory[0]:9} seen={memory[3]:9} memory {t1 - t0:6.1f}s "
-              f"compact {t2 - t1:6.1f}s {'same' if same else f'DIFFERENT: compact states={compact[0]} seen={compact[3]} {compact[1]}'}",
+              f"compact {t2 - t1:6.1f}s {'same' if same else f'DIFFERENT: compact states={compact[0]} seen={compact[3]} {compact[1]}'} "
+              f"{verdict}{': ' + memory[1] if memory[1] else ''}",
               flush=True)
     return 1 if failed else 0
 

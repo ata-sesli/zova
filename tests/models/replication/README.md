@@ -44,12 +44,16 @@ python3 -I tests/models/replication/m1_source.py --parity  # both M1 explorers a
 
 M1 has two explorers with the same breadth-first order. The default keeps
 the visited set in a Python set and the queue in memory (about 250 bytes
-per state), and is the one `--trace` uses. With `--max-states N` the visited
+per state), and is the one `--trace` uses; with `--max-states`, `--trace`
+reruns a violating case in memory only when it saw at most
+`TRACE_MAX_STATES` (1,000,000) states, and otherwise prints the violation
+without a trace. With `--max-states N` the visited
 set is a table of 16-byte digests sized for N states (about 21 bytes per
 state, allocated at the start) and each BFS level is a file under
 `--work-dir`; a case with more than N states fails. The S2 bounds (3
 members, 4 commits, D2 on #370) need it. `--parity` runs every case with
-both and requires the same states expanded, states seen and violation.
+both and requires the same states expanded, states seen and violation, and
+the verdict the case expects, so it can replace a plain run.
 
 `results/` holds the output of the A6 runs. `--case NAME` runs one case and `--trace` prints the shortest trace to each
 violation. Both scripts exit 1 when the protocol fails or a mutation is not
