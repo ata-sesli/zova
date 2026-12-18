@@ -856,6 +856,27 @@ test "R6: a torn page checkpointed without an earlier WAL copy refuses recovery"
     try expectOpenError(error.ProtocolViolation, image.slice(), writer);
 }
 
+test "R6 mutation no-torn-page-check: the partial-copy image is rolled back torn (#300)" {
+    if (!cwal.hooks) return;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "no-torn-page-check";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: Paths = .{};
+    try partialCheckpointImage(&tmp, &image, true);
+    // Without the torn-page check, recovery rolls back main's WAL and
+    // keeps transaction 2's page of `t` in main's database file, which s1
+    // never received.
+    cwal.last_recovery = "none";
+    const conn = try cwal.Conn.open(image.slice(), writer);
+    defer conn.close();
+    try std.testing.expectEqualStrings("rollback", cwal.last_recovery);
+    try std.testing.expectEqual(@as(i64, 2), try count(conn, "select count(*) from main.t"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t"));
+}
+
 test "R6: a torn page checkpointed over an earlier WAL copy is rolled back" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});
