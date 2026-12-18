@@ -683,9 +683,18 @@ test "mutation no-prepare-truncate: a stale store marker is caught after a crash
 }
 
 /// Crash the operation at every CWAL event in turn (`CWAL_CRASH_AT`), with
-/// or without power loss, until it finishes. Returns the violations.
+/// or without power loss, until it finishes. Returns the violations. With
+/// power loss and no mutation, once per power-loss round
+/// (`cwal.PowerLossRounds`).
 fn sweep(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, stride: u64, max_runs: usize) !usize {
-    return sweepFrom(op, env_extra, powerloss_seed, 1, stride, max_runs);
+    var mutation: []const u8 = cwal.fault.mutate;
+    for (env_extra) |kv| {
+        if (std.mem.eql(u8, kv[0], "CWAL_MUTATE") and kv[1].len != 0) mutation = kv[1];
+    }
+    var violations: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(powerloss_seed != null, mutation);
+    while (rounds.next()) |_| violations += try sweepFrom(op, env_extra, powerloss_seed, 1, stride, max_runs);
+    return violations;
 }
 
 fn sweepFrom(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, first: u64, stride: u64, max_runs: usize) !usize {
