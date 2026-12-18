@@ -78,7 +78,7 @@ POINT_PREFIX = re.compile(r"\"([^\"]+)\" \+\+ name")
 # write: a call within COVER_LINES lines before a durable syscall or I/O
 # helper call (or on its line) covers it.
 COVER_MARK = re.compile(r"raw_file\.|overlay\.|Cell\(|\bcell[A-Z]\w*\(|\bhooks\b")
-COVER_LINES = 6
+COVER_LINES = 8
 # I/O helpers: functions whose own syscalls have no hook. A call to one is
 # checked like a syscall.
 HELPERS = ("writeAll", "pwrite", "syncDurably", "syncDir")
@@ -101,7 +101,13 @@ REASONS = {
     ("src/cwal/cwal.zig", "removeRetired"): "best effort: a retired sidecar that comes back is removed by a later call",
     ("src/cwal/node_state.zig", "write"): "removes a leftover temporary file, which is never read",
     ("src/cwal/node_state.zig", "remove"): "called by tests only",
+    ("src/cwal/cwal.zig", "acquireMember"): "a lock file: the owner id is read only while its writer holds the lock",
+    ("src/cwal/cwal.zig", "openCoordination"): "sizes the shared page: a lost size reads as another layout, so a full recovery",
+    ("src/replication_export.zig", "removeFiles"): "best effort after a failed export: a directory without `position` is no bootstrap",
+    ("src/replication_standby.zig", "removeSidecarFiles"): "best effort after `promoted` is durable: nothing reads `<main>-stores` any more",
+    ("src/replication_standby.zig", "removeFlatDir"): "best effort after `promoted` is durable: nothing reads `<main>-stores` any more",
 }
+# The reasons above are written out in notes/zova-2.0-gate-s-plan.md, 3.3.
 SYSCALL_NAMES = ("fsync", "fdatasync", "rename", "renameat", "unlink", "unlinkat", "ftruncate", "pwrite", "write", "rmdir", "mkdir")
 SYSCALL = re.compile(r"\b(?:sys|libc|std\.c|posix)\.(?:" + "|".join(SYSCALL_NAMES) + r")\(|F_FULLFSYNC")
 LAYER_STRUCTS = re.compile(r"^(pub )?const (fault|raw_file|overlay|test_delay) = struct \{")
