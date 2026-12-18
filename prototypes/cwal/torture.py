@@ -2382,19 +2382,7 @@ def dirsync_prep(work, seed, at):
     err = mcheck(d, [out])
     if err is None:
         rmset(d)
-    return {"at": at, "seed": seed, "acked": acked, "err": err, "known": known_527(out, err)}
-
-
-def known_527(out, err):
-    """#527, known and not yet fixed: power lost inside a replication
-    disable, after its checkpoints, leaves a set every open refuses with
-    CommitSetNeedsRepair. Only that refusal, of a writer that died inside a
-    disable, counts; the #527 fix removes this."""
-    if err != "violation open CommitSetNeedsRepair":
-        return False
-    with open(out) as f:
-        repl = [l.split() for l in f if l.startswith("repl")]
-    return len(repl) >= 2 and repl[-1] == ["repl-begin"] and repl[-2] == ["repl", "1"]
+    return {"at": at, "seed": seed, "acked": acked, "err": err}
 
 
 def dirsync_section(work, mode, jobs, seeds, cap, plcap):
@@ -2439,11 +2427,8 @@ def dirsync_section(work, mode, jobs, seeds, cap, plcap):
         pts = sorted(random.Random(302).sample(pts, cap))
     PL_TOTALS.clear()
     rows = parallel(lambda it: dirsync_prep(work, *it), pts, jobs, f"{mode} prep-writer power loss ({n} events)")
-    known = [r for r in rows if r["known"]]
-    fails = [r for r in rows if r["err"] and not r["known"]]
-    print(f"{mode}: prep-writer power loss: events={n} runs={len(rows)} acked={sum(r['acked'] for r in rows)} failures={len(fails)} known_527={len(known)} model={dict(PL_TOTALS)}", flush=True)
-    for r in known:
-        print(f"    known #527 (expected until fixed): seed {r['seed']} at {r['at']}")
+    fails = [r for r in rows if r["err"]]
+    print(f"{mode}: prep-writer power loss: events={n} runs={len(rows)} acked={sum(r['acked'] for r in rows)} failures={len(fails)} model={dict(PL_TOTALS)}", flush=True)
     for r, cnt in Counter(reason(f["err"]) for f in fails).most_common(3):
         print(f"    {cnt:5d}  {r}")
     if not control:
