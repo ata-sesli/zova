@@ -372,9 +372,16 @@ pub const fault = struct {
     /// Test-only (CWAL_DEBUG=1): protocol decisions appended to
     /// `<main>-cwal-debug`.
     pub var debug: bool = false;
+    /// Test-only crash coverage (Gate S S1, #370): with CWAL_COVER_DIR, each
+    /// crash at an event or a named kill point, and each injected failure,
+    /// leaves a file in that directory naming its kind, its tag and the call
+    /// stack (`cover`), which scripts/crash-tag-coverage.py resolves to the
+    /// durable steps every sweep reaches.
+    var cover_dir: ?[*:0]const u8 = null;
 
     pub fn init() void {
         if (!hooks) return;
+        cover_dir = sys.getenv("CWAL_COVER_DIR");
         crash_at = envU64("CWAL_CRASH_AT") orelse 0;
         powerloss = (envU64("CWAL_POWERLOSS") orelse 0) != 0;
         if (powerloss) overlay.readDirSync();
@@ -384,7 +391,9 @@ pub const fault = struct {
         if (sys.getenv("CWAL_CRASH_TAG")) |tag| crash_tag = std.mem.span(tag);
         if (sys.getenv("CWAL_MUTATE")) |m| mutate = std.mem.span(m);
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
-        rng ^= (envU64("CWAL_SEED") orelse 1) *% 0x2545f4914f6cdd1d;
+        // Round r of a power-loss sweep (`PowerLossRounds`) adds r << 32,
+        // so round 0 is the sweep's own seed.
+        rng ^= ((envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32)) *% 0x2545f4914f6cdd1d;
         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
         if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
@@ -413,6 +422,7 @@ pub const fault = struct {
                 if (@atomicRmw(u64, &also_done, .Or, bit, .seq_cst) & bit != 0) break;
                 _ = @atomicRmw(u64, &failures, .Add, 1, .seq_cst);
                 if (trace) std.debug.print("fail also {s}\n", .{tag});
+                cover(if (fail_full) "enospc" else "eio", tag, true);
                 return true;
             }
         }
@@ -424,6 +434,7 @@ pub const fault = struct {
             if (fail_at == 0 or n < fail_at or (n > fail_at and !fail_sticky)) return false;
             _ = @atomicRmw(u64, &failures, .Add, 1, .seq_cst);
             if (trace) std.debug.print("fail {d} {s}\n", .{ n, tag });
+            cover(if (fail_full) "enospc" else "eio", tag, true);
             return true;
         }
         return false;
@@ -459,7 +470,7 @@ pub const fault = struct {
         if (!hooks) return;
         const n = @atomicRmw(u64, &events, .Add, 1, .seq_cst) + 1;
         if (trace) std.debug.print("event {d} {s}\n", .{ n, tag });
-        if (crash_tag != null) crashTagged(tag) else if (crash_at != 0 and n == crash_at) crash();
+        if (crash_tag != null) crashTagged(tag) else if (crash_at != 0 and n == crash_at) crashAt(tag);
     }
 
     /// A crash point that only CWAL_CRASH_TAG selects. It is not an event,
@@ -479,9 +490,47 @@ pub const fault = struct {
         var it = std.mem.splitScalar(u8, want, ',');
         while (it.next()) |w| {
             if (!std.mem.eql(u8, tag, w)) continue;
-            if (@atomicRmw(u64, &tagged, .Add, 1, .seq_cst) + 1 == crash_at) crash();
+            if (@atomicRmw(u64, &tagged, .Add, 1, .seq_cst) + 1 == crash_at) crashAt(tag);
             return;
         }
+    }
+
+    /// A crash at an event or probe tagged `tag`.
+    fn crashAt(tag: []const u8) noreturn {
+        cover(if (powerloss) "powerloss" else "kill", tag, true);
+        crash();
+    }
+
+    /// Records a crash or an injected failure for CWAL_COVER_DIR: one file
+    /// per distinct kind, tag and call stack (offsets from the executable's
+    /// base), created by the first process that reaches it. Its line is
+    /// `kind tag base addresses...`, then `exe path`.
+    pub fn cover(kind: []const u8, tag: []const u8, with_stack: bool) void {
+        if (!hooks) return;
+        const dir = cover_dir orelse return;
+        var addresses: [24]usize = undefined;
+        const frames: []const usize = if (with_stack) std.debug.captureCurrentStackTrace(.{}, &addresses).return_addresses else &.{};
+        const base = std.process.getBaseAddress();
+        var exe_buf: [1024]u8 = undefined;
+        const exe_len = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
+        const exe: []const u8 = if (exe_len > 0) exe_buf[0..@intCast(exe_len)] else "?";
+        var hash = std.hash.Fnv1a_64.init();
+        hash.update(kind);
+        hash.update(" ");
+        hash.update(tag);
+        hash.update(exe);
+        for (frames) |a| hash.update(std.mem.asBytes(&(a -% base)));
+        var text_buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&text_buf);
+        w.print("{s} {s} {x}", .{ kind, tag, base }) catch return;
+        for (frames) |a| w.print(" {x}", .{a}) catch return;
+        w.print("\nexe {s}\n", .{exe}) catch return;
+        var path_buf: [1100]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}-{x:0>16}", .{ std.mem.span(dir), kind, hash.final() }, 0) catch return;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return;
+        _ = std.c.write(fd, w.buffered().ptr, w.buffered().len);
+        _ = std.c.close(fd);
     }
 
     pub fn random() u64 {
@@ -495,6 +544,45 @@ pub const fault = struct {
         if (powerloss) overlay.powerLoss();
         _ = sys.kill(sys.getpid(), sys.SIGKILL);
         while (true) _ = sys.pause();
+    }
+};
+
+/// Test builds only (Gate S S1, #370): the seed rounds of a power-loss
+/// sweep. `-Dpowerloss-seeds=N` gives rounds 0 to N-1 and
+/// `-Dpowerloss-shard=i/n` keeps the rounds r with r mod n = i-1. A sweep
+/// runs once per round it keeps; a forked child inherits `round`, and the
+/// power-loss model's seed is CWAL_SEED + (round << 32). Round 0 is the
+/// sweep as it ran before rounds; a mutation run keeps only round 0, since
+/// another seed need not catch it.
+pub const PowerLossRounds = struct {
+    const options = @import("cwal_options");
+    /// The round a sweep runs now, which `fault.init` adds to the seed.
+    pub var round: u64 = 0;
+
+    next_round: u64 = 0,
+    /// Whether to run every round this build keeps, or round 0 once.
+    sweep: bool,
+
+    /// The rounds of a sweep: all rounds this build keeps when `power_loss`
+    /// and the run has no mutation, otherwise round 0 alone.
+    pub fn init(power_loss: bool, mutation: []const u8) PowerLossRounds {
+        return .{ .sweep = power_loss and mutation.len == 0 };
+    }
+
+    /// The next round, set as `round`, or null after the last (`round` is
+    /// then 0 again).
+    pub fn next(rounds: *PowerLossRounds) ?u64 {
+        const last: u64 = if (rounds.sweep) options.powerloss_seeds else 1;
+        while (rounds.next_round < last) {
+            const r = rounds.next_round;
+            rounds.next_round += 1;
+            if (rounds.sweep and r % options.powerloss_shards != options.powerloss_shard) continue;
+            round = r;
+            if (rounds.sweep and options.powerloss_seeds > 1) std.debug.print("power-loss round {d} of {d}\n", .{ r + 1, options.powerloss_seeds });
+            return r;
+        }
+        round = 0;
+        return null;
     }
 };
 
@@ -1761,7 +1849,10 @@ pub const test_delay = struct {
     pub fn hit(name: []const u8) void {
         if (point_hook) |run| run(name);
         if (!hooks or npauses + nkills == 0) return;
-        if (matches(kills[0..nkills], name)) fault.crash();
+        if (matches(kills[0..nkills], name)) {
+            fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, false);
+            fault.crash();
+        }
         if (!matches(pauses[0..npauses], name)) return;
         const dir = pause_dir orelse return;
         var buf: [1100]u8 = undefined;

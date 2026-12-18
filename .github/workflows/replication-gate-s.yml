@@ -10,8 +10,8 @@ name: Replication Gate S
 # filesystem it writes to), checks its logs for the #517 stall report, and
 # uploads its logs with a MANIFEST.md as the row's retained result.
 #
-# Groups: S3 has its jobs. S1, S2, S4, S5 and SC get theirs once their
-# harness commands exist; until then, dispatching one of them fails in the
+# Groups: S3 and coverage (S1 step 1, the coverage table) have their jobs.
+# S1, S2, S4, S5 and SC get theirs once their harness commands exist; until then, dispatching one of them fails in the
 # `group` job. `all` runs every group that has jobs. A sharded row adds a
 # `shard` dimension to its job's matrix and its own input for the count.
 #
@@ -24,7 +24,7 @@ on:
       group:
         description: Gate S group to run
         type: choice
-        options: [S3, S1, S2, S4, S5, SC, all]
+        options: [S3, coverage, S1, S2, S4, S5, SC, all]
         default: S3
       a8_reps:
         description: "S3: A8 interleaved repetitions per shape and variant"
@@ -57,9 +57,12 @@ jobs:
       - name: Check that the group has jobs
         run: |
           case "$GATE_S_GROUP" in
-            S3 | all) echo "Gate S group $GATE_S_GROUP: S3 on Linux x86-64, Linux ARM64 (ext4) and macOS ARM64 (APFS)." | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            S3) runs="S3 on Linux x86-64, Linux ARM64 (ext4) and macOS ARM64 (APFS)" ;;
+            coverage) runs="the S1 coverage table on Linux x86-64, Debug" ;;
+            all) runs="S3, and the S1 coverage table" ;;
             *) echo "::error::Gate S group $GATE_S_GROUP has no jobs yet (#370)"; exit 1 ;;
           esac
+          echo "Gate S group $GATE_S_GROUP: $runs." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # S3: Gate A's jobs, unchanged in content, on every supported platform:
   # Linux x86-64 and ARM64 on the runners' ext4, and macOS ARM64 on APFS.
@@ -210,4 +213,54 @@ jobs:
         if: always()
         with:
           name: gate-s-s3-a8-${{ matrix.os }}
+          path: gate-s-logs/
+
+  # S1 step 1: the coverage table of every durable step against the crash
+  # kinds the hooked suites sweep it with (scripts/crash-tag-coverage.py).
+  # `run` builds test-cwal, test-cwal-membership, test-replication-crash,
+  # test-replicated-prepare and test-online-index-crash in Debug (zig build's
+  # default) with CWAL_COVER_DIR set to a new directory, and prints progress
+  # every minute; `report` symbolizes the recorded stacks with
+  # llvm-symbolizer. Linux x86-64 only: the hook records the executable's
+  # path from /proc/self/exe.
+  coverage:
+    name: S1 coverage table (ubuntu-latest, Debug)
+    needs: group
+    if: inputs.group == 'coverage' || inputs.group == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host, filesystem and llvm-symbolizer
+        run: |
+          mkdir -p "$LOGS"
+          command -v llvm-symbolizer || { sudo apt-get update -q && sudo apt-get install -y -q llvm; }
+          scripts/gate-s-host.sh . | tee "$LOGS/host.txt"
+          llvm-symbolizer --version | tee -a "$LOGS/host.txt"
+      - name: Hooked suites with CWAL_COVER_DIR
+        run: python3 scripts/crash-tag-coverage.py run "$LOGS/cover-records" 2>&1 | tee "$LOGS/coverage-run.log"
+      # Also after a failed run: the records it left still show what it reached.
+      - name: Coverage table
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/crash-tag-coverage.py report "$LOGS/cover-records" --markdown "$LOGS/coverage.md" 2>&1 | tee "$LOGS/coverage-report.log"
+          # A step summary holds at most 1 MiB.
+          if [ "$(wc -c < "$LOGS/coverage.md")" -lt 900000 ]; then
+            cat "$LOGS/coverage.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The coverage table is over 900 KB: see coverage.md in the artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S1 coverage table (ubuntu-latest, Debug)"
+      # The logs, coverage.md, and the raw records in cover-records/.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-coverage
           path: gate-s-logs/

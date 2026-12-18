@@ -537,6 +537,14 @@ pub const Stats = struct {
         if (outcome == .killed) stats.killed += 1;
         if (applied == from) stats.at_start += 1 else stats.advanced += 1;
     }
+
+    /// Adds another power-loss round's runs.
+    pub fn merge(stats: *Stats, other: Stats) void {
+        stats.runs += other.runs;
+        stats.killed += other.killed;
+        stats.at_start += other.at_start;
+        stats.advanced += other.advanced;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1441,9 +1449,17 @@ fn checkTransition(paths: *const SetPaths) !bool {
     return enabled;
 }
 
+/// `sweepTransitionRound` once per power-loss round (`cwal.PowerLossRounds`).
+fn sweepTransition(enable: bool, power_loss: bool) !Stats {
+    var stats: Stats = .{};
+    var rounds: cwal.PowerLossRounds = .init(power_loss, "");
+    while (rounds.next()) |_| stats.merge(try sweepTransitionRound(enable, power_loss));
+    return stats;
+}
+
 /// Kill an enable or a disable at every event in turn until one finishes,
 /// with the power-loss model on when `power_loss`.
-fn sweepTransition(enable: bool, power_loss: bool) !Stats {
+fn sweepTransitionRound(enable: bool, power_loss: bool) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
@@ -1629,11 +1645,17 @@ const create_cases = [_]CreateCase{
 };
 const create_seeds = 24;
 
+/// `runCreateCaseRound` once per power-loss round (`cwal.PowerLossRounds`).
+fn runCreateCase(case: CreateCase, mutation: [:0]const u8, parent_mutation: []const u8) !void {
+    var rounds: cwal.PowerLossRounds = .init(case.power_loss, mutation);
+    while (rounds.next()) |_| try runCreateCaseRound(case, mutation, parent_mutation);
+}
+
 /// Run `case` (each seed of a power-loss case) on a disabled set, with
 /// `mutation` in the child and `parent_mutation` here: the set opens, the
 /// enable is rolled back wholly with the data and protection unchanged,
 /// and the retried enable works (`checkTransition`).
-fn runCreateCase(case: CreateCase, mutation: [:0]const u8, parent_mutation: []const u8) !void {
+fn runCreateCaseRound(case: CreateCase, mutation: [:0]const u8, parent_mutation: []const u8) !void {
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
     const seeds: u64 = if (case.power_loss) create_seeds else 1;
@@ -1719,10 +1741,16 @@ const wal_rename_cases = [_]WalRenameCase{
 };
 const wal_rename_seeds = 8;
 
+/// `runWalRenameCaseRound` once per power-loss round (`cwal.PowerLossRounds`).
+fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
+    var rounds: cwal.PowerLossRounds = .init(true, mutation);
+    while (rounds.next()) |_| try runWalRenameCaseRound(case, mutation);
+}
+
 /// Run `case` for each seed with `mutation` in the child: the set opens,
 /// is wholly enabled or disabled with its data, and the opposite transition
 /// works (`checkTransition`).
-fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
+fn runWalRenameCaseRound(case: WalRenameCase, mutation: [:0]const u8) !void {
     var seed: u64 = 1;
     while (seed <= wal_rename_seeds) : (seed += 1) {
         var tmp = testing.tmpDir(.{});
@@ -1762,6 +1790,15 @@ test "A2 mutation: a WAL renamed without its sync is caught" {
     } else |_| {}
 }
 
+/// `runDisableSyncSweepRound` once per power-loss round
+/// (`cwal.PowerLossRounds`); returns the power-lost runs of all rounds.
+fn runDisableSyncSweep(mutation: [:0]const u8) !usize {
+    var killed: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(true, mutation);
+    while (rounds.next()) |_| killed += try runDisableSyncSweepRound(mutation);
+    return killed;
+}
+
 /// #527: power lost at each file sync of a disable whose main WAL holds
 /// frames when the disable checkpoints it (the job commits a table first).
 /// The TRUNCATE checkpoint does not sync the hidden WAL's truncation. If
@@ -1772,7 +1809,7 @@ test "A2 mutation: a WAL renamed without its sync is caught" {
 /// WAL synced first, every cut leaves a set the next open finishes. Runs
 /// each seed until the disable finishes; returns the number of power-lost
 /// runs.
-fn runDisableSyncSweep(mutation: [:0]const u8) !usize {
+fn runDisableSyncSweepRound(mutation: [:0]const u8) !usize {
     var killed: usize = 0;
     var seed: u64 = 1;
     while (seed <= wal_rename_seeds) : (seed += 1) {
@@ -1976,9 +2013,17 @@ const InvalidationRun = struct {
     }
 };
 
+/// `sweepInvalidationRound` once per power-loss round (`cwal.PowerLossRounds`).
+fn sweepInvalidation(comptime label: []const u8, power_loss: bool) !Stats {
+    var stats: Stats = .{};
+    var rounds: cwal.PowerLossRounds = .init(power_loss, "");
+    while (rounds.next()) |_| stats.merge(try sweepInvalidationRound(label, power_loss));
+    return stats;
+}
+
 /// Kill an invalidation run at every event in turn until one finishes,
 /// with the power-loss model on when `power_loss`. Returns the runs.
-fn sweepInvalidation(comptime label: []const u8, power_loss: bool) !Stats {
+fn sweepInvalidationRound(comptime label: []const u8, power_loss: bool) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
@@ -2511,10 +2556,19 @@ const AdoptFixture = struct {
     }
 };
 
+/// `sweepAdoptionRound` once per power-loss round (`cwal.PowerLossRounds`),
+/// summed.
+fn sweepAdoption(power_loss: bool, reader_first: bool, mutation: [:0]const u8) !usize {
+    var total: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(power_loss, mutation);
+    while (rounds.next()) |_| total += try sweepAdoptionRound(power_loss, reader_first, mutation);
+    return total;
+}
+
 /// A writer's open killed at each event from path adoption's commit until
 /// the override is dropped, with `mutation` in the killed process. With
 /// `power_loss`, the writes it had not synced are lost or torn.
-fn sweepAdoption(power_loss: bool, reader_first: bool, mutation: [:0]const u8) !usize {
+fn sweepAdoptionRound(power_loss: bool, reader_first: bool, mutation: [:0]const u8) !usize {
     var after: u64 = 0;
     while (after <= max_runs) : (after += 1) {
         var fixture: AdoptFixture = undefined;
@@ -2816,7 +2870,10 @@ const CreateScenario = struct {
 /// each time the files recover to a consistent state and the work goes on
 /// (`Scenario.check`). With `mutation`, in the child.
 pub fn sweepCellPowerLoss(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
-    return sweepCellPowerLossSeeded(Scenario, fx, label, tags, mutation, 0);
+    var stats: Stats = .{};
+    var rounds: cwal.PowerLossRounds = .init(true, mutation);
+    while (rounds.next()) |_| stats.merge(try sweepCellPowerLossSeeded(Scenario, fx, label, tags, mutation, 0));
+    return stats;
 }
 
 /// `sweepCellPowerLoss` with the seeds after `seed`: which unsynced
@@ -3667,11 +3724,19 @@ fn leaveUnsynced(scenario: *RecordApplyScenario, unsynced: Unsynced, n: u64) !bo
     }
 }
 
+/// `sweepUnsyncedRound` once per power-loss round (`cwal.PowerLossRounds`).
+fn sweepUnsynced(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var rounds: cwal.PowerLossRounds = .init(true, mutation);
+    while (rounds.next()) |_| stats.merge(try sweepUnsyncedRound(stream, unsynced, mutation));
+    return stats;
+}
+
 /// Lose power at every event of the recovery from each `unsynced` state,
 /// its end included. Each time the standby recovers with exactly its cut's
 /// prepares, nothing the recovery reported is lost, and it follows the
 /// stream to its end.
-fn sweepUnsynced(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u8) !Stats {
+fn sweepUnsyncedRound(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u8) !Stats {
     var stats: Stats = .{};
     // A run's first record sync is its open's, over a durable record.
     var n: u64 = if (unsynced == .record_failed) 2 else 1;
@@ -3745,43 +3810,54 @@ test "#416 record store: a recovery that cannot make its record or its last enve
         .{ .unsynced = .envelope, .tag = "store-file-sync" },
     };
     for (steps) |step| for ([_][:0]const u8{ "full", "io" }) |kind| for ([_]bool{ false, true }) |power_loss| {
-        var n: u64 = 1;
-        while (true) : (n += 1) {
-            var scenario: RecordApplyScenario = undefined;
-            try scenario.init(&stream);
-            defer scenario.deinit();
-            const main = scenario.cell.main;
-            if (!try leaveUnsynced(&scenario, step.unsynced, n)) break;
-            const before = [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) };
-            const job: Job = .{ .kind = .recover, .main = main, .progress = scenario.cell.progress, .unsynced = step.unsynced };
-            const env = [_][2][:0]const u8{
-                .{ "CWAL_FAIL_TAG", step.tag },
-                .{ "CWAL_FAIL_AT", "1" },
-                .{ "CWAL_FAIL_KIND", kind },
-                .{ "CWAL_CRASH_TAG", "recovered" },
-                .{ "CWAL_CRASH_AT", "1" },
-                .{ "CWAL_POWERLOSS", "1" },
-            };
-            // With `power_loss`, the power fails right after the open did.
-            const outcome = runChild(if (power_loss) &env else env[0..3], &job);
-            try testing.expectEqual(if (power_loss) Outcome.killed else .finished, outcome);
-            if (!power_loss) {
-                try testing.expectEqual(@as(u64, 1), (try Reported.read(job.progress)).failures);
-                try testing.expectEqual(before, [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) });
+        // With `power_loss`, once per power-loss round (`cwal.PowerLossRounds`).
+        var rounds: cwal.PowerLossRounds = .init(power_loss, "");
+        while (rounds.next()) |_| {
+            var n: u64 = 1;
+            while (true) : (n += 1) {
+                var scenario: RecordApplyScenario = undefined;
+                try scenario.init(&stream);
+                defer scenario.deinit();
+                const main = scenario.cell.main;
+                if (!try leaveUnsynced(&scenario, step.unsynced, n)) break;
+                const before = [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) };
+                const job: Job = .{ .kind = .recover, .main = main, .progress = scenario.cell.progress, .unsynced = step.unsynced };
+                const env = [_][2][:0]const u8{
+                    .{ "CWAL_FAIL_TAG", step.tag },
+                    .{ "CWAL_FAIL_AT", "1" },
+                    .{ "CWAL_FAIL_KIND", kind },
+                    .{ "CWAL_CRASH_TAG", "recovered" },
+                    .{ "CWAL_CRASH_AT", "1" },
+                    .{ "CWAL_POWERLOSS", "1" },
+                };
+                // With `power_loss`, the power fails right after the open did.
+                const outcome = runChild(if (power_loss) &env else env[0..3], &job);
+                try testing.expectEqual(if (power_loss) Outcome.killed else .finished, outcome);
+                if (!power_loss) {
+                    try testing.expectEqual(@as(u64, 1), (try Reported.read(job.progress)).failures);
+                    try testing.expectEqual(before, [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) });
+                }
+                _ = scenario.check(&stream, false) catch |err| {
+                    std.debug.print("unsynced {t} {d}, {s} ({s}) in the recovery{s}: {s}\n", .{ step.unsynced, n, step.tag, kind, if (power_loss) ", then power loss" else "", @errorName(err) });
+                    return err;
+                };
             }
-            _ = scenario.check(&stream, false) catch |err| {
-                std.debug.print("unsynced {t} {d}, {s} ({s}) in the recovery{s}: {s}\n", .{ step.unsynced, n, step.tag, kind, if (power_loss) ", then power loss" else "", @errorName(err) });
-                return err;
-            };
+            try testing.expect(n > 1);
         }
-        try testing.expect(n > 1);
     };
+}
+
+/// `sweepUnsyncedCreationRound` once per power-loss round
+/// (`cwal.PowerLossRounds`).
+fn sweepUnsyncedCreation(stream: *Stream, mutation: [:0]const u8) !void {
+    var rounds: cwal.PowerLossRounds = .init(true, mutation);
+    while (rounds.next()) |_| try sweepUnsyncedCreationRound(stream, mutation);
 }
 
 /// Lose power at every event of the first open of a standby whose creation
 /// ended before it synced its files and directories. The standby is there with
 /// its prepare if that open finished, and needs a bootstrap otherwise.
-fn sweepUnsyncedCreation(stream: *Stream, mutation: [:0]const u8) !void {
+fn sweepUnsyncedCreationRound(stream: *Stream, mutation: [:0]const u8) !void {
     const seeds = 8;
     var run: u64 = seeds;
     while (run <= max_runs) : (run += 1) {
@@ -4160,10 +4236,19 @@ const state_cases = [_]StateCase{
     .{ .who = .reopened, .unsynced = .state, .rounds = 2 },
 };
 
+/// `sweepSourceStateRound` once per power-loss round
+/// (`cwal.PowerLossRounds`), summed.
+fn sweepSourceState(case: StateCase, settle_fail: ?[:0]const u8, kind: [:0]const u8, mutation: [:0]const u8, seed: u64) !usize {
+    var total: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(true, mutation);
+    while (rounds.next()) |_| total += try sweepSourceStateRound(case, settle_fail, kind, mutation, seed);
+    return total;
+}
+
 /// Leave each state store of a source's work unsynced in turn (its writer
 /// died before the sync, or the sync failed), then lose the power at each
 /// later event, the end included. Returns the losses.
-fn sweepSourceState(case: StateCase, settle_fail: ?[:0]const u8, kind: [:0]const u8, mutation: [:0]const u8, seed: u64) !usize {
+fn sweepSourceStateRound(case: StateCase, settle_fail: ?[:0]const u8, kind: [:0]const u8, mutation: [:0]const u8, seed: u64) !usize {
     var losses: usize = 0;
     var n: u64 = 1;
     while (n <= max_runs) : (n += 1) {
