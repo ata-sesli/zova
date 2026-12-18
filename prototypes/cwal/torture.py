@@ -2549,7 +2549,13 @@ def main():
             print(f"{'pair' if n is None else f'{n} files'} cwal: {dict(stats)} check_failures={len(errs)}")
             for e in errs[:3]:
                 print("    ", e)
-            failed |= stats["ckpt_violations"] != 0 or stats["mixed"] != 0 or bool(errs) or (stats["ckpt_races"] == 0 and os.environ.get("CWAL_MUTATE") != "no-ckpt-skip")
+            # "A race must be produced" holds for the pair only: a
+            # one-member set commits without a cross-file window, and on the
+            # integrated engine its reads open no snapshot (snapshot_reads=0),
+            # so a 1-file run has no race to produce (T6, #300). Mixed reads,
+            # violations and check failures still fail every set.
+            no_race = n is None and stats["ckpt_races"] == 0 and os.environ.get("CWAL_MUTATE") != "no-ckpt-skip"
+            failed |= stats["ckpt_violations"] != 0 or stats["mixed"] != 0 or bool(errs) or no_race
 
     if want("ckptreset"):
         print("== writer killed holding a checkpoint lock; the next writer clears the counter", flush=True)
