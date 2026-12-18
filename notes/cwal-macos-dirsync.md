@@ -100,11 +100,13 @@ entry is durable on return. If it does not, the fallback is a plain `fsync`
 and the entry is durable only at the next `F_FULLFSYNC` of any file (A1,
 A2): whether one comes before the step is acknowledged depends on the path.
 
-The model's `darwin-fallback` mode would cover this, but none of these
-directory syncs runs in the paths section 8 exercises (a writer and a
-split): `darwin` and `darwin-fallback` gave identical counts. Prepares,
-replication and the hidden-WAL steps therefore rest on the open APFS
-question above; this note's runs say nothing about them.
+`darwin-fallback` models the refusal: those directory syncs only hand
+their entries to the drive's cache, which the next `F_FULLFSYNC` of a file
+flushes. The membership driver's `prep-writer` (section 7) drives these
+paths; section 8 has the result. `cwal_tests.zig` has a macOS-only test,
+"macOS: F_FULLFSYNC on a directory (informative, #302)", that prints the
+return value and errno and asserts nothing. CI runs the Zig suite on macOS
+only on pushes to main, so its first result comes from main's CI.
 
 ## 6. A store file is not durable when `createStore` returns
 
@@ -169,6 +171,13 @@ membership driver, `zig build cwal-membership-driver`):
   and `zova check --deep`;
 - a split under power loss at sampled events (`--membership-plcap`), then
   the same check.
+- `prep-writer` on a new set (main, 3 store files, 2 bound): 4 commits
+  through prepared transactions over main and `s1`, with replication
+  enabled after the first and disabled after the third, so the prepares'
+  sidecars, the replication state, `-node` and the WAL protection renames
+  are created and removed; crashed with power loss at sampled events, then
+  checked as above plus: every acknowledged prepare still prepared or
+  committed, and the replication state a finished transition left.
 
 `darwin` and `darwin-fallback` must have no failure and a nonzero
 `handed_lost`; `never` must fail in the writer matrix. The N-file
@@ -211,13 +220,48 @@ A `durable` (Linux) run of the split, 3 seeds at stride 4 (240 runs), also
 passed after the split's store file was made droppable in the model
 (section 7).
 
+### Zova's own directory syncs (prep-writer)
+
+`prep-writer`, power loss at every one of its 1349 events, seed 1 (a local
+probe through `dirsync_prep`, not yet the section's default run):
+
+| Mode | Runs | Acked | Failures | `handed_lost` |
+|---|---:|---:|---:|---:|
+| durable (Linux) | 1349 | 4377 | 2 | 0 |
+| darwin | 1349 | 4377 | 2 | 6 |
+| darwin-fallback | 1349 | 4377 | 2 | 58 |
+
+`darwin-fallback` lost 58 entries that Zova's own directory syncs had only
+handed to the cache, and failed nowhere `durable` did not. The two failures
+are the same in every mode (events 1041 and 1053) and are not macOS ones:
+
+- Component: Zova (CWAL replication disable, `protect.unprotect`).
+- Bug: power lost during `disableReplication`, after its TRUNCATE
+  checkpoints, leaves a set that every open refuses with
+  `CommitSetNeedsRepair`.
+- Cause: the checkpoints truncate the hidden WALs (`-zwal`) without a sync,
+  so a power cut can undo the truncation and the checkpointed frames come
+  back. The next open rolls the disable back (`finishReplicationTransition`
+  → `rollBackReplication` → `setProtection` → `protect.unprotect`), and
+  `requireNoFrames` refuses a hidden WAL with frames (`ProtocolViolation`,
+  mapped to `CommitSetNeedsRepair`). Trace: `protect.zig:177`,
+  `cwal_set.zig:2135`, `cwal_set.zig:2975`/`2978`.
+- Impact: no acknowledged commit lost and no torn set opened, but the set
+  needs repair after a power cut in that window, on any platform. The
+  existing A2 sweep of a disable does not reach it: its set's WALs are
+  already empty when the disable checkpoints.
+- Fix: not decided; not implemented.
+- Evidence: reproduced from the failing runs with a Debug driver's error
+  return trace; same events under `durable`, `darwin` and
+  `darwin-fallback`.
+
 Conclusion for step 3 of #302: under A1 and A2 the model passes, so no
 code change is needed for the files SQLite and the CWAL VFS create. Not
 covered, and still open:
 
 - no real power cut was tested; this is a model on Linux;
 - A1 and A2 are assumptions about APFS and the drive, not measured;
-- whether APFS accepts `F_FULLFSYNC` on a directory fd (section 5), which
-  decides Zova's own directory syncs: prepares, replication, the hidden
-  WAL;
+- whether APFS accepts `F_FULLFSYNC` on a directory fd (section 5); the
+  model shows the outcome does not depend on it for the prepares,
+  replication state and WAL renames `prep-writer` reaches;
 - `createStore`'s connection syncs without `fullfsync` (section 6).

@@ -2178,7 +2178,14 @@ def macked(outs):
     keys = []
     for o in outs:
         if os.path.exists(o):
-            keys += re.findall(r"^ack (\S+)$", open(o).read(), re.M)
+            text = open(o).read()
+            keys += re.findall(r"^ack (\S+)$", text, re.M)
+            # prep-writer (#302): acknowledged prepares, and the replication
+            # state its last transition left when none began after it.
+            keys += ["prepared:" + k for k in re.findall(r"^prepared (\S+)$", text, re.M)]
+            repl = re.findall(r"^(repl-begin|repl [01])$", text, re.M)
+            if repl and repl[-1] != "repl-begin":
+                keys.append("repl:" + repl[-1][-1])
     return keys
 
 
@@ -2336,6 +2343,8 @@ def membership_section(work, op, jobs, powerloss_seeds, plcap):
 # commits per run.
 DSIZES = [(3, 2), (8, 7)]
 DCOUNT = 6
+# prep-writer: commits through prepares, an enable and a disable between them.
+DPCOUNT = 4
 
 
 def dirsync_writer(work, files, bound, seed, at):
@@ -2349,6 +2358,25 @@ def dirsync_writer(work, files, bound, seed, at):
     env = {"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed, "CWAL_PL_LOG": d + ".pl"}
     with open(out, "w") as f:
         subprocess.run([MBIN, "writer", d, "w0", str(seed), str(DCOUNT)], env=_env(env), stdout=f, stderr=subprocess.STDOUT, timeout=120)
+    pl_collect(d + ".pl")
+    acked = len(macked([out]))
+    err = mcheck(d, [out])
+    if err is None:
+        rmset(d)
+    return {"at": at, "seed": seed, "acked": acked, "err": err}
+
+
+def dirsync_prep(work, seed, at):
+    """prep-writer on a new set of main and 2 stores, crashed at CWAL event
+    `at` with power loss, then checked as `dirsync_writer`: every
+    acknowledged prepare still prepared or committed, the replication state
+    a finished transition left, I1-I4 and `zova check --deep`."""
+    d = os.path.join(work, f"dp-{seed}-{at}")
+    mcreate(d, "bind", 3, 2)
+    out = d + ".w0"
+    env = {"CWAL_CRASH_AT": at, "CWAL_POWERLOSS": 1, "CWAL_SEED": seed, "CWAL_PL_LOG": d + ".pl"}
+    with open(out, "w") as f:
+        subprocess.run([MBIN, "prep-writer", d, str(DPCOUNT)], env=_env(env), stdout=f, stderr=subprocess.STDOUT, timeout=120)
     pl_collect(d + ".pl")
     acked = len(macked([out]))
     err = mcheck(d, [out])
@@ -2383,6 +2411,28 @@ def dirsync_section(work, mode, jobs, seeds, cap, plcap):
         for r, cnt in Counter(reason(f["err"]) for f in fails).most_common(3):
             print(f"    {cnt:5d}  {r}")
         bad |= (not fails) if control else (bool(fails) or not PL_TOTALS["handed_lost"])
+    # Zova's own directory syncs: the prepares' sidecars, the replication
+    # state and the WAL renames. Under darwin-fallback they only hand their
+    # entries to the cache (APFS refusing F_FULLFSYNC on a directory).
+    d0 = os.path.join(work, "dpfull")
+    mcreate(d0, "bind", 3, 2)
+    r = mrun(["prep-writer", d0, DPCOUNT])
+    rmset(d0)
+    m = re.search(r"events=(\d+)", r.stdout)
+    if r.returncode != 0 or not m:
+        raise RuntimeError(f"dirsync prep-writer: {r.stdout.strip()}")
+    n = int(m.group(1))
+    pts = [(seed, at) for seed in seeds for at in range(1, n + 1)]
+    if len(pts) > cap:
+        pts = sorted(random.Random(302).sample(pts, cap))
+    PL_TOTALS.clear()
+    rows = parallel(lambda it: dirsync_prep(work, *it), pts, jobs, f"{mode} prep-writer power loss ({n} events)")
+    fails = [r for r in rows if r["err"]]
+    print(f"{mode}: prep-writer power loss: events={n} runs={len(rows)} acked={sum(r['acked'] for r in rows)} failures={len(fails)} model={dict(PL_TOTALS)}", flush=True)
+    for r, cnt in Counter(reason(f["err"]) for f in fails).most_common(3):
+        print(f"    {cnt:5d}  {r}")
+    if not control:
+        bad |= bool(fails) or not PL_TOTALS["handed_lost"]
     files, bound = MSIZES["split"][0]
     n = membership_events(work, "split", files, bound)
     stride = max(1, n // plcap)
