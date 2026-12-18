@@ -6,6 +6,7 @@ const zova = @import("zova");
 const CommandContext = @import("types.zig").CommandContext;
 const ExitCode = @import("common.zig").ExitCode;
 const ObjectStoreAction = @import("types.zig").ObjectStoreAction;
+const ObjectStoreCommandArgs = @import("types.zig").ObjectStoreCommandArgs;
 const OutputFormat = @import("types.zig").OutputFormat;
 const SplitCommandArgs = @import("types.zig").SplitCommandArgs;
 const SplitRole = @import("types.zig").SplitRole;
@@ -22,6 +23,7 @@ const splitUsageMessage = @import("parse.zig").splitUsageMessage;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const vectorStoreUsageMessage = @import("parse.zig").vectorStoreUsageMessage;
 const writeJsonErrorWithKind = @import("render.zig").writeJsonErrorWithKind;
+const writeJsonErrorWithKindAndMessage = @import("render.zig").writeJsonErrorWithKindAndMessage;
 const writeJsonString = @import("render.zig").writeJsonString;
 const writeJsonStringFormat = @import("render.zig").writeJsonStringFormat;
 
@@ -47,15 +49,18 @@ pub fn splitCommand(
 
     switch (parsed.role) {
         .objects => {
-            const result = db.splitObjectStore(store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
+            const split = db.splitNamedStore(.object, parsed.name, store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
+            const result = split.object;
             try writeSplitObjectSuccess(stdout, parsed, result);
         },
         .vectors => {
-            const result = db.splitVectorStore(store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
+            const split = db.splitNamedStore(.vector, parsed.name, store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
+            const result = split.vector;
             try writeSplitVectorSuccess(stdout, parsed, result);
         },
         .graphs => {
-            const result = db.splitGraphStore(store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
+            const split = db.splitNamedStore(.graph, parsed.name, store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
+            const result = split.graph;
             try writeSplitGraphSuccess(stdout, parsed, result);
         },
     }
@@ -90,58 +95,10 @@ pub fn objectStoreCommand(
             defer allocator.free(store_z);
 
             zova.createObjectStore(store_z) catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true, null);
             return ExitCode.ok;
         },
-        .bind => {
-            const main_path = parsed.main_path.?;
-            const store_path = parsed.store_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
-            const store_z = try allocator.dupeSentinel(u8, store_path, 0);
-            defer allocator.free(store_z);
-
-            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
-            defer db.deinit();
-
-            db.bindObjectStore(store_z) catch |err| {
-                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .object)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .objects, main_path, store_path);
-                return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
-            };
-            var info = (try db.boundObjectStore(allocator)).?;
-            defer info.deinit(allocator);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
-            return ExitCode.ok;
-        },
-        .info => {
-            const main_path = parsed.main_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
-
-            var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
-            defer db.deinit();
-
-            var maybe_info = try db.boundObjectStore(allocator);
-            if (maybe_info) |*info| {
-                defer info.deinit(allocator);
-                try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
-            } else {
-                try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
-            }
-            return ExitCode.ok;
-        },
-        .unbind => {
-            const main_path = parsed.main_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
-
-            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
-            defer db.deinit();
-
-            db.unbindObjectStore() catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
-            return ExitCode.ok;
-        },
+        .bind, .info, .unbind => return storeAction(ctx, allocator, parsed, .object, .objects, command_name, stdout, stderr),
     }
 }
 
@@ -165,58 +122,10 @@ pub fn vectorStoreCommand(
             defer allocator.free(store_z);
 
             zova.createVectorStore(store_z) catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true, null);
             return ExitCode.ok;
         },
-        .bind => {
-            const main_path = parsed.main_path.?;
-            const store_path = parsed.store_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
-            const store_z = try allocator.dupeSentinel(u8, store_path, 0);
-            defer allocator.free(store_z);
-
-            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
-            defer db.deinit();
-
-            db.bindVectorStore(store_z) catch |err| {
-                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .vector)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .vectors, main_path, store_path);
-                return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
-            };
-            var info = (try db.boundVectorStore(allocator)).?;
-            defer info.deinit(allocator);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
-            return ExitCode.ok;
-        },
-        .info => {
-            const main_path = parsed.main_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
-
-            var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
-            defer db.deinit();
-
-            var maybe_info = try db.boundVectorStore(allocator);
-            if (maybe_info) |*info| {
-                defer info.deinit(allocator);
-                try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
-            } else {
-                try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
-            }
-            return ExitCode.ok;
-        },
-        .unbind => {
-            const main_path = parsed.main_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
-
-            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
-            defer db.deinit();
-
-            db.unbindVectorStore() catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
-            return ExitCode.ok;
-        },
+        .bind, .info, .unbind => return storeAction(ctx, allocator, parsed, .vector, .vectors, command_name, stdout, stderr),
     }
 }
 
@@ -239,51 +148,131 @@ pub fn graphStoreCommand(
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
             zova.createGraphStore(store_z) catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, null, store_path, null, true, true, null);
             return ExitCode.ok;
         },
+        .bind, .info, .unbind => return storeAction(ctx, allocator, parsed, .graph, .graphs, command_name, stdout, stderr),
+    }
+}
+
+/// bind, info and unbind of a store of `kind`: the store `--name` names, or
+/// `default` without it. info without `--name` lists every store of the kind
+/// (#299).
+fn storeAction(
+    ctx: CommandContext,
+    allocator: std.mem.Allocator,
+    parsed: ObjectStoreCommandArgs,
+    kind: zova.StoreKind,
+    role: SplitRole,
+    command_name: []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const main_path = parsed.main_path.?;
+    const main_z = try allocator.dupeSentinel(u8, main_path, 0);
+    defer allocator.free(main_z);
+    const name = parsed.name orelse "default";
+    switch (parsed.action) {
+        .create => unreachable,
         .bind => {
-            const main_path = parsed.main_path.?;
             const store_path = parsed.store_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
             var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
-            db.bindGraphStore(store_z) catch |err| {
-                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .graph)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .graphs, main_path, store_path);
+            db.bindNamedStore(kind, name, store_z) catch |err| {
+                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, kind)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, role, main_path, store_path);
                 return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             };
-            var info = (try db.boundGraphStore(allocator)).?;
+            var info = (try db.namedStoreInfo(allocator, kind, name)).?;
             defer info.deinit(allocator);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
-            return ExitCode.ok;
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, null);
         },
         .info => {
-            const main_path = parsed.main_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
             var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
-            var maybe_info = try db.boundGraphStore(allocator);
-            if (maybe_info) |*info| {
-                defer info.deinit(allocator);
-                try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true);
+            if (parsed.name != null) {
+                var maybe_info = try db.namedStoreInfo(allocator, kind, name);
+                if (maybe_info) |*info| {
+                    defer info.deinit(allocator);
+                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, name);
+                } else {
+                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, name);
+                }
             } else {
-                try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
+                var stores = try db.listStores(allocator);
+                defer stores.deinit(allocator);
+                try writeStoreListSuccess(stdout, parsed.format, command_name, main_path, kind, stores.items);
             }
-            return ExitCode.ok;
         },
         .unbind => {
-            const main_path = parsed.main_path.?;
-            const main_z = try allocator.dupeSentinel(u8, main_path, 0);
-            defer allocator.free(main_z);
             var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
-            db.unbindGraphStore() catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
-            return ExitCode.ok;
+            db.unbindNamedStore(kind, name) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, null);
+        },
+    }
+    return ExitCode.ok;
+}
+
+/// info without `--name` (#299): the top-level fields describe the `default`
+/// store as before, `bound` included, so a script written for one store per
+/// kind keeps working. `stores` then lists every store of `kind` in slot
+/// order, `default` included; it is empty when none is bound.
+fn writeStoreListSuccess(
+    stdout: *std.Io.Writer,
+    format: OutputFormat,
+    command: []const u8,
+    main_path: []const u8,
+    kind: zova.StoreKind,
+    stores: []const zova.StoreInfo,
+) !void {
+    var default_store: ?*const zova.StoreInfo = null;
+    for (stores) |*store| {
+        if (store.kind == kind and std.mem.eql(u8, store.name, "default")) default_store = store;
+    }
+    const bound = default_store != null;
+    switch (format) {
+        .text => {
+            try stdout.print("{s}: ok\n", .{command});
+            try stdout.print("main_path: {s}\n", .{main_path});
+            if (default_store) |store| {
+                try stdout.print("path: {s}\n", .{store.path});
+                try stdout.print("store_id: {s}\n", .{store.store_id});
+            }
+            try stdout.print("bound: {}\n", .{bound});
+            for (stores) |store| {
+                if (store.kind != kind) continue;
+                try stdout.print("store: name={s} slot={d} path={s} store_id={s}\n", .{ store.name, store.slot, store.path, store.store_id });
+            }
+        },
+        .json => {
+            try stdout.writeAll("{\n");
+            try stdout.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+            try stdout.writeAll("  \"status\": \"ok\",\n  \"command\": ");
+            try writeJsonString(stdout, command);
+            try stdout.writeAll(",\n  \"main_path\": ");
+            try writeJsonString(stdout, main_path);
+            if (default_store) |store| {
+                try stdout.writeAll(",\n  \"path\": ");
+                try writeJsonString(stdout, store.path);
+                try stdout.writeAll(",\n  \"store_id\": ");
+                try writeJsonString(stdout, store.store_id);
+            }
+            try stdout.print(",\n  \"created\": false,\n  \"bound\": {},\n  \"stores\": [", .{bound});
+            var first = true;
+            for (stores) |store| {
+                if (store.kind != kind) continue;
+                try stdout.writeAll(if (first) "\n    {\"name\": " else ",\n    {\"name\": ");
+                first = false;
+                try writeJsonString(stdout, store.name);
+                try stdout.print(", \"slot\": {d}, \"path\": ", .{store.slot});
+                try writeJsonString(stdout, store.path);
+                try stdout.writeAll(", \"store_id\": ");
+                try writeJsonString(stdout, store.store_id);
+                try stdout.writeAll("}");
+            }
+            try stdout.writeAll(if (first) "]\n}\n" else "\n  ]\n}\n");
         },
     }
 }
@@ -317,11 +306,20 @@ fn graphStoreCommandName(action: ObjectStoreAction) []const u8 {
 
 fn objectStoreErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     switch (format) {
-        .text => try stderr.print("{s}: failed: {s}\n", .{ command, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, "operation failed", @errorName(err)),
+        .text => {
+            try stderr.print("{s}: failed: {s}\n", .{ command, @errorName(err) });
+            if (err == error.BoundStoreLimit) try stderr.writeAll(bound_store_limit_message ++ "\n");
+        },
+        .json => if (err == error.BoundStoreLimit)
+            try writeJsonErrorWithKindAndMessage(stderr, command, "operation failed", @errorName(err), bound_store_limit_message)
+        else
+            try writeJsonErrorWithKind(stderr, command, "operation failed", @errorName(err)),
     }
     return ExitCode.open;
 }
+
+/// `BoundStoreLimit` (#299), as `ZOVA_BOUND_STORE_LIMIT` documents it.
+const bound_store_limit_message = "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first, retrying the same bind does not help";
 
 /// Whether `kind` has a bound store. A bind that fails with
 /// `BoundStoreExists` while it has none means main still holds data of
@@ -376,6 +374,7 @@ fn writeSplitObjectSuccess(stdout: *std.Io.Writer, parsed: SplitCommandArgs, res
         .text => {
             try stdout.writeAll("split: ok\n");
             try stdout.writeAll("role: objects\n");
+            try stdout.print("name: {s}\n", .{parsed.name});
             try stdout.print("main_path: {s}\n", .{parsed.main_path});
             try stdout.print("store_path: {s}\n", .{parsed.store_path});
             try stdout.print("copied_objects: {d}\n", .{result.copied.objects});
@@ -406,6 +405,7 @@ fn writeSplitVectorSuccess(stdout: *std.Io.Writer, parsed: SplitCommandArgs, res
         .text => {
             try stdout.writeAll("split: ok\n");
             try stdout.writeAll("role: vectors\n");
+            try stdout.print("name: {s}\n", .{parsed.name});
             try stdout.print("main_path: {s}\n", .{parsed.main_path});
             try stdout.print("store_path: {s}\n", .{parsed.store_path});
             try stdout.print("copied_vector_collections: {d}\n", .{result.copied.vector_collections});
@@ -432,6 +432,7 @@ fn writeSplitGraphSuccess(stdout: *std.Io.Writer, parsed: SplitCommandArgs, resu
         .text => {
             try stdout.writeAll("split: ok\n");
             try stdout.writeAll("role: graphs\n");
+            try stdout.print("name: {s}\n", .{parsed.name});
             try stdout.print("main_path: {s}\n", .{parsed.main_path});
             try stdout.print("store_path: {s}\n", .{parsed.store_path});
             try stdout.print("copied_graphs: {d}\n", .{result.copied.graphs});
@@ -470,6 +471,8 @@ fn writeSplitJsonHeader(
     try stdout.writeAll("  \"command\": \"split\",\n");
     try stdout.writeAll("  \"role\": ");
     try writeJsonString(stdout, splitRoleJsonName(parsed.role));
+    try stdout.writeAll(",\n  \"name\": ");
+    try writeJsonString(stdout, parsed.name);
     try stdout.writeAll(",\n  \"main_path\": ");
     try writeJsonString(stdout, parsed.main_path);
     try stdout.writeAll(",\n  \"store_path\": ");
@@ -516,11 +519,13 @@ fn writeObjectStoreSuccess(
     store_id: ?[]const u8,
     created: bool,
     bound: bool,
+    name: ?[]const u8,
 ) !void {
     switch (format) {
         .text => {
             try stdout.print("{s}: ok\n", .{command});
             if (main_path) |value| try stdout.print("main_path: {s}\n", .{value});
+            if (name) |value| try stdout.print("name: {s}\n", .{value});
             if (store_path) |value| try stdout.print("path: {s}\n", .{value});
             if (store_id) |value| try stdout.print("store_id: {s}\n", .{value});
             if (created) try stdout.writeAll("created: true\n");
@@ -534,6 +539,10 @@ fn writeObjectStoreSuccess(
             try writeJsonString(stdout, command);
             if (main_path) |value| {
                 try stdout.writeAll(",\n  \"main_path\": ");
+                try writeJsonString(stdout, value);
+            }
+            if (name) |value| {
+                try stdout.writeAll(",\n  \"name\": ");
                 try writeJsonString(stdout, value);
             }
             if (store_path) |value| {

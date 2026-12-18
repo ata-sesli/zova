@@ -250,10 +250,12 @@ are the same in every mode (events 1041 and 1053) and are not macOS ones:
   needs repair after a power cut in that window, on any platform. The
   existing A2 sweep of a disable does not reach it: its set's WALs are
   already empty when the disable checkpoints.
-- Fix: tracked in #527; not implemented here. Until it lands, `torture.py`
-  counts this refusal as `known_527` (expected), not as a failure, but only
-  for a writer that died inside a disable (`known_527()`); the #527 fix
-  removes the marker.
+- Fix: #527, after this report: `unprotect` syncs the hidden WAL before
+  it writes the plain header, so a cut there leaves a protected header that
+  names the WAL with the frames, and the next open checkpoints it again.
+  Until then `torture.py` counted this refusal as `known_527` (expected);
+  the #527 fix removed the marker, and prep-writer counts it as a failure
+  again.
 - Evidence: reproduced from the failing runs with a Debug driver's error
   return trace; same events under `durable`, `darwin` and
   `darwin-fallback`.

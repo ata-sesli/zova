@@ -2,8 +2,12 @@
 # T1 native run: the torture sections that exercise the checkpoint counter's
 # memory ordering (readers, ckptrace, ckptreset, closeckpt, nreaders) plus the
 # crash, recovery and power-loss sections, then repeated ckptrace runs and one
-# with CWAL_MUTATE=no-ckpt-validate, which must fail. The options match the
-# Apple Silicon run in results/2026-11-27-macos-arm64-0f418a0/.
+# with CWAL_MUTATE=no-ckpt-validate,ckpt-past-cut, which must fail. The
+# integrated build's head check (ckpt-past-cut, #416) covers what the counter
+# check (no-ckpt-validate) does, so only the pair is caught there (the comment
+# at the counter check in src/cwal/cwal.zig); the prototype has no head check
+# and ignores the second name. The options match the Apple Silicon run in
+# results/2026-11-27-macos-arm64-0f418a0/.
 #
 # usage: t1-native.sh LOGDIR WORKDIR
 # env:   CWAL_BIN (required; an integrated build needs -Dtest-hooks=true),
@@ -48,7 +52,7 @@ torture crash-recovery.log pass crash recovery
 for i in $(seq 2 "$CKPTRACE_RUNS"); do
   torture "ckptrace-run$i.log" pass ckptrace
 done
-export CWAL_MUTATE=no-ckpt-validate
+export CWAL_MUTATE=no-ckpt-validate,ckpt-past-cut
 torture ckptrace-mutated-no-ckpt-validate.log fail ckptrace
 unset CWAL_MUTATE
 

@@ -6822,6 +6822,17 @@ pub const Conn = struct {
         // walTryBeginRead also issues one after setting the mark.
         if (conn.member_db[member]) |f| realMethods(f).xShmBarrier.?(f.real);
         const w = @atomicLoad(u64, &page.ckpt, .seq_cst);
+        // The counter check and the head check below each keep a checkpoint
+        // that started during the open from copying past the snapshot, so
+        // no test catches the mutation `no-ckpt-validate` alone; torture
+        // pairs it with `ckpt-past-cut`. A checkpointer reads the head it
+        // copies up to (SQLite's walCheckpoint: mxSafeFrame starts at
+        // hdr.mxFrame) only after it holds the checkpoint lock, and so after
+        // it moved the counter. If it reads the head before the release
+        // below, that head is at most the live head here, and the head
+        // check finds that one still the cut: mxFrame only grows under the
+        // same salts. If it reads the head later, it scans the read marks
+        // after that and stops at this reader's, set before the release.
         if (@as(u32, @intCast(w >> 32)) != conn.ckpt_start[member]) {
             conn.stats.ckpt_races += 1;
             if (!fault.mutated("no-ckpt-validate")) conn.ckpt_race = true;

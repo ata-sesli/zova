@@ -128,7 +128,13 @@ then the node state accepts main's id if it is `current` or `base`.
 
 `disableReplication` writes role `disabling`, removes `<main>-repl/` (the
 history ends there), checkpoints every member, removes the protection of each
-store and then main, and writes role `disabled`.
+store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
+sync the file, rename `-zwal` to `-wal`, sync the directory), and writes
+role `disabled`. The `-zwal` file is synced before the header because the
+checkpoint truncated it without a sync. Earlier 2.0 pre-releases wrote the
+header first: a power loss there could leave a plain header beside a
+`-zwal` file whose checkpointed frames came back, which every open refuses
+with `CommitSetNeedsRepair`.
 
 A set whose main is protected or has `<main>-repl` but has no node state
 (a copy made without Zova, or a lost `<main>-node`) fails with

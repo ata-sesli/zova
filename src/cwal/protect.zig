@@ -120,22 +120,34 @@ pub fn protect(path: []const u8) Error!void {
     if (!state.protected) try writeVersions(path, protected_version);
 }
 
-/// Switch `path` back to the plain layout: bytes 18/19 are set to 2, then
-/// the hidden WAL is renamed to `-wal`. The reverse order of `protect`, so
-/// that every state between the two transitions has an empty hidden WAL
-/// beside a plain header. Idempotent; `ProtocolViolation` if a WAL holds
-/// frames. As in `protect`, the WAL in use (the hidden one for a protected
-/// header) replaces a stale other name.
+/// Switch `path` back to the plain layout: the WALs are synced, bytes
+/// 18/19 are set to 2, then the hidden WAL is renamed to `-wal`. The
+/// reverse order of `protect`, so that every state between the two
+/// transitions has an empty hidden WAL beside a plain header.
+/// Idempotent; `ProtocolViolation` if a WAL holds frames. As in `protect`,
+/// the WAL in use (the hidden one for a protected header) replaces a stale
+/// other name.
+///
+/// The WALs are synced before the header (#527): a TRUNCATE checkpoint
+/// truncates a WAL without syncing it, and a header made plain before the
+/// truncation is durable could, after a power loss, sit beside a hidden
+/// WAL whose checkpointed frames came back. A plain header names `-wal`,
+/// so nothing would checkpoint them again, and the next `unprotect`
+/// refuses them. With a protected header they are the WAL in use, which
+/// the next checkpoint empties.
 pub fn unprotect(path: []const u8) Error!void {
     const state = try inspect(path);
     try requireNoFrames(state);
-    if (state.protected) try writeVersions(path, wal_version);
+    var wal_buf: [max_path]u8 = undefined;
+    var hidden_buf: [max_path]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, false);
+    const hidden = try walPath(&hidden_buf, path, true);
+    // Test mutation: the header first, as before #527.
+    const header_first = cwal.hooks and cwal.fault.mutated("unprotect-header-first");
+    if (state.protected and header_first) try writeVersions(path, wal_version);
+    if (state.hidden_size != null) try syncWals(state, wal, hidden);
+    if (state.protected and !header_first) try writeVersions(path, wal_version);
     if (state.hidden_size != null) {
-        var wal_buf: [max_path]u8 = undefined;
-        var hidden_buf: [max_path]u8 = undefined;
-        const wal = try walPath(&wal_buf, path, false);
-        const hidden = try walPath(&hidden_buf, path, true);
-        try syncWals(state, wal, hidden);
         if (state.protected or state.wal_size == null) {
             if (rename(hidden, wal) != 0) return error.Io;
         } else if (unlink(hidden) != 0) return error.Io;

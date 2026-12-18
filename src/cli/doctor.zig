@@ -130,6 +130,7 @@ pub fn doctorCommand(
     stderr: *std.Io.Writer,
 ) !u8 {
     const parsed = parseBoundedCommandArgs(args, false) catch |err| return usageErrorFormat(stderr, "doctor", boundedCommandErrorFormat(args), boundedCommandUsageMessage("doctor", err));
+    if (parsed.store != null) return usageErrorFormat(stderr, "doctor", parsed.format, "doctor takes no --store: it covers every store");
     const path = try allocator.dupeSentinel(u8, parsed.path, 0);
     defer allocator.free(path);
     // Probed before the open, with raw connections, so a database the open
