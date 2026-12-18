@@ -2839,11 +2839,16 @@ test "cli deep check includes bound graph store quick check" {
     try std.testing.expectEqual(@as(u8, 4), check.code);
     // `check` opens read-only (#299), and SQLite loads no CHECK constraint
     // into a read-only connection's schema, so the store's quick_check
-    // passes and the deep check's own graph checks report the row.
+    // passes. The deep check's own graph checks report the row, and so does
+    // its CHECK-constraint check (#526).
     var check_json = try parseJson(check.stderr);
     defer check_json.deinit();
     try expectJsonString(check_json.value.object, "error", "corruption detected");
-    try expectJsonInt(check_json.value.object, "issue_count", 1);
+    try expectJsonInt(check_json.value.object, "issue_count", 2);
+    const issues = check_json.value.object.get("issues").?.array.items;
+    try expectJsonString(issues[1].object, "kind", "check_constraint");
+    try expectJsonString(issues[1].object, "store", "default");
+    try expectContains(issues[1].object.get("detail").?.string, "table _zova_graphs: CHECK constraint #");
 }
 
 test "cli graph inspection reads the active bound graph store" {
@@ -8491,4 +8496,225 @@ test "cli doctor reports a store epoch apart from main as a warning in a plain W
         var db = try zova.Database.open(main_path);
         db.deinit();
     }
+}
+
+fn expectExtraction(sql: []const u8, expected: []const []const u8, verifiable: bool) !void {
+    var extraction = try cli.check_constraints.extract(std.testing.allocator, sql);
+    defer extraction.deinit(std.testing.allocator);
+    try std.testing.expectEqual(verifiable, extraction.verifiable());
+    if (!verifiable) return;
+    try std.testing.expectEqual(expected.len, extraction.checks.len);
+    for (expected, extraction.checks) |label, check| try std.testing.expectEqualStrings(label, check.label());
+}
+
+test "check --deep reads CHECK constraints from CREATE TABLE text, and counts every CHECK keyword (#526)" {
+    try expectExtraction("CREATE TABLE t(x)", &.{}, true);
+    try expectExtraction("CREATE TABLE t(x integer CHECK (x > 0), y)", &.{"x > 0"}, true);
+    try expectExtraction("create table t(x, y, constraint pos check(x > 0), check (y in (1, (2), 3)))", &.{ "pos", "y in (1, (2), 3)" }, true);
+    try expectExtraction("CREATE TABLE t(x CONSTRAINT \"a b\" CHECK (x <> 'check (') CONSTRAINT [c] CHECK(x))", &.{ "\"a b\"", "[c]" }, true);
+    // CHECK inside strings, quoted identifiers and comments is not a keyword.
+    try expectExtraction(
+        \\CREATE TABLE "check"(a DEFAULT 'check (a)', "check" `check` [check], -- check (a)
+        \\ b /* check (b) */ CHECK (b > ')' -- )
+        \\ ))
+    , &.{"b > ')' -- )"}, true);
+    // ALTER TABLE ADD COLUMN appends its constraint to the stored text.
+    try expectExtraction("CREATE TABLE t(x, w CHECK (w IS NULL OR w > 10))", &.{"w IS NULL OR w > 10"}, true);
+    // A CHECK keyword not taken as a constraint, or text that ends inside
+    // a token, leaves the table not verified.
+    try expectExtraction("CREATE TABLE t(x CHECK x > 0)", &.{}, false);
+    try expectExtraction("CREATE TABLE t(x CHECK (x > (0)", &.{}, false);
+    try expectExtraction("CREATE TABLE t(x CHECK (CHECK (x)))", &.{}, false);
+    try expectExtraction("CREATE TABLE t(x CHECK ())", &.{}, false);
+    try expectExtraction("CREATE TABLE t(x CHECK (x <> 'open))", &.{}, false);
+    try expectExtraction("CREATE TABLE t(x CHECK (x > 0), \"y)", &.{}, false);
+}
+
+/// A main file bound to a vector store, each with an ordinary table with
+/// CHECK constraints, in plain WAL or CWAL (#526). With `violations`, rows
+/// break them.
+fn createCheckViolationSet(main_path: [:0]const u8, store_path: [:0]const u8, cwal: bool, violations: bool) !void {
+    try zova.createVectorStore(store_path);
+    var db = try createPlain(main_path);
+    defer db.deinit();
+    try db.bindVectorStore(store_path);
+    if (cwal) db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+    try db.exec(
+        \\create table t(
+        \\  x integer check (x > 0), -- check (x)
+        \\  y text constraint short check (length(y) < 5),
+        \\  z default 'check (' check (z <> ')' -- a comment
+        \\  )
+        \\)
+    );
+    try db.exec("alter table t add column w check (w is null or w > 10)");
+    try db.exec("create table vector_store.s(v check (v <> 'bad'))");
+    try db.exec("create table ok(a check (a > 0))");
+    try db.exec("insert into ok values (1)");
+    if (!violations) return;
+    try db.exec("pragma ignore_check_constraints = on");
+    try db.exec("insert into t (x, y, z) values (-1, 'a', 'a'), (2, 'too long', ')'), (3, 'b', 'b')");
+    try db.exec("insert into t (x, y, z, w) values (4, 'c', 'c', 5), (-5, 'd', 'd', null)");
+    try db.exec("insert into vector_store.s values ('good'), ('bad')");
+    try db.exec("pragma ignore_check_constraints = off");
+}
+
+fn expectCheckConstraintIssues(issues: []const std.json.Value) !void {
+    const expected = [_]struct { store: ?[]const u8, detail: []const u8 }{
+        .{ .store = null, .detail = "table t: CHECK constraint x > 0 fails for 2 row(s); rowids: 1, 5" },
+        .{ .store = null, .detail = "table t: CHECK constraint short fails for 1 row(s); rowids: 2" },
+        .{ .store = null, .detail = "table t: CHECK constraint z <> ')' -- a comment fails for 1 row(s); rowids: 2" },
+        .{ .store = null, .detail = "table t: CHECK constraint w is null or w > 10 fails for 1 row(s); rowids: 4" },
+        .{ .store = "default", .detail = "table s: CHECK constraint v <> 'bad' fails for 1 row(s); rowids: 2" },
+    };
+    var found: usize = 0;
+    for (issues) |issue| {
+        const object = issue.object;
+        if (!std.mem.eql(u8, object.get("kind").?.string, "check_constraint")) continue;
+        try std.testing.expect(found < expected.len);
+        try expectJsonString(object, "area", "sqlite");
+        try expectJsonString(object, "detail", expected[found].detail);
+        if (expected[found].store) |store| try expectJsonString(object, "store", store) else try std.testing.expect(object.get("store") == null);
+        found += 1;
+    }
+    try std.testing.expectEqual(expected.len, found);
+}
+
+fn expectCheckConstraintViolations(main_path: [:0]const u8) !void {
+    var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 4);
+    var check_json = try parseJson(check.stderr);
+    defer check_json.deinit();
+    const root = check_json.value.object;
+    try expectJsonString(root, "deep_check", "failed");
+    try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(root, "check_constraints", "not_verified"));
+    // t's four, s's one, ok's one, and the private tables' own.
+    try std.testing.expect(try jsonObjectInt(root, "check_constraints", "verified") > 6);
+    try expectCheckConstraintIssues(root.get("issues").?.array.items);
+
+    var text = try runCli(&.{ "zova", "check", "--deep", main_path });
+    defer text.deinit();
+    try expectCliCode(&text, 4);
+    try expectContains(text.stderr, "deep_check: failed\n");
+    try expectContains(text.stderr, " not verified\n");
+    try expectContains(text.stderr, "area=sqlite kind=check_constraint severity=error detail=table s: CHECK constraint v <> 'bad' fails for 1 row(s); rowids: 2 store=default\n");
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", "--limit", "20", main_path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 4);
+    var doctor_json = try parseJson(doctor.stderr);
+    defer doctor_json.deinit();
+    try expectJsonString(doctor_json.value.object, "status", "needs_attention");
+    try expectJsonInt(doctor_json.value.object, "issue_count", 5);
+    try expectCheckConstraintIssues(doctor_json.value.object.get("issues").?.array.items);
+
+    // Plain check runs quick_check only, which does not see them on a
+    // read-only connection.
+    var quick = try runCli(&.{ "zova", "check", main_path });
+    defer quick.deinit();
+    try expectCliCode(&quick, 0);
+}
+
+test "cli check --deep and doctor report CHECK violations in main and a bound store on plain WAL (#526)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "check-plain-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "check-plain-vectors.zova");
+    try createCheckViolationSet(main_path, store_path, false, true);
+    try expectCheckConstraintViolations(main_path);
+}
+
+test "cli check --deep and doctor verify CHECK constraints in main and a bound store on CWAL (#526)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "check-cwal-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "check-cwal-vectors.zova");
+    try createCheckViolationSet(main_path, store_path, true, false);
+    {
+        var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
+        defer check.deinit();
+        try expectCliCode(&check, 0);
+        var json = try parseJson(check.stdout);
+        defer json.deinit();
+        try expectJsonString(json.value.object, "deep_check", "ok");
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(json.value.object, "check_constraints", "not_verified"));
+        try std.testing.expect(try jsonObjectInt(json.value.object, "check_constraints", "verified") > 6);
+    }
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.exec("pragma ignore_check_constraints = on");
+        try db.exec("insert into t (x, y, z) values (-1, 'a', 'a')");
+        try db.exec("insert into vector_store.s values ('bad')");
+    }
+    // A CWAL set's read-only handle is a query-only SQLite connection, which
+    // loads CHECK constraints, so quick_check finds the rows first.
+    for ([_][]const u8{ "check", "doctor" }) |command| {
+        const args: []const []const u8 = if (std.mem.eql(u8, command, "check")) &.{ "zova", "check", "--deep", main_path } else &.{ "zova", "doctor", main_path };
+        var result = try runCli(args);
+        defer result.deinit();
+        try expectCliCode(&result, 4);
+        try expectContains(result.stderr, "sqlite quick_check failed");
+    }
+}
+
+test "cli check --deep and doctor report a CHECK constraint they cannot evaluate as not verified, never ok (#526)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "check-unverified.zova");
+    {
+        var db = try createPlain(path);
+        defer db.deinit();
+        try db.exec("create table t(x check (x > 0), y check (y < 0))");
+        try db.exec("insert into t values (1, -1)");
+    }
+    {
+        // A function the CLI does not have, as an application-defined
+        // function would be.
+        var raw = try zova.sqlite.Database.open(path);
+        defer raw.deinit();
+        const version = try countRawRows(&raw, "pragma schema_version");
+        try raw.exec("pragma writable_schema = 1");
+        try raw.exec("update sqlite_schema set sql = 'CREATE TABLE t(x check (x > 0), y check (app_only(y)))' where name = 't'");
+        try raw.exec("pragma writable_schema = 0");
+        var sql_buffer: [64]u8 = undefined;
+        try raw.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "pragma schema_version = {d}", .{version + 1}, 0));
+    }
+
+    var check = try runCli(&.{ "zova", "check", "--deep", path });
+    defer check.deinit();
+    try expectCliCode(&check, 4);
+    try std.testing.expectEqualStrings("", check.stdout);
+    try expectContains(check.stderr, "deep_check: incomplete\nissue_count: 0\n");
+    try expectContains(check.stderr, " verified, 1 not verified\n");
+    try expectContains(check.stderr, "warnings:\n  kind=check_constraint_not_verified severity=warning detail=table t: CHECK constraint app_only(y) was not verified: no such function: app_only\n");
+
+    var check_json = try runCli(&.{ "zova", "check", "--deep", "--json", path });
+    defer check_json.deinit();
+    try expectCliCode(&check_json, 4);
+    var parsed_check = try parseJson(check_json.stderr);
+    defer parsed_check.deinit();
+    try expectJsonString(parsed_check.value.object, "status", "error");
+    try expectJsonString(parsed_check.value.object, "deep_check", "incomplete");
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_check.value.object, "check_constraints", "not_verified"));
+    const warnings = try jsonWarnings(parsed_check.value.object);
+    try std.testing.expectEqual(@as(usize, 1), warnings.len);
+    try expectJsonString(warnings[0].object, "kind", "check_constraint_not_verified");
+
+    var doctor = try runCli(&.{ "zova", "doctor", "--json", path });
+    defer doctor.deinit();
+    try expectCliCode(&doctor, 4);
+    var parsed_doctor = try parseJson(doctor.stderr);
+    defer parsed_doctor.deinit();
+    try expectJsonString(parsed_doctor.value.object, "status", "needs_attention");
+    try expectJsonInt(parsed_doctor.value.object, "issue_count", 0);
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_doctor.value.object, "check_constraints", "not_verified"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_doctor.value.object, "severity_counts", "warning"));
+    try expectJsonString((try jsonWarnings(parsed_doctor.value.object))[0].object, "kind", "check_constraint_not_verified");
 }

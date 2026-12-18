@@ -8,6 +8,9 @@ pub const dynamic_extension_library_path = cli_options.dynamic_extension_library
 pub const source_root = cli_options.source_root;
 pub const zig_exe = cli_options.zig_exe;
 pub const zova_exe_path = cli_options.zova_exe_path;
+/// The CHECK-constraint reader of `check --deep` and `doctor`, exported for
+/// tests/cli.zig.
+pub const check_constraints = @import("cli/check_constraints.zig");
 
 const CommandContext = @import("cli/types.zig").CommandContext;
 const ExitCode = @import("cli/common.zig").ExitCode;

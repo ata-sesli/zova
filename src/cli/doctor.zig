@@ -27,6 +27,7 @@ const parseBoundedCommandArgs = @import("parse.zig").parseBoundedCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
 const reportHasIssue = @import("render.zig").reportHasIssue;
 const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
+const runDiagnosticsWithOptions = @import("diagnostics.zig").runDiagnosticsWithOptions;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
 const writeDiagnosticIssuesJson = @import("render.zig").writeDiagnosticIssuesJson;
@@ -95,9 +96,11 @@ pub fn checkCommand(
     quickCheck(&db) catch |err| return checkErrorFormat(stderr, "check", format, "sqlite quick_check failed", err);
 
     if (deep) {
-        var report = runDiagnostics(allocator, &db, 10) catch |err| return deepCheckErrorFormat(stderr, format, err);
+        var report = runDiagnosticsWithOptions(allocator, &db, 10, .{ .check_constraints = true }) catch |err| return deepCheckErrorFormat(stderr, format, err);
         defer report.deinit(allocator);
-        if (report.issue_count != 0) {
+        // A CHECK constraint not verified leaves the check incomplete: it
+        // fails like an issue, never reads ok (#526).
+        if (report.issue_count != 0 or report.checkConstraintsIncomplete()) {
             switch (format) {
                 .text => try writeDeepCheckFailureText(stderr, report),
                 .json => try writeDeepCheckFailureJson(stderr, report),
@@ -159,10 +162,10 @@ pub fn doctorCommand(
     defer summary.deinit(allocator);
     summary.protocol = protocol;
 
-    var report = runDiagnostics(allocator, &db, parsed.limit) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "diagnostic check failed", err);
+    var report = runDiagnosticsWithOptions(allocator, &db, parsed.limit, .{ .check_constraints = true }) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "diagnostic check failed", err);
     defer report.deinit(allocator);
 
-    if (report.issue_count != 0) {
+    if (report.issue_count != 0 or report.checkConstraintsIncomplete()) {
         switch (parsed.format) {
             .text => try writeDoctorText(stderr, parsed.path, summary, report),
             .json => try writeDoctorJson(stderr, parsed.path, summary, report),
@@ -369,6 +372,7 @@ fn writeCheckText(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
             deep_report.issue_counts.graph,
             deep_report.severity_counts.errors,
         });
+        try writeCheckConstraintCountsText(stdout, deep_report);
         try writeCommitProtocolText(stdout, deep_report);
         try writeWarningsText(stdout, deep_report);
     }
@@ -434,6 +438,7 @@ fn writeCheckJson(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
         try writeDiagnosticSeverityCountsJson(stdout, deep_report.severity_counts);
         try stdout.writeAll(",\n  \"issues_truncated\": false,\n  \"issues\": [],\n  \"suggested_actions\": ");
         try writeSuggestedActionsJson(stdout, "", false);
+        try writeCheckConstraintCountsJson(stdout, deep_report);
         try writeCommitProtocolJson(stdout, deep_report);
         try writeWarningsJson(stdout, deep_report);
     }
@@ -442,7 +447,7 @@ fn writeCheckJson(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
 
 fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !void {
     try stderr.print(
-        \\deep_check: failed
+        \\deep_check: {s}
         \\issue_count: {d}
         \\sqlite_issues: {d}
         \\bound_store_issues: {d}
@@ -456,6 +461,7 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
         \\issues:
         \\
     , .{
+        if (report.issue_count != 0) "failed" else "incomplete",
         report.issue_count,
         report.issue_counts.sqlite,
         report.issue_counts.bound_store,
@@ -467,6 +473,8 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
         report.severity_counts.errors,
         report.issues_truncated,
     });
+    try writeCheckConstraintCountsText(stderr, report);
+    try writeCheckConstraintWarningsText(stderr, report);
     if (report.issue_counts.object != 0 or report.issue_counts.chunk != 0) {
         try stderr.writeAll("object corruption: detected\n");
     }
@@ -508,7 +516,11 @@ fn writeDeepCheckFailureJson(stderr: *std.Io.Writer, report: DiagnosticReport) !
     try stderr.writeAll("  \"status\": \"error\",\n");
     try stderr.writeAll("  \"command\": \"check\",\n");
     try stderr.writeAll("  \"kind\": \"deep_check\",\n");
-    try stderr.writeAll("  \"error\": \"corruption detected\",\n");
+    if (report.issue_count != 0) {
+        try stderr.writeAll("  \"deep_check\": \"failed\",\n  \"error\": \"corruption detected\",\n");
+    } else {
+        try stderr.writeAll("  \"deep_check\": \"incomplete\",\n  \"error\": \"check constraints not verified\",\n");
+    }
     try stderr.print("  \"issue_count\": {d},\n", .{report.issue_count});
     try stderr.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(stderr, report.issue_counts);
@@ -519,11 +531,13 @@ fn writeDeepCheckFailureJson(stderr: *std.Io.Writer, report: DiagnosticReport) !
     try writeDiagnosticIssuesJson(stderr, report.issues);
     try stderr.writeAll(",\n  \"suggested_actions\": ");
     try writeSuggestedActionsJsonForIssues(stderr, "", true, report.issue_counts);
+    try writeCheckConstraintCountsJson(stderr, report);
+    try writeCheckConstraintWarningsJson(stderr, report);
     try stderr.writeAll("\n}\n");
 }
 
 fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: DatabaseSummary, report: DiagnosticReport) !void {
-    const has_issues = report.issue_count != 0;
+    const has_issues = report.issue_count != 0 or report.checkConstraintsIncomplete();
     try writer.print(
         \\Zova doctor: {s}
         \\status: {s}
@@ -596,6 +610,7 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
         report.severity_counts.errors,
         report.issues_truncated,
     });
+    try writeCheckConstraintCountsText(writer, report);
     try writeCommitProtocolText(writer, report);
     try writeWarningsText(writer, report);
 
@@ -643,7 +658,7 @@ fn writeMissingBoundStoreActions(writer: *std.Io.Writer, source_path: []const u8
 }
 
 fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: DatabaseSummary, report: DiagnosticReport) !void {
-    const has_issues = report.issue_count != 0;
+    const has_issues = report.issue_count != 0 or report.checkConstraintsIncomplete();
     try writer.writeAll("{\n");
     try writer.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
     try writer.print("  \"status\": \"{s}\",\n", .{if (has_issues) "needs_attention" else "ok"});
@@ -725,6 +740,7 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     try writeDiagnosticIssuesJson(writer, report.issues);
     try writer.writeAll(",\n  \"suggested_actions\": ");
     try writeSuggestedActionsJsonForIssues(writer, source_path, has_issues, report.issue_counts);
+    try writeCheckConstraintCountsJson(writer, report);
     try writeCommitProtocolJson(writer, report);
     try writeWarningsJson(writer, report);
     try writer.writeAll("\n}\n");
@@ -733,21 +749,27 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
 /// Advisory warnings of a check or doctor report; they do not change its
 /// status or exit code.
 fn writeWarningsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
-    if (!report.wal_bound_set) return;
-    try writer.print("warnings:\n  kind=wal_bound_set severity=warning detail={s}\n", .{wal_bound_set_detail});
-    inline for (.{ "object", "vector", "graph" }) |kind| {
-        if (@field(report.epoch_mismatch_warnings, kind)) {
-            try writer.print("  kind=" ++ kind ++ "_epoch_mismatch severity=warning detail={s}\n", .{wal_epoch_mismatch_detail});
+    if (!report.wal_bound_set and report.check_constraint_warnings.len == 0) return;
+    try writer.writeAll("warnings:\n");
+    if (report.wal_bound_set) {
+        try writer.print("  kind=wal_bound_set severity=warning detail={s}\n", .{wal_bound_set_detail});
+        inline for (.{ "object", "vector", "graph" }) |kind| {
+            if (@field(report.epoch_mismatch_warnings, kind)) {
+                try writer.print("  kind=" ++ kind ++ "_epoch_mismatch severity=warning detail={s}\n", .{wal_epoch_mismatch_detail});
+            }
         }
     }
+    try writeCheckConstraintWarningLines(writer, report);
 }
 
 fn writeWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
     try writer.writeAll(",\n  \"warnings\": [");
+    var first = true;
     if (report.wal_bound_set) {
         try writer.writeAll("{\"kind\": \"wal_bound_set\", \"severity\": \"warning\", \"detail\": ");
         try writeJsonString(writer, wal_bound_set_detail);
         try writer.writeByte('}');
+        first = false;
         inline for (.{ "object", "vector", "graph" }) |kind| {
             if (@field(report.epoch_mismatch_warnings, kind)) {
                 try writer.writeAll(", {\"kind\": \"" ++ kind ++ "_epoch_mismatch\", \"severity\": \"warning\", \"detail\": ");
@@ -756,7 +778,51 @@ fn writeWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
             }
         }
     }
+    for (report.check_constraint_warnings) |warning| {
+        if (!first) try writer.writeAll(", ");
+        first = false;
+        try writer.writeAll("{\"kind\": \"check_constraint_not_verified\", \"severity\": \"warning\", \"detail\": ");
+        try writeJsonString(writer, warning.detail);
+        if (warning.store) |store| {
+            try writer.writeAll(", \"store\": ");
+            try writeJsonString(writer, store);
+        }
+        try writer.writeByte('}');
+    }
     try writer.writeByte(']');
+}
+
+fn writeCheckConstraintWarningLines(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    for (report.check_constraint_warnings) |warning| {
+        try writer.print("  kind=check_constraint_not_verified severity=warning detail={s}", .{warning.detail});
+        if (warning.store) |store| try writer.print(" store={s}", .{store});
+        try writer.writeByte('\n');
+    }
+}
+
+/// The not-verified CHECK constraints of a failed or incomplete deep check,
+/// which has no other warnings section.
+fn writeCheckConstraintWarningsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    if (report.check_constraint_warnings.len == 0) return;
+    try writer.writeAll("warnings:\n");
+    try writeCheckConstraintWarningLines(writer, report);
+}
+
+fn writeCheckConstraintWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    var only_constraints = report;
+    only_constraints.wal_bound_set = false;
+    try writeWarningsJson(writer, only_constraints);
+}
+
+/// How many CHECK constraints a deep check or doctor verified (#526).
+fn writeCheckConstraintCountsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    const counts = report.check_constraints orelse return;
+    try writer.print("check_constraints: {d} verified, {d} not verified\n", .{ counts.verified, counts.not_verified });
+}
+
+fn writeCheckConstraintCountsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
+    const counts = report.check_constraints orelse return;
+    try writer.print(",\n  \"check_constraints\": {{\"verified\": {d}, \"not_verified\": {d}}}", .{ counts.verified, counts.not_verified });
 }
 
 /// The CWAL state of a check or doctor report, on a set in CWAL mode.
