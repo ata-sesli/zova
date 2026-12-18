@@ -276,3 +276,76 @@ test "a CWAL flag still only in the WAL is refused without a checkpoint" {
     try std.testing.expectEqualSlices(u8, main_before, main_after);
     try std.testing.expectEqualSlices(u8, wal_before, wal_after);
 }
+
+/// Whether another process sees a lock of this process on SQLite's shared
+/// byte range of `path` (its SHARED lock: 510 bytes from 2 past the pending
+/// byte at 1 GiB). A forked child asks with F_GETLK, which reports only
+/// other processes' locks. POSIX locks: the CWAL platforms only.
+const lock_probe = if (cwal_available) struct {
+    const sys = @import("cwal_sys");
+    var probe_path: [:0]const u8 = undefined;
+
+    fn seen() u8 {
+        const fd = std.c.open(probe_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+        if (fd < 0) return 2;
+        var fl = std.mem.zeroes(sys.struct_flock);
+        fl.l_type = @intCast(sys.F_WRLCK);
+        fl.l_whence = sys.SEEK_SET;
+        fl.l_start = 0x40000000 + 2;
+        fl.l_len = 510;
+        if (sys.fcntl(fd, sys.F_GETLK, &fl) != 0) return 2;
+        return @intFromBool(fl.l_type != sys.F_UNLCK);
+    }
+
+    fn held(path: [:0]const u8) !bool {
+        probe_path = path;
+        const pid = std.c.fork();
+        if (pid == 0) std.c._exit(seen());
+        if (pid < 0) return error.ForkFailed;
+        var status: c_int = 0;
+        if (std.c.waitpid(pid, &status, 0) != pid) return error.WaitFailed;
+        return switch ((status >> 8) & 0xff) {
+            0 => false,
+            1 => true,
+            else => error.ChildFailed,
+        };
+    }
+} else struct {};
+
+// #528: every open reads the main file's raw header (`rawFlagSet`; a CWAL
+// set's members also `fileIsWal`). A POSIX lock belongs to the process and
+// the file, so a read with a descriptor of its own drops, at its close, the
+// SHARED lock that another handle of this process holds as a WAL
+// connection: another process could then take the file EXCLUSIVE and, as
+// SQLite's last connection, checkpoint and delete the WAL that handle uses.
+// Control: a raw open and close does drop it.
+test "a second open in this process keeps the first handle's database-file lock (#528)" {
+    if (!cwal_available) return error.SkipZigTest;
+    for ([_]Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "locks.zova");
+        {
+            var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
+            defer db.deinit();
+            try db.exec("create table t(x); insert into t values (1)");
+        }
+        var first = try Database.open(path);
+        defer first.deinit();
+        {
+            var stmt = try first.sqlite_db.prepare("select count(*) from t");
+            defer stmt.deinit();
+            _ = try stmt.step();
+        }
+        try std.testing.expect(try lock_probe.held(path));
+        var second = try Database.open(path);
+        defer second.deinit();
+        try std.testing.expect(try lock_probe.held(path));
+
+        const fd = std.c.open(path.ptr, .{ .CLOEXEC = true });
+        try std.testing.expect(fd >= 0);
+        _ = std.c.close(fd);
+        try std.testing.expect(!try lock_probe.held(path));
+    }
+}

@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("cwal_sys");
+const c = @import("sqlite_c");
 const cwal = @import("cwal.zig");
 
 pub const Error = error{ Io, ProtocolViolation };
@@ -59,19 +60,108 @@ pub const State = struct {
 /// Whether the database file at `path` is protected. False for a missing
 /// file or one shorter than its header bytes 18/19.
 pub fn isProtected(path: []const u8) Error!bool {
-    var buf: [max_path]u8 = undefined;
-    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.Io;
-    const fd = libc.open(z.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) {
-        if (std.c._errno().* == sys.ENOENT) return false;
-        return error.Io;
-    }
-    defer _ = sys.close(fd);
     var bytes: [version_len]u8 = undefined;
-    const n = libc.pread(fd, &bytes, bytes.len, version_offset);
+    return switch (try readDatabaseFile(path, &bytes, version_offset)) {
+        .missing, .short => false,
+        .full => versionsProtected(&bytes),
+    };
+}
+
+/// A database file opened through SQLite's own "unix" VFS, for byte access
+/// to a file that SQLite connections of this process may hold locks on
+/// (#528). A POSIX record lock belongs to the process and the file, so
+/// closing any descriptor of the file drops every lock the process holds on
+/// it, including those of its SQLite connections (the EXCLUSIVE lock that
+/// keeps outside connections out of recovery, the SHARED lock of every WAL
+/// connection). SQLite's unix VFS counts the locks per file across its
+/// connections and keeps a descriptor open while the file has any
+/// (`unixClose`), so a file opened and closed here drops none. Opened as a
+/// main database file: SQLite gives other file types no lock accounting.
+const DbFile = struct {
+    /// The VFS's file structure, then the name it keeps a pointer to.
+    mem: []u8,
+
+    fn open(path: []const u8, writable: bool) Error!?DbFile {
+        const vfs = c.sqlite3_vfs_find("unix") orelse return error.Io;
+        const size: usize = @intCast(vfs.*.szOsFile);
+        const name_at = std.mem.alignForward(usize, size, 8);
+        const mem = std.heap.c_allocator.alloc(u8, name_at + path.len + 2) catch return error.Io;
+        @memset(mem[0..name_at], 0);
+        // unixOpen expects a name with a second terminating zero (the URI
+        // parameter list, empty here).
+        @memcpy(mem[name_at..][0..path.len], path);
+        mem[name_at + path.len] = 0;
+        mem[name_at + path.len + 1] = 0;
+        const self: DbFile = .{ .mem = mem };
+        const name: [*:0]const u8 = @ptrCast(mem[name_at..].ptr);
+        const flags = c.SQLITE_OPEN_MAIN_DB | if (writable) c.SQLITE_OPEN_READWRITE else c.SQLITE_OPEN_READONLY;
+        var out_flags: c_int = 0;
+        if (vfs.*.xOpen.?(vfs, name, self.file(), flags, &out_flags) != c.SQLITE_OK) {
+            // A failed xOpen may leave methods that still need xClose.
+            if (self.file().pMethods != null) _ = self.file().pMethods.*.xClose.?(self.file());
+            std.heap.c_allocator.free(mem);
+            if (!exists(name)) return null;
+            return error.Io;
+        }
+        // unixOpen falls back to read-only when it cannot open for writing.
+        if (writable and out_flags & c.SQLITE_OPEN_READONLY != 0) {
+            self.close();
+            return error.Io;
+        }
+        return self;
+    }
+
+    fn file(self: DbFile) *c.sqlite3_file {
+        return @ptrCast(@alignCast(self.mem.ptr));
+    }
+
+    fn close(self: DbFile) void {
+        _ = self.file().pMethods.*.xClose.?(self.file());
+        std.heap.c_allocator.free(self.mem);
+    }
+
+    fn read(self: DbFile, buf: []u8, offset: i64) Error!Read {
+        return switch (self.file().pMethods.*.xRead.?(self.file(), buf.ptr, @intCast(buf.len), offset)) {
+            c.SQLITE_OK => .full,
+            c.SQLITE_IOERR_SHORT_READ => .short,
+            else => error.Io,
+        };
+    }
+
+    fn write(self: DbFile, bytes: []const u8, offset: i64) Error!void {
+        if (self.file().pMethods.*.xWrite.?(self.file(), bytes.ptr, @intCast(bytes.len), offset) != c.SQLITE_OK) return error.Io;
+    }
+
+    /// fsync, F_FULLFSYNC on Darwin (`syncDurably`'s choice).
+    fn sync(self: DbFile) Error!void {
+        if (self.file().pMethods.*.xSync.?(self.file(), c.SQLITE_SYNC_FULL) != c.SQLITE_OK) return error.Io;
+    }
+};
+
+/// What `readDatabaseFile` found.
+pub const Read = enum { missing, short, full };
+
+/// Read `buf.len` bytes of the database file at `path` at `offset`, through
+/// `DbFile`, so the read drops none of this process's locks on the file.
+/// `short` when the file ends before.
+pub fn readDatabaseFile(path: []const u8, buf: []u8, offset: i64) Error!Read {
+    // Test mutation: a descriptor of its own, as before #528, whose close
+    // drops the process's locks on the file.
+    if (cwal.hooks and cwal.fault.mutated("raw-db-file")) return rawRead(path, buf, offset);
+    const f = try DbFile.open(path, false) orelse return .missing;
+    defer f.close();
+    return f.read(buf, offset);
+}
+
+fn rawRead(path: []const u8, buf: []u8, offset: i64) Error!Read {
+    var name: [max_path]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&name, "{s}", .{path}, 0) catch return error.Io;
+    const fd = libc.open(z.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    if (fd < 0) return if (std.c._errno().* == sys.ENOENT) .missing else error.Io;
+    defer _ = sys.close(fd);
+    const n = libc.pread(fd, buf.ptr, buf.len, @intCast(offset));
     if (n < 0) return error.Io;
-    if (n != bytes.len) return false;
-    return versionsProtected(&bytes);
+    return if (n == buf.len) .full else .short;
 }
 
 /// Whether a file exists at `path`. Through `sys`, not `std.c`: generated C
@@ -178,12 +268,12 @@ fn requireNoFrames(state: State) Error!void {
 }
 
 /// Overwrite bytes 18/19 of `path`'s database file with `value`, synced.
+/// Through `DbFile`: the handle that runs the transition has the file open.
 fn writeVersions(path: []const u8, value: u8) Error!void {
     var buf: [max_path]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.Io;
-    const fd = libc.open(z.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
+    const f = try DbFile.open(path, true) orelse return error.Io;
+    defer f.close();
     const bytes = [version_len]u8{ value, value };
     // Test builds: a fault event and an injectable failure at the write and
     // at the sync; the power-loss model holds the write until the sync.
@@ -195,7 +285,7 @@ fn writeVersions(path: []const u8, value: u8) Error!void {
         }
         held = cwal.raw_file.held(z, version_offset, &bytes);
     }
-    if (!held and libc.pwrite(fd, &bytes, bytes.len, version_offset) != bytes.len) return error.Io;
+    if (!held) try f.write(&bytes, version_offset);
     if (cwal.hooks) {
         if (cwal.raw_file.failStep("raw-file-sync")) {
             cwal.raw_file.syncFailed(z);
@@ -203,7 +293,7 @@ fn writeVersions(path: []const u8, value: u8) Error!void {
         }
         cwal.raw_file.syncing(z);
     }
-    if (syncDurably(fd) != 0) return error.Io;
+    try f.sync();
     if (cwal.hooks) cwal.raw_file.synced(z);
 }
 

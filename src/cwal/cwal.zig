@@ -1445,7 +1445,9 @@ fn protectedWalOf(name: [*c]const u8) ?[]const u8 {
 
 /// The WAL path of the member database file `path` in its current layout:
 /// the protected layout if a file open in this process says so, else as its
-/// raw header says (recovery runs before SQLite opens the member).
+/// raw header says (recovery runs before SQLite opens the member). The
+/// header read keeps this process's locks on the file (#528: recovery's
+/// EXCLUSIVE lock that keeps outside checkpoints out until it truncates).
 fn memberWalPath(buf: []u8, path: []const u8) Error![:0]u8 {
     const protected = openProtected(path) or (protect.isProtected(path) catch return error.Io);
     return protect.walPath(buf, path, protected) catch error.Io;
@@ -2673,7 +2675,8 @@ fn databaseFile(handle: ?*c.sqlite3, schema: [*:0]const u8) Error!?*c.sqlite3_fi
 /// Read `buf.len` bytes of the database file at `at`; false if the file
 /// ends before. A read that fails is an error, not a difference: the caller
 /// has not seen whether the page was copied (#416). With `db` it reads
-/// through that file, as `pageCheckpointed` explains.
+/// through that file, as `pageCheckpointed` explains; without, through
+/// `protect.readDatabaseFile`, whose close drops no lock either (#528).
 fn readDatabase(db: ?*c.sqlite3_file, path: [:0]const u8, buf: []u8, at: i64) Error!bool {
     if (fault.shouldFail("compare-read")) return if (fault.mutated("read-error-differs")) false else error.Io;
     if (db) |file| return switch (file.pMethods.*.xRead.?(file, buf.ptr, @intCast(buf.len), at)) {
@@ -2681,12 +2684,11 @@ fn readDatabase(db: ?*c.sqlite3_file, path: [:0]const u8, buf: []u8, at: i64) Er
         c.SQLITE_IOERR_SHORT_READ => false,
         else => error.Io,
     };
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
-    const got = libc.pread(fd, buf.ptr, buf.len, at);
-    if (got < 0) return error.Io;
-    return got == buf.len;
+    return switch (try protect.readDatabaseFile(path, buf, at)) {
+        .missing => error.Io,
+        .short => false,
+        .full => true,
+    };
 }
 
 /// The smallest part of a page write that a killed process leaves: the
