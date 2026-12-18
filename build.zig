@@ -1038,7 +1038,7 @@ pub fn build(b: *std.Build) void {
             module.addImport("cwal_sys", cwal.sys);
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = b.addTest(.{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
-            cwal_test_step.dependOn(&b.addRunArtifact(cwal_tests).step);
+            cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
         // compiled in, so a forked handle can be killed at a membership step
@@ -1061,7 +1061,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"database_cwal_membership_tests"},
         });
         const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
-        membership_step.dependOn(&b.addRunArtifact(membership_tests).step);
+        membership_step.dependOn(&addHookedRun(b, membership_tests).step);
         if (crash_suites) cwal_test_step.dependOn(membership_step);
 
         // Replication process kills (#363, #359): the same hooked sources,
@@ -1083,7 +1083,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"replication_crash_tests"},
         });
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
-        repl_crash_step.dependOn(&b.addRunArtifact(repl_crash_tests).step);
+        repl_crash_step.dependOn(&addHookedRun(b, repl_crash_tests).step);
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
         // The same tests in two halves, which CI runs in two jobs.
         for (0..2) |part| {
@@ -1093,7 +1093,7 @@ pub fn build(b: *std.Build) void {
                 .filters = replicationCrashPart(b, part),
             });
             const part_step = b.step(b.fmt("test-replication-crash-{d}", .{part + 1}), b.fmt("Run half {d} of 2 of test-replication-crash", .{part + 1}));
-            part_step.dependOn(&b.addRunArtifact(part_tests).step);
+            part_step.dependOn(&addHookedRun(b, part_tests).step);
         }
 
         // Prepared transactions on a replication-enabled set (#416), with
@@ -1116,7 +1116,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests" },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with test hooks");
-        replicated_prepare_step.dependOn(&b.addRunArtifact(replicated_prepare_tests).step);
+        replicated_prepare_step.dependOn(&addHookedRun(b, replicated_prepare_tests).step);
         replication_test_step.dependOn(replicated_prepare_step);
 
         // Online index process kills (#417): the same hooked sources, so a
@@ -1137,7 +1137,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"online_index_crash_tests"},
         });
         const oi_crash_step = b.step("test-online-index-crash", "Run online index build process-kill tests (#417) with test hooks");
-        oi_crash_step.dependOn(&b.addRunArtifact(oi_crash_tests).step);
+        oi_crash_step.dependOn(&addHookedRun(b, oi_crash_tests).step);
         if (crash_suites) online_index_test_step.dependOn(oi_crash_step);
 
         // The process driver of prototypes/cwal/torture.py's membership
@@ -1450,6 +1450,16 @@ fn addEmbeddedSqlite(module: *std.Build.Module, b: *std.Build, sqlite_c_flags: [
 
 fn packageVersion(_: *std.Build) []const u8 {
     return @import("src/version.zig").package_version;
+}
+
+/// The run of a test built with CWAL's test hooks. With CWAL_COVER_DIR set
+/// when the build is configured (scripts/crash-tag-coverage.py), it runs
+/// even when an earlier run passed, so that every hooked test leaves its
+/// coverage records (Gate S S1, #370).
+fn addHookedRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tests);
+    if (b.graph.environ_map.get("CWAL_COVER_DIR") != null) run.has_side_effects = true;
+    return run;
 }
 
 /// The filters of half `part` (0 or 1) of test-replication-crash: every
