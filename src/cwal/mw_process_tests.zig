@@ -1896,6 +1896,48 @@ fn healAcrossRecovery(s: *Scenario) !void {
     expectView(s, q, "after its transaction", &after);
 }
 
+/// H8 (#554): r takes its cut while t1's window is open, then t1's writer
+/// dies between m1's two header copies before r opens its snapshots. m1's
+/// header is past the cut, so the open takes SQLite's checkpoint lock, and
+/// SQLite's wal-index recovery inside that open needs the same byte
+/// exclusively: it cannot run there. The read must not wait out SQLite's
+/// retries (about 10 s, then SQLITE_PROTOCOL) for it, nor its own busy
+/// handler's (r's busy timeout, 1 s): the open ends at once and the
+/// rebuild runs outside it. Mutation open-rebuilds-inside keeps the
+/// rebuild inside the open.
+fn tornAtOpen(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 1000, .env = &.{.{ "CWAL_PAUSE", "snap" }} });
+    const a = try s.proc("a", .{ .env = &.{ .{ "CWAL_PAUSE", "write-m1" }, .{ "CWAL_KILL", "hdr-m1" } } });
+    _ = d.begin(20, 0, 2, 'd');
+    _ = d.put(1, 0);
+    s.note("t20 commit: {?s}", .{d.commit(15_000)});
+    const before = View.of(d.read());
+    _ = a.begin(1, 0, 3, 'd');
+    _ = a.put(0, 0);
+    _ = a.put(1, 0);
+    a.commitAsync();
+    if (!a.reached("write-m1")) s.violation("HARNESS t1 did not reach write-m1", .{});
+    r.beginAsync(50, 0, 0, null);
+    if (!r.reached("snap")) s.violation("HARNESS r did not reach snap", .{});
+    a.go("write-m1");
+    s.note("t1 commit: {?s}", .{a.commitDone(3000)});
+    a.kill();
+    var h: [96]u8 = undefined;
+    try shmHeader(s, 1, &h);
+    if (std.mem.eql(u8, h[0..48], h[48..96])) s.violation("HARNESS m1's header is not torn", .{});
+    const t0 = now();
+    r.go("snap");
+    const res = r.beginDone(15_000);
+    const ms = (now() - t0) / std.time.ns_per_ms;
+    s.note("r begin after {d} ms: {?s}", .{ ms, res });
+    if (!isOk(res)) s.violation("TORN r begin: {?s}", .{res});
+    if (ms > 500) s.violation("TORN r's snapshot open waited {d} ms for the wal-index", .{ms});
+    r.abort();
+    expectView(s, r, "after its begin", &before);
+    expectView(s, d, "after the reader", &before);
+}
+
 /// H7: recovery waits for a connection outside the protocol that reads the
 /// dead commit. It must not hold SQLite's checkpoint lock meanwhile: a read
 /// of the set needs it, and succeeds.
@@ -3961,6 +4003,10 @@ test "mw H4 reads across fence recovery after a healed rebuild (#416)" {
 
 test "mw H7 reads while fence recovery waits for an outside reader (#416)" {
     try directed("H7 waiting recovery", 3, readDuringWait, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-ckpt-held" }});
+}
+
+test "mw H8 a snapshot open finds a header torn after its cut (#554)" {
+    try directed("H8 torn at open", 3, tornAtOpen, &.{.declared}, &.{.{ .mode = .declared, .mutate = "open-rebuilds-inside" }});
 }
 
 test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
