@@ -219,7 +219,7 @@ fn writeBoundStoreOpenFailureCheck(
     path: [:0]const u8,
     open_err: anyerror,
 ) !?u8 {
-    var db = openManagementDatabase(ctx, path) catch return null;
+    var db = openManagementDatabase(ctx, path, .{}) catch return null;
     defer db.deinit();
 
     var has_bound_store = false;
@@ -269,7 +269,7 @@ fn writeBoundStoreOpenFailureDoctor(
     path: [:0]const u8,
     open_err: anyerror,
 ) !?u8 {
-    var db = openManagementDatabase(ctx, path) catch return null;
+    var db = openManagementDatabase(ctx, path, .{}) catch return null;
     defer db.deinit();
 
     var has_bound_store = false;

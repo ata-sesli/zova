@@ -17,6 +17,7 @@ const openDatabase = @import("common.zig").openDatabase;
 const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const operationalErrorFormat = @import("render.zig").operationalErrorFormat;
+const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeJsonString = @import("render.zig").writeJsonString;
 
@@ -83,7 +84,10 @@ pub fn indexCommand(
     // before its first step.
     const signals: ?StopSignals = if (parsed.action == .status) null else StopSignals.install();
     defer if (signals) |s| s.uninstall();
-    var db = (if (parsed.action == .status) openInspectionDatabase(ctx, path) else openDatabase(ctx, path)) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
+    var db = (if (parsed.action == .status) openInspectionDatabase(ctx, path) else openDatabase(ctx, path)) catch |err| {
+        if (parsed.action == .status) return openErrorFormat(stderr, command, parsed.format, err);
+        return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, openErrorFormat);
+    };
     defer db.deinit();
 
     if (parsed.action == .status) return statusCommand(allocator, &db, parsed, stdout, stderr);
@@ -98,7 +102,7 @@ pub fn indexCommand(
         .status => unreachable,
     } catch |err| {
         if (early) |v| return refusedError(stderr, command, parsed.format, v);
-        return operationalErrorFormat(stderr, command, parsed.format, err);
+        return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
     };
     // `IF NOT EXISTS` with the index present: nothing to build.
     const build = opened orelse {
@@ -111,7 +115,7 @@ pub fn indexCommand(
         if (err == error.Constraint) {
             if (build.violation()) |v| return refusedError(stderr, command, parsed.format, v);
         }
-        return operationalErrorFormat(stderr, command, parsed.format, err);
+        return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
     };
     if (!done) {
         const code = try operationalErrorFormat(stderr, command, parsed.format, error.Interrupted);

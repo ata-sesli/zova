@@ -169,6 +169,41 @@ pub fn operationalErrorFormat(stderr: *std.Io.Writer, command: []const u8, forma
     return exit_code;
 }
 
+/// A read-write command that got `Busy` (#299). Under the multi-writer
+/// commit protocol a running writer alone does not block one: another handle
+/// writes to what the command needs, or holds every writer slot.
+pub fn writerBusyFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, path: []const u8) !u8 {
+    const message = "is busy: another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command";
+    switch (format) {
+        .text => try stderr.print("zova: {s} " ++ message ++ "\n", .{path}),
+        .json => {
+            try stderr.writeAll("{\n");
+            try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+            try stderr.writeAll("  \"status\": \"error\",\n");
+            try stderr.writeAll("  \"command\": ");
+            try writeJsonString(stderr, command);
+            try stderr.writeAll(",\n  \"kind\": \"busy\",\n  \"error\": \"busy\",\n  \"message\": ");
+            try writeJsonStringFormat(stderr, "zova: {s} " ++ message, .{path});
+            try stderr.writeAll("\n}\n");
+        },
+    }
+    return ExitCode.open;
+}
+
+/// The error of a read-write command on `path`: `Busy` gets the writer
+/// message, anything else `fallback`'s report.
+pub fn readWriteErrorFormat(
+    stderr: *std.Io.Writer,
+    command: []const u8,
+    format: OutputFormat,
+    path: []const u8,
+    err: anyerror,
+    comptime fallback: fn (*std.Io.Writer, []const u8, OutputFormat, anyerror) anyerror!u8,
+) !u8 {
+    if (err == error.Busy) return writerBusyFormat(stderr, command, format, path);
+    return fallback(stderr, command, format, err);
+}
+
 pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     if (isExtensionHealthError(err)) {
         switch (format) {
