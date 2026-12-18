@@ -23,6 +23,7 @@ const parseFormatCommandArgs = @import("parse.zig").parseFormatCommandArgs;
 const parseMigrateCommandArgs = @import("parse.zig").parseMigrateCommandArgs;
 const parseOperationalCommandArgs = @import("parse.zig").parseOperationalCommandArgs;
 const parseReclaimCommandArgs = @import("parse.zig").parseReclaimCommandArgs;
+const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const reclaimUsageMessage = @import("parse.zig").reclaimUsageMessage;
 const progress_output = @import("progress.zig");
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
@@ -542,13 +543,15 @@ pub fn compactCommand(
     const destination = try allocator.dupeSentinel(u8, parsed.destination_path, 0);
     defer allocator.free(destination);
 
-    var db = openDatabase(ctx, source) catch |err| return openErrorFormat(stderr, "compact", parsed.format, err);
+    // The source opens read-write: `compactTo` needs a writer handle for
+    // `VACUUM INTO` and the vacuum gate (#299).
+    var db = openDatabase(ctx, source) catch |err| return readWriteErrorFormat(stderr, "compact", parsed.format, parsed.source_path, err, openErrorFormat);
     defer db.deinit();
 
     var reporter = progress_output.Reporter.init(stderr, "compact", progress_output.mode(parsed.format, parsed.progress, ctx.stderr_terminal));
     db.compactTo(destination, .{ .verify = parsed.verify, .progress = reporter.callback() }) catch |err| {
         reporter.finish();
-        return operationalErrorFormat(stderr, "compact", parsed.format, err);
+        return readWriteErrorFormat(stderr, "compact", parsed.format, parsed.source_path, err, operationalErrorFormat);
     };
     reporter.finish();
     try writeOperationalSuccess(stdout, "compact", parsed, parsed.source_path, parsed.destination_path);
@@ -570,10 +573,10 @@ pub fn reclaimCommand(
     const path = try allocator.dupeSentinel(u8, parsed.path, 0);
     defer allocator.free(path);
 
-    var db = openDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "reclaim", parsed.format, err);
+    var db = openDatabase(ctx, path) catch |err| return readWriteErrorFormat(stderr, "reclaim", parsed.format, parsed.path, err, openErrorFormat);
     defer db.deinit();
 
-    const result = db.reclaimSpace(.{ .max_pages = parsed.max_pages }) catch |err| return operationalErrorFormat(stderr, "reclaim", parsed.format, err);
+    const result = db.reclaimSpace(.{ .max_pages = parsed.max_pages }) catch |err| return readWriteErrorFormat(stderr, "reclaim", parsed.format, parsed.path, err, operationalErrorFormat);
     try writeReclaimSuccess(stdout, parsed.format, parsed.path, result.members());
     return ExitCode.ok;
 }

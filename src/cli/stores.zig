@@ -17,6 +17,7 @@ const openErrorFormat = @import("render.zig").openErrorFormat;
 const openManagementDatabase = @import("common.zig").openManagementDatabase;
 const parseObjectStoreCommandArgs = @import("parse.zig").parseObjectStoreCommandArgs;
 const parseSplitCommandArgs = @import("parse.zig").parseSplitCommandArgs;
+const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const splitUsageMessage = @import("parse.zig").splitUsageMessage;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const vectorStoreUsageMessage = @import("parse.zig").vectorStoreUsageMessage;
@@ -41,30 +42,30 @@ pub fn splitCommand(
     const store_z = try allocator.dupeSentinel(u8, parsed.store_path, 0);
     defer allocator.free(store_z);
 
-    var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, "split", parsed.format, err);
+    var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, openErrorFormat);
     defer db.deinit();
 
     switch (parsed.role) {
         .objects => {
-            const result = db.splitObjectStore(store_z) catch |err| return splitErrorFormat(stderr, parsed.format, err);
+            const result = db.splitObjectStore(store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
             try writeSplitObjectSuccess(stdout, parsed, result);
         },
         .vectors => {
-            const result = db.splitVectorStore(store_z) catch |err| return splitErrorFormat(stderr, parsed.format, err);
+            const result = db.splitVectorStore(store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
             try writeSplitVectorSuccess(stdout, parsed, result);
         },
         .graphs => {
-            const result = db.splitGraphStore(store_z) catch |err| return splitErrorFormat(stderr, parsed.format, err);
+            const result = db.splitGraphStore(store_z) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, splitErrorFormat);
             try writeSplitGraphSuccess(stdout, parsed, result);
         },
     }
     return ExitCode.ok;
 }
 
-fn splitErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, err: anyerror) !u8 {
+fn splitErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     switch (format) {
-        .text => try stderr.print("split: failed: {s}\n", .{@errorName(err)}),
-        .json => try writeJsonErrorWithKind(stderr, "split", "operation failed", @errorName(err)),
+        .text => try stderr.print("{s}: failed: {s}\n", .{ command, @errorName(err) }),
+        .json => try writeJsonErrorWithKind(stderr, command, "operation failed", @errorName(err)),
     }
     return ExitCode.open;
 }
@@ -100,12 +101,12 @@ pub fn objectStoreCommand(
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
 
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
 
             db.bindObjectStore(store_z) catch |err| {
                 if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .object)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .objects, main_path, store_path);
-                return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
+                return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             };
             var info = (try db.boundObjectStore(allocator)).?;
             defer info.deinit(allocator);
@@ -117,7 +118,7 @@ pub fn objectStoreCommand(
             const main_z = try allocator.dupeSentinel(u8, main_path, 0);
             defer allocator.free(main_z);
 
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
 
             var maybe_info = try db.boundObjectStore(allocator);
@@ -134,10 +135,10 @@ pub fn objectStoreCommand(
             const main_z = try allocator.dupeSentinel(u8, main_path, 0);
             defer allocator.free(main_z);
 
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
 
-            db.unbindObjectStore() catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
+            db.unbindObjectStore() catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
             return ExitCode.ok;
         },
@@ -175,12 +176,12 @@ pub fn vectorStoreCommand(
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
 
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
 
             db.bindVectorStore(store_z) catch |err| {
                 if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .vector)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .vectors, main_path, store_path);
-                return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
+                return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             };
             var info = (try db.boundVectorStore(allocator)).?;
             defer info.deinit(allocator);
@@ -192,7 +193,7 @@ pub fn vectorStoreCommand(
             const main_z = try allocator.dupeSentinel(u8, main_path, 0);
             defer allocator.free(main_z);
 
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
 
             var maybe_info = try db.boundVectorStore(allocator);
@@ -209,10 +210,10 @@ pub fn vectorStoreCommand(
             const main_z = try allocator.dupeSentinel(u8, main_path, 0);
             defer allocator.free(main_z);
 
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
 
-            db.unbindVectorStore() catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
+            db.unbindVectorStore() catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
             return ExitCode.ok;
         },
@@ -248,11 +249,11 @@ pub fn graphStoreCommand(
             defer allocator.free(main_z);
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
             db.bindGraphStore(store_z) catch |err| {
                 if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, .graph)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, .graphs, main_path, store_path);
-                return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
+                return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             };
             var info = (try db.boundGraphStore(allocator)).?;
             defer info.deinit(allocator);
@@ -263,7 +264,7 @@ pub fn graphStoreCommand(
             const main_path = parsed.main_path.?;
             const main_z = try allocator.dupeSentinel(u8, main_path, 0);
             defer allocator.free(main_z);
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
             var maybe_info = try db.boundGraphStore(allocator);
             if (maybe_info) |*info| {
@@ -278,9 +279,9 @@ pub fn graphStoreCommand(
             const main_path = parsed.main_path.?;
             const main_z = try allocator.dupeSentinel(u8, main_path, 0);
             defer allocator.free(main_z);
-            var db = openManagementDatabase(ctx, main_z) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
-            db.unbindGraphStore() catch |err| return objectStoreErrorFormat(stderr, command_name, parsed.format, err);
+            db.unbindGraphStore() catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false);
             return ExitCode.ok;
         },

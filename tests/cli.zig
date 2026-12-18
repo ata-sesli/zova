@@ -2837,8 +2837,13 @@ test "cli deep check includes bound graph store quick check" {
     var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
     defer check.deinit();
     try std.testing.expectEqual(@as(u8, 4), check.code);
-    try expectContains(check.stderr, "sqlite quick_check failed");
-    try expectContains(check.stderr, "CheckFailed");
+    // `check` opens read-only (#299), and SQLite loads no CHECK constraint
+    // into a read-only connection's schema, so the store's quick_check
+    // passes and the deep check's own graph checks report the row.
+    var check_json = try parseJson(check.stderr);
+    defer check_json.deinit();
+    try expectJsonString(check_json.value.object, "error", "corruption detected");
+    try expectJsonInt(check_json.value.object, "issue_count", 1);
 }
 
 test "cli graph inspection reads the active bound graph store" {
@@ -3157,6 +3162,277 @@ test "cli replication enables and disables replication on a CWAL set" {
     try std.testing.expectEqual(@as(u8, 0), check.code);
 }
 
+/// A database for the #299 tests: a table, a graph, a vector and, with
+/// `object`, an object in main. The vectors are in a bound store when
+/// `store_path` is set. Under CWAL unless `protocol` is plain WAL.
+fn createBesideWriterFixture(main_path: [:0]const u8, store_path: ?[:0]const u8, protocol: zova.Database.CommitProtocol, object: bool) !void {
+    if (store_path) |path| try zova.createVectorStore(path);
+    var db = try createPlain(main_path);
+    defer db.deinit();
+    if (store_path) |path| try db.bindVectorStore(path);
+    try db.exec("create table t(x); insert into t values (1)");
+    try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
+    try db.putVector("docs", "a", .{ .f32 = &.{ 1, 2 } });
+    try db.createGraph("g");
+    try db.putGraphNode(.{ .graph_name = "g", .node_id = "n1", .kind = "k" });
+    if (object) _ = try db.putObject("beside a writer");
+    if (protocol == .cwal) db.setCommitProtocol(.cwal) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
+}
+
+/// An application handle with a write transaction in progress on `path`:
+/// a row of `t` and a vector, neither committed.
+fn beginBlockingWrite(path: [:0]const u8) !zova.Database {
+    var writer = try zova.Database.open(path);
+    errdefer writer.deinit();
+    try writer.begin();
+    try writer.exec("insert into t values (2)");
+    try writer.putVector("docs", "b", .{ .f32 = &.{ 3, 4 } });
+    return writer;
+}
+
+/// `text` and `json` (the same command with `--json`) both report the busy
+/// message for `path` (#299).
+fn expectWriterBusy(text: []const []const u8, json: []const []const u8, path: []const u8) !void {
+    var expected_buffer: [std.fs.max_path_bytes + 160]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buffer, "zova: {s} is busy: another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command", .{path});
+    var text_result = try runCli(text);
+    defer text_result.deinit();
+    try expectCliCode(&text_result, 3);
+    try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, text_result.stderr, "\n"));
+    var json_result = try runCli(json);
+    defer json_result.deinit();
+    try expectCliCode(&json_result, 3);
+    var parsed = try parseJson(json_result.stderr);
+    defer parsed.deinit();
+    try expectJsonString(parsed.value.object, "status", "error");
+    try expectJsonString(parsed.value.object, "error", "busy");
+    try expectJsonString(parsed.value.object, "message", expected);
+}
+
+test "cli read-only commands run beside a write transaction and show the last commit (#299)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { name: []const u8, store: bool, protocol: zova.Database.CommitProtocol };
+    for ([_]Case{
+        .{ .name = "set", .store = true, .protocol = .cwal },
+        .{ .name = "one", .store = false, .protocol = .cwal },
+        .{ .name = "plain", .store = true, .protocol = .plain_wal },
+    }) |case| {
+        var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var name_buffer: [64]u8 = undefined;
+        const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-main.zova", .{case.name}));
+        const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-vectors.zova", .{case.name}));
+        const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-backup.zova", .{case.name}));
+        try createBesideWriterFixture(main_path, if (case.store) store_path else null, case.protocol, true);
+
+        var chunks = try runCli(&.{ "zova", "chunks", "--json", main_path });
+        defer chunks.deinit();
+        try expectCliCode(&chunks, 0);
+        var chunks_json = try parseJson(chunks.stdout);
+        defer chunks_json.deinit();
+        const chunk_hash = chunks_json.value.object.get("chunks").?.array.items[0].object.get("chunk_hash").?.string;
+        var objects = try runCli(&.{ "zova", "objects", "--json", main_path });
+        defer objects.deinit();
+        var objects_json = try parseJson(objects.stdout);
+        defer objects_json.deinit();
+        const object_id = objects_json.value.object.get("objects").?.array.items[0].object.get("object_id").?.string;
+
+        var writer = try beginBlockingWrite(main_path);
+        defer writer.deinit();
+        // A reader beside it, as an application would keep one.
+        var reader = try zova.Database.openWithOptions(main_path, .{ .read_only = true });
+        defer reader.deinit();
+
+        for ([_][]const []const u8{
+            &.{ "zova", "info", main_path },
+            &.{ "zova", "objects", main_path },
+            &.{ "zova", "object", main_path, object_id },
+            &.{ "zova", "chunks", main_path },
+            &.{ "zova", "chunk", main_path, chunk_hash },
+            &.{ "zova", "vectors", main_path },
+            &.{ "zova", "vector-collection", main_path, "docs" },
+            &.{ "zova", "graphs", main_path },
+            &.{ "zova", "graph", main_path, "g" },
+            &.{ "zova", "graph-node", main_path, "g", "n1" },
+            &.{ "zova", "graph-neighbors", main_path, "g", "n1" },
+            &.{ "zova", "graph-walk", main_path, "g", "n1" },
+            &.{ "zova", "tables", main_path },
+            &.{ "zova", "check", main_path },
+            &.{ "zova", "check", "--deep", main_path },
+            &.{ "zova", "doctor", main_path },
+            &.{ "zova", "format", main_path },
+            &.{ "zova", "salvage", "--dry-run", main_path },
+            &.{ "zova", "extension", "list", main_path },
+            &.{ "zova", "extension", "check", main_path },
+            &.{ "zova", "object-store", "info", main_path },
+            &.{ "zova", "vector-store", "info", main_path },
+            &.{ "zova", "graph-store", "info", main_path },
+            &.{ "zova", "tracking", "status", main_path },
+            &.{ "zova", "index", "status", main_path },
+            &.{ "zova", "replication", "status", main_path },
+            &.{ "zova", "backup", main_path, backup_path },
+        }) |args| {
+            var result = try runCli(args);
+            defer result.deinit();
+            expectCliCode(&result, 0) catch |err| {
+                std.debug.print("{s} {s}: {s}\n", .{ case.name, args[1], result.stderr });
+                return err;
+            };
+        }
+
+        // The last commit, without the transaction in progress.
+        var stats = try runCli(&.{ "zova", "stats", "--json", main_path });
+        defer stats.deinit();
+        try expectCliCode(&stats, 0);
+        var stats_json = try parseJson(stats.stdout);
+        defer stats_json.deinit();
+        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stats_json.value.object, "vectors", "rows"));
+        {
+            var copy = try zova.Database.open(backup_path);
+            defer copy.deinit();
+            var count = try copy.prepare("select count(*) from t");
+            defer count.deinit();
+            try std.testing.expect(try count.step() == .row);
+            try std.testing.expectEqual(@as(i64, 1), count.columnInt64(0));
+        }
+
+        // None of them took a lock from the application.
+        try writer.commit();
+    }
+}
+
+test "cli read-write commands run beside an idle writer and report Busy only when blocked (#299)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]zova.Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| {
+        const name = @tagName(protocol);
+        var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var objects_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var graphs_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var compact_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var busy_text_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var busy_json_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var name_buffer: [64]u8 = undefined;
+        const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-main.zova", .{name}));
+        // A CWAL split refused once its pending key may be durable keeps its
+        // new file (the engine's bind undo), so each refused split gets its own.
+        const busy_text_path = try testingDbPath(&busy_text_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-busy-text.zova", .{name}));
+        const busy_json_path = try testingDbPath(&busy_json_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-busy-json.zova", .{name}));
+        const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-vectors.zova", .{name}));
+        const objects_path = try testingDbPath(&objects_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-objects.zova", .{name}));
+        const graphs_path = try testingDbPath(&graphs_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-graphs.zova", .{name}));
+        const compact_path = try testingDbPath(&compact_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}-compact.zova", .{name}));
+        try createBesideWriterFixture(main_path, store_path, protocol, false);
+        try zova.createObjectStore(objects_path);
+
+        // Blocked: a write transaction holds what each command writes.
+        {
+            var writer = try beginBlockingWrite(main_path);
+            defer writer.deinit();
+            var reader = try zova.Database.openWithOptions(main_path, .{ .read_only = true });
+            defer reader.deinit();
+            try expectWriterBusy(
+                &.{ "zova", "compact", main_path, compact_path },
+                &.{ "zova", "compact", "--json", main_path, compact_path },
+                main_path,
+            );
+            try expectWriterBusy(
+                &.{ "zova", "object-store", "bind", main_path, objects_path },
+                &.{ "zova", "object-store", "bind", "--json", main_path, objects_path },
+                main_path,
+            );
+            try expectWriterBusy(
+                &.{ "zova", "split", "--graphs", main_path, busy_text_path },
+                &.{ "zova", "split", "--graphs", "--json", main_path, busy_json_path },
+                main_path,
+            );
+            try expectWriterBusy(
+                &.{ "zova", "index", "build", main_path, "create index t_x on t(x)" },
+                &.{ "zova", "index", "build", "--json", main_path, "create index t_x on t(x)" },
+                main_path,
+            );
+            try writer.rollback();
+        }
+
+        // Released: the same commands work beside an idle writer and a reader.
+        var writer = try zova.Database.open(main_path);
+        defer writer.deinit();
+        var reader = try zova.Database.openWithOptions(main_path, .{ .read_only = true });
+        defer reader.deinit();
+        for ([_][]const []const u8{
+            &.{ "zova", "compact", main_path, compact_path },
+            &.{ "zova", "reclaim", main_path },
+            &.{ "zova", "object-store", "bind", main_path, objects_path },
+            &.{ "zova", "object-store", "unbind", main_path },
+            &.{ "zova", "split", "--graphs", main_path, graphs_path },
+            &.{ "zova", "index", "build", main_path, "create index t_x on t(x)" },
+            &.{ "zova", "extension", "install", main_path, "trgm" },
+            &.{ "zova", "extension", "drop", main_path, "trgm" },
+        }) |args| {
+            var result = try runCli(args);
+            defer result.deinit();
+            expectCliCode(&result, 0) catch |err| {
+                std.debug.print("{s} {s} {s}: {s}\n", .{ name, args[1], args[2], result.stderr });
+                return err;
+            };
+        }
+        // The application's handle still writes. Under CWAL it writes to the
+        // split's new store at once (#295); a plain-WAL handle attaches the
+        // stores main records when it opens, so it sees the split once reopened.
+        try writer.exec("insert into t values (3)");
+        if (protocol == .plain_wal) {
+            writer.deinit();
+            writer = try zova.Database.open(main_path);
+        }
+        try writer.putGraphNode(.{ .graph_name = "g", .node_id = "n2", .kind = "k" });
+    }
+}
+
+test "cli read-write command reports Busy when every writer slot of a CWAL set is taken (#299)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "slots.zova");
+    try createBesideWriterFixture(db_path, null, .cwal, false);
+
+    var writers: [64]zova.Database = undefined;
+    var open: usize = 0;
+    defer for (writers[0..open]) |*writer| writer.deinit();
+    while (open < writers.len) : (open += 1) writers[open] = try zova.Database.open(db_path);
+    try std.testing.expectError(error.Busy, zova.Database.open(db_path));
+
+    try expectWriterBusy(
+        &.{ "zova", "reclaim", db_path },
+        &.{ "zova", "reclaim", "--json", db_path },
+        db_path,
+    );
+    try expectWriterBusy(
+        &.{ "zova", "extension", "install", db_path, "trgm" },
+        &.{ "zova", "extension", "install", "--json", db_path, "trgm" },
+        db_path,
+    );
+    try expectWriterBusy(
+        &.{ "zova", "vector-store", "unbind", db_path },
+        &.{ "zova", "vector-store", "unbind", "--json", db_path },
+        db_path,
+    );
+    // Read-only commands need no slot.
+    var info = try runCli(&.{ "zova", "info", db_path });
+    defer info.deinit();
+    try expectCliCode(&info, 0);
+
+    writers[open - 1].deinit();
+    open -= 1;
+    var reclaim = try runCli(&.{ "zova", "reclaim", db_path });
+    defer reclaim.deinit();
+    try expectCliCode(&reclaim, 0);
+}
+
 const CliProduceRun = struct {
     path: []const u8,
     result: ?CliResult = null,
@@ -3283,7 +3559,7 @@ test "cli replication set, status, produce and remint (#366)" {
         var busy = try runCli(&.{ "zova", "replication", "remint", db_path });
         defer busy.deinit();
         try std.testing.expect(busy.code != 0);
-        try expectContains(busy.stderr, "Busy");
+        try expectContains(busy.stderr, " is busy: another handle is writing to it or holds every writer slot;");
     }
     var reminted = try runCli(&.{ "zova", "replication", "remint", db_path });
     defer reminted.deinit();

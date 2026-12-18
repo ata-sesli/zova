@@ -22,12 +22,14 @@ const lowerHex32 = @import("common.zig").lowerHex32;
 const openDatabase = @import("common.zig").openDatabase;
 const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const parseExtensionCommandArgs = @import("parse.zig").parseExtensionCommandArgs;
+const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const startsWithZovaPrefix = @import("common.zig").startsWithZovaPrefix;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeExtensionSuggestedActionsText = @import("render.zig").writeExtensionSuggestedActionsText;
 const writeJsonErrorWithKind = @import("render.zig").writeJsonErrorWithKind;
 const writeJsonErrorWithKindAndActions = @import("render.zig").writeJsonErrorWithKindAndActions;
 const writeJsonString = @import("render.zig").writeJsonString;
+const writerBusyFormat = @import("render.zig").writerBusyFormat;
 
 pub fn extensionCommand(
     ctx: CommandContext,
@@ -84,18 +86,20 @@ pub fn extensionCommand(
     var db = open_db: {
         if (parsed.action == .upgrade or parsed.action == .rebuild) {
             break :open_db zova.Database.openForExtensionUpgradeWithExtensions(path_z, .{}, ctx.registry) catch |err| {
+                if (err == error.Busy) return writerBusyFormat(stderr, "extension", parsed.format, parsed.path.?);
                 return extensionOpenErrorFormat(stderr, parsed.format, err);
             };
         }
-        // list and info only read: a CWAL set opens as a reader, beside the
-        // set's writer.
-        const inspects = parsed.action == .list or parsed.action == .info;
+        // list, info and check only read: they open read-only, beside the
+        // application's writers.
+        const inspects = parsed.action == .list or parsed.action == .info or parsed.action == .check;
         const opened = (if (inspects) openInspectionDatabase(ctx, path_z) else openDatabase(ctx, path_z)) catch |err| {
             if (inspects and isExtensionHealthError(err)) {
                 break :open_db zova.Database.openForExtensionInspectionWithExtensions(path_z, .{}, ctx.registry) catch |inspect_err| {
                     return extensionOpenErrorFormat(stderr, parsed.format, inspect_err);
                 };
             }
+            if (!inspects and err == error.Busy) return writerBusyFormat(stderr, "extension", parsed.format, parsed.path.?);
             return extensionOpenErrorFormat(stderr, parsed.format, err);
         };
         break :open_db opened;
@@ -134,25 +138,25 @@ pub fn extensionCommand(
         },
         .drop => {
             const name = parsed.name.?;
-            db.dropExtension(name) catch |err| return extensionErrorFormat(stderr, "extension-drop", parsed.format, err);
+            db.dropExtension(name) catch |err| return readWriteErrorFormat(stderr, "extension-drop", parsed.format, parsed.path.?, err, extensionErrorFormat);
             try writeExtensionMutationSuccess(stdout, parsed.format, "extension-drop", parsed.path.?, name);
             return ExitCode.ok;
         },
         .upgrade => {
             const name = parsed.name.?;
-            db.upgradeExtension(name) catch |err| return extensionErrorFormat(stderr, "extension-upgrade", parsed.format, err);
+            db.upgradeExtension(name) catch |err| return readWriteErrorFormat(stderr, "extension-upgrade", parsed.format, parsed.path.?, err, extensionErrorFormat);
             try writeExtensionMutationSuccess(stdout, parsed.format, "extension-upgrade", parsed.path.?, name);
             return ExitCode.ok;
         },
         .rebuild => {
             const name = parsed.name.?;
-            db.rebuildExtension(name) catch |err| return extensionErrorFormat(stderr, "extension-rebuild", parsed.format, err);
+            db.rebuildExtension(name) catch |err| return readWriteErrorFormat(stderr, "extension-rebuild", parsed.format, parsed.path.?, err, extensionErrorFormat);
             try writeExtensionMutationSuccess(stdout, parsed.format, "extension-rebuild", parsed.path.?, name);
             return ExitCode.ok;
         },
         .install => {
             const name = parsed.name.?;
-            db.installExtension(name) catch |err| return extensionErrorFormat(stderr, "extension-install", parsed.format, err);
+            db.installExtension(name) catch |err| return readWriteErrorFormat(stderr, "extension-install", parsed.format, parsed.path.?, err, extensionErrorFormat);
             var info = db.extensionInfo(allocator, name) catch |err| return extensionErrorFormat(stderr, "extension-install", parsed.format, err);
             defer info.deinit(allocator);
             try writeExtensionInfo(stdout, parsed.format, "extension-install", parsed.path.?, info);

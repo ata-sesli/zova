@@ -1025,6 +1025,11 @@ zova doctor app.zova
 zova salvage --dry-run app.zova
 ```
 
+`check` and `doctor` open the database read-only, so they run beside the
+application's writers. SQLite skips CHECK constraints on a read-only
+connection, so `check`, `check --deep` and `doctor` do not verify them, in
+Zova's tables or in your own.
+
 `doctor` explains file health and suggests next actions. `salvage --dry-run`
 reports what appears recoverable. Real salvage writes readable, validated data
 into a new file:
