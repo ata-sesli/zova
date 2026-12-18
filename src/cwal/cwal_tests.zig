@@ -1011,6 +1011,26 @@ test "a CWAL set syncs with F_FULLFSYNC on Apple platforms" {
     try std.testing.expectEqual(@as(i64, 0), try count(plain, "pragma fullfsync"));
 }
 
+// #302: whether this file system accepts F_FULLFSYNC on a directory.
+// Zova's own directory syncs (prepares, replication state, the WAL
+// protection renames) use it and fall back to fsync when it fails, so this
+// reports the result and asserts nothing: notes/cwal-macos-dirsync.md
+// covers both outcomes.
+test "macOS: F_FULLFSYNC on a directory (informative, #302)" {
+    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    const sys = @import("cwal_sys");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [300]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    const fd = std.c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    try std.testing.expect(fd >= 0);
+    defer _ = sys.close(fd);
+    const rc = sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0));
+    const errno: c_int = if (rc == 0) 0 else std.c._errno().*;
+    std.debug.print("#302 F_FULLFSYNC on a directory: rc={d} errno={d}\n", .{ rc, errno });
+}
+
 test "plain mode commits across members without the protocol" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});

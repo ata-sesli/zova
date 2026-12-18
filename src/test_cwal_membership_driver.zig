@@ -11,15 +11,24 @@
 //!   create DIR STORES BOUND      STORES files, s1..sBOUND bound
 //!   create-split DIR STORES      main holds collection c; no store bound
 //!   writer DIR TAG SEED COUNT    prints `ack <key>` after each commit
+//!   prep-writer DIR COUNT        as writer, through prepared transactions
+//!                                over main and s1, enabling and disabling
+//!                                replication between them (#302); prints
+//!                                `prepared <key>`, `ack <key>`, and
+//!                                `repl-begin` and `repl <0|1>` around each
+//!                                transition
 //!   reader DIR MS                prints `mixed <key> <store>` and a summary
 //!   bind DIR I | unbind DIR I | split DIR I    one membership change;
 //!                                prints its CWAL event count
 //!   churn DIR SEED COUNT         random binds and unbinds of s1..sSTORES
-//!   check DIR [ACKS]             reopen and check I1-I4, then `ok`
+//!   check DIR [ACKS]             reopen and check I1-I4, then `ok`; ACKS
+//!                                holds keys, `prepared:<key>` and
+//!                                `repl:<0|1>`
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 
 const Database = zova.Database;
 const gpa = std.heap.c_allocator;
@@ -146,7 +155,74 @@ fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize) !void {
         say("ack {s}", .{key});
         k += 1;
     }
-    say("done {d} retried {d}", .{ k, failures });
+    say("done {d} retried {d} events={d}", .{ k, failures, cwal.fault.count() });
+}
+
+/// #302: commits through prepared transactions, with replication enabled
+/// and disabled between them, so the files Zova creates itself (the
+/// prepares' sidecars, the replication state, the WALs' protection
+/// renames) are made and removed under the power-loss model.
+fn prepWriter(dir: []const u8, count: usize) !void {
+    var db = try Database.open(mainPath(dir));
+    defer db.deinit();
+    var k: usize = 0;
+    while (k < count) : (k += 1) {
+        if (k % 2 == 1) {
+            say("repl-begin", .{});
+            const enable = !db.replicationEnabled();
+            if (enable) try db.enableReplication(.{}) else try db.disableReplication();
+            say("repl {d}", .{@intFromBool(enable)});
+        }
+        var key_buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "p-{d}", .{k});
+        const xid = xidOf(key);
+        try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .vector, .name = "s1" } } } });
+        var stmt = try db.sqlite_db.prepare("insert into t values (?1, 's1')");
+        defer stmt.deinit();
+        try stmt.bindText(1, key);
+        _ = try stmt.step();
+        const values: [2]f32 = .{ 1, @floatFromInt(key.len) };
+        const view = try (try db.storeView(.vector, "s1")).vectors();
+        try view.putVector("c", key, .{ .f32 = &values });
+        _ = try db.prepareTransaction(xid);
+        say("prepared {s}", .{key});
+        const resolution = try db.resolvePrepared(xid, .commit);
+        if (resolution.outcome != .committed) return error.NotCommitted;
+        say("ack {s}", .{key});
+    }
+    say("done {d} events={d}", .{ k, cwal.fault.count() });
+}
+
+fn xidOf(key: []const u8) zova.PreparedXid {
+    var xid: zova.PreparedXid = @splat(0);
+    @memcpy(xid[0..@min(key.len, xid.len)], key[0..@min(key.len, xid.len)]);
+    return xid;
+}
+
+/// Every acknowledged prepare (`prepared:<key>` in the ACKS file) is still
+/// prepared or committed; then every outstanding prepare is committed, so
+/// the checks after it read the whole set. Returns the violations.
+fn checkPrepared(db: *Database, acks_path: ?[]const u8) !usize {
+    var violations: usize = 0;
+    if (acks_path) |path| {
+        const file = std.c.fopen(pathZ("{s}", .{path}), "r") orelse return error.CantOpen;
+        defer _ = std.c.fclose(file);
+        var line: [256]u8 = undefined;
+        while (fgets(&line, line.len, file) != null) {
+            const text = std.mem.trimEnd(u8, std.mem.sliceTo(&line, 0), "\n");
+            if (!std.mem.startsWith(u8, text, "prepared:")) continue;
+            const key = text["prepared:".len..];
+            const outcome = try db.preparedOutcome(xidOf(key));
+            if (outcome != .prepared and outcome != .committed) {
+                say("violation acknowledged prepare {s} is {s}", .{ key, @tagName(outcome) });
+                violations += 1;
+            }
+        }
+    }
+    const outstanding = try db.preparedTransactions(gpa);
+    defer gpa.free(outstanding);
+    for (outstanding) |p| _ = try db.resolvePrepared(p.xid, .commit);
+    return violations;
 }
 
 fn writePair(db: *Database, key: []const u8, store: []const u8) !void {
@@ -281,6 +357,7 @@ fn check(dir: []const u8, acks_path: ?[]const u8) !u8 {
     var violations: usize = 0;
     var db = Database.open(mainPath(dir)) catch |err| {
         say("violation open {s}", .{@errorName(err)});
+        if (filesystem.takeDetail(err)) |detail| say("detail {s}", .{detail});
         return 2;
     };
     defer db.deinit();
@@ -289,6 +366,7 @@ fn check(dir: []const u8, acks_path: ?[]const u8) !u8 {
         say("violation state broken={} torn={}", .{ state.broken, state.torn });
         violations += 1;
     }
+    violations += try checkPrepared(&db, acks_path);
     // I3: every row's store is attached, and no bind is left pending.
     var list = try db.listStores(gpa);
     defer list.deinit(gpa);
@@ -345,7 +423,18 @@ fn checkAcks(db: *Database, path: []const u8) !usize {
     var line: [256]u8 = undefined;
     var missing: usize = 0;
     while (fgets(&line, line.len, file) != null) {
-        const key = std.mem.trimEnd(u8, std.mem.sliceTo(&line, 0), "\n");
+        const text = std.mem.trimEnd(u8, std.mem.sliceTo(&line, 0), "\n");
+        if (std.mem.startsWith(u8, text, "repl:")) {
+            // The state the last finished transition left, with none after it.
+            const want = std.mem.eql(u8, text, "repl:1");
+            if (db.replicationEnabled() != want) {
+                say("violation replication enabled={} after an acknowledged transition to {}", .{ db.replicationEnabled(), want });
+                missing += 1;
+            }
+            continue;
+        }
+        // An acknowledged prepare, committed by `checkPrepared`.
+        const key = if (std.mem.startsWith(u8, text, "prepared:")) text["prepared:".len..] else text;
         if (key.len == 0) continue;
         try stmt.reset();
         try stmt.bindText(1, key);
@@ -416,6 +505,8 @@ fn run(cmd: []const u8, dir: []const u8, args: []const [:0]const u8) !void {
         try create(dir, try int(args, 3), 0, true);
     } else if (std.mem.eql(u8, cmd, "writer")) {
         try writer(dir, try arg(args, 3), try int(args, 4), try int(args, 5));
+    } else if (std.mem.eql(u8, cmd, "prep-writer")) {
+        try prepWriter(dir, try int(args, 3));
     } else if (std.mem.eql(u8, cmd, "reader")) {
         try reader(dir, try int(args, 3));
     } else if (std.mem.eql(u8, cmd, "bind") or std.mem.eql(u8, cmd, "unbind") or std.mem.eql(u8, cmd, "split")) {
