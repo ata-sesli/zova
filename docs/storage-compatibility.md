@@ -592,6 +592,12 @@ explains the difference. `zova doctor` and `zova check --deep` report a
 plain-WAL bound set as the `wal_bound_set` warning, which does not change
 their status or exit code.
 
+Backups follow the same split. `backupTo` and `zova backup` copy a CWAL set
+at one point in time: one read covers main and every bound store. On a
+plain-WAL set they copy main and the bound stores at different moments, so a
+commit by another handle between the copies can leave the backup with main
+from before that commit and a store from after it.
+
 Zova 1.x created bound stores in rollback-journal mode, which kept a
 multi-file commit atomic, and did not refuse WAL on a set with bound stores. A
 1.x set in any mix of journal modes is still a migration source (see above),

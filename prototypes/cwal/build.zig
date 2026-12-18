@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     const c_module = c_headers.createModule();
     const cwal_module = switch (impl) {
         .prototype => b.createModule(.{ .root_source_file = b.path("src/cwal.zig"), .target = target, .optimize = optimize }),
-        .integrated => b.createModule(.{ .root_source_file = b.path("../../src/cwal/cwal.zig"), .target = target, .optimize = optimize }),
+        .integrated => b.createModule(.{ .root_source_file = b.path("../../src/cwal_prototype_root.zig"), .target = target, .optimize = optimize }),
     };
     cwal_module.addImport("c", c_module);
     if (impl == .integrated) {

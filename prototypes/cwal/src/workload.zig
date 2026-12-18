@@ -11,7 +11,10 @@
 //! charged to) the ops queued behind it. Readers are open-loop too.
 const std = @import("std");
 const c = @import("c");
-const cwal = @import("cwal");
+// The integrated build's module root is `src/` (see
+// src/cwal_prototype_root.zig), with CWAL under `integrated`.
+const cwal_module = @import("cwal");
+const cwal = if (@hasDecl(cwal_module, "integrated")) cwal_module.integrated else cwal_module;
 const Conn = cwal.Conn;
 
 /// The automatic checkpoint before a write transaction (the integrated
