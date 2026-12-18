@@ -1,0 +1,213 @@
+name: Replication Gate S
+
+# Manual only: the qualification runs for replication Gate S (#370), planned
+# in notes/zova-2.0-gate-s-plan.md. The maintainer dispatches each run and
+# picks its group. It never runs on push or pull request, and
+# replication-gate-a.yml stays unchanged, so Gate A's evidence stays
+# reproducible.
+#
+# Every job writes host.txt (the commit, the runner, the tools and the
+# filesystem it writes to), checks its logs for the #517 stall report, and
+# uploads its logs with a MANIFEST.md as the row's retained result.
+#
+# Groups: S3 has its jobs. S1, S2, S4, S5 and SC get theirs once their
+# harness commands exist; until then, dispatching one of them fails in the
+# `group` job. `all` runs every group that has jobs. A sharded row adds a
+# `shard` dimension to its job's matrix and its own input for the count.
+#
+# macOS: at most 2 macOS jobs run at a time, because the macOS runners are
+# shared with pull-request CI. One run at a time per ref (the concurrency
+# group below) keeps that true across runs.
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Gate S group to run
+        type: choice
+        options: [S3, S1, S2, S4, S5, SC, all]
+        default: S3
+      a8_reps:
+        description: "S3: A8 interleaved repetitions per shape and variant"
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+concurrency:
+  group: replication-gate-s-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZOVA_REQUIRE_CWAL: "1"
+  LOGS: ${{ github.workspace }}/gate-s-logs
+  GATE_S_GROUP: ${{ inputs.group }}
+
+defaults:
+  run:
+    # Explicit bash adds -o pipefail, so a failure piped into tee fails.
+    shell: bash
+
+jobs:
+  group:
+    name: Group ${{ inputs.group }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that the group has jobs
+        run: |
+          case "$GATE_S_GROUP" in
+            S3 | all) echo "Gate S group $GATE_S_GROUP: S3 on Linux x86-64, Linux ARM64 (ext4) and macOS ARM64 (APFS)." | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "::error::Gate S group $GATE_S_GROUP has no jobs yet (#370)"; exit 1 ;;
+          esac
+
+  # S3: Gate A's jobs, unchanged in content, on every supported platform:
+  # Linux x86-64 and ARM64 on the runners' ext4, and macOS ARM64 on APFS.
+  # A6 is platform-independent and runs once, in S2. XFS is not qualified
+  # (#370, D3).
+  #
+  # A1 process kills, A2 power loss and ENOSPC, A3 writer processes with the
+  # producer, A4 the opener matrix, A7 gate semantics: the replication suite
+  # (which includes test-replication-crash) in Debug and ReleaseSafe.
+  s3-suite:
+    name: S3 A1-A4, A7 (${{ matrix.os }}, ${{ matrix.optimize }})
+    needs: group
+    if: inputs.group == 'S3' || inputs.group == 'all'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        optimize: [Debug, ReleaseSafe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      # A4 skips the rows of an opener it cannot find, so sqlite3 must be
+      # there: installed on Linux, the system one on macOS.
+      - name: Record host, filesystem and openers
+        run: |
+          mkdir -p "$LOGS"
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q sqlite3; fi
+          command -v sqlite3
+          scripts/gate-s-host.sh . "$RUNNER_TEMP" | tee "$LOGS/host.txt"
+      # A4: Zova 1.6.0's CLI joins the opener matrix (ZOVA_V16_CLI).
+      - name: Fetch the Zova 1.6.0 CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$RUNNER_OS-$(uname -m)" in
+            Linux-x86_64) platform=linux-x86_64 ;;
+            Linux-aarch64) platform=linux-arm64 ;;
+            macOS-arm64) platform=macos-arm64 ;;
+            *) echo "::error::no Zova 1.6.0 CLI for $RUNNER_OS $(uname -m)"; exit 1 ;;
+          esac
+          name="zova-v1.6.0-$platform-cli"
+          gh release download v1.6.0 -R "$GITHUB_REPOSITORY" -p "$name.tar.gz" -p "zova-v1.6.0-$platform-checksums.txt" -D "$RUNNER_TEMP/v16"
+          cd "$RUNNER_TEMP/v16"
+          # The checksum file names each archive by its build path.
+          expected="$(grep "/$name.tar.gz\$" "zova-v1.6.0-$platform-checksums.txt" | cut -d' ' -f1)"
+          [ -n "$expected" ]
+          if command -v sha256sum > /dev/null; then
+            echo "$expected  $name.tar.gz" | sha256sum -c -
+          else
+            echo "$expected  $name.tar.gz" | shasum -a 256 -c -
+          fi
+          tar xzf "$name.tar.gz"
+          echo "ZOVA_V16_CLI=$RUNNER_TEMP/v16/$name/bin/zova" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/v16/$name/bin/zova" --version | tee -a "$LOGS/host.txt"
+      - name: Replication suite
+        run: zig build test-replication -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-replication.log"
+      # Includes test-cwal-membership and the prepare process-kill tests (#401).
+      - name: CWAL suites
+        run: zig build test-cwal -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal.log"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S3 A1-A4, A7 (${{ matrix.os }}, ${{ matrix.optimize }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s3-suite-${{ matrix.os }}-${{ matrix.optimize }}
+          path: gate-s-logs/
+
+  # A5: the page module and the replication suite under SQLite's invariants.
+  # It starts after s3-suite, so no more than 2 macOS jobs run at a time.
+  s3-sqlite-invariants:
+    name: S3 A5 (${{ matrix.os }})
+    needs: [group, s3-suite]
+    if: ${{ !cancelled() && needs.group.result == 'success' && (inputs.group == 'S3' || inputs.group == 'all') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: mkdir -p "$LOGS" && scripts/gate-s-host.sh . | tee "$LOGS/host.txt"
+      - run: python3 scripts/check-sqlite-internals.py 2>&1 | tee "$LOGS/sqlite-internals.log"
+      - run: zig build test-sqlite-page-apply test-replication -Dsqlite-invariants=true -Doptimize=ReleaseSafe --summary all 2>&1 | tee "$LOGS/invariants.log"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S3 A5 (${{ matrix.os }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s3-a5-${{ matrix.os }}
+          path: gate-s-logs/
+
+  # A8: replication-disabled sets against the pre-replication baseline
+  # e12d6f3, #388's method. Shared runners are noisy: the maintainer reads
+  # the medians; the job fails only if a point fails. It starts after
+  # s3-suite, so no more than 2 macOS jobs run at a time.
+  s3-disabled-overhead:
+    name: S3 A8 (${{ matrix.os }})
+    needs: [group, s3-suite]
+    if: ${{ !cancelled() && needs.group.result == 'success' && (inputs.group == 'S3' || inputs.group == 'all') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: mkdir -p "$LOGS" && scripts/gate-s-host.sh . "$RUNNER_TEMP" | tee "$LOGS/host.txt"
+      - name: Build the candidate and the baseline
+        run: |
+          zig build build-commit-modes -Doptimize=ReleaseFast -p "$RUNNER_TEMP/cand"
+          git worktree add "$RUNNER_TEMP/base-src" e12d6f3
+          (cd "$RUNNER_TEMP/base-src" && zig build build-commit-modes -Doptimize=ReleaseFast -p "$RUNNER_TEMP/base")
+      - name: Interleaved runs
+        env:
+          REPS: ${{ inputs.a8_reps }}
+        run: |
+          scripts/gate-a-a8.sh "$RUNNER_TEMP/base/bin/zova_commit_modes_benchmark" "$RUNNER_TEMP/cand/bin/zova_commit_modes_benchmark" "$RUNNER_TEMP/a8-work" "$LOGS" 2>&1 | tee "$LOGS/a8.log"
+          ! grep -q FAILED "$LOGS/a8-results.txt"
+          cat "$LOGS/a8-summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S3 A8 (${{ matrix.os }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s3-a8-${{ matrix.os }}
+          path: gate-s-logs/
