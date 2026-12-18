@@ -1046,9 +1046,34 @@ zova salvage --dry-run app.zova
 ```
 
 `check` and `doctor` open the database read-only, so they run beside the
-application's writers. SQLite skips CHECK constraints on a read-only
-connection, so `check`, `check --deep` and `doctor` do not verify them, in
-Zova's tables or in your own.
+application's writers. What each command verifies:
+
+- `check` runs SQLite's `quick_check` on main and on every bound store.
+- `check --deep` also runs Zova's own diagnostics (bound stores, extensions,
+  objects and chunks, vectors, graphs, and a CWAL set's commit state) and
+  verifies the CHECK constraints of every ordinary table in main and in every
+  bound store, Zova's own tables included.
+- `doctor` runs the same checks as `check --deep` and adds a summary of the
+  database and suggested actions.
+
+SQLite does not load CHECK constraints on a read-only connection, so
+`quick_check` cannot see a row that breaks one. `check --deep` and `doctor`
+read each constraint from its table's `CREATE TABLE` text and evaluate it,
+which costs one extra scan of each table that has CHECK constraints. A row that
+breaks a constraint is a `check_constraint` issue, with the table, the
+constraint and up to three rowids. A constraint they cannot evaluate, such as
+one that calls an application-defined function the CLI does not have, or one
+they cannot read from the table's text, is a `check_constraint_not_verified`
+warning. Both commands print `check_constraints: N verified, M not verified`.
+While M is above zero the check is incomplete, never ok: `check --deep` prints
+`deep_check: incomplete` and `doctor` reports `needs_attention`, and both exit
+with code 4, as for an issue. Constraints of Zova's own tables are named by
+their position in the table (`#1`, `#2`, ...), not by their expression.
+
+On a plain-WAL database plain `check` does not verify CHECK constraints. On a
+CWAL set the read-only handle is a query-only SQLite connection, which loads
+them, so there `quick_check` itself fails on a row that breaks one, in `check`,
+`check --deep` and `doctor`, without naming the constraint.
 
 `doctor` explains file health and suggests next actions. `salvage --dry-run`
 reports what appears recoverable. Real salvage writes readable, validated data

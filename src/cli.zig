@@ -8,6 +8,9 @@ pub const dynamic_extension_library_path = cli_options.dynamic_extension_library
 pub const source_root = cli_options.source_root;
 pub const zig_exe = cli_options.zig_exe;
 pub const zova_exe_path = cli_options.zova_exe_path;
+/// The CHECK-constraint reader of `check --deep` and `doctor`, exported for
+/// tests/cli.zig.
+pub const check_constraints = @import("cli/check_constraints.zig");
 
 const CommandContext = @import("cli/types.zig").CommandContext;
 const ExitCode = @import("cli/common.zig").ExitCode;
@@ -106,9 +109,10 @@ pub fn runWithOptions(
     //   info, stats, objects, object, chunks, chunk,     read-only
     //     vectors, vector-collection, graphs, graph,
     //     graph-node, graph-neighbors, graph-walk, tables
-    //   check, doctor                                    read-only (SQLite skips CHECK
-    //                                                      constraints there, so `check`
-    //                                                      does not verify them)
+    //   check, doctor                                    read-only (a plain-WAL read-only
+    //                                                      connection skips CHECK constraints,
+    //                                                      so `check --deep` and `doctor`
+    //                                                      verify them themselves, #526)
     //   format                                           raw probe, no SQLite open
     //   backup                                           source read-only, destination new
     //   compact                                          source read-write (compactTo needs a

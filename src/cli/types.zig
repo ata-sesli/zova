@@ -585,6 +585,14 @@ pub const DiagnosticReport = struct {
     /// apart from main, and open accepts it. Each is counted in
     /// `severity_counts.warning`; elsewhere the mismatch is an issue.
     epoch_mismatch_warnings: EpochMismatchWarnings = .{},
+    /// CHECK constraints of ordinary tables (#526), which `check --deep` and
+    /// `doctor` evaluate; null where they were not evaluated. A violated one
+    /// is an issue; one not verified makes the check incomplete, never ok.
+    check_constraints: ?CheckConstraintCounts = null,
+    /// Warnings, not issues: the CHECK constraints that were not verified,
+    /// at most `issue_limit` of them. Each is counted in
+    /// `severity_counts.warning`.
+    check_constraint_warnings: []CheckConstraintWarning = &.{},
 
     pub const EpochMismatchWarnings = struct {
         object: bool = false,
@@ -592,9 +600,34 @@ pub const DiagnosticReport = struct {
         graph: bool = false,
     };
 
+    pub const CheckConstraintCounts = struct {
+        verified: u64 = 0,
+        not_verified: u64 = 0,
+    };
+
+    pub const CheckConstraintWarning = struct {
+        /// The bound store of the table, or null for main.
+        store: ?[]u8,
+        detail: []u8,
+
+        pub fn deinit(self: *CheckConstraintWarning, allocator: std.mem.Allocator) void {
+            if (self.store) |value| allocator.free(value);
+            allocator.free(self.detail);
+        }
+    };
+
+    /// Whether a CHECK constraint was not verified: the check is then
+    /// incomplete, and must not report ok.
+    pub fn checkConstraintsIncomplete(self: *const DiagnosticReport) bool {
+        const counts = self.check_constraints orelse return false;
+        return counts.not_verified != 0;
+    }
+
     pub fn deinit(self: *DiagnosticReport, allocator: std.mem.Allocator) void {
         for (self.issues) |*issue| issue.deinit(allocator);
         allocator.free(self.issues);
+        for (self.check_constraint_warnings) |*warning| warning.deinit(allocator);
+        allocator.free(self.check_constraint_warnings);
     }
 };
 

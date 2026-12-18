@@ -15,12 +15,23 @@ const lowerHexAlloc = @import("common.zig").lowerHexAlloc;
 const parseHex32 = @import("parse.zig").parseHex32;
 const sqliteMetaValueAlloc = @import("common.zig").sqliteMetaValueAlloc;
 const startsWithZovaPrefix = @import("common.zig").startsWithZovaPrefix;
+const check_constraints = @import("check_constraints.zig");
 
 const ObjectPlace = StorePlace(zova.ObjectStoreView);
 const VectorPlace = StorePlace(zova.VectorStoreView);
 const GraphPlace = StorePlace(zova.GraphStoreView);
 
+pub const DiagnosticOptions = struct {
+    /// Evaluate the CHECK constraints of every ordinary table (#526): one
+    /// extra scan of each table that has them. `check --deep` and `doctor`.
+    check_constraints: bool = false,
+};
+
 pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_limit: usize) !DiagnosticReport {
+    return runDiagnosticsWithOptions(allocator, db, issue_limit, .{});
+}
+
+pub fn runDiagnosticsWithOptions(allocator: std.mem.Allocator, db: *zova.Database, issue_limit: usize, options: DiagnosticOptions) !DiagnosticReport {
     var issues: std.ArrayList(DiagnosticIssue) = .empty;
     errdefer {
         for (issues.items) |*issue| issue.deinit(allocator);
@@ -50,9 +61,269 @@ pub fn runDiagnostics(allocator: std.mem.Allocator, db: *zova.Database, issue_li
     for (graph_places) |*place| try validateGraphs(allocator, db, place, object_places, vector_places, &report, &issues);
     try validateCommitProtocol(allocator, db, &report, &issues);
     try checkWalBoundSet(db, &report);
+    errdefer report.deinit(allocator);
+    if (options.check_constraints) {
+        const places: SchemaPlaces = .{ .objects = object_places, .vectors = vector_places, .graphs = graph_places };
+        try verifyCheckConstraints(allocator, db, places, &report, &issues);
+    }
     report.issues = try issues.toOwnedSlice(allocator);
     return report;
 }
+
+const SchemaPlaces = struct {
+    objects: []const ObjectPlace,
+    vectors: []const VectorPlace,
+    graphs: []const GraphPlace,
+
+    /// The bound store attached as `schema`, or null for main.
+    fn storeName(self: SchemaPlaces, schema: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, schema, "main")) return null;
+        inline for (.{ self.objects, self.vectors, self.graphs }) |places| {
+            for (places) |*place| {
+                const prefix = place.prefix();
+                if (prefix.len == schema.len + 1 and std.mem.startsWith(u8, prefix, schema)) return place.name();
+            }
+        }
+        return schema;
+    }
+};
+
+const CheckedTable = struct { name: []u8, sql: []u8 };
+
+/// The CHECK constraints of every ordinary table in main and in every bound
+/// store, Zova's private tables included (#526). SQLite does not load them
+/// on a read-only connection, so each is read back from its table's CREATE
+/// TABLE text (`check_constraints.zig`) and evaluated in one scan of the
+/// table, inside the caller's read. A violated constraint is an issue; one
+/// that could not be read or evaluated is a `check_constraint_not_verified`
+/// warning, which leaves the check incomplete.
+fn verifyCheckConstraints(allocator: std.mem.Allocator, db: *zova.Database, places: SchemaPlaces, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
+    var warnings: std.ArrayList(DiagnosticReport.CheckConstraintWarning) = .empty;
+    defer {
+        for (warnings.items) |*warning| warning.deinit(allocator);
+        warnings.deinit(allocator);
+    }
+    var counts: DiagnosticReport.CheckConstraintCounts = .{};
+
+    var schemas: std.ArrayList([]u8) = .empty;
+    defer {
+        for (schemas.items) |schema| allocator.free(schema);
+        schemas.deinit(allocator);
+    }
+    {
+        var list = try db.prepare("select name from pragma_database_list where name <> 'temp' order by seq");
+        defer list.deinit();
+        while (try list.step() == .row) {
+            const name = try allocator.dupe(u8, list.columnText(0));
+            errdefer allocator.free(name);
+            try schemas.append(allocator, name);
+        }
+    }
+
+    var context: CheckContext = .{ .allocator = allocator, .db = db, .report = report, .issues = issues, .warnings = &warnings, .counts = &counts };
+    for (schemas.items) |schema| {
+        context.schema = schema;
+        context.store = places.storeName(schema);
+        const tables = try loadCheckedTables(allocator, db, schema);
+        defer {
+            for (tables) |table| {
+                allocator.free(table.name);
+                allocator.free(table.sql);
+            }
+            allocator.free(tables);
+        }
+        for (tables) |table| try context.verifyTable(table);
+    }
+    report.check_constraints = counts;
+    report.check_constraint_warnings = try warnings.toOwnedSlice(allocator);
+}
+
+/// The ordinary tables of `schema` with their CREATE TABLE text: not
+/// SQLite's own, not virtual tables.
+fn loadCheckedTables(allocator: std.mem.Allocator, db: *zova.Database, schema: []const u8) ![]CheckedTable {
+    var sql: std.Io.Writer.Allocating = .init(allocator);
+    defer sql.deinit();
+    try sql.writer.writeAll("select name, sql from ");
+    try check_constraints.writeQuotedIdentifier(&sql.writer, schema);
+    try sql.writer.writeAll(".sqlite_schema where type = 'table' and sql is not null and name not like 'sqlite\\_%' escape '\\' order by name");
+    try sql.writer.writeByte(0);
+    const text = sql.written();
+
+    var tables: std.ArrayList(CheckedTable) = .empty;
+    errdefer {
+        for (tables.items) |table| {
+            allocator.free(table.name);
+            allocator.free(table.sql);
+        }
+        tables.deinit(allocator);
+    }
+    var stmt = try db.prepare(text[0 .. text.len - 1 :0]);
+    defer stmt.deinit();
+    while (try stmt.step() == .row) {
+        const create = stmt.columnText(1);
+        if (create.len >= "create virtual".len and std.ascii.eqlIgnoreCase(create[0.."create virtual".len], "create virtual")) continue;
+        const name = try allocator.dupe(u8, stmt.columnText(0));
+        errdefer allocator.free(name);
+        const owned_sql = try allocator.dupe(u8, create);
+        errdefer allocator.free(owned_sql);
+        try tables.append(allocator, .{ .name = name, .sql = owned_sql });
+    }
+    return try tables.toOwnedSlice(allocator);
+}
+
+/// How a report names a CHECK constraint: as SQLite does, by its
+/// CONSTRAINT name or its expression, except in Zova's private tables, whose
+/// schema SQL the CLI does not print: there by its position, `#N`.
+fn constraintLabel(buffer: *[24]u8, table: []const u8, check: check_constraints.Check) []const u8 {
+    if (!startsWithZovaPrefix(table)) return check.label();
+    return std.fmt.bufPrint(buffer, "#{d}", .{check.ordinal}) catch unreachable;
+}
+
+const CheckContext = struct {
+    allocator: std.mem.Allocator,
+    db: *zova.Database,
+    report: *DiagnosticReport,
+    issues: *std.ArrayList(DiagnosticIssue),
+    warnings: *std.ArrayList(DiagnosticReport.CheckConstraintWarning),
+    counts: *DiagnosticReport.CheckConstraintCounts,
+    schema: []const u8 = "",
+    store: ?[]const u8 = null,
+
+    fn verifyTable(self: *CheckContext, table: CheckedTable) !void {
+        var extraction = try check_constraints.extract(self.allocator, table.sql);
+        defer extraction.deinit(self.allocator);
+        if (extraction.keywords == 0 and extraction.complete) return;
+        if (!extraction.verifiable()) {
+            self.counts.not_verified += extraction.unverifiedCount();
+            try self.notVerified(table.name, null, "its CHECK constraints could not be read from its CREATE TABLE text");
+            return;
+        }
+
+        // Each expression alone first, so one that cannot be evaluated (an
+        // extension function or collation not loaded here) leaves the others
+        // verified.
+        var evaluable: std.ArrayList(check_constraints.Check) = .empty;
+        defer evaluable.deinit(self.allocator);
+        for (extraction.checks) |check| {
+            const sql = try self.statementSql(table.name, "select 1", &.{check}, " limit 0");
+            defer self.allocator.free(sql);
+            if (self.db.prepare(sql)) |stmt_value| {
+                var stmt = stmt_value;
+                stmt.deinit();
+                try evaluable.append(self.allocator, check);
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+                self.counts.not_verified += 1;
+                try self.notVerified(table.name, check, self.db.errorMessage());
+            }
+        }
+        if (evaluable.items.len == 0) return;
+
+        const sql = try self.countSql(table.name, evaluable.items);
+        defer self.allocator.free(sql);
+        const failing = try self.allocator.alloc(i64, evaluable.items.len);
+        defer self.allocator.free(failing);
+        scan: {
+            var stmt = self.db.prepare(sql) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                break :scan;
+            };
+            defer stmt.deinit();
+            const step = stmt.step() catch |err| {
+                if (err == error.OutOfMemory) return err;
+                break :scan;
+            };
+            if (step != .row) break :scan;
+            for (failing, 0..) |*count, index| count.* = stmt.columnInt64(@intCast(index));
+            for (evaluable.items, failing) |check, count| {
+                self.counts.verified += 1;
+                if (count > 0) try self.violated(table.name, check, count);
+            }
+            return;
+        }
+        // The scan failed as a whole: none of its constraints was verified.
+        self.counts.not_verified += evaluable.items.len;
+        const message = try self.allocator.dupe(u8, self.db.errorMessage());
+        defer self.allocator.free(message);
+        for (evaluable.items) |check| try self.notVerified(table.name, check, message);
+    }
+
+    /// `head from "schema"."table" where not (expr)` and `tail`, NUL-terminated.
+    fn statementSql(self: *CheckContext, table: []const u8, head: []const u8, checks: []const check_constraints.Check, tail: []const u8) ![:0]u8 {
+        var sql: std.Io.Writer.Allocating = .init(self.allocator);
+        defer sql.deinit();
+        try sql.writer.writeAll(head);
+        try self.writeFrom(&sql.writer, table);
+        try sql.writer.writeAll(" where ");
+        try check_constraints.writeViolation(&sql.writer, checks[0]);
+        try sql.writer.writeAll(tail);
+        return try self.allocator.dupeSentinel(u8, sql.written(), 0);
+    }
+
+    /// One scan counting the rows that break each constraint.
+    fn countSql(self: *CheckContext, table: []const u8, checks: []const check_constraints.Check) ![:0]u8 {
+        var sql: std.Io.Writer.Allocating = .init(self.allocator);
+        defer sql.deinit();
+        try sql.writer.writeAll("select ");
+        for (checks, 0..) |check, index| {
+            if (index != 0) try sql.writer.writeAll(", ");
+            try sql.writer.writeAll("coalesce(sum(case when ");
+            try check_constraints.writeViolation(&sql.writer, check);
+            try sql.writer.writeAll(" then 1 else 0 end), 0)");
+        }
+        try self.writeFrom(&sql.writer, table);
+        return try self.allocator.dupeSentinel(u8, sql.written(), 0);
+    }
+
+    fn writeFrom(self: *CheckContext, writer: *std.Io.Writer, table: []const u8) !void {
+        try writer.writeAll(" from ");
+        try check_constraints.writeQuotedIdentifier(writer, self.schema);
+        try writer.writeByte('.');
+        try check_constraints.writeQuotedIdentifier(writer, table);
+    }
+
+    fn violated(self: *CheckContext, table: []const u8, check: check_constraints.Check, count: i64) !void {
+        var detail: std.Io.Writer.Allocating = .init(self.allocator);
+        defer detail.deinit();
+        var label_buffer: [24]u8 = undefined;
+        try detail.writer.print("table {s}: CHECK constraint {s} fails for {d} row(s)", .{ table, constraintLabel(&label_buffer, table, check), count });
+        try self.writeSampleRowids(&detail.writer, table, check);
+        try addDiagnosticIssue(self.allocator, self.report, self.issues, .sqlite, "check_constraint", detail.written(), self.store, null, null, null, null);
+    }
+
+    /// Up to three rowids of rows that break `check`; none for a WITHOUT
+    /// ROWID table, whose `rowid` does not resolve.
+    fn writeSampleRowids(self: *CheckContext, writer: *std.Io.Writer, table: []const u8, check: check_constraints.Check) !void {
+        const sql = try self.statementSql(table, "select rowid", &.{check}, " order by rowid limit 3");
+        defer self.allocator.free(sql);
+        var stmt = self.db.prepare(sql) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return;
+        };
+        defer stmt.deinit();
+        var first = true;
+        while (stmt.step() catch return == .row) {
+            try writer.print("{s}{d}", .{ if (first) "; rowids: " else ", ", stmt.columnInt64(0) });
+            first = false;
+        }
+    }
+
+    fn notVerified(self: *CheckContext, table: []const u8, check: ?check_constraints.Check, reason: []const u8) !void {
+        self.report.severity_counts.warning += 1;
+        if (self.warnings.items.len >= self.report.issue_limit) return;
+        var label_buffer: [24]u8 = undefined;
+        // SQLite's message can quote a private table's expression.
+        const shown_reason = if (startsWithZovaPrefix(table)) "SQLite could not evaluate it" else reason;
+        const detail = if (check) |value|
+            try std.fmt.allocPrint(self.allocator, "table {s}: CHECK constraint {s} was not verified: {s}", .{ table, constraintLabel(&label_buffer, table, value), shown_reason })
+        else
+            try std.fmt.allocPrint(self.allocator, "table {s}: CHECK constraints not verified: {s}", .{ table, reason });
+        errdefer self.allocator.free(detail);
+        const store = if (self.store) |name| try self.allocator.dupe(u8, name) else null;
+        errdefer if (store) |name| self.allocator.free(name);
+        try self.warnings.append(self.allocator, .{ .store = store, .detail = detail });
+    }
+};
 
 /// Detail of the `<kind>_epoch_mismatch` warning on a set with
 /// `wal_bound_set`.
