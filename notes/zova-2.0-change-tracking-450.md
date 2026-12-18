@@ -1,7 +1,8 @@
 # #450 phase 1: prepared p99 and split retries, attribution (2026-12-18)
 
 Attribution only. No production code changed. The C3 qualification numbers
-in `notes/zova-2.0-change-tracking-c3.md` stay the regression baselines.
+in `notes/zova-2.0-change-tracking-c3.md` stay the regression baselines,
+except the `split` row, which #545 redefined (section 3).
 This note continues that note's section "#450 attribution (2026-12-13)",
 which explained the prepared p50 excess (base-hash order, fixed in #457)
 and left the p99 excess and the split retry source open.
@@ -38,7 +39,8 @@ and left the p99 excess and the split retry source open.
   transaction cannot commit beside a continuous stream of Zova calls
   writing another member. This contradicts docs/concurrency.md ("It keeps
   making progress beside a stream of declared writers"). It was reported
-  to lane C on 2026-12-18 at the time it was found.
+  to lane C on 2026-12-18 at the time it was found, and filed as #545
+  (docs and benchmark for 2.0, engine fix post-2.0 in #546).
 
 ## Method
 
@@ -232,33 +234,63 @@ composed-system review.
 - **(c)** No change to tracking. `Tracker.reclaim`, the 64 KiB threshold
   and a C3 round all stay out, as instructed.
 
-### D2. Split benchmark row
+### D2 and D3: decided (#545, 2026-12-18)
 
-**Recommendation:** add the declared row and keep the old one renamed.
+The starvation is filed as #545. For 2.0 the maintainer chose docs and
+benchmark only, with no engine change; the engine fix (validate an
+optimistic transaction only against the members it read) is post-2.0 in
+#546. Section 3 records what changed.
 
-- Begin the `t` writer declared on main, or as a Zova-call-shaped write,
-  so that `split` measures two members committing at the same time.
-- Keep today's undeclared form as a separate starvation row (for example
-  `split_occ`) instead of a latency row.
-- This changes what the `split` baseline row means, so it needs your
-  decision.
+The prepared half of #450 can close with D1 (a). The split half is
+answered by #545: tracking does not amplify the retries.
 
-### D3. Optimistic-writer starvation (engine and docs, not tracking)
+## 3. The `split` row after #545
 
-**Recommendation:** (i) now, and a decision on (ii) for 2.0.
+`split`'s `t` writer now runs its UPDATE as a SQL statement outside a
+transaction. Such a statement counts only the members it reads (main), so
+it no longer validates the vector member. The docs fix is in
+docs/concurrency.md ("A `begin` transaction can wait indefinitely").
 
-- **(i) Docs (lane T).** Correct docs/concurrency.md: a `begin`
-  transaction can starve beside a continuous writer of any other member,
-  because it validates every member. Point such workloads to Zova calls,
-  to statements outside a transaction, or to `beginImmediate`.
-- **(ii) Engine (lane S, structural).** Validate an optimistic
-  transaction only against the members it actually read, as a statement
-  already does (`read_touched`).
-  - This needs a design for what "one view of all members" then
-    guarantees, and model coverage.
-  - Retrying with backoff or waiting at validation would not help: the
-    vector member keeps changing.
+Five passes (`mw 5`), µs, on main 0150450 plus #547 and this change,
+ReleaseFast, /dev/shm. Load was 3.4 to 4.0 from other lanes' builds, so
+absolute numbers are noisier than in section 1. Tracked and untracked
+still interleave in the same binary.
 
-The prepared half of #450 can close with D1 (a). The retry half can close
-with this note, since tracking does not amplify the retries. D3 is a
-separate issue from #450.
+| row | untracked p50 / p99 | tracked p50 / p99 | delta p50 / p99 | wall per commit | retries/op |
+|---|---|---|---|---|---|
+| C3 baseline, `split` (`t` writer, `begin`) | 33.0 / 44.4 | 68.8 / 107.2 | +35.9 / +62.8 | 58.7 -> 78.6 | 0.26 -> 0.57 |
+| C3 baseline, vector writer | 77.3 / 142.5 | 76.6 / 152.4 | -0.7 / +9.9 | | 0 -> 0 |
+| new `split` (`t` writer, statement) | 28.0 / 118.4 | 69.0 / 184.2 | +41.0 / +65.7 | 52.2 -> 50.2 | 0 -> 0 |
+| new, vector writer | 97.0 / 211.1 | 88.0 / 208.2 | -9.0 / -2.9 | | 0 -> 0 |
+| same run, `solo` | 35.7 / 61.8 | 72.2 / 130.0 | +36.5 / +68.2 | 38.5 -> 76.1 | 0 -> 0 |
+
+- **What the old row measured.** The old `t` writer starved behind the
+  vector writer. Its p50 and p99 came from the operations that ran after
+  the vector writer had finished, so they were solo numbers, and its
+  retries were starvation divided by the cost of one attempt.
+- **Retries now.** In every pass, tracked and untracked, all 2000 `t`
+  commits land while the vector writer runs, and neither writer retries
+  (`mw 3` with the dump).
+- **Wall per commit** now counts two writers that overlap. It no longer
+  rises with tracking (52 -> 50); the old row's 58.7 -> 78.6 was mostly
+  the vector run plus the `t` writer's serial tail.
+- **The tracking delta for `t`** is +41 / +66 µs, close to solo's
+  +36 / +68 in the same run. Two members committing at once add no
+  tracking cost beyond solo's, within this run's noise.
+- **Overlap cost.** The p99 values of both writers rise above the C3
+  baseline, tracked and untracked alike: the writers now really overlap,
+  and this run was loaded.
+- **The vector writer's** tracking delta stays within noise (it is
+  untracked).
+
+Not part of the row: with the `t` writer on `beginImmediate` instead (a
+temporary switch, `mw 2`, load 3.5 to 7.4), it also makes progress:
+
+- 0 retries;
+- all 2000 commits during the vector run;
+- but it waits for gaps between the vector writer's reservations: p99
+  1.6 to 3.4 ms and maximum 13 to 24 ms, against p50 24 (untracked) or
+  60 to 70 (tracked).
+
+So docs/concurrency.md points to `beginImmediate` for progress, not for
+latency.

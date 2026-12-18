@@ -43,8 +43,12 @@
 //! - solo: one writer of `t`, one-row transactions (BEGIN, UPDATE, COMMIT);
 //! - same: two threads, each its own handle, writing disjoint rows of `t`
 //!   (one member: they serialize; a Conflict or Busy is retried);
-//! - split: one thread writes `t` in main, the other puts vectors into a
-//!   bound vector store (another member);
+//! - split: one thread writes `t` in main with the UPDATE as a statement
+//!   outside a transaction (it reads only main), the other puts vectors
+//!   into a bound vector store (another member). A `begin` transaction
+//!   would count the vector member as read and starve behind the vector
+//!   writer's commits (#545), so its retries would measure starvation,
+//!   not the two members committing at once;
 //! - prepared: one writer; each transaction declares main, updates `t`,
 //!   prepares and commits by resolution (two-phase);
 //! - prepared4: as prepared, also updating a row of each of four untracked
@@ -479,6 +483,9 @@ const mw_rows = 1000;
 /// A writer thread of an `mw` sample: its latencies (ns) and retries.
 const MwWriter = struct {
     kind: enum { table, vectors, prepared },
+    /// Table writers: run the UPDATE as a statement outside a transaction
+    /// instead of BEGIN, UPDATE, COMMIT.
+    statement: bool = false,
     /// Untracked tables `o1`.. a prepared transaction also updates.
     extra: usize = 0,
     index: usize,
@@ -585,7 +592,7 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
         switch (w.kind) {
             .table => while (true) {
                 attempt = now();
-                db.begin() catch |err| {
+                if (!w.statement) db.begin() catch |err| {
                     if (!retryable(err)) return err;
                     noteRetry(w, k, 0, err);
                     continue;
@@ -598,12 +605,13 @@ fn mwRun(shared: *MwShared, w: *MwWriter) !void {
                         break :blk err;
                     };
                     try update.reset();
+                    if (w.statement) break :blk null;
                     stage = 2;
                     db.commit() catch |err| break :blk err;
                     break :blk null;
                 };
                 if (ok) |err| {
-                    db.rollback() catch {};
+                    if (!w.statement) db.rollback() catch {};
                     if (!retryable(err)) return err;
                     noteRetry(w, k, stage, err);
                     continue;
@@ -705,7 +713,7 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
     const dump = std.c.getenv("ZOVA_MW_DUMP") != null;
     var shared: MwShared = .{ .path = path, .tracked = tracked, .dump = dump };
     var writers: [2]MwWriter = .{
-        .{ .kind = if (scenario == .prepared or scenario == .prepared4) .prepared else .table, .index = 0, .extra = if (scenario == .prepared4) 4 else 0 },
+        .{ .kind = if (scenario == .prepared or scenario == .prepared4) .prepared else .table, .index = 0, .extra = if (scenario == .prepared4) 4 else 0, .statement = scenario == .split },
         .{ .kind = if (scenario == .split) .vectors else .table, .index = 1 },
     };
     const count: usize = if (scenario == .same or scenario == .split) 2 else 1;
