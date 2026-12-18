@@ -77,6 +77,13 @@ nothing.
 ordinary CWAL, with the same preconditions. Existing standbys cannot follow
 the set after that.
 
+An enable or a disable that a crash or a power loss interrupts is finished or
+rolled back by the next read-write open that has the set alone. One state
+from earlier 2.0 pre-releases is not: a power loss inside their disable could
+leave a member's header plain beside a `-zwal` file that still holds frames.
+Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
+copy out what the files hold with `zova salvage`.
+
 While replication is enabled, the set stays in CWAL mode and binds or unbinds
 no stores. Binding one of its files to another database is refused with
 `ZOVA_BOUND_STORE_INVALID`.
