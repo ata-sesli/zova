@@ -3117,8 +3117,9 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
 // recovery relies on.
 // ---------------------------------------------------------------------
 
-/// A creation's own files, its node state and its apply record.
-const creation_tags = cellTags("standby") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("record");
+/// A creation's own files, its node state (its file and named steps) and
+/// its apply record.
+const creation_tags = cellTags("standby") ++ "," ++ cellTags("raw") ++ ",node-state-written,node-state-renamed," ++ cellTags("record");
 
 /// A promotion's operations from the fence on: the fence, the prepare
 /// files, node states `promoting` and `promoted`, and the rename that ends

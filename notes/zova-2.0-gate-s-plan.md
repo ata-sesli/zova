@@ -185,6 +185,20 @@ This list comes from reading the test names and the tags they use. Step 1 in
        the database and resumes or cancels the row, and then runs the kill
        matrix's end checks. Its mutation, `commit-failure-ignored` (a batch
        that goes on as if its failed commit had committed), is caught.
+   - Failure-only VFS sites with no durable write (group D, 2026-12-19):
+     `cwal.zig` `vfsOpen` (`fault.shouldFail("open-db")`/`"open-wal"`)
+     and `readThrough` (`"read-db"`/`"read-wal"`).
+     - The injected failure fails a database or WAL file's open before the
+       real open runs (`SQLITE_CANTOPEN`), or fails a read from one
+       (`SQLITE_IOERR_READ`).
+     - Neither site writes to any file. A failure there leaves every file as
+       the last durable step left it, and SQLite returns the error to its
+       caller. Kill and power loss do not apply (n/a in the table).
+     - The open's only durable effect, creating the file, is a separate
+       site (`open-create`), swept with kills and power loss. A read has no
+       durable effect at all.
+     - An EIO test for these four tags is optional, and lane C chose to
+       skip it.
 2. **Seed knob (lane S).**
    - A build option, `-Dpowerloss-seeds=N` (default 1, which keeps CI
      unchanged), multiplies every power-loss sweep's seeds per event.
