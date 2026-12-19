@@ -2405,9 +2405,9 @@ var adopt_after: u64 = 0;
 /// stop once the override is dropped, without syncing anything more.
 fn adoptPoint(name: []const u8) void {
     if (std.mem.eql(u8, name, "path-adopt-committed")) {
-        if (adopt_after == 0) cwal.fault.crash();
+        if (adopt_after == 0) cwal.test_delay.crashAt(name);
         cwal.fault.crash_at = cwal.fault.count() + adopt_after;
-    } else if (std.mem.eql(u8, name, "path-adopt-dropped")) std.c._exit(0);
+    } else if (std.mem.eql(u8, name, "path-adopt-dropped")) cwal.test_delay.exitAt(name);
 }
 
 /// A reader whose open transaction keeps main's WAL from being copied past
@@ -3167,6 +3167,103 @@ test "S1 mutations: an unsynced standby copy, node state, map rewrite, member fi
     defer stream.deinit();
     try expectPowerLossCaught(PromotePreparesScenario, &stream, promote_fence_loss_tags, "fence-dir-unsynced");
     try expectPowerLossCaught(PromotePreparesScenario, &stream, promote_fence_loss_tags, "node-state-unsynced");
+}
+
+// ---------------------------------------------------------------------
+// S1 step 3 (#370): power loss, ENOSPC and EIO at an export's files.
+// ---------------------------------------------------------------------
+
+/// A bootstrap export's operations: its directory, member files,
+/// `prepared` and `position`, and the named steps between them; under
+/// power loss also its own cut (`replExport` through `replCutOpen`): the
+/// cut's envelope, the state store and the retired sidecars' deletion.
+const export_fail_tags = cellTags("export");
+const export_loss_tags = export_fail_tags ++ ",export-member,export-prepared,export-copied,export-position," ++ cut_loss_points;
+
+/// The named steps of a cut (`replCutOpen`, `repl_history.cut`) and of the
+/// state store it ends with.
+const cut_loss_points = "repl-cut-appended,repl-cut-synced,repl-state-write,repl-state_written,repl-state_synced,repl-cut-counted,repl-cut-before-retired";
+
+/// An export of a source with one cut and a commit not cut yet, as the
+/// export kill sweep's: the export's own cut, the member files, `prepared`
+/// and `position`.
+const ExportScenario = struct {
+    cell: Cell,
+    set: export_tests.Set,
+
+    fn init(s: *ExportScenario, _: anytype) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        s.set = .{};
+        try s.set.create(s.cell.tmp.sub_path[0..]);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        try export_tests.write(&db, 0);
+        _ = try export_tests.cut(&db);
+        // Not cut yet: the export's own cut takes it.
+        try export_tests.write(&db, 1);
+    }
+    fn deinit(s: *ExportScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const ExportScenario) Job {
+        return .{ .kind = .export_bootstrap, .main = s.set.main, .bootstrap = s.set.bootstrap, .progress = s.cell.progress };
+    }
+    /// A valid `position`, the export's last write, means a complete
+    /// bootstrap: everything it names was durable before it. Without one,
+    /// as documented, delete the directory and export again. Either way a
+    /// standby follows the source. Returns whether the bootstrap was
+    /// complete.
+    fn check(s: *ExportScenario, _: anytype, complete: bool) !bool {
+        const recorded = try validPosition(s.set.bootstrap);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        var exported = true;
+        if (replication.Standby.create(s.set.standby, s.set.bootstrap)) |_| {} else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(!complete and !recorded);
+            exported = false;
+            try s.cell.tmp.dir.deleteTree(std.testing.io, "bootstrap");
+            _ = try db.exportBootstrap(s.set.bootstrap, null);
+            try replication.Standby.create(s.set.standby, s.set.bootstrap);
+        }
+        var handle = try replication.Standby.open(testing.allocator, s.set.standby);
+        defer handle.close();
+        try export_tests.expectSame(&db, s.set.standby, 2);
+        try export_tests.write(&db, 2);
+        _ = try export_tests.cut(&db);
+        try export_tests.follow(&db, &handle);
+        try export_tests.expectSame(&db, s.set.standby, 3);
+        return exported;
+    }
+};
+
+/// Whether `<dir>/position` holds a bootstrap position.
+fn validPosition(dir: [:0]const u8) !bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{dir}, 0);
+    const bytes = fixtures.readFile(testing.allocator, path) catch return false;
+    defer testing.allocator.free(bytes);
+    if (bytes.len != sidecar_module.record_slot_len) return false;
+    _ = sidecar_module.decodeBootstrapPosition(bytes[0..sidecar_module.record_slot_len]) catch return false;
+    return true;
+}
+
+test "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var none: void = {};
+    const stats = try sweepCellPowerLoss(ExportScenario, &none, "export", export_loss_tags, "");
+    std.debug.print("export, power loss: {d} runs, {d} killed, {d} exported again, {d} complete\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(ExportScenario, &none, "export", export_fail_tags);
+    std.debug.print("export: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "S1 export mutation: a member file left unsynced is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var none: void = {};
+    try expectPowerLossCaught(ExportScenario, &none, export_loss_tags, "export-unsynced-member");
 }
 
 // ---------------------------------------------------------------------
