@@ -31,7 +31,6 @@ const sidecar_module = @import("replication_sidecar.zig");
 const Error = sidecar_module.Error;
 const Cut = sidecar_module.Cut;
 const libc = sidecar_module.libc;
-const syncDir = sidecar_module.syncDir;
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const members_name = "members";
@@ -202,11 +201,11 @@ pub const Writer = struct {
     pub fn open(allocator: std.mem.Allocator, main_path: []const u8, applied: *const sidecar_module.Record) Error!Writer {
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = try membersDir(&dir_buffer, main_path);
-        if (std.c.mkdir(dir.ptr, 0o755) == 0) {
+        if (sidecar_module.cellMkdir("map", dir) == 0) {
             // #302: a new directory reaches the disk with its parent.
-            try syncDir(dir);
+            try sidecar_module.cellSyncDir("map", dir);
             var parent_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            try syncDir(try sidecar_module.dirPath(&parent_buffer, main_path));
+            try sidecar_module.cellSyncDir("map", try sidecar_module.dirPath(&parent_buffer, main_path));
         } else if (std.c._errno().* != sys.EEXIST) return error.Io;
 
         const found = try loadDecoded(allocator, main_path);
@@ -255,9 +254,9 @@ pub const Writer = struct {
         if (records.len == 0) return;
         var bytes: [max_members * record_len]u8 = undefined;
         for (records, 0..) |r, i| r.encode(bytes[i * record_len ..][0..record_len]);
-        try sidecar_module.writeAll(writer.fd, bytes[0 .. records.len * record_len], writer.len);
+        try sidecar_module.cellWrite("map", writer.fd, bytes[0 .. records.len * record_len], writer.len);
         sidecar_module.crashPoint("map-written");
-        if (sidecar_module.syncDurably(writer.fd, .data) != 0) return error.Io;
+        try sidecar_module.cellSync("map", writer.fd, .data);
         sidecar_module.crashPoint("map-synced");
         writer.records.items.appendSlice(writer.allocator, records) catch return error.NoMemory;
         writer.len += records.len * record_len;
@@ -277,24 +276,25 @@ fn sameRecords(a: []const Record, b: []const Record) bool {
 fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Error!void {
     var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp = try mapPath(&tmp_buffer, main_path, ".new");
-    const fd = libc.open(tmp.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
-    if (fd < 0) return error.Io;
+    // What an interrupted rewrite left.
+    if (sys.access(tmp.ptr, sys.F_OK) == 0) try sidecar_module.cellUnlink("map", tmp);
+    const fd = try sidecar_module.cellCreate("map", tmp);
     {
         defer _ = sys.close(fd);
         var header: [record_len]u8 = undefined;
         encodeHeader(&header);
-        try sidecar_module.writeAll(fd, &header, 0);
+        try sidecar_module.cellWrite("map", fd, &header, 0);
         for (records, 0..) |r, i| {
             var bytes: [record_len]u8 = undefined;
             r.encode(&bytes);
-            try sidecar_module.writeAll(fd, &bytes, record_len * (1 + i));
+            try sidecar_module.cellWrite("map", fd, &bytes, record_len * (1 + i));
         }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
-        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
+        try sidecar_module.cellSync("map", fd, .full);
     }
     sidecar_module.crashPoint("map-rewritten");
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (sys.rename(tmp.ptr, (try mapPath(&path_buffer, main_path, "")).ptr) != 0) return error.Io;
+    try sidecar_module.cellRename("map", tmp, try mapPath(&path_buffer, main_path, ""));
     sidecar_module.crashPoint("map-renamed");
-    try syncDir(dir);
+    try sidecar_module.cellSyncDir("map", dir);
 }

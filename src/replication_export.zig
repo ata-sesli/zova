@@ -58,7 +58,7 @@ pub var test_during_copy: if (builtin.is_test) ?*const fn () anyerror!void else 
 pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) Error!Position {
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dest_dir}, 0) catch return error.Io;
-    if (std.c.mkdir(dir.ptr, 0o755) != 0) return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
+    if (sidecar_module.cellMkdir("export", dir) != 0) return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
     var copier: Copier = .{ .dir = dir };
     errdefer copier.removeFiles();
     // `copy` runs only after the cut, and its registration, is stored.
@@ -91,15 +91,15 @@ pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const
 
     // The member files' and `prepared`'s names are durable before
     // `position` names them.
-    try sidecar_module.syncDir(dir);
+    try sidecar_module.cellSyncDir("export", dir);
     var position: [sidecar_module.record_slot_len]u8 = undefined;
     sidecar_module.encodeBootstrapPosition(&record, &position);
     try copier.writeFile(sidecar_module.bootstrap_position_name, &position);
     sidecar_module.crashPoint("export-position");
-    try sidecar_module.syncDir(dir);
+    try sidecar_module.cellSyncDir("export", dir);
     var parent_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const parent_path = std.fmt.bufPrintSentinel(&parent_buffer, "{s}", .{dest_dir}, 0) catch return error.Io;
-    try sidecar_module.syncDir(sidecar_module.parentOf(parent_path));
+    try sidecar_module.cellSyncDir("export", sidecar_module.parentOf(parent_path));
     return .{ .history_id = copier.history_id, .k = k };
 }
 
@@ -136,12 +136,12 @@ const Copier = struct {
                 const rc = zova_page_read(db, member.schema.ptr, pgno, page.ptr, @intCast(page.len));
                 if (rc == c.SQLITE_NOMEM) return error.NoMemory;
                 if (rc != c.SQLITE_OK) return error.Sqlite;
-                try sidecar_module.writeAll(fd, page, @as(u64, pgno - 1) * member.page_size);
+                try sidecar_module.cellWrite("export", fd, page, @as(u64, pgno - 1) * member.page_size);
             }
             sidecar_module.crashPoint("export-member");
             if (builtin.is_test and self.count == 1) if (test_during_copy) |hook| hook() catch return error.Io;
             // A new file: fsync, not fdatasync, so its size reaches the disk.
-            if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
+            try sidecar_module.cellSync("export", fd, .full);
         }
     }
 
@@ -154,25 +154,23 @@ const Copier = struct {
         const fd = try self.create(sidecar_module.bootstrap_prepared_name);
         self.prepared_written = true;
         defer _ = sys.close(fd);
-        try sidecar_module.writeAll(fd, bytes, 0);
+        try sidecar_module.cellWrite("export", fd, bytes, 0);
         sidecar_module.crashPoint("export-prepared");
-        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
+        try sidecar_module.cellSync("export", fd, .full);
     }
 
     fn create(self: *Copier, name: []const u8) Error!c_int {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ self.dir, name }, 0) catch return error.Io;
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
-        return fd;
+        return sidecar_module.cellCreate("export", path);
     }
 
     fn writeFile(self: *Copier, name: []const u8, bytes: []const u8) Error!void {
         const fd = try self.create(name);
         self.position_written = true;
         defer _ = sys.close(fd);
-        try sidecar_module.writeAll(fd, bytes, 0);
-        if (sidecar_module.syncDurably(fd, .full) != 0) return error.Io;
+        try sidecar_module.cellWrite("export", fd, bytes, 0);
+        try sidecar_module.cellSync("export", fd, .full);
     }
 
     /// After a failed export: remove `position` first, then the member
