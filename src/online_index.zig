@@ -350,6 +350,9 @@ pub const Mutation = enum {
     /// `cancel-stale-by-table`: a cancellation takes a row as stale when
     /// its table has no index of its name, even if another table has one.
     cancel_stale_by_table,
+    /// `commit-failure-ignored`: a batch or a cancellation batch whose
+    /// commit fails (ENOSPC, EIO) goes on as if it had committed.
+    commit_failure_ignored,
 
     // Mutations of code outside a build, selected through `test_mutation`.
 
@@ -1782,7 +1785,7 @@ pub const Build = struct {
         const owns = try self.writeState(consumed, hi == null and !self.unique);
         crashPoint("batch-commit");
         const t4 = monotonicNs();
-        try db.commit();
+        db.commit() catch |err| if (self.options.mutation != .commit_failure_ignored) return err;
         const t5 = monotonicNs();
         crashPoint("batch");
         if (hi == null) crashPoint("last-batch");
@@ -1906,7 +1909,7 @@ pub const Build = struct {
         }
         if (dropped) crashPoint("cancel-drop") else crashPoint("cancel-commit");
         const t4 = monotonicNs();
-        try db.commit();
+        db.commit() catch |err| if (mutation != .commit_failure_ignored) return err;
         const t5 = monotonicNs();
         crashPoint("cancel-batch");
         imposter = false;
