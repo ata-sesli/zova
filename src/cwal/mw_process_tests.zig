@@ -1665,6 +1665,61 @@ fn n3bDeclared(s: *Scenario) !void {
     return n3b(s, 'd');
 }
 
+/// N3c (#565): an optimistic transaction B reads m1, then writer A's commit
+/// on m1 stops between its two wal-index header copies, holding R[m1] EX,
+/// and B writes m1. The header looks torn, but only a dead writer's is.
+/// `resumes`: A goes on after 100 ms; B's write waits for it and is refused
+/// as `Conflict` (m1 changed since B read it). `stays`: A stays stopped
+/// past B's busy timeout; B's write is refused as `Busy`. `dies`: A is
+/// killed there; B's write must not wait for the busy timeout. A plain
+/// SQLite error is never right: callers retry only `Busy` and `Conflict`.
+fn tornLive(comptime case: enum { resumes, stays, dies }) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const a = try s.proc("a", .{ .env = &.{.{ if (case == .dies) "CWAL_KILL" else "CWAL_PAUSE", "hdr-m1" }} });
+            const b = try s.proc("b", .{ .wait_ms = switch (case) {
+                .resumes => 5000,
+                .stays => 200,
+                .dies => 10_000,
+            } });
+            _ = b.begin(2, 2, 2, 'o');
+            const g = View.of(b.get(1, 0));
+            _ = a.begin(1, 0, 2, 'o');
+            _ = a.put(1, 0);
+            a.commitAsync();
+            if (case == .dies) {
+                s.note("A commit: {?s}", .{a.commitDone(15_000)});
+                a.kill();
+            } else if (!a.reached("hdr-m1")) {
+                return s.violation("HARNESS A did not stop between its header copies", .{});
+            }
+            const start = now();
+            b.send("put 1 0", .{});
+            if (case == .resumes) {
+                sleepMs(100);
+                a.go("hdr-m1");
+            }
+            const got = b.reply(15_000);
+            const ms = (now() - start) / std.time.ns_per_ms;
+            const reply = View.of(got);
+            const res: ?[]const u8 = if (got != null) reply.slice() else null;
+            b.active = false;
+            _ = b.call("rollback", .{});
+            if (case == .stays) a.go("hdr-m1");
+            if (case != .dies) s.note("A commit: {?s}", .{a.commitDone(15_000)});
+            s.note("B get m1 {s}; put m1 after {d} ms: {?s}", .{ g.slice(), ms, res });
+            switch (case) {
+                .resumes => if (!eq(res, "err Conflict")) s.violation("N3c B's write during A's header copies: {?s}, want Conflict", .{res}),
+                .stays => if (!eq(res, "err Busy")) s.violation("N3c B's write past its busy timeout: {?s}, want Busy", .{res}),
+                .dies => {
+                    if (!(isOk(res) or eq(res, "err Conflict") or eq(res, "err Busy"))) s.violation("N3c B's write after A died: {?s}", .{res});
+                    if (ms > 5000) s.violation("N3c B's write waited {d} ms for a dead writer", .{ms});
+                },
+            }
+        }
+    }.run;
+}
+
 // ---------------------------------------------------------------------------
 // H: reads of a member whose wal-index was rebuilt past a torn commit (#416)
 // ---------------------------------------------------------------------------
@@ -4003,6 +4058,12 @@ test "mw H4 reads across fence recovery after a healed rebuild (#416)" {
 
 test "mw H7 reads while fence recovery waits for an outside reader (#416)" {
     try directed("H7 waiting recovery", 3, readDuringWait, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-ckpt-held" }});
+}
+
+test "mw N3c a live writer's header between its copies is not torn (#565)" {
+    try directed("N3c live writer resumes", 2, tornLive(.resumes), &.{.occ}, &.{.{ .mode = .occ, .mutate = "gate-torn-at-once" }});
+    try directed("N3c live writer stays", 2, tornLive(.stays), &.{.occ}, &.{.{ .mode = .occ, .mutate = "gate-rebuild-no-refusal" }});
+    try directed("N3c writer dies", 2, tornLive(.dies), &.{.occ}, &.{});
 }
 
 test "mw H8 a snapshot open finds a header torn after its cut (#554)" {

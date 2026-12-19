@@ -271,8 +271,13 @@ pub const fault = struct {
     /// checkpoint lock rebuilds a torn wal-index inside the open, before
     /// #554),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
-    /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
-    /// commit validates no member it read), "occ-no-generation-check" (an
+    /// first reservation), "gate-torn-at-once" (the write gate takes an
+    /// invalid wal-index header for a torn one at once, though a live
+    /// writer may be between its two copies, before #565),
+    /// "gate-rebuild-no-refusal" (a rebuild the gate cannot take R[m] EX
+    /// for records no refusal, so the write fails with SQLITE_BUSY that no
+    /// busy handler retries, before #565), "stmt-occ-no-read-set" (a
+    /// statement's optimistic commit validates no member it read), "occ-no-generation-check" (an
     /// optimistic commit ignores a membership change since its begin),
     /// "no-generation-restart" (a begin keeps the handle's old membership
     /// generation). Live membership (#295): "skip-pending-key" (handles
@@ -1722,6 +1727,10 @@ pub const test_delay = struct {
     /// SQLite maps the wal-indexes: widens the window in which that handle
     /// can die (see aloneAfterMapping).
     pub var alive_delay_us: u32 = 0;
+    /// Sleep between a commit's two wal-index header copies (`hdr-m`):
+    /// widens the window in which another handle sees a live writer's
+    /// header as torn (#565).
+    pub var hdr_delay_us: u32 = 0;
     /// `CWAL_DELAY_POINTS=name=us[,name=us...]`: sleep at named points
     /// around the checkpoint counter (see `point`).
     var points: [8]struct { name: []const u8, us: u32 } = undefined;
@@ -1887,6 +1896,7 @@ fn registerHooks() void {
     test_delay.ckpt_open_delay_us = @intCast(envU64("CWAL_CKPT_OPEN_DELAY_US") orelse 0);
     test_delay.ckpt_scan_delay_us = @intCast(envU64("CWAL_CKPT_SCAN_DELAY_US") orelse 0);
     test_delay.alive_delay_us = @intCast(envU64("CWAL_ALIVE_DELAY_US") orelse 0);
+    test_delay.hdr_delay_us = @intCast(envU64("CWAL_HDR_DELAY_US") orelse 0);
     test_delay.parsePoints();
     if (sys.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
     if (sys.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
@@ -2426,7 +2436,10 @@ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
     if (hooks and f.kind == .main_db) {
         if (connFor(f)) |conn| {
             const b = slotBit(f.member);
-            if (conn.in_commit and conn.frame_seen & b != 0 and conn.write_locked & b != 0) test_delay.hitm("hdr-m", f.member);
+            if (conn.in_commit and conn.frame_seen & b != 0 and conn.write_locked & b != 0) {
+                test_delay.hitm("hdr-m", f.member);
+                if (test_delay.hdr_delay_us > 0) _ = sys.usleep(test_delay.hdr_delay_us);
+            }
         }
     }
     realMethods(f).xShmBarrier.?(f.real);
@@ -6092,6 +6105,35 @@ pub const Conn = struct {
         return readHeaderCopies(f, &hdr) orelse false;
     }
 
+    /// Whether member m's wal-index header is torn, so that SQLite asks
+    /// for the WAL write lock to rebuild it. By `liveHeader`'s rule: only
+    /// a holder of R[m] EX writes the header, so an invalid one is torn
+    /// when this handle holds R[m] or can take R[m] EX now (its writer
+    /// died between the two copies, or it is uninitialised). Otherwise a
+    /// live writer is between its two copies: wait, up to the busy
+    /// timeout, for a valid header or a free R[m] (#565). An unmapped
+    /// wal-index counts as torn, as before.
+    fn headerTorn(conn: *Conn, m: usize) bool {
+        const f = conn.member_db[m] orelse return true;
+        var hdr: [48]u8 = undefined;
+        if (readHeaderCopies(f, &hdr) orelse false) return false;
+        if (fault.mutated("gate-torn-at-once")) return true;
+        if ((conn.r_ex | conn.r_sh) & slotBit(m) != 0) return true;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            if (tries % 64 == 0 and conn.tryR(m, true)) {
+                const valid = readHeaderCopies(f, &hdr) orelse false;
+                ofd.unlock(conn.lock_fd, rByte(m));
+                return !valid;
+            }
+            // The rebuild path then refuses the write as `Busy`.
+            if (monotonicNs() > deadline) return true;
+            _ = sys.usleep(10);
+            if (readHeaderCopies(f, &hdr) orelse return true) return false;
+        }
+    }
+
     /// A member's live wal-index header. Only a holder of R[m] EX updates
     /// it, so an invalid header is definitive when the caller holds R[m]
     /// (`held`) or can take R[m] EX now: its writer died between the two
@@ -6446,12 +6488,12 @@ pub const Conn = struct {
         if (fault.mutated("no-gate")) return true;
         if (conn.alone_held) return conn.aloneWrite(m);
         // A wal-index rebuild only reads the member.
-        if (conn.declared != null and conn.outsideFootprint(m, conn.shmHeaderValid(m))) return false;
-        const b = slotBit(m);
-        // With an invalid header, SQLite asks for the lock to rebuild the
+        // With a torn header, SQLite asks for the lock to rebuild the
         // wal-index, not to write (a write after an invalid header ends in
         // SQLITE_BUSY_SNAPSHOT, before any frame).
-        const rebuild = !conn.shmHeaderValid(m);
+        const rebuild = conn.headerTorn(m);
+        if (conn.declared != null and conn.outsideFootprint(m, !rebuild)) return false;
+        const b = slotBit(m);
         // The replication backpressure policy (#361), before any frame: a
         // checkpoint of m (which copies) and a rebuild write none.
         if (!rebuild and conn.ckpt_member == null) if (conn.repl) |r| if (repl_source.backpressureArmed(r.shared)) if (conn.member_db[m]) |f| if (liveOf(f)) |live| {
@@ -6512,6 +6554,16 @@ pub const Conn = struct {
                 if (err == error.Fenced and fault.mutated("no-fenced-rebuild")) return false;
                 if (!conn.tryR(m, true)) return false;
                 conn.r_ex |= b;
+            },
+            // Another handle holds R[m]: refused as `Busy`, which a caller
+            // retries. Without a refusal SQLite returns SQLITE_BUSY, which
+            // no busy handler retries inside a transaction (#565).
+            error.Busy => {
+                if (!fault.mutated("gate-rebuild-no-refusal")) {
+                    conn.stats.gate_refusals += 1;
+                    conn.refused = .busy;
+                }
+                return false;
             },
             else => return false,
         };
