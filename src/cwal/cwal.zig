@@ -267,6 +267,8 @@ pub const fault = struct {
     /// does not compare the marker root page with the torn commit's copy),
     /// "no-torn-page-check" (recovery does not look for a page of the torn
     /// commit that an outside checkpointer copied before it died, R6),
+    /// "snap-clean-unsynced" (an alone open clears the clean-close flag of
+    /// `-cwal-snap` without making it durable, #561),
     /// "open-rebuilds-inside" (a snapshot open that holds SQLite's
     /// checkpoint lock rebuilds a torn wal-index inside the open, before
     /// #554),
@@ -1799,7 +1801,8 @@ pub const test_delay = struct {
     /// commit), cut-m (a cut read m's header), solo-cut-m (a cut is before
     /// a published commit that writes m alone), snap (a cut taken, snapshots
     /// not opened), pin-m (a read without a cut pinned m),
-    /// recover-begin and recover-truncate (alone recovery),
+    /// recover-begin and recover-truncate (alone recovery), snap-synced
+    /// (an alone open made the cleared clean-close flag durable, #561),
     /// rebuilt-m (wal-index rebuilt outside a transaction), ckpt-m (a
     /// checkpoint of m holds R[m]), fence-begin, fence-reserved,
     /// fence-member-m and fence-truncated-m (online fence recovery),
@@ -5715,6 +5718,19 @@ pub const Conn = struct {
         // until this handle's last close, a death leaves it clear.
         const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
         @atomicStore(u32, &p.clean, 0, .seq_cst);
+        // The cleared flag reaches the disk before any commit can take a
+        // number (#561). The page is a shared mapping: writeback stores its
+        // OS pages in any order, so a power loss could otherwise keep an
+        // older first page (a set flag and an old counter) beside newer
+        // stamps of a later clean close, and the next alone open would
+        // trust that counter. With the flag durably clear, the disk shows
+        // it set only after this session's own last close wrote it; if that
+        // close's stamps or flag did not reach the disk, recovery reads the
+        // markers.
+        if (!fault.mutated("snap-clean-unsynced")) {
+            try conn.syncSnap();
+            test_delay.hit("snap-synced");
+        }
         const max_txn = try conn.recover(clean);
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
         if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
@@ -5744,6 +5760,16 @@ pub const Conn = struct {
         @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
         if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+    }
+
+    /// Write `-cwal-snap`'s mapping to the disk: msync, which POSIX defines
+    /// for a shared mapping, then F_FULLFSYNC on Darwin, whose msync does
+    /// not flush the drive's write cache (`syncDurably`). On Linux, msync
+    /// with MS_SYNC syncs the file range as fdatasync does.
+    fn syncSnap(conn: *Conn) Error!void {
+        const base: *align(std.heap.page_size_min) const anyopaque = @ptrCast(@alignCast(conn.snap.?));
+        if (std.c.msync(base, snap_page_size, std.c.MSF.SYNC) != 0) return error.Io;
+        if (full_fsync and syncDurably(conn.snap_fd) != 0) return error.Io;
     }
 
     /// Repair interrupted cross-file commits. Runs only while this handle is
