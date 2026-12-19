@@ -361,16 +361,22 @@ fn runCase(protocol: Protocol, case: Case) !void {
         // build leaves its index.
         try testing.expectEqual(!case.cancelled(), has_index);
     }
+    try expectFinished(&m, case);
+}
 
+/// A finished build or cancellation: a valid database, no build row, no
+/// build consumer, no build-owned tracking, and the index built (equal to
+/// the oracle) or gone.
+fn expectFinished(m: *Conn, case: Case) !void {
     try testing.expect(try oit.integrityOk(m.db));
-    try testing.expectEqual(@as(i64, 0), try count(&m, "select count(*) from _zova_index_builds"));
-    try testing.expectEqual(@as(i64, 0), try count(&m, "select count(*) from _zova_ct_consumers where name like '\\_zova\\_index\\_build:%' escape '\\'"));
+    try testing.expectEqual(@as(i64, 0), try count(m, "select count(*) from _zova_index_builds"));
+    try testing.expectEqual(@as(i64, 0), try count(m, "select count(*) from _zova_ct_consumers where name like '\\_zova\\_index\\_build:%' escape '\\'"));
     // The build started the table's tracking: it is gone.
-    try testing.expectEqual(@as(i64, 0), try count(&m, "select count(*) from _zova_ct_state"));
+    try testing.expectEqual(@as(i64, 0), try count(m, "select count(*) from _zova_ct_state"));
     if (case.cancelled()) {
-        try testing.expectEqual(@as(i64, 0), try count(&m, "select count(*) from sqlite_schema where name = 'ix'"));
+        try testing.expectEqual(@as(i64, 0), try count(m, "select count(*) from sqlite_schema where name = 'ix'"));
     } else {
-        try expectOracle(&m, case.target.spec());
+        try expectOracle(m, case.target.spec());
     }
 }
 
@@ -401,5 +407,141 @@ test "online index: a mid-delete kill of a cancellation that does not lower its 
         oit.expecting_failure = true;
         defer oit.expecting_failure = false;
         try testing.expect(!try oit.integrityOk(m.db));
+    }
+}
+
+// ENOSPC and EIO at a batch or a cancellation commit (Gate S S1, #370).
+// A build does no file I/O of its own: its durable steps are SQLite commits
+// on main. Each WAL write and the WAL sync of one build batch, and of a
+// cancellation's first batch, fails in turn with ENOSPC or EIO (a sync
+// fails with EIO either way), on a CWAL set: plain-WAL files use SQLite's
+// default VFS, which has no fault hooks. Then the same build steps again
+// (`retry`), or the database is opened again and the row resumed or
+// cancelled (`reopen`), under more writes, to the end state the kill matrix
+// checks.
+
+/// The commit's durable steps: each frame write and the sync of the WAL.
+const commit_fail_tags = "write-wal,sync-wal";
+
+const Fault = enum { enospc, eio };
+const Resume = enum { retry, reopen };
+
+const FailRun = struct {
+    /// `build` fails the third batch; `cancel` fails the cancellation's
+    /// first batch, which also sets `finishing` and releases the consumer.
+    job: Job,
+    fault: Fault,
+    /// The matching operation of the step that fails.
+    at: u64,
+    resume_by: Resume,
+    mutation: online.Mutation = .none,
+};
+
+/// Fail the `at`th operation tagged `commit_fail_tags` from now on.
+fn failFrom(at: u64, full: bool) void {
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_sticky = false;
+    cwal.fault.fail_full = full;
+    cwal.fault.fail_tag = commit_fail_tags;
+}
+
+fn failNone() void {
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_at = 0;
+    cwal.fault.fail_full = false;
+}
+
+/// One run of the sweep. False when the step has fewer than `at` matching
+/// operations, so nothing failed: the sweep's end.
+fn failedCommitResumes(run: FailRun) !bool {
+    errdefer std.debug.print("{s} {s} at operation {d}, {s}{s}\n", .{ @tagName(run.job), @tagName(run.fault), run.at, @tagName(run.resume_by), if (run.mutation != .none) ", mutated" else "" });
+    const case: Case = .{ .target = .composite, .job = run.job, .point = "", .mutation = run.mutation };
+    var s: Set = undefined;
+    try s.init(.cwal, case.target);
+    defer s.deinit();
+    var h = try s.open();
+    var open = true;
+    defer if (open) h.deinit();
+    var m = h.conn();
+    var buf: [512]u8 = undefined;
+    const sql = try targetSql(&buf, case.target.spec());
+    var build_options = options;
+    build_options.mutation = run.mutation;
+    var build: ?*online.Build = (try online.Build.start(testing.allocator, m.db, m.tracker, sql, build_options)) orelse return error.NoBuild;
+    defer if (build) |b| b.deinit();
+    var writes: Writes = .init(case.target, 2);
+    var batches: usize = 0;
+    while (true) : (batches += 1) {
+        try writes.burst(&m);
+        if (run.job == .build and batches == 2) break;
+        if (run.job == .cancel and try entries(&m) >= 100) {
+            try build.?.cancel();
+            break;
+        }
+        if (try build.?.step()) return error.FinishedEarly;
+    }
+
+    const failures = cwal.fault.failureCount();
+    failFrom(run.at, run.fault == .enospc);
+    const stepped = build.?.step();
+    failNone();
+    if (cwal.fault.failureCount() == failures) {
+        _ = try stepped;
+        return false;
+    }
+    _ = stepped catch {};
+
+    switch (run.resume_by) {
+        .retry => {},
+        .reopen => {
+            build.?.deinit();
+            build = null;
+            h.deinit();
+            open = false;
+            h = try s.open();
+            open = true;
+            m = h.conn();
+            try testing.expect(try oit.integrityOk(m.db));
+            build = if (case.cancelled())
+                try online.Build.cancelBuild(testing.allocator, m.db, m.tracker, "ix", build_options)
+            else
+                try online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "ix", build_options);
+        },
+    }
+    var steps: usize = 0;
+    while (true) : (steps += 1) {
+        if (steps > 10_000) return error.TooManySteps;
+        try writes.burst(&m);
+        if (try build.?.step()) break;
+        try testing.expect(try oit.integrityOk(m.db));
+    }
+    try expectFinished(&m, case);
+    return true;
+}
+
+test "online index: ENOSPC or EIO at each WAL write and sync of a batch or a cancellation commit, then a retry or a reopen, finishes the build or the cancellation" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Job{ .build, .cancel }) |job| {
+        for ([_]Fault{ .enospc, .eio }) |fault| {
+            for ([_]Resume{ .retry, .reopen }) |resume_by| {
+                var at: u64 = 1;
+                while (try failedCommitResumes(.{ .job = job, .fault = fault, .at = at, .resume_by = resume_by })) : (at += 1) {
+                    if (at > 500) return error.SweepTooLong;
+                }
+                std.debug.print("{s}, {s}, {s}: {d} operations failed in turn\n", .{ @tagName(job), @tagName(fault), @tagName(resume_by), at - 1 });
+                try testing.expect(at > 1);
+            }
+        }
+    }
+}
+
+// A negative control: a batch or a cancellation that goes on after its
+// commit failed, as if it had committed, keeps an index statement the
+// database no longer has. Its next step finds the index changed.
+test "online index: a batch or a cancellation that ignores its failed commit stops at its next step" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Job{ .build, .cancel }) |job| {
+        try testing.expectError(error.IndexChanged, failedCommitResumes(.{ .job = job, .fault = .eio, .at = 1, .resume_by = .retry, .mutation = .commit_failure_ignored }));
     }
 }

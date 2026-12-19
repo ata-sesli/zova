@@ -153,6 +153,38 @@ This list comes from reading the test names and the tags they use. Step 1 in
          so its clean-close flag does not count and `recoverAlone` runs a
          full recovery. (The page's own contents are written through the
          mapping, not by a system call, and are outside this list.)
+   - Online index builds (decision 2, 2026-12-18): a written reason for
+     power loss, and one ENOSPC/EIO test.
+     - `src/online_index.zig` makes no file system call. Every durable step
+       of a build, a cancellation or a refusal is one SQLite transaction on
+       main, ended by `db.commit()`. The transaction holds the build row,
+       the index statement (which stores the coverage), the index entries,
+       the build consumer and the tracking. The build writes nothing
+       outside those transactions.
+     - A power loss therefore keeps or loses whole commits. Every state it
+       can leave is a state the kill matrix reaches
+       (`online index: a build, cancellation or refusal killed at every
+       point…`, on plain WAL and on CWAL). The matrix has kill points on both
+       sides of each commit: `oi-batch-commit` and `oi-batch` around a
+       batch, `oi-cancel-commit`/`oi-cancel-drop` and `oi-cancel-batch`
+       around a cancellation batch, and further points at the declaration
+       and the cleanup. After each kill it checks `integrity_check`, then
+       resumes or cancels the build to the offline oracle.
+     - Whether a commit survives a power loss whole is the commit
+       protocol's property, and it is tested there. On CWAL, the CWAL rows
+       of 3.1 test it. On plain WAL, SQLite provides it at its default
+       `synchronous=FULL`, which Zova does not lower. Plain-WAL files use
+       SQLite's default VFS, which has no hooks, so no Zova sweep can drop
+       or tear their writes.
+     - ENOSPC and EIO: `online index: ENOSPC or EIO at each WAL write and
+       sync of a batch or a cancellation commit…`
+       (`src/online_index_crash_tests.zig`, CWAL only for the same reason)
+       makes each WAL write, and then the WAL sync, fail in turn. It does
+       this for a build's third batch and for a cancellation's first
+       batch. After each failure it steps the same build again, or reopens
+       the database and resumes or cancels the row, and then runs the kill
+       matrix's end checks. Its mutation, `commit-failure-ignored` (a batch
+       that goes on as if its failed commit had committed), is caught.
 2. **Seed knob (lane S).**
    - A build option, `-Dpowerloss-seeds=N` (default 1, which keeps CI
      unchanged), multiplies every power-loss sweep's seeds per event.
