@@ -1306,11 +1306,31 @@ pub const raw_file = struct {
     }
 
     /// After reading `bytes` at `offset`: this process's unsynced writes
-    /// there, which the page cache would show every handle (#493).
+    /// there, which the page cache would show every handle (#493), also
+    /// those written under a name the file was renamed from.
     pub fn view(path: [:0]const u8, offset: u64, bytes: []u8) void {
         if (!fault.powerLoss()) return;
         var buf: PathBuf = undefined;
-        if (overlay.find(modelPath(path, &buf), false)) |slot| overlay.applyTo(slot, bytes, @intCast(offset));
+        const p = modelPath(path, &buf);
+        for (overlay.slots.items) |*slot| {
+            if (std.mem.eql(u8, overlay.renamedTo(slot.path), p)) overlay.applyTo(slot, bytes, @intCast(offset));
+        }
+    }
+
+    /// The size of `path` that this process sees: `size`, its size on
+    /// disk, or the end of an unsynced write past it (`view`).
+    pub fn seenSize(path: [:0]const u8, size: u64) u64 {
+        if (!fault.powerLoss()) return size;
+        var buf: PathBuf = undefined;
+        const p = modelPath(path, &buf);
+        var end: u64 = size;
+        for (overlay.slots.items) |*slot| {
+            if (!std.mem.eql(u8, overlay.renamedTo(slot.path), p)) continue;
+            for ([_][]overlay.Pending{ slot.ghosts.items, slot.pending.items }) |list| {
+                for (list) |w| end = @max(end, @as(u64, @intCast(w.offset)) + w.data.len);
+            }
+        }
+        return end;
     }
 
     /// An injected write failure (ENOSPC, EIO): a prefix of whole sectors

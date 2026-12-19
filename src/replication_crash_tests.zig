@@ -2799,31 +2799,48 @@ const apply_to = @min(apply_from + 3, n_envelopes);
 /// A standby at envelope 1 that receives envelopes 2 through 4, each in a
 /// segment of its own, and applies them: the envelope store's appends,
 /// new segments and pruning, and the apply record's writes.
-const ApplyScenario = struct {
-    cell: Cell,
-    envelopes: []const []u8 = &.{},
+const ApplyScenario = ApplyRun(apply_from, apply_to);
 
-    fn init(s: *ApplyScenario, fx: *Fixture) !void {
-        s.envelopes = fx.envelopes[apply_from..apply_to];
-        try s.cell.init();
-        errdefer s.cell.deinit();
-        try standbyAt(fx, s.cell.main, apply_from);
-    }
-    fn deinit(s: *ApplyScenario) void {
-        s.cell.deinit();
-    }
-    fn job(s: *const ApplyScenario) Job {
-        return .{ .kind = .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes, .small_segments = true };
-    }
-    /// Recovery reaches a cut no earlier than the run reported, and the
-    /// standby goes on. Returns whether it applied past its start.
-    fn check(s: *ApplyScenario, fx: *Fixture, complete: bool) !bool {
-        const applied = try recoverAndCheck(fx, &s.cell, apply_from, apply_to);
-        if (complete) try testing.expectEqual(@as(u64, apply_to), applied);
-        try continueFrom(fx, &s.cell, applied);
-        return applied > apply_from;
-    }
-};
+/// A standby at k 0, before its first open, that receives envelopes 1
+/// through 3 and applies them: the members directory's and the map's
+/// creation, then slot 3's bind at k 2 (its member file and map record).
+const MapScenario = ApplyRun(0, 3);
+
+/// A standby at k 4 that receives envelopes 5 through the last and
+/// applies them: slot 5's bind, slot 3's unbind and its reuse, each with
+/// its map records, and the member files of the two binds.
+const MembershipScenario = ApplyRun(4, n_envelopes);
+
+/// A standby at envelope `from` that receives envelopes `from + 1` through
+/// `to`, each in a segment of its own, and applies them.
+fn ApplyRun(comptime from: u64, comptime to: u64) type {
+    return struct {
+        const Self = @This();
+        cell: Cell,
+        envelopes: []const []u8 = &.{},
+
+        fn init(s: *Self, fx: *Fixture) !void {
+            s.envelopes = fx.envelopes[from..to];
+            try s.cell.init();
+            errdefer s.cell.deinit();
+            try standbyAt(fx, s.cell.main, from);
+        }
+        fn deinit(s: *Self) void {
+            s.cell.deinit();
+        }
+        fn job(s: *const Self) Job {
+            return .{ .kind = .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes, .small_segments = true };
+        }
+        /// Recovery reaches a cut no earlier than the run reported, and the
+        /// standby goes on. Returns whether it applied past its start.
+        fn check(s: *Self, fx: *Fixture, complete: bool) !bool {
+            const applied = try recoverAndCheck(fx, &s.cell, from, to);
+            if (complete) try testing.expectEqual(@as(u64, to), applied);
+            try continueFrom(fx, &s.cell, applied);
+            return applied > from;
+        }
+    };
+}
 
 /// A standby's creation: the sidecar directory and the apply record.
 const CreateScenario = struct {
@@ -2842,9 +2859,12 @@ const CreateScenario = struct {
     }
     /// The standby is complete at the bootstrap, or needs one (then, as
     /// documented, delete it and create it again); either way it goes on.
-    /// Returns whether it was complete.
+    /// A valid apply record, the creation's last write, means complete:
+    /// what it relies on was durable before it. Returns whether it was
+    /// complete.
     fn check(s: *CreateScenario, fx: *Fixture, complete: bool) !bool {
         const cell = &s.cell;
+        const recorded = try hasRecord(cell);
         var created = true;
         if (replication.Standby.open(testing.allocator, cell.main)) |opened| {
             var handle = opened;
@@ -2853,7 +2873,7 @@ const CreateScenario = struct {
             try testing.expectEqual(@as(u64, fixtures.bootstrap_k), k);
         } else |err| {
             try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
-            try testing.expect(!complete);
+            try testing.expect(!complete and !recorded);
             created = false;
             var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try cell.tmp.dir.deleteTree(std.testing.io, try std.fmt.bufPrint(&dir_buffer, "standby.zova{s}", .{sidecar_module.dir_suffix}));
@@ -2868,6 +2888,74 @@ const CreateScenario = struct {
         return created;
     }
 };
+
+/// A standby that applied envelopes 1 through 3, then received 4 into its
+/// last segment, where a crash tore the append halfway. The run opens it,
+/// which truncates the torn tail and syncs the segment; then it receives 4
+/// again, into a segment of its own, and applies it. The truncation's sync
+/// is the only one: every envelope left in the segment is applied, so the
+/// open does not write the last one again. A truncation that power loss
+/// takes back leaves the torn tail in a segment that is no longer the last.
+const TornTailScenario = struct {
+    cell: Cell,
+    envelopes: []const []u8 = &.{},
+
+    fn init(s: *TornTailScenario, fx: *Fixture) !void {
+        s.envelopes = fx.envelopes[3..4];
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        try standbyAt(fx, s.cell.main, 3);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var before: u64 = 0;
+        {
+            var handle = try replication.Standby.open(testing.allocator, s.cell.main);
+            defer handle.close();
+            before = try fileLength((try lastSegment(&buffer, s.cell.main)).?);
+            try handle.receive(fx.envelopes[3]);
+        }
+        const segment = (try lastSegment(&buffer, s.cell.main)).?;
+        const after = try fileLength(segment);
+        try testing.expect(after > before + 1);
+        try truncateFile(segment, before + (after - before) / 2);
+    }
+    fn deinit(s: *TornTailScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const TornTailScenario) Job {
+        return .{ .kind = .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.envelopes, .small_segments = true };
+    }
+    /// As `ApplyRun`'s, from 3 to 4.
+    fn check(s: *TornTailScenario, fx: *Fixture, complete: bool) !bool {
+        const applied = try recoverAndCheck(fx, &s.cell, 3, 4);
+        if (complete) try testing.expectEqual(@as(u64, 4), applied);
+        try continueFrom(fx, &s.cell, applied);
+        return applied > 3;
+    }
+};
+
+fn fileLength(path: [:0]const u8) !u64 {
+    const bytes = try fixtures.readFile(testing.allocator, path);
+    defer testing.allocator.free(bytes);
+    return bytes.len;
+}
+
+fn truncateFile(path: [:0]const u8, len: u64) !void {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    if (fd < 0) return error.Io;
+    defer _ = std.c.close(fd);
+    if (std.c.ftruncate(fd, @intCast(len)) != 0) return error.Io;
+}
+
+/// Whether the standby in `cell` has an apply record file with a valid
+/// slot.
+fn hasRecord(cell: *const Cell) !bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = fixtures.readFile(testing.allocator, try cell.sidecarPath(&buffer, sidecar_module.record_name)) catch return false;
+    defer testing.allocator.free(bytes);
+    if (bytes.len < sidecar_module.record_file_len) return false;
+    _ = sidecar_module.decodeRecordFile(bytes[0..sidecar_module.record_file_len]) catch return false;
+    return true;
+}
 
 /// Power loss at every event tagged `tags` in turn (the power-loss model
 /// from the first event, seed = the crash's number) until a run finishes;
@@ -2950,23 +3038,32 @@ fn withFixture(fx: *Fixture) !void {
 }
 
 fn sweepCell(comptime Scenario: type, comptime cell: []const u8, comptime label: []const u8) !void {
+    try sweepTags(Scenario, cellTags(cell), label);
+}
+
+/// Power loss at each event tagged `tags`, then ENOSPC and EIO at each.
+fn sweepTags(comptime Scenario: type, tags: [:0]const u8, comptime label: []const u8) !void {
     var fx: Fixture = undefined;
     try withFixture(&fx);
     defer fx.deinit();
-    const stats = try sweepCellPowerLoss(Scenario, &fx, label, cellTags(cell), "");
+    const stats = try sweepCellPowerLoss(Scenario, &fx, label, tags, "");
     std.debug.print(label ++ ", power loss: {d} runs, {d} killed, {d} at the start, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
     try testing.expect(stats.killed > 0);
-    const faults = try sweepCellFailures(Scenario, &fx, label, cellTags(cell));
+    const faults = try sweepCellFailures(Scenario, &fx, label, tags);
     std.debug.print(label ++ ": {d} failed operations (ENOSPC and EIO)\n", .{faults});
     try testing.expect(faults > 0);
 }
 
 /// `mutation` makes the cell's power-loss sweep fail.
 fn expectCellMutationCaught(comptime Scenario: type, comptime cell: []const u8, mutation: [:0]const u8) !void {
+    try expectTagsMutationCaught(Scenario, cellTags(cell), mutation);
+}
+
+fn expectTagsMutationCaught(comptime Scenario: type, tags: [:0]const u8, mutation: [:0]const u8) !void {
     var fx: Fixture = undefined;
     try withFixture(&fx);
     defer fx.deinit();
-    try expectPowerLossCaught(Scenario, &fx, cellTags(cell), mutation);
+    try expectPowerLossCaught(Scenario, &fx, tags, mutation);
 }
 
 /// `mutation` makes a power-loss sweep fail. A crash that happens to keep
@@ -3011,6 +3108,65 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
     try expectCellMutationCaught(CutScenario, "segment", "segment-unsynced-cut");
     try expectCellMutationCaught(ApplyScenario, "record", "record-unsynced");
     try expectCellMutationCaught(ApplyScenario, "store", "store-unsynced-receive");
+}
+
+// ---------------------------------------------------------------------
+// S1 (#370): power loss, ENOSPC and EIO at the standby's creation, its map
+// and member files, a torn tail's repair, a promotion from the fence on,
+// and node-state writes; each with a mutation that removes the sync the
+// recovery relies on.
+// ---------------------------------------------------------------------
+
+/// A creation's own files, its node state and its apply record.
+const creation_tags = cellTags("standby") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("record");
+
+/// A promotion's operations from the fence on: the fence, the prepare
+/// files, node states `promoting` and `promoted`, and the rename that ends
+/// the standby.
+const promote_fence_fail_tags = cellTags("fence") ++ "," ++ cellTags("prep") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("promote");
+/// The same, and the named steps between them.
+const promote_fence_loss_tags = promote_fence_fail_tags ++ ",promote-fence,promote-prepares,node-state-written,node-state-renamed,promote-state,promote-retire,promote-promoted";
+
+test "S1 standby creation: power loss, ENOSPC or EIO at each operation of a creation, node state included, recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepTags(CreateScenario, creation_tags, "standby creation");
+}
+
+test "S1 map and member files: power loss, ENOSPC or EIO at each map and member-file operation of an apply recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepCell(MapScenario, "map", "map, creation and a bind");
+    try sweepCell(MembershipScenario, "map", "map, bind, unbind and reuse");
+    try sweepCell(MembershipScenario, "member", "member files");
+}
+
+test "S1 torn tail: power loss, ENOSPC or EIO at each envelope-store operation of a torn tail's repair and the receive after it recover, and the standby goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sweepCell(TornTailScenario, "store", "torn-tail repair");
+}
+
+test "S1 promotion: power loss, ENOSPC or EIO at each operation from the fence on, node state included, leaves a standby that promotes again or the promoted set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    const stats = try sweepCellPowerLoss(PromotePreparesScenario, &stream, "promotion from the fence", promote_fence_loss_tags, "");
+    const faults = try sweepCellFailures(PromotePreparesScenario, &stream, "promotion from the fence", promote_fence_fail_tags);
+    std.debug.print("promotion from the fence, power loss: {d} runs, {d} killed, {d} still a standby, {d} promoted; {d} failed operations (ENOSPC and EIO)\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced, faults });
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0 and faults > 0);
+}
+
+test "S1 mutations: an unsynced standby copy, node state, map rewrite, member file, torn-tail repair or fence entry is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectTagsMutationCaught(CreateScenario, creation_tags, "standby-unsynced-copy");
+    try expectTagsMutationCaught(CreateScenario, creation_tags, "node-state-unsynced");
+    try expectCellMutationCaught(MapScenario, "map", "map-unsynced-rewrite");
+    try expectCellMutationCaught(MembershipScenario, "member", "member-unsynced");
+    try expectCellMutationCaught(TornTailScenario, "store", "store-unsynced-repair");
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    try expectPowerLossCaught(PromotePreparesScenario, &stream, promote_fence_loss_tags, "fence-dir-unsynced");
+    try expectPowerLossCaught(PromotePreparesScenario, &stream, promote_fence_loss_tags, "node-state-unsynced");
 }
 
 // ---------------------------------------------------------------------

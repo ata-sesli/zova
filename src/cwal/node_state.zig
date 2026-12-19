@@ -389,15 +389,18 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
         held = cwal.raw_file.held(new, 0, encoded);
     }
     if (!held) repl_state.writeAll(fd, encoded, 0) catch return error.Io;
-    if (cwal.hooks) {
-        if (cwal.raw_file.failStep("raw-file-sync")) {
-            cwal.raw_file.syncFailed(new);
-            return error.Io;
+    // Test mutation: the new state is renamed in unsynced.
+    if (!(cwal.hooks and cwal.fault.mutated("node-state-unsynced"))) {
+        if (cwal.hooks) {
+            if (cwal.raw_file.failStep("raw-file-sync")) {
+                cwal.raw_file.syncFailed(new);
+                return error.Io;
+            }
+            cwal.raw_file.syncing(new);
         }
-        cwal.raw_file.syncing(new);
+        if (repl_state.syncDurably(fd, .full) != 0) return error.Io;
+        if (cwal.hooks) cwal.raw_file.synced(new);
     }
-    if (repl_state.syncDurably(fd, .full) != 0) return error.Io;
-    if (cwal.hooks) cwal.raw_file.synced(new);
     crashPoint("node-state-written");
     const rc = if (cwal.hooks) cwal.raw_file.rename(new, final) else sys.rename(new.ptr, final.ptr);
     if (rc != 0) return error.Io;
