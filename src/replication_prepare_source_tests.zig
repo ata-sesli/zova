@@ -870,7 +870,7 @@ test "producer: a hold released by recovery is cut without a commit" {
 var kill_at: []const u8 = "";
 
 fn exitAt(name: []const u8) void {
-    if (std.mem.eql(u8, name, kill_at)) std.c._exit(0);
+    if (std.mem.eql(u8, name, kill_at)) cwal.test_delay.exitAt(name);
 }
 
 /// Run `body` in a child that exits at `at` (or at its end, with no

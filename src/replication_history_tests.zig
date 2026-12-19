@@ -655,7 +655,7 @@ test "a member WAL removed while no handle had the set open is a discontinuity a
 }
 
 fn killAtPhase2(name: []const u8) void {
-    if (std.mem.eql(u8, name, "phase2")) std.c._exit(0);
+    if (std.mem.eql(u8, name, "phase2")) cwal.test_delay.exitAt(name);
 }
 
 /// #416: a cut contains a durable commit on main alone whose writer died
