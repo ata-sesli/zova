@@ -1853,7 +1853,7 @@ pub const test_delay = struct {
         if (point_hook) |run| run(name);
         if (!hooks or npauses + nkills == 0) return;
         if (matches(kills[0..nkills], name)) {
-            fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, false);
+            fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, true);
             fault.crash();
         }
         if (!matches(pauses[0..npauses], name)) return;
