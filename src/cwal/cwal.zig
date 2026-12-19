@@ -1281,8 +1281,10 @@ const snap_model = struct {
     const Page = [snap_page_size]u8;
 
     var rng: u64 = 1;
-    /// `-cwal-snap` files this process opened.
-    var paths: std.ArrayList([:0]u8) = .empty;
+    /// `-cwal-snap` files this process opened, and how many of its
+    /// handles have each open now.
+    var paths: std.ArrayList(Known) = .empty;
+    const Known = struct { path: [:0]u8, open: u32 };
     /// OS pages the last power loss left older than the mapping, for
     /// CWAL_PL_LOG.
     var older_pages: u64 = 0;
@@ -1324,12 +1326,28 @@ const snap_model = struct {
     /// `-cwal-snap` of the set whose main file is `main`, open as `fd` and
     /// mapped as `page`. `created`: it had no page before this open.
     fn opened(main: []const u8, fd: c_int, page: *const SnapPage, created: bool) void {
-        var buf: [1100]u8 = undefined;
-        const path = bufPrintZ(&buf, "{s}-cwal-snap", .{main}) catch return;
-        for (paths.items) |known| {
-            if (std.mem.eql(u8, known, path)) break;
-        } else paths.append(overlay.allocator, overlay.dupeZ(path)) catch @panic("oom");
+        if (find(main)) |known| {
+            known.open += 1;
+        } else {
+            var buf: [1100]u8 = undefined;
+            const path = bufPrintZ(&buf, "{s}-cwal-snap", .{main}) catch return;
+            paths.append(overlay.allocator, .{ .path = overlay.dupeZ(path), .open = 1 }) catch @panic("oom");
+        }
         if (created or count(fd) == null) synced(fd, page);
+    }
+
+    /// A handle of this process closed the `-cwal-snap` of `main`.
+    fn closed(main: []const u8) void {
+        if (find(main)) |known| known.open -|= 1;
+    }
+
+    fn find(main: []const u8) ?*Known {
+        var buf: [1100]u8 = undefined;
+        const path = bufPrintZ(&buf, "{s}-cwal-snap", .{main}) catch return null;
+        for (paths.items) |*known| {
+            if (std.mem.eql(u8, known.path, path)) return known;
+        }
+        return null;
     }
 
     /// The mapping reached the disk: it is the only version.
@@ -1358,8 +1376,13 @@ const snap_model = struct {
         setCount(fd, last + 1);
     }
 
+    /// Only files the crashing process has open: a set it does not have
+    /// open is a set the simulated machine does not write, and the model
+    /// leaves its file alone, as the engine does.
     fn powerLoss() void {
-        for (paths.items) |path| {
+        for (paths.items) |known| {
+            if (known.open == 0) continue;
+            const path = known.path;
             const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
             if (fd < 0) continue;
             defer _ = sys.close(fd);
@@ -4604,7 +4627,10 @@ pub const Conn = struct {
         };
         // std.c's munmap, not cwal_sys's: generated C must not declare
         // the same libc function twice with different types.
-        if (conn.snap) |page| _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
+        if (conn.snap) |page| {
+            _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
+            if (hooks) snap_model.closed(conn.paths[0]);
+        }
         conn.snap = null;
         // Closing the lock file releases this handle's writer slot and
         // reservations.
