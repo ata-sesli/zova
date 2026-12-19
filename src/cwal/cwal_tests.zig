@@ -448,9 +448,9 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
 
 /// #561: reads or writes the shared page's first OS page (4096 bytes):
 /// `ctr`, `layout` and `clean`, but not the member `stamps` (offset 10288,
-/// the third OS page). Nothing syncs `-cwal-snap`, which is written through
-/// a shared mapping, so after a power loss its OS pages may each be any
-/// version written back before.
+/// the third OS page). `-cwal-snap` is written through a shared mapping,
+/// so after a power loss each of its OS pages may be any version written
+/// back since its last sync.
 fn snapPage0(main_path: []const u8, page: *[4096]u8, comptime write: bool) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
@@ -460,6 +460,30 @@ fn snapPage0(main_path: []const u8, page: *[4096]u8, comptime write: bool) !void
     const n = if (write) std.c.pwrite(fd, page, page.len, 0) else std.c.pread(fd, page, page.len, 0);
     if (n != page.len) return error.Io;
 }
+
+/// The oldest first page of `-cwal-snap` that a power loss can leave:
+/// the last one synced (`snap-synced`), or one written back later.
+const DurablePage0 = struct {
+    var main_path: []const u8 = "";
+    var page: [4096]u8 = undefined;
+    var synced: u32 = 0;
+
+    fn atPoint(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "snap-synced")) return;
+        snapPage0(main_path, &page, false) catch @panic("#561: read -cwal-snap");
+        synced += 1;
+    }
+
+    fn start(path: []const u8) void {
+        main_path = path;
+        synced = 0;
+        cwal.test_delay.point_hook = atPoint;
+    }
+
+    fn stop() void {
+        cwal.test_delay.point_hook = null;
+    }
+};
 
 /// A member file and, if it has one, its WAL, as a crash image.
 fn copyMemberImage(source: []const u8, dest: []const u8) !void {
@@ -482,59 +506,72 @@ fn otherCommit(conn: *cwal.Conn, k: i64) !void {
     try conn.commit();
 }
 
-// #561 reproducers. They show the defect on the current engine, so they
-// pass while it is there: each models a power loss that keeps the third OS
-// page of `-cwal-snap` (the stamps of the last clean close) and loses the
-// first (the counter and the clean flag of an earlier clean close). A fix
-// that syncs the page changes which first page can be on disk, and these
-// tests with it.
+// #561: a power loss that keeps the third OS page of `-cwal-snap` (the
+// stamps of the last clean close) and loses the first written back after
+// its last sync. Without that sync, the oldest first page is the one an
+// earlier clean close wrote back: a set flag and an old counter.
 
-test "#561 reproducer: a stale first page of -cwal-snap makes a lone open reuse marker numbers" {
-    registerOnce();
+const StaleOpen = struct { read_markers: bool, newest: u64, next: u64, synced: u32 };
+
+/// Session 1 commits marker 1 and closes cleanly; session 2 commits
+/// markers 2 and 3 and closes cleanly. Then the first page of
+/// `-cwal-snap` is the oldest one a power loss can leave, and the set
+/// opens again.
+fn openAfterLostPage0() !StaleOpen {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
     const main_path = try paths.add(&tmp.sub_path, "main.db");
     try createMember(main_path);
     try createMember(try paths.add(&tmp.sub_path, "s1.db"));
-
-    // Session 1: marker 1, then a clean close: clean = 1, ctr = 1.
+    DurablePage0.start(main_path);
+    defer DurablePage0.stop();
     {
         const conn = try cwal.Conn.open(paths.slice(), writer);
         defer conn.close();
         try crossCommit(conn, 1);
     }
-    var page0: [4096]u8 = undefined;
-    try snapPage0(main_path, &page0, false);
-    // Session 2: markers 2 and 3, then a clean close (new stamps, ctr = 3).
+    // Session 1's close (clean = 1, ctr = 1) written back.
+    try snapPage0(main_path, &DurablePage0.page, false);
     {
         const conn = try cwal.Conn.open(paths.slice(), writer);
         defer conn.close();
         try crossCommit(conn, 2);
         try crossCommit(conn, 3);
     }
-    // The power loss: session 1's first page, session 2's stamps.
-    try snapPage0(main_path, &page0, true);
+    // The power loss: the durable first page, session 2's stamps.
+    try snapPage0(main_path, &DurablePage0.page, true);
+    const synced = DurablePage0.synced;
+    DurablePage0.stop();
 
     const conn = try cwal.Conn.open(paths.slice(), writer);
     defer conn.close();
-    // The open takes the clean-close shortcut: the flag is set, no member
-    // has a WAL frame, and the stamps match the member files.
-    try std.testing.expect(!cwal.last_recovery_read_markers);
     const newest: u64 = @intCast(try count(conn, "select txn from m1._zova_cwal_marker where k = 0"));
-    try std.testing.expectEqual(@as(u64, 3), newest);
-    // The defect: the next number is not past the newest marker.
-    try std.testing.expectEqual(@as(u64, 2), conn.nextTxn());
+    const result: StaleOpen = .{ .read_markers = cwal.last_recovery_read_markers, .newest = newest, .next = conn.nextTxn(), .synced = synced };
     try crossCommit(conn, 4);
-    try std.testing.expectEqual(@as(i64, 2), try count(conn, "select txn from m1._zova_cwal_marker where k = 0"));
+    return result;
 }
 
-/// The #561 atomicity case: members A (main), B (s1) and C (s2). Session 1
-/// commits on {A, B}, session 2 twice on {B, C}, and session 3 once on
-/// {A, B} and dies between its members: the crash image has A after that
-/// commit and B before it. With `stale_page`, the first page of
-/// `-cwal-snap` is session 1's when session 3 opens.
-fn tornCommitAfterStalePage(stale_page: bool) !struct { a: i64, b: i64, rolled_back: bool } {
+test "#561: after a lost write-back of -cwal-snap's first page, an alone open reads the markers and numbers past them" {
+    registerOnce();
+    const open = try openAfterLostPage0();
+    // Each session's alone open synced the cleared flag.
+    try std.testing.expectEqual(@as(u32, 2), open.synced);
+    try std.testing.expectEqual(@as(u64, 3), open.newest);
+    // Session 2's synced page has the flag clear: no clean-close
+    // shortcut, so the counter comes from the members' markers.
+    try std.testing.expect(open.read_markers);
+    try std.testing.expect(open.next > open.newest);
+}
+
+const TornResult = struct { a: i64, b: i64, rolled_back: bool };
+
+/// Members A (main), B (s1) and C (s2). Session 1 commits on {A, B},
+/// session 2 twice on {B, C}, and session 3 once on {A, B} and dies
+/// between its members: the crash image has A after that commit and B
+/// before it. With `lost_page`, the first page of `-cwal-snap` is the
+/// oldest a power loss can leave when session 3 opens.
+fn tornCommitAfterLostPage0(lost_page: bool) !TornResult {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
@@ -543,20 +580,22 @@ fn tornCommitAfterStalePage(stale_page: bool) !struct { a: i64, b: i64, rolled_b
         try createMember(try paths.add(&tmp.sub_path, name));
         _ = try image.add(&tmp.sub_path, image_name);
     }
+    DurablePage0.start(paths.list[0]);
+    defer DurablePage0.stop();
     {
         const conn = try cwal.Conn.open(paths.slice(), writer);
         defer conn.close();
         try crossCommit(conn, 1);
     }
-    var page0: [4096]u8 = undefined;
-    try snapPage0(paths.list[0], &page0, false);
+    try snapPage0(paths.list[0], &DurablePage0.page, false);
     {
         const conn = try cwal.Conn.open(paths.slice(), writer);
         defer conn.close();
         try otherCommit(conn, 2);
         try otherCommit(conn, 3);
     }
-    if (stale_page) try snapPage0(paths.list[0], &page0, true);
+    DurablePage0.stop();
+    if (lost_page) try snapPage0(paths.list[0], &DurablePage0.page, true);
     {
         const conn = try cwal.Conn.open(paths.slice(), writer);
         defer conn.close();
@@ -575,21 +614,38 @@ fn tornCommitAfterStalePage(stale_page: bool) !struct { a: i64, b: i64, rolled_b
     };
 }
 
-test "#561 reproducer: after a stale first page of -cwal-snap, recovery keeps half of a torn commit" {
+test "#561: after a lost write-back of -cwal-snap's first page, a torn commit is rolled back" {
     registerOnce();
-    // The control: the torn commit took number 4, B's marker is 3, so B
-    // lacks it and recovery rolls A back.
-    const control = try tornCommitAfterStalePage(false);
-    try std.testing.expect(control.rolled_back);
-    try std.testing.expectEqual(@as(i64, 0), control.a);
-    try std.testing.expectEqual(@as(i64, 0), control.b);
-    // The defect: the torn commit reused number 2. B's marker 3 (of {B, C})
-    // is not below it, so B does not count as lacking it: A keeps the
-    // commit's row and B never gets it.
-    const stale = try tornCommitAfterStalePage(true);
-    try std.testing.expect(!stale.rolled_back);
-    try std.testing.expectEqual(@as(i64, 1), stale.a);
-    try std.testing.expectEqual(@as(i64, 0), stale.b);
+    // The torn commit took a number past B's marker 3, so B lacks it and
+    // recovery rolls A back: without the power loss, and with it.
+    for ([_]bool{ false, true }) |lost_page| {
+        const torn = try tornCommitAfterLostPage0(lost_page);
+        try std.testing.expect(torn.rolled_back);
+        try std.testing.expectEqual(@as(i64, 0), torn.a);
+        try std.testing.expectEqual(@as(i64, 0), torn.b);
+    }
+}
+
+test "#561 mutation snap-clean-unsynced: a lost first page reuses marker numbers and keeps half of a torn commit" {
+    if (!cwal.hooks) return;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "snap-clean-unsynced";
+    // Nothing synced the page, so session 1's clean close is the oldest
+    // first page: the open takes the clean-close shortcut with counter 1.
+    const open = try openAfterLostPage0();
+    try std.testing.expectEqual(@as(u32, 0), open.synced);
+    try std.testing.expect(!open.read_markers);
+    try std.testing.expectEqual(@as(u64, 3), open.newest);
+    try std.testing.expectEqual(@as(u64, 2), open.next);
+    // The torn commit reused number 2. B's marker 3 (of {B, C}) is not
+    // below it, so B does not count as lacking it: A keeps the commit's
+    // row and B never gets it.
+    const torn = try tornCommitAfterLostPage0(true);
+    try std.testing.expect(!torn.rolled_back);
+    try std.testing.expectEqual(@as(i64, 1), torn.a);
+    try std.testing.expectEqual(@as(i64, 0), torn.b);
 }
 
 test "a member open in one set is refused to another set" {
