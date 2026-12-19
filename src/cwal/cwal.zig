@@ -268,7 +268,8 @@ pub const fault = struct {
     /// "no-torn-page-check" (recovery does not look for a page of the torn
     /// commit that an outside checkpointer copied before it died, R6),
     /// "snap-clean-unsynced" (an alone open clears the clean-close flag of
-    /// `-cwal-snap` without making it durable, #561),
+    /// `-cwal-snap` without making it durable, #561), "snap-model-off"
+    /// (a power loss leaves `-cwal-snap` as the mapping has it, #567),
     /// "open-rebuilds-inside" (a snapshot open that holds SQLite's
     /// checkpoint lock rebuilds a torn wal-index inside the open, before
     /// #554),
@@ -403,7 +404,9 @@ pub const fault = struct {
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
         // Round r of a power-loss sweep (`PowerLossRounds`) adds r << 32,
         // so round 0 is the sweep's own seed.
-        rng ^= ((envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32)) *% 0x2545f4914f6cdd1d;
+        const seed = (envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32);
+        rng ^= seed *% 0x2545f4914f6cdd1d;
+        snap_model.seed(seed);
         if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
         if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
@@ -609,7 +612,8 @@ pub const PowerLossRounds = struct {
 /// never when it deletes a WAL. A sync that fails (injected) persists some
 /// of the file's pending writes and keeps the rest only in this process's
 /// view, never on disk, as Linux may after a writeback error. Single-threaded
-/// use only: power-loss runs use one writer process.
+/// use only: power-loss runs use one writer process. `-cwal-snap`, written
+/// through a shared mapping, has a model of its own (`snap_model`).
 ///
 /// CWAL_PL_DIRSYNC sets what a directory sync makes durable (#302):
 /// `durable` (the default, Linux) as above; `darwin`, where SQLite's
@@ -1234,14 +1238,171 @@ const overlay = struct {
             }
         }
         dirOpsLost();
+        // After the files above: the model of `-cwal-snap` draws from a
+        // random stream of its own.
+        snap_model.powerLoss();
         if (sys.getenv("CWAL_PL_LOG")) |log_path| {
             const fd = libc.open(log_path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
             if (fd >= 0) {
                 var buf: [256]u8 = undefined;
-                const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} undone_dir_ops={d} handed_lost={d} failures={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, undone_dir_ops, handed_lost, fault.failureCount() }) catch "";
+                const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} undone_dir_ops={d} handed_lost={d} failures={d} snap_pages_older={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, undone_dir_ops, handed_lost, fault.failureCount(), snap_model.older_pages }) catch "";
                 _ = sys.write(fd, line.ptr, line.len);
                 _ = sys.close(fd);
             }
+        }
+    }
+};
+
+/// Test builds only (#567): the power-loss model of `-cwal-snap`, which
+/// the set's handles write through a shared mapping that the VFS, and so
+/// `overlay`, never sees. Writeback stores each of the mapping's OS pages
+/// at any time and in any order, so after a power loss each 4 KiB page may
+/// be its last synced version (`Conn.syncSnap`) or any version written
+/// since. A later open can be misled (#561) only by a version with the
+/// clean-close flag set or new member stamps: the last handle's clean close
+/// (`Conn.close`) and the end of an alone open (`Conn.recoverAlone`).
+/// Between them the flag stays clear, which costs a marker read at most.
+///
+/// The candidates are kept in the file's tail, past the shared page, so
+/// that every process of the set sees them and they go with the file
+/// (a lost creation, a deletion): a header at `snap_page_size`, then the
+/// versions, the synced one first and then those written since, oldest
+/// first. A power loss leaves each OS page as it is now or as one of the
+/// candidates, chosen with a random stream of its own, so that a seed gives
+/// the other files the same images as before this model. The page that
+/// results is then the synced version. A process models only the
+/// `-cwal-snap` files it opened.
+const snap_model = struct {
+    const os_page = 4096;
+    /// Versions kept. When full, the oldest written version goes.
+    const max_versions = 8;
+    const magic: u32 = 0x4c444d53;
+    const Header = extern struct { magic: u32, count: u32 };
+    const Page = [snap_page_size]u8;
+
+    var rng: u64 = 1;
+    /// `-cwal-snap` files this process opened, and how many of its
+    /// handles have each open now.
+    var paths: std.ArrayList(Known) = .empty;
+    const Known = struct { path: [:0]u8, open: u32 };
+    /// OS pages the last power loss left older than the mapping, for
+    /// CWAL_PL_LOG.
+    var older_pages: u64 = 0;
+
+    /// From the power-loss seed, as `fault.rng`.
+    fn seed(value: u64) void {
+        rng = (value *% 0x9e3779b97f4a7c15) ^ 0x6a09e667f3bcc909;
+        if (rng == 0) rng = 1;
+    }
+
+    fn random() u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    }
+
+    fn versionAt(i: usize) i64 {
+        return @intCast((2 + i) * snap_page_size);
+    }
+
+    /// The number of versions in the tail, null if it has none.
+    fn count(fd: c_int) ?usize {
+        var header: Header = undefined;
+        if (libc.pread(fd, &header, @sizeOf(Header), snap_page_size) != @sizeOf(Header)) return null;
+        if (header.magic != magic or header.count == 0 or header.count > max_versions) return null;
+        return header.count;
+    }
+
+    fn setCount(fd: c_int, n: usize) void {
+        const header: Header = .{ .magic = magic, .count = @intCast(n) };
+        _ = libc.pwrite(fd, &header, @sizeOf(Header), snap_page_size);
+    }
+
+    fn pageOf(page: *const SnapPage) *const Page {
+        return @ptrCast(page);
+    }
+
+    /// `-cwal-snap` of the set whose main file is `main`, open as `fd` and
+    /// mapped as `page`. `created`: it had no page before this open.
+    fn opened(main: []const u8, fd: c_int, page: *const SnapPage, created: bool) void {
+        if (find(main)) |known| {
+            known.open += 1;
+        } else {
+            var buf: [1100]u8 = undefined;
+            const path = bufPrintZ(&buf, "{s}-cwal-snap", .{main}) catch return;
+            paths.append(overlay.allocator, .{ .path = overlay.dupeZ(path), .open = 1 }) catch @panic("oom");
+        }
+        if (created or count(fd) == null) synced(fd, page);
+    }
+
+    /// A handle of this process closed the `-cwal-snap` of `main`.
+    fn closed(main: []const u8) void {
+        if (find(main)) |known| known.open -|= 1;
+    }
+
+    fn find(main: []const u8) ?*Known {
+        var buf: [1100]u8 = undefined;
+        const path = bufPrintZ(&buf, "{s}-cwal-snap", .{main}) catch return null;
+        for (paths.items) |*known| {
+            if (std.mem.eql(u8, known.path, path)) return known;
+        }
+        return null;
+    }
+
+    /// The mapping reached the disk: it is the only version.
+    fn synced(fd: c_int, page: *const SnapPage) void {
+        syncedImage(fd, pageOf(page));
+    }
+
+    fn syncedImage(fd: c_int, image: *const Page) void {
+        if (libc.pwrite(fd, image, image.len, versionAt(0)) != image.len) return;
+        setCount(fd, 1);
+    }
+
+    /// A version that writeback may have stored.
+    fn written(fd: c_int, page: *const SnapPage) void {
+        const n = count(fd) orelse return synced(fd, page);
+        var last = n;
+        if (n == max_versions) {
+            var older: Page = undefined;
+            for (2..n) |i| {
+                if (libc.pread(fd, &older, older.len, versionAt(i)) != older.len) return;
+                if (libc.pwrite(fd, &older, older.len, versionAt(i - 1)) != older.len) return;
+            }
+            last = n - 1;
+        }
+        if (libc.pwrite(fd, pageOf(page), snap_page_size, versionAt(last)) != snap_page_size) return;
+        setCount(fd, last + 1);
+    }
+
+    /// Only files the crashing process has open: a set it does not have
+    /// open is a set the simulated machine does not write, and the model
+    /// leaves its file alone, as the engine does.
+    fn powerLoss() void {
+        for (paths.items) |known| {
+            if (known.open == 0) continue;
+            const path = known.path;
+            const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+            if (fd < 0) continue;
+            defer _ = sys.close(fd);
+            const n = count(fd) orelse continue;
+            var image: Page = undefined;
+            if (libc.pread(fd, &image, image.len, 0) != image.len) continue;
+            if (!fault.mutated("snap-model-off")) {
+                var at: usize = 0;
+                while (at < image.len) : (at += os_page) {
+                    // `n`: the page as it is now.
+                    const pick = random() % (n + 1);
+                    if (pick == n) continue;
+                    var older: [os_page]u8 = undefined;
+                    if (libc.pread(fd, &older, os_page, versionAt(pick) + @as(i64, @intCast(at))) != os_page) continue;
+                    if (!std.mem.eql(u8, &older, image[at..][0..os_page])) older_pages += 1;
+                    @memcpy(image[at..][0..os_page], &older);
+                }
+                _ = libc.pwrite(fd, &image, image.len, 0);
+            }
+            syncedImage(fd, &image);
         }
     }
 };
@@ -4462,10 +4623,14 @@ pub const Conn = struct {
         // file changed since (`recover`).
         if (conn.alone_held) if (conn.snap) |page| {
             if (conn.stampMembers(&page.stamps)) @atomicStore(u32, &page.clean, 1, .seq_cst);
+            if (hooks) snap_model.written(conn.snap_fd, page);
         };
         // std.c's munmap, not cwal_sys's: generated C must not declare
         // the same libc function twice with different types.
-        if (conn.snap) |page| _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
+        if (conn.snap) |page| {
+            _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
+            if (hooks) snap_model.closed(conn.paths[0]);
+        }
         conn.snap = null;
         // Closing the lock file releases this handle's writer slot and
         // reservations.
@@ -5477,6 +5642,7 @@ pub const Conn = struct {
         if (snap_size < snap_page_size and sys.ftruncate(conn.snap_fd, snap_page_size) != 0) return error.Io;
         const mapped = libc.mmapShared(snap_page_size, sys.PROT_READ | sys.PROT_WRITE, conn.snap_fd) orelse return error.Io;
         conn.snap = @ptrCast(@alignCast(mapped));
+        if (hooks) snap_model.opened(conn.paths[0], conn.snap_fd, conn.snap.?, snap_size < snap_page_size);
 
         fault.event("open-alive");
         if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
@@ -5798,6 +5964,7 @@ pub const Conn = struct {
         // A holder that died mid-update left `seq` odd.
         @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
+        if (hooks) snap_model.written(conn.snap_fd, p);
         if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
     }
 
@@ -5809,6 +5976,7 @@ pub const Conn = struct {
         const base: *align(std.heap.page_size_min) const anyopaque = @ptrCast(@alignCast(conn.snap.?));
         if (std.c.msync(base, snap_page_size, std.c.MSF.SYNC) != 0) return error.Io;
         if (full_fsync and syncDurably(conn.snap_fd) != 0) return error.Io;
+        if (hooks) snap_model.synced(conn.snap_fd, conn.snap.?);
     }
 
     /// Repair interrupted cross-file commits. Runs only while this handle is
