@@ -648,6 +648,145 @@ test "#561 mutation snap-clean-unsynced: a lost first page reuses marker numbers
     try std.testing.expectEqual(@as(i64, 0), torn.b);
 }
 
+// #567: #561 as a power-loss sweep. Sessions 1 and 2 of
+// `openAfterLostPage0` close cleanly in this process; session 3, in a
+// forked child, opens, commits across both members and closes, with a
+// power loss at each CWAL event in turn. The power-loss model of
+// `-cwal-snap` (`snap_model`) chooses each of its OS pages from the
+// versions writeback may have stored, the oldest of them being session 1's
+// clean close when nothing synced the page since.
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Seeds per crash point. A version is chosen per OS page, so the stale
+/// first page beside newer stamps is one choice among many: with the
+/// mutation, about one run in thirty.
+const snap_sweep_seeds = 2;
+
+const SnapSweep = struct { runs: usize = 0, finished: bool = false, reused: usize = 0, marker_reads: usize = 0 };
+
+/// Session 3 with a power loss at event `at` of the child, seed `seed`.
+/// Returns false once the child finishes before event `at`.
+fn snapPowerLossRun(at: u64, seed: u64, sweep: *SnapSweep) !bool {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try createMember(try paths.add(&tmp.sub_path, "main.db"));
+    try createMember(try paths.add(&tmp.sub_path, "s1.db"));
+    {
+        const conn = try cwal.Conn.open(paths.slice(), writer);
+        defer conn.close();
+        try crossCommit(conn, 1);
+    }
+    {
+        const conn = try cwal.Conn.open(paths.slice(), writer);
+        defer conn.close();
+        try crossCommit(conn, 2);
+        try crossCommit(conn, 3);
+    }
+    var at_buf: [24]u8 = undefined;
+    var seed_buf: [24]u8 = undefined;
+    var mutate_buf: [256]u8 = undefined;
+    const at_z = try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0);
+    const seed_z = try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{seed}, 0);
+    const mutate_z = try std.fmt.bufPrintSentinel(&mutate_buf, "{s}", .{cwal.fault.mutate}, 0);
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = setenv("CWAL_CRASH_AT", at_z, 1);
+        _ = setenv("CWAL_POWERLOSS", "1", 1);
+        _ = setenv("CWAL_SEED", seed_z, 1);
+        _ = setenv("CWAL_MUTATE", mutate_z, 1);
+        cwal.reloadHooks();
+        const conn = cwal.Conn.open(paths.slice(), writer) catch std.c._exit(3);
+        crossCommit(conn, 4) catch std.c._exit(4);
+        conn.close();
+        cwal.flushPending();
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    const killed = status & 0x7f != 0;
+    if (!killed and status != 0) {
+        std.debug.print("#567 sweep: child at {d} seed {d} exited with status {d}\n", .{ at, seed, status });
+        return error.TestUnexpectedResult;
+    }
+    sweep.runs += 1;
+
+    const conn = try cwal.Conn.open(paths.slice(), writer);
+    defer conn.close();
+    if (cwal.last_recovery_read_markers) sweep.marker_reads += 1;
+    const newest: u64 = @intCast(@max(
+        try count(conn, "select coalesce(max(txn), 0) from main._zova_cwal_marker"),
+        try count(conn, "select coalesce(max(txn), 0) from m1._zova_cwal_marker"),
+    ));
+    // Each commit is on both members or on neither.
+    try std.testing.expectEqual(@as(i64, 0), try count(conn, "select count(*) from main.t a where not exists (select 1 from m1.t b where b.k = a.k)"));
+    try std.testing.expectEqual(@as(i64, 0), try count(conn, "select count(*) from m1.t a where not exists (select 1 from main.t b where b.k = a.k)"));
+    if (conn.nextTxn() <= newest) {
+        // The open trusted a counter older than the markers: the next
+        // commit would reuse a number (#561).
+        sweep.reused += 1;
+        return killed;
+    }
+    try crossCommit(conn, 5);
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t where k = 5"));
+    return killed;
+}
+
+/// Every event of session 3, `snap_sweep_seeds` seeds each, once per
+/// power-loss round (`cwal.PowerLossRounds`) when unmutated.
+fn snapPowerLossSweep() !SnapSweep {
+    registerOnce();
+    var sweep: SnapSweep = .{};
+    var rounds: cwal.PowerLossRounds = .init(true, cwal.fault.mutate);
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        while (at < 1000) : (at += 1) {
+            var crashed = false;
+            for (0..snap_sweep_seeds) |s| {
+                if (try snapPowerLossRun(at, at * snap_sweep_seeds + s, &sweep)) crashed = true;
+            }
+            if (!crashed) break;
+        } else return error.SweepTooLong;
+        sweep.finished = true;
+    }
+    return sweep;
+}
+
+test "#567: power lost at each event of an open, a commit and a close after two clean closes never reuses a marker number" {
+    if (!cwal.hooks) return;
+    const sweep = try snapPowerLossSweep();
+    std.debug.print("#567 sweep: {d} runs, {d} read the markers, {d} reused a number\n", .{ sweep.runs, sweep.marker_reads, sweep.reused });
+    try std.testing.expect(sweep.finished);
+    try std.testing.expectEqual(@as(usize, 0), sweep.reused);
+}
+
+test "#567 mutation snap-clean-unsynced: the power-loss sweep reuses a marker number" {
+    if (!cwal.hooks) return;
+    // Added to the mutations of the run, so that a run with
+    // CWAL_MUTATE=snap-model-off, where the model leaves the page as the
+    // mapping has it, finds nothing here and fails.
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    var buf: [256]u8 = undefined;
+    cwal.fault.mutate = try std.fmt.bufPrint(&buf, "{s}{s}snap-clean-unsynced", .{ saved, if (saved.len == 0) "" else "," });
+    const sweep = try snapPowerLossSweep();
+    std.debug.print("#567 sweep, mutation {s}: {d} runs, {d} read the markers, {d} reused a number\n", .{ cwal.fault.mutate, sweep.runs, sweep.marker_reads, sweep.reused });
+    try std.testing.expect(sweep.reused > 0);
+}
+
+test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep misses #561" {
+    if (!cwal.hooks) return;
+    // The negative control of the test above: the same sweep with the
+    // page left as the mapping has it finds no reuse.
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "snap-clean-unsynced,snap-model-off";
+    const sweep = try snapPowerLossSweep();
+    try std.testing.expectEqual(@as(usize, 0), sweep.reused);
+}
+
 test "a member open in one set is refused to another set" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});
