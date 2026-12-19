@@ -152,7 +152,10 @@ This list comes from reading the test names and the tags they use. Step 1 in
          sizes it again and reads zeros, whose layout is not the current one,
          so its clean-close flag does not count and `recoverAlone` runs a
          full recovery. (The page's own contents are written through the
-         mapping, not by a system call, and are outside this list.)
+         mapping, not by a system call, and are outside this list. The
+         power-loss model has covered them since #567: each 4 KiB page is
+         left as the mapping has it or as an older version writeback may
+         have stored, see `snap_model` in `cwal.zig`.)
    - Online index builds (decision 2, 2026-12-18): a written reason for
      power loss, and one ENOSPC/EIO test.
      - `src/online_index.zig` makes no file system call. Every durable step
