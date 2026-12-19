@@ -267,6 +267,9 @@ pub const fault = struct {
     /// does not compare the marker root page with the torn commit's copy),
     /// "no-torn-page-check" (recovery does not look for a page of the torn
     /// commit that an outside checkpointer copied before it died, R6),
+    /// "open-rebuilds-inside" (a snapshot open that holds SQLite's
+    /// checkpoint lock rebuilds a torn wal-index inside the open, before
+    /// #554),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
     /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
     /// commit validates no member it read), "occ-no-generation-check" (an
@@ -1856,7 +1859,7 @@ pub const test_delay = struct {
         if (point_hook) |run| run(name);
         if (!hooks or npauses + nkills == 0) return;
         if (matches(kills[0..nkills], name)) {
-            fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, false);
+            fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, true);
             fault.crash();
         }
         if (!matches(pauses[0..npauses], name)) return;
@@ -6488,6 +6491,15 @@ pub const Conn = struct {
             }
             return false;
         }
+        // A snapshot open that holds SQLite's checkpoint lock: SQLite's
+        // recovery needs that byte exclusively and cannot run inside it,
+        // and the open would retry for about 10 s while every other
+        // recovery waits for the byte (#554). It ends, and rebuilds outside.
+        if (conn.opening and !conn.ckpt_skipped[m] and !fault.mutated("open-rebuilds-inside")) {
+            conn.refused = .rebuild;
+            conn.rebuild |= b;
+            return false;
+        }
         // A wal-index rebuild writes no file, so a prepared transaction's
         // hold does not refuse it (#401).
         const exempt_was = conn.hold_exempt;
@@ -6642,7 +6654,9 @@ pub const Conn = struct {
     /// as SQLite's own SQLITE_BUSY_SNAPSHOT.
     fn refusalCode(conn: *const Conn) c_int {
         return switch (conn.refused) {
-            .rebuild => c.SQLITE_BUSY_RECOVERY,
+            // In a snapshot open, SQLite's busy handler would retry the
+            // refused open until the busy timeout: end it at once.
+            .rebuild => if (conn.opening) c.SQLITE_LOCKED else c.SQLITE_BUSY_RECOVERY,
             // SQLite's busy handler retries any BUSY code at a statement's
             // first write to a member, which for a statement holding a
             // reservation would be the wait the deadlock rule forbids. A

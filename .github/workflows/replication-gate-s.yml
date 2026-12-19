@@ -10,7 +10,8 @@ name: Replication Gate S
 # filesystem it writes to), checks its logs for the #517 stall report, and
 # uploads its logs with a MANIFEST.md as the row's retained result.
 #
-# Groups: S3 and coverage (S1 step 1, the coverage table) have their jobs.
+# Groups: S3, coverage (S1 step 1, the coverage table) and t6 (#300, the
+# CWAL R6 run) have their jobs.
 # S1, S2, S4, S5 and SC get theirs once their harness commands exist; until then, dispatching one of them fails in the
 # `group` job. `all` runs every group that has jobs. A sharded row adds a
 # `shard` dimension to its job's matrix and its own input for the count.
@@ -24,7 +25,7 @@ on:
       group:
         description: Gate S group to run
         type: choice
-        options: [S3, coverage, S1, S2, S4, S5, SC, all]
+        options: [S3, coverage, t6, S1, S2, S4, S5, SC, all]
         default: S3
       a8_reps:
         description: "S3: A8 interleaved repetitions per shape and variant"
@@ -59,7 +60,8 @@ jobs:
           case "$GATE_S_GROUP" in
             S3) runs="S3 on Linux x86-64, Linux ARM64 (ext4) and macOS ARM64 (APFS)" ;;
             coverage) runs="the S1 coverage table on Linux x86-64, Debug" ;;
-            all) runs="S3, and the S1 coverage table" ;;
+            t6) runs="T6 (#300) on Linux x86-64 (Debug, ReleaseSafe, ReleaseFast) and macOS ARM64 (ReleaseSafe)" ;;
+            all) runs="S3, the S1 coverage table, and T6" ;;
             *) echo "::error::Gate S group $GATE_S_GROUP has no jobs yet (#370)"; exit 1 ;;
           esac
           echo "Gate S group $GATE_S_GROUP: $runs." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -263,4 +265,56 @@ jobs:
         if: always()
         with:
           name: gate-s-coverage
+          path: gate-s-logs/
+
+  # T6 (#300, R6): prototypes/cwal/t6-run.sh on an integrated build of the
+  # CWAL prototype with test hooks: the delaypoints reproducers, unmutated
+  # and under each listed mutation, the R6 torture sections, and the
+  # protocol model (Linux ReleaseSafe only), plus test-cwal for the R6 crash
+  # images in src/cwal/cwal_tests.zig. Its work directory is on the runner's
+  # temporary filesystem. It starts after S3's jobs, so that under `all` no
+  # more than 2 macOS jobs run at a time.
+  t6:
+    name: T6 R6 (${{ matrix.os }}, ${{ matrix.optimize }})
+    needs: [group, s3-sqlite-invariants, s3-disabled-overhead]
+    if: ${{ !cancelled() && needs.group.result == 'success' && (inputs.group == 't6' || inputs.group == 'all') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, optimize: Debug, timeout: 240, skip: model }
+          - { os: ubuntu-latest, optimize: ReleaseSafe, timeout: 120, skip: "" }
+          - { os: ubuntu-latest, optimize: ReleaseFast, timeout: 90, skip: model }
+          - { os: macos-latest, optimize: ReleaseSafe, timeout: 120, skip: model }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: mkdir -p "$LOGS" && scripts/gate-s-host.sh . "$RUNNER_TEMP" | tee "$LOGS/host.txt"
+      - name: Build the integrated CWAL prototype with test hooks
+        run: |
+          cd prototypes/cwal
+          zig build -Doptimize=${{ matrix.optimize }} -Dimpl=integrated -Dtest-hooks=true -p zig-out-t6 --summary all 2>&1 | tee "$LOGS/t6-build.log"
+      - name: CWAL suites (the R6 crash images)
+        run: zig build test-cwal -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee "$LOGS/test-cwal.log"
+      - name: T6 run
+        env:
+          CWAL_BIN: ${{ github.workspace }}/prototypes/cwal/zig-out-t6/bin/cwal
+          SKIP: ${{ matrix.skip }}
+        run: |
+          # getconf: macOS has no nproc.
+          JOBS="$(getconf _NPROCESSORS_ONLN)" prototypes/cwal/t6-run.sh "$LOGS" "$RUNNER_TEMP/t6-work" 2>&1 | tee "$LOGS/t6-run.log"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "T6 R6 (${{ matrix.os }}, ${{ matrix.optimize }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-t6-${{ matrix.os }}-${{ matrix.optimize }}
           path: gate-s-logs/
