@@ -1,0 +1,16 @@
+== checkpoint race with a pause at each checkpoint-counter point
+1 files ckpt-pre-inc: writers=1 reads=13844 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+1 files ckpt-locked: writers=1 reads=14097 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+1 files ckpt-pre-dec: writers=1 reads=14430 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+1 files ckpt-post-dec: writers=1 reads=14776 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+1 files open-take: writers=1 reads=10249 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+1 files open-release: writers=1 reads=10324 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+1 files reset-held: writers=100 reads=12364 ckpt_races=0 fallbacks=0 reader_ckpt_locks=1 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-pre-inc: writers=1 reads=2069 ckpt_races=211 fallbacks=1008 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-locked: writers=1 reads=3333 ckpt_races=274 fallbacks=914 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-pre-dec: writers=1 reads=3669 ckpt_races=323 fallbacks=1232 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files ckpt-post-dec: writers=1 reads=4730 ckpt_races=443 fallbacks=1243 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files open-take: writers=1 reads=3196 ckpt_races=18 fallbacks=585 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files open-release: writers=1 reads=1923 ckpt_races=764 fallbacks=2188 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+2 files reset-held: writers=84 reads=2684 ckpt_races=478 fallbacks=1146 reader_ckpt_locks=2 violations=0 mixed=0 active_after=0 check=ok
+RESULT PASS

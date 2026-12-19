@@ -1,0 +1,78 @@
+BIN /home/runner/work/zova/zova/prototypes/cwal/zig-out-t6/bin/cwal jobs=4 dp_runs=20 timeout=3600s
+== delaypoints-run1.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run2.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 26s
+== delaypoints-run3.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run4.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run5.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run6.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 26s
+== delaypoints-run7.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run8.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run9.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 26s
+== delaypoints-run10.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run11.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run12.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run13.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 26s
+== delaypoints-run14.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run15.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run16.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run17.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 26s
+== delaypoints-run18.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run19.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 25s
+== delaypoints-run20.log: torture.py --only delaypoints
+   rc=0 RESULT PASS 26s
+== delaypoints-mutated-no-repair-lock.log: CWAL_MUTATE=no-repair-lock torture.py --only delaypoints
+   rc=1 15s; failed cases:
+     R6: foreign ckpt attempt before truncation
+     R6: same, outsider stays open
+== delaypoints-mutated-no-repair-lock+no-backfill-check.log: CWAL_MUTATE=no-repair-lock,no-backfill-check torture.py --only delaypoints
+   rc=1 15s; failed cases:
+     R3: foreign checkpoint + late alone
+     R3: same, opener holds another set
+     R6: foreign ckpt attempt before truncation
+     R6: foreign ckpt during recovery, outsider dies
+     R6: same, outsider stays open
+== ckptrace.log: torture.py --only ckptrace
+pair cwal: {'reads': 437, 'mixed': 0, 'broken': 0, 'reopen': 3, 'ckpt_attempts': 16, 'ckpt_denied': 16, 'snapshot_reads': 174, 'seq_retries': 54, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 297, 'ckpt_fallbacks': 796, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 437} check_failures=0
+1 files cwal: {'reads': 1146, 'mixed': 0, 'broken': 0, 'reopen': 9, 'ckpt_attempts': 45, 'ckpt_denied': 45, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 3, 'min_reads': 1146} check_failures=0
+   rc=0 RESULT PASS 18s
+== ckptreset.log: torture.py --only ckptreset
+   rc=0 RESULT PASS 15s
+== ckptkill.log: torture.py --only ckptkill
+   rc=0 RESULT PASS 155s
+== ckptpoints.log: torture.py --only ckptpoints
+   rc=0 RESULT PASS 36s
+== powerloss.log: torture.py --only powerloss
+plain: events=1194 runs=3582 failures=333 recoveries={'none': 3249, '-': 333}
+cwal: events=1598 runs=4794 failures=0 recoveries={'none': 4365, 'rollback': 429}
+cwal: torn states=20 runs=12012 failures=0
+   rc=0 RESULT PASS 117s
+== crash-recovery.log: torture.py --only crash recovery
+plain: events=1194 runs=1194 failures=111 recoveries={'none': 1083, '-': 111}
+cwal: events=1598 runs=1598 failures=0 recoveries={'none': 1455, 'rollback': 143}
+cwal: torn states=40 runs=7536 failures=0
+   rc=0 RESULT PASS 54s
+== model-protocol.log: model.py --model protocol
+protocol no-ckpt-gate (with no-root-check) states=     2084    0.0s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1] refused=1
+protocol no-backfill-check (foreign)       states=     1843    0.0s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1]
+protocol no-root-check (foreign)           states=     2084    0.0s  VIOLATION S2/S3: transaction 1 on members [0] of [0, 1] refused=1
+   rc=0 95s
+RESULT PASS

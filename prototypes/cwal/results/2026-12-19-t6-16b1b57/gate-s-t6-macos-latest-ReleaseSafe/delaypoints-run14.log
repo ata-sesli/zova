@@ -1,0 +1,11 @@
+== T2: deterministic delay points (R3, R6, no-late-alone, no-cross-flag; 3 files; a dead single-member commit on 1 and 3 files)
+pass no-cross-flag: new writer after a dead cross window  | layout=10 fence_recovered=True writer2_exit=0 reader_exit=0 mixed=0 check=ok recovery=none
+pass no-late-alone: last holder dies during open          | paused=True reader_exit=0 reads=15079 mixed=0 late_alone_path=True check=ok recovery=none
+pass no-late-alone: dead single-member commit, 1 file     | paused=True reader_exit=0 reads=24875 mixed=0 broken=0 death_check_rebuild=False check=ok recovery=none
+pass no-late-alone: dead single-member commit, 3 files    | paused=True reader_exit=0 reads=13456 mixed=0 broken=0 death_check_rebuild=True check=ok recovery=none
+pass R3: foreign checkpoint + late alone                  | layout=10 outsider_ckpt=0/4/4 shared_refused=True opener=open-error ProtocolViolation alone_opener=rker 2: torn commit already checkpointed wal_unchanged=True backfill_seen=True
+pass R3: same, opener holds another set                   | layout=10 outsider_ckpt=0/4/4 shared_refused=True opener=open-error ProtocolViolation alone_opener=rker 2: torn commit already checkpointed wal_unchanged=True backfill_seen=True
+pass R6: foreign ckpt during recovery, outsider dies      | outsider_ckpt=0/2/2 paused=True opener=open-error ProtocolViolation wal_unchanged=True wal={'main.db': 8272, 's1.db': 8272, 's2.db': 0}->{'main.db': 8272, 's1.db': 8272, 's2.db': 0} refusal=checkpointed check=cwal: recovery refused at marker 2: torn commit already checkpointed recovery=-
+pass R6: same, outsider stays open                        | outsider_ckpt=0/2/2 paused=True opener=open-error Busy wal_unchanged=True wal={'main.db': 8272, 's1.db': 8272, 's2.db': 0}->{'main.db': 8272, 's1.db': 8272, 's2.db': 0} refusal=locked-out check=cwal: recovery refused at marker 2: no commit in WAL recovery=-
+pass R6: foreign ckpt attempt before truncation           | outsider_ckpt=err/database_is_locked/- paused=True opener=ready wal_unchanged=False wal={'main.db': 8272, 's1.db': 8272, 's2.db': 0}->{'main.db': 0, 's1.db': 0, 's2.db': 0} refusal=- check=ok recovery=none
+RESULT PASS

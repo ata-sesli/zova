@@ -1,0 +1,12 @@
+== writer killed holding a checkpoint lock; the next writer clears the counter
+    pair crash at ckpt-locked#1: active after crash=1 after next writer=0 snapshot_reads=792 ckpt_fallbacks=7 check=ok
+    pair crash at ckpt-locked#2: active after crash=1 after next writer=0 snapshot_reads=437 ckpt_fallbacks=226 check=ok
+    pair crash at ckpt-locked#3: active after crash=1 after next writer=0 snapshot_reads=383 ckpt_fallbacks=4 check=ok
+    pair crash at ckpt-locked#4: active after crash=1 after next writer=0 snapshot_reads=344 ckpt_fallbacks=2 check=ok
+    pair crash at ckpt-locked#5: active after crash=1 after next writer=0 snapshot_reads=197 ckpt_fallbacks=0 check=ok
+    1 files crash at ckpt-locked#1: active after crash=1 after next writer=0 snapshot_reads=0 ckpt_fallbacks=0 check=ok
+    1 files crash at ckpt-locked#2: active after crash=1 after next writer=0 snapshot_reads=0 ckpt_fallbacks=0 check=ok
+    1 files crash at ckpt-locked#3: active after crash=1 after next writer=0 snapshot_reads=0 ckpt_fallbacks=0 check=ok
+    1 files crash at ckpt-locked#4: active after crash=1 after next writer=0 snapshot_reads=0 ckpt_fallbacks=0 check=ok
+    1 files crash at ckpt-locked#5: active after crash=1 after next writer=0 snapshot_reads=0 ckpt_fallbacks=0 check=ok
+RESULT PASS

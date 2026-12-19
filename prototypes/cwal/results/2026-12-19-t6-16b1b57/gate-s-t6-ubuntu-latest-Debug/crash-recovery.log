@@ -1,0 +1,25 @@
+== process crash at every writer event
+  [plain crash] 1/1194 (0s)
+  [plain crash] 748/1194 (5s)
+  [plain crash] 1118/1194 (10s)
+  [plain crash] 1194/1194 (11s)
+plain: events=1194 runs=1194 failures=111 recoveries={'none': 1083, '-': 111}
+      111  FAIL torn pairs main=# store=#
+  [cwal crash] 1/1598 (0s)
+  [cwal crash] 537/1598 (5s)
+  [cwal crash] 992/1598 (10s)
+  [cwal crash] 1380/1598 (15s)
+  [cwal crash] 1598/1598 (19s)
+cwal: events=1598 runs=1598 failures=0 recoveries={'none': 1455, 'rollback': 143}
+== crash during recovery (every recovery event, once and twice)
+  [recovery crash] 1/7536 (0s)
+  [recovery crash] 994/7536 (5s)
+  [recovery crash] 2066/7536 (10s)
+  [recovery crash] 2990/7536 (15s)
+  [recovery crash] 3944/7536 (20s)
+  [recovery crash] 4936/7536 (25s)
+  [recovery crash] 5850/7536 (30s)
+  [recovery crash] 6937/7536 (35s)
+  [recovery crash] 7536/7536 (38s)
+cwal: torn states=40 runs=7536 failures=0
+RESULT PASS

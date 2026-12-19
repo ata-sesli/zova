@@ -1,0 +1,35 @@
+== power loss at every writer event, 3 seeds (unsynced writes dropped or torn)
+  [plain crash powerloss] 1/3582 (0s)
+  [plain crash powerloss] 896/3582 (5s)
+  [plain crash powerloss] 1362/3582 (10s)
+  [plain crash powerloss] 2042/3582 (15s)
+  [plain crash powerloss] 2456/3582 (20s)
+  [plain crash powerloss] 3219/3582 (25s)
+  [plain crash powerloss] 3558/3582 (30s)
+  [plain crash powerloss] 3582/3582 (30s)
+plain: events=1194 runs=3582 failures=333 recoveries={'none': 3249, '-': 333}
+      333  FAIL torn pairs main=# store=#
+  [cwal crash powerloss] 1/4794 (0s)
+  [cwal crash powerloss] 839/4794 (5s)
+  [cwal crash powerloss] 1249/4794 (10s)
+  [cwal crash powerloss] 1559/4794 (15s)
+  [cwal crash powerloss] 2355/4794 (20s)
+  [cwal crash powerloss] 2785/4794 (25s)
+  [cwal crash powerloss] 3119/4794 (30s)
+  [cwal crash powerloss] 3873/4794 (35s)
+  [cwal crash powerloss] 4316/4794 (40s)
+  [cwal crash powerloss] 4654/4794 (45s)
+  [cwal crash powerloss] 4794/4794 (48s)
+cwal: events=1598 runs=4794 failures=0 recoveries={'none': 4365, 'rollback': 429}
+== power loss during recovery
+  [recovery crash] 1/12012 (0s)
+  [recovery crash] 1320/12012 (5s)
+  [recovery crash] 3088/12012 (10s)
+  [recovery crash] 5104/12012 (15s)
+  [recovery crash] 7022/12012 (20s)
+  [recovery crash] 8061/12012 (25s)
+  [recovery crash] 9714/12012 (30s)
+  [recovery crash] 11110/12012 (35s)
+  [recovery crash] 12012/12012 (39s)
+cwal: torn states=20 runs=12012 failures=0
+RESULT PASS

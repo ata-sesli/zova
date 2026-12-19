@@ -1,0 +1,16 @@
+commit: 16b1b57dca2275724f08ece23100696af41eef33
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64 GNU/Linux
+cpus: 4
+zig: 0.17.0
+sqlite3: 3.46.1 2024-08-13 09:16:08 c9c2ab54ba1f5f46360f1b4f35d849cd3f080e6fc2b6c60e91b16c63f69aalt1 (64-bit)
+python sqlite3: 3.46.1
+filesystem of . (/home/runner/work/zova/zova):
+Filesystem     Type 1K-blocks     Used Available Use% Mounted on
+/dev/root      ext4 151361008 61917244  89427380  41% /
+TARGET SOURCE         FSTYPE OPTIONS
+/      /dev/nvme0n1p1 ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+filesystem of /home/runner/work/_temp (/home/runner/work/_temp):
+Filesystem     Type 1K-blocks     Used Available Use% Mounted on
+/dev/root      ext4 151361008 61917244  89427380  41% /
+TARGET SOURCE         FSTYPE OPTIONS
+/      /dev/nvme0n1p1 ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback

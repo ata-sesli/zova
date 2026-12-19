@@ -1,0 +1,7 @@
+Build Summary: 5/5 steps succeeded
+install success
++- install cwal success
+   +- compile exe cwal safe native success 47s MaxRSS:716M
+      +- translate-c success 39s MaxRSS:696M
+      +- options success
+

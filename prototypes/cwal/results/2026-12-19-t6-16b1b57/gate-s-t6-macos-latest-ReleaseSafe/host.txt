@@ -1,0 +1,31 @@
+commit: 16b1b57dca2275724f08ece23100696af41eef33
+Darwin sat12-bq164-1a7a840e-7f99-4e92-8fc1-d2e470c95bfb-A678A45C8480.local 25.6.0 Darwin Kernel Version 25.6.0: Mon Oct 12 00:39:04 PDT 2026; root:xnu-12377.161.15.701.48~2/RELEASE_ARM64_VMAPPLE arm64
+cpus: 3
+ProductName:		macOS
+ProductVersion:		26.7.3
+BuildVersion:		25G342
+zig: 0.17.0
+sqlite3: 3.53.4 2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc (64-bit)
+python sqlite3: 3.55.0
+filesystem of . (/Users/runner/work/zova/zova):
+Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk2s5   320Gi   204Gi    95Gi    69%    2.0M  1.0G    0%   /System/Volumes/Data
+/dev/disk2s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, root data)
+   Device Node:               /dev/disk2s5
+   Volume Name:               Data
+   Mount Point:               /System/Volumes/Data
+   File System Personality:   APFS
+   Type (Bundle):             apfs
+   Protocol:                  
+   Solid State:               Yes
+filesystem of /Users/runner/work/_temp (/Users/runner/work/_temp):
+Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk2s5   320Gi   204Gi    95Gi    69%    2.0M  1.0G    0%   /System/Volumes/Data
+/dev/disk2s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, root data)
+   Device Node:               /dev/disk2s5
+   Volume Name:               Data
+   Mount Point:               /System/Volumes/Data
+   File System Personality:   APFS
+   Type (Bundle):             apfs
+   Protocol:                  
+   Solid State:               Yes

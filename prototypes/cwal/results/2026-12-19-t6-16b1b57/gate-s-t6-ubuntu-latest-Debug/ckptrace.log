@@ -1,0 +1,4 @@
+== checkpoint starts during a snapshot open (widened race)
+pair cwal: {'reads': 362, 'mixed': 0, 'broken': 0, 'reopen': 3, 'ckpt_attempts': 13, 'ckpt_denied': 13, 'snapshot_reads': 168, 'seq_retries': 47, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 182, 'ckpt_fallbacks': 496, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 362} check_failures=0
+1 files cwal: {'reads': 836, 'mixed': 0, 'broken': 0, 'reopen': 6, 'ckpt_attempts': 32, 'ckpt_denied': 32, 'snapshot_reads': 0, 'seq_retries': 0, 'snapshot_waits': 0, 'admission_waits': 0, 'ckpt_races': 0, 'ckpt_fallbacks': 0, 'ckpt_violations': 0, 'ckpt_locks': 0, 'min_reads': 836} check_failures=0
+RESULT PASS

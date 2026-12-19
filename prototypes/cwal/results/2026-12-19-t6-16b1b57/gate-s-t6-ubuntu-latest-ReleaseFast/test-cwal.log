@@ -1,0 +1,679 @@
+test-cwal
++- test-cwal-membership
+   +- run test test-cwal-membership w
+cwal: recovery refused at marker 42: no commit in WAL
+no-prepare-truncate at bind-attached: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 42: no commit in WAL
+no-prepare-truncate at bind-window: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 375: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 376: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 377: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 378: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 379: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 380: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 381: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 382: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 383: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 384: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 385: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 386: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 387: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 388: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 389: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 390: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 391: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 392: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 393: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 394: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 395: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 396: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 397: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 398: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 399: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 400: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 401: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 402: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 403: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 404: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 405: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 406: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 407: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 408: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 409: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 410: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 411: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 412: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 413: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 414: open: CommitSetNeedsRepair
+cwal: recovery refused at marker 2: marker outside its member set
+bind crash at 415: open: CommitSetNeedsRepair
+no-wal-listing: 41 crash points caught
+skip-pending-key: SqliteError
+undo-release-early: another set took the store while main's file listed it
+own-release-early: another set took the store while main's file listed it
+generation-outside-window: I2: 2 rows, store not routed
+failed command: ./.zig-cache/o/41736649ce1ca20efa3c87fd9bdd5261/test-cwal-membership --cache-dir=./.zig-cache --seed=0xc324f62e --listen=-
+
+test-cwal
++- run test test-cwal-hooks w
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: commit: constraint failed
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database table is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database table is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m2.t set n = n + 1 where k = 1: database is locked
+sqlite: update main.t set n = n + 1 where k = 1: database is locked
+sqlite: update m1.t set n = n + 1 where k = 1: database is locked
+sqlite: commit: constraint failed
+sqlite: delete from main._zova_cwal_outcome: not authorized
+sqlite: commit: constraint failed
+expected 2000, found 2200
+prepare kill prep-before-rename online=false: TestExpectedEqual
+prepare kill prep-before-rename online=true: Busy
+expected 2000, found 2200
+expected error.Busy, found void
+expected .committed, found .unknown
+kill case phase2 commit=true online=true same=true: MemberChanged
+expected 2000, found 2200
+kill case phase2 commit=true online=true same=false: TestExpectedEqual
+expected error.Duplicate, found error.Busy
+expected .prepared, found .committed
+expected .committed, found .unknown
+expected error.Busy, found .prepared
+expected .unknown, found .prepared
+prepare kill prep-before-rename online=true: TestExpectedEqual
+expected error.Io, found .prepared
+expected error.Io, found .prepared
+failed prepare killed at prep-failed online=true
+expected error.Io, found .{ .outcome = .committed, .recorded = false }
+expected error.Io, found error.ProtocolViolation
+expected error.ProtocolViolation, found error.Io
+expected error.Io, found .unknown
+expected error.ProtocolViolation, found .{ .outcome = .unknown, .recorded = false }
+expected error.Busy, found error.Io
+expected error.Busy, found error.ProtocolViolation
+expected error.Busy, found .{ .outcome = .prepared, .recorded = false }
+expected error.Io, found .unknown
+expected error.Io, found .unknown
+prepare failing at step 3 sticky=true
+expected error.Io, found .unknown
+failed prepare killed at prep-failed online=true
+expected .prepared, found .unknown
+expected error.MemberChanged, found .{ .outcome = .committed, .recorded = true }
+expected error.MemberChanged, found .{ .outcome = .committed, .recorded = true }
+expected error.Busy, found void
+expected 1, found 0
+sweep case resolve-before-unlink online=true: TestExpectedEqual
+expected .committed, found .prepared
+expected .aborted, found .prepared
+expected 1, found 0
+expected .unknown, found .committed
+slices differ. first difference occurs at index 1 (0x1)
+
+============ expected this output: =============  len: 2 (0x2)
+
+[0]: 2000
+[1]: 2000
+
+============= instead found this: ==============  len: 2 (0x2)
+
+[0]: 2000
+[1]: 2001
+
+================================================
+
+expected error.MemberChanged, found .{ .outcome = .committed, .recorded = true }
+expected error.MemberChanged, found .{ .outcome = .aborted, .recorded = true }
+sqlite: commit: constraint failed
+sqlite: commit: locking protocol
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 4: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: no commit in WAL
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: a commit from outside the protocol follows the torn one
+cwal: recovery refused at marker 2: no commit in WAL
+sqlite: insert into main.t values (2, 'b'): database is locked
+sqlite: commit: constraint failed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+cwal: recovery refused at marker 2: torn commit already checkpointed
+sqlite: commit: constraint failed
+sqlite: insert into m1.t values (1, 'x'): constraint failed
+sqlite: commit: constraint failed
+sqlite: commit: constraint failed
+sqlite: insert into m1.t values (1, 'x'): constraint failed
+failed command: ./.zig-cache/o/dcfdc344a472d29da882b720f1ae3c67/test-cwal-hooks --cache-dir=./.zig-cache --seed=0xc324f62e --listen=-
+
+Build Summary: 28/28 steps succeeded; 334/419 tests passed (85 skipped)
+test-cwal success
++- run test test-cwal 110 pass, 84 skip (194 total) 1m MaxRSS:11M
+|  +- compile test test-cwal fast native success 48s MaxRSS:586M
+|     +- WriteFile success
+|     +- compile lib zova_sqlite fast native success 32s MaxRSS:734M
+|     +- compile lib zova_sqlite fast native (reused)
+|     +- options success
+|     +- translate-c success 41ms MaxRSS:37M
+|     +- options success
+|     +- options success
+|     |  +- compile lib plugin_c_fixture fast native success 80ms MaxRSS:74M
+|     |  +- compile lib plugin_cpp_fixture fast native success 97ms MaxRSS:75M
+|     |  +- compile lib plugin_upgrade_fixture fast native success 87ms MaxRSS:74M
+|     |  +- compile lib plugin_services_c_fixture fast native success 111ms MaxRSS:78M
+|     |  +- compile lib plugin_services_cpp_fixture fast native success 120ms MaxRSS:78M
+|     |  +- compile lib plugin_compatibility_c_fixture fast native success 76ms MaxRSS:74M
+|     |  +- compile lib plugin_compatibility_cpp_fixture fast native success 80ms MaxRSS:75M
+|     |  +- compile lib plugin_compatibility_upgrade_fixture fast native success 87ms MaxRSS:74M
+|     |  +- compile lib plugin_recovery_c_fixture fast native success 105ms MaxRSS:77M
+|     |  +- compile lib plugin_recovery_cpp_fixture fast native success 96ms MaxRSS:78M
+|     |  +- compile lib plugin_zig_fixture fast native success 147ms MaxRSS:109M
+|     +- translate-c success 32ms MaxRSS:37M
++- run test test-cwal-hooks 193 pass, 1 skip (194 total) 7m MaxRSS:13M
+|  +- compile test test-cwal-hooks fast native success 2m MaxRSS:1G
+|     +- WriteFile (reused)
+|     +- compile lib zova_sqlite fast native (reused)
+|     +- compile lib zova_sqlite fast native (reused)
+|     +- options (reused)
+|     +- translate-c (reused)
+|     +- options success
+|     +- options (+11 more reused dependencies)
+|     +- translate-c (reused)
++- test-cwal-membership success
+   +- run test test-cwal-membership 31 pass (31 total) 8m MaxRSS:26M
+      +- compile test test-cwal-membership fast native success 1m MaxRSS:1G
+         +- WriteFile (reused)
+         +- compile lib zova_sqlite fast native (reused)
+         +- compile lib zova_sqlite fast native (reused)
+         +- options (reused)
+         +- translate-c (reused)
+         +- options cached
+         +- options (+11 more reused dependencies)
+         +- translate-c (reused)
+
