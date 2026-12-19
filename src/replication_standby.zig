@@ -317,7 +317,7 @@ fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const 
         offset += n;
     }
     // A new file: fsync, not fdatasync, so its size reaches the disk.
-    try sidecar_module.cellSync("standby", out, .full);
+    if (!(cwal.hooks and cwal.fault.mutated("standby-unsynced-copy"))) try sidecar_module.cellSync("standby", out, .full);
 }
 
 pub const Applier = struct {
@@ -666,7 +666,7 @@ pub const Applier = struct {
         };
         defer _ = sys.close(fd);
         try sidecar_module.cellSync("fence", fd, .full);
-        try sidecar_module.cellSyncDir("fence", sidecar_module.parentOf(path));
+        if (!(cwal.hooks and cwal.fault.mutated("fence-dir-unsynced"))) try sidecar_module.cellSyncDir("fence", sidecar_module.parentOf(path));
     }
 
     fn failAt(self: *const Applier, point: Point, k: u64) Error!void {
@@ -914,7 +914,7 @@ pub const Applier = struct {
             sidecar_module.crashPoint("standby-member-page");
         }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
-        try sidecar_module.cellSync("member", fd, .full);
+        if (!(cwal.hooks and cwal.fault.mutated("member-unsynced"))) try sidecar_module.cellSync("member", fd, .full);
         try sidecar_module.cellSyncDir("member", dir);
     }
 

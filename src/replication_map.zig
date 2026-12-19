@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const sys = @import("cwal_sys");
+const cwal = @import("cwal/cwal.zig");
 const sidecar_module = @import("replication_sidecar.zig");
 
 const Error = sidecar_module.Error;
@@ -176,10 +177,14 @@ fn loadDecoded(allocator: std.mem.Allocator, main_path: []const u8) Error!?Decod
     const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
     if (fd < 0) return if (std.c._errno().* == sys.ENOENT) null else error.Io;
     defer _ = sys.close(fd);
-    const len = sidecar_module.fileSize(fd) orelse return error.Io;
+    const disk = sidecar_module.fileSize(fd) orelse return error.Io;
+    // In a test build, with this process's unsynced writes (`view`).
+    const len = if (cwal.hooks) cwal.raw_file.seenSize(path, disk) else disk;
     const bytes = allocator.alloc(u8, @intCast(len)) catch return error.NoMemory;
     defer allocator.free(bytes);
-    try sidecar_module.readExact(fd, bytes, 0);
+    @memset(bytes[@intCast(disk)..], 0);
+    try sidecar_module.readExact(fd, bytes[0..@intCast(disk)], 0);
+    if (cwal.hooks) cwal.raw_file.view(path, 0, bytes);
     return try decode(allocator, bytes);
 }
 
@@ -290,7 +295,7 @@ fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Er
             try sidecar_module.cellWrite("map", fd, &bytes, record_len * (1 + i));
         }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
-        try sidecar_module.cellSync("map", fd, .full);
+        if (!(cwal.hooks and cwal.fault.mutated("map-unsynced-rewrite"))) try sidecar_module.cellSync("map", fd, .full);
     }
     sidecar_module.crashPoint("map-rewritten");
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;

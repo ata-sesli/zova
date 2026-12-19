@@ -1082,7 +1082,7 @@ pub const Sidecar = struct {
                         // was never acknowledged.
                         if (!last) return error.ReplicationNeedsBootstrap;
                         try cellTruncate("store", fd, offset);
-                        try cellSync("store", fd, .full);
+                        if (!(cwal.hooks and cwal.fault.mutated("store-unsynced-repair"))) try cellSync("store", fd, .full);
                         break;
                     },
                     .envelope => |view| {
