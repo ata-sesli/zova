@@ -130,6 +130,29 @@ This list comes from reading the test names and the tags they use. Step 1 in
    - S1 is complete only when every tag has a power-loss sweep and an
      ENOSPC/EIO sweep, or a written reason why it cannot fail that way (for
      example, a file only read).
+   - Written reasons for durable writes that get no test hook (decision 1,
+     2026-12-18; the coverage table's unmodeled-write list names them):
+     - Best-effort cleanups. Each runs after the state that makes its files
+       dead is durable, and whatever of them a crash or power loss brings
+       back is never read:
+       - `replication_export.zig` `removeFiles`: after a failed export. A
+         directory without `position` is not a bootstrap, and
+         `Standby.create` refuses it (`ReplicationNeedsBootstrap`).
+       - `replication_standby.zig` `removeSidecarFiles` and `removeFlatDir`:
+         step 8 of a promotion, in `<main>-stores`, after node state
+         `promoted` is durable. Nothing reads these files any more.
+     - Lock and coordination files:
+       - `cwal.zig` `acquireMember` writes the owner's id into `<member>-own`.
+         The id is read only by an opener that finds the file's lock held,
+         so only while its writer is alive. After a crash or power loss no
+         process holds the lock, and the next owner writes the id again.
+       - `cwal.zig` `openCoordination` sizes `<main>-snap`, the shared page
+         live processes map, with `ftruncate` when it is shorter than a page.
+         A power loss that loses the size leaves a short file: the next open
+         sizes it again and reads zeros, whose layout is not the current one,
+         so its clean-close flag does not count and `recoverAlone` runs a
+         full recovery. (The page's own contents are written through the
+         mapping, not by a system call, and are outside this list.)
 2. **Seed knob (lane S).**
    - A build option, `-Dpowerloss-seeds=N` (default 1, which keeps CI
      unchanged), multiplies every power-loss sweep's seeds per event.
