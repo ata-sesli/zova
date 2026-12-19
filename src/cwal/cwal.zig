@@ -267,12 +267,19 @@ pub const fault = struct {
     /// does not compare the marker root page with the torn commit's copy),
     /// "no-torn-page-check" (recovery does not look for a page of the torn
     /// commit that an outside checkpointer copied before it died, R6),
+    /// "snap-clean-unsynced" (an alone open clears the clean-close flag of
+    /// `-cwal-snap` without making it durable, #561),
     /// "open-rebuilds-inside" (a snapshot open that holds SQLite's
     /// checkpoint lock rebuilds a torn wal-index inside the open, before
     /// #554),
     /// "occ-no-first-wait" (an optimistic transaction does not wait for its
-    /// first reservation), "stmt-occ-no-read-set" (a statement's optimistic
-    /// commit validates no member it read), "occ-no-generation-check" (an
+    /// first reservation), "gate-torn-at-once" (the write gate takes an
+    /// invalid wal-index header for a torn one at once, though a live
+    /// writer may be between its two copies, before #565),
+    /// "gate-rebuild-no-refusal" (a rebuild the gate cannot take R[m] EX
+    /// for records no refusal, so the write fails with SQLITE_BUSY that no
+    /// busy handler retries, before #565), "stmt-occ-no-read-set" (a
+    /// statement's optimistic commit validates no member it read), "occ-no-generation-check" (an
     /// optimistic commit ignores a membership change since its begin),
     /// "no-generation-restart" (a begin keeps the handle's old membership
     /// generation). Live membership (#295): "skip-pending-key" (handles
@@ -1748,6 +1755,10 @@ pub const test_delay = struct {
     /// SQLite maps the wal-indexes: widens the window in which that handle
     /// can die (see aloneAfterMapping).
     pub var alive_delay_us: u32 = 0;
+    /// Sleep between a commit's two wal-index header copies (`hdr-m`):
+    /// widens the window in which another handle sees a live writer's
+    /// header as torn (#565).
+    pub var hdr_delay_us: u32 = 0;
     /// `CWAL_DELAY_POINTS=name=us[,name=us...]`: sleep at named points
     /// around the checkpoint counter (see `point`).
     var points: [8]struct { name: []const u8, us: u32 } = undefined;
@@ -1825,7 +1836,8 @@ pub const test_delay = struct {
     /// commit), cut-m (a cut read m's header), solo-cut-m (a cut is before
     /// a published commit that writes m alone), snap (a cut taken, snapshots
     /// not opened), pin-m (a read without a cut pinned m),
-    /// recover-begin and recover-truncate (alone recovery),
+    /// recover-begin and recover-truncate (alone recovery), snap-synced
+    /// (an alone open made the cleared clean-close flag durable, #561),
     /// rebuilt-m (wal-index rebuilt outside a transaction), ckpt-m (a
     /// checkpoint of m holds R[m]), fence-begin, fence-reserved,
     /// fence-member-m and fence-truncated-m (online fence recovery),
@@ -1913,6 +1925,7 @@ fn registerHooks() void {
     test_delay.ckpt_open_delay_us = @intCast(envU64("CWAL_CKPT_OPEN_DELAY_US") orelse 0);
     test_delay.ckpt_scan_delay_us = @intCast(envU64("CWAL_CKPT_SCAN_DELAY_US") orelse 0);
     test_delay.alive_delay_us = @intCast(envU64("CWAL_ALIVE_DELAY_US") orelse 0);
+    test_delay.hdr_delay_us = @intCast(envU64("CWAL_HDR_DELAY_US") orelse 0);
     test_delay.parsePoints();
     if (sys.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
     if (sys.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
@@ -2452,7 +2465,10 @@ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
     if (hooks and f.kind == .main_db) {
         if (connFor(f)) |conn| {
             const b = slotBit(f.member);
-            if (conn.in_commit and conn.frame_seen & b != 0 and conn.write_locked & b != 0) test_delay.hitm("hdr-m", f.member);
+            if (conn.in_commit and conn.frame_seen & b != 0 and conn.write_locked & b != 0) {
+                test_delay.hitm("hdr-m", f.member);
+                if (test_delay.hdr_delay_us > 0) _ = sys.usleep(test_delay.hdr_delay_us);
+            }
         }
     }
     realMethods(f).xShmBarrier.?(f.real);
@@ -5741,6 +5757,19 @@ pub const Conn = struct {
         // until this handle's last close, a death leaves it clear.
         const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
         @atomicStore(u32, &p.clean, 0, .seq_cst);
+        // The cleared flag reaches the disk before any commit can take a
+        // number (#561). The page is a shared mapping: writeback stores its
+        // OS pages in any order, so a power loss could otherwise keep an
+        // older first page (a set flag and an old counter) beside newer
+        // stamps of a later clean close, and the next alone open would
+        // trust that counter. With the flag durably clear, the disk shows
+        // it set only after this session's own last close wrote it; if that
+        // close's stamps or flag did not reach the disk, recovery reads the
+        // markers.
+        if (!fault.mutated("snap-clean-unsynced")) {
+            try conn.syncSnap();
+            test_delay.hit("snap-synced");
+        }
         const max_txn = try conn.recover(clean);
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
         if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
@@ -5770,6 +5799,16 @@ pub const Conn = struct {
         @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
         if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+    }
+
+    /// Write `-cwal-snap`'s mapping to the disk: msync, which POSIX defines
+    /// for a shared mapping, then F_FULLFSYNC on Darwin, whose msync does
+    /// not flush the drive's write cache (`syncDurably`). On Linux, msync
+    /// with MS_SYNC syncs the file range as fdatasync does.
+    fn syncSnap(conn: *Conn) Error!void {
+        const base: *align(std.heap.page_size_min) const anyopaque = @ptrCast(@alignCast(conn.snap.?));
+        if (std.c.msync(base, snap_page_size, std.c.MSF.SYNC) != 0) return error.Io;
+        if (full_fsync and syncDurably(conn.snap_fd) != 0) return error.Io;
     }
 
     /// Repair interrupted cross-file commits. Runs only while this handle is
@@ -6116,6 +6155,35 @@ pub const Conn = struct {
         const f = conn.member_db[m] orelse return false;
         var hdr: [48]u8 = undefined;
         return readHeaderCopies(f, &hdr) orelse false;
+    }
+
+    /// Whether member m's wal-index header is torn, so that SQLite asks
+    /// for the WAL write lock to rebuild it. By `liveHeader`'s rule: only
+    /// a holder of R[m] EX writes the header, so an invalid one is torn
+    /// when this handle holds R[m] or can take R[m] EX now (its writer
+    /// died between the two copies, or it is uninitialised). Otherwise a
+    /// live writer is between its two copies: wait, up to the busy
+    /// timeout, for a valid header or a free R[m] (#565). An unmapped
+    /// wal-index counts as torn, as before.
+    fn headerTorn(conn: *Conn, m: usize) bool {
+        const f = conn.member_db[m] orelse return true;
+        var hdr: [48]u8 = undefined;
+        if (readHeaderCopies(f, &hdr) orelse false) return false;
+        if (fault.mutated("gate-torn-at-once")) return true;
+        if ((conn.r_ex | conn.r_sh) & slotBit(m) != 0) return true;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            if (tries % 64 == 0 and conn.tryR(m, true)) {
+                const valid = readHeaderCopies(f, &hdr) orelse false;
+                ofd.unlock(conn.lock_fd, rByte(m));
+                return !valid;
+            }
+            // The rebuild path then refuses the write as `Busy`.
+            if (monotonicNs() > deadline) return true;
+            _ = sys.usleep(10);
+            if (readHeaderCopies(f, &hdr) orelse return true) return false;
+        }
     }
 
     /// A member's live wal-index header. Only a holder of R[m] EX updates
@@ -6472,12 +6540,12 @@ pub const Conn = struct {
         if (fault.mutated("no-gate")) return true;
         if (conn.alone_held) return conn.aloneWrite(m);
         // A wal-index rebuild only reads the member.
-        if (conn.declared != null and conn.outsideFootprint(m, conn.shmHeaderValid(m))) return false;
-        const b = slotBit(m);
-        // With an invalid header, SQLite asks for the lock to rebuild the
+        // With a torn header, SQLite asks for the lock to rebuild the
         // wal-index, not to write (a write after an invalid header ends in
         // SQLITE_BUSY_SNAPSHOT, before any frame).
-        const rebuild = !conn.shmHeaderValid(m);
+        const rebuild = conn.headerTorn(m);
+        if (conn.declared != null and conn.outsideFootprint(m, !rebuild)) return false;
+        const b = slotBit(m);
         // The replication backpressure policy (#361), before any frame: a
         // checkpoint of m (which copies) and a rebuild write none.
         if (!rebuild and conn.ckpt_member == null) if (conn.repl) |r| if (repl_source.backpressureArmed(r.shared)) if (conn.member_db[m]) |f| if (liveOf(f)) |live| {
@@ -6538,6 +6606,16 @@ pub const Conn = struct {
                 if (err == error.Fenced and fault.mutated("no-fenced-rebuild")) return false;
                 if (!conn.tryR(m, true)) return false;
                 conn.r_ex |= b;
+            },
+            // Another handle holds R[m]: refused as `Busy`, which a caller
+            // retries. Without a refusal SQLite returns SQLITE_BUSY, which
+            // no busy handler retries inside a transaction (#565).
+            error.Busy => {
+                if (!fault.mutated("gate-rebuild-no-refusal")) {
+                    conn.stats.gate_refusals += 1;
+                    conn.refused = .busy;
+                }
+                return false;
             },
             else => return false,
         };

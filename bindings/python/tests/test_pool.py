@@ -67,26 +67,46 @@ def test_readers_run_in_threads_while_the_writer_holds_a_transaction(wal_path):
 
 def test_a_long_query_releases_the_gil(wal_path):
     with zova.Pool.open(wal_path, reader_count=1) as pool:
-        finished = []
+        stepping = threading.Event()
+        stepped = threading.Event()
+        query = {}
 
         def long_read():
             with pool.reader() as reader:
-                scalar(
-                    reader,
+                statement = reader.prepare(
                     "with recursive n(x) as (select 1 union all select x + 1 from n"
-                    " where x < 3000000) select count(*) from n",
+                    " where x < 3000000) select count(*) from n"
                 )
-            finished.append("read")
+                try:
+                    query["start"] = time.perf_counter()
+                    stepping.set()
+                    assert statement.step() == zova.Step.ROW
+                    query["end"] = time.perf_counter()
+                    stepped.set()
+                    query["count"] = statement.column_int(0)
+                finally:
+                    statement.close()
 
         thread = threading.Thread(target=long_read)
         thread.start()
-        time.sleep(0.05)
-        # This thread runs Python and commits while the query steps.
+        assert stepping.wait(timeout=60)
+        # This thread runs Python, and commits once, until the query has
+        # stepped. With the GIL held through step(), it could run only after
+        # step() returned, and its span would be a few milliseconds of a
+        # query that takes hundreds. The ordering of the commit and the
+        # query's end is not asserted: the commit's fsync can outlast the
+        # query on a slow disk.
+        first = time.perf_counter()
         with pool.writer() as writer:
             writer.exec("insert into records(body) values ('during')")
-        finished.append("write")
+        last = time.perf_counter()
+        while not stepped.is_set() and thread.is_alive():
+            last = time.perf_counter()
         thread.join()
-        assert finished == ["write", "read"]
+        assert query["count"] == 3000000
+        assert (last - first) > 0.5 * (query["end"] - query["start"])
+        with pool.reader() as reader:
+            assert scalar(reader, "select count(*) from records where body = 'during'") == 1
 
 
 def test_checkout_timeout_raises_busy_and_waiters_get_returned_handles(wal_path):
