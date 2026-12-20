@@ -991,8 +991,21 @@ RESTART or TRUNCATE checkpoint returns busy. Copy lag does not grow from
 the export while a producer runs, which keeps copying; the copy-lag
 policies apply as they do without an export. A history invalidated during
 the export fails it in step 5. A re-mint needs the set alone and returns
-`Busy` while the export's handle is open; a set with replication enabled
-binds and unbinds no stores, so the cut's members stay the members.
+`Busy` while the export's handle is open. A set with replication enabled
+unbinds no stores, and a bind returns `Busy` while an export copies (it
+checks under the history lock), so the cut's members stay the members. A
+bind's activation is one commit that also publishes the membership change, so
+an export that begins during a bind takes a cut that holds the new store,
+with its first entry, or does not hold it at all.
+
+A bound store joins the history at the first cut whose snapshot holds it
+active: that cut starts its stream at the cut's header, and the cut's entry
+for the slot is a bootstrap, chosen because the previous envelope has no
+entry for the slot. A crash between the stored stream start and the cut's
+envelope leaves the stream with no entry, and the next cut writes the
+bootstrap. The bootstrap reads each page from the newest WAL frame at or
+before the cut, or else from the database file; frames copied for the slot
+before it are dropped. Nothing at open starts the stream.
 
 A transaction in `O_k` may be resolved, and cut, while the export copies:
 its sidecar is then retired, and the export reads the retired one. Before it

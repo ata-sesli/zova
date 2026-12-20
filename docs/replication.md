@@ -84,8 +84,15 @@ leave a member's header plain beside a `-zwal` file that still holds frames.
 Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
 copy out what the files hold with `zova salvage`.
 
-While replication is enabled, the set stays in CWAL mode and binds or unbinds
-no stores. Binding one of its files to another database is refused with
+While replication is enabled, the set stays in CWAL mode. It can bind new
+stores, also by a split, but it unbinds none (`ZOVA_MISUSE`: disable
+replication first). A bind returns `ZOVA_BUSY` while a bootstrap export is
+copying; try it again after the export. The new store's file is protected
+from the bind on, like every member's. The store joins the history at the
+next cut: that envelope holds a bootstrap entry for it, with every page,
+including what the store received before that cut. Standbys that follow the
+history add the store when they apply the envelope and need no new export.
+Binding one of the set's files to another database is refused with
 `ZOVA_BOUND_STORE_INVALID`.
 
 `zova replication set` changes the policy and limits of an enabled set; every
@@ -207,6 +214,11 @@ history's first commit. A token also covers every prepare and resolution
 finished before it (docs/concurrency.md, "With replication"). Taking one fails
 with `ZOVA_BUSY` in the rare case that another process stopped in the middle
 of a commit: ask again.
+
+A bind does not make a token wait or fail. From a bind until the next cut, a
+token names that next cut (the last envelope number plus one): the bind's
+commit leaves main with frames not yet cut, and that cut starts the new
+store's stream, so it holds the store and every commit before the token.
 
 On the standby, `zova_standby_wait` waits until the received or applied
 position reaches the token, or until a timeout. Any thread can wait while
@@ -340,7 +352,8 @@ The costs that follow from the design are:
 - **Latency to standbys:** a commit reaches an envelope after up to the
   minimum cut interval, plus the producer's copy, plus your transport.
 - **Source restrictions:** enable, disable and remint need the set alone; the
-  set cannot bind or unbind stores or leave CWAL while replication is enabled.
+  set cannot unbind stores or leave CWAL while replication is enabled, and a
+  bind returns busy while a bootstrap export copies.
 
 ## API names
 
