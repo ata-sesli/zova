@@ -77,6 +77,7 @@ pub const OperationalCommandArgs = struct {
     format: OutputFormat,
     verify: bool,
     progress: bool = false,
+    store_files: bool = false,
     source_path: []const u8,
     destination_path: []const u8,
 };

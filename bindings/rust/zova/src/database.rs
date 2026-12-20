@@ -108,33 +108,66 @@ impl fmt::Debug for LinkedPlugin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackupOptions {
     pub verify: bool,
+    /// Copy every bound store into its own file beside the destination, as
+    /// a set with a store not named `default` is copied, so each store file
+    /// keeps every table in it. Without it, a set whose stores are all named
+    /// `default` is copied into one file, and the copy fails with
+    /// [`crate::Status::Misuse`] when a store file holds a table Zova does
+    /// not own.
+    pub store_files: bool,
 }
 
 impl Default for BackupOptions {
     fn default() -> Self {
-        Self { verify: true }
+        Self {
+            verify: true,
+            store_files: false,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactOptions {
     pub verify: bool,
+    /// Copy every bound store into its own file beside the destination, as
+    /// a set with a store not named `default` is copied, so each store file
+    /// keeps every table in it. Without it, a set whose stores are all named
+    /// `default` is copied into one file, and the copy fails with
+    /// [`crate::Status::Misuse`] when a store file holds a table Zova does
+    /// not own.
+    pub store_files: bool,
 }
 
 impl Default for CompactOptions {
     fn default() -> Self {
-        Self { verify: true }
+        Self {
+            verify: true,
+            store_files: false,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreOptions {
     pub verify: bool,
+    /// Copy every bound store into its own file beside the destination, as
+    /// a set with a store not named `default` is copied, so each store file
+    /// keeps every table in it. Without it, a set whose stores are all named
+    /// `default` is copied into one file, and the copy fails with
+    /// [`crate::Status::Misuse`] when a store file holds a table Zova does
+    /// not own.
+    ///
+    /// [`restore_backup_to_memory`] holds every store inline and fails with
+    /// [`crate::Status::InvalidArgument`] when this is set.
+    pub store_files: bool,
 }
 
 impl Default for RestoreOptions {
     fn default() -> Self {
-        Self { verify: true }
+        Self {
+            verify: true,
+            store_files: false,
+        }
     }
 }
 
@@ -771,7 +804,7 @@ impl Database {
         let request = zova_sys::zova_database_backup_request {
             db: self.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: backup_flags(options.verify),
+            flags: backup_flags(options),
         };
         self.status(unsafe { zova_sys::zova_database_backup(&request) })
     }
@@ -785,7 +818,7 @@ impl Database {
         let request = zova_sys::zova_database_compact_request {
             db: self.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: compact_flags(options.verify),
+            flags: compact_flags(options),
         };
         self.status(unsafe { zova_sys::zova_database_compact(&request) })
     }
@@ -806,7 +839,7 @@ impl Database {
         let request = zova_sys::zova_database_backup_progress_request {
             db: self.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: backup_flags(options.verify),
+            flags: backup_flags(options),
             progress: bridge.callback(),
             progress_user_data: bridge.user_data(),
         };
@@ -829,7 +862,7 @@ impl Database {
         let request = zova_sys::zova_database_compact_progress_request {
             db: self.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: compact_flags(options.verify),
+            flags: compact_flags(options),
             progress: bridge.callback(),
             progress_user_data: bridge.user_data(),
         };
@@ -1309,7 +1342,7 @@ pub fn restore_backup(
     let request = zova_sys::zova_database_restore_request {
         source_path: source.as_ptr(),
         destination_path: destination.as_ptr(),
-        flags: restore_flags(options.verify),
+        flags: restore_flags(options),
         out_error_message: &mut message,
     };
     let status = unsafe { zova_sys::zova_database_restore(&request) };
@@ -1332,7 +1365,7 @@ pub fn restore_backup_to_memory(
     let mut message = empty_message();
     let request = zova_sys::zova_database_restore_to_memory_request {
         source_path: source.as_ptr(),
-        flags: restore_flags(options.verify),
+        flags: restore_flags(options),
         out_db: &mut db,
         out_error_message: &mut message,
     };
@@ -1352,20 +1385,26 @@ pub fn restore_backup_to_memory(
     })
 }
 
-pub(crate) fn backup_flags(verify: bool) -> u32 {
-    if verify {
-        0
-    } else {
-        zova_sys::ZOVA_BACKUP_NO_VERIFY
+pub(crate) fn backup_flags(options: BackupOptions) -> u32 {
+    let mut flags = 0;
+    if !options.verify {
+        flags |= zova_sys::ZOVA_BACKUP_NO_VERIFY;
     }
+    if options.store_files {
+        flags |= zova_sys::ZOVA_BACKUP_STORE_FILES;
+    }
+    flags
 }
 
-pub(crate) fn compact_flags(verify: bool) -> u32 {
-    if verify {
-        0
-    } else {
-        zova_sys::ZOVA_COMPACT_NO_VERIFY
+pub(crate) fn compact_flags(options: CompactOptions) -> u32 {
+    let mut flags = 0;
+    if !options.verify {
+        flags |= zova_sys::ZOVA_COMPACT_NO_VERIFY;
     }
+    if options.store_files {
+        flags |= zova_sys::ZOVA_COMPACT_STORE_FILES;
+    }
+    flags
 }
 
 /// Probe a `.zova` file's storage format without opening or mutating it.
@@ -1535,12 +1574,15 @@ pub fn migrate_database_with_plugins_and_progress(
     bridge.finish(result)
 }
 
-pub(crate) fn restore_flags(verify: bool) -> u32 {
-    if verify {
-        0
-    } else {
-        zova_sys::ZOVA_RESTORE_NO_VERIFY
+pub(crate) fn restore_flags(options: RestoreOptions) -> u32 {
+    let mut flags = 0;
+    if !options.verify {
+        flags |= zova_sys::ZOVA_RESTORE_NO_VERIFY;
     }
+    if options.store_files {
+        flags |= zova_sys::ZOVA_RESTORE_STORE_FILES;
+    }
+    flags
 }
 
 pub(crate) fn migrate_flags(options: MigrateOptions) -> u32 {

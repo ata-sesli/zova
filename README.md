@@ -720,6 +720,15 @@ zova restore app.backup.zova app.restored.zova
   [Free-page reclamation](docs/storage-compatibility.md#free-page-reclamation-format-13).
 - `restore` copies a backup into a new destination file.
 
+A set whose bound stores are all named `default` is copied into one file, which
+holds only Zova's own storage of each store. If a store file also holds a table
+the application created there, that copy fails with `Misuse` naming the store
+and the table, and writes nothing; `--store-files` (`store_files` in the APIs)
+copies each store into its own file beside the destination instead, keeping
+every table in it. A set with a store not named `default` is always copied that
+way. See
+[Copying a bound set](docs/storage-compatibility.md#copying-a-bound-set).
+
 `backup`, `compact` and `migrate` show progress on a terminal; `--progress`
 forces it elsewhere, and `--json --progress` writes line-delimited JSON progress
 events to stderr. See

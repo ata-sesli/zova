@@ -477,6 +477,12 @@ pub const BackupOptions = struct {
     verify: bool = true,
     /// Receives copy and verify progress.
     progress: ?ProgressCallback = null,
+    /// Copy every bound store into its own file beside the destination, as
+    /// a set whose stores are not all named `default` is copied, so each
+    /// store file keeps every table in it. Without it, a set whose stores
+    /// are all named `default` is copied into one file, and the copy fails
+    /// with `Misuse` when a store file holds a table Zova does not own.
+    store_files: bool = false,
 };
 
 /// Options for `Database.compactTo`.
@@ -486,6 +492,12 @@ pub const CompactOptions = struct {
     /// Receives copy and verify progress. `VACUUM INTO` runs as one step, so
     /// the main copy reports only its start and end.
     progress: ?ProgressCallback = null,
+    /// Copy every bound store into its own file beside the destination, as
+    /// a set whose stores are not all named `default` is copied, so each
+    /// store file keeps every table in it. Without it, a set whose stores
+    /// are all named `default` is copied into one file, and the copy fails
+    /// with `Misuse` when a store file holds a table Zova does not own.
+    store_files: bool = false,
 };
 
 /// Options for `Database.reclaimSpace`.
@@ -573,6 +585,14 @@ pub const CheckpointResult = struct {
 pub const RestoreOptions = struct {
     /// Open and validate the restored destination after copying.
     verify: bool = true,
+    /// Copy every bound store into its own file beside the destination, as
+    /// a set whose stores are not all named `default` is copied, so each
+    /// store file keeps every table in it. Without it, a set whose stores
+    /// are all named `default` is copied into one file, and the copy fails
+    /// with `Misuse` when a store file holds a table Zova does not own.
+    /// `restoreBackupToMemory` holds stores inline, so it fails with
+    /// `InvalidArgument` when this is set.
+    store_files: bool = false,
 };
 
 /// The commit protocol of a Zova set (main and its bound stores).
