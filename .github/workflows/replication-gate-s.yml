@@ -10,9 +10,9 @@ name: Replication Gate S
 # filesystem it writes to), checks its logs for the #517 stall report, and
 # uploads its logs with a MANIFEST.md as the row's retained result.
 #
-# Groups: S1, S2, S3, coverage (S1 step 1, the coverage table) and t6 (#300,
-# the CWAL R6 run) have their jobs.
-# S4, S5 and SC get theirs once their harness commands exist; until then,
+# Groups: S1, S2, S3, S4, coverage (S1 step 1, the coverage table) and t6
+# (#300, the CWAL R6 run) have their jobs.
+# S5 and SC get theirs once their harness commands exist; until then,
 # dispatching one of them fails in the `group` job. `all` runs every group
 # that has jobs. A sharded row adds a `shard` dimension to its job's matrix
 # and its own input for the count.
@@ -44,6 +44,20 @@ on:
         description: "S2: room in M1's compact explorer, in states (about 21 bytes each; the runner has 16 GB)"
         type: number
         default: 400000000
+      s4_config:
+        description: "S4: soak configuration: a = main + 3 stores, 1 writer; b = 4 writers; c = main + 30 stores; all = a, b and c"
+        type: choice
+        options: [a, b, c, all]
+        default: a
+      s4_minutes:
+        description: "S4: soak minutes per configuration and runner, 1 to 330 (D4: 330; the calibration run: 60)"
+        type: number
+        default: 330
+      s4_runners:
+        description: "S4: runners (the calibration run: Linux x86-64; D4: Linux x86-64 and ARM64, then one macOS ARM64 run of a)"
+        type: choice
+        options: [linux-x86-64, linux, macos]
+        default: linux-x86-64
 
 permissions:
   contents: read
@@ -69,21 +83,34 @@ jobs:
     timeout-minutes: 5
     outputs:
       s1_shards: ${{ steps.check.outputs.s1_shards }}
+      s4_jobs: ${{ steps.check.outputs.s4_jobs }}
+      s4_timeout: ${{ steps.check.outputs.s4_timeout }}
     steps:
       - name: Check that the group has jobs
         id: check
         env:
           SEEDS: ${{ inputs.s1_seeds }}
           SHARDS: ${{ inputs.s1_shards }}
+          S4_CONFIG: ${{ inputs.s4_config }}
+          S4_MINUTES: ${{ inputs.s4_minutes }}
+          S4_RUNNERS: ${{ inputs.s4_runners }}
         run: |
           s1="S1 at -Dpowerloss-seeds=$SEEDS: $SHARDS ReleaseSafe shards, 2 Debug halves at -Dpowerloss-seeds=2 and the torture sections, each on Linux x86-64 and ARM64"
+          case "$S4_CONFIG" in all) configs="a b c" ;; *) configs="$S4_CONFIG" ;; esac
+          case "$S4_RUNNERS" in
+            linux-x86-64) oses="ubuntu-latest" ;;
+            linux) oses="ubuntu-latest ubuntu-24.04-arm" ;;
+            macos) oses="macos-latest" ;;
+          esac
+          s4="S4 soak, configuration(s) $configs for $S4_MINUTES minutes each, ReleaseSafe, on $oses"
           case "$GATE_S_GROUP" in
             S1) runs="$s1" ;;
             S2) runs="S2: M1 at 3 members and 4 commits, one job per case, and M2 at K = 4, on Linux x86-64" ;;
             S3) runs="S3 on Linux x86-64, Linux ARM64 (ext4) and macOS ARM64 (APFS)" ;;
             coverage) runs="the S1 coverage table on Linux x86-64, Debug" ;;
+            S4) runs="$s4" ;;
             t6) runs="T6 (#300) on Linux x86-64 (Debug, ReleaseSafe, ReleaseFast) and macOS ARM64 (ReleaseSafe)" ;;
-            all) runs="$s1; S2; S3; the S1 coverage table; and T6" ;;
+            all) runs="$s1; S2; S3; $s4; the S1 coverage table; and T6" ;;
             *) echo "::error::Gate S group $GATE_S_GROUP has no jobs yet (#370)"; exit 1 ;;
           esac
           # build.zig panics on these too, but only after each job has
@@ -101,6 +128,30 @@ jobs:
             # Unused, but a matrix may not be empty.
             echo "s1_shards=[1]" >> "$GITHUB_OUTPUT"
           fi
+          # S4: one job per configuration and runner, a configuration's jobs
+          # next to each other, since s4-soak runs 2 at a time. The soak
+          # stops after s4_minutes; the job's limit leaves 30 minutes for
+          # the build, the final checks and the report, within GitHub's 6
+          # hours.
+          if [ "$GATE_S_GROUP" = S4 ] || [ "$GATE_S_GROUP" = all ]; then
+            case "$S4_MINUTES" in
+              '' | *[!0-9]*) echo "::error::s4_minutes ($S4_MINUTES) must be a whole number from 1 to 330"; exit 1 ;;
+            esac
+            if [ "$S4_MINUTES" -lt 1 ] || [ "$S4_MINUTES" -gt 330 ]; then
+              echo "::error::s4_minutes ($S4_MINUTES) must be from 1 to 330"
+              exit 1
+            fi
+            echo "s4_timeout=$((S4_MINUTES + 30))" >> "$GITHUB_OUTPUT"
+          else
+            echo "s4_timeout=30" >> "$GITHUB_OUTPUT"
+          fi
+          jobs=""
+          for c in $configs; do
+            for os in $oses; do
+              jobs="$jobs${jobs:+,}{\"config\":\"$c\",\"os\":\"$os\"}"
+            done
+          done
+          echo "s4_jobs=[$jobs]" >> "$GITHUB_OUTPUT"
           echo "Gate S group $GATE_S_GROUP: $runs." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # S3: Gate A's jobs, unchanged in content, on every supported platform:
@@ -582,4 +633,87 @@ jobs:
         if: always()
         with:
           name: gate-s-t6-${{ matrix.os }}-${{ matrix.optimize }}
+          path: gate-s-logs/
+
+  # S4 (plan 6.2, D4): the soak of prototypes/cwal/torture.py (`--only soak`):
+  # a source and its standbys, every role a process of the membership driver,
+  # with kills, binds, VACUUM, limits reached on purpose and promotion cycles,
+  # for s4_minutes, sampled every 10 seconds. Driver and CLI are ReleaseSafe;
+  # the work directory is on the runner's temporary filesystem.
+  # scripts/soak-report.py turns the run's samples.csv, events.csv and
+  # run.json into slopes.csv and the run's MANIFEST.md (soak-run/ in the
+  # artifact). It records slopes and decides nothing about growth: that rule
+  # comes from the calibration run and needs approval (#370). Two jobs run at
+  # a time, so ordinary CI keeps its runners; under `all` the jobs start
+  # after T6, so that no more than 2 macOS jobs run at a time.
+  s4-soak:
+    name: S4 soak ${{ matrix.config }} (${{ matrix.os }}, ${{ inputs.s4_minutes }} min)
+    needs: [group, t6]
+    if: ${{ !cancelled() && needs.group.result == 'success' && (inputs.group == 'S4' || inputs.group == 'all') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ fromJSON(needs.group.outputs.s4_timeout) }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.group.outputs.s4_jobs) }}
+    env:
+      MEMBERSHIP_BIN: ${{ github.workspace }}/zig-out/bin/zova-cwal-membership
+      ZOVA_CLI: ${{ github.workspace }}/zig-out/bin/zova
+      CONFIG: ${{ matrix.config }}
+      MINUTES: ${{ inputs.s4_minutes }}
+      SEED: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: |
+          mkdir -p "$LOGS"
+          scripts/gate-s-host.sh . "$RUNNER_TEMP" | tee "$LOGS/host.txt"
+          python3 --version | tee -a "$LOGS/host.txt"
+      # Without the CLI the soak skips `zova check --deep`, so both must exist.
+      - name: Build the membership driver and the CLI
+        run: |
+          zig build install cwal-membership-driver -Doptimize=ReleaseSafe --summary all 2>&1 | tee "$LOGS/s4-build.log"
+          test -x "$MEMBERSHIP_BIN"
+          test -x "$ZOVA_CLI"
+      # A soak that overruns is stopped with SIGINT 20 minutes after its
+      # time, so it still writes its samples; macOS has no timeout(1), and
+      # there the job's limit stops it.
+      - name: Soak, configuration ${{ matrix.config }}
+        id: soak
+        run: |
+          stop=()
+          if command -v timeout > /dev/null; then stop=(timeout -s INT -k 5m "$((MINUTES + 20))m"); fi
+          cd prototypes/cwal
+          "${stop[@]}" python3 -u torture.py --work "$RUNNER_TEMP/soak" --only soak --soak-config "$CONFIG" \
+            --soak-minutes "$MINUTES" --soak-seed "$SEED" 2>&1 | tee "$LOGS/soak.log"
+      # The run's report and inputs, and each role's output; not the
+      # databases. The report's status is the step's.
+      - name: Soak report
+        if: ${{ always() && steps.soak.outcome != 'skipped' }}
+        run: |
+          run="$RUNNER_TEMP/soak/soak-$CONFIG"
+          set +e
+          python3 -I scripts/soak-report.py "$run" 2>&1 | tee "$LOGS/soak-report.log"
+          status=$?
+          set -e
+          mkdir -p "$LOGS/soak-run"
+          for f in samples.csv events.csv run.json slopes.csv MANIFEST.md; do
+            if [ -f "$run/$f" ]; then cp "$run/$f" "$LOGS/soak-run/"; fi
+          done
+          if [ -d "$run/logs" ]; then cp -R "$run/logs" "$LOGS/soak-run/role-logs"; fi
+          if [ -f "$run/MANIFEST.md" ]; then cat "$run/MANIFEST.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$status"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S4 soak ${{ matrix.config }} (${{ matrix.os }}, ReleaseSafe, ${{ inputs.s4_minutes }} min, seed ${{ github.run_number }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s4-soak-${{ matrix.config }}-${{ matrix.os }}
           path: gate-s-logs/
