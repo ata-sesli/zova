@@ -1033,21 +1033,23 @@ fn raw_backup_compact_and_restore_smoke() {
         let backup = zova_sys::zova_database_backup_request {
             db,
             destination_path: c_backup.as_ptr(),
-            flags: zova_sys::ZOVA_BACKUP_NO_VERIFY,
+            // A set without stores copies the same with or without the
+            // store-files flag (#574).
+            flags: zova_sys::ZOVA_BACKUP_NO_VERIFY | zova_sys::ZOVA_BACKUP_STORE_FILES,
         };
         assert_eq!(zova_sys::zova_database_backup(&backup), zova_sys::ZOVA_OK);
 
         let compact = zova_sys::zova_database_compact_request {
             db,
             destination_path: c_compact.as_ptr(),
-            flags: zova_sys::ZOVA_COMPACT_NO_VERIFY,
+            flags: zova_sys::ZOVA_COMPACT_NO_VERIFY | zova_sys::ZOVA_COMPACT_STORE_FILES,
         };
         assert_eq!(zova_sys::zova_database_compact(&compact), zova_sys::ZOVA_OK);
 
         let restore = zova_sys::zova_database_restore_request {
             source_path: c_backup.as_ptr(),
             destination_path: c_restored.as_ptr(),
-            flags: zova_sys::ZOVA_RESTORE_NO_VERIFY,
+            flags: zova_sys::ZOVA_RESTORE_NO_VERIFY | zova_sys::ZOVA_RESTORE_STORE_FILES,
             out_error_message: &mut message,
         };
         assert_eq!(zova_sys::zova_database_restore(&restore), zova_sys::ZOVA_OK);

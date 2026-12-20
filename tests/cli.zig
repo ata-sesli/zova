@@ -52,14 +52,14 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "format [--json] <database.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "check [--deep] <file.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "backup [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "backup [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "reclaim [--json] [--max-pages <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication standby status [--json] <standby.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication produce [--json] [--min-cut-interval <ms>] <main.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index build [--json] <file.zova> <create-index-sql>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index status [--json] <file.zova> [name]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] <backup.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] [--store-files] <backup.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] [--name <name>] <main.zova> <store.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "doctor [--json] [--limit <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "salvage --dry-run [--json] [--limit <n>] <source.zova>") != null);
@@ -3092,6 +3092,74 @@ test "cli backup compact and restore copy named stores into their own files" {
         defer copy.deinit();
         try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
         try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
+    }
+}
+
+test "cli backup compact and restore refuse an all-default set with an application table in a store file without --store-files (#574)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "ledger-ops-source.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "ledger-ops-graphs.zova");
+    const inline_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "ledger-ops-inline.zova");
+    const backup_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "ledger-ops-backup.zova");
+    const compact_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "ledger-ops-compact.zova");
+    const restored_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "ledger-ops-restored.zova");
+    try zova.createGraphStore(store_path);
+    {
+        var db = try createPlain(source_path);
+        defer db.deinit();
+        try db.bindGraphStore(store_path);
+        try db.createGraph("g");
+        try db.exec("create table graph_store.ledger (request integer primary key); insert into graph_store.ledger values (11)");
+    }
+
+    for ([_][]const u8{ "backup", "compact" }) |command| {
+        var refused = try runCli(&.{ "zova", command, source_path, inline_path });
+        defer refused.deinit();
+        try std.testing.expect(refused.code != 0);
+        try expectContains(refused.stderr, "Misuse");
+        try expectContains(refused.stderr, "--store-files");
+        try std.testing.expect(std.c.access(inline_path.ptr, 0) != 0);
+    }
+
+    var backup = try runCli(&.{ "zova", "backup", "--store-files", source_path, backup_path });
+    defer backup.deinit();
+    try std.testing.expectEqual(@as(u8, 0), backup.code);
+    var compact = try runCli(&.{ "zova", "compact", "--json", "--store-files", source_path, compact_path });
+    defer compact.deinit();
+    try std.testing.expectEqual(@as(u8, 0), compact.code);
+    var refused_restore = try runCli(&.{ "zova", "restore", backup_path, inline_path });
+    defer refused_restore.deinit();
+    try std.testing.expect(refused_restore.code != 0);
+    try expectContains(refused_restore.stderr, "--store-files");
+    try std.testing.expect(std.c.access(inline_path.ptr, 0) != 0);
+    var restore = try runCli(&.{ "zova", "restore", "--store-files", backup_path, restored_path });
+    defer restore.deinit();
+    try std.testing.expectEqual(@as(u8, 0), restore.code);
+
+    var duplicate = try runCli(&.{ "zova", "backup", "--store-files", "--store-files", source_path, inline_path });
+    defer duplicate.deinit();
+    try std.testing.expectEqual(@as(u8, 2), duplicate.code);
+    try expectContains(duplicate.stderr, "duplicate --store-files");
+
+    for ([_][:0]const u8{ backup_path, compact_path, restored_path }) |copy_path| {
+        const stem = copy_path[0 .. copy_path.len - ".zova".len];
+        var copy_store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const copy_store_path = try std.fmt.bufPrintSentinel(&copy_store_buffer, "{s}.graphs.default.zova", .{stem}, 0);
+        try std.testing.expect(std.c.access(copy_store_path.ptr, 0) == 0);
+        var deep = try runCli(&.{ "zova", "check", "--deep", copy_path });
+        defer deep.deinit();
+        try std.testing.expectEqual(@as(u8, 0), deep.code);
+
+        var copy = try zova.Database.open(copy_path);
+        defer copy.deinit();
+        try std.testing.expect(try copy.hasGraph("g"));
+        var stmt = try copy.prepare("select request from graph_store.ledger");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 11), stmt.columnInt64(0));
     }
 }
 
