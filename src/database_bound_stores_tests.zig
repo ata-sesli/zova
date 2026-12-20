@@ -709,7 +709,8 @@ test "a set of default stores is still backed up into one file" {
 
 test "an all-default set with an application table in a store file is refused inline and kept with store_files (#574)" {
     try expectStoreFilesKeepApplicationTable(.plain_wal);
-    try expectStoreFilesKeepApplicationTable(.cwal);
+    // CWAL is unavailable on some platforms (Windows); plain WAL runs everywhere.
+    if (comptime @import("database/cwal_set.zig").available) try expectStoreFilesKeepApplicationTable(.cwal);
 }
 
 /// An all-`default` set whose vector store file holds a table Zova does not
