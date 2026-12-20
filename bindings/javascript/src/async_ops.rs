@@ -35,6 +35,7 @@ pub struct RestoreTask {
     source: String,
     destination: String,
     verify: bool,
+    store_files: bool,
 }
 
 impl Task for RestoreTask {
@@ -47,6 +48,7 @@ impl Task for RestoreTask {
             &self.destination,
             zova::RestoreOptions {
                 verify: self.verify,
+                store_files: self.store_files,
             },
         )
         .map_err(zova_error)
@@ -72,6 +74,7 @@ impl Task for RestoreToMemoryTask {
             &self.source,
             zova::RestoreOptions {
                 verify: self.verify,
+                ..Default::default()
             },
         )
         .map_err(zova_error)
@@ -571,6 +574,7 @@ pub struct FileTask {
     state: Option<DatabaseTaskState>,
     destination: String,
     verify: bool,
+    store_files: bool,
     kind: FileTaskKind,
     progress: TaskProgress,
 }
@@ -587,12 +591,14 @@ impl Task for FileTask {
                 &self.destination,
                 zova::BackupOptions {
                     verify: self.verify,
+                    store_files: self.store_files,
                 },
             ),
             (FileTaskKind::Backup, true) => database.backup_to_with_progress(
                 &self.destination,
                 zova::BackupOptions {
                     verify: self.verify,
+                    store_files: self.store_files,
                 },
                 |event| progress.report(event),
             ),
@@ -600,12 +606,14 @@ impl Task for FileTask {
                 &self.destination,
                 zova::CompactOptions {
                     verify: self.verify,
+                    store_files: self.store_files,
                 },
             ),
             (FileTaskKind::Compact, true) => database.compact_to_with_progress(
                 &self.destination,
                 zova::CompactOptions {
                     verify: self.verify,
+                    store_files: self.store_files,
                 },
                 |event| progress.report(event),
             ),
@@ -1190,11 +1198,13 @@ pub fn async_restore_backup(
     source: String,
     destination: String,
     verify: Option<bool>,
+    store_files: Option<bool>,
 ) -> AsyncTask<RestoreTask> {
     AsyncTask::new(RestoreTask {
         source,
         destination,
         verify: verify.unwrap_or(true),
+        store_files: store_files.unwrap_or(false),
     })
 }
 
@@ -1229,11 +1239,13 @@ impl NativeDatabase {
             ProgressFunction,
         >,
         cancel: Option<&NativeCancelToken>,
+        store_files: Option<bool>,
     ) -> Result<AsyncTask<FileTask>> {
         Ok(AsyncTask::new(FileTask {
             state: Some(DatabaseTaskState::new(self)?),
             destination,
             verify: verify.unwrap_or(true),
+            store_files: store_files.unwrap_or(false),
             kind: FileTaskKind::Backup,
             progress: TaskProgress::new(progress, cancel),
         }))
@@ -1248,11 +1260,13 @@ impl NativeDatabase {
             ProgressFunction,
         >,
         cancel: Option<&NativeCancelToken>,
+        store_files: Option<bool>,
     ) -> Result<AsyncTask<FileTask>> {
         Ok(AsyncTask::new(FileTask {
             state: Some(DatabaseTaskState::new(self)?),
             destination,
             verify: verify.unwrap_or(true),
+            store_files: store_files.unwrap_or(false),
             kind: FileTaskKind::Compact,
             progress: TaskProgress::new(progress, cancel),
         }))

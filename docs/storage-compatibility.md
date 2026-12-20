@@ -996,6 +996,50 @@ start transaction's stub table never outlives it). A row need not name an
 existing index. A database failing either rule is refused with
 `NotZovaDatabase`.
 
+## Copying a bound set
+
+`backupTo`, `compactTo` and `restoreBackup` (`zova backup`, `zova compact`,
+`zova restore`) copy a set with a store not named `default` as a set: main
+into the destination and each store into its own new file beside it,
+`<stem>.<objects|vectors|graphs>.<name>.zova`, bound to the copied main. A set
+whose stores are all named `default` is copied into one file: each store's
+object, vector and graph storage goes into the destination's main, and the copy
+has no bound stores. `restoreBackupToMemory` always copies that way.
+
+The single-file copy holds only Zova's own storage of each store. Since 2.0.0
+it refuses a set with a table, index, view or trigger in a store file that Zova
+does not own (a name that starts with neither `_zova_` nor `sqlite_`), such as
+a table an application created there: it fails with `Misuse` (`ZOVA_MISUSE`,
+`16`) and a message that names the store and the object, before it writes any
+file. Earlier releases dropped such a table from the copy without a report.
+
+The store-files option copies an all-`default` set as a set, so each store
+file keeps every table in it. It is off by default; a set without bound stores
+copies the same either way. `restoreBackupToMemory` holds every store inline
+and fails with `InvalidArgument` when it is set.
+
+| API | Option |
+| --- | --- |
+| Zig | `store_files` on `BackupOptions`, `CompactOptions`, `RestoreOptions` |
+| C ABI | `ZOVA_BACKUP_STORE_FILES`, `ZOVA_COMPACT_STORE_FILES`, `ZOVA_RESTORE_STORE_FILES` in `flags` |
+| CLI | `--store-files` on `zova backup`, `zova compact`, `zova restore` |
+| Rust | `store_files` on `BackupOptions`, `CompactOptions`, `RestoreOptions` |
+| Go | `StoreFiles` on `BackupOptions`, `CompactOptions`, `RestoreOptions` |
+| Python | `store_files=True` on `backup_to`, `compact_to`, `restore_backup` |
+| JavaScript | trailing `storeFiles` argument of `backupTo`, `compactTo`, `restoreBackup` |
+
+The flags are new bits in the existing `flags` fields, so no request struct
+changes. A library without them refuses the bits with `ZOVA_INVALID_ARGUMENT`.
+The browser package copies inline and does not take the option.
+
+A migration copies each store file whole, so it keeps such a table. Since
+2.0.0 `zova salvage` keeps it too: it copies the tables, readable rows,
+indexes, views and triggers an application created in each store file into the
+salvaged store of the same kind and name, writes a set whose store files hold
+any as a set even when every store is named `default`, and counts them per
+store in its report (`store_user_sql`), with rows it could not copy as
+skipped. Earlier releases' salvage dropped them.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are

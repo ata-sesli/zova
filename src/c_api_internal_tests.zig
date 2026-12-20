@@ -4131,6 +4131,66 @@ test "c api backup progress names each store of a kind by its slot" {
     };
 }
 
+test "c api copies an all-default set with an application table in a store file only with the store-files flags (#574)" {
+    const ci = c_api_internal;
+    const types = @import("c_api/types.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.testing.expectEqual(@as(u32, 2), ci.ZOVA_BACKUP_STORE_FILES);
+    try std.testing.expectEqual(@as(u32, 2), ci.ZOVA_COMPACT_STORE_FILES);
+    try std.testing.expectEqual(@as(u32, 2), ci.ZOVA_RESTORE_STORE_FILES);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/ledger.zova", .{tmp.sub_path[0..]}, 0);
+    const store_path = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/ledger-vectors.zova", .{tmp.sub_path[0..]}, 0);
+    const inline_path = try std.fmt.bufPrintSentinel(&buffers[2], ".zig-cache/tmp/{s}/ledger-inline.zova", .{tmp.sub_path[0..]}, 0);
+    const backup_path = try std.fmt.bufPrintSentinel(&buffers[3], ".zig-cache/tmp/{s}/ledger-backup.zova", .{tmp.sub_path[0..]}, 0);
+    const compact_path = try std.fmt.bufPrintSentinel(&buffers[4], ".zig-cache/tmp/{s}/ledger-compact.zova", .{tmp.sub_path[0..]}, 0);
+    const restored_path = try std.fmt.bufPrintSentinel(&buffers[5], ".zig-cache/tmp/{s}/ledger-restored.zova", .{tmp.sub_path[0..]}, 0);
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, createPlainC(db_path, &db));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .path = store_path, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.OK, ci.zova_database_bind_store(&.{ .db = db, .member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .path = store_path }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{
+        .db = db,
+        .sql = "create table vector_store.ledger (request integer primary key); insert into vector_store.ledger values (7)",
+    }));
+
+    // Without the flag: MISUSE naming the store and the table, no destination.
+    try std.testing.expectEqual(zova_status.MISUSE, zova_database_backup(&.{ .db = db, .destination_path = inline_path, .flags = 0 }));
+    const message = std.mem.span(zova_database_last_error_message(db));
+    try std.testing.expect(std.mem.indexOf(u8, message, "vector store default") != null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "table ledger") != null);
+    try std.testing.expectEqual(zova_status.MISUSE, zova_database_compact(&.{ .db = db, .destination_path = inline_path, .flags = 0 }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, inline_path, .{}));
+
+    try std.testing.expectEqual(zova_status.OK, zova_database_backup(&.{ .db = db, .destination_path = backup_path, .flags = ci.ZOVA_BACKUP_STORE_FILES }));
+    try std.testing.expectEqual(zova_status.OK, zova_database_compact(&.{ .db = db, .destination_path = compact_path, .flags = ci.ZOVA_COMPACT_NO_VERIFY | ci.ZOVA_COMPACT_STORE_FILES }));
+
+    var restore_message = zova_message{ .data = null, .len = 0 };
+    defer zova_message_free(&restore_message);
+    try std.testing.expectEqual(zova_status.MISUSE, zova_database_restore(&.{ .source_path = backup_path, .destination_path = inline_path, .flags = 0, .out_error_message = &restore_message }));
+    try std.testing.expect(std.mem.indexOf(u8, restore_message.data.?[0..restore_message.len], "table ledger") != null);
+    zova_message_free(&restore_message);
+    try std.testing.expectEqual(zova_status.OK, zova_database_restore(&.{ .source_path = backup_path, .destination_path = restored_path, .flags = ci.ZOVA_RESTORE_STORE_FILES, .out_error_message = &restore_message }));
+
+    var memory: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.MISUSE, ci.zova_database_restore_to_memory(&.{ .source_path = backup_path, .flags = 0, .out_db = &memory, .out_error_message = null }));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, ci.zova_database_restore_to_memory(&.{ .source_path = backup_path, .flags = ci.ZOVA_RESTORE_STORE_FILES, .out_db = &memory, .out_error_message = null }));
+    try std.testing.expect(memory == null);
+
+    for ([_][:0]const u8{ backup_path, compact_path, restored_path }) |copy_path| {
+        var copy = try zova.Database.open(copy_path);
+        defer copy.deinit();
+        var stmt = try copy.prepare("select request from vector_store.ledger");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 7), stmt.columnInt64(0));
+    }
+}
+
 test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its message" {
     const ci = c_api_internal;
     const object_member = @import("c_api/types.zig").ZOVA_PROGRESS_MEMBER_OBJECT_STORE;

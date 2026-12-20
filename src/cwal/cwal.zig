@@ -522,8 +522,15 @@ pub const fault = struct {
     /// base), created by the first process that reaches it. Its line is
     /// `kind tag base addresses...`, then `exe path`.
     pub fn cover(kind: []const u8, tag: []const u8, with_stack: bool) void {
-        if (!hooks) return;
-        const dir = cover_dir orelse return;
+        var path_buf: [1100]u8 = undefined;
+        _ = coverAt(kind, tag, with_stack, &path_buf);
+    }
+
+    /// `cover`: the record's path in `path_buf` if this call created it.
+    /// Inline, so that the stack it records has no frame of its own.
+    inline fn coverAt(kind: []const u8, tag: []const u8, with_stack: bool, path_buf: *[1100]u8) ?[:0]const u8 {
+        if (!hooks) return null;
+        const dir = cover_dir orelse return null;
         var addresses: [24]usize = undefined;
         const frames: []const usize = if (with_stack) std.debug.captureCurrentStackTrace(.{}, &addresses).return_addresses else &.{};
         const base = std.process.getBaseAddress();
@@ -538,15 +545,15 @@ pub const fault = struct {
         for (frames) |a| hash.update(std.mem.asBytes(&(a -% base)));
         var text_buf: [2048]u8 = undefined;
         var w: std.Io.Writer = .fixed(&text_buf);
-        w.print("{s} {s} {x}", .{ kind, tag, base }) catch return;
-        for (frames) |a| w.print(" {x}", .{a}) catch return;
-        w.print("\nexe {s}\n", .{exe}) catch return;
-        var path_buf: [1100]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}-{x:0>16}", .{ std.mem.span(dir), kind, hash.final() }, 0) catch return;
+        w.print("{s} {s} {x}", .{ kind, tag, base }) catch return null;
+        for (frames) |a| w.print(" {x}", .{a}) catch return null;
+        w.print("\nexe {s}\n", .{exe}) catch return null;
+        const path = std.fmt.bufPrintSentinel(path_buf, "{s}/{s}-{x:0>16}", .{ std.mem.span(dir), kind, hash.final() }, 0) catch return null;
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return;
+        if (fd < 0) return null;
         _ = std.c.write(fd, w.buffered().ptr, w.buffered().len);
         _ = std.c.close(fd);
+        return path;
     }
 
     pub fn random() u64 {
@@ -1975,6 +1982,9 @@ pub const test_delay = struct {
         const want = pause_at orelse return;
         const base = pause_file orelse return;
         if (!std.mem.eql(u8, want, name) or @atomicRmw(bool, &paused, .Xchg, true, .seq_cst)) return;
+        var record_buf: [1100]u8 = undefined;
+        const record = pausedAt(name, &record_buf);
+        defer resumed(record);
         var buf: [1100]u8 = undefined;
         const reached = bufPrintZ(&buf, "{s}.reached", .{base}) catch return;
         const fd = libc.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
@@ -1984,10 +1994,37 @@ pub const test_delay = struct {
         while (sys.access(go.ptr, sys.F_OK) != 0) {
             if (monotonicNs() > deadline) {
                 std.debug.print("pause {s}: timed out\n", .{name});
+                resumed(record);
                 sys._exit(5);
             }
             _ = sys.usleep(1000);
         }
+    }
+
+    /// A process paused at `name` (`pause`, CWAL_PAUSE) that a test kills
+    /// there dies at that point: record a kill there (CWAL_COVER_DIR)
+    /// while it waits, and take the record back if it goes on (`resumed`).
+    /// Inline, so that the record's stack starts at the pause.
+    inline fn pausedAt(name: []const u8, buf: *[1100]u8) ?[:0]const u8 {
+        return fault.coverAt("kill-point", name, true, buf);
+    }
+
+    fn resumed(record: ?[:0]const u8) void {
+        if (record) |path| _ = sys.unlink(path.ptr);
+    }
+
+    /// For a test's `point_hook`: the process ends at named point `name`
+    /// (exit 0), recorded as a kill there (CWAL_COVER_DIR).
+    pub fn exitAt(name: []const u8) noreturn {
+        fault.cover("kill-point", name, true);
+        sys._exit(0);
+    }
+
+    /// For a test's `point_hook` and CWAL_KILL: crash at named point `name`
+    /// (`fault.crash`), recorded as a kill or a power loss there.
+    pub fn crashAt(name: []const u8) noreturn {
+        fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, true);
+        fault.crash();
     }
 
     /// Protocol points for the process tests (`hit`): `CWAL_PAUSE` and
@@ -2057,12 +2094,12 @@ pub const test_delay = struct {
     pub fn hit(name: []const u8) void {
         if (point_hook) |run| run(name);
         if (!hooks or npauses + nkills == 0) return;
-        if (matches(kills[0..nkills], name)) {
-            fault.cover(if (fault.powerloss) "powerloss-point" else "kill-point", name, true);
-            fault.crash();
-        }
+        if (matches(kills[0..nkills], name)) crashAt(name);
         if (!matches(pauses[0..npauses], name)) return;
         const dir = pause_dir orelse return;
+        var record_buf: [1100]u8 = undefined;
+        const record = pausedAt(name, &record_buf);
+        defer resumed(record);
         var buf: [1100]u8 = undefined;
         const reached = bufPrintZ(&buf, "{s}/{s}.{s}.reached", .{ dir, label, name }) catch return;
         const fd = libc.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
@@ -2072,6 +2109,7 @@ pub const test_delay = struct {
         while (sys.access(go.ptr, sys.F_OK) != 0) {
             if (monotonicNs() > deadline) {
                 std.debug.print("pause {s}: timed out\n", .{name});
+                resumed(record);
                 sys._exit(5);
             }
             _ = sys.usleep(1000);
@@ -9723,9 +9761,12 @@ pub const Conn = struct {
             }
             fault.event("prep-sidecar-fsync");
             if (fault.shouldFail("prep-sidecar-fsync")) return error.Io;
-            if (hooks and !raw_file.Cell("prep").syncing(fd)) return error.Io;
-            if (syncDurably(fd) != 0) return error.Io;
-            if (hooks) raw_file.Cell("prep").synced(fd);
+            // Test mutation: the sidecar is renamed into place unsynced.
+            if (!(hooks and fault.mutated("prep-sidecar-unsynced"))) {
+                if (hooks and !raw_file.Cell("prep").syncing(fd)) return error.Io;
+                if (syncDurably(fd) != 0) return error.Io;
+                if (hooks) raw_file.Cell("prep").synced(fd);
+            }
         }
         test_delay.hit("prep-before-rename");
         named.* = true;

@@ -658,7 +658,7 @@ pub fn restoreBackupWithExtensions(source_path: [:0]const u8, dest_path: [:0]con
     var source = try Database.openWithOptionsAndExtensions(source_path, .{ .read_only = true }, registry);
     defer source.deinit();
 
-    try source.backupTo(dest_path, .{ .verify = options.verify });
+    try source.backupTo(dest_path, .{ .verify = options.verify, .store_files = options.store_files });
 }
 
 /// Restore a backup `.zova` file into a new volatile in-memory database.
@@ -674,6 +674,10 @@ pub fn restoreBackupToMemory(source_path: [:0]const u8, options: RestoreOptions)
 /// process-registered extension code.
 pub fn restoreBackupToMemoryWithExtensions(source_path: [:0]const u8, options: RestoreOptions, registry: ExtensionRegistry) Error!Database {
     if (!isZovaPath(source_path)) return error.NotZovaPath;
+    if (options.store_files) {
+        filesystem.setDetail(error.InvalidArgument, "an in-memory restore holds every store inline; it cannot copy store files", .{});
+        return error.InvalidArgument;
+    }
 
     var source = try Database.openWithOptionsAndExtensions(source_path, .{ .read_only = true }, registry);
     defer source.deinit();
@@ -3075,14 +3079,17 @@ pub const Database = struct {
     ///
     /// A set whose bound stores are all named `default` is copied into one
     /// self-contained file: each store's rows go into main's tables of its
-    /// kind. Any other set is copied as a set: each bound store into its own
-    /// new file beside the destination, `<stem>.<kind>s.<name>.zova` (for
-    /// example `copy.vectors.images.zova`), bound to the copied main. None of
-    /// those files may exist either.
+    /// kind. That copy holds only Zova's storage of each store, so it fails
+    /// with `Misuse` when a store file holds a table, view, index or trigger
+    /// Zova does not own (#574). Any other set, and every set with
+    /// `options.store_files`, is copied as a set: each bound store into its
+    /// own new file beside the destination, `<stem>.<kind>s.<name>.zova`
+    /// (for example `copy.vectors.images.zova`), bound to the copied main.
+    /// None of those files may exist either.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try reserveDestinationZovaFile(destination_path);
         errdefer deleteDestinationFile(destination_path);
-        var copies = try StoreCopies.reserve(self, destination_path);
+        var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
         defer copies.deinit();
         errdefer copies.remove();
 
@@ -3152,12 +3159,12 @@ pub const Database = struct {
     /// on a reader.
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
-    /// store is named `default`, else each into its own compacted file
-    /// beside the destination.
+    /// store is named `default` and `options.store_files` is not set, else
+    /// each into its own compacted file beside the destination.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try ensureDestinationZovaPathAvailable(destination_path);
         errdefer deleteDestinationFile(destination_path);
-        var copies = try StoreCopies.reserve(self, destination_path);
+        var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
         defer copies.deinit();
         errdefer copies.remove();
 
@@ -4014,13 +4021,16 @@ pub const Database = struct {
     ///
     /// Main has one set of tables per kind and no store names, so only a set
     /// whose stores are all named `default` is copied this way; any other
-    /// fails with `Misuse`.
+    /// fails with `Misuse`. Only Zova's storage of each store is copied, so
+    /// a store holding anything else fails with `Misuse` too
+    /// (`refuseForeignStoreObjects`).
     ///
     /// Each store is copied with SQL, so `copy` progress for its member
     /// reports only the start and end, in the store's pages.
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
         if (!self.copiesInline()) return error.Misuse;
+        try self.refuseForeignStoreObjects();
         try @import("vector_maintenance.zig").register(destination);
 
         var buffer: [max_set_members]wal_mode.Member = undefined;
@@ -4044,6 +4054,30 @@ pub const Database = struct {
             }
             try deleteBoundStoreRows(destination, store.kind);
             try ProgressCallback.emit(progress, .{ .phase = .copy, .member = member.member, .slot = member.slot, .done = pages, .total = pages });
+        }
+    }
+
+    /// Fail with `Misuse` when a bound store holds a table, view, index or
+    /// trigger Zova does not own: one whose name has neither the `_zova_`
+    /// prefix of Zova's storage nor SQLite's `sqlite_`. A copy that holds the
+    /// stores inline copies only Zova's storage, so it would drop it (#574).
+    /// The detail names the store and the first such object, tables first.
+    fn refuseForeignStoreObjects(self: *Database) Error!void {
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)[1..]) |member| {
+            const store = self.stores[member.slot - 1].?;
+            var sql_buffer: [256]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&sql_buffer,
+                \\select type, name from "{s}".sqlite_schema
+                \\where name not like '\_zova\_%' escape '\' and name not like 'sqlite\_%' escape '\'
+                \\order by type <> 'table', name limit 1
+            , .{member.schema}, 0) catch return error.InvalidArgument;
+            var stmt = try self.sqlite_db.prepare(sql);
+            defer stmt.deinit();
+            if (try stmt.step() == .row) {
+                filesystem.setDetail(error.Misuse, "the {s} store {s} holds the {s} {s}, which a single-file copy would drop; copy the set with its store files", .{ @tagName(store.kind), store.name(), stmt.columnText(0), stmt.columnText(1) });
+                return error.Misuse;
+            }
         }
     }
 
@@ -4694,11 +4728,17 @@ const StoreCopies = struct {
     count: usize = 0,
 
     /// Reserve every store file of a copy of `db` at `destination_path`, or
-    /// none when the copy holds its stores inline. Fails with
-    /// `DestinationExists` when one exists, after removing those reserved.
-    fn reserve(db: *const Database, destination_path: [:0]const u8) Error!StoreCopies {
+    /// none when the copy holds its stores inline: every store is named
+    /// `default` and `store_files` is not set. Fails with
+    /// `DestinationExists` when one exists, after removing those reserved,
+    /// and with `Misuse` before any copy when an inline copy would drop a
+    /// store's table (`refuseForeignStoreObjects`; the copy checks again).
+    fn reserve(db: *Database, destination_path: [:0]const u8, store_files: bool) Error!StoreCopies {
         var copies: StoreCopies = .{};
-        if (db.copiesInline()) return copies;
+        if (!store_files and db.copiesInline()) {
+            try db.refuseForeignStoreObjects();
+            return copies;
+        }
         errdefer copies.remove();
         const stem = destination_path[0 .. destination_path.len - ".zova".len];
         var buffer: [max_set_members]wal_mode.Member = undefined;

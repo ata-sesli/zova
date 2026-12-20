@@ -141,7 +141,8 @@ const Copier = struct {
             sidecar_module.crashPoint("export-member");
             if (builtin.is_test and self.count == 1) if (test_during_copy) |hook| hook() catch return error.Io;
             // A new file: fsync, not fdatasync, so its size reaches the disk.
-            try sidecar_module.cellSync("export", fd, .full);
+            // Test mutation: the member file is left unsynced.
+            if (!(cwal.hooks and cwal.fault.mutated("export-unsynced-member"))) try sidecar_module.cellSync("export", fd, .full);
         }
     }
 

@@ -54,6 +54,12 @@ type OpenOptions struct {
 // skip that validation.
 type BackupOptions struct {
 	NoVerify bool
+	// StoreFiles copies every bound store into its own file beside the
+	// destination, "<stem>.<kind>s.<name>.zova", so each store file keeps
+	// every table in it. Without it, a set whose stores are all named
+	// "default" is copied into one file, and the copy fails with
+	// StatusMisuse when a store file holds a table Zova does not own.
+	StoreFiles bool
 }
 
 // CompactOptions controls compact-copy behavior.
@@ -62,6 +68,12 @@ type BackupOptions struct {
 // to skip that validation.
 type CompactOptions struct {
 	NoVerify bool
+	// StoreFiles copies every bound store into its own file beside the
+	// destination, "<stem>.<kind>s.<name>.zova", so each store file keeps
+	// every table in it. Without it, a set whose stores are all named
+	// "default" is copied into one file, and the copy fails with
+	// StatusMisuse when a store file holds a table Zova does not own.
+	StoreFiles bool
 }
 
 // RestoreOptions controls restore behavior.
@@ -70,6 +82,14 @@ type CompactOptions struct {
 // to skip that validation.
 type RestoreOptions struct {
 	NoVerify bool
+	// StoreFiles copies every bound store into its own file beside the
+	// destination, "<stem>.<kind>s.<name>.zova", so each store file keeps
+	// every table in it. Without it, a set whose stores are all named
+	// "default" is copied into one file, and the copy fails with
+	// StatusMisuse when a store file holds a table Zova does not own.
+	// RestoreBackupToMemory holds every store inline and fails with
+	// StatusInvalidArgument when it is set.
+	StoreFiles bool
 }
 
 // MigrateOptions controls storage-format migration behavior.
@@ -828,24 +848,36 @@ func singleMigrateOptions(options []MigrateOptions) (MigrateOptions, error) {
 }
 
 func backupFlags(options BackupOptions) C.uint32_t {
+	var flags C.uint32_t
 	if options.NoVerify {
-		return C.ZOVA_BACKUP_NO_VERIFY
+		flags |= C.ZOVA_BACKUP_NO_VERIFY
 	}
-	return 0
+	if options.StoreFiles {
+		flags |= C.ZOVA_BACKUP_STORE_FILES
+	}
+	return flags
 }
 
 func compactFlags(options CompactOptions) C.uint32_t {
+	var flags C.uint32_t
 	if options.NoVerify {
-		return C.ZOVA_COMPACT_NO_VERIFY
+		flags |= C.ZOVA_COMPACT_NO_VERIFY
 	}
-	return 0
+	if options.StoreFiles {
+		flags |= C.ZOVA_COMPACT_STORE_FILES
+	}
+	return flags
 }
 
 func restoreFlags(options RestoreOptions) C.uint32_t {
+	var flags C.uint32_t
 	if options.NoVerify {
-		return C.ZOVA_RESTORE_NO_VERIFY
+		flags |= C.ZOVA_RESTORE_NO_VERIFY
 	}
-	return 0
+	if options.StoreFiles {
+		flags |= C.ZOVA_RESTORE_STORE_FILES
+	}
+	return flags
 }
 
 func migrateFlags(options MigrateOptions) (C.uint32_t, error) {

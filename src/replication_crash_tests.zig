@@ -47,6 +47,7 @@ const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const Database = zova.Database;
+const PreparedOutcome = zova.PreparedOutcome;
 const Fixture = fixtures.Fixture;
 const n_envelopes: u64 = fixtures.steps.len;
 
@@ -65,10 +66,10 @@ pub const Outcome = enum { finished, failed, killed };
 /// What a forked process does. Progress lines go to `progress`: `O<k>`
 /// opened (and recovered) with k applied, `R<k>` received through k, `A<k>`
 /// applied through k; at a source, `C<k>` cut k, `I1` the gate released
-/// the WAL after an invalidation, `F<n>` n injected failures. A write
-/// survives the kill.
+/// the WAL after an invalidation, `F<n>` n injected failures; in a
+/// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -157,6 +158,7 @@ pub const Job = struct {
                 defer db.deinit();
                 _ = try db.exportBootstrap(job.bootstrap, null);
             },
+            .prepare_cycle => try job.prepareCycle(),
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
                 for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
@@ -254,6 +256,24 @@ pub const Job = struct {
         }
         try db.setReplicationOptions(.{ .policy = .invalidate, .retention_limit_bytes = 1 });
         job.note('X', 1);
+    }
+
+    /// A prepare on main and one on the vector store, the first committed
+    /// and the second aborted, then the first forgotten: `Q1` through `Q5`
+    /// after each step (`cycle_steps`).
+    fn prepareCycle(job: *const Job) !void {
+        var db = try export_tests.open(job.main);
+        defer db.deinit();
+        try prepare_source_fx.prepare(&db, .main, cycle_xids[0], cycle_row);
+        job.note('Q', 1);
+        try prepare_source_fx.prepare(&db, .vec, cycle_xids[1], cycle_row + 1);
+        job.note('Q', 2);
+        _ = try db.resolvePrepared(cycle_xids[0], .commit);
+        job.note('Q', 3);
+        _ = try db.resolvePrepared(cycle_xids[1], .abort);
+        job.note('Q', 4);
+        _ = try db.forgetPrepared(cycle_xids[0]);
+        job.note('Q', 5);
     }
 
     /// Leave a state slot that is not durable (`StateJob`), then serve,
@@ -396,6 +416,8 @@ pub const Reported = struct {
     forgot: bool = false,
     expired: bool = false,
     shipped: u64 = 0,
+    /// The last `prepare_cycle` step done.
+    cycle: u64 = 0,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -417,6 +439,7 @@ pub const Reported = struct {
                 'G' => out.forgot = true,
                 'X' => out.expired = true,
                 'S' => out.shipped = @max(out.shipped, k),
+                'Q' => out.cycle = @max(out.cycle, k),
                 else => return error.BadProgress,
             }
         }
@@ -2167,6 +2190,33 @@ test "retention killed at each named step: after the cut's store, after its own 
     }
 }
 
+/// S1 step 3 (#370): the retention records. Power loss at the named steps
+/// of a retention run's cuts, acknowledgements, forget and expiry: the
+/// envelope's append and sync, each state store (the records), and the
+/// segment removals after it. The segment cell's own operations are swept
+/// in `A2 segments`.
+const retain_loss_tags = "repl-cut-appended,repl-cut-synced,repl-state-write,repl-state_written,repl-state_synced,repl-cut-counted,repl-cut-before-retired,repl-retain-stored,repl-retain-unlinked";
+/// ENOSPC and EIO at each state store's write and sync.
+const retain_fail_tags = "repl-state-write,repl-state-sync";
+
+test "S1 retention: power loss, ENOSPC or EIO at each step of acknowledgements, forgets and expiries keeps every reported record, and no segment a standby needs is lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try withFixture(&fx);
+    defer fx.deinit();
+    const stats = try sweepCellPowerLoss(RetainScenario, &fx, "retention", retain_loss_tags, "");
+    std.debug.print("retention, power loss: {d} runs, {d} killed, {d} before the expiry, {d} after\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(RetainScenario, &fx, "retention", retain_fail_tags);
+    std.debug.print("retention: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "S1 retention mutation: a retention store left unsynced is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectTagsMutationCaught(RetainScenario, retain_loss_tags, "retain-unsynced-store");
+}
+
 test "an invalidation killed at every event is durable before the WAL is released, or nothing is given up" {
     if (!cwal_set.available) return error.SkipZigTest;
     const stats = try sweepInvalidation("invalidation", false);
@@ -2405,9 +2455,9 @@ var adopt_after: u64 = 0;
 /// stop once the override is dropped, without syncing anything more.
 fn adoptPoint(name: []const u8) void {
     if (std.mem.eql(u8, name, "path-adopt-committed")) {
-        if (adopt_after == 0) cwal.fault.crash();
+        if (adopt_after == 0) cwal.test_delay.crashAt(name);
         cwal.fault.crash_at = cwal.fault.count() + adopt_after;
-    } else if (std.mem.eql(u8, name, "path-adopt-dropped")) std.c._exit(0);
+    } else if (std.mem.eql(u8, name, "path-adopt-dropped")) cwal.test_delay.exitAt(name);
 }
 
 /// A reader whose open transaction keeps main's WAL from being copied past
@@ -3117,8 +3167,9 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
 // recovery relies on.
 // ---------------------------------------------------------------------
 
-/// A creation's own files, its node state and its apply record.
-const creation_tags = cellTags("standby") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("record");
+/// A creation's own files, its node state (its file and named steps) and
+/// its apply record.
+const creation_tags = cellTags("standby") ++ "," ++ cellTags("raw") ++ ",node-state-written,node-state-renamed," ++ cellTags("record");
 
 /// A promotion's operations from the fence on: the fence, the prepare
 /// files, node states `promoting` and `promoted`, and the rename that ends
@@ -3167,6 +3218,103 @@ test "S1 mutations: an unsynced standby copy, node state, map rewrite, member fi
     defer stream.deinit();
     try expectPowerLossCaught(PromotePreparesScenario, &stream, promote_fence_loss_tags, "fence-dir-unsynced");
     try expectPowerLossCaught(PromotePreparesScenario, &stream, promote_fence_loss_tags, "node-state-unsynced");
+}
+
+// ---------------------------------------------------------------------
+// S1 step 3 (#370): power loss, ENOSPC and EIO at an export's files.
+// ---------------------------------------------------------------------
+
+/// A bootstrap export's operations: its directory, member files,
+/// `prepared` and `position`, and the named steps between them; under
+/// power loss also its own cut (`replExport` through `replCutOpen`): the
+/// cut's envelope, the state store and the retired sidecars' deletion.
+const export_fail_tags = cellTags("export");
+const export_loss_tags = export_fail_tags ++ ",export-member,export-prepared,export-copied,export-position," ++ cut_loss_points;
+
+/// The named steps of a cut (`replCutOpen`, `repl_history.cut`) and of the
+/// state store it ends with.
+const cut_loss_points = "repl-cut-appended,repl-cut-synced,repl-state-write,repl-state_written,repl-state_synced,repl-cut-counted,repl-cut-before-retired";
+
+/// An export of a source with one cut and a commit not cut yet, as the
+/// export kill sweep's: the export's own cut, the member files, `prepared`
+/// and `position`.
+const ExportScenario = struct {
+    cell: Cell,
+    set: export_tests.Set,
+
+    fn init(s: *ExportScenario, _: anytype) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        s.set = .{};
+        try s.set.create(s.cell.tmp.sub_path[0..]);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        try export_tests.write(&db, 0);
+        _ = try export_tests.cut(&db);
+        // Not cut yet: the export's own cut takes it.
+        try export_tests.write(&db, 1);
+    }
+    fn deinit(s: *ExportScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const ExportScenario) Job {
+        return .{ .kind = .export_bootstrap, .main = s.set.main, .bootstrap = s.set.bootstrap, .progress = s.cell.progress };
+    }
+    /// A valid `position`, the export's last write, means a complete
+    /// bootstrap: everything it names was durable before it. Without one,
+    /// as documented, delete the directory and export again. Either way a
+    /// standby follows the source. Returns whether the bootstrap was
+    /// complete.
+    fn check(s: *ExportScenario, _: anytype, complete: bool) !bool {
+        const recorded = try validPosition(s.set.bootstrap);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        var exported = true;
+        if (replication.Standby.create(s.set.standby, s.set.bootstrap)) |_| {} else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            try testing.expect(!complete and !recorded);
+            exported = false;
+            try s.cell.tmp.dir.deleteTree(std.testing.io, "bootstrap");
+            _ = try db.exportBootstrap(s.set.bootstrap, null);
+            try replication.Standby.create(s.set.standby, s.set.bootstrap);
+        }
+        var handle = try replication.Standby.open(testing.allocator, s.set.standby);
+        defer handle.close();
+        try export_tests.expectSame(&db, s.set.standby, 2);
+        try export_tests.write(&db, 2);
+        _ = try export_tests.cut(&db);
+        try export_tests.follow(&db, &handle);
+        try export_tests.expectSame(&db, s.set.standby, 3);
+        return exported;
+    }
+};
+
+/// Whether `<dir>/position` holds a bootstrap position.
+fn validPosition(dir: [:0]const u8) !bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{dir}, 0);
+    const bytes = fixtures.readFile(testing.allocator, path) catch return false;
+    defer testing.allocator.free(bytes);
+    if (bytes.len != sidecar_module.record_slot_len) return false;
+    _ = sidecar_module.decodeBootstrapPosition(bytes[0..sidecar_module.record_slot_len]) catch return false;
+    return true;
+}
+
+test "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var none: void = {};
+    const stats = try sweepCellPowerLoss(ExportScenario, &none, "export", export_loss_tags, "");
+    std.debug.print("export, power loss: {d} runs, {d} killed, {d} exported again, {d} complete\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(ExportScenario, &none, "export", export_fail_tags);
+    std.debug.print("export: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "S1 export mutation: a member file left unsynced is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var none: void = {};
+    try expectPowerLossCaught(ExportScenario, &none, export_loss_tags, "export-unsynced-member");
 }
 
 // ---------------------------------------------------------------------
@@ -3536,6 +3684,45 @@ test "#411 recovery: a process killed at every point of a cut leaves the exact o
     }
 }
 
+test "S1 cut open set: power loss at every step of a cut that adds a prepare leaves the exact open set of the last durable cut in the state" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var runs: usize = 0;
+    var finished: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            runs += 1;
+            const done = prepare_source_fx.checkOpenSetPowerLoss(at, 0, "") catch |err| {
+                std.debug.print("cut open set, power loss at event {d}: {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            if (done) {
+                finished += 1;
+                break;
+            }
+        } else return error.SweepTooLong;
+    }
+    std.debug.print("cut open set, power loss: {d} runs, {d} finished\n", .{ runs, finished });
+    try testing.expect(runs > finished);
+}
+
+test "S1 cut open set mutation: a cut counted before its envelope is synced is caught" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    for (0..16) |set| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            const done = prepare_source_fx.checkOpenSetPowerLoss(at, set * max_runs, "segment-unsynced-cut") catch |err| {
+                if (err == error.ChildFailed) return err;
+                return;
+            };
+            if (done) break;
+        } else return error.SweepTooLong;
+    }
+    std.debug.print("mutation segment-unsynced-cut not caught\n", .{});
+    return error.MutationNotCaught;
+}
+
 /// Decode a bootstrap's `prepared` file in a child with `mutation` on, as
 /// `decodeCaught` does an envelope.
 fn bootstrapPreparedCaught(mutation: []const u8, bytes: []const u8) bool {
@@ -3765,7 +3952,7 @@ test "#416 record store: power loss, ENOSPC or EIO at each record store operatio
     var stream: Stream = undefined;
     try stream.init();
     defer stream.deinit();
-    const tags = comptime cellTags("prepared");
+    const tags = comptime cellTags("prepared") ++ ",sidecar-prepared_written,sidecar-prepared_durable,sidecar-prepared_deleted";
     inline for (.{ RecordCreateScenario, RecordApplyScenario }, .{ "record store, creation", "record store, apply" }) |Scenario, label| {
         const stats = try sweepCellPowerLoss(Scenario, &stream, label, tags, "");
         const faults = try sweepCellFailures(Scenario, &stream, label, tags);
@@ -3928,6 +4115,133 @@ fn sweepUnsyncedRound(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u
     }
 }
 
+// ---------------------------------------------------------------------
+// S1 step 3 (#370): power loss, ENOSPC and EIO at the primary's prepare
+// sidecars.
+// ---------------------------------------------------------------------
+
+const cycle_xids = [_][16]u8{ @splat(0x51), @splat(0x52) };
+const cycle_row = 900;
+
+/// A prepare's sidecar: its directory, temporary file, write, sync, rename
+/// and directory syncs, and a resolution's retirement of it (a rename on a
+/// replication-enabled set).
+const prepare_fail_tags = cellTags("prep") ++ ",prep-sidecar-fsync";
+const prepare_loss_tags = prepare_fail_tags ++ ",prep-sidecar-durable";
+
+/// `Job.prepareCycle` on a set of main and vector store `vec` (the export
+/// tests' set): replication-enabled, where a resolution retires the
+/// sidecar, or with replication disabled (`Context.plain`), where it
+/// unlinks it.
+const PrepareCycleScenario = struct {
+    cell: Cell,
+    set: export_tests.Set,
+    plain: bool,
+
+    const Context = struct { plain: bool };
+
+    fn init(s: *PrepareCycleScenario, context: *const Context) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        s.set = .{};
+        s.plain = context.plain;
+        try s.set.create(s.cell.tmp.sub_path[0..]);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        try export_tests.write(&db, 0);
+        if (s.plain) try db.disableReplication() else _ = try export_tests.cut(&db);
+    }
+    fn deinit(s: *PrepareCycleScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const PrepareCycleScenario) Job {
+        return .{ .kind = .prepare_cycle, .main = s.set.main, .progress = s.cell.progress };
+    }
+    /// Each step the run reported is durable, and a step it did not report
+    /// happened whole or not at all (`expectCycleOutcome`). Then every
+    /// prepare still held is resolved as the run meant to, main holds the
+    /// first prepare's row exactly when it committed, no hold is left, and
+    /// a replication-enabled set's history cuts. Returns whether every step
+    /// was reported.
+    fn check(s: *PrepareCycleScenario, _: *const Context, complete: bool) !bool {
+        const done = (try Reported.read(s.cell.progress)).cycle;
+        if (complete) try testing.expectEqual(@as(u64, cycle_steps), done);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        const first = try db.preparedOutcome(cycle_xids[0]);
+        const second = try db.preparedOutcome(cycle_xids[1]);
+        // The first: prepared at 1, committed at 3, forgotten at 5.
+        try expectCycleOutcome(first, done, .{ .prepared = 1, .resolved = 3, .forgotten = 5 }, .committed);
+        // The second: prepared at 2, aborted at 4.
+        try expectCycleOutcome(second, done, .{ .prepared = 2, .resolved = 4, .forgotten = std.math.maxInt(u64) }, .aborted);
+        if (first == .prepared) _ = try db.resolvePrepared(cycle_xids[0], .commit);
+        if (second == .prepared) _ = try db.resolvePrepared(cycle_xids[1], .abort);
+        {
+            var stmt = try db.prepare("select count(*) from t where x = " ++ std.fmt.comptimePrint("{d}", .{cycle_row}));
+            defer stmt.deinit();
+            _ = try stmt.step();
+            const committed = first != .unknown or done >= 3;
+            try testing.expectEqual(@as(i64, @intFromBool(committed)), stmt.columnInt64(0));
+        }
+        const left = try db.preparedTransactions(testing.allocator);
+        defer testing.allocator.free(left);
+        try testing.expectEqual(@as(usize, 0), left.len);
+        if (!s.plain) _ = try export_tests.cut(&db);
+        return done == cycle_steps;
+    }
+};
+
+/// The steps of `Job.prepareCycle` at which one id was prepared, resolved
+/// and forgotten.
+const CycleSteps = struct { prepared: u64, resolved: u64, forgotten: u64 };
+
+/// `outcome` of an id with `steps` after a run that reported steps 1
+/// through `done`: each reported step is durable, and the next step, not
+/// reported, may have happened.
+fn expectCycleOutcome(outcome: PreparedOutcome, done: u64, steps: CycleSteps, decided: PreparedOutcome) !void {
+    const allowed: []const PreparedOutcome = if (done >= steps.forgotten)
+        &.{.unknown}
+    else if (done + 1 == steps.forgotten)
+        &.{ decided, .unknown }
+    else if (done >= steps.resolved)
+        &.{decided}
+    else if (done + 1 == steps.resolved)
+        &.{ .prepared, decided }
+    else if (done >= steps.prepared)
+        &.{.prepared}
+    else if (done + 1 == steps.prepared)
+        &.{ .unknown, .prepared }
+    else
+        &.{.unknown};
+    if (std.mem.indexOfScalar(PreparedOutcome, allowed, outcome) == null) {
+        std.debug.print("after step {d}: outcome {s}\n", .{ done, @tagName(outcome) });
+        return error.TestUnexpectedOutcome;
+    }
+}
+const cycle_steps = 5;
+
+test "S1 prepare sidecars: power loss, ENOSPC or EIO at each sidecar operation of a prepare, resolution and forget keeps every returned step, and the set goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    inline for (.{ false, true }) |plain| {
+        const context: PrepareCycleScenario.Context = .{ .plain = plain };
+        const label = if (plain) "prepare sidecars, plain" else "prepare sidecars, replication";
+        const stats = try sweepCellPowerLoss(PrepareCycleScenario, &context, label, prepare_loss_tags, "");
+        std.debug.print("{s}, power loss: {d} runs, {d} killed, {d} before the last step, {d} complete\n", .{ label, stats.runs, stats.killed, stats.at_start, stats.advanced });
+        try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+        const faults = try sweepCellFailures(PrepareCycleScenario, &context, label, prepare_fail_tags);
+        std.debug.print("{s}: {d} failed operations (ENOSPC and EIO)\n", .{ label, faults });
+        try testing.expect(faults > 0);
+    }
+}
+
+test "S1 prepare sidecars mutation: a sidecar left unsynced is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    inline for (.{ false, true }) |plain| {
+        const context: PrepareCycleScenario.Context = .{ .plain = plain };
+        try expectPowerLossCaught(PrepareCycleScenario, &context, prepare_loss_tags, "prep-sidecar-unsynced");
+    }
+}
+
 test "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on" {
     if (!cwal_set.available) return error.SkipZigTest;
     var stream: Stream = undefined;
@@ -4086,7 +4400,7 @@ test "#416 mutations: each guard of the record store, the open set and its impor
     var stream: Stream = undefined;
     try stream.init();
     defer stream.deinit();
-    try expectPowerLossCaught(RecordApplyScenario, &stream, comptime cellTags("prepared"), "prep-record-unsynced");
+    try expectPowerLossCaught(RecordApplyScenario, &stream, comptime cellTags("prepared") ++ ",sidecar-prepared_written,sidecar-prepared_durable,sidecar-prepared_deleted", "prep-record-unsynced");
     // What an open relies on without making it durable.
     const open_cases = [_]struct { [:0]const u8, Unsynced }{
         .{ "open-record-unsynced", .record },

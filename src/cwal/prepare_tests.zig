@@ -576,7 +576,7 @@ fn failNone() void {
 var kill_point: []const u8 = "";
 
 fn killAt(name: []const u8) void {
-    if (std.mem.eql(u8, name, kill_point)) std.c._exit(0);
+    if (std.mem.eql(u8, name, kill_point)) cwal.test_delay.exitAt(name);
 }
 
 const Case = struct { commit: bool, point: []const u8 };
