@@ -625,6 +625,8 @@ pub const Source = struct {
         const saved = src.file.fail_after;
         defer src.file.fail_after = saved;
         if (fail_invalidation_store) src.file.fail_after = .state_written;
+        // Test mutation: the invalidation counts as durable without its sync.
+        if (cwal.hooks and cwal.fault.mutated("invalidate-unsynced")) src.file.unsynced_once = true;
         repl_state.crashPoint("repl-invalidate");
         try src.store(null);
     }

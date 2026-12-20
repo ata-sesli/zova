@@ -351,12 +351,20 @@ export class Database {
     return new FreshBuild(callNative(() => this.#native.beginFreshBuild()));
   }
 
-  backupTo(destination: string, verify = true): void {
-    callNative(() => this.#native.backupTo(destination, verify));
+  /**
+   * `storeFiles` copies every bound store into its own file beside the
+   * destination, `<stem>.<kind>s.<name>.zova`, so each store file keeps every
+   * table in it. Without it, a set whose stores are all named `default` is
+   * copied into one file, and the copy fails with `ZOVA_MISUSE` when a store
+   * file holds a table Zova does not own.
+   */
+  backupTo(destination: string, verify = true, storeFiles = false): void {
+    callNative(() => this.#native.backupTo(destination, verify, storeFiles));
   }
 
-  compactTo(destination: string, verify = true): void {
-    callNative(() => this.#native.compactTo(destination, verify));
+  /** `storeFiles` works as in `backupTo`. */
+  compactTo(destination: string, verify = true, storeFiles = false): void {
+    callNative(() => this.#native.compactTo(destination, verify, storeFiles));
   }
 
   /**
@@ -1399,12 +1407,14 @@ export function createStore(role: StoreRole, path: string): void {
   callNative(() => native.createStore(role, path));
 }
 
+/** `storeFiles` works as in `Database.backupTo`. */
 export function restoreBackup(
   source: string,
   destination: string,
   verify = true,
+  storeFiles = false,
 ): void {
-  callNative(() => native.restoreBackup(source, destination, verify));
+  callNative(() => native.restoreBackup(source, destination, verify, storeFiles));
 }
 
 export function probeFormat(path: string): FormatInfo {

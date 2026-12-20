@@ -77,6 +77,7 @@ pub const OperationalCommandArgs = struct {
     format: OutputFormat,
     verify: bool,
     progress: bool = false,
+    store_files: bool = false,
     source_path: []const u8,
     destination_path: []const u8,
 };
@@ -659,11 +660,30 @@ pub const SalvagePlan = struct {
     recoverability: SalvageRecoverability,
     recoverable: SalvageCounts,
     skipped: SalvageCounts,
+    /// The bound stores whose files hold application tables, indexes, views
+    /// or triggers (#574), with what salvage copies (or, in a dry run,
+    /// would copy) and skips of them. Owned.
+    store_user_sql: []StoreUserSql = &.{},
 
     pub fn deinit(self: *SalvagePlan, allocator: std.mem.Allocator) void {
         self.report.deinit(allocator);
+        freeStoreUserSql(allocator, self.store_user_sql);
+        self.store_user_sql = &.{};
     }
 };
+
+/// Application SQL objects in one bound store's file (#574). In a dry run the
+/// `copied_` counts are what salvage would copy.
+pub const StoreUserSql = struct {
+    kind: zova.StoreKind,
+    name: []u8,
+    counts: UserSqlCopyResult,
+};
+
+pub fn freeStoreUserSql(allocator: std.mem.Allocator, stores: []StoreUserSql) void {
+    for (stores) |store| allocator.free(store.name);
+    allocator.free(stores);
+}
 
 pub const SalvageExecutionResult = struct {
     plan: SalvagePlan,

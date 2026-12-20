@@ -439,7 +439,7 @@ impl SharedDatabase {
         let mut message = empty_message();
         let request = zova_sys::zova_database_restore_to_memory_request {
             source_path: source.as_ptr(),
-            flags: restore_flags(options.verify),
+            flags: restore_flags(options),
             out_db: &mut db,
             out_error_message: &mut message,
         };
@@ -550,7 +550,7 @@ impl SharedDatabase {
         let request = zova_sys::zova_database_backup_request {
             db: self.inner.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: backup_flags(options.verify),
+            flags: backup_flags(options),
         };
         self.inner
             .status_locked(unsafe { zova_sys::zova_database_backup(&request) })
@@ -562,7 +562,7 @@ impl SharedDatabase {
         let request = zova_sys::zova_database_compact_request {
             db: self.inner.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: compact_flags(options.verify),
+            flags: compact_flags(options),
         };
         self.inner
             .status_locked(unsafe { zova_sys::zova_database_compact(&request) })
@@ -1155,7 +1155,7 @@ impl SharedDatabase {
         let request = zova_sys::zova_database_backup_progress_request {
             db: self.inner.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: backup_flags(options.verify),
+            flags: backup_flags(options),
             progress: bridge.callback(),
             progress_user_data: bridge.user_data(),
         };
@@ -1179,7 +1179,7 @@ impl SharedDatabase {
         let request = zova_sys::zova_database_compact_progress_request {
             db: self.inner.raw_ptr(),
             destination_path: destination.as_ptr(),
-            flags: compact_flags(options.verify),
+            flags: compact_flags(options),
             progress: bridge.callback(),
             progress_user_data: bridge.user_data(),
         };

@@ -720,6 +720,15 @@ zova restore app.backup.zova app.restored.zova
   [Free-page reclamation](docs/storage-compatibility.md#free-page-reclamation-format-13).
 - `restore` copies a backup into a new destination file.
 
+A set whose bound stores are all named `default` is copied into one file, which
+holds only Zova's own storage of each store. If a store file also holds a table
+the application created there, that copy fails with `Misuse` naming the store
+and the table, and writes nothing; `--store-files` (`store_files` in the APIs)
+copies each store into its own file beside the destination instead, keeping
+every table in it. A set with a store not named `default` is always copied that
+way. See
+[Copying a bound set](docs/storage-compatibility.md#copying-a-bound-set).
+
 `backup`, `compact` and `migrate` show progress on a terminal; `--progress`
 forces it elsewhere, and `--json --progress` writes line-delimited JSON progress
 events to stderr. See
@@ -1089,7 +1098,12 @@ good backup is still preferred when one exists. `check`, `doctor`, `info`,
 (`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a set whose
 stores are all named `default` into one file, and any other set as a set: each
 store goes into its own new file, `<stem>.<kind>s.<name>.zova`, bound to the
-salvaged main. None of those files may already exist. Since v1.0.0, salvage is
+salvaged main. None of those files may already exist. Salvage also copies the
+tables, rows, indexes, views and triggers an application created in a store
+file, into the salvaged store of the same kind and name; a set whose store
+files hold any is written as a set even when every store is named `default`.
+The report counts them per store (`store_user_sql`), with the rows it could not
+copy as skipped. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.

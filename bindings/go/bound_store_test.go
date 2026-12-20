@@ -319,3 +319,52 @@ func TestBindWithEverySlotTakenFailsWithBoundStoreLimit(t *testing.T) {
 		t.Fatalf("31st bind: got %v, want ZOVA_BOUND_STORE_LIMIT", err)
 	}
 }
+
+// An all-default set copies into one file, which would drop a table Zova does
+// not own in a store file: the copy refuses it with StatusMisuse, and
+// StoreFiles copies each store into its own file instead (#574).
+func TestStoreFilesKeepsAnApplicationTableInAnAllDefaultSet(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.zova")
+	vectors := filepath.Join(dir, "vectors.zova")
+	inline := filepath.Join(dir, "inline.zova")
+	must(t, CreateStore(StoreRoleVector, vectors))
+	db, err := CreateWithOptions(main, plainCreate)
+	must(t, err)
+	must(t, db.BindStore(StoreRoleVector, vectors))
+	must(t, db.Exec("create table vector_store.ledger (request integer primary key)"))
+	must(t, db.Exec("insert into vector_store.ledger values (1), (2)"))
+
+	err = db.BackupTo(inline)
+	if !errorStatusIs(err, StatusMisuse) || !strings.Contains(err.Error(), "ledger") {
+		t.Fatalf("inline backup: got %v", err)
+	}
+	if err := db.CompactTo(inline); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("inline compact: got %v", err)
+	}
+	must(t, db.BackupTo(filepath.Join(dir, "backup.zova"), BackupOptions{StoreFiles: true}))
+	must(t, db.CompactTo(filepath.Join(dir, "compact.zova"), CompactOptions{StoreFiles: true}))
+	must(t, db.BackupToWithProgress(filepath.Join(dir, "progress.zova"), BackupOptions{StoreFiles: true}, nil))
+	must(t, db.Close())
+
+	backup := filepath.Join(dir, "backup.zova")
+	if err := RestoreBackup(backup, inline); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("inline restore: got %v", err)
+	}
+	must(t, RestoreBackup(backup, filepath.Join(dir, "restored.zova"), RestoreOptions{StoreFiles: true}))
+	if _, err := RestoreBackupToMemory(backup); !errorStatusIs(err, StatusMisuse) {
+		t.Fatalf("in-memory restore: got %v", err)
+	}
+	if _, err := RestoreBackupToMemory(backup, RestoreOptions{StoreFiles: true}); !errorStatusIs(err, StatusInvalidArgument) {
+		t.Fatalf("in-memory restore with StoreFiles: got %v", err)
+	}
+
+	for _, name := range []string{"backup", "compact", "progress", "restored"} {
+		copy, err := Open(filepath.Join(dir, name+".zova"))
+		must(t, err)
+		if got := scalarInt(t, copy, "select sum(request) from vector_store.ledger"); got != 3 {
+			t.Fatalf("%s ledger: got %d", name, got)
+		}
+		must(t, copy.Close())
+	}
+}

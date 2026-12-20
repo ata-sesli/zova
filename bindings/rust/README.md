@@ -387,8 +387,15 @@ restore_backup(
 
 `SharedDatabase` exposes the same `backup_to` and `compact_to` methods. By
 default, each operation verifies the destination after copying. Pass
-`BackupOptions { verify: false }`, `CompactOptions { verify: false }`, or
-`RestoreOptions { verify: false }` only when you will verify separately.
+`BackupOptions { verify: false, ..Default::default() }` (likewise for
+`CompactOptions` and `RestoreOptions`) only when you will verify separately.
+
+A set whose bound stores are all named `default` is copied into one file, which
+holds only Zova's own storage of each store; if a store file also holds an
+application table, the copy fails with `Misuse` naming the store and table.
+Set `store_files: true` to copy each store into its own file beside the
+destination, keeping every table in it (`restore_backup_to_memory` refuses
+it).
 
 `reclaim_space` releases free pages in place, in short write transactions, from
 files in incremental auto-vacuum mode, the default for files created by
