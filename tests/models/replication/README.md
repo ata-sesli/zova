@@ -48,19 +48,22 @@ the decisions on #594: the unbind commit R is one main commit (it deletes
 the binding row and writes the pending-unbind key) and publishes the
 membership change in its own page update; nothing routes to the store after
 it; the first cut whose snapshot holds R ends the stream and omits the
-entry; a crash may fall after the stream's end is stored and before that
-cut's envelope, and the next cut omits it too. The new store gets a new
-incarnation and the bind case's events, and a bind into the slot is `Busy`
-until an envelope that omits the slot is durable. Checks: U, no cut holds
-main's frame of R and an entry for the departed store; R, a cut writes a
-bootstrap of a new incarnation into the slot only if the last durable
-envelope has no entry for it (no same-cut replacement, #594 (c)); I, a delta
-entry never continues another store's stream. The mutations
-`cut-keeps-departed` (breaks U), `rebind-before-cut` and
-`busy-until-end-stored` (both break R) must be caught. The last one refuses
-the bind only until a cut stores the stream's end: after a crash before that
-cut's envelope, the durable history holds the old entry in one envelope and
-R with the new store's bootstrap in the next. `reuse-same-incarnation` is
+entry, in the same state store that makes its envelope durable, so a crash
+before that store leaves the slot streaming and the next cut redoes it. The
+new store gets a new incarnation and the bind case's events, and a bind
+into the slot is `Busy` until an envelope that omits the slot is durable.
+Checks: U, no cut holds main's frame of R and an entry for the departed
+store; R, a cut writes a bootstrap of a new incarnation into the slot only
+if the last durable envelope has no entry for it (no same-cut replacement,
+#594 (c)); I, no cut continues the departed store's stream with another
+store's frames. The mutations `cut-keeps-departed` (breaks U),
+`rebind-before-cut` (breaks I: the slot keeps the old stream, and the next
+cut continues it with the new file) and `busy-until-end-stored` (breaks R)
+must be caught. The last one stores the stream's end before its envelope is
+durable, a state the engine does not have, and refuses the bind only until
+the end is stored: after a crash before that envelope, the durable history
+holds the old entry in one envelope and R with the new store's bootstrap in
+the next. `reuse-same-incarnation` is
 reported, not required: with the refusal until a durable envelope omits the
 slot, every rebind's first cut is a bootstrap whatever the incarnation, and
 no state of M1 tells the two apart; the standby's use of the incarnation is
