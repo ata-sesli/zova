@@ -769,6 +769,9 @@ fn storeRetention(src: *Source, before: *const repl_state.State) Error!void {
         return err;
     };
     if (std.meta.eql(src.state, before.*)) return;
+    // Test mutation: the store counts as durable without its sync, and
+    // the reclaimed segments go anyway.
+    if (cwal.hooks and cwal.fault.mutated("retain-unsynced-store")) src.file.unsynced_once = true;
     src.store(null) catch |err| {
         src.state = before.*;
         return err;
