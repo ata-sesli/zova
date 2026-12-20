@@ -233,6 +233,11 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
         // a missing file holds no frame of any commit. The reconcile drops
         // the key either way.
         if (!members.has(pending.slot, schema) and paths.isZovaPath(pending.path)) {
+            // A replication-enabled set's bind protects its candidate before
+            // the set lists it (#575): one still plain holds no frame of
+            // any commit, and a handle that attached it plain would write
+            // it plain once it is active. The reconcile drops the key.
+            if (members.replication and !try isProtected(pending.path)) return members;
             if (paths.ensurePathExists(pending.path)) |_| {
                 try members.add(pending.path, schema, pending.slot);
                 members.pending |= @as(u32, 1) << @intCast(pending.slot);
@@ -781,6 +786,12 @@ pub fn reconcile(conn: *Conn) Error!void {
         } else if (!key) change.remove |= bit;
     }
     if (abandoned != 0 and conn.role == .writer) {
+        // A replication-enabled set protected the candidate (#575): undo
+        // that first, while the key still lists it.
+        if (replicationEnabled(conn) and !mutated("reconcile-keeps-protection")) {
+            const slot: u8 = @intCast(@ctz(abandoned));
+            if (!unprotectCandidate(conn, slot, listing.paths[slot].?)) return error.Busy;
+        }
         var db = connection(conn);
         try deletePendingKey(&db);
         change.remove |= abandoned & page.present;
@@ -1537,9 +1548,17 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
 /// recovery of a dead activation finds the store's frames. An alone opener
 /// reads the key through main's WAL (`addWalListed`), so the key needs no
 /// checkpoint into main's database file.
+///
+/// Where the set has node state (#402), the key carries the node's id:
+/// `PendingBind.ownedBy` attaches an untagged key only where none exists,
+/// so an untagged one would leave the candidate unattached (#575).
 pub fn writePendingKey(db: *sqlite.Database, pending: PendingBind) Error!void {
     if (!available) unreachable;
-    const value = try pending.format(allocator);
+    var tagged = pending;
+    if (!mutated("pending-key-untagged")) {
+        if (try store_routing.nodeOf(db.handle)) |node| tagged.node = node.node_id;
+    }
+    const value = try tagged.format(allocator);
     defer allocator.free(value);
     try db.beginDeclared(Footprint.main);
     errdefer db.rollback() catch {};
@@ -1554,6 +1573,43 @@ fn deletePendingKey(db: *sqlite.Database) Error!void {
     try db.commit();
 }
 
+/// A bind on a replication-enabled set (#575): `Busy` while a bootstrap
+/// export copies. An export that begins during the bind is unaffected: its
+/// cut has the new store active, with its first entry, or not at all.
+pub fn refuseBindDuringExport(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    if (conn.replExportRunning() catch |err| return mapError(err)) {
+        filesystem.setDetail(error.Busy, "a bootstrap export is copying the set; bind the store after it ends", .{});
+        return error.Busy;
+    }
+}
+
+/// Bind step 6, on a replication-enabled set (#575): give the candidate at
+/// `path` the protected layout (P3), with the key already listing it and
+/// before the set attaches it. Its WAL holds no frame (`prepareStore` ended
+/// with a TRUNCATE checkpoint).
+pub fn protectCandidate(path: [:0]const u8) Error!void {
+    if (!available) unreachable;
+    if (mutated("bind-no-protect")) return;
+    protect.protect(path) catch |err| return mapProtectError(err);
+}
+
+/// The undo of `protectCandidate`, for a bind that never activated: a
+/// TRUNCATE checkpoint of the candidate if this handle has it attached (a
+/// dead activation's dropped frames), then the plain layout. False if it
+/// could not.
+fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
+    if (conn.has(slot)) {
+        if (!(conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch false)) return false;
+    }
+    protect.unprotect(path) catch |err| {
+        if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
+        return false;
+    };
+    if (conn.has(slot)) cwal.setFileProtection(conn, slot, false);
+    return true;
+}
+
 /// Bind step 7: add `slot` to the set as pending, and attach it here.
 pub fn grow(conn: *Conn, slot: u8) Error!void {
     if (!available) unreachable;
@@ -1565,10 +1621,17 @@ pub fn grow(conn: *Conn, slot: u8) Error!void {
 /// Undo a bind that failed between its prepare and its activation, outside
 /// a transaction (section 4.6). Best effort: what it cannot undo, the next
 /// reconcile does.
-pub fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, key_written: bool, grown: bool) void {
+///
+/// On a replication-enabled set (`protected_path`, #575), the candidate is
+/// unprotected first, while the key still lists it: a key deleted before
+/// would leave a protected file that nothing lists. If that fails, the key
+/// stays for the next reconcile.
+pub fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, protected_path: ?[:0]const u8, key_written: bool, grown: bool) void {
     if (!available) unreachable;
     var deleted = !key_written;
-    if (key_written) {
+    const keep = mutated("bind-undo-keeps-protection");
+    const unprotected = if (key_written and !keep) if (protected_path) |path| unprotectCandidate(conn, slot, path) else true else true;
+    if (key_written and unprotected) {
         if (deletePendingKey(db)) |_| {
             deleted = true;
         } else |_| {}
@@ -2128,7 +2191,9 @@ pub fn replicationLayout(conn: *Conn, db: *sqlite.Database) Error!ReplicationLay
     var any = false;
     var all = true;
     for (0..cwal.max_members) |slot| {
-        if (!conn.has(slot)) continue;
+        // A bind's candidate is the bind's to protect or unprotect (#575);
+        // it is no member of the layout yet.
+        if (!conn.has(slot) or conn.pending & (@as(u32, 1) << @intCast(slot)) != 0) continue;
         const protected = cwal.memberProtected(conn, slot);
         any = any or protected;
         all = all and protected;
