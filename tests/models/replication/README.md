@@ -10,7 +10,7 @@ the prototype's:
 
 | Model | Follows | Checks |
 | --- | --- | --- |
-| `m1_source.py` | `src/cwal/repl_source.zig` (`reconcile`, `copy`, `sealIfCopied`, `giveUp`, `postCommit`, `checkOpen`), the gate and close rule in `src/cwal/cwal.zig`, `cut` in `src/cwal/repl_history.zig` | S1 no silent loss, S2 cut atomicity, S3 archive is the committed sequence, G generation positions (F15), FI no false invalidation |
+| `m1_source.py` | `src/cwal/repl_source.zig` (`reconcile`, `copy`, `sealIfCopied`, `giveUp`, `postCommit`, `checkOpen`), the gate and close rule in `src/cwal/cwal.zig`, `cut` in `src/cwal/repl_history.zig` | S1 no silent loss, S2 cut atomicity, S3 archive is the committed sequence, G generation positions (F15), FI no false invalidation, B bind activation (`bind` case) |
 | `m2_standby.py` | `src/replication_standby.zig` (`open`, `applyEnvelope`, `changeMembership`), the apply record and pruning in `src/replication_sidecar.zig` | R1 readers see the published cut, R2 published k never goes back, R3 recovery and redo never fail, R8 no image in another incarnation's file |
 | `m4_remint.py` | `remintHistory`, `translatePrepares` and the owed translation in `src/database/cwal_set.zig`, the state store in `src/cwal/repl_state.zig` (#489) | V no vote lost, N every file current after an open, D no discontinuity, R no resolve finds its store changed, C no cut of an identity not the state's |
 
@@ -25,6 +25,21 @@ another generation's salts, which the append rule never matches, and a
 resume clears it. Rechecked after #442: still not found with two I/O faults
 (2 commits), one I/O fault (3 commits, 5.3M states), and H10 with a reader
 blocking a restart. The script reports it without requiring it.
+
+M1's `bind` case (#575) binds a new store to a replication-enabled set
+once, at 2 members and 3 commits (2 at the CI bounds). It follows the
+design on #575: the activation commit B is one CWAL commit over main and the
+store and publishes the membership change in its own page update; the
+first cut whose snapshot holds the store active starts its stream with a
+bootstrap entry, chosen because the previous envelope has no entry for the
+slot; a crash may fall between the stored stream start and that cut's
+envelope, and the next cut still writes the bootstrap, which supersedes any
+frames the gate copied meanwhile; a crash that drops B leaves the slot
+pending and the next open undoes the bind. Check B: no cut holds main's
+frame of B without the store's entry in that cut or an earlier one. Its
+mutations `cut-skips-new-member`, `pending-clear-late` (both break B) and
+`delta-after-crash` (breaks S3) must be caught. `results/m1-bind.txt` holds
+the A6 run.
 
 M1 also reports the H10 residual (`h10 residual window`): an ungated delete of
 a WAL whose frames were not all copied, followed by a reset of the shared
@@ -65,6 +80,9 @@ caught. CI runs the quick bounds in the repository checks job.
 ## What is not modelled
 
 - More than one writer process (multi-writer CWAL, D17-D20).
+- In the M1 bind case: unbind, a bind during a bootstrap export (`Busy`),
+  the pending key's main commit (an ordinary main commit), the store file's
+  protection (P3, covered by the S1 sweeps); M2 models the standby's apply.
 - Retention limits, acknowledgement positions and promotion: S2 work.
 - Mechanisms below SQLite's API (the VFS, the authorizer, the page module),
   which the engine tests cover.

@@ -26,6 +26,7 @@ const std = @import("std");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const replication = @import("replication.zig");
 const zova = @import("zova.zig");
 const c = @import("sqlite_c");
@@ -5163,4 +5164,95 @@ test "#493 mutations: a state slot served without its rewrite or sync, or counte
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "repl-nested-poisoned-ok";
     try expectCaught("repl-nested-poisoned-ok", source_fx.checkNestedAfterFailedStore());
+}
+
+// ---------------------------------------------------------------------
+// S1 step 4 (#370), group E: power loss, ENOSPC and EIO at the record of
+// a discontinuity that an open finds.
+// ---------------------------------------------------------------------
+
+/// The open's discontinuity record: its named point, and its state store's
+/// write and sync.
+const discontinuity_loss_tags = "repl-invalidate,repl-state-write,repl-state_written,repl-state-sync,repl-state_synced";
+const discontinuity_fail_tags = "repl-state-write,repl-state-sync";
+
+/// As "a member WAL removed while no handle had the set open is a
+/// discontinuity at the next open" (replication_history_tests.zig): a
+/// writer in another process copies frames at cut 1, commits more and is
+/// killed, and main's WAL is then removed. The run opens the set, which
+/// finds the discontinuity and records it. A record that a crash or power
+/// loss lost is found again by the next open, which the check makes: it
+/// must report the discontinuity at k 1 and refuse a cut, and a re-mint
+/// starts a new history that cuts.
+const DiscontinuityScenario = struct {
+    cell: Cell,
+    set: history_fx.Set,
+
+    fn init(s: *DiscontinuityScenario, _: anytype) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        s.set = .{};
+        try s.set.create(&s.cell.tmp, false);
+        var up: [2]c_int = undefined;
+        if (std.c.pipe(&up) != 0) return error.Unexpected;
+        // No SQLite connection is open across the fork.
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(up[0]);
+            var db = history_fx.open(s.set.main) catch std.c._exit(1);
+            db.exec("insert into t values (1, 2)") catch std.c._exit(2);
+            _ = history_fx.cut(&db) catch std.c._exit(3);
+            db.exec("insert into t values (3, 4)") catch std.c._exit(4);
+            _ = std.c.write(up[1], "r", 1);
+            while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+        }
+        _ = std.c.close(up[1]);
+        defer _ = std.c.close(up[0]);
+        var byte: [1]u8 = undefined;
+        const got = std.c.read(up[0], &byte, 1);
+        _ = std.c.kill(pid, std.c.SIG.KILL);
+        var wait_status: c_int = 0;
+        _ = std.c.waitpid(pid, &wait_status, 0);
+        try testing.expectEqual(@as(isize, 1), got);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const wal = try std.fmt.bufPrint(&buffer, "{s}" ++ protect.hidden_wal_suffix, .{s.set.main});
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
+    }
+    fn deinit(s: *DiscontinuityScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const DiscontinuityScenario) Job {
+        return .{ .kind = .open, .main = s.set.main, .progress = s.cell.progress };
+    }
+    fn check(s: *DiscontinuityScenario, _: anytype, complete: bool) !bool {
+        var db = try history_fx.open(s.set.main);
+        defer db.deinit();
+        const status = try db.replicationStatus(testing.allocator);
+        try testing.expect(status.invalidated);
+        try testing.expectEqual(Database.ReplicationInvalidationReason.discontinuity, status.invalidation_reason);
+        try testing.expectEqual(@as(u64, 1), status.invalidation_last_valid_k);
+        try testing.expectError(error.ReplicationHistoryDiscontinuity, history_fx.cut(&db));
+        try db.remintHistory();
+        try db.exec("insert into t values (5, 6)");
+        try testing.expectEqual(@as(u64, 1), try history_fx.cut(&db));
+        return complete;
+    }
+};
+
+test "S1 discontinuity: power loss, ENOSPC or EIO at an open's discontinuity record leaves it recorded or found again, and a re-mint goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var none: void = {};
+    const stats = try sweepCellPowerLoss(DiscontinuityScenario, &none, "discontinuity", discontinuity_loss_tags, "");
+    std.debug.print("discontinuity, power loss: {d} runs, {d} killed\n", .{ stats.runs, stats.killed });
+    try testing.expect(stats.killed > 0);
+    const faults = try sweepCellFailures(DiscontinuityScenario, &none, "discontinuity", discontinuity_fail_tags);
+    std.debug.print("discontinuity: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "S1 discontinuity mutation: a new generation adopted durably before the discontinuity's record is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var none: void = {};
+    try expectPowerLossCaught(DiscontinuityScenario, &none, discontinuity_loss_tags, "discontinuity-adopt-first");
 }

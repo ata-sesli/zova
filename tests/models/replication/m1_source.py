@@ -40,6 +40,22 @@ Checks:
       strictly increase; none is used twice.
   FI  no false invalidation: an invalidation happens only at the copy-lag
       limit or after the H10 process ran.
+  B   bind (#575, `bind` case): no cut holds main's frame of the activation
+      commit unless the new store's bootstrap entry is in that cut or an
+      earlier one.
+
+The bind case starts with the last member unbound and binds it once:
+prepare (its file checked, WAL empty) and grow it as a pending slot, which
+cuts skip and nothing routes to; then the activation commit B, one CWAL
+commit over main and the store, which publishes the membership change in
+its own page update. Until a cut sees it, the store takes writes,
+checkpoints and restarts with no stream and no copy. The first cut whose
+snapshot holds the store active and no entry for it starts its stream at
+the cut's header with a bootstrap entry (every commit the store holds at the
+cut); a crash may fall after the stream start is stored and before that
+cut's envelope, and the next cut writes the bootstrap. A crash that drops B
+leaves the slot pending, and the next open undoes the bind. The pending
+key's main commit is an ordinary main commit and is not modelled.
 
   ./m1_source.py                 # A6: every case, mutations included
   ./m1_source.py --case none     # one case; --trace prints the trace
@@ -47,6 +63,7 @@ Checks:
   ./m1_source.py --s2 --max-states N --progress
                                  # compact explorer: N states, levels on disk
   ./m1_source.py --parity        # A6: both explorers agree on every case
+  ./m1_source.py --case bind     # the bind case (2 members, 3 commits)
 """
 import argparse
 import hashlib
@@ -74,6 +91,16 @@ MUTATIONS = {
     "overwrite-empty-seal": "an empty generation's seal overwrites the previous generation's seal (#442)",
 }
 
+# Bind mutations (#575): each must be caught in the bind case.
+BIND_MUTATIONS = {
+    "cut-skips-new-member": "a cut whose snapshot holds B leaves the new store out and starts it one cut later",
+    "pending-clear-late": "B's pending clear is published in a later page update than B",
+    "delta-after-crash": "the entry kind follows the stored stream, not the previous envelope, so a cut after a crash between the stream start and its envelope writes a delta",
+}
+
+# Bind states of the last member (bind case only).
+UNBOUND, PENDING, ACTIVE, STREAM_STORED, STREAMING, SKIPPED, B_PENDING = range(7)
+
 
 class Disc(Exception):
     """A discontinuity: recorded durably, then reported."""
@@ -93,19 +120,19 @@ NONE, DISC, LAG = 0, 1, 2
 
 class St:
     __slots__ = ("mem", "slot", "seen", "inval", "ns", "commits", "window", "pending",
-                 "open", "prod", "hist", "comm", "ung", "io", "failnext")
+                 "open", "prod", "hist", "comm", "ung", "io", "failnext", "bind")
 
     def key(self):
         return (tuple(tuple(m) for m in self.mem), tuple(tuple(s) for s in self.slot),
                 tuple(tuple(x) for x in self.seen), self.inval, self.ns, self.commits,
                 self.window, self.pending, self.open, self.prod, tuple(self.hist),
-                tuple(self.comm), self.ung, self.io, self.failnext)
+                tuple(self.comm), self.ung, self.io, self.failnext, self.bind)
 
     @staticmethod
     def thaw(k):
         s = St()
         (mem, slot, seen, s.inval, s.ns, s.commits, s.window, s.pending, s.open, s.prod,
-         hist, comm, s.ung, s.io, s.failnext) = k
+         hist, comm, s.ung, s.io, s.failnext, s.bind) = k
         s.mem = [list(m) for m in mem]
         s.slot = [list(x) for x in slot]
         s.seen = [list(x) for x in seen]
@@ -117,9 +144,11 @@ class St:
 class Model:
     def __init__(self, mutation=None, members=2, commits=4, salts=6, limit=3,
                  h10=False, h10_closed=True, io_faults=0, crash=True, crash_in_window=True, crash_before_observe=True,
-                 reader_blocks=False):
+                 reader_blocks=False, bind=False):
         self.mut = mutation
         self.n = members
+        # The bind case: the last member starts unbound.
+        self.b = members - 1 if bind else None
         self.max_commits = commits
         self.max_salts = salts
         self.limit = limit
@@ -146,7 +175,37 @@ class Model:
         s.hist = [() for _ in range(self.n)]
         s.comm = [() for _ in range(self.n)]
         s.ung, s.io, s.failnext = False, self.io_faults, False
+        # (bind state of the last member, B's commit id or 0)
+        s.bind = (UNBOUND, 0) if self.b is not None else None
         return s
+
+    # -- bind (#575) ----------------------------------------------------
+    def member(self, s, m):
+        """Routed: takes writes and checkpoints."""
+        return m != self.b or s.bind[0] in (ACTIVE, STREAM_STORED, STREAMING, SKIPPED)
+
+    def streaming(self, s, m):
+        """Has a stream: reconciled, copied and gated."""
+        return m != self.b or s.bind[0] in (STREAM_STORED, STREAMING)
+
+    def window_members(self, s):
+        cid = s.window[0]
+        if self.b is not None and s.bind[1] == cid:
+            return (0, self.b)
+        return tuple(m for m in range(self.n) if self.member(s, m))
+
+    def start_stream(self, s, hdr):
+        """The stream starts at the cut's header, and the cut's entry for
+        the store is a bootstrap: every commit it holds at the cut."""
+        b = self.b
+        ls, lmx = hdr
+        fr = s.mem[b][1]
+        gen = s.slot[b][0]
+        s.slot[b] = [gen, ls, lmx, fr[lmx - 1] if lmx else 0, 0, 0, 0]
+        self.reset_seen(s, b, lmx)
+        open_cid = s.window[0] if s.window is not None else None
+        covered = tuple(c for c in s.comm[b] if c != open_cid)
+        s.hist[b] = tuple((0, i, c) for i, c in enumerate(covered, 1))
 
     # -- shared page ----------------------------------------------------
     def seen_frame(self, s, m):
@@ -229,7 +288,10 @@ class Model:
             s.failnext = False
             raise Io()
         recs = tuple((gen, f, fr[f - 1]) for f in range(frame + 1, lmx + 1))
-        s.hist[m] = s.hist[m] + recs
+        if not (m == self.b and s.bind[0] == STREAM_STORED and self.mut != "delta-after-crash"):
+            # A stream whose bootstrap is owed: the next cut's bootstrap
+            # entry supersedes the frames copied meanwhile.
+            s.hist[m] = s.hist[m] + recs
         s.slot[m] = [gen, salts, lmx, fr[lmx - 1], sk, ss, sf]
         self.raise_seen(s, m, ls, lmx)
 
@@ -249,7 +311,7 @@ class Model:
         return True
 
     def seal_if_copied(self, s, m, live, kind, wal):
-        if s.inval:
+        if s.inval or not self.streaming(s, m):
             return True
         try:
             if wal:
@@ -280,7 +342,7 @@ class Model:
         return True
 
     def post_commit(self, s, m, live):
-        if self.mut == "no-post-commit":
+        if self.mut == "no-post-commit" or not self.streaming(s, m):
             return
         if self.raise_seen(s, m, live[0], live[1]):
             return
@@ -303,6 +365,10 @@ class Model:
     def check_loss(self, s, m, why):
         """The live WAL's frames leave it now (a gated path)."""
         if s.inval:
+            return
+        if m == self.b and s.bind[0] != STREAMING:
+            # No stream, or one whose bootstrap is still owed: the
+            # bootstrap reads the database file.
             return
         fs, fr, bf, hs, hm = s.mem[m]
         frames = fr[:hm] if fs == hs else ()
@@ -351,7 +417,7 @@ class Model:
             s.seen[m] = [0, 0]
 
     # -- the producer's cut ----------------------------------------------
-    def cut(self, s):
+    def cut_headers(self, s):
         hdrs = [self.live(s, m) for m in range(self.n)]
         if s.window is not None and self.mut != "no-window":
             # The cut's read transaction does not see an open window: a
@@ -359,10 +425,36 @@ class Model:
             # empty if it restarted inside it.
             cid, todo, saved = s.window
             hdrs = [sv if sv[0] == lv[0] else (lv[0], 0) for sv, lv in zip(saved, hdrs)]
+        return hdrs
+
+    def cut(self, s):
+        hdrs = self.cut_headers(s)
         for m in range(self.n):
+            if m == self.b:
+                st, bcid = s.bind
+                if st == ACTIVE and self.mut == "cut-skips-new-member":
+                    s.bind = (SKIPPED, bcid)
+                    continue
+                if st in (ACTIVE, SKIPPED) or (st == STREAM_STORED and self.mut != "delta-after-crash"):
+                    # The previous envelope has no entry for the slot.
+                    self.start_stream(s, hdrs[m])
+                    s.bind = (STREAMING, bcid)
+                    continue
+                if st == STREAM_STORED:
+                    # The mutation: a delta entry from the stored stream.
+                    self.copy(s, m, hdrs[m])
+                    if not s.inval:
+                        s.bind = (STREAMING, bcid)
+                    continue
+                if st != STREAMING:
+                    continue
             self.copy(s, m, hdrs[m])
             if s.inval:
                 return
+        if self.b is not None and s.inval == NONE:
+            st, bcid = s.bind
+            if bcid and st != STREAMING and any(r[2] == bcid for r in s.hist[0]):
+                raise Viol(f"B a cut holds main's frame of bind commit {bcid} without the new store's entry")
 
     # -- successors -----------------------------------------------------
     def successors(self, k):
@@ -406,11 +498,24 @@ class Model:
             return out
         if s0.commits < self.max_commits:
             for m in range(self.n):
+                if not self.member(s0, m):
+                    continue
                 go(f"solo{m}", lambda s, m=m: self.ev_solo(s, m))
                 fs, fr, bf, hs, hm = s0.mem[m]
                 if self.reader_blocks and hm and bf == hm:
                     go(f"solo{m}-past-reader", lambda s, m=m: self.ev_solo(s, m, True))
-            go("multi-open", self.ev_multi_open)
+            if all(self.member(s0, m) for m in range(self.n)):
+                go("multi-open", self.ev_multi_open)
+        if self.b is not None:
+            st = s0.bind[0]
+            if st == UNBOUND and s0.commits < self.max_commits:
+                go("bind-prepare", self.ev_bind_prepare)
+            if st == PENDING and s0.commits < self.max_commits:
+                go("bind-commit", self.ev_bind_commit)
+            if st == B_PENDING:
+                go("bind-publish", self.ev_bind_publish)
+            if st in (ACTIVE, SKIPPED) and s0.prod and self.crash:
+                go("crash-after-stream-start", self.ev_crash_after_stream_start)
         for m in range(self.n):
             fs, fr, bf, hs, hm = s0.mem[m]
             if hm > bf:
@@ -431,7 +536,7 @@ class Model:
             if s0.commits < self.max_commits:
                 for m in range(self.n):
                     fs, fr, bf, hs, hm = s0.mem[m]
-                    if hm and bf == hm:
+                    if hm and bf == hm and self.member(s0, m):
                         go(f"solo{m}-write-fails", lambda s, m=m: self.ev_write_fails(s, m))
         if self.h10 and not s0.ung:
             go("h10-delete", self.ev_h10)
@@ -445,10 +550,11 @@ class Model:
         s.pending = (m,)
         return True
 
-    def ev_multi_open(self, s):
+    def ev_multi_open(self, s, todo=None):
         cid = s.commits + 1
         s.commits = cid
-        s.window = (cid, tuple(range(self.n)), tuple(self.live(s, m) for m in range(self.n)))
+        todo = tuple(range(self.n)) if todo is None else todo
+        s.window = (cid, todo, tuple(self.live(s, m) for m in range(self.n)))
         return True
 
     def ev_multi_write(self, s):
@@ -459,9 +565,38 @@ class Model:
         if rest:
             s.window = (cid, rest, saved)
         else:
+            s.pending = self.window_members(s)
             s.window = None
-            s.pending = tuple(range(self.n))
+            if self.b is not None and s.bind[1] == cid:
+                # B's page update publishes the membership change, unless
+                # the mutation publishes it in a later one.
+                late = self.mut == "pending-clear-late"
+                s.bind = (B_PENDING if late else ACTIVE, cid)
         return True
+
+    def ev_bind_prepare(self, s):
+        # The store file checked and TRUNCATEd, the pending key on main,
+        # the slot grown as pending.
+        s.bind = (PENDING, 0)
+        return True
+
+    def ev_bind_commit(self, s):
+        # B: one CWAL commit over main and the store.
+        self.ev_multi_open(s, (0, self.b))
+        s.bind = (PENDING, s.commits)
+        return True
+
+    def ev_bind_publish(self, s):
+        s.bind = (ACTIVE, s.bind[1])
+        return True
+
+    def ev_crash_after_stream_start(self, s):
+        # A cut stores the stream start, then every handle crashes before
+        # its envelope is durable: the cut's copies are lost.
+        self.start_stream(s, self.cut_headers(s)[self.b])
+        s.hist[self.b] = ()
+        s.bind = (STREAM_STORED, s.bind[1])
+        return self.ev_crash(s)
 
     def ev_observe(self, s):
         for m in s.pending:
@@ -539,8 +674,18 @@ class Model:
     def ev_reopen(self, s):
         self.rebuild(s)
         s.open, s.prod = True, False
+        if self.b is not None:
+            st, bcid = s.bind
+            if st == PENDING:
+                # B was dropped or never written: the bind is undone.
+                s.mem[self.b] = [0, (), 0, 0, 0]
+                s.bind = (UNBOUND, 0)
+            elif st == B_PENDING:
+                s.bind = (ACTIVE, bcid)
         # checkOpen: reconcile each member with its live WAL.
         for m in range(self.n):
+            if not self.streaming(s, m):
+                continue
             try:
                 self.reconcile(s, m, self.live(s, m), True)
             except Disc:
@@ -570,7 +715,7 @@ class Model:
                 raise Viol(f"G archive positions of member {m} do not increase: {pos}")
         if s.window is not None and s.inval == NONE:
             cid = s.window[0]
-            inh = [any(r[2] == cid for r in s.hist[m]) for m in range(self.n)]
+            inh = [any(r[2] == cid for r in s.hist[m]) for m in self.window_members(s)]
             if any(inh) and not all(inh):
                 raise Viol(f"S2 a cut holds part of multi-member commit {cid}: {inh}")
         if s.inval == DISC and not s.ung:
@@ -772,6 +917,12 @@ def cases(s2=False, quick=False):
         # and a resume clears it. No reachable state tells the two apart.
         # Reported, not required.
         out.append((m, kw, None if m == "seal-survives-append" else True))
+    # #575: two members, the second bound once; 3 commits (2 at the CI
+    # bounds, which still reach every bind mutation).
+    bb = dict(members=2, commits=2 if quick else 3, bind=True)
+    out.append(("bind", dict(bb), False))
+    for m in BIND_MUTATIONS:
+        out.append((f"bind {m}", dict(bb, mutation=m), True))
     return out
 
 

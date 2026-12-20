@@ -362,7 +362,10 @@ pub const fault = struct {
     /// record that the value was checked). The
     /// comparison with the database file (#416): "whole-page-only" (a page
     /// copied in part counts as not copied), "read-error-differs" (so does
-    /// one that cannot be read).
+    /// one that cannot be read). A WAL truncation left unsynced
+    /// (`truncateDurably`, #370): "recover-truncate-unsynced",
+    /// "fence-truncate-unsynced", "discard-truncate-unsynced" and
+    /// "rollback-truncate-unsynced".
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -1751,6 +1754,9 @@ fn truncateDurably(fd: c_int, path: [:0]const u8, size: i64, comptime tag: []con
     if (sys.ftruncate(fd, size) != 0) return error.Io;
     fault.event(tag ++ "-fsync");
     if (fault.shouldFail(tag ++ "-fsync")) return error.Io;
+    // Test mutation (#370 step 4): the truncation is left unsynced, so a
+    // power loss before the file's next sync brings the cut frames back.
+    if (hooks and fault.mutated(tag ++ "-truncate-unsynced")) return;
     if (syncDurably(fd) != 0) return error.Io;
     if (fault.powerLoss()) overlay.synced(path, false);
 }
