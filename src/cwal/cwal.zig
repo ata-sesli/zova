@@ -7467,7 +7467,7 @@ pub const Conn = struct {
         if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         conn.releaseRetained();
         var tries: u32 = 0;
-        while (true) : (tries += 1) {
+        refresh: while (true) : (tries += 1) {
             const page = conn.pageMembers();
             if (page.generation == conn.generation and !force and tries == 0) return;
             if (fault.mutated("no-generation-restart")) return;
@@ -7480,6 +7480,8 @@ pub const Conn = struct {
             var listing: Listing = .{};
             defer listing.deinit();
             try resolve(conn, &listing);
+            // Test point: the listing is made, nothing is attached yet.
+            test_delay.hit("refresh-resolved");
             const target = (page.present & listing.mask()) | 1;
             for (1..max_members) |s| {
                 const b = slotBit(s);
@@ -7490,7 +7492,12 @@ pub const Conn = struct {
             }
             for (1..max_members) |s| {
                 if (target & ~conn.present & slotBit(s) == 0) continue;
-                try conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?);
+                conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?) catch |err| {
+                    // The set's members changed since the listing: a
+                    // standby's apply may have removed the file (#594).
+                    if (tries < 8 and conn.pageMembers().generation != page.generation) continue :refresh;
+                    return err;
+                };
             }
             if (conn.pageMembers().generation == page.generation) {
                 conn.generation = page.generation;

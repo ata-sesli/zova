@@ -77,6 +77,8 @@ const Members = struct {
     /// Main is protected (P3): the set is replication-enabled and the
     /// handle keeps the source history (#360).
     replication: bool = false,
+    /// A standby's list: the apply record's `cut_generation` it is from.
+    cut_generation: u64 = 0,
 
     fn deinit(self: *Members) void {
         for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
@@ -319,6 +321,7 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
     var members: Members = .{};
     errdefer members.deinit();
     const record = replication_sidecar.readRecord(main_path) catch |err| return standbyError(err);
+    members.cut_generation = record.cut_generation;
     try members.add(main_path, "main", 0);
     var db: ?sqlite.Database = openImmutable(main_path) catch null;
     defer if (db) |*file| file.deinit();
@@ -332,6 +335,13 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
         try members.add(path, schema, @intCast(member.slot));
     }
     return members;
+}
+
+/// Whether the standby's apply record is of another membership than
+/// `cut_generation`, the one a member list was read at.
+fn standbyListMoved(main_path: [:0]const u8, cut_generation: u64) bool {
+    const record = replication_sidecar.readRecord(main_path) catch return false;
+    return record.cut_generation != cut_generation;
 }
 
 /// The schema name main's database file gives `slot`, or null.
@@ -718,6 +728,10 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+            // An apply changed the standby's members after this handle read
+            // its list, and may have removed a listed store's file since
+            // (#594): list them again.
+            if (is_standby and attempts < max_standby_open_attempts and standbyListMoved(path, members.cut_generation)) continue;
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
             if (err == error.ProtocolViolation and (options.read_only or !foreignPreparesDetail(path))) damagedPreparesDetail(path);
             return mapError(err);

@@ -1169,6 +1169,121 @@ test "a reader whose member list predates an applied bind opens alone with the b
     try testing.expectEqual(@as(c_int, 0), status);
 }
 
+/// The reader of the next two tests: once told to, it opens the standby
+/// and expects store `one` alone. With `refresh`, it opens first, says so
+/// (`<dir>/r.opened`) and reads at a second byte, so that it lists store
+/// `two` in a refresh of its members.
+fn unbindReader(main: [:0]const u8, dir: [:0]const u8, go: c_int, refresh: bool) !void {
+    var byte: [1]u8 = undefined;
+    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    var db = try Database.openWithOptions(main, .{ .read_only = true });
+    defer db.deinit();
+    if (refresh) {
+        if (try boundStores(&db) != 1) return error.StoreListed;
+        _ = setenv("CWAL_PAUSE", "refresh-resolved", 1);
+        cwal.reloadHooks();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        touch(try std.fmt.bufPrintSentinel(&buffer, "{s}/r.opened", .{dir}, 0));
+        if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    }
+    if (try boundStores(&db) != 1) return error.StoreListed;
+    var list = try db.listStores(std.heap.c_allocator);
+    defer list.deinit(std.heap.c_allocator);
+    if (list.items.len != 1) return error.StoreListed;
+}
+
+/// A reader paused at `pause` (`unbindReader`) while the applier applies
+/// an unbind, which removes the store's file (#594), then resumes. With
+/// `refresh`, the reader opened before the store's bind was applied.
+fn readerAcrossUnbind(pause: [:0]const u8, refresh: bool) !void {
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bind_bytes = try fixture.source.cut();
+    defer a.free(bind_bytes);
+    try fixture.source.unbind("two");
+    const unbind_bytes = try fixture.source.cut();
+    defer a.free(unbind_bytes);
+    if (!refresh) {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bind_bytes);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    const dir = try a.dupeSentinel(u8, fixture.dir, 0);
+    defer a.free(dir);
+    const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.{s}.reached", .{ fixture.dir, pause }, 0);
+    defer a.free(reached);
+    const go = try std.fmt.allocPrintSentinel(a, "{s}/r.{s}.go", .{ fixture.dir, pause }, 0);
+    defer a.free(go);
+    const opened = try std.fmt.allocPrintSentinel(a, "{s}/r.opened", .{fixture.dir}, 0);
+    defer a.free(opened);
+
+    var to_child: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
+    // No SQLite connection is open across the fork.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(to_child[1]);
+        if (!refresh) _ = setenv("CWAL_PAUSE", pause, 1);
+        _ = setenv("CWAL_PAUSE_DIR", dir, 1);
+        _ = setenv("CWAL_LABEL", "r", 1);
+        cwal.reloadHooks();
+        unbindReader(fixture.main, dir, to_child[0], refresh) catch |err| {
+            std.debug.print("reader: {s}\n", .{@errorName(err)});
+            std.c._exit(1);
+        };
+        std.c._exit(0);
+    }
+    _ = std.c.close(to_child[0]);
+    var child_done = false;
+    defer if (!child_done) {
+        _ = std.c.close(to_child[1]);
+        touch(go);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+
+    var handle = try replication.Standby.open(a, fixture.main);
+    var handle_open = true;
+    defer if (handle_open) handle.close();
+    if (refresh) {
+        try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "o", 1));
+        try waitForFile(opened);
+        try handle.receive(bind_bytes);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    try handle.receive(unbind_bytes);
+    // The reader lists store `two`, from the apply record (an open) or
+    // the map at the bind (a refresh at its next read).
+    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    try waitForFile(reached);
+    // The applier applies the unbind, which removes `two`'s file, and
+    // closes, the set's last handle.
+    try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    handle.close();
+    handle_open = false;
+    touch(go);
+    _ = std.c.close(to_child[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    child_done = true;
+    try testing.expectEqual(@as(c_int, 0), status);
+}
+
+test "a reader whose member list predates an applied unbind opens without the removed store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try readerAcrossUnbind("standby-members", false);
+}
+
+test "a reader that lists a store before an applied unbind removes its file reads without it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try readerAcrossUnbind("refresh-resolved", true);
+}
+
 /// A forked child of the next test: waits for `go`, sets `env` (name,
 /// value pairs) and opens the standby, applying what it received.
 fn standbyChild(main: [:0]const u8, go: c_int, env: []const [2][:0]const u8) noreturn {
@@ -4819,7 +4934,8 @@ fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
             if (outcome == .failed) return error.ChildFailed;
             // A commit killed after it restarted main's WAL is fenced by
             // the survivor's death check inside SQLite's lock call, which
-            // SQLite sees as busy: the next begin recovers the fence.
+            // SQLite sees as busy: the next begin recovers the fence
+            // (#598, an immediate Busy the busy timeout does not cover).
             w.exec("insert into t values (999, 'survivor')") catch |err| {
                 if (err != error.Busy) {
                     std.debug.print("unbind survivor, kill at event {d}: write {s}\n", .{ at, @errorName(err) });
