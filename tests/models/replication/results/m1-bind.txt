@@ -1,0 +1,8 @@
+M1 bind                               states=  2059881   139.1s ok
+M1 bind cut-skips-new-member          states=       64     0.0s caught: B a cut holds main's frame of bind commit 1 without the new store's entry
+    trace: bind-prepare -> bind-commit -> multi-write0 -> multi-write1 -> cut
+M1 bind pending-clear-late            states=       64     0.0s caught: B a cut holds main's frame of bind commit 1 without the new store's entry
+    trace: bind-prepare -> bind-commit -> multi-write0 -> multi-write1 -> cut
+M1 bind delta-after-crash             states=     2016     0.3s caught: S3 archive of member 1 (2,) is not a prefix of its commits (1, 2)
+    trace: bind-prepare -> bind-commit -> multi-write0 -> multi-write1 -> observe -> crash-after-stream-start -> reopen -> solo1 -> observe -> restart1
+exit=0

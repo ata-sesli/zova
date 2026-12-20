@@ -787,6 +787,336 @@ test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep mi
     try std.testing.expectEqual(@as(usize, 0), sweep.reused);
 }
 
+// #370 step 4 (group A) and step 6 (group B): a WAL truncation that undoes
+// a commit T (k 2), with a power loss or a kill at each event of the
+// process that truncates, and ENOSPC or EIO at the truncation and at its
+// sync. The paths to the truncation (`truncateDurably`):
+// - recover: a crash image whose cross-file T reached main alone; the
+//   lone open rolls T back (`recover`).
+// - fence: a holder keeps the set open, and T dies at its first frame on
+//   m1, published on main; the next writer's death check fences T and
+//   rolls main back (`recoverFence`, `rollBackMember`).
+// - discard: as fence, but T writes main alone and dies once its commit
+//   frame is synced, unpublished; the death check discards its frames.
+// - rollback: T's second WAL sync fails, and its writer discards T's
+//   frames on both members (`failedCommit`).
+// The set has a third member, s2, that T does not write. The process that
+// truncates then commits k 3 on m1 and m2, having read main (a declared
+// transaction, whose reservation of main runs the death check), then k 4
+// on m1 and m2, and closes. That commit's marker on m1 is newer than T's, and it does not
+// sync main's WAL: if main's truncation was not durable, T's frames come
+// back, and recovery would keep T on main (m1 has a newer marker) beside
+// k 3. (A commit to one member takes no marker number, and one that writes
+// main syncs its WAL, which makes the truncation durable.) After the
+// crash, and the holder's death, a lone open must find T on every member
+// it wrote or on none, k 3 on both of its members or on neither, and never
+// T beside k 3.
+
+const Undo = enum { recover, fence, discard, rollback };
+
+const UndoSweep = struct {
+    runs: usize = 0,
+    killed: usize = 0,
+    /// Runs whose injected failure was hit.
+    failed: usize = 0,
+    /// Runs after which T was on some of its members only, or beside k 3.
+    broken: usize = 0,
+    finished: bool = false,
+};
+
+/// The truncating process's exit codes; +1 when an injected
+/// `CWAL_FAIL_ALSO` failure was hit.
+const undo_open_failed = 20;
+const undo_t_committed = 30;
+const undo_write_failed = 40;
+
+/// Seeds per crash point of the power-loss sweep.
+const undo_seeds = 2;
+
+var undo_ready_fd: c_int = -1;
+
+/// Runs `body` in a forked child with `env` set and the hooks reloaded.
+fn undoFork(env: []const [2][:0]const u8, comptime body: fn ([]const []const u8, Undo) u8, paths: []const []const u8, path: Undo) !c_int {
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        for (env) |e| _ = setenv(e[0], e[1], 1);
+        cwal.reloadHooks();
+        const code = body(paths, path);
+        cwal.flushPending();
+        std.c._exit(code);
+    }
+    return pid;
+}
+
+fn undoWait(pid: c_int) c_int {
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    return status;
+}
+
+fn undoKill(pid: c_int) void {
+    _ = std.c.kill(pid, std.c.SIG.KILL);
+    _ = undoWait(pid);
+}
+
+/// Keeps the set open, as a reader, until killed.
+fn undoHolder(paths: []const []const u8, _: Undo) u8 {
+    _ = cwal.Conn.open(paths, reader) catch return 2;
+    _ = std.c.write(undo_ready_fd, "r", 1);
+    while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+}
+
+/// T, killed at its `CWAL_KILL` point: across both members for `fence`,
+/// on main alone for `discard`.
+fn undoDying(paths: []const []const u8, path: Undo) u8 {
+    const conn = cwal.Conn.open(paths, writer) catch return 2;
+    if (path == .fence) {
+        crossCommit(conn, 2) catch return 3;
+    } else {
+        conn.exec("insert into main.t values (2, 'x')") catch return 3;
+    }
+    return 4;
+}
+
+/// The process that truncates (see above).
+fn undoWriter(paths: []const []const u8, path: Undo) u8 {
+    const code = undoWrite(paths, path);
+    const base: u64 = @intFromBool(path == .rollback);
+    return code + @intFromBool(cwal.fault.failureCount() > base);
+}
+
+fn undoWrite(paths: []const []const u8, path: Undo) u8 {
+    const conn = cwal.Conn.open(paths, writer) catch return undo_open_failed;
+    defer conn.close();
+    if (path == .rollback) {
+        if (crossCommit(conn, 2)) |_| return undo_t_committed else |_| {}
+    }
+    conn.beginDeclared(0b001, 0b110) catch return undo_write_failed;
+    conn.exec("insert into m1.t select 3, count(*) from main.t") catch {
+        conn.rollbackOpen();
+        return undo_write_failed;
+    };
+    conn.exec("insert into m2.t values (3, 'x')") catch {
+        conn.rollbackOpen();
+        return undo_write_failed;
+    };
+    conn.commit() catch return undo_write_failed;
+    // k 4, on m1 and m2 again: a second window, before close's checkpoint
+    // syncs main's WAL, in which a later commit is durable and main's
+    // truncation may not be.
+    conn.exec("begin") catch return undo_write_failed;
+    conn.exec("insert into m1.t values (4, 'x')") catch {
+        conn.rollbackOpen();
+        return undo_write_failed;
+    };
+    conn.exec("insert into m2.t values (4, 'x')") catch {
+        conn.rollbackOpen();
+        return undo_write_failed;
+    };
+    conn.commit() catch return undo_write_failed;
+    return 0;
+}
+
+/// A member's database file and WAL, copied as they are now.
+fn copyMember(source: []const u8, dest: []const u8) !void {
+    var buf: [2][300]u8 = undefined;
+    try copyFile(source, dest);
+    try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{source}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{dest}));
+}
+
+/// The set (main, s1, s2) before T is undone, with k 1 on main and m1.
+/// Returns the holder's pid for `fence` and `discard`.
+fn undoSetup(path: Undo, tmp: *std.testing.TmpDir, paths: *Paths) !?c_int {
+    const names = [_][]const u8{ "main.db", "s1.db", "s2.db" };
+    var members: [names.len][:0]const u8 = undefined;
+    for (&members, names) |*m, name| m.* = try paths.add(&tmp.sub_path, name);
+    if (path == .recover) {
+        // As "recovery rolls back a cross-file commit that reached only
+        // one member": main after T, s1 and s2 before it.
+        var src: Paths = .{};
+        for (names) |name| {
+            var buf: [32]u8 = undefined;
+            try createMember(try src.add(&tmp.sub_path, try std.fmt.bufPrint(&buf, "src-{s}", .{name})));
+        }
+        const conn = try cwal.Conn.open(src.slice(), writer);
+        defer conn.close();
+        try crossCommit(conn, 1);
+        try copyMember(src.list[1], members[1]);
+        try copyMember(src.list[2], members[2]);
+        try crossCommit(conn, 2);
+        try copyMember(src.list[0], members[0]);
+        return null;
+    }
+    for (members) |m| try createMember(m);
+    {
+        const conn = try cwal.Conn.open(paths.slice(), writer);
+        defer conn.close();
+        try crossCommit(conn, 1);
+    }
+    if (path == .rollback) return null;
+    var ready: [2]c_int = undefined;
+    if (std.c.pipe(&ready) != 0) return error.Unexpected;
+    defer for (ready) |fd| {
+        _ = std.c.close(fd);
+    };
+    undo_ready_fd = ready[1];
+    const holder = try undoFork(&.{}, undoHolder, paths.slice(), path);
+    errdefer undoKill(holder);
+    var byte: [1]u8 = undefined;
+    if (std.c.read(ready[0], &byte, 1) != 1) return error.HolderFailed;
+    const point: [:0]const u8 = if (path == .fence) "write-m1" else "sync-m0";
+    const status = undoWait(try undoFork(&.{.{ "CWAL_KILL", point }}, undoDying, paths.slice(), path));
+    if (status & 0x7f == 0) {
+        std.debug.print("#370 undo {s}: T exited with status {d} instead of dying at {s}\n", .{ @tagName(path), status, point });
+        return error.TestUnexpectedResult;
+    }
+    return holder;
+}
+
+const UndoFault = union(enum) {
+    crash: struct { at: u64, seed: u64, power_loss: bool },
+    fail: struct { tag: [:0]const u8, full: bool },
+};
+
+/// One run of `path` with fault `f`. Returns whether the truncating
+/// process was killed.
+fn undoRun(path: Undo, f: UndoFault, sweep: *UndoSweep) !bool {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    var holder = try undoSetup(path, &tmp, &paths);
+    defer if (holder) |pid| undoKill(pid);
+
+    var env: [8][2][:0]const u8 = undefined;
+    var n: usize = 0;
+    var at_buf: [24]u8 = undefined;
+    var seed_buf: [24]u8 = undefined;
+    var mutate_buf: [256]u8 = undefined;
+    env[n] = .{ "CWAL_MUTATE", try std.fmt.bufPrintSentinel(&mutate_buf, "{s}", .{cwal.fault.mutate}, 0) };
+    n += 1;
+    if (path == .rollback) {
+        env[n] = .{ "CWAL_FAIL_TAG", "sync-wal" };
+        env[n + 1] = .{ "CWAL_FAIL_AT", "2" };
+        n += 2;
+    }
+    switch (f) {
+        .crash => |crash| {
+            env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{crash.at}, 0) };
+            env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{crash.seed}, 0) };
+            env[n + 2] = .{ "CWAL_POWERLOSS", if (crash.power_loss) "1" else "0" };
+            n += 3;
+        },
+        .fail => |fail| {
+            env[n] = .{ "CWAL_FAIL_ALSO", fail.tag };
+            env[n + 1] = .{ "CWAL_FAIL_KIND", if (fail.full) "full" else "io" };
+            n += 2;
+        },
+    }
+    const status = undoWait(try undoFork(env[0..n], undoWriter, paths.slice(), path));
+    if (holder) |pid| undoKill(pid);
+    holder = null;
+    const killed = status & 0x7f != 0;
+    const code: u8 = if (killed) 0 else @intCast((status >> 8) & 0xff);
+    const failed = code & 1 != 0;
+    const step = code & ~@as(u8, 1);
+    const allowed = step == 0 or (f == .fail and failed and (step == undo_open_failed or step == undo_write_failed));
+    if (!killed and !allowed) {
+        std.debug.print("#370 undo {s}: the truncating process exited with status {d} ({any})\n", .{ @tagName(path), status, f });
+        return error.TestUnexpectedResult;
+    }
+    sweep.runs += 1;
+    if (killed) sweep.killed += 1;
+    if (failed) sweep.failed += 1;
+    try undoCheck(path, paths.slice(), sweep);
+    return killed;
+}
+
+fn undoCheck(path: Undo, paths: []const []const u8, sweep: *UndoSweep) !void {
+    const conn = try cwal.Conn.open(paths, writer);
+    defer conn.close();
+    try std.testing.expect(try integrityOk(conn));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from main.t where k = 1"));
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t where k = 1"));
+    const t_main = try count(conn, "select count(*) from main.t where k = 2");
+    const t_m1 = try count(conn, "select count(*) from m1.t where k = 2");
+    const after = try count(conn, "select count(*) from m1.t where k = 3");
+    try std.testing.expectEqual(after, try count(conn, "select count(*) from m2.t where k = 3"));
+    const k4 = try count(conn, "select count(*) from m1.t where k = 4");
+    try std.testing.expectEqual(k4, try count(conn, "select count(*) from m2.t where k = 4"));
+    try std.testing.expect(k4 == 0 or after == 1);
+    // k 3 and k 4 were committed after T was undone, and k 3 read main
+    // without it.
+    if ((path != .discard and t_main != t_m1) or (after != 0 and t_main + t_m1 != 0)) {
+        sweep.broken += 1;
+        return;
+    }
+    if (after != 0) try std.testing.expectEqual(@as(i64, 1), try count(conn, "select v from m1.t where k = 3"));
+    try crossCommit(conn, 5);
+    try std.testing.expectEqual(@as(i64, 1), try count(conn, "select count(*) from m1.t where k = 5"));
+}
+
+/// A crash at each event of the truncating process (`undo_seeds` seeds
+/// each with `power_loss`), once per power-loss round when unmutated.
+fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
+    registerOnce();
+    var sweep: UndoSweep = .{};
+    var rounds: cwal.PowerLossRounds = .init(power_loss, cwal.fault.mutate);
+    const seeds: u64 = if (power_loss) undo_seeds else 1;
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        while (at < 2000) : (at += 1) {
+            var crashed = false;
+            for (0..seeds) |s| {
+                if (try undoRun(path, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
+            }
+            if (!crashed) break;
+        } else return error.SweepTooLong;
+        sweep.finished = true;
+    }
+    return sweep;
+}
+
+/// ENOSPC and EIO at the truncation and at its sync, each once.
+fn undoFailures(comptime path: Undo) !UndoSweep {
+    registerOnce();
+    var sweep: UndoSweep = .{};
+    inline for (.{ "-truncate", "-fsync" }) |step| {
+        for ([_]bool{ false, true }) |full| {
+            _ = try undoRun(path, .{ .fail = .{ .tag = @tagName(path) ++ step, .full = full } }, &sweep);
+        }
+    }
+    return sweep;
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a WAL truncation that undoes a commit leaves it on every member or none, never beside a later commit" {
+    if (!cwal.hooks) return;
+    inline for (.{ Undo.recover, .fence, .discard, .rollback }) |path| {
+        for ([_]bool{ false, true }) |power_loss| {
+            const sweep = try undoSweep(path, power_loss);
+            std.debug.print("#370 undo {s}, {s}: {d} runs, {d} killed, {d} broken\n", .{ @tagName(path), if (power_loss) "power loss" else "kill", sweep.runs, sweep.killed, sweep.broken });
+            try std.testing.expect(sweep.finished and sweep.killed > 0);
+            try std.testing.expectEqual(@as(usize, 0), sweep.broken);
+        }
+        const failures = try undoFailures(path);
+        std.debug.print("#370 undo {s}: {d} failed operations (ENOSPC and EIO), {d} broken\n", .{ @tagName(path), failures.failed, failures.broken });
+        try std.testing.expectEqual(@as(usize, 4), failures.failed);
+        try std.testing.expectEqual(@as(usize, 0), failures.broken);
+    }
+}
+
+test "#370 mutations <path>-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    inline for (.{ Undo.recover, .fence, .discard, .rollback }) |path| {
+        cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced";
+        const sweep = try undoSweep(path, true);
+        std.debug.print("#370 undo {s}, mutation {s}: {d} runs, {d} broken\n", .{ @tagName(path), cwal.fault.mutate, sweep.runs, sweep.broken });
+        try std.testing.expect(sweep.broken > 0);
+    }
+}
+
 test "a member open in one set is refused to another set" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});
