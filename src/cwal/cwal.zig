@@ -9717,9 +9717,12 @@ pub const Conn = struct {
             }
             fault.event("prep-sidecar-fsync");
             if (fault.shouldFail("prep-sidecar-fsync")) return error.Io;
-            if (hooks and !raw_file.Cell("prep").syncing(fd)) return error.Io;
-            if (syncDurably(fd) != 0) return error.Io;
-            if (hooks) raw_file.Cell("prep").synced(fd);
+            // Test mutation: the sidecar is renamed into place unsynced.
+            if (!(hooks and fault.mutated("prep-sidecar-unsynced"))) {
+                if (hooks and !raw_file.Cell("prep").syncing(fd)) return error.Io;
+                if (syncDurably(fd) != 0) return error.Io;
+                if (hooks) raw_file.Cell("prep").synced(fd);
+            }
         }
         test_delay.hit("prep-before-rename");
         named.* = true;
