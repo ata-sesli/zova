@@ -686,14 +686,24 @@ pub const Source = struct {
 
     /// The history was enabled but never started: not invalidated, no
     /// envelope yet, and no member has a stream. Only then may an open
-    /// start the streams (finishing an interrupted enable); an absent
-    /// member never starts in the middle of a history.
+    /// start the streams (finishing an interrupted enable). In the middle
+    /// of a history only a cut starts one, for a store bound since the
+    /// last cut (#575, `extendable`).
     pub fn unstarted(src: *Source) Error!bool {
         _ = try src.lock(true);
         defer src.unlock();
         if (src.state.invalidation != null or src.state.durable_k != 0 or src.state.first_k != 1) return false;
         for (src.state.members) |m| if (m.status != .absent) return false;
         return true;
+    }
+
+    /// Whether a cut may start the stream of a store bound since the last
+    /// cut (#575): the history is not invalidated and some member streams.
+    /// Locked.
+    pub fn extendable(src: *const Source) bool {
+        if (src.state.invalidation != null) return false;
+        for (src.state.members) |m| if (m.status != .absent) return true;
+        return false;
     }
 
     /// Where slot s's stream starts: its live WAL position.

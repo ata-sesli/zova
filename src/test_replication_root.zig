@@ -54,6 +54,10 @@ test "replication_export_tests suite" {
     _ = @import("replication_export_tests.zig");
 }
 
+test "replication_bind_tests suite" {
+    _ = @import("replication_bind_tests.zig");
+}
+
 test "replication_export_prepared_tests suite" {
     _ = @import("replication_export_prepared_tests.zig");
 }
