@@ -60,6 +60,21 @@ fn exists(path: [:0]const u8) bool {
     return std.c.access(path.ptr, std.c.F_OK) == 0;
 }
 
+/// No file in `dir` whose name starts with `prefix` (a departed store's
+/// `<slot>-<incarnation>.zova`): not the store, its SQLite companions or
+/// its CWAL locks.
+pub fn expectNoMemberFiles(dir: [:0]const u8, prefix: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var handle = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer handle.close(io);
+    var it = handle.iterate();
+    while (try it.next(io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+        std.debug.print("{s}: {s} is left\n", .{ dir, entry.name });
+        return error.DepartedFileKept;
+    }
+}
+
 /// The source's archive of slot `slot`.
 fn archivePath(buffer: []u8, main: []const u8, slot: usize) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buffer, "{s}-repl/archive-{d}", .{ main, slot }, 0);
@@ -167,6 +182,8 @@ test "unbind on an enabled set: the file is plain, a bind into the slot waits fo
             try testing.expect(try listed(&reader, "vec"));
         }
         try testing.expect(slotFile(try standbyMemberFiles(&names_buffer, set.standby), 2) == null);
+        var members_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try expectNoMemberFiles(try std.fmt.bufPrintSentinel(&members_buffer, "{s}-standby/members", .{set.standby}, 0), departed);
 
         // Now the slot takes a new store, with a stream of its own.
         try bindWithVector(&db, "img2", img2);
@@ -191,7 +208,7 @@ test "unbind on an enabled set: the file is plain, a bind into the slot waits fo
     const view = try (try promoted.storeView(.vector, "img2")).vectors();
     try testing.expect(try view.hasVector("img2", "r0"));
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expect(!exists(try std.fmt.bufPrintSentinel(&path_buffer, "{s}" ++ standby_module.promoted_dir_suffix ++ "/" ++ standby_module.members_name ++ "/{s}", .{ set.standby, departed }, 0)));
+    try expectNoMemberFiles(try std.fmt.bufPrintSentinel(&path_buffer, "{s}" ++ standby_module.promoted_dir_suffix ++ "/" ++ standby_module.members_name, .{set.standby}, 0), departed);
     try export_tests.expectStoreUnder(&promoted, set.standby);
 }
 

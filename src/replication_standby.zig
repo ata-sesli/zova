@@ -1138,9 +1138,15 @@ fn removeDeparted(main_path: []const u8, before: *const sidecar_module.Cut, afte
     sidecar_module.cellSyncDir("member", dir) catch {};
 }
 
-/// A member file and its SQLite companions. Best effort.
+/// A member file's companions besides SQLite's: CWAL's ownership lock and
+/// its gate (`cwal.Conn.acquireMember`).
+const member_lock_suffixes = [_][]const u8{ "-cwal-own", "-cwal-mgate" };
+
+/// A member file, its SQLite companions and then its CWAL locks. Best
+/// effort. The path is never used again (a new incarnation is a new
+/// name), so a handle that still holds a removed lock excludes nobody.
 fn removeMemberFiles(path: [:0]const u8) void {
-    for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
+    for ([_][]const u8{ "-wal", "-shm", "" } ++ member_lock_suffixes) |suffix| {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch continue;
         if (sys.access(name.ptr, sys.F_OK) == 0) sidecar_module.cellUnlink("member", name) catch {};
@@ -1174,10 +1180,12 @@ fn removeUnmapped(main_path: []const u8, map: *const map_module.Writer) void {
     if (removed) sidecar_module.cellSyncDir("member", dir) catch {};
 }
 
-/// `<slot>-<incarnation>.zova`, optionally with `-wal` or `-shm`.
+/// `<slot>-<incarnation>.zova`, optionally with `-wal`, `-shm` or a CWAL
+/// lock's suffix. A reader that attaches a store while its file is being
+/// removed creates the locks again; the next open removes them.
 fn parseMemberName(name: []const u8) ?struct { slot: u32, incarnation: u64 } {
     var base = name;
-    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+    for ([_][]const u8{ "-wal", "-shm" } ++ member_lock_suffixes) |suffix| {
         if (std.mem.endsWith(u8, base, suffix)) base = base[0 .. base.len - suffix.len];
     }
     if (!std.mem.endsWith(u8, base, ".zova")) return null;

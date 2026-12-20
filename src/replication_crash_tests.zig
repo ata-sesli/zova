@@ -1272,6 +1272,12 @@ fn readerAcrossUnbind(pause: [:0]const u8, refresh: bool) !void {
     _ = std.c.waitpid(pid, &status, 0);
     child_done = true;
     try testing.expectEqual(@as(c_int, 0), status);
+    // Nothing of `two` is left once an applier opened: a reader's attach
+    // after the removal created its CWAL locks again.
+    var again = try replication.Standby.open(a, fixture.main);
+    again.close();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try unbind_fx.expectNoMemberFiles(try std.fmt.bufPrintSentinel(&dir_buffer, "{s}-standby/members", .{fixture.main}, 0), "2-");
 }
 
 test "a reader whose member list predates an applied unbind opens without the removed store" {
@@ -4878,15 +4884,9 @@ fn expectUnbindOnStandby(main: [:0]const u8, departed: []const u8) !void {
 }
 
 fn expectNoDepartedFile(main: [:0]const u8, departed: []const u8) !void {
-    var names: [1024]u8 = undefined;
-    const files = try unbind_fx.standbyMemberFiles(&names, main);
-    var it = std.mem.tokenizeScalar(u8, files, ' ');
-    while (it.next()) |name| if (std.mem.eql(u8, name, departed)) return error.DepartedFileKept;
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
-        const path = try std.fmt.bufPrintSentinel(&buffer, "{s}-standby/members/{s}{s}", .{ main, departed, suffix }, 0);
-        if (std.c.access(path.ptr, std.c.F_OK) == 0) return error.DepartedFileKept;
-    }
+    const dir = try std.fmt.bufPrintSentinel(&buffer, "{s}-standby/members", .{main}, 0);
+    try unbind_fx.expectNoMemberFiles(dir, departed);
 }
 
 test "#594 unbind on an enabled set: a kill or power loss at each step of the unbind, the stream's end and the bind after it, and ENOSPC or EIO at each write, keep every returned step; the standby follows" {
@@ -5091,8 +5091,8 @@ const UnbindStandbyScenario = struct {
             const view = try (try db.storeView(.vector, "img2")).vectors();
             try testing.expect(try view.hasVector("img2", "r0"));
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ standby.promoted_dir_suffix ++ "/" ++ standby.members_name ++ "/{s}", .{ main, s.departed }, 0);
-            if (std.c.access(path.ptr, std.c.F_OK) == 0) return error.DepartedFileKept;
+            const dir = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ standby.promoted_dir_suffix ++ "/" ++ standby.members_name, .{main}, 0);
+            try unbind_fx.expectNoMemberFiles(dir, s.departed);
             return !was_standby;
         }
         try expectUnbindOnStandby(main, s.departed);
