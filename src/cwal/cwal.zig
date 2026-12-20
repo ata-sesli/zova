@@ -1880,7 +1880,8 @@ fn memberWalPath(buf: []u8, path: []const u8) Error![:0]u8 {
 /// Switch the protection of member `slot`'s database file open on `conn`,
 /// after `protect.protect` or `protect.unprotect` changed it on disk. The
 /// caller holds the set alone (`Conn.holdAlone`), so no other file of the
-/// set is open in this or another process.
+/// set is open in this or another process; or `slot` is the candidate of a
+/// bind that never activated (#575), which no handle reads or writes.
 pub fn setFileProtection(conn: *Conn, slot: usize, on: bool) void {
     const f = conn.member_db[slot] orelse return;
     if (on) addProtected(f) else removeProtected(f);
@@ -4805,7 +4806,9 @@ pub const Conn = struct {
         defer r.unlock();
         var starts: [max_members]?repl_source.Source.Start = @splat(null);
         for (0..max_members) |m| {
-            if (!conn.has(m) or r.member(m).status != .absent) continue;
+            // A bind's candidate starts at the first cut after its
+            // activation (#575).
+            if (!conn.replicates(m) or r.member(m).status != .absent) continue;
             const page_size = try conn.pageSize(m);
             const live = conn.replLive(m) orelse repl_source.Live{ .salts = @splat(0), .mx = 0, .page_size = page_size };
             starts[m] = .{ .live = live, .page_size = page_size };
@@ -4966,6 +4969,9 @@ pub const Conn = struct {
         errdefer conn.rollbackOpen();
         test_delay.hit("cut-snapped");
         if (late) conn.announceCut(k);
+        var starts: [max_members]?repl_source.Source.Start = @splat(null);
+        var starting = false;
+        const extendable = r.extendable();
         for (0..max_members) |m| {
             if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
             const h = &conn.cut[m];
@@ -4976,7 +4982,24 @@ pub const Conn = struct {
                 .wal = conn.replWal(m) orelse return error.Io,
                 .db = conn.replDb(m) orelse return error.Io,
             };
+            // A store bound since the history began (#575): its stream
+            // starts here, at this cut's header, so the cut's entry is a
+            // bootstrap of every page at the cut, the bind's commit
+            // included (no envelope has the slot yet).
+            // The page size is the file's: a WAL with no frame has none
+            // in its header.
+            if (extendable and r.state.members[m].status == .absent and !fault.mutated("cut-skips-new-member")) {
+                starts[m] = .{ .live = members[m].?.live, .page_size = try conn.pageSize(m) };
+                starting = true;
+            }
         }
+        if (starting) {
+            r.startMembers(&starts) catch return error.Io;
+            repl_state.crashPoint("repl-cut-started");
+        }
+        if (fault.mutated("cut-skips-new-member")) for (0..max_members) |m| {
+            if (members[m] != null and r.state.members[m].status == .absent) members[m] = null;
+        };
         var records: CutRecords = .{};
         defer records.deinit();
         try conn.cutRecords(r, &records);
@@ -5240,6 +5263,14 @@ pub const Conn = struct {
         if (fault.mutated("export-pin-kept")) return;
         @atomicStore(u64, &r.shared.export_pins[pin.slot], 0, .seq_cst);
         _ = sys.close(pin.fd);
+    }
+
+    /// Whether a bootstrap export is copying (#575: a bind waits for it).
+    pub fn replExportRunning(conn: *Conn) ReplError!bool {
+        const r = conn.repl orelse return false;
+        _ = try r.lock(true);
+        defer r.unlock();
+        return conn.exportPinned(r);
     }
 
     /// Under the history lock: whether a live export holds a pin. A slot

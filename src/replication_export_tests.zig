@@ -413,7 +413,8 @@ test "export: a history invalidated during the copy fails the export, and no boo
 }
 
 /// During the copy: a re-mint, a bind and an unbind on another handle are
-/// refused, so the history and the members stay those of the export's cut.
+/// refused (the bind with `Busy`, #575: it may come after the export), so
+/// the history and the members stay those of the export's cut.
 fn changeHistoryOrMembers() anyerror!void {
     var other = try open(hook_main);
     defer other.deinit();
@@ -421,7 +422,8 @@ fn changeHistoryOrMembers() anyerror!void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buffer, "{s}-two.zova", .{hook_main}, 0);
     try zova.createVectorStore(path);
-    try testing.expectError(error.Misuse, other.bindNamedStore(.vector, "two", path));
+    try testing.expectError(error.Busy, other.bindNamedStore(.vector, "two", path));
+    try testing.expect(!try cwal_set.isProtected(path));
     try testing.expectError(error.Misuse, other.unbindNamedStore(.vector, "vec"));
     try write(&other, 70);
 }
