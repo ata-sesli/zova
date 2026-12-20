@@ -3158,7 +3158,15 @@ test "A2 mutations: an unsynced archive, cut, apply record or received envelope 
 
 /// A creation's own files, its node state and its apply record.
 const creation_tags = cellTags("standby") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("record");
-/// The same, and the creation's named steps: each member and main copied,
+
+/// A promotion's operations from the fence on: the fence, the prepare
+/// files, node states `promoting` and `promoted`, and the rename that ends
+/// the standby.
+const promote_fence_fail_tags = cellTags("fence") ++ "," ++ cellTags("prep") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("promote");
+/// The same, and the named steps between them.
+const promote_fence_loss_tags = promote_fence_fail_tags ++ ",promote-fence,promote-prepares,node-state-written,node-state-renamed,promote-state,promote-retire,promote-promoted";
+
+/// `creation_tags`, and the creation's named steps: each member and main copied,
 /// the sidecar created.
 const creation_loss_tags = creation_tags ++ ",create-member,create-main,sidecar-record_created";
 
@@ -3169,13 +3177,6 @@ const map_points = "map-written,map-synced,map-rewritten,map-renamed";
 const member_points = "standby-member-page";
 const record_points = "sidecar-record_written,sidecar-record_synced,standby-after_bootstrap,standby-before_commit,standby-after_commit";
 const store_points = "sidecar-segment_created,sidecar-segment_dir_synced,sidecar-envelope_written,sidecar-envelope_synced,sidecar-segment_deleted";
-
-/// A promotion's operations from the fence on: the fence, the prepare
-/// files, node states `promoting` and `promoted`, and the rename that ends
-/// the standby.
-const promote_fence_fail_tags = cellTags("fence") ++ "," ++ cellTags("prep") ++ "," ++ cellTags("raw") ++ "," ++ cellTags("promote");
-/// The same, and the named steps between them.
-const promote_fence_loss_tags = promote_fence_fail_tags ++ ",promote-fence,promote-prepares,node-state-written,node-state-renamed,promote-state,promote-retire,promote-promoted";
 
 test "S1 standby creation: power loss, ENOSPC or EIO at each operation of a creation, node state included, recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
