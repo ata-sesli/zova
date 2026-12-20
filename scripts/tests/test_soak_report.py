@@ -126,7 +126,7 @@ class AnalyseTests(unittest.TestCase):
         self.assertIn("check_pass: 1. check_fail: 1.", self.manifest)
         self.assertIn("| 3000 | b | reader stepped back at k=41 |", self.manifest)
         self.assertIn("| kill | 1 |", self.manifest)
-        self.assertIn("The T8 ratio", self.manifest)
+        self.assertIn("is #301's criterion, not part of S4", self.manifest)
         self.assertIn(f"| a:main | {4096 + 100 * END} |", self.manifest)
         self.assertIn("| config | a |", self.manifest)
         self.assertIn("No pass rule for growth is applied here", self.manifest)

@@ -37,9 +37,9 @@ and the level, for the maintainer to read. Metrics are read three ways:
              across kills: reported as the completions in the final third,
              which must keep rising, not level off.
 
-#301's other bound, peak WAL at most 1.25 times plain WAL's (T8), needs a
-plain-WAL baseline that S4 does not run. The report gives the peak WAL of
-each member and says the ratio was not evaluated.
+The T8 bound, peak WAL at most 1.25 times plain WAL's, is #301's criterion,
+not part of S4's, and S4 runs no plain-WAL baseline. The report gives the
+peak WAL of each member and says the ratio is not evaluated.
 
 The exit status is 0 when the report was written, also when the run has a
 check_fail event (the harness fails its job for those), and 2 when the input
@@ -295,7 +295,8 @@ def manifest(run, rows, events, end):
     wal = [r for r in rows if r["metric"] == "wal_bytes"]
     if wal:
         lines += ["## Peak WAL per member", "",
-                  "The T8 ratio (peak WAL at most 1.25 times plain WAL's, #301) is not evaluated: S4 runs no plain-WAL baseline.", ""]
+                  "The T8 ratio (peak WAL at most 1.25 times plain WAL's) is #301's criterion, not part of S4: "
+                  "it is not evaluated, and S4 runs no plain-WAL baseline.", ""]
         lines += md_table(["Member", "Peak wal_bytes"], [[r["subject"], fmt(r["peak"])] for r in wal])
         lines.append("")
 
