@@ -198,7 +198,7 @@ pub const Job = struct {
                 defer db.deinit();
                 const conn = db.cwal_conn.?;
                 conn.autocheckpoint = 1;
-                for (1..source_rounds + 1) |n| {
+                for (1..auto_truncate_rounds + 1) |n| {
                     for (1..auto_truncate_txns + 1) |w| try history_fx.a3Txn(&db, w, n);
                     job.note('T', conn.stats.auto_truncates - conn.stats.auto_truncate_busy);
                     job.note('C', try history_fx.cut(&db));
@@ -411,9 +411,18 @@ pub const Job = struct {
     }
 };
 
+/// Stop on a job built from undefined memory, in the parent: the child's
+/// switch on its kind would be undefined behaviour and run some other job,
+/// differently on each architecture (#595's `CutRun`), and a panic in the
+/// child would count as a kill.
+fn expectKind(job: *const Job) void {
+    if (std.enums.fromInt(@TypeOf(job.kind), @backingInt(job.kind)) == null) @panic("a crash-test job of no kind");
+}
+
 /// Run `job` in a forked process with `env` set and CWAL's hooks reloaded.
 /// No SQLite connection of this process is open across the fork.
 pub fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
+    expectKind(job);
     const pid = std.c.fork();
     if (pid < 0) @panic("fork");
     if (pid == 0) {
@@ -1949,14 +1958,15 @@ const invalidation_points = [_][:0]const u8{ "repl-invalidate", "repl-state-writ
 /// A source of main and vector store `vec`, with one cut (k 1) taken.
 const CutRun = struct {
     /// `source_cut`, or `source_auto_truncate` (#590).
-    kind: @FieldType(Job, "kind") = .source_cut,
+    kind: @FieldType(Job, "kind"),
     tmp: testing.TmpDir,
     set: history_fx.Set = .{},
     progress_buffer: [std.fs.max_path_bytes]u8 = undefined,
     progress: [:0]const u8 = undefined,
 
-    fn init(run: *CutRun) !void {
-        run.* = .{ .kind = run.kind, .tmp = testing.tmpDir(.{}) };
+    /// `kind` is a parameter: callers start from an undefined `CutRun`.
+    fn init(run: *CutRun, kind: @FieldType(Job, "kind")) !void {
+        run.* = .{ .kind = kind, .tmp = testing.tmpDir(.{}) };
         errdefer run.tmp.cleanup();
         try run.set.create(&run.tmp, true);
         run.progress = try testingDbPath(&run.progress_buffer, run.tmp.sub_path[0..], "progress");
@@ -2017,7 +2027,7 @@ test "a source copy and cut killed at every event keeps every counted envelope, 
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
         var run: CutRun = undefined;
-        try run.init();
+        try run.init(.source_cut);
         defer run.deinit();
         const job = run.job();
         var at_buffer: [24]u8 = undefined;
@@ -2039,8 +2049,10 @@ test "a source copy and cut killed at every event keeps every counted envelope, 
 // #590: a writer's automatic TRUNCATE checkpoints on a source
 // ---------------------------------------------------------------------------
 
-/// Transactions between two cuts in a `source_auto_truncate` run.
-const auto_truncate_txns = 3;
+/// Cuts in a `source_auto_truncate` run, and transactions before each.
+/// Small: every event of the run is a sweep's run, on every CI half.
+const auto_truncate_rounds = 2;
+const auto_truncate_txns = 2;
 
 /// A `source_auto_truncate` run (`CutRun`): the writer's begins escalate
 /// to TRUNCATE checkpoints, which copy the WAL into the history, seal it
@@ -2049,8 +2061,7 @@ const AutoTruncateScenario = struct {
     run: CutRun,
 
     fn init(s: *AutoTruncateScenario, _: anytype) !void {
-        s.run.kind = .source_auto_truncate;
-        try s.run.init();
+        try s.run.init(.source_auto_truncate);
     }
     fn deinit(s: *AutoTruncateScenario) void {
         s.run.deinit();
@@ -2064,7 +2075,7 @@ const AutoTruncateScenario = struct {
     fn check(s: *AutoTruncateScenario, _: anytype, complete: bool) !bool {
         const k = try s.run.check();
         if (complete) {
-            try testing.expectEqual(@as(u64, 1 + source_rounds), k);
+            try testing.expectEqual(@as(u64, 1 + auto_truncate_rounds), k);
             try testing.expect((try Reported.read(s.run.progress)).truncated > 0);
         }
         return k > 1;
@@ -2111,13 +2122,6 @@ test "#590: a source whose writer escalates to TRUNCATE checkpoints, killed at e
     try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
 }
 
-test "#590 A2: power loss at every event of a source whose writer escalates to TRUNCATE checkpoints keeps every counted envelope and continues" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    const stats = try sweepAutoTruncate("automatic TRUNCATE, power loss", true);
-    std.debug.print("automatic TRUNCATE, power loss: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
-    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
-}
-
 /// The WAL, database-file, archive and cut-log operations of an
 /// automatic TRUNCATE checkpoint and the cuts around it.
 const auto_truncate_fail_tags = "write-wal,sync-wal,truncate,write-db,sync-db," ++ cellTags("archive") ++ "," ++ cellTags("segment");
@@ -2127,6 +2131,13 @@ test "#590 A2: ENOSPC or EIO at each WAL, database, archive or cut-log operation
     const faults = try sweepCellFailures(AutoTruncateScenario, {}, "automatic TRUNCATE", auto_truncate_fail_tags);
     std.debug.print("automatic TRUNCATE: {d} failed operations (ENOSPC and EIO)\n", .{faults});
     try testing.expect(faults > 0);
+}
+
+test "#590 A2: power loss at every event of a source whose writer escalates to TRUNCATE checkpoints keeps every counted envelope and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepAutoTruncate("automatic TRUNCATE, power loss", true);
+    std.debug.print("automatic TRUNCATE, power loss: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
 }
 
 test "#590 mutation no-auto-truncate: a source's WAL grows past the bound, and a run escalates nothing" {
@@ -2392,7 +2403,7 @@ test "the source killed at each named step of the copy, cut and invalidation" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (copy_cut_points) |point| {
         var run: CutRun = undefined;
-        try run.init();
+        try run.init(.source_cut);
         defer run.deinit();
         const job = run.job();
         expectKilledAt(point, runChild(&.{.{ "CWAL_KILL", point }}, &job)) catch |err| return err;
@@ -2961,7 +2972,7 @@ const CutScenario = struct {
     run: CutRun,
 
     fn init(s: *CutScenario, _: *Fixture) !void {
-        try s.run.init();
+        try s.run.init(.source_cut);
     }
     fn deinit(s: *CutScenario) void {
         s.run.deinit();
@@ -4614,6 +4625,7 @@ const HeldChild = struct {
     go_fd: c_int,
 
     fn spawn(env: []const [2][:0]const u8, job: *const Job) !HeldChild {
+        expectKind(job);
         var fds: [2]c_int = undefined;
         if (std.c.pipe(&fds) != 0) return error.Unexpected;
         const pid = std.c.fork();
