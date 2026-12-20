@@ -437,12 +437,18 @@ pub fn create_store(role: String, path: String) -> Result<()> {
 
 #[napi]
 #[cfg_attr(test, allow(dead_code))]
-pub fn restore_backup(source: String, destination: String, verify: Option<bool>) -> Result<()> {
+pub fn restore_backup(
+    source: String,
+    destination: String,
+    verify: Option<bool>,
+    store_files: Option<bool>,
+) -> Result<()> {
     zova::restore_backup(
         source,
         destination,
         zova::RestoreOptions {
             verify: verify.unwrap_or(true),
+            store_files: store_files.unwrap_or(false),
         },
     )
     .map_err(zova_error)
@@ -455,6 +461,7 @@ pub fn restore_backup_to_memory(source: String, verify: Option<bool>) -> Result<
         source,
         zova::RestoreOptions {
             verify: verify.unwrap_or(true),
+            ..Default::default()
         },
     )
     .map_err(zova_error)?;
@@ -724,26 +731,38 @@ impl NativeDatabase {
     }
 
     #[napi]
-    pub fn backup_to(&self, destination: String, verify: Option<bool>) -> Result<()> {
+    pub fn backup_to(
+        &self,
+        destination: String,
+        verify: Option<bool>,
+        store_files: Option<bool>,
+    ) -> Result<()> {
         self.state
             .database()?
             .backup_to(
                 destination,
                 zova::BackupOptions {
                     verify: verify.unwrap_or(true),
+                    store_files: store_files.unwrap_or(false),
                 },
             )
             .map_err(zova_error)
     }
 
     #[napi]
-    pub fn compact_to(&self, destination: String, verify: Option<bool>) -> Result<()> {
+    pub fn compact_to(
+        &self,
+        destination: String,
+        verify: Option<bool>,
+        store_files: Option<bool>,
+    ) -> Result<()> {
         self.state
             .database()?
             .compact_to(
                 destination,
                 zova::CompactOptions {
                     verify: verify.unwrap_or(true),
+                    store_files: store_files.unwrap_or(false),
                 },
             )
             .map_err(zova_error)

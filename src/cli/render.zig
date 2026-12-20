@@ -39,8 +39,8 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova doctor [--json] [--limit <n>] <file.zova>
         \\  zova salvage --dry-run [--json] [--limit <n>] <source.zova>
         \\  zova salvage [--json] [--limit <n>] <source.zova> <destination.zova>
-        \\  zova backup [--json] [--no-verify] [--progress] <source.zova> <destination.zova>
-        \\  zova compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>
+        \\  zova backup [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>
+        \\  zova compact [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>
         \\  zova reclaim [--json] [--max-pages <n>] <file.zova>
         \\  zova replication enable [--json] [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>
         \\  zova replication set [--json] [--policy invalidate|retain|backpressure] [--copy-lag-limit <bytes>] [--retention-limit <bytes>] [--min-cut-interval <ms>] <main.zova>
@@ -60,7 +60,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova index resume [--json] <file.zova> <name>
         \\  zova index cancel [--json] <file.zova> <name>
         \\  zova index status [--json] <file.zova> [name]
-        \\  zova restore [--json] [--no-verify] <backup.zova> <destination.zova>
+        \\  zova restore [--json] [--no-verify] [--store-files] <backup.zova> <destination.zova>
         \\  zova split (--objects | --vectors | --graphs) [--json] [--name <name>] <main.zova> <store.zova>
         \\  zova object-store create [--json] <objects.zova>
         \\  zova object-store bind [--json] [--name <name>] <main.zova> <objects.zova>
@@ -125,6 +125,9 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  --name <name> picks the store bind, info, unbind and split act on; default: default
         \\  info without --name lists every store of the kind
         \\  --store <name> picks the store a read command reads; default: default
+        \\  backup, compact and restore copy a set whose stores are all named default into one file,
+        \\  which holds only Zova's storage of each store; --store-files copies each store into its
+        \\  own file beside the destination instead, keeping every table in it
         \\  extension inspect, trust, load, and manage process-provided extensions
         \\
         \\exit codes:

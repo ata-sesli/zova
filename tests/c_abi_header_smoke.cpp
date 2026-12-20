@@ -26,6 +26,9 @@ static_assert(ZOVA_EXTENSION_UNAVAILABLE == 94, "extension status values are sta
 static_assert(ZOVA_BACKUP_NO_VERIFY == 1u, "backup flags are stable");
 static_assert(ZOVA_COMPACT_NO_VERIFY == 1u, "compact flags are stable");
 static_assert(ZOVA_RESTORE_NO_VERIFY == 1u, "restore flags are stable");
+static_assert(ZOVA_BACKUP_STORE_FILES == 2u, "backup flags are stable");
+static_assert(ZOVA_COMPACT_STORE_FILES == 2u, "compact flags are stable");
+static_assert(ZOVA_RESTORE_STORE_FILES == 2u, "restore flags are stable");
 static_assert(ZOVA_MIGRATE_NO_VERIFY == 1u, "migrate flags are stable");
 static_assert(ZOVA_MIGRATION_REQUIRED == 35, "migration status values are stable");
 static_assert(ZOVA_UNSUPPORTED_FUTURE_FORMAT == 36, "future format status values are stable");

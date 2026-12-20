@@ -830,10 +830,19 @@ enum {
     ZOVA_OPEN_READ_ONLY = 1u << 0
 };
 
+/*
+ * *_STORE_FILES copies every bound store into its own file beside the
+ * destination, as a set with a store not named "default" is copied, so each
+ * store file keeps every table in it. zova_database_restore_to_memory takes
+ * no such flag (ZOVA_INVALID_ARGUMENT).
+ */
 enum {
     ZOVA_BACKUP_NO_VERIFY = 1u << 0,
+    ZOVA_BACKUP_STORE_FILES = 1u << 1,
     ZOVA_COMPACT_NO_VERIFY = 1u << 0,
-    ZOVA_RESTORE_NO_VERIFY = 1u << 0
+    ZOVA_COMPACT_STORE_FILES = 1u << 1,
+    ZOVA_RESTORE_NO_VERIFY = 1u << 0,
+    ZOVA_RESTORE_STORE_FILES = 1u << 1
 };
 
 enum {
@@ -1086,11 +1095,14 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * when the caller will verify separately.
  *
  * A database whose bound stores are all named "default" is copied into one
- * self-contained file. Any other set is copied as a set: each bound store into
- * a new file beside the destination, "<stem>.<kind>s.<name>.zova", bound to
- * the copied main; none of those files may exist (ZOVA_DESTINATION_EXISTS).
- * In-memory restore holds stores inline and fails with ZOVA_MISUSE for such a
- * set.
+ * self-contained file. That copy holds only Zova's storage of each store, so
+ * it fails with ZOVA_MISUSE, naming the store and the object, when a store
+ * file holds a table, view, index or trigger Zova does not own. Any other
+ * set, and every set with the *_STORE_FILES flag, is copied as a set: each
+ * bound store into a new file beside the destination,
+ * "<stem>.<kind>s.<name>.zova", bound to the copied main; none of those files
+ * may exist (ZOVA_DESTINATION_EXISTS). In-memory restore holds stores inline
+ * and fails with ZOVA_MISUSE for such a set.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;

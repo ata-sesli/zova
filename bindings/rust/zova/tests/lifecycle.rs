@@ -480,8 +480,14 @@ fn backup_compact_and_restore_preserve_records_objects_and_vectors() {
             .unwrap();
         db.compact_to(&compact_path, CompactOptions::default())
             .unwrap();
-        db.backup_to(&no_verify_path, BackupOptions { verify: false })
-            .unwrap();
+        db.backup_to(
+            &no_verify_path,
+            BackupOptions {
+                verify: false,
+                ..BackupOptions::default()
+            },
+        )
+        .unwrap();
 
         let err = db
             .backup_to(&backup_path, BackupOptions::default())
@@ -558,8 +564,14 @@ fn shared_database_backup_and_compact_work() {
     });
     db.backup_to(&backup_path, BackupOptions::default())
         .unwrap();
-    db.compact_to(&compact_path, CompactOptions { verify: false })
-        .unwrap();
+    db.compact_to(
+        &compact_path,
+        CompactOptions {
+            verify: false,
+            ..CompactOptions::default()
+        },
+    )
+    .unwrap();
     handle.join().unwrap();
 
     for copy in [&backup_path, &compact_path] {

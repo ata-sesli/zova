@@ -136,8 +136,11 @@ pub const ZOVA_FRESH_VALUE_BLOB: c_int = 4;
 pub const ZOVA_OPEN_READ_ONLY: u32 = 1 << 0;
 pub const ZOVA_POOL_WAIT_FOREVER: u32 = u32::MAX;
 pub const ZOVA_BACKUP_NO_VERIFY: u32 = 1 << 0;
+pub const ZOVA_BACKUP_STORE_FILES: u32 = 1 << 1;
 pub const ZOVA_COMPACT_NO_VERIFY: u32 = 1 << 0;
+pub const ZOVA_COMPACT_STORE_FILES: u32 = 1 << 1;
 pub const ZOVA_RESTORE_NO_VERIFY: u32 = 1 << 0;
+pub const ZOVA_RESTORE_STORE_FILES: u32 = 1 << 1;
 pub const ZOVA_MIGRATE_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_MIGRATE_PLAIN_WAL: u32 = 1 << 1;
 

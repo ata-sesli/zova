@@ -194,3 +194,42 @@ def test_a_bind_with_every_slot_taken_fails_with_bound_store_limit(tmp_path):
             db.bind_store("object", stores[30], name="s30")
         assert exc.value.status_name == "ZOVA_BOUND_STORE_LIMIT"
         assert "30 stores" in str(exc.value)
+
+
+def test_store_files_keeps_an_application_table_in_an_all_default_set(tmp_path):
+    # An all-default set copies into one file, which would drop a table Zova
+    # does not own in a store file: the copy refuses it, and store_files
+    # copies each store into its own file instead (#574).
+    main = str(tmp_path / "main.zova")
+    vectors = str(tmp_path / "vectors.zova")
+    inline = str(tmp_path / "inline.zova")
+    backup = str(tmp_path / "backup.zova")
+    compact = str(tmp_path / "compact.zova")
+    restored = str(tmp_path / "restored.zova")
+    zova.create_store("vector", vectors)
+    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+        db.bind_store("vector", vectors)
+        db.exec("create table vector_store.ledger (request integer primary key)")
+        db.exec("insert into vector_store.ledger values (5), (6)")
+
+        with pytest.raises(zova.ZovaError) as exc:
+            db.backup_to(inline)
+        assert exc.value.status_name == "ZOVA_MISUSE"
+        assert "ledger" in str(exc.value)
+        assert _status(lambda: db.compact_to(inline)) == "ZOVA_MISUSE"
+        assert not (tmp_path / "inline.zova").exists()
+
+        db.backup_to(backup, store_files=True)
+        db.compact_to(compact, store_files=True)
+
+    assert _status(lambda: zova.restore_backup(backup, inline)) == "ZOVA_MISUSE"
+    assert not (tmp_path / "inline.zova").exists()
+    zova.restore_backup(backup, restored, store_files=True)
+    assert _status(lambda: zova.restore_backup_to_memory(backup)) == "ZOVA_MISUSE"
+
+    for name in ("backup", "compact", "restored"):
+        assert (tmp_path / f"{name}.vectors.default.zova").exists()
+        with zova.Database.open(str(tmp_path / f"{name}.zova")) as copy:
+            with copy.prepare("select sum(request) from vector_store.ledger") as stmt:
+                assert stmt.step() == zova.Step.ROW
+                assert stmt.column_int(0) == 11

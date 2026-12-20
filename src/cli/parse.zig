@@ -69,6 +69,7 @@ pub fn parseOperationalCommandArgs(
     var verify = true;
     var saw_no_verify = false;
     var progress = false;
+    var store_files = false;
     var source_path: ?[]const u8 = null;
     var destination_path: ?[]const u8 = null;
     // Restore has no progress reporting.
@@ -85,6 +86,9 @@ pub fn parseOperationalCommandArgs(
         } else if (accepts_progress and std.mem.eql(u8, arg, "--progress")) {
             if (progress) return error.DuplicateProgress;
             progress = true;
+        } else if (std.mem.eql(u8, arg, "--store-files")) {
+            if (store_files) return error.DuplicateStoreFiles;
+            store_files = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else if (source_path == null) {
@@ -106,6 +110,7 @@ pub fn parseOperationalCommandArgs(
         .format = format,
         .verify = verify,
         .progress = progress,
+        .store_files = store_files,
         .source_path = source,
         .destination_path = destination,
     };
@@ -116,13 +121,14 @@ pub fn operationalUsageMessage(command: []const u8, err: anyerror) []const u8 {
         error.DuplicateJson => "duplicate --json",
         error.DuplicateNoVerify => "duplicate --no-verify",
         error.DuplicateProgress => "duplicate --progress",
+        error.DuplicateStoreFiles => "duplicate --store-files",
         error.UnknownFlag => "unknown flag",
         error.MissingSource => "missing source path",
         error.MissingDestination => "missing destination path",
         error.ExtraArgs => if (std.mem.eql(u8, command, "restore"))
-            "restore accepts only [--json] [--no-verify] <backup.zova> <destination.zova>"
+            "restore accepts only [--json] [--no-verify] [--store-files] <backup.zova> <destination.zova>"
         else
-            "command accepts only [--json] [--no-verify] [--progress] <source.zova> <destination.zova>",
+            "command accepts only [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>",
         else => "invalid command arguments",
     };
 }

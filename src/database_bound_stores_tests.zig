@@ -707,6 +707,98 @@ test "a set of default stores is still backed up into one file" {
     try std.testing.expect(try copy.hasVectorCollection("c"));
 }
 
+test "an all-default set with an application table in a store file is refused inline and kept with store_files (#574)" {
+    try expectStoreFilesKeepApplicationTable(.plain_wal);
+    try expectStoreFilesKeepApplicationTable(.cwal);
+}
+
+/// An all-`default` set whose vector store file holds a table Zova does not
+/// own: backup, compact and restore refuse the single-file copy, which would
+/// drop the table, and leave no destination; with `store_files` they copy
+/// each store into its own file and keep the table and its rows (#574).
+fn expectStoreFilesKeepApplicationTable(protocol: Database.CommitProtocol) !void {
+    const zova = @import("zova.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [10][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "app-main.zova");
+    const object_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "app-objects.zova");
+    const vector_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "app-vectors.zova");
+    const graph_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "app-graphs.zova");
+    const inline_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "app-inline.zova");
+    const backup_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "app-backup.zova");
+    const compact_path = try testingDbPath(&buffers[6], tmp.sub_path[0..], "app-compact.zova");
+    const restored_path = try testingDbPath(&buffers[7], tmp.sub_path[0..], "app-restored.zova");
+    const inline_store_path = try testingDbPath(&buffers[8], tmp.sub_path[0..], "app-inline.vectors.default.zova");
+    try createObjectStore(object_path);
+    try createVectorStore(vector_path);
+    try createGraphStore(graph_path);
+
+    var db = try testingCreatePlain(main_path);
+    defer db.deinit();
+    try db.bindObjectStore(object_path);
+    try db.bindVectorStore(vector_path);
+    try db.bindGraphStore(graph_path);
+    if (protocol == .cwal) try db.setCommitProtocol(.cwal);
+    const object_id = try db.putObject("payload");
+    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try db.createGraph("g");
+    try db.exec("create table vector_store.ledger (request integer primary key, note text not null)");
+    try db.exec("insert into vector_store.ledger (request, note) values (1, 'first'), (2, 'second')");
+
+    // Without store_files every copy refuses and leaves nothing behind.
+    try std.testing.expectError(error.Misuse, db.backupTo(inline_path, .{}));
+    try std.testing.expectError(error.Misuse, db.compactTo(inline_path, .{}));
+    for ([_][:0]const u8{ inline_path, inline_store_path }) |path| {
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
+    }
+
+    try db.backupTo(backup_path, .{ .store_files = true });
+    try db.compactTo(compact_path, .{ .store_files = true });
+    try std.testing.expectError(error.Misuse, zova.restoreBackup(backup_path, inline_path, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, inline_path, .{}));
+    try zova.restoreBackup(backup_path, restored_path, .{ .store_files = true });
+    // An in-memory restore holds every store inline.
+    try std.testing.expectError(error.Misuse, zova.restoreBackupToMemory(backup_path, .{}));
+    try std.testing.expectError(error.InvalidArgument, zova.restoreBackupToMemory(backup_path, .{ .store_files = true }));
+
+    for ([_][:0]const u8{ backup_path, compact_path, restored_path }) |copy_path| {
+        var copy = try Database.open(copy_path);
+        defer copy.deinit();
+        var stores = try copy.listStores(std.testing.allocator);
+        defer stores.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 3), stores.items.len);
+        const stem = copy_path[0 .. copy_path.len - ".zova".len];
+        for (stores.items) |entry| {
+            try std.testing.expectEqualStrings("default", entry.name);
+            const kind_name = switch (entry.kind) {
+                .object => "objects",
+                .vector => "vectors",
+                .graph => "graphs",
+            };
+            var expected_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&expected_buffer, "{s}.{s}.default.zova", .{ stem, kind_name });
+            try std.testing.expectEqualStrings(expected, entry.path);
+        }
+        try std.testing.expectEqual(@as(i64, 2), try scalarInt(&copy, "select count(*) from vector_store.ledger"));
+        try std.testing.expectEqual(@as(i64, 3), try scalarInt(&copy, "select sum(request) from vector_store.ledger"));
+        try std.testing.expect(try copy.hasObject(object_id));
+        try std.testing.expect(try copy.hasVectorCollection("c"));
+        try std.testing.expect(try copy.hasGraph("g"));
+    }
+
+    // Without the table the single-file copy works as before.
+    try db.exec("drop table vector_store.ledger");
+    try db.backupTo(inline_path, .{});
+    var copy = try Database.open(inline_path);
+    defer copy.deinit();
+    var stores = try copy.listStores(std.testing.allocator);
+    defer stores.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), stores.items.len);
+    try std.testing.expect(try copy.hasObject(object_id));
+}
+
 test "SQL helpers read a named vector store and a named graph store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

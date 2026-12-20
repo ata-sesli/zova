@@ -372,6 +372,12 @@ The zero-value options verify destinations after copying. Use
 `BackupOptions{NoVerify: true}`, `CompactOptions{NoVerify: true}`, or
 `RestoreOptions{NoVerify: true}` only when you will verify separately.
 
+A set whose bound stores are all named `default` is copied into one file, which
+holds only Zova's own storage of each store; if a store file also holds an
+application table, the copy fails with `StatusMisuse` naming the store and table.
+Set `StoreFiles: true` to copy each store into its own file beside the
+destination, keeping every table in it (`RestoreBackupToMemory` refuses it).
+
 `ReclaimSpace` releases free pages in place, in short write transactions, from
 files in incremental auto-vacuum mode, the default for files created by
 format 13. It returns one `ReclaimedMember` per member file; a member in

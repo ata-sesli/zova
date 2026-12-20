@@ -242,9 +242,15 @@ pub const ZOVA_OPEN_READ_ONLY = @import("c_api/types.zig").ZOVA_OPEN_READ_ONLY;
 
 pub const ZOVA_BACKUP_NO_VERIFY = @import("c_api/types.zig").ZOVA_BACKUP_NO_VERIFY;
 
+pub const ZOVA_BACKUP_STORE_FILES = @import("c_api/types.zig").ZOVA_BACKUP_STORE_FILES;
+
 pub const ZOVA_COMPACT_NO_VERIFY = @import("c_api/types.zig").ZOVA_COMPACT_NO_VERIFY;
 
+pub const ZOVA_COMPACT_STORE_FILES = @import("c_api/types.zig").ZOVA_COMPACT_STORE_FILES;
+
 pub const ZOVA_RESTORE_NO_VERIFY = @import("c_api/types.zig").ZOVA_RESTORE_NO_VERIFY;
+
+pub const ZOVA_RESTORE_STORE_FILES = @import("c_api/types.zig").ZOVA_RESTORE_STORE_FILES;
 
 pub const ZOVA_MIGRATE_NO_VERIFY = @import("c_api/types.zig").ZOVA_MIGRATE_NO_VERIFY;
 
