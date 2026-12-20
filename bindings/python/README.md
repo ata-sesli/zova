@@ -219,6 +219,13 @@ By default, each operation verifies the destination after copying. Pass
 `verify=False` only when you will verify separately, for example with
 `zova check --deep`.
 
+A set whose bound stores are all named `default` is copied into one file, which
+holds only Zova's own storage of each store; if a store file also holds an
+application table, the copy fails with `ZOVA_MISUSE` naming the store and table.
+Pass `store_files=True` to `backup_to()`, `compact_to()` or `restore_backup()`
+to copy each store into its own file beside the destination, keeping every
+table in it.
+
 `reclaim_space()` releases free pages in place, in short write transactions,
 from files in incremental auto-vacuum mode, the default for files created by
 format 13. It returns one `zova.ReclaimedMember` per member file; a member whose

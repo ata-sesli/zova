@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, CommitProtocol, CreateOptions, Database, OpenOptions, SharedDatabase,
+    create_store, restore_backup, restore_backup_to_memory, BackupOptions, CommitProtocol,
+    CompactOptions, CreateOptions, Database, OpenOptions, RestoreOptions, SharedDatabase,
     SplitStoreCounts, Status, Step, StoreEntry, StoreKind, StoreRole, VectorCollectionOptions,
     VectorElementType, VectorMetric, VectorValues,
 };
@@ -436,4 +437,97 @@ fn shared_handles_reach_named_stores_through_views() {
     drop(images);
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn ledger_rows(path: &std::path::Path) -> i64 {
+    let mut db = Database::open(path).unwrap();
+    let mut statement = db
+        .prepare("select sum(request) from vector_store.ledger")
+        .unwrap();
+    assert_eq!(statement.step().unwrap(), Step::Row);
+    statement.column_i64(0).unwrap()
+}
+
+/// An all-`default` set whose store file holds an application table: the
+/// single-file copy refuses with `Misuse` naming the store and table, and
+/// `store_files` keeps the table (#574).
+#[test]
+fn store_files_keeps_an_application_table_in_an_all_default_set() {
+    let dir = temp_dir("store-files");
+    let main = dir.join("main.zova");
+    let vectors = dir.join("vectors.zova");
+    let inline = dir.join("inline.zova");
+    let backup = dir.join("backup.zova");
+    let compact = dir.join("compact.zova");
+    let restored = dir.join("restored.zova");
+    create_store(StoreRole::Vector, &vectors).unwrap();
+    let mut db = Database::create_with_options(&main, plain()).unwrap();
+    db.bind_store(StoreRole::Vector, &vectors).unwrap();
+    db.exec("create table vector_store.ledger (request integer primary key)")
+        .unwrap();
+    db.exec("insert into vector_store.ledger values (3), (4)")
+        .unwrap();
+
+    let err = db.backup_to(&inline, BackupOptions::default()).unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+    match &err {
+        zova::Error::Zova {
+            message: Some(message),
+            ..
+        } => assert!(message.contains("ledger"), "{message}"),
+        other => panic!("unexpected error {other:?}"),
+    }
+    let err = db
+        .compact_to(&inline, CompactOptions::default())
+        .unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+    assert!(!inline.exists());
+
+    db.backup_to(
+        &backup,
+        BackupOptions {
+            store_files: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap();
+    db.compact_to(
+        &compact,
+        CompactOptions {
+            store_files: true,
+            ..CompactOptions::default()
+        },
+    )
+    .unwrap();
+    let err = restore_backup(&backup, &inline, RestoreOptions::default()).unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+    assert!(!inline.exists());
+    restore_backup(
+        &backup,
+        &restored,
+        RestoreOptions {
+            store_files: true,
+            ..RestoreOptions::default()
+        },
+    )
+    .unwrap();
+    let err = restore_backup_to_memory(&backup, RestoreOptions::default()).unwrap_err();
+    assert_eq!(err.status(), Some(Status::Misuse));
+    let err = restore_backup_to_memory(
+        &backup,
+        RestoreOptions {
+            store_files: true,
+            ..RestoreOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.status(), Some(Status::InvalidArgument));
+
+    for copy in [&backup, &compact, &restored] {
+        let stem = copy.to_str().unwrap().strip_suffix(".zova").unwrap();
+        assert!(std::path::Path::new(&format!("{stem}.vectors.default.zova")).exists());
+        assert_eq!(ledger_rows(copy), 7);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
 }

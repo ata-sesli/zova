@@ -306,14 +306,23 @@ impl PyDatabase {
     /// `progress`, when given, is called with a `Progress` event on this
     /// thread. An exception it raises cancels the backup, which leaves no
     /// destination, and propagates. It must not use this database.
-    #[pyo3(signature = (destination, *, verify = true, progress = None))]
+    ///
+    /// `store_files` copies every bound store into its own file beside the
+    /// destination, so each store file keeps every table in it. Without it,
+    /// a set whose stores are all named `default` is copied into one file,
+    /// and the copy fails when a store file holds a table Zova does not own.
+    #[pyo3(signature = (destination, *, verify = true, progress = None, store_files = false))]
     pub(crate) fn backup_to(
         &mut self,
         destination: &str,
         verify: bool,
         progress: Option<Py<PyAny>>,
+        store_files: bool,
     ) -> PyResult<()> {
-        let options = zova_rust::BackupOptions { verify };
+        let options = zova_rust::BackupOptions {
+            verify,
+            store_files,
+        };
         let db = self.db_mut()?;
         match progress {
             None => db.backup_to(destination, options).map_err(zova_error),
@@ -326,15 +335,19 @@ impl PyDatabase {
         }
     }
 
-    /// `progress` works as in `backup_to`.
-    #[pyo3(signature = (destination, *, verify = true, progress = None))]
+    /// `progress` and `store_files` work as in `backup_to`.
+    #[pyo3(signature = (destination, *, verify = true, progress = None, store_files = false))]
     pub(crate) fn compact_to(
         &mut self,
         destination: &str,
         verify: bool,
         progress: Option<Py<PyAny>>,
+        store_files: bool,
     ) -> PyResult<()> {
-        let options = zova_rust::CompactOptions { verify };
+        let options = zova_rust::CompactOptions {
+            verify,
+            store_files,
+        };
         let db = self.db_mut()?;
         match progress {
             None => db.compact_to(destination, options).map_err(zova_error),
@@ -2385,11 +2398,20 @@ pub(crate) fn convert_sqlite_to_zova(source: &str, destination: &str) -> PyResul
     zova_rust::Database::convert_sqlite_to_zova(source, destination).map_err(zova_error)
 }
 
+/// `store_files` works as in `Database.backup_to`.
 #[pyfunction]
-#[pyo3(signature = (source, destination, *, verify = true))]
-pub(crate) fn restore_backup(source: &str, destination: &str, verify: bool) -> PyResult<()> {
-    zova_rust::restore_backup(source, destination, zova_rust::RestoreOptions { verify })
-        .map_err(zova_error)
+#[pyo3(signature = (source, destination, *, verify = true, store_files = false))]
+pub(crate) fn restore_backup(
+    source: &str,
+    destination: &str,
+    verify: bool,
+    store_files: bool,
+) -> PyResult<()> {
+    let options = zova_rust::RestoreOptions {
+        verify,
+        store_files,
+    };
+    zova_rust::restore_backup(source, destination, options).map_err(zova_error)
 }
 
 /// Create an empty store file for `role` ("object", "vector" or "graph") at
@@ -2755,9 +2777,14 @@ pub(crate) fn migrate_database(
 #[pyfunction]
 #[pyo3(signature = (source, *, verify = true))]
 pub(crate) fn restore_backup_to_memory(source: &str, verify: bool) -> PyResult<PyDatabase> {
-    let database =
-        zova_rust::restore_backup_to_memory(source, zova_rust::RestoreOptions { verify })
-            .map_err(zova_error)?;
+    let database = zova_rust::restore_backup_to_memory(
+        source,
+        zova_rust::RestoreOptions {
+            verify,
+            ..Default::default()
+        },
+    )
+    .map_err(zova_error)?;
     Ok(PyDatabase {
         release_gil: false,
         inner: Some(database),

@@ -6,7 +6,9 @@ const zova = @import("../zova.zig");
 const DatabaseHandle = @import("handles.zig").DatabaseHandle;
 const databaseAbi = @import("handles.zig").databaseAbi;
 const ZOVA_BACKUP_NO_VERIFY = @import("types.zig").ZOVA_BACKUP_NO_VERIFY;
+const ZOVA_BACKUP_STORE_FILES = @import("types.zig").ZOVA_BACKUP_STORE_FILES;
 const ZOVA_COMPACT_NO_VERIFY = @import("types.zig").ZOVA_COMPACT_NO_VERIFY;
+const ZOVA_COMPACT_STORE_FILES = @import("types.zig").ZOVA_COMPACT_STORE_FILES;
 const ZOVA_MIGRATE_NO_VERIFY = @import("types.zig").ZOVA_MIGRATE_NO_VERIFY;
 const ZOVA_MIGRATE_PLAIN_WAL = @import("types.zig").ZOVA_MIGRATE_PLAIN_WAL;
 const ZOVA_OPEN_READ_ONLY = @import("types.zig").ZOVA_OPEN_READ_ONLY;
@@ -20,6 +22,7 @@ const ZOVA_PROGRESS_MEMBER_OBJECT_STORE = @import("types.zig").ZOVA_PROGRESS_MEM
 const ZOVA_PROGRESS_MEMBER_VECTOR_STORE = @import("types.zig").ZOVA_PROGRESS_MEMBER_VECTOR_STORE;
 const ZOVA_PROGRESS_MEMBER_GRAPH_STORE = @import("types.zig").ZOVA_PROGRESS_MEMBER_GRAPH_STORE;
 const ZOVA_RESTORE_NO_VERIFY = @import("types.zig").ZOVA_RESTORE_NO_VERIFY;
+const ZOVA_RESTORE_STORE_FILES = @import("types.zig").ZOVA_RESTORE_STORE_FILES;
 const allocator = @import("values.zig").allocator;
 const bundlePathSlices = @import("extensions.zig").bundlePathSlices;
 const clearLastError = @import("errors.zig").clearLastError;
@@ -258,12 +261,13 @@ pub fn zova_database_backup_with_progress(request: ?*const zova_database_backup_
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const destination_path = req.destination_path orelse return failDb(handle, error.InvalidArgument);
-    if ((req.flags & ~ZOVA_BACKUP_NO_VERIFY) != 0) return failDb(handle, error.InvalidArgument);
+    if ((req.flags & ~(ZOVA_BACKUP_NO_VERIFY | ZOVA_BACKUP_STORE_FILES)) != 0) return failDb(handle, error.InvalidArgument);
 
     var bridge: ProgressBridge = .{ .callback = req.progress, .user_data = req.progress_user_data };
     handle.db.backupTo(std.mem.span(destination_path), .{
         .verify = (req.flags & ZOVA_BACKUP_NO_VERIFY) == 0,
         .progress = bridge.zovaCallback(),
+        .store_files = (req.flags & ZOVA_BACKUP_STORE_FILES) != 0,
     }) catch |err| {
         if (bridge.cancelled) return failDbStatusString(handle, .INTERRUPTED, interrupted_message);
         return failDb(handle, err);
@@ -285,12 +289,13 @@ pub fn zova_database_compact_with_progress(request: ?*const zova_database_compac
     const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
     defer handle.mutex.unlock();
     const destination_path = req.destination_path orelse return failDb(handle, error.InvalidArgument);
-    if ((req.flags & ~ZOVA_COMPACT_NO_VERIFY) != 0) return failDb(handle, error.InvalidArgument);
+    if ((req.flags & ~(ZOVA_COMPACT_NO_VERIFY | ZOVA_COMPACT_STORE_FILES)) != 0) return failDb(handle, error.InvalidArgument);
 
     var bridge: ProgressBridge = .{ .callback = req.progress, .user_data = req.progress_user_data };
     handle.db.compactTo(std.mem.span(destination_path), .{
         .verify = (req.flags & ZOVA_COMPACT_NO_VERIFY) == 0,
         .progress = bridge.zovaCallback(),
+        .store_files = (req.flags & ZOVA_COMPACT_STORE_FILES) != 0,
     }) catch |err| {
         if (bridge.cancelled) return failDbStatusString(handle, .INTERRUPTED, interrupted_message);
         return failDb(handle, err);
@@ -731,10 +736,11 @@ pub fn zova_database_restore(request: ?*const zova_database_restore_request) cal
     clearMessage(req.out_error_message);
     const source_path = req.source_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
     const destination_path = req.destination_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
-    if ((req.flags & ~ZOVA_RESTORE_NO_VERIFY) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
+    if ((req.flags & ~(ZOVA_RESTORE_NO_VERIFY | ZOVA_RESTORE_STORE_FILES)) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
 
     zova.restoreBackup(std.mem.span(source_path), std.mem.span(destination_path), .{
         .verify = (req.flags & ZOVA_RESTORE_NO_VERIFY) == 0,
+        .store_files = (req.flags & ZOVA_RESTORE_STORE_FILES) != 0,
     }) catch |err| {
         return failMessage(req.out_error_message, err);
     };

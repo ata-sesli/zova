@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  createStore, Database, GraphStoreView, ObjectStoreView, VectorStoreView, ZovaError,
+  AsyncDatabase, createStore, Database, GraphStoreView, ObjectStoreView, restoreBackup,
+  VectorStoreView, ZovaError,
 } from "../js/index.js";
 
 const temporaryDirectories: string[] = [];
@@ -238,4 +239,62 @@ describe("bound stores", () => {
     // 31 store creations and 30 binds take 20-35 s on the Windows CI runner,
     // too close to the 30 s default of `bun run test`.
   }, 120_000);
+
+  test("storeFiles keeps an application table in an all-default set (#574)", async () => {
+    // An all-default set copies into one file, which would drop a table Zova
+    // does not own in a store file: the copy refuses it, and storeFiles
+    // copies each store into its own file instead.
+    const main = path("main.zova");
+    const dir = main.slice(0, -"main.zova".length);
+    const vectors = `${dir}vectors.zova`;
+    const inline = `${dir}inline.zova`;
+    createStore("vector", vectors);
+    const db = Database.create(main, plain);
+    try {
+      db.bindStore("vector", vectors);
+      db.exec("create table vector_store.ledger (request integer primary key)");
+      db.exec("insert into vector_store.ledger values (8), (9)");
+
+      try {
+        db.backupTo(inline);
+        throw new Error("expected ZOVA_MISUSE");
+      } catch (error) {
+        expect((error as ZovaError).code).toBe("ZOVA_MISUSE");
+        expect((error as ZovaError).message).toContain("ledger");
+      }
+      expectCode(() => db.compactTo(inline), "ZOVA_MISUSE");
+      expect(existsSync(inline)).toBe(false);
+
+      db.backupTo(`${dir}backup.zova`, true, true);
+      db.compactTo(`${dir}compact.zova`, true, true);
+    } finally {
+      db.close();
+    }
+    expectCode(() => restoreBackup(`${dir}backup.zova`, inline), "ZOVA_MISUSE");
+    expect(existsSync(inline)).toBe(false);
+    restoreBackup(`${dir}backup.zova`, `${dir}restored.zova`, true, true);
+    expectCode(() => Database.restoreBackupToMemory(`${dir}backup.zova`), "ZOVA_MISUSE");
+
+    const asyncDb = await AsyncDatabase.open(main);
+    try {
+      await asyncDb.backupTo(`${dir}async-backup.zova`, true, undefined, true);
+      await asyncDb.compactTo(`${dir}async-compact.zova`, true, undefined, true);
+    } finally {
+      await asyncDb.close();
+    }
+    await AsyncDatabase.restoreBackup(`${dir}async-backup.zova`, `${dir}async-restored.zova`, true, true);
+
+    for (const name of ["backup", "compact", "restored", "async-backup", "async-compact", "async-restored"]) {
+      expect(existsSync(`${dir}${name}.vectors.default.zova`)).toBe(true);
+      const copy = Database.open(`${dir}${name}.zova`);
+      try {
+        const sum = copy.prepare("select sum(request) from vector_store.ledger");
+        sum.step();
+        expect(sum.columnInteger(0)).toBe(17n);
+        sum.close();
+      } finally {
+        copy.close();
+      }
+    }
+  });
 });

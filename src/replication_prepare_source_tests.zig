@@ -1026,7 +1026,63 @@ pub fn checkOpenSetRecovery(at: []const u8) !void {
     var status: c_int = 0;
     _ = std.c.waitpid(pid, &status, 0);
     try testing.expectEqual(@as(c_int, 0), status);
-    var db = try fx.open(set.main);
+    try expectOpenSetRecovered(set.main);
+}
+
+/// The cut's operations that power loss is injected at (#370 S1 step 3):
+/// the cut log's, the cut's named steps and its state store.
+pub const cut_loss_tags = "segment-file-create,segment-file-write,segment-file-sync,segment-file-truncate,segment-dir-op,segment-dir-sync," ++
+    "repl-cut-appended,repl-cut-synced,repl-state-write,repl-state_written,repl-state_synced,repl-cut-counted,repl-cut-before-retired";
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// As `checkOpenSetRecovery`, with power loss at event `at` tagged
+/// `cut_loss_tags` of the cut that adds the second prepare, seed
+/// `seed + at`, and test mutation `mutation` from that cut on. Returns
+/// whether the cut finished first.
+pub fn checkOpenSetPowerLoss(at: u64, seed: u64, mutation: [:0]const u8) !bool {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    const pid = std.c.fork();
+    if (pid < 0) return error.Fork;
+    if (pid == 0) {
+        childCutPowerLoss(set.main, at, seed, mutation) catch std.c._exit(3);
+        // Writes the power-loss model still holds.
+        cwal.flushPending();
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    const killed = status & 0x7f != 0;
+    if (!killed and status != 0) return error.ChildFailed;
+    try expectOpenSetRecovered(set.main);
+    return !killed;
+}
+
+fn childCutPowerLoss(main: [:0]const u8, at: u64, seed: u64, mutation: [:0]const u8) anyerror!void {
+    var db = try fx.open(main);
+    try prepare(&db, .main, recovery_xids[0], 700);
+    _ = try cut(&db);
+    try prepare(&db, .vec, recovery_xids[1], 701);
+    // Only what is synced from here on counts as durable.
+    var at_buffer: [24]u8 = undefined;
+    var seed_buffer: [24]u8 = undefined;
+    _ = setenv("CWAL_POWERLOSS", "1", 1);
+    _ = setenv("CWAL_CRASH_TAG", cut_loss_tags, 1);
+    _ = setenv("CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{at}, 0), 1);
+    _ = setenv("CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0), 1);
+    _ = setenv("CWAL_MUTATE", mutation, 1);
+    cwal.reloadHooks();
+    _ = try cut(&db);
+}
+
+/// The state a new handle loads from main's files has the exact open set
+/// of its durable cut, as the history's records give it, and the next cut
+/// continues it.
+fn expectOpenSetRecovered(main: [:0]const u8) !void {
+    var db = try fx.open(main);
     defer db.deinit();
     const r = db.cwal_conn.?.repl.?;
     const state = r.state;

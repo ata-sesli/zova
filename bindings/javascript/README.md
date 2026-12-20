@@ -204,6 +204,13 @@ await db.close();
 Queued work also includes backup/compact/restore, `reclaimSpace`, vector
 batches and searches, and graph batches and walks. Inputs are copied before
 worker execution.
+
+A set whose bound stores are all named `default` is backed up, compacted or
+restored into one file, which holds only Zova's own storage of each store; if a
+store file also holds an application table, the copy fails with `ZOVA_MISUSE`
+naming the store and table. The trailing `storeFiles` argument of `backupTo`,
+`compactTo` and `restoreBackup` (sync and async) copies each store into its own
+file beside the destination instead, keeping every table in it.
 `AsyncDatabase.objectSeekableReader(id)` opens a seekable reader whose
 `readAsync` runs on the worker pool; its async reads and seeks run in call
 order.
