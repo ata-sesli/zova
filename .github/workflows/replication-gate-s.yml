@@ -642,10 +642,10 @@ jobs:
   # the work directory is on the runner's temporary filesystem.
   # scripts/soak-report.py turns the run's samples.csv, events.csv and
   # run.json into slopes.csv and the run's MANIFEST.md (soak-run/ in the
-  # artifact). It records slopes and decides nothing about growth: that rule
-  # comes from the calibration run and needs approval (#370). Two jobs run at
-  # a time, so ordinary CI keeps its runners; under `all` the jobs start
-  # after T6, so that no more than 2 macOS jobs run at a time.
+  # artifact). It fails the job when a member's WAL goes above its 64 MiB
+  # limit (#590); the growth slopes it records have no pass rule (#370). Two
+  # jobs run at a time, so ordinary CI keeps its runners; under `all` the
+  # jobs start after T6, so that no more than 2 macOS jobs run at a time.
   s4-soak:
     name: S4 soak ${{ matrix.config }} (${{ matrix.os }}, ${{ inputs.s4_minutes }} min)
     needs: [group, t6]
