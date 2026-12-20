@@ -684,7 +684,9 @@ when there is one (docs/replication.md, "Commit tokens and waiting"):
   covers that outcome, whichever decision the repeat asked for. It can name an
   earlier envelope than the first call's token, or one of a newer history; it
   covers the resolution just as well. An `unknown` outcome has no token, since
-  nothing was resolved.
+  nothing was resolved. Between a bind and the cut that starts the new store's
+  stream, a repeated resolution returns `unavailable`; `commitToken()` covers
+  it.
 - **A wait that times out is no answer.** After a crash or an invalidation the
   token's envelope may never come. Ask for a new token and wait for that.
 
