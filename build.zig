@@ -1498,22 +1498,50 @@ fn addHookedRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.R
     return run;
 }
 
-/// The filters of half `part` (0 or 1) of test-replication-crash: every
-/// second test of the suite, by its place in the source file, so that each
-/// test is in exactly one half and a new one needs no entry anywhere.
+/// Tests of test-replication-crash that run in half 1 whatever their place:
+/// the heaviest, so that the halves take about the same time. "a recovery
+/// killed at every event…" takes about 21 of the 56 minutes of half 2's
+/// Debug run on an ARM64 runner (#370, #570), and half 1 took 14.
+const replication_crash_part_1 = [_][]const u8{
+    "a recovery killed at every event, once and twice in a row, converges",
+};
+
+/// The filters of half `part` (0 or 1) of test-replication-crash: the tests
+/// in `replication_crash_part_1` in half 1, and every other test by its
+/// place in the source file, every second one in each half, so that a new
+/// test needs no entry anywhere. Each test is in exactly one half: a filter
+/// matches every test whose name contains it, so the build fails if one
+/// test's filter is part of another test's name, or if a listed test is
+/// gone.
 fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
     const source = @embedFile("src/replication_crash_tests.zig");
-    var filters: std.ArrayList([]const u8) = .empty;
-    // The root's test, which brings in the file.
-    filters.append(b.allocator, "replication_crash_tests suite") catch @panic("OOM");
+    var names: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, source, '\n');
-    var index: usize = 0;
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "test ")) continue;
         const name = std.mem.cutSuffix(u8, std.mem.trimEnd(u8, line, "\r"), "\" {") orelse @panic("a test of replication_crash_tests.zig has no name on its first line");
         const start = std.mem.cutPrefix(u8, name, "test \"") orelse @panic("a test of replication_crash_tests.zig has no name on its first line");
-        if (index % 2 == part) filters.append(b.allocator, b.fmt("replication_crash_tests.test.{s}", .{start})) catch @panic("OOM");
-        index += 1;
+        names.append(b.allocator, start) catch @panic("OOM");
+    }
+    for (names.items, 0..) |name, i| {
+        for (names.items, 0..) |other, j| {
+            if (i != j and std.mem.indexOf(u8, other, name) != null) std.debug.panic("replication_crash_tests.zig: test \"{s}\" would also run test \"{s}\"", .{ name, other });
+        }
+    }
+    for (replication_crash_part_1) |listed| {
+        for (names.items) |name| {
+            if (std.mem.eql(u8, name, listed)) break;
+        } else std.debug.panic("replication_crash_part_1: no test \"{s}\" in replication_crash_tests.zig", .{listed});
+    }
+    var filters: std.ArrayList([]const u8) = .empty;
+    // The root's test, which brings in the file.
+    filters.append(b.allocator, "replication_crash_tests suite") catch @panic("OOM");
+    for (names.items, 0..) |name, index| {
+        const listed = for (replication_crash_part_1) |heavy| {
+            if (std.mem.eql(u8, name, heavy)) break true;
+        } else false;
+        const in_part = if (listed) part == 0 else index % 2 == part;
+        if (in_part) filters.append(b.allocator, b.fmt("replication_crash_tests.test.{s}", .{name})) catch @panic("OOM");
     }
     return filters.items;
 }

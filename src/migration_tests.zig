@@ -588,6 +588,69 @@ test "migrateDatabase moves format-14 and format-15 bound sets to format 16 with
     }
 }
 
+test "migrateDatabase keeps an application table in a store file (#574)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const set_dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}/migrate-store-table", .{tmp.sub_path[0..]});
+    try std.Io.Dir.cwd().createDirPath(io(), set_dir);
+    const prefix = "bound-main-format-15";
+    inline for (.{ "", ".objects", ".vectors", ".graphs" }) |suffix| {
+        var member_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const member_path = try std.fmt.bufPrintSentinel(&member_buffer, "{s}/" ++ prefix ++ suffix ++ ".zova", .{set_dir}, 0);
+        try copyFixtureInto(member_path, prefix ++ suffix ++ ".zova");
+    }
+    var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source_main = try std.fmt.bufPrintSentinel(&source_buffer, "{s}/" ++ prefix ++ ".zova", .{set_dir}, 0);
+    {
+        var raw = try sqlite.Database.open(source_main);
+        defer raw.deinit();
+        inline for (.{
+            .{ .role = "object_store", .suffix = "objects" },
+            .{ .role = "vector_store", .suffix = "vectors" },
+            .{ .role = "graph_store", .suffix = "graphs" },
+        }) |entry| {
+            var update = try raw.prepare("update _zova_bound_stores set path = ?1 where role = ?2");
+            defer update.deinit();
+            var sibling_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const sibling = try std.fmt.bufPrintSentinel(&sibling_buffer, "{s}/" ++ prefix ++ ".{s}.zova", .{ set_dir, entry.suffix }, 0);
+            try update.bindText(1, sibling);
+            try update.bindText(2, entry.role);
+            _ = try update.step();
+        }
+    }
+    {
+        var vectors_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const vectors_path = try std.fmt.bufPrintSentinel(&vectors_buffer, "{s}/" ++ prefix ++ ".vectors.zova", .{set_dir}, 0);
+        var store = try sqlite.Database.open(vectors_path);
+        defer store.deinit();
+        try store.exec(
+            \\create table ledger(id integer primary key, amount integer not null);
+            \\create index ledger_amount on ledger(amount);
+            \\insert into ledger(amount) values (4), (5);
+        );
+    }
+
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_main = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{set_dir}, 0);
+    try zova.migrateDatabase(source_main, dest_main, .{});
+
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}/migrated.vectors.zova", .{set_dir}, 0);
+    {
+        var store = try sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(i64, 9), try scalarCount(&store, "select sum(amount) from ledger"));
+        try std.testing.expectEqual(@as(i64, 1), try scalarCount(&store, "select count(*) from sqlite_schema where type = 'index' and name = 'ledger_amount'"));
+    }
+    var db = try Database.open(dest_main);
+    defer db.deinit();
+    var rows = try db.prepare("select count(*) from vector_store.ledger");
+    defer rows.deinit();
+    try std.testing.expect((try rows.step()) == .row);
+    try std.testing.expectEqual(@as(i64, 2), rows.columnInt64(0));
+}
+
 test "format13 source that already carries a chunk encoding column fails preflight" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

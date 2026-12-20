@@ -4,10 +4,14 @@
 Every durable step of the engine reaches the test hooks through a fault
 event (`fault.event`, `raw_file.failStep`, the raw_file and Cell steps) or
 an injected failure (`fault.shouldFail`). With CWAL_COVER_DIR set, each crash
-at an event, each crash at a named kill point (CWAL_KILL) and each injected
-failure leaves one file in that directory per distinct kind, tag and call
-stack (src/cwal/cwal.zig, `fault.cover`); a named kill point's record
-counts at its call site as a kill or a power loss. This script runs the
+at an event, each crash at a named kill point and each injected failure
+leaves one file in that directory per distinct kind, tag and call stack
+(src/cwal/cwal.zig, `fault.cover`). A named kill point's record counts at
+its call site as a kill or a power loss. A process ends at a named point
+through CWAL_KILL, through a test's `point_hook` (`test_delay.exitAt` and
+`crashAt`), or by a kill while it waits at a pause there (CWAL_PAUSE,
+CWAL_PAUSE_AT: the record is written when it stops and removed if it goes
+on). This script runs the
 hooked test suites with it and turns the files into a table: for every
 call site of a durable step in the engine, which crash kinds reached it (a
 process kill, power loss, ENOSPC, EIO; n/a where the step cannot crash or
@@ -26,7 +30,8 @@ from the repository root on one checkout: `report` reads the test
 executables `run` left in .zig-cache. The table covers the Zig suites only
 (not prototypes/cwal or torture.py). A site is matched by the line of the
 call in a recorded stack; a call site reached only through a crash that a
-test causes itself (a direct `fault.crash()`, a signal) is not counted.
+test causes itself in any other way (a direct `fault.crash()`, a signal
+outside a pause) is not counted.
 """
 
 import argparse
@@ -337,7 +342,7 @@ def report(out, markdown):
                  f"{mark(r, 'kill')} | {mark(r, 'powerloss')} | {mark(r, 'enospc')} | {mark(r, 'eio')} | "
                  f"{', '.join(f'`{c}`' for c in no_pl) or '-'} |")
     o.append("")
-    o.append("| Named kill point (CWAL_KILL) | Kill | Power loss |")
+    o.append("| Named kill point (CWAL_KILL, a test's point hook, or a kill at a pause) | Kill | Power loss |")
     o.append("|---|---|---|")
     for name in sorted(static_points | set(points)):
         yn = lambda ok: "yes" if ok else "**no**"

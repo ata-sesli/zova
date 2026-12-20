@@ -311,7 +311,7 @@ fn writeByte(fd: c_int) void {
 var exit_at: []const u8 = "";
 
 fn exitAt(name: []const u8) void {
-    if (std.mem.eql(u8, name, exit_at)) std.c._exit(0);
+    if (std.mem.eql(u8, name, exit_at)) cwal.test_delay.exitAt(name);
 }
 
 /// An export that dies at `export-before-images` leaves its pin's floor
