@@ -11,7 +11,8 @@
 //!   has not copied every frame, or while the producer holds the state lock;
 //! - on any CWAL set, a standby included, a reader whose snapshot is open at
 //!   that moment holds a read slot.
-//! These tests fail until #590 is fixed.
+//! So the writer escalates to a TRUNCATE checkpoint once a WAL holds four
+//! autocheckpoint sizes since its last restart (`Conn.autoCheckpoint`).
 
 const std = @import("std");
 const testing = std.testing;
@@ -27,7 +28,7 @@ const commits = 12_000;
 /// The bound: six checkpoint intervals of 4 KiB frames. A set without the
 /// defect stays near one interval (4 MiB); with it, the WAL holds every
 /// frame of the run (about 50 MiB).
-const wal_bound = 6 * 1000 * (4096 + 24);
+pub const wal_bound = 6 * 1000 * (4096 + 24);
 
 fn open(path: [:0]const u8) !Database {
     return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
@@ -89,8 +90,10 @@ fn cutEvery10(db: *Database, i: usize) !void {
     if (i % 10 == 9) _ = try cwal_set.replicationCut(db.cwal_conn.?);
 }
 
-test "#590: a source's WAL stays bounded when the history copies all but the last few commits" {
-    if (!cwal_set.available) return error.SkipZigTest;
+/// Main's largest WAL on a source that cuts every 10 commits, so its copy
+/// lag never exceeds 9 commits; nothing reads. Also the no-auto-truncate
+/// mutation's check (src/replication_crash_tests.zig).
+pub fn sourceCutEvery10Peak() !u64 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -100,8 +103,12 @@ test "#590: a source's WAL stays bounded when the history copies all but the las
 
     var db = try open(path);
     defer db.deinit();
-    // Copy lag never exceeds 9 commits; nothing reads.
-    try expectBounded("cut every 10 commits", try write(&db, wal, &db, cutEvery10));
+    return write(&db, wal, &db, cutEvery10);
+}
+
+test "#590: a source's WAL stays bounded when the history copies all but the last few commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectBounded("cut every 10 commits", try sourceCutEvery10Peak());
 }
 
 fn noop(_: void, _: usize) !void {}
