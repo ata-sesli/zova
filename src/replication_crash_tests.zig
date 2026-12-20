@@ -3174,15 +3174,27 @@ fn sweepCell(comptime Scenario: type, comptime cell: []const u8, comptime label:
     try sweepTags(Scenario, cellTags(cell), label);
 }
 
+/// `sweepCell`, with power loss also at the named steps `points` (#370):
+/// steps that are no file operation, so no ENOSPC or EIO.
+fn sweepCellPoints(comptime Scenario: type, comptime cell: []const u8, comptime points: []const u8, comptime label: []const u8) !void {
+    try sweepLossTags(Scenario, comptime cellTags(cell) ++ "," ++ points, cellTags(cell), label);
+}
+
 /// Power loss at each event tagged `tags`, then ENOSPC and EIO at each.
 fn sweepTags(comptime Scenario: type, tags: [:0]const u8, comptime label: []const u8) !void {
+    try sweepLossTags(Scenario, tags, tags, label);
+}
+
+/// Power loss at each event tagged `loss_tags`, then ENOSPC and EIO at
+/// each operation tagged `fail_tags`.
+fn sweepLossTags(comptime Scenario: type, loss_tags: [:0]const u8, fail_tags: [:0]const u8, comptime label: []const u8) !void {
     var fx: Fixture = undefined;
     try withFixture(&fx);
     defer fx.deinit();
-    const stats = try sweepCellPowerLoss(Scenario, &fx, label, tags, "");
+    const stats = try sweepCellPowerLoss(Scenario, &fx, label, loss_tags, "");
     std.debug.print(label ++ ", power loss: {d} runs, {d} killed, {d} at the start, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
     try testing.expect(stats.killed > 0);
-    const faults = try sweepCellFailures(Scenario, &fx, label, tags);
+    const faults = try sweepCellFailures(Scenario, &fx, label, fail_tags);
     std.debug.print(label ++ ": {d} failed operations (ENOSPC and EIO)\n", .{faults});
     try testing.expect(faults > 0);
 }
@@ -3227,12 +3239,12 @@ test "A2 segments: power loss, ENOSPC or EIO at each cut-log operation of a cut 
 test "A2 apply record: power loss, ENOSPC or EIO at each record operation of a creation or an apply recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
     try sweepCell(CreateScenario, "record", "apply record, creation");
-    try sweepCell(ApplyScenario, "record", "apply record");
+    try sweepCellPoints(ApplyScenario, "record", record_points, "apply record");
 }
 
 test "A2 envelope store: power loss, ENOSPC or EIO at each store operation of a receive, apply and prune recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try sweepCell(ApplyScenario, "store", "envelope store");
+    try sweepCellPoints(ApplyScenario, "store", store_points, "envelope store");
 }
 
 test "A2 mutations: an unsynced archive, cut, apply record or received envelope is caught" {
@@ -3261,21 +3273,33 @@ const promote_fence_fail_tags = cellTags("fence") ++ "," ++ cellTags("prep") ++ 
 /// The same, and the named steps between them.
 const promote_fence_loss_tags = promote_fence_fail_tags ++ ",promote-fence,promote-prepares,node-state-written,node-state-renamed,promote-state,promote-retire,promote-promoted";
 
+/// `creation_tags`, and the creation's named steps: each member and main copied,
+/// the sidecar created.
+const creation_loss_tags = creation_tags ++ ",create-member,create-main,sidecar-record_created";
+
+/// Named steps that are no file operation, swept with power loss beside
+/// their cell's operations (#370): until this they were swept with kills
+/// only. Every one is reached by its scenario.
+const map_points = "map-written,map-synced,map-rewritten,map-renamed";
+const member_points = "standby-member-page";
+const record_points = "sidecar-record_written,sidecar-record_synced,standby-after_bootstrap,standby-before_commit,standby-after_commit";
+const store_points = "sidecar-segment_created,sidecar-segment_dir_synced,sidecar-envelope_written,sidecar-envelope_synced,sidecar-segment_deleted";
+
 test "S1 standby creation: power loss, ENOSPC or EIO at each operation of a creation, node state included, recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try sweepTags(CreateScenario, creation_tags, "standby creation");
+    try sweepLossTags(CreateScenario, creation_loss_tags, creation_tags, "standby creation");
 }
 
 test "S1 map and member files: power loss, ENOSPC or EIO at each map and member-file operation of an apply recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try sweepCell(MapScenario, "map", "map, creation and a bind");
-    try sweepCell(MembershipScenario, "map", "map, bind, unbind and reuse");
-    try sweepCell(MembershipScenario, "member", "member files");
+    try sweepCellPoints(MapScenario, "map", map_points, "map, creation and a bind");
+    try sweepCellPoints(MembershipScenario, "map", map_points, "map, bind, unbind and reuse");
+    try sweepCellPoints(MembershipScenario, "member", member_points, "member files");
 }
 
 test "S1 torn tail: power loss, ENOSPC or EIO at each envelope-store operation of a torn tail's repair and the receive after it recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try sweepCell(TornTailScenario, "store", "torn-tail repair");
+    try sweepCellPoints(TornTailScenario, "store", store_points, "torn-tail repair");
 }
 
 test "S1 promotion: power loss, ENOSPC or EIO at each operation from the fence on, node state included, leaves a standby that promotes again or the promoted set" {
@@ -3291,11 +3315,11 @@ test "S1 promotion: power loss, ENOSPC or EIO at each operation from the fence o
 
 test "S1 mutations: an unsynced standby copy, node state, map rewrite, member file, torn-tail repair or fence entry is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try expectTagsMutationCaught(CreateScenario, creation_tags, "standby-unsynced-copy");
-    try expectTagsMutationCaught(CreateScenario, creation_tags, "node-state-unsynced");
-    try expectCellMutationCaught(MapScenario, "map", "map-unsynced-rewrite");
-    try expectCellMutationCaught(MembershipScenario, "member", "member-unsynced");
-    try expectCellMutationCaught(TornTailScenario, "store", "store-unsynced-repair");
+    try expectTagsMutationCaught(CreateScenario, creation_loss_tags, "standby-unsynced-copy");
+    try expectTagsMutationCaught(CreateScenario, creation_loss_tags, "node-state-unsynced");
+    try expectTagsMutationCaught(MapScenario, comptime cellTags("map") ++ "," ++ map_points, "map-unsynced-rewrite");
+    try expectTagsMutationCaught(MembershipScenario, comptime cellTags("member") ++ "," ++ member_points, "member-unsynced");
+    try expectTagsMutationCaught(TornTailScenario, comptime cellTags("store") ++ "," ++ store_points, "store-unsynced-repair");
     var stream: Stream = undefined;
     try stream.init();
     defer stream.deinit();
