@@ -2167,6 +2167,33 @@ test "retention killed at each named step: after the cut's store, after its own 
     }
 }
 
+/// S1 step 3 (#370): the retention records. Power loss at the named steps
+/// of a retention run's cuts, acknowledgements, forget and expiry: the
+/// envelope's append and sync, each state store (the records), and the
+/// segment removals after it. The segment cell's own operations are swept
+/// in `A2 segments`.
+const retain_loss_tags = "repl-cut-appended,repl-cut-synced,repl-state-write,repl-state_written,repl-state_synced,repl-cut-counted,repl-cut-before-retired,repl-retain-stored,repl-retain-unlinked";
+/// ENOSPC and EIO at each state store's write and sync.
+const retain_fail_tags = "repl-state-write,repl-state-sync";
+
+test "S1 retention: power loss, ENOSPC or EIO at each step of acknowledgements, forgets and expiries keeps every reported record, and no segment a standby needs is lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try withFixture(&fx);
+    defer fx.deinit();
+    const stats = try sweepCellPowerLoss(RetainScenario, &fx, "retention", retain_loss_tags, "");
+    std.debug.print("retention, power loss: {d} runs, {d} killed, {d} before the expiry, {d} after\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(RetainScenario, &fx, "retention", retain_fail_tags);
+    std.debug.print("retention: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "S1 retention mutation: a retention store left unsynced is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectTagsMutationCaught(RetainScenario, retain_loss_tags, "retain-unsynced-store");
+}
+
 test "an invalidation killed at every event is durable before the WAL is released, or nothing is given up" {
     if (!cwal_set.available) return error.SkipZigTest;
     const stats = try sweepInvalidation("invalidation", false);
@@ -3534,6 +3561,45 @@ test "#411 recovery: a process killed at every point of a cut leaves the exact o
             return err;
         };
     }
+}
+
+test "S1 cut open set: power loss at every step of a cut that adds a prepare leaves the exact open set of the last durable cut in the state" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var runs: usize = 0;
+    var finished: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            runs += 1;
+            const done = prepare_source_fx.checkOpenSetPowerLoss(at, 0, "") catch |err| {
+                std.debug.print("cut open set, power loss at event {d}: {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            if (done) {
+                finished += 1;
+                break;
+            }
+        } else return error.SweepTooLong;
+    }
+    std.debug.print("cut open set, power loss: {d} runs, {d} finished\n", .{ runs, finished });
+    try testing.expect(runs > finished);
+}
+
+test "S1 cut open set mutation: a cut counted before its envelope is synced is caught" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    for (0..16) |set| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            const done = prepare_source_fx.checkOpenSetPowerLoss(at, set * max_runs, "segment-unsynced-cut") catch |err| {
+                if (err == error.ChildFailed) return err;
+                return;
+            };
+            if (done) break;
+        } else return error.SweepTooLong;
+    }
+    std.debug.print("mutation segment-unsynced-cut not caught\n", .{});
+    return error.MutationNotCaught;
 }
 
 /// Decode a bootstrap's `prepared` file in a child with `mutation` on, as
