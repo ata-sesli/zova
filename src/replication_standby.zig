@@ -352,6 +352,7 @@ pub const Applier = struct {
         errdefer sidecar.close();
         var map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
         errdefer map.close();
+        removeUnmapped(main_path, &map);
         var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
         errdefer if (applier.conn) |conn| conn.close();
         try applier.openConn();
@@ -794,8 +795,13 @@ pub const Applier = struct {
             .cut = cut,
             .open = open_after,
         };
+        const before = self.applied.cut;
         try self.sidecar.writeRecord(&next);
         self.applied = next;
+        // The files of the stores this envelope removed or replaced (#594),
+        // now that the apply record no longer names them. A crash leaves
+        // them to `removeUnmapped`.
+        if (membership_changed) removeDeparted(self.main_path, &before, &cut);
     }
 
     /// Put the envelope's `prepared` records in the record store, once each
@@ -1108,6 +1114,79 @@ fn promotedDir(buffer: []u8, main_path: []const u8) Error![:0]u8 {
     const dir = std.c.realpath(parent.ptr, &resolved) orelse return error.Io;
     const sep: []const u8 = if (std.mem.endsWith(u8, std.mem.span(dir), "/")) "" else "/";
     return std.fmt.bufPrintSentinel(buffer, "{s}{s}{s}" ++ promoted_dir_suffix, .{ std.mem.span(dir), sep, base }, 0) catch error.Io;
+}
+
+/// The member files of `before` that `after` does not have (#594): a store
+/// the source unbound. A reader that has one attached keeps it (it is
+/// unlinked, not truncated); one that resolves its members again uses the
+/// map, which no longer names it. Best effort.
+fn removeDeparted(main_path: []const u8, before: *const sidecar_module.Cut, after: *const sidecar_module.Cut) void {
+    // Test mutation: the standby keeps a removed store's file.
+    if (cwal.hooks and cwal.fault.mutated("standby-keeps-departed")) return;
+    var removed = false;
+    for (before.slice()) |member| {
+        if (member.slot == 0) continue;
+        if (after.find(member.slot)) |now| if (now.incarnation == member.incarnation) continue;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = memberPath(&buffer, main_path, member.slot, member.incarnation) catch continue;
+        removeMemberFiles(path);
+        removed = true;
+    }
+    if (!removed) return;
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = map_module.membersDir(&dir_buffer, main_path) catch return;
+    sidecar_module.cellSyncDir("member", dir) catch {};
+}
+
+/// A member file and its SQLite companions. Best effort.
+fn removeMemberFiles(path: [:0]const u8) void {
+    for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch continue;
+        if (sys.access(name.ptr, sys.F_OK) == 0) sidecar_module.cellUnlink("member", name) catch {};
+    }
+}
+
+/// At the applier's open, under the standby's lock: remove each member
+/// file that no record of the map names (#594), one whose removal a crash
+/// interrupted (`removeDeparted`), or one a crashed apply wrote before its
+/// map records (its redo writes it again).
+fn removeUnmapped(main_path: []const u8, map: *const map_module.Writer) void {
+    if (cwal.hooks and cwal.fault.mutated("standby-keeps-departed")) return;
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = map_module.membersDir(&dir_buffer, main_path) catch return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
+    defer handle.close(io);
+    var removed = false;
+    var iterator = handle.iterate();
+    while (iterator.next(io) catch return) |entry| {
+        const member = parseMemberName(entry.name) orelse continue;
+        const mapped = for (map.records.items.items) |r| {
+            if (r.present and r.slot == member.slot and r.incarnation == member.incarnation) break true;
+        } else false;
+        if (mapped) continue;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, entry.name }, 0) catch continue;
+        sidecar_module.cellUnlink("member", path) catch continue;
+        removed = true;
+    }
+    if (removed) sidecar_module.cellSyncDir("member", dir) catch {};
+}
+
+/// `<slot>-<incarnation>.zova`, optionally with `-wal` or `-shm`.
+fn parseMemberName(name: []const u8) ?struct { slot: u32, incarnation: u64 } {
+    var base = name;
+    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+        if (std.mem.endsWith(u8, base, suffix)) base = base[0 .. base.len - suffix.len];
+    }
+    if (!std.mem.endsWith(u8, base, ".zova")) return null;
+    base = base[0 .. base.len - ".zova".len];
+    const dash = std.mem.indexOfScalar(u8, base, '-') orelse return null;
+    const slot = std.fmt.parseInt(u32, base[0..dash], 10) catch return null;
+    const incarnation = std.fmt.parseInt(u64, base[dash + 1 ..], 10) catch return null;
+    if (slot == 0 or slot >= sidecar_module.max_members) return null;
+    return .{ .slot = slot, .incarnation = incarnation };
 }
 
 /// Step 8 of `promote`: what is left of the sidecar in `<main>-stores`.

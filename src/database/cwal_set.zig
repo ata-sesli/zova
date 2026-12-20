@@ -161,6 +161,60 @@ pub const PendingBind = struct {
     }
 };
 
+/// Main's `_zova_meta` key that lists a store a replication-enabled set
+/// unbound (#594), from the removal commit until its file has the plain
+/// layout again, as `<slot> <path>`, the path last: the file the set had
+/// attached. Tagged with the node that wrote it, like `pending_bind_key`
+/// (#402): another node's value (a copy's, or the source's on a standby or
+/// after a promotion) is inert.
+pub const pending_unbind_key = "cwal_pending_unbind";
+
+pub const PendingUnbind = struct {
+    slot: u8,
+    path: []const u8,
+    node: ?[16]u8 = null,
+
+    pub fn parse(value: []const u8) ?PendingUnbind {
+        var rest = value;
+        var node: ?[16]u8 = null;
+        if (std.mem.startsWith(u8, rest, "n:")) {
+            const end = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+            if (end != 2 + 32) return null;
+            var id: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&id, rest[2..end]) catch return null;
+            node = id;
+            rest = rest[end + 1 ..];
+        }
+        const space = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+        const slot = std.fmt.parseInt(u8, rest[0..space], 10) catch return null;
+        const path = rest[space + 1 ..];
+        if (slot < 1 or slot > max_bound_store_slot or path.len == 0) return null;
+        return .{ .slot = slot, .path = path, .node = node };
+    }
+
+    pub fn format(self: PendingUnbind, allocator_: std.mem.Allocator) Error![]u8 {
+        if (self.node) |id| {
+            const hex = std.fmt.bytesToHex(id, .lower);
+            return std.fmt.allocPrint(allocator_, "n:{s} {d} {s}", .{ &hex, self.slot, self.path }) catch error.NoMemory;
+        }
+        return std.fmt.allocPrint(allocator_, "{d} {s}", .{ self.slot, self.path }) catch error.NoMemory;
+    }
+
+    /// As `PendingBind.ownedBy`.
+    pub fn ownedBy(self: PendingUnbind, node: ?*const node_state.State) bool {
+        const bind: PendingBind = .{ .slot = self.slot, .role = "", .name = "", .path = self.path, .node = self.node };
+        return bind.ownedBy(node);
+    }
+};
+
+/// Validate main's `pending_unbind_key` (#594): a value present must be
+/// well formed. Plain SQL, so also where CWAL is not `available`.
+pub fn validatePendingUnbind(db: *sqlite.Database) Error!void {
+    const value = try metadataValueAlloc(std.heap.c_allocator, db, pending_unbind_key) orelse return;
+    defer std.heap.c_allocator.free(value);
+    if (PendingUnbind.parse(value) == null) return error.BoundStoreInvalid;
+}
+
 /// Read main's member list before anything opens the set: main's
 /// `_zova_bound_stores` rows, read through an `immutable=1` connection that
 /// takes no lock and neither reads nor maps `-wal` and `-shm`. The file
@@ -800,6 +854,10 @@ pub fn reconcile(conn: *Conn) Error!void {
         conn.changeMembers(change);
         conn.refreshMembers(true) catch |err| return mapError(err);
     }
+    // An unbind on a replication-enabled set that stopped before its store
+    // had the plain layout again (#594). A handle that still reads the
+    // store holds it up: the key stays for a later reconcile.
+    if (conn.role == .writer) finishPendingUnbind(conn) catch |err| if (err != error.Busy) return err;
 }
 
 // The transaction layer of a CWAL handle (notes/cwal-integration-260.md §4,
@@ -1582,6 +1640,121 @@ pub fn refuseBindDuringExport(conn: *Conn) Error!void {
         filesystem.setDetail(error.Busy, "a bootstrap export is copying the set; bind the store after it ends", .{});
         return error.Busy;
     }
+}
+
+/// An unbind on a replication-enabled set (#594): `Busy` while a bootstrap
+/// export copies, so the export's members stay its cut's.
+pub fn refuseUnbindDuringExport(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    if (conn.replExportRunning() catch |err| return mapError(err)) {
+        filesystem.setDetail(error.Busy, "a bootstrap export is copying the set; unbind the store after it ends", .{});
+        return error.Busy;
+    }
+}
+
+/// A bind on a replication-enabled set into `slot` (#594): `Busy` while
+/// the history still has a stream there, of a store unbound since the last
+/// durable cut. The cut that omits the slot ends the stream in the store
+/// that makes its envelope count, so a new store in the slot always starts
+/// a new stream after an envelope without the slot.
+pub fn refuseBindIntoDepartedSlot(conn: *Conn, slot: u8) Error!void {
+    if (!available) unreachable;
+    if (conn.replSlotStreaming(slot) catch |err| return mapError(err)) {
+        filesystem.setDetail(error.Busy, "slot {d} held a store unbound since the last replication cut; bind the store after the next cut", .{slot});
+        return error.Busy;
+    }
+}
+
+/// Unbind step 3 on a replication-enabled set (#594), inside the removal
+/// transaction: list the departing store's file (`pending_unbind_key`), so
+/// that a reconcile gives it the plain layout if the unbind stops before
+/// it does. `Busy` if an earlier unbind's file is still listed.
+pub fn writePendingUnbind(conn: *Conn, db: *sqlite.Database, slot: u8) Error!void {
+    if (!available) unreachable;
+    if (try metadataValueAlloc(allocator, db, pending_unbind_key)) |value| {
+        defer allocator.free(value);
+        const earlier = PendingUnbind.parse(value) orelse return error.BoundStoreInvalid;
+        const node = try store_routing.nodeOf(db.handle);
+        if (earlier.ownedBy(if (node) |*n| n else null)) {
+            filesystem.setDetail(error.Busy, "the file of an earlier unbind, {s}, does not have the plain layout yet: a handle still reads it", .{earlier.path});
+            return error.Busy;
+        }
+    }
+    // Test mutation: the store leaves the set protected.
+    if (mutated("unbind-no-unprotect")) return;
+    var pending: PendingUnbind = .{ .slot = slot, .path = conn.paths[slot] };
+    if (try store_routing.nodeOf(db.handle)) |node| pending.node = node.node_id;
+    const value = try pending.format(allocator);
+    defer allocator.free(value);
+    try setAttachedMetadataValue(db, "main", pending_unbind_key, value);
+}
+
+/// After an unbind's removal commit on a replication-enabled set, and in a
+/// writer's reconcile (#594): give the file `pending_unbind_key` lists the
+/// plain layout, as an unbind on a set without replication leaves it, then
+/// delete the key. The store left the set, so no handle writes it: frames
+/// its WAL still holds (an unbind stopped before its TRUNCATE checkpoint)
+/// are checkpointed through a connection of its own, which the CWAL VFS
+/// gives the protected WAL. `Busy` while a handle of any set still holds
+/// the store (`Conn.acquireUnowned`): it has not detached it yet, and its
+/// SQLite may still use the protected WAL name. The key stays then.
+/// Another node's key is inert here.
+pub fn finishPendingUnbind(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    var db = connection(conn);
+    const value = (try metadataValueAlloc(allocator, &db, pending_unbind_key)) orelse return;
+    defer allocator.free(value);
+    const pending = PendingUnbind.parse(value) orelse return error.BoundStoreInvalid;
+    const node = try store_routing.nodeOf(conn.db.?);
+    if (!pending.ownedBy(if (node) |*n| n else null)) return;
+    // The slot's store is attached to this handle: the unbind that wrote
+    // the key has not detached it yet.
+    if (conn.has(pending.slot) and std.mem.eql(u8, conn.paths[pending.slot], pending.path)) return error.Busy;
+    const path = allocator.dupeSentinel(u8, pending.path, 0) catch return error.NoMemory;
+    defer allocator.free(path);
+    if (protect.exists(path.ptr)) {
+        // This handle may still own the store (it retains the ownership of
+        // a store it detached until main's database file holds the commit
+        // that removed it, section 4.7): a FULL checkpoint of main first.
+        if (conn.retainedMask() & (@as(u32, 1) << @intCast(pending.slot)) != 0) {
+            _ = conn.checkpointMainFull() catch {};
+            conn.releaseRetained();
+        }
+        const unowned = (Conn.acquireUnowned(path) catch |err| return mapError(err)) orelse {
+            filesystem.setDetail(error.Busy, "the unbound store {s} keeps its protected layout while a handle still holds it", .{pending.path});
+            return error.Busy;
+        };
+        defer unowned.release();
+        try checkpointDeparted(path);
+        hit("unbind-departed-checkpointed");
+        protect.unprotect(path) catch |err| {
+            if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
+            return mapProtectError(err);
+        };
+        hit("unbind-unprotected");
+    }
+    try db.beginDeclared(Footprint.main);
+    errdefer db.rollback() catch {};
+    try db.exec("delete from main._zova_meta where key = '" ++ pending_unbind_key ++ "'");
+    try db.commit();
+    hit("unbind-key-deleted");
+}
+
+/// A TRUNCATE checkpoint of the store file at `path`, which left the set,
+/// through a connection of its own on the CWAL VFS (P3: it finds the
+/// hidden WAL of a protected file). Nothing to do when its WAL holds no
+/// frame. `Busy` while a handle still reads it.
+fn checkpointDeparted(path: [:0]const u8) Error!void {
+    const state = protect.inspect(path) catch |err| return mapProtectError(err);
+    if ((state.wal_size orelse 0) <= 32 and (state.hidden_size orelse 0) <= 32) return;
+    var handle: ?*sqlite.c.sqlite3 = null;
+    defer _ = sqlite.c.sqlite3_close_v2(handle);
+    if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
+    var log: c_int = 0;
+    var done: c_int = 0;
+    const rc = sqlite.c.sqlite3_wal_checkpoint_v2(handle, "main", sqlite.c.SQLITE_CHECKPOINT_TRUNCATE, &log, &done);
+    if (rc == sqlite.c.SQLITE_BUSY or rc == sqlite.c.SQLITE_LOCKED) return error.Busy;
+    if (rc != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
 
 /// Bind step 6, on a replication-enabled set (#575): give the candidate at

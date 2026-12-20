@@ -5273,6 +5273,17 @@ pub const Conn = struct {
         return conn.exportPinned(r);
     }
 
+    /// Whether slot s still has a stream in the history (#594): a store
+    /// unbound since the last durable cut. Its slot takes no new store
+    /// until a durable envelope omits it.
+    pub fn replSlotStreaming(conn: *Conn, s: usize) ReplError!bool {
+        const r = conn.repl orelse return false;
+        _ = try r.lock(true);
+        defer r.unlock();
+        if (fault.mutated("rebind-before-cut")) return false;
+        return r.state.members[s].status != .absent;
+    }
+
     /// Under the history lock: whether a live export holds a pin. A slot
     /// with a floor whose byte no open file description holds belongs to
     /// an export that died: its floor is zeroed. A failed query counts as
@@ -5909,6 +5920,40 @@ pub const Conn = struct {
         if (!std.mem.eql(u8, recorded, id)) return error.MemberOwned;
         if (!lock(fd, sys.LOCK_SH | sys.LOCK_NB)) return error.Io;
         return fd;
+    }
+
+    /// A store file that left the set (#594), with its gate and its
+    /// ownership (`acquireMember`) taken exclusively: no handle of any set
+    /// holds the store, and openers wait at the gate until `release`.
+    pub const Unowned = struct {
+        gate: c_int,
+        own: c_int,
+
+        pub fn release(u: Unowned) void {
+            _ = sys.close(u.own);
+            _ = sys.close(u.gate);
+        }
+    };
+
+    /// `Unowned` for the store file at `path`, or null while a handle
+    /// holds the store: one that still has it attached, or retains it.
+    pub fn acquireUnowned(path: []const u8) Error!?Unowned {
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        const gate = try openSideFile(full, "mgate");
+        errdefer _ = sys.close(gate);
+        if (!lock(gate, sys.LOCK_EX)) return error.Io;
+        const own = try openSideFile(full, "own");
+        if (sys.flock(own, sys.LOCK_EX | sys.LOCK_NB) != 0) {
+            const held = std.c._errno().* == sys.EWOULDBLOCK;
+            _ = sys.close(own);
+            if (held) {
+                _ = sys.close(gate);
+                return null;
+            }
+            return error.Io;
+        }
+        return .{ .gate = gate, .own = own };
     }
 
     fn onlyHandleInProcess(conn: *Conn) bool {
