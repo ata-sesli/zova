@@ -672,7 +672,9 @@ test "kills: the open that recovers an interrupted re-mint over prepares, killed
     }
 }
 
-pub const remint_loss_tags = crash.cellTags("prep") ++ ",repl_remint_invalidate,repl_remint_out,repl_remint_mint,repl_remint_restart,repl_remint_start,repl_remint_in,node-state-written,node-state-renamed,repl-state_written,promote-prep-written,promote-prep-renamed";
+/// With the manual invalidation's own steps: its named point and its state
+/// store's write, written and synced events.
+pub const remint_loss_tags = crash.cellTags("prep") ++ ",repl-invalidate,repl-state-write,repl-state_synced,repl_remint_invalidate,repl_remint_out,repl_remint_mint,repl_remint_restart,repl_remint_start,repl_remint_in,node-state-written,node-state-renamed,repl-state_written,promote-prep-written,promote-prep-renamed";
 const remint_fail_tags = crash.cellTags("prep") ++ ",repl-state-write,repl-state-sync";
 
 test "power loss at each step of a re-mint over prepares, and ENOSPC or EIO at each prepare file operation or state store, keep every hold and vote, and the retry completes" {
@@ -690,7 +692,7 @@ test "power loss at each step of a re-mint over prepares, and ENOSPC or EIO at e
 
 // -- Mutations ------------------------------------------------------------------------
 
-test "re-mint mutations: no preflight, a late outcome check, no sweep of resolved holds, an unverified restamp, a restart before the files are at 0, an open that skips them, an ignored owed translation, a plain hold, a cut before translation, and an unsynced state or an in-place file are caught" {
+test "re-mint mutations: no preflight, a late outcome check, no sweep of resolved holds, an unverified restamp, a restart before the files are at 0, an open that skips them, an ignored owed translation, a plain hold, a cut before translation, and an unsynced state, an in-place file or an unsynced manual invalidation are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     const checks = [_]*const fn () anyerror!void{ checkRemint, checkPreflight, checkOutcomeFirst, checkUnverified, checkStops, checkFailures };
     for (checks) |check| try check();
@@ -714,7 +716,7 @@ test "re-mint mutations: no preflight, a late outcome check, no sweep of resolve
         std.debug.print("mutation {s}: {any}\n", .{ mutation[0], result });
         try crash.expectCaught(mutation[0], result);
     }
-    for ([_][:0]const u8{ "remint-in-before-sync", "remint-tmp-in-place" }) |mutation| {
+    for ([_][:0]const u8{ "remint-in-before-sync", "remint-tmp-in-place", "invalidate-unsynced" }) |mutation| {
         var context: RemintScenario.Context = undefined;
         try context.init();
         defer context.deinit();

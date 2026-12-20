@@ -98,13 +98,15 @@ export class AsyncDatabase {
       });
   }
 
+  /** `storeFiles` works as in `Database.backupTo`. */
   static restoreBackup(
     source: string,
     destination: string,
     verify = true,
+    storeFiles = false,
   ): Promise<void> {
     return native
-      .asyncRestoreBackup(source, destination, verify)
+      .asyncRestoreBackup(source, destination, verify, storeFiles)
       .catch((error: unknown) => {
         throw normalizeNativeError(error);
       });
@@ -181,16 +183,18 @@ export class AsyncDatabase {
 
   /**
    * `options` reports progress and accepts an `AbortSignal`; a cancelled
-   * backup leaves no destination.
+   * backup leaves no destination. `storeFiles` works as in
+   * `Database.backupTo`.
    */
   backupTo(
     destination: string,
     verify = true,
     options?: ProgressOptions,
+    storeFiles = false,
   ): Promise<void> {
     return this.#enqueue(() =>
       withProgress(options, (progress, cancel) =>
-        this.#native.asyncBackupTo(destination, verify, progress, cancel),
+        this.#native.asyncBackupTo(destination, verify, progress, cancel, storeFiles),
       ),
     );
   }
@@ -468,14 +472,16 @@ export class AsyncDatabase {
     );
   }
 
+  /** `options` and `storeFiles` work as in `backupTo`. */
   compactTo(
     destination: string,
     verify = true,
     options?: ProgressOptions,
+    storeFiles = false,
   ): Promise<void> {
     return this.#enqueue(() =>
       withProgress(options, (progress, cancel) =>
-        this.#native.asyncCompactTo(destination, verify, progress, cancel),
+        this.#native.asyncCompactTo(destination, verify, progress, cancel, storeFiles),
       ),
     );
   }

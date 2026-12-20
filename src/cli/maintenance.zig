@@ -517,9 +517,9 @@ pub fn backupCommand(
     defer db.deinit();
 
     var reporter = progress_output.Reporter.init(stderr, "backup", progress_output.mode(parsed.format, parsed.progress, ctx.stderr_terminal));
-    db.backupTo(destination, .{ .verify = parsed.verify, .progress = reporter.callback() }) catch |err| {
+    db.backupTo(destination, .{ .verify = parsed.verify, .progress = reporter.callback(), .store_files = parsed.store_files }) catch |err| {
         reporter.finish();
-        return operationalErrorFormat(stderr, "backup", parsed.format, err);
+        return copyErrorFormat(stderr, "backup", parsed, err);
     };
     reporter.finish();
     try writeOperationalSuccess(stdout, "backup", parsed, parsed.source_path, parsed.destination_path);
@@ -549,9 +549,10 @@ pub fn compactCommand(
     defer db.deinit();
 
     var reporter = progress_output.Reporter.init(stderr, "compact", progress_output.mode(parsed.format, parsed.progress, ctx.stderr_terminal));
-    db.compactTo(destination, .{ .verify = parsed.verify, .progress = reporter.callback() }) catch |err| {
+    db.compactTo(destination, .{ .verify = parsed.verify, .progress = reporter.callback(), .store_files = parsed.store_files }) catch |err| {
         reporter.finish();
-        return readWriteErrorFormat(stderr, "compact", parsed.format, parsed.source_path, err, operationalErrorFormat);
+        if (err == error.Busy) return readWriteErrorFormat(stderr, "compact", parsed.format, parsed.source_path, err, operationalErrorFormat);
+        return copyErrorFormat(stderr, "compact", parsed, err);
     };
     reporter.finish();
     try writeOperationalSuccess(stdout, "compact", parsed, parsed.source_path, parsed.destination_path);
@@ -642,9 +643,20 @@ pub fn restoreCommand(
     const destination = try allocator.dupeSentinel(u8, parsed.destination_path, 0);
     defer allocator.free(destination);
 
-    zova.restoreBackupWithExtensions(source, destination, .{ .verify = parsed.verify }, ctx.registry) catch |err| return operationalErrorFormat(stderr, "restore", parsed.format, err);
+    zova.restoreBackupWithExtensions(source, destination, .{ .verify = parsed.verify, .store_files = parsed.store_files }, ctx.registry) catch |err| return copyErrorFormat(stderr, "restore", parsed, err);
     try writeOperationalSuccess(stdout, "restore", parsed, parsed.source_path, parsed.destination_path);
     return ExitCode.ok;
+}
+
+/// `operationalErrorFormat`, plus a hint on `Misuse` without
+/// `--store-files`: a set whose stores are all named `default` is copied into
+/// one file, which refuses a store file holding a table Zova does not own
+/// (#574).
+fn copyErrorFormat(stderr: *std.Io.Writer, command: []const u8, parsed: OperationalCommandArgs, err: anyerror) !u8 {
+    const code = try operationalErrorFormat(stderr, command, parsed.format, err);
+    if (err == error.Misuse and !parsed.store_files and parsed.format == .text)
+        try stderr.print("{s}: a bound store file may hold a table a single-file copy would drop; --store-files copies each store into its own file\n", .{command});
+    return code;
 }
 
 fn writeOperationalSuccess(

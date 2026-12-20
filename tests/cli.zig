@@ -52,14 +52,14 @@ test "cli version and help are successful" {
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "format [--json] <database.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "check [--deep] <file.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "backup [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] <source.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "backup [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "compact [--json] [--no-verify] [--progress] [--store-files] <source.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "reclaim [--json] [--max-pages <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication standby status [--json] <standby.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "replication produce [--json] [--min-cut-interval <ms>] <main.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index build [--json] <file.zova> <create-index-sql>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "index status [--json] <file.zova> [name]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] <backup.zova> <destination.zova>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "restore [--json] [--no-verify] [--store-files] <backup.zova> <destination.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "split (--objects | --vectors | --graphs) [--json] [--name <name>] <main.zova> <store.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "doctor [--json] [--limit <n>] <file.zova>") != null);
     try std.testing.expect(std.mem.indexOf(u8, help.stdout, "salvage --dry-run [--json] [--limit <n>] <source.zova>") != null);
@@ -3092,6 +3092,165 @@ test "cli backup compact and restore copy named stores into their own files" {
         defer copy.deinit();
         try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
         try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
+    }
+}
+
+test "cli backup compact and restore refuse an all-default set with an application table in a store file without --store-files (#574)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "ledger-ops-source.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "ledger-ops-graphs.zova");
+    const inline_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "ledger-ops-inline.zova");
+    const backup_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "ledger-ops-backup.zova");
+    const compact_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "ledger-ops-compact.zova");
+    const restored_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "ledger-ops-restored.zova");
+    try zova.createGraphStore(store_path);
+    {
+        var db = try createPlain(source_path);
+        defer db.deinit();
+        try db.bindGraphStore(store_path);
+        try db.createGraph("g");
+        try db.exec("create table graph_store.ledger (request integer primary key); insert into graph_store.ledger values (11)");
+    }
+
+    for ([_][]const u8{ "backup", "compact" }) |command| {
+        var refused = try runCli(&.{ "zova", command, source_path, inline_path });
+        defer refused.deinit();
+        try std.testing.expect(refused.code != 0);
+        try expectContains(refused.stderr, "Misuse");
+        try expectContains(refused.stderr, "--store-files");
+        try std.testing.expect(std.c.access(inline_path.ptr, 0) != 0);
+    }
+
+    var backup = try runCli(&.{ "zova", "backup", "--store-files", source_path, backup_path });
+    defer backup.deinit();
+    try std.testing.expectEqual(@as(u8, 0), backup.code);
+    var compact = try runCli(&.{ "zova", "compact", "--json", "--store-files", source_path, compact_path });
+    defer compact.deinit();
+    try std.testing.expectEqual(@as(u8, 0), compact.code);
+    var refused_restore = try runCli(&.{ "zova", "restore", backup_path, inline_path });
+    defer refused_restore.deinit();
+    try std.testing.expect(refused_restore.code != 0);
+    try expectContains(refused_restore.stderr, "--store-files");
+    try std.testing.expect(std.c.access(inline_path.ptr, 0) != 0);
+    var restore = try runCli(&.{ "zova", "restore", "--store-files", backup_path, restored_path });
+    defer restore.deinit();
+    try std.testing.expectEqual(@as(u8, 0), restore.code);
+
+    var duplicate = try runCli(&.{ "zova", "backup", "--store-files", "--store-files", source_path, inline_path });
+    defer duplicate.deinit();
+    try std.testing.expectEqual(@as(u8, 2), duplicate.code);
+    try expectContains(duplicate.stderr, "duplicate --store-files");
+
+    for ([_][:0]const u8{ backup_path, compact_path, restored_path }) |copy_path| {
+        const stem = copy_path[0 .. copy_path.len - ".zova".len];
+        var copy_store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const copy_store_path = try std.fmt.bufPrintSentinel(&copy_store_buffer, "{s}.graphs.default.zova", .{stem}, 0);
+        try std.testing.expect(std.c.access(copy_store_path.ptr, 0) == 0);
+        var deep = try runCli(&.{ "zova", "check", "--deep", copy_path });
+        defer deep.deinit();
+        try std.testing.expectEqual(@as(u8, 0), deep.code);
+
+        var copy = try zova.Database.open(copy_path);
+        defer copy.deinit();
+        try std.testing.expect(try copy.hasGraph("g"));
+        var stmt = try copy.prepare("select request from graph_store.ledger");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 11), stmt.columnInt64(0));
+    }
+}
+
+test "cli salvage keeps and reports application tables in a store file, for an all-default and a named set (#574)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    inline for (.{ .{ "default", "vector_store" }, .{ "books", "vector_store_books" } }) |case| {
+        const name = case[0];
+        const schema = case[1];
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "salvage-ledger-" ++ name ++ ".zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "salvage-ledger-" ++ name ++ "-vectors.zova");
+        const destination_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "salvage-ledger-" ++ name ++ "-salvaged.zova");
+        try zova.createVectorStore(store_path);
+        {
+            var db = try createPlain(source_path);
+            defer db.deinit();
+            try db.bindNamedStore(.vector, name, store_path);
+            try db.exec(
+                "create table " ++ schema ++ ".ledger (id integer primary key, amount integer not null);" ++
+                    "create index " ++ schema ++ ".ledger_amount on ledger (amount);" ++
+                    "create view " ++ schema ++ ".ledger_total as select sum(amount) as total from ledger;" ++
+                    "create trigger " ++ schema ++ ".ledger_guard before delete on ledger begin select raise(abort, 'kept'); end;" ++
+                    "insert into " ++ schema ++ ".ledger (amount) values (4), (5);" ++
+                    // Salvage cannot insert a stored generated column's value,
+                    // so this row is skipped and reported.
+                    "create table " ++ schema ++ ".derived (id integer primary key, value text not null, value_len integer generated always as (length(value)) stored);" ++
+                    "insert into " ++ schema ++ ".derived (value) values ('store-secret-row-value');",
+            );
+        }
+
+        var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", source_path });
+        defer dry_run.deinit();
+        try expectCliCode(&dry_run, 0);
+        var dry_json = try parseJson(dry_run.stdout);
+        defer dry_json.deinit();
+        const planned = dry_json.value.object.get("store_user_sql").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), planned.len);
+        try expectJsonString(planned[0].object, "kind", "vector");
+        try expectJsonString(planned[0].object, "name", name);
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(planned[0].object, "recoverable", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_schema_objects"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_rows"));
+
+        var dry_text = try runCli(&.{ "zova", "salvage", "--dry-run", source_path });
+        defer dry_text.deinit();
+        try expectCliCode(&dry_text, 0);
+        try expectContains(dry_text.stdout, "store=vector:" ++ name ++ " recoverable_user_tables=2 recoverable_user_schema_objects=3 recoverable_user_rows=3");
+
+        var salvage = try runCli(&.{ "zova", "salvage", "--json", source_path, destination_path });
+        defer salvage.deinit();
+        try expectCliCode(&salvage, 0);
+        try std.testing.expect(std.mem.indexOf(u8, salvage.stdout, "store-secret-row-value") == null);
+        var json = try parseJson(salvage.stdout);
+        defer json.deinit();
+        const root = json.value.object;
+        try expectJsonString(root, "status", "ok");
+        try expectJsonBool(root, "destination_verified", true);
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(root, "copied", "user_tables"));
+        const stores = root.get("store_user_sql").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), stores.len);
+        try expectJsonString(stores[0].object, "name", name);
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stores[0].object, "copied", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(stores[0].object, "copied", "user_schema_objects"));
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stores[0].object, "copied", "user_rows"));
+        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stores[0].object, "skipped", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(stores[0].object, "skipped", "user_schema_objects"));
+        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stores[0].object, "skipped", "user_rows"));
+
+        const stem = destination_path[0 .. destination_path.len - ".zova".len];
+        var copy_store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const copy_store_path = try std.fmt.bufPrintSentinel(&copy_store_buffer, "{s}.vectors." ++ name ++ ".zova", .{stem}, 0);
+        try std.testing.expect(std.c.access(copy_store_path.ptr, 0) == 0);
+        var deep = try runCli(&.{ "zova", "check", "--deep", destination_path });
+        defer deep.deinit();
+        try std.testing.expectEqual(@as(u8, 0), deep.code);
+
+        var copy = try zova.Database.open(destination_path);
+        defer copy.deinit();
+        inline for (.{
+            .{ "select total from " ++ schema ++ ".ledger_total", 9 },
+            .{ "select count(*) from " ++ schema ++ ".sqlite_schema where type in ('index', 'trigger') and name like 'ledger\\_%' escape '\\'", 2 },
+            .{ "select count(*) from " ++ schema ++ ".derived", 0 },
+        }) |query| {
+            var stmt = try copy.prepare(query[0]);
+            defer stmt.deinit();
+            try std.testing.expectEqual(.row, try stmt.step());
+            try std.testing.expectEqual(@as(i64, query[1]), stmt.columnInt64(0));
+        }
+        try std.testing.expectError(error.Constraint, copy.exec("delete from " ++ schema ++ ".ledger"));
     }
 }
 
