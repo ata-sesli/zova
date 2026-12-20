@@ -802,8 +802,8 @@ test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep mi
 //   frames on both members (`failedCommit`).
 // The set has a third member, s2, that T does not write. The process that
 // truncates then commits k 3 on m1 and m2, having read main (a declared
-// transaction, whose reservation of main runs the death check), and
-// closes. That commit's marker on m1 is newer than T's, and it does not
+// transaction, whose reservation of main runs the death check), then k 4
+// on m1 and m2, and closes. That commit's marker on m1 is newer than T's, and it does not
 // sync main's WAL: if main's truncation was not durable, T's frames come
 // back, and recovery would keep T on main (m1 has a newer marker) beside
 // k 3. (A commit to one member takes no marker number, and one that writes
@@ -898,6 +898,19 @@ fn undoWrite(paths: []const []const u8, path: Undo) u8 {
         return undo_write_failed;
     };
     conn.exec("insert into m2.t values (3, 'x')") catch {
+        conn.rollbackOpen();
+        return undo_write_failed;
+    };
+    conn.commit() catch return undo_write_failed;
+    // k 4, on m1 and m2 again: a second window, before close's checkpoint
+    // syncs main's WAL, in which a later commit is durable and main's
+    // truncation may not be.
+    conn.exec("begin") catch return undo_write_failed;
+    conn.exec("insert into m1.t values (4, 'x')") catch {
+        conn.rollbackOpen();
+        return undo_write_failed;
+    };
+    conn.exec("insert into m2.t values (4, 'x')") catch {
         conn.rollbackOpen();
         return undo_write_failed;
     };
@@ -1029,7 +1042,11 @@ fn undoCheck(path: Undo, paths: []const []const u8, sweep: *UndoSweep) !void {
     const t_m1 = try count(conn, "select count(*) from m1.t where k = 2");
     const after = try count(conn, "select count(*) from m1.t where k = 3");
     try std.testing.expectEqual(after, try count(conn, "select count(*) from m2.t where k = 3"));
-    // k 3 was committed after T was undone, and read main without it.
+    const k4 = try count(conn, "select count(*) from m1.t where k = 4");
+    try std.testing.expectEqual(k4, try count(conn, "select count(*) from m2.t where k = 4"));
+    try std.testing.expect(k4 == 0 or after == 1);
+    // k 3 and k 4 were committed after T was undone, and k 3 read main
+    // without it.
     if ((path != .discard and t_main != t_m1) or (after != 0 and t_main + t_m1 != 0)) {
         sweep.broken += 1;
         return;
