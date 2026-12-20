@@ -17,6 +17,12 @@ const c = @import("sqlite_c");
 const sqlite = @import("sqlite.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const node_state = @import("cwal/node_state.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+
+/// `-Dpowerloss-scale=large` (#370 S1 step 5): the crash sweeps' fixtures
+/// grow to 8 members, and their commits write more than one page per
+/// member.
+pub const large = cwal_set.available and cwal.PowerLossRounds.large;
 
 pub const history = [16]u8{ 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
 pub const page_size = 4096;
@@ -217,8 +223,22 @@ pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
 }
 
 /// The source's envelope sequence: ordinary changes on main and on several
-/// members, a bind, growth, shrink (VACUUM), an unbind and a slot reuse.
-pub const steps = [_]Step{
+/// members, a bind, growth, shrink (VACUUM), an unbind and a slot reuse;
+/// with `large`, then five more binds to 8 members, and a commit of rows of
+/// three pages each on all of them.
+pub const steps = small_steps ++ if (large) large_steps else [0]Step{};
+
+const big_row = "insert into t(v) values (randomblob(9000))";
+const large_steps = [_]Step{
+    .{ .bind = .{ 1, 11 }, .sql = &.{ .{ 0, big_row }, .{ 1, big_row } } },
+    .{ .bind = .{ 2, 12 }, .sql = &.{ .{ 2, big_row }, .{ 5, big_row } } },
+    .{ .bind = .{ 4, 13 }, .sql = &.{ .{ 3, big_row }, .{ 4, big_row } } },
+    .{ .bind = .{ 6, 14 }, .sql = &.{.{ 6, big_row }} },
+    .{ .bind = .{ 7, 15 }, .sql = &.{ .{ 7, big_row }, .{ 0, "delete from t where k = 1" } } },
+    .{ .sql = &.{ .{ 0, big_row }, .{ 1, big_row }, .{ 2, big_row }, .{ 3, big_row }, .{ 4, big_row }, .{ 5, big_row }, .{ 6, big_row }, .{ 7, big_row } } },
+};
+
+const small_steps = [_]Step{
     .{ .sql = &.{.{ 0, "insert into t(v) values (randomblob(3000)), (randomblob(100))" }} },
     .{ .bind = .{ 3, 7 }, .sql = &.{ .{ 0, "insert into t(v) values ('bind 3')" }, .{ 3, "insert into t(v) values (randomblob(500))" } } },
     .{ .sql = &.{ .{ 0, "update t set v = randomblob(200) where k = 1" }, .{ 3, "insert into t(v) select randomblob(3000) from (select 1 union all select 2 union all select 3 union all select 4 union all select 5 union all select 6)" } } },

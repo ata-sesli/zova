@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
         b.option(u32, "powerloss-seeds", "Power-loss seed rounds per event in the hooked crash sweeps (default 1)") orelse 1,
         b.option([]const u8, "powerloss-shard", "Run shard i of n of the power-loss seed rounds, as i/n (default 1/1)") orelse "1/1",
         b.option(u32, "powerloss-exhaustive", "Also run every outcome of each power loss with at most N unsynced writes, N <= 6 (default 0: off)") orelse 0,
+        b.option(PowerLossSweep.Scale, "powerloss-scale", "Fixtures of the crash sweeps: small, or large (8 members, multi-page commits, segment roll-over) (default small)") orelse .small,
     );
     const enable_dynamic_extensions = b.option(bool, "enable-dynamic-extensions", "Enable dynamic .zovaext loading") orelse true;
     // Portable C/C++ plugin fixtures load on every native dynamic-loading
@@ -1469,22 +1470,27 @@ fn packageVersion(_: *std.Build) []const u8 {
 /// `-Dpowerloss-exhaustive=N` (S1 step 7): each power loss with at most N
 /// unsynced writes also runs once per outcome, 4^N at most, which the
 /// shards share (`cwal.PowerLossOutcomes`).
+/// `-Dpowerloss-scale=large` (S1 step 5): the sweeps' fixtures grow to 8
+/// members and multi-page commits (`cwal.PowerLossRounds.large`).
 const PowerLossSweep = struct {
     seeds: u32,
     shard: u32,
     shards: u32,
     exhaustive: u32,
+    scale: Scale,
 
-    const default: PowerLossSweep = .{ .seeds = 1, .shard = 0, .shards = 1, .exhaustive = 0 };
+    const Scale = enum { small, large };
 
-    fn init(seeds: u32, shard: []const u8, exhaustive: u32) PowerLossSweep {
+    const default: PowerLossSweep = .{ .seeds = 1, .shard = 0, .shards = 1, .exhaustive = 0, .scale = .small };
+
+    fn init(seeds: u32, shard: []const u8, exhaustive: u32, scale: Scale) PowerLossSweep {
         const slash = std.mem.indexOfScalar(u8, shard, '/') orelse std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
         const i = std.fmt.parseInt(u32, shard[0..slash], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
         const n = std.fmt.parseInt(u32, shard[slash + 1 ..], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
         if (n == 0 or i == 0 or i > n) std.debug.panic("-Dpowerloss-shard={s}: expected 1 <= i <= n", .{shard});
         if (seeds == 0 or seeds % n != 0) std.debug.panic("-Dpowerloss-seeds={d} is not a multiple of the {d} shards", .{ seeds, n });
         if (exhaustive > 6) std.debug.panic("-Dpowerloss-exhaustive={d}: at most 6", .{exhaustive});
-        return .{ .seeds = seeds, .shard = i - 1, .shards = n, .exhaustive = exhaustive };
+        return .{ .seeds = seeds, .shard = i - 1, .shards = n, .exhaustive = exhaustive, .scale = scale };
     }
 
     fn add(sweep: PowerLossSweep, options: *std.Build.Step.Options) void {
@@ -1492,6 +1498,7 @@ const PowerLossSweep = struct {
         options.addOption(u32, "powerloss_shard", sweep.shard);
         options.addOption(u32, "powerloss_shards", sweep.shards);
         options.addOption(u32, "powerloss_exhaustive", sweep.exhaustive);
+        options.addOption(bool, "powerloss_large", sweep.scale == .large);
     }
 };
 

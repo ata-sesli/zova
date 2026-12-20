@@ -40,10 +40,19 @@ pub fn cut(db: *Database) !u64 {
 
 /// A replication-enabled set: main with table `t`, and vector store `vec`
 /// bound before replication was enabled (a replicated set binds nothing).
+/// `-Dpowerloss-scale=large` (#370 S1 step 5): a set with a store has six
+/// object stores more (8 members), and each `a3Txn` writes rows and
+/// objects of more than two pages to all of them.
+pub const large = cwal_set.available and cwal.PowerLossRounds.large;
+pub const extra_stores = if (large) 6 else 0;
+const big_bytes = 9000;
+
 pub const Set = struct {
-    buffers: [2][std.fs.max_path_bytes]u8 = undefined,
+    buffers: [2 + extra_stores][std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
     store: [:0]const u8 = undefined,
+    /// With `large`: object stores `o1` to `o6`, slots 2 to 7.
+    extra: [extra_stores][:0]const u8 = undefined,
 
     pub fn create(self: *Set, tmp: *std.testing.TmpDir, with_store: bool) !void {
         self.main = try testingDbPath(&self.buffers[0], tmp.sub_path[0..], "main.zova");
@@ -57,6 +66,12 @@ pub const Set = struct {
                 try db.bindNamedStore(.vector, "vec", self.store);
                 const view = try (try db.storeView(.vector, "vec")).vectors();
                 try view.createVectorCollection("vec", .{ .dimensions = 2, .metric = .l2 });
+                for (&self.extra, 0..) |*path, i| {
+                    var name_buf: [16]u8 = undefined;
+                    path.* = try testingDbPath(&self.buffers[2 + i], tmp.sub_path[0..], try std.fmt.bufPrint(&name_buf, "o{d}.zova", .{i + 1}));
+                    try zova.createObjectStore(path.*);
+                    try db.bindNamedStore(.object, extraName(&name_buf, i), path.*);
+                }
             }
             try db.enableReplication(.{});
         }
@@ -878,10 +893,23 @@ pub fn a3Txn(db: *Database, w: usize, n: usize) !void {
     var sql_buf: [96]u8 = undefined;
     try db.begin();
     errdefer db.rollback() catch {};
-    try db.exec(try std.fmt.bufPrintSentinel(&sql_buf, "insert into t values ('{s}', randomblob(300))", .{key}, 0));
+    try db.exec(try std.fmt.bufPrintSentinel(&sql_buf, "insert into t values ('{s}', randomblob({d}))", .{ key, if (large) big_bytes else 300 }, 0));
     const view = try (try db.storeView(.vector, "vec")).vectors();
     try view.putVector("vec", key, .{ .f32 = &.{ @floatFromInt(w), @floatFromInt(n) } });
+    for (0..extra_stores) |i| {
+        // Bytes of this key and store alone: content addressing stores
+        // them anew.
+        var bytes: [big_bytes]u8 = undefined;
+        var prng = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(i, key));
+        prng.random().bytes(&bytes);
+        var name_buf: [16]u8 = undefined;
+        _ = try (try (try db.storeView(.object, extraName(&name_buf, i))).objects()).putObject(&bytes);
+    }
     try db.commit();
+}
+
+fn extraName(buf: *[16]u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "o{d}", .{i + 1}) catch unreachable;
 }
 
 /// A writer process: its open (retried on Busy), its transactions (retried
