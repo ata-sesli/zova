@@ -3163,6 +3163,97 @@ test "cli backup compact and restore refuse an all-default set with an applicati
     }
 }
 
+test "cli salvage keeps and reports application tables in a store file, for an all-default and a named set (#574)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    inline for (.{ .{ "default", "vector_store" }, .{ "books", "vector_store_books" } }) |case| {
+        const name = case[0];
+        const schema = case[1];
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "salvage-ledger-" ++ name ++ ".zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "salvage-ledger-" ++ name ++ "-vectors.zova");
+        const destination_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "salvage-ledger-" ++ name ++ "-salvaged.zova");
+        try zova.createVectorStore(store_path);
+        {
+            var db = try createPlain(source_path);
+            defer db.deinit();
+            try db.bindNamedStore(.vector, name, store_path);
+            try db.exec(
+                "create table " ++ schema ++ ".ledger (id integer primary key, amount integer not null);" ++
+                    "create index " ++ schema ++ ".ledger_amount on ledger (amount);" ++
+                    "create view " ++ schema ++ ".ledger_total as select sum(amount) as total from ledger;" ++
+                    "create trigger " ++ schema ++ ".ledger_guard before delete on ledger begin select raise(abort, 'kept'); end;" ++
+                    "insert into " ++ schema ++ ".ledger (amount) values (4), (5);" ++
+                    // Salvage cannot insert a stored generated column's value,
+                    // so this row is skipped and reported.
+                    "create table " ++ schema ++ ".derived (id integer primary key, value text not null, value_len integer generated always as (length(value)) stored);" ++
+                    "insert into " ++ schema ++ ".derived (value) values ('store-secret-row-value');",
+            );
+        }
+
+        var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", source_path });
+        defer dry_run.deinit();
+        try expectCliCode(&dry_run, 0);
+        var dry_json = try parseJson(dry_run.stdout);
+        defer dry_json.deinit();
+        const planned = dry_json.value.object.get("store_user_sql").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), planned.len);
+        try expectJsonString(planned[0].object, "kind", "vector");
+        try expectJsonString(planned[0].object, "name", name);
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(planned[0].object, "recoverable", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_schema_objects"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_rows"));
+
+        var dry_text = try runCli(&.{ "zova", "salvage", "--dry-run", source_path });
+        defer dry_text.deinit();
+        try expectCliCode(&dry_text, 0);
+        try expectContains(dry_text.stdout, "store=vector:" ++ name ++ " recoverable_user_tables=2 recoverable_user_schema_objects=3 recoverable_user_rows=3");
+
+        var salvage = try runCli(&.{ "zova", "salvage", "--json", source_path, destination_path });
+        defer salvage.deinit();
+        try expectCliCode(&salvage, 0);
+        try std.testing.expect(std.mem.indexOf(u8, salvage.stdout, "store-secret-row-value") == null);
+        var json = try parseJson(salvage.stdout);
+        defer json.deinit();
+        const root = json.value.object;
+        try expectJsonString(root, "status", "ok");
+        try expectJsonBool(root, "destination_verified", true);
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(root, "copied", "user_tables"));
+        const stores = root.get("store_user_sql").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), stores.len);
+        try expectJsonString(stores[0].object, "name", name);
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stores[0].object, "copied", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(stores[0].object, "copied", "user_schema_objects"));
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stores[0].object, "copied", "user_rows"));
+        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stores[0].object, "skipped", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(stores[0].object, "skipped", "user_schema_objects"));
+        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stores[0].object, "skipped", "user_rows"));
+
+        const stem = destination_path[0 .. destination_path.len - ".zova".len];
+        var copy_store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const copy_store_path = try std.fmt.bufPrintSentinel(&copy_store_buffer, "{s}.vectors." ++ name ++ ".zova", .{stem}, 0);
+        try std.testing.expect(std.c.access(copy_store_path.ptr, 0) == 0);
+        var deep = try runCli(&.{ "zova", "check", "--deep", destination_path });
+        defer deep.deinit();
+        try std.testing.expectEqual(@as(u8, 0), deep.code);
+
+        var copy = try zova.Database.open(destination_path);
+        defer copy.deinit();
+        inline for (.{
+            .{ "select total from " ++ schema ++ ".ledger_total", 9 },
+            .{ "select count(*) from " ++ schema ++ ".sqlite_schema where type in ('index', 'trigger') and name like 'ledger\\_%' escape '\\'", 2 },
+            .{ "select count(*) from " ++ schema ++ ".derived", 0 },
+        }) |query| {
+            var stmt = try copy.prepare(query[0]);
+            defer stmt.deinit();
+            try std.testing.expectEqual(.row, try stmt.step());
+            try std.testing.expectEqual(@as(i64, query[1]), stmt.columnInt64(0));
+        }
+        try std.testing.expectError(error.Constraint, copy.exec("delete from " ++ schema ++ ".ledger"));
+    }
+}
+
 test "cli --name binds, splits, lists and unbinds named stores, and --store reads each (#299)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

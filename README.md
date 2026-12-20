@@ -1098,7 +1098,12 @@ good backup is still preferred when one exists. `check`, `doctor`, `info`,
 (`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a set whose
 stores are all named `default` into one file, and any other set as a set: each
 store goes into its own new file, `<stem>.<kind>s.<name>.zova`, bound to the
-salvaged main. None of those files may already exist. Since v1.0.0, salvage is
+salvaged main. None of those files may already exist. Salvage also copies the
+tables, rows, indexes, views and triggers an application created in a store
+file, into the salvaged store of the same kind and name; a set whose store
+files hold any is written as a set even when every store is named `default`.
+The report counts them per store (`store_user_sql`), with the rows it could not
+copy as skipped. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
