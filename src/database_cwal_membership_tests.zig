@@ -701,43 +701,47 @@ fn sweepFrom(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, f
     var violations: usize = 0;
     var at: u64 = first;
     var runs: usize = 0;
-    while (runs < max_runs) : ({
+    events: while (runs < max_runs) : ({
         at += stride;
         runs += 1;
     }) {
-        var d = Dir.init();
-        defer d.deinit();
-        var case = try Case.init(&d, op);
-        try case.setup(false);
-        var at_buf: [24]u8 = undefined;
-        var seed_buf: [24]u8 = undefined;
-        var env: [8][2][:0]const u8 = undefined;
-        var n: usize = 0;
-        env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) };
-        n += 1;
-        if (powerloss_seed) |seed| {
-            env[n] = .{ "CWAL_POWERLOSS", "1" };
-            env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{seed + at}, 0) };
-            n += 2;
-        }
-        for (env_extra) |kv| {
-            env[n] = kv;
+        // Every outcome of a small power loss (`cwal.PowerLossOutcomes`).
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            var d = Dir.init();
+            defer d.deinit();
+            var case = try Case.init(&d, op);
+            try case.setup(false);
+            var at_buf: [24]u8 = undefined;
+            var seed_buf: [24]u8 = undefined;
+            var env: [8][2][:0]const u8 = undefined;
+            var n: usize = 0;
+            env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) };
             n += 1;
+            if (powerloss_seed) |seed| {
+                env[n] = .{ "CWAL_POWERLOSS", "1" };
+                env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{seed + at}, 0) };
+                n += 2;
+            }
+            for (env_extra) |kv| {
+                env[n] = kv;
+                n += 1;
+            }
+            var child = try Child.spawn(env[0..n], &case, Case.run);
+            const outcome = child.wait();
+            if (outcome == .failed) {
+                violations += 1;
+                std.debug.print("{s} crash at {d}: the operation failed\n", .{ @tagName(op), at });
+                continue :events;
+            }
+            // Finished: the operation completed before event `at`.
+            const expect: Expect = if (outcome == .finished) .new else .either;
+            if (verify(&case, expect)) |text| {
+                violations += 1;
+                std.debug.print("{s} crash at {d}{s}: {s}\n", .{ @tagName(op), at, if (powerloss_seed != null) " (power loss)" else "", text });
+            }
+            if (outcome == .finished) break :events;
         }
-        var child = try Child.spawn(env[0..n], &case, Case.run);
-        const outcome = child.wait();
-        if (outcome == .failed) {
-            violations += 1;
-            std.debug.print("{s} crash at {d}: the operation failed\n", .{ @tagName(op), at });
-            continue;
-        }
-        // Finished: the operation completed before event `at`.
-        const expect: Expect = if (outcome == .finished) .new else .either;
-        if (verify(&case, expect)) |text| {
-            violations += 1;
-            std.debug.print("{s} crash at {d}{s}: {s}\n", .{ @tagName(op), at, if (powerloss_seed != null) " (power loss)" else "", text });
-        }
-        if (outcome == .finished) break;
     }
     return violations;
 }
