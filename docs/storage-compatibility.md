@@ -1032,7 +1032,13 @@ The flags are new bits in the existing `flags` fields, so no request struct
 changes. A library without them refuses the bits with `ZOVA_INVALID_ARGUMENT`.
 The browser package copies inline and does not take the option.
 
-A migration copies each store file whole, so it keeps such a table.
+A migration copies each store file whole, so it keeps such a table. Since
+2.0.0 `zova salvage` keeps it too: it copies the tables, readable rows,
+indexes, views and triggers an application created in each store file into the
+salvaged store of the same kind and name, writes a set whose store files hold
+any as a set even when every store is named `default`, and counts them per
+store in its report (`store_user_sql`), with rows it could not copy as
+skipped. Earlier releases' salvage dropped them.
 
 ## What a migration preserves
 
