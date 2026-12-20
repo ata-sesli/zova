@@ -1,0 +1,196 @@
+//! #590: a member's WAL must stay bounded under a steady writer.
+//!
+//! CWAL checkpoints a member before a write transaction once its WAL holds
+//! `autocheckpoint` (1000) frames no checkpoint copied, and at most once per
+//! 1000 frames (`Conn.autoCheckpoint`, #348). SQLite restarts the WAL only at
+//! the next write transaction's begin, and only if the WAL is then fully
+//! checkpointed and it can take read slots 1..4 exclusive. A refusal at that
+//! moment is not retried for another 1000 frames, so a refusal at nearly
+//! every attempt makes the WAL grow without bound:
+//! - on a replication source, the gate (#360 G1) refuses while the history
+//!   has not copied every frame, or while the producer holds the state lock;
+//! - on any CWAL set, a standby included, a reader whose snapshot is open at
+//!   that moment holds a read slot.
+//! These tests fail until #590 is fixed.
+
+const std = @import("std");
+const testing = std.testing;
+const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const replication = @import("replication.zig");
+const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+
+const Database = zova.Database;
+
+/// Commits each test makes: about 12 checkpoint intervals of 1000 frames.
+const commits = 12_000;
+/// The bound: six checkpoint intervals of 4 KiB frames. A set without the
+/// defect stays near one interval (4 MiB); with it, the WAL holds every
+/// frame of the run (about 50 MiB).
+const wal_bound = 6 * 1000 * (4096 + 24);
+
+fn open(path: [:0]const u8) !Database {
+    return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
+}
+
+fn fileSize(path: []const u8) u64 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return 0;
+    const fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return 0;
+    defer _ = std.c.close(fd);
+    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    return if (end < 0) 0 else @intCast(end);
+}
+
+/// A set with table `t` at `<tmp>/main.zova`; with replication, its streams
+/// started and envelope 1 cut.
+fn createSet(buf: []u8, tmp: *std.testing.TmpDir, replicated: bool) ![:0]const u8 {
+    const path = try testingDbPath(buf, tmp.sub_path[0..], "main.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        if (replicated) try db.enableReplication(.{});
+    }
+    if (replicated) {
+        var db = try open(path);
+        defer db.deinit();
+        _ = try cwal_set.replicationCut(db.cwal_conn.?);
+    }
+    return path;
+}
+
+/// Main's WAL: `-zwal` while replication protects the set.
+fn walPath(buf: []u8, path: []const u8, replicated: bool) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}-{s}", .{ path, if (replicated) "zwal" else "wal" });
+}
+
+/// `commits` one-row commits of a 1000-byte blob; `after(i)` runs after
+/// commit i. Returns main's largest WAL size.
+fn write(db: *Database, wal: []const u8, ctx: anytype, comptime after: fn (@TypeOf(ctx), usize) anyerror!void) !u64 {
+    var peak: u64 = 0;
+    for (0..commits) |i| {
+        try db.exec("insert into t values (randomblob(1000))");
+        try after(ctx, i);
+        peak = @max(peak, fileSize(wal));
+    }
+    return peak;
+}
+
+fn expectBounded(what: []const u8, peak: u64) !void {
+    if (peak > wal_bound) {
+        std.debug.print("#590 {s}: WAL peak {d} KiB, bound {d} KiB\n", .{ what, peak / 1024, wal_bound / 1024 });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn cutEvery10(db: *Database, i: usize) !void {
+    if (i % 10 == 9) _ = try cwal_set.replicationCut(db.cwal_conn.?);
+}
+
+test "#590: a source's WAL stays bounded when the history copies all but the last few commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createSet(&buf, &tmp, true);
+    var wal_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, true);
+
+    var db = try open(path);
+    defer db.deinit();
+    // Copy lag never exceeds 9 commits; nothing reads.
+    try expectBounded("cut every 10 commits", try write(&db, wal, &db, cutEvery10));
+}
+
+fn noop(_: void, _: usize) !void {}
+
+const ProducerThread = struct {
+    producer: replication.Producer,
+    result: ?anyerror = null,
+    thread: std.Thread = undefined,
+
+    fn main(self: *ProducerThread) void {
+        self.producer.run() catch |err| {
+            self.result = err;
+        };
+    }
+};
+
+test "#590: a source's WAL stays bounded while the producer runs" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createSet(&buf, &tmp, true);
+    var wal_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, true);
+
+    var p: ProducerThread = .{ .producer = try replication.Producer.open(path, .{}) };
+    p.thread = try std.Thread.spawn(.{}, ProducerThread.main, .{&p});
+    var db = try open(path);
+    defer db.deinit();
+    const peak = write(&db, wal, {}, noop);
+    p.producer.stop();
+    p.thread.join();
+    p.producer.close();
+    if (p.result) |err| return err;
+    const st = try db.replicationStatus(testing.allocator);
+    // The producer kept up: the copy lag is far below the 1 GiB limit.
+    try testing.expect(st.invalidated == false);
+    try expectBounded("producer running", try peak);
+}
+
+const ReaderThread = struct {
+    path: [:0]const u8,
+    stop: std.atomic.Value(bool) = .init(false),
+    reads: usize = 0,
+    result: ?anyerror = null,
+    thread: std.Thread = undefined,
+
+    fn main(self: *ReaderThread) void {
+        self.loop() catch |err| {
+            self.result = err;
+        };
+    }
+
+    /// Back-to-back read transactions, as a standby's readers run them.
+    fn loop(self: *ReaderThread) !void {
+        var db = try Database.openWithOptions(self.path, .{ .read_only = true, .busy_timeout_ms = 5000 });
+        defer db.deinit();
+        while (!self.stop.load(.seq_cst)) {
+            try db.begin();
+            var stmt = try db.sqlite_db.prepare("select count(*) from t");
+            _ = stmt.step() catch |err| {
+                stmt.deinit();
+                db.rollback() catch {};
+                return err;
+            };
+            stmt.deinit();
+            try db.commit();
+            self.reads += 1;
+        }
+    }
+};
+
+test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createSet(&buf, &tmp, false);
+    var wal_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, false);
+
+    var r: ReaderThread = .{ .path = path };
+    r.thread = try std.Thread.spawn(.{}, ReaderThread.main, .{&r});
+    var db = try open(path);
+    defer db.deinit();
+    const peak = write(&db, wal, {}, noop);
+    r.stop.store(true, .seq_cst);
+    r.thread.join();
+    if (r.result) |err| return err;
+    try testing.expect(r.reads > 0);
+    try expectBounded("continuous reader", try peak);
+}
