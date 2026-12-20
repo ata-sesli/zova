@@ -811,7 +811,18 @@ pub const Source = struct {
         const empty = m.frame == 0 and seen == 0;
         const resumed = empty and m.seal != .none and !std.mem.eql(u8, &m.seal_salts, &m.salts) and
             std.mem.eql(u8, &m.seal_salts, &live.salts) and live.mx >= m.seal_frame;
-        if (!sealed and !empty) return src.discontinuity(s);
+        if (!sealed and !empty) {
+            // Test mutation (#370 step 4): the new generation is adopted,
+            // durably, before the discontinuity is recorded.
+            if (cwal.hooks and cwal.fault.mutated("discontinuity-adopt-first")) {
+                m.generation += 1;
+                m.salts = live.salts;
+                m.checksum = @splat(0);
+                m.frame = 0;
+                try src.store(null);
+            }
+            return src.discontinuity(s);
+        }
         m.generation += 1;
         m.salts = live.salts;
         m.checksum = @splat(0);
