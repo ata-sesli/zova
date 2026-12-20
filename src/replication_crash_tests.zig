@@ -70,11 +70,13 @@ pub const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
 /// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
     bootstrap: [:0]const u8 = "",
+    /// A `bind_cycle`'s store file.
+    store: [:0]const u8 = "",
     /// An apply stores each envelope in a segment of its own, so that it
     /// starts and prunes segments (#369 A2).
     small_segments: bool = false,
@@ -160,6 +162,7 @@ pub const Job = struct {
                 _ = try db.exportBootstrap(job.bootstrap, null);
             },
             .prepare_cycle => try job.prepareCycle(),
+            .bind_cycle => try job.bindCycle(),
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
                 for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
@@ -275,6 +278,24 @@ pub const Job = struct {
         job.note('Q', 4);
         _ = try db.forgetPrepared(cycle_xids[0]);
         job.note('Q', 5);
+    }
+
+    /// On a replication-enabled set, bind vector store `img` at
+    /// `job.store`, write to it, and cut: `Q1` through `Q3` after each step
+    /// (#575), `C<k>` the cut.
+    fn bindCycle(job: *const Job) !void {
+        var db = try export_tests.open(job.main);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, "img", job.store);
+        job.note('Q', 1);
+        const view = try (try db.storeView(.vector, "img")).vectors();
+        try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+        try view.putVector("img", "r0", .{ .f32 = &.{ 1, 2 } });
+        job.note('K', (try db.commitToken()).k);
+        job.note('Q', 2);
+        const k = try export_tests.cut(&db);
+        job.note('C', k);
+        job.note('Q', 3);
     }
 
     /// Leave a state slot that is not durable (`StateJob`), then serve,
@@ -417,8 +438,10 @@ pub const Reported = struct {
     forgot: bool = false,
     expired: bool = false,
     shipped: u64 = 0,
-    /// The last `prepare_cycle` step done.
+    /// The last `prepare_cycle` or `bind_cycle` step done.
     cycle: u64 = 0,
+    /// A `bind_cycle`'s commit token.
+    token: u64 = 0,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -441,6 +464,7 @@ pub const Reported = struct {
                 'X' => out.expired = true,
                 'S' => out.shipped = @max(out.shipped, k),
                 'Q' => out.cycle = @max(out.cycle, k),
+                'K' => out.token = k,
                 else => return error.BadProgress,
             }
         }
@@ -3077,6 +3101,39 @@ fn sweepCellPowerLossSeeded(comptime Scenario: type, fx: anytype, comptime label
     return error.SweepTooLong;
 }
 
+/// A process kill (no power loss) at every event tagged `tags` in turn
+/// until a run finishes; each time the files recover and the work goes on
+/// (`Scenario.check`).
+pub fn sweepCellKills(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8) !Stats {
+    return sweepCellKillsInner(Scenario, fx, label, tags, "");
+}
+
+fn sweepCellKillsInner(comptime Scenario: type, fx: anytype, comptime label: []const u8, tags: [:0]const u8, mutation: [:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var scenario: Scenario = undefined;
+        try scenario.init(fx);
+        defer scenario.deinit();
+        const job = scenario.job();
+        var at_buffer: [24]u8 = undefined;
+        const env = [_][2][:0]const u8{
+            .{ "CWAL_CRASH_TAG", tags },
+            try crashAtEnv(&at_buffer, at),
+            .{ "CWAL_MUTATE", mutation },
+        };
+        const outcome = runChild(&env, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const advanced = scenario.check(fx, outcome == .finished) catch |err| {
+            if (mutation.len == 0) std.debug.print(label ++ ", kill at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, @intFromBool(advanced), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
 /// ENOSPC, then EIO, at each operation tagged `tags` in turn until a run
 /// injects none: each time the files recover to a consistent state and the
 /// work goes on (`Scenario.check`: the retry). Returns the failed
@@ -3107,6 +3164,31 @@ pub fn sweepCellFailures(comptime Scenario: type, fx: anytype, comptime label: [
         } else return error.SweepTooLong;
     }
     return faults;
+}
+
+/// `sweepCellFailures` with `mutation` in the child, quietly: an error is
+/// the mutation caught.
+fn sweepCellFailuresMutated(comptime Scenario: type, fx: anytype, tags: [:0]const u8, mutation: [:0]const u8) !void {
+    for ([_]bool{ true, false }) |full| {
+        var n: u64 = 1;
+        while (n <= max_runs) : (n += 1) {
+            var scenario: Scenario = undefined;
+            try scenario.init(fx);
+            defer scenario.deinit();
+            const job = scenario.job();
+            var n_buffer: [24]u8 = undefined;
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_FAIL_TAG", tags },
+                .{ "CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&n_buffer, "{d}", .{n}, 0) },
+                .{ "CWAL_FAIL_KIND", if (full) "full" else "io" },
+                .{ "CWAL_MUTATE", mutation },
+            };
+            if (runChild(&env, &job) != .finished) return error.ChildFailed;
+            const reported = try Reported.read(job.progress);
+            _ = try scenario.check(fx, reported.failures == 0);
+            if (reported.failures == 0) break;
+        } else return error.SweepTooLong;
+    }
 }
 
 /// The standby fixture, which the standby scenarios use.
@@ -4274,6 +4356,269 @@ test "S1 prepare sidecars mutation: a sidecar left unsynced is caught" {
         const context: PrepareCycleScenario.Context = .{ .plain = plain };
         try expectPowerLossCaught(PrepareCycleScenario, &context, prepare_loss_tags, "prep-sidecar-unsynced");
     }
+}
+
+// ---------------------------------------------------------------------
+// #575 (S1, #370): a store bound on a replication-enabled set, its P3
+// protection and the cut that starts its stream.
+// ---------------------------------------------------------------------
+
+/// The bind's named steps (`cwal_set.hit`), the stream start's, and the
+/// cut's.
+const bind_points = "bind-gate,bind-prepared,bind-pending,bind-protected,bind-attached,bind-window,bind-committed,bind-checkpointed,repl-cut-started," ++ cut_loss_points;
+/// Every durable write and sync of the bind and the cut: SQLite's commits
+/// and checkpoints, the store's bytes 18/19 and its WAL renames
+/// (raw-file-*, raw-dir-*), the archives, the cut log and the state.
+const bind_fail_tags = transition_fail_tags ++ "," ++ cellTags("archive") ++ "," ++ cellTags("segment") ++ ",repl-state-write,repl-state-sync";
+const bind_loss_tags = bind_fail_tags ++ "," ++ bind_points;
+
+/// `Job.bindCycle` on the export tests' set after round 0 and a cut, with
+/// a standby created from a bootstrap of that cut.
+const BindScenario = struct {
+    cell: Cell,
+    set: export_tests.Set,
+    store_buffer: [std.Io.Dir.max_path_bytes]u8,
+    store: [:0]const u8,
+
+    const Context = struct {};
+
+    fn init(s: *BindScenario, _: *const Context) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        s.set = .{};
+        try s.set.create(s.cell.tmp.sub_path[0..]);
+        s.store = try testingDbPath(&s.store_buffer, s.cell.tmp.sub_path[0..], "img.zova");
+        try zova.createVectorStore(s.store);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        try export_tests.write(&db, 0);
+        _ = try export_tests.cut(&db);
+        _ = try db.exportBootstrap(s.set.bootstrap, null);
+        try replication.Standby.create(s.set.standby, s.set.bootstrap);
+    }
+    fn deinit(s: *BindScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const BindScenario) Job {
+        return .{ .kind = .bind_cycle, .main = s.set.main, .store = s.store, .progress = s.cell.progress };
+    }
+    /// Each reported step is durable: the store is bound, holds `r0`, and
+    /// the history has the reported cut. The store's file is protected
+    /// exactly when the set lists it (an abandoned bind's candidate is
+    /// unprotected by the open's reconcile). Then the bind and the write
+    /// are retried as needed, a cut follows, and the standby, which knew
+    /// nothing of the store, follows it and reads what the source reads.
+    fn check(s: *BindScenario, _: *const Context, complete: bool) !bool {
+        const reported = try Reported.read(s.cell.progress);
+        const done = reported.cycle;
+        if (complete) try testing.expectEqual(@as(u64, 3), done);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        const listed = if (db.storeView(.vector, "img")) |_| true else |err| switch (err) {
+            error.BoundStoreNotFound => false,
+            else => return err,
+        };
+        if (done >= 1) try testing.expect(listed);
+        try testing.expectEqual(listed, try cwal_set.isProtected(s.store));
+        if (!listed) try db.bindNamedStore(.vector, "img", s.store);
+        try testing.expect(try cwal_set.isProtected(s.store));
+        const view = try (try db.storeView(.vector, "img")).vectors();
+        if (!try view.hasVectorCollection("img")) try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+        const has = try view.hasVector("img", "r0");
+        if (done >= 2) try testing.expect(has);
+        if (!has) try view.putVector("img", "r0", .{ .f32 = &.{ 1, 2 } });
+        try testing.expect((try db.historyPosition()).k >= reported.cut);
+        _ = try export_tests.cut(&db);
+        var follower = try replication.Standby.open(testing.allocator, s.set.standby);
+        defer follower.close();
+        // The cut the token named, and the cut reported, have the store
+        // with `r0`: the first cut after the bind starts its stream.
+        // A survivor (`sweepBindSurvivor`) may have taken the standby past
+        // them already, having checked it against its own view.
+        for ([_]u64{ reported.token, reported.cut }) |k| {
+            if (k == 0 or k <= follower.positions().received.k) continue;
+            try followTo(&db, &follower, k);
+            try expectStandbyR0(s.set.standby);
+        }
+        try export_tests.follow(&db, &follower);
+        try export_tests.expectSame(&db, s.set.standby, 1);
+        try expectStandbyR0(s.set.standby);
+        return done == 3;
+    }
+};
+
+/// Receive and apply the source's envelopes after the standby's received
+/// position through k.
+fn followTo(source: *Database, follower: *replication.Standby, k: u64) !void {
+    var at = follower.positions().received.k;
+    while (at < k) {
+        at += 1;
+        const bytes = try source.readEnvelope(testing.allocator, follower.positions().received.history_id, at);
+        defer testing.allocator.free(bytes);
+        try follower.receive(bytes);
+    }
+    _ = try follower.apply(0);
+    try testing.expectEqual(k, follower.positions().applied.k);
+}
+
+fn expectStandbyR0(path: [:0]const u8) !void {
+    var reader = try Database.openWithOptions(path, .{ .read_only = true });
+    defer reader.deinit();
+    const view = (try reader.storeView(.vector, "img")).vectors() catch return error.StoreNotOnStandby;
+    try testing.expect(try view.hasVector("img", "r0"));
+}
+
+test "#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: BindScenario.Context = .{};
+    const kills = try sweepCellKills(BindScenario, &context, "bind", bind_points);
+    std.debug.print("bind, kill: {d} runs, {d} killed\n", .{ kills.runs, kills.killed });
+    try testing.expect(kills.killed > 0);
+    const stats = try sweepCellPowerLoss(BindScenario, &context, "bind", bind_loss_tags, "");
+    std.debug.print("bind, power loss: {d} runs, {d} killed, {d} before the last step, {d} complete\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(BindScenario, &context, "bind", bind_fail_tags);
+    std.debug.print("bind: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+/// `job` in a forked process that waits until the parent has opened its
+/// own handles (SQLite connections must not cross a fork): `go` starts
+/// it, then `waitChild`.
+const HeldChild = struct {
+    pid: std.c.pid_t,
+    go_fd: c_int,
+
+    fn spawn(env: []const [2][:0]const u8, job: *const Job) !HeldChild {
+        var fds: [2]c_int = undefined;
+        if (std.c.pipe(&fds) != 0) return error.Unexpected;
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(fds[1]);
+            var byte: [1]u8 = undefined;
+            _ = std.c.read(fds[0], &byte, 1);
+            for (env) |kv| _ = setenv(kv[0], kv[1], 1);
+            cwal.reloadHooks();
+            job.run() catch |err| {
+                std.debug.print("child: {s}\n", .{@errorName(err)});
+                std.c._exit(1);
+            };
+            std.c._exit(0);
+        }
+        _ = std.c.close(fds[0]);
+        return .{ .pid = pid, .go_fd = fds[1] };
+    }
+
+    fn wait(ch: *HeldChild) Outcome {
+        _ = std.c.write(ch.go_fd, "g", 1);
+        _ = std.c.close(ch.go_fd);
+        var status: c_int = 0;
+        _ = std.c.waitpid(ch.pid, &status, 0);
+        if (status & 0x7f != 0) return .killed;
+        return if ((status >> 8) & 0xff == 0) .finished else .failed;
+    }
+};
+
+/// The binder killed at each event tagged `tags` while another handle has
+/// the set open. That handle survives: it commits to main (its death check
+/// and fence recovery decide the dead bind), cuts, and a standby follows
+/// it. A cut never has a commit that the recovery dropped: the standby has
+/// the store exactly when the survivor lists it, and reads what it reads.
+/// Then `BindScenario.check` from a fresh open.
+fn sweepBindSurvivor(tags: [:0]const u8) !Stats {
+    const context: BindScenario.Context = .{};
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var s: BindScenario = undefined;
+        try s.init(&context);
+        defer s.deinit();
+        const job = s.job();
+        var at_buffer: [24]u8 = undefined;
+        var child = try HeldChild.spawn(&.{ .{ "CWAL_CRASH_TAG", tags }, try crashAtEnv(&at_buffer, at) }, &job);
+        var outcome: Outcome = undefined;
+        {
+            var w = try export_tests.open(s.set.main);
+            defer w.deinit();
+            outcome = child.wait();
+            if (outcome == .failed) return error.ChildFailed;
+            w.exec("insert into t values (999, 'survivor')") catch |err| {
+                std.debug.print("bind survivor, kill at event {d}: write {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            const listed = if (w.storeView(.vector, "img")) |_| true else |err| switch (err) {
+                error.BoundStoreNotFound => false,
+                else => return err,
+            };
+            if ((try Reported.read(s.cell.progress)).cycle >= 1) try testing.expect(listed);
+            _ = try export_tests.cut(&w);
+            var follower = try replication.Standby.open(testing.allocator, s.set.standby);
+            defer follower.close();
+            try export_tests.follow(&w, &follower);
+            var reader = try Database.openWithOptions(s.set.standby, .{ .read_only = true });
+            defer reader.deinit();
+            const on_standby = if (reader.storeView(.vector, "img")) |_| true else |err| switch (err) {
+                error.BoundStoreNotFound => false,
+                else => return err,
+            };
+            if (on_standby != listed) {
+                std.debug.print("bind survivor, kill at event {d}: listed {}, on the standby {}\n", .{ at, listed, on_standby });
+                return error.StandbyDiffers;
+            }
+        }
+        _ = s.check(&context, outcome == .finished) catch |err| {
+            std.debug.print("bind survivor, kill at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, 0, 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "#575 bind killed at each event while another handle has the set open: the survivor's cuts never have a commit its recovery dropped" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepBindSurvivor(bind_loss_tags);
+    std.debug.print("bind with a survivor, kill: {d} runs, {d} killed\n", .{ stats.runs, stats.killed });
+    try testing.expect(stats.killed > 0);
+}
+
+test "#575 mutations: a candidate left protected by an undo or by the reconcile of an abandoned bind, a store bound unprotected and a cut that skips the new store are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: BindScenario.Context = .{};
+    // In the child: a bind that fails after the protection and undoes it,
+    // and a bind that never protects.
+    for ([_][:0]const u8{ "bind-undo-keeps-protection", "bind-no-protect" }) |mutation| {
+        if (sweepCellFailuresMutated(BindScenario, &context, bind_fail_tags, mutation)) |_| {
+            std.debug.print("mutation {s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+    }
+    // A cut that does not start the new store's stream.
+    for ([_][:0]const u8{"cut-skips-new-member"}) |mutation| {
+        var m: BindScenario = undefined;
+        try m.init(&context);
+        defer m.deinit();
+        const job = m.job();
+        try testing.expectEqual(Outcome.finished, runChild(&.{.{ "CWAL_MUTATE", mutation }}, &job));
+        if (m.check(&context, true)) |_| {
+            std.debug.print("mutation {s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |_| {}
+    }
+    // The open after a bind killed once its candidate was protected.
+    var s: BindScenario = undefined;
+    try s.init(&context);
+    defer s.deinit();
+    const job = s.job();
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "bind-protected" }}, &job));
+    const open_job: Job = .{ .kind = .open, .main = s.set.main, .progress = s.cell.progress };
+    try testing.expectEqual(Outcome.finished, runChild(&.{.{ "CWAL_MUTATE", "reconcile-keeps-protection" }}, &open_job));
+    if (s.check(&context, false)) |_| {
+        std.debug.print("mutation reconcile-keeps-protection not caught\n", .{});
+        return error.MutationNotCaught;
+    } else |_| {}
 }
 
 test "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on" {

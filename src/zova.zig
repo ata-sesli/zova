@@ -4314,12 +4314,12 @@ pub const Database = struct {
         }
     };
 
-    /// A replication-enabled set changes no members yet: a store that joins
-    /// or leaves it would have to change its protection (P3) and the
-    /// history's membership together (#361).
-    fn rejectReplicatedMembershipChange(self: *Database) Error!void {
+    /// A replication-enabled set binds stores (#575) but unbinds none: a
+    /// store that leaves it would have to give up its protection (P3) and
+    /// its stream in the history together (#361).
+    fn rejectReplicatedUnbind(self: *Database) Error!void {
         if (!cwal_set.replicationEnabled(self.cwal_conn.?)) return;
-        filesystem.setDetail(error.Misuse, "a replication-enabled set cannot bind or unbind stores; disable replication first", .{});
+        filesystem.setDetail(error.Misuse, "a replication-enabled set cannot unbind stores; disable replication first", .{});
         return error.Misuse;
     }
 
@@ -4331,7 +4331,6 @@ pub const Database = struct {
         const conn = self.cwal_conn.?;
         const storage = StoreStorage(kind);
         // Step 1.
-        try self.rejectReplicatedMembershipChange();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
@@ -4341,6 +4340,10 @@ pub const Database = struct {
         try cwal_set.lockGate(conn);
         defer cwal_set.unlockGate(conn);
         cwal_set.hit("bind-gate");
+        // A replication-enabled set (#575): no bind while a bootstrap
+        // export copies, so the export's members stay its cut's.
+        const replicated = cwal_set.replicationEnabled(conn);
+        if (replicated) try cwal_set.refuseBindDuringExport(conn);
         try cwal_set.reconcile(conn);
         try self.syncStores();
         // Step 4 reads main's database file before the read scope: a torn
@@ -4364,7 +4367,7 @@ pub const Database = struct {
         var grown = false;
         var undo = true;
         errdefer if (undo) {
-            cwal_set.undoBind(conn, &self.sqlite_db, slot, key_written, grown);
+            cwal_set.undoBind(conn, &self.sqlite_db, slot, if (replicated) path else null, key_written, grown);
             if (mode == .split and !key_written) deleteDestinationFile(path);
             self.syncStores() catch {};
         };
@@ -4377,6 +4380,14 @@ pub const Database = struct {
         key_written = true;
         try cwal_set.writePendingKey(&self.sqlite_db, .{ .slot = slot, .role = kind.role(), .name = name, .path = stored_path });
         cwal_set.hit("bind-pending");
+        // P3 (#575): every member of a replication-enabled set is
+        // protected. The file is protected after the key lists it (an undo
+        // or the reconcile of an abandoned key unprotects it again) and
+        // before the set attaches it, so no handle attaches it plain.
+        if (replicated) {
+            try cwal_set.protectCandidate(stored_path);
+            cwal_set.hit("bind-protected");
+        }
 
         // Step 7.
         grown = true;
@@ -4455,7 +4466,7 @@ pub const Database = struct {
     fn unbindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         const conn = self.cwal_conn.?;
         // Step 1.
-        try self.rejectReplicatedMembershipChange();
+        try self.rejectReplicatedUnbind();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
