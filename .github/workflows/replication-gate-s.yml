@@ -10,11 +10,12 @@ name: Replication Gate S
 # filesystem it writes to), checks its logs for the #517 stall report, and
 # uploads its logs with a MANIFEST.md as the row's retained result.
 #
-# Groups: S3, coverage (S1 step 1, the coverage table) and t6 (#300, the
-# CWAL R6 run) have their jobs.
-# S1, S2, S4, S5 and SC get theirs once their harness commands exist; until then, dispatching one of them fails in the
-# `group` job. `all` runs every group that has jobs. A sharded row adds a
-# `shard` dimension to its job's matrix and its own input for the count.
+# Groups: S1, S2, S3, coverage (S1 step 1, the coverage table) and t6 (#300,
+# the CWAL R6 run) have their jobs.
+# S4, S5 and SC get theirs once their harness commands exist; until then,
+# dispatching one of them fails in the `group` job. `all` runs every group
+# that has jobs. A sharded row adds a `shard` dimension to its job's matrix
+# and its own input for the count.
 #
 # macOS: at most 2 macOS jobs run at a time, because the macOS runners are
 # shared with pull-request CI. One run at a time per ref (the concurrency
@@ -31,6 +32,18 @@ on:
         description: "S3: A8 interleaved repetitions per shape and variant"
         type: number
         default: 10
+      s1_seeds:
+        description: "S1: power-loss seed rounds per event, -Dpowerloss-seeds (D1: 16; the calibration run: 2)"
+        type: number
+        default: 16
+      s1_shards:
+        description: "S1: ReleaseSafe shards per architecture; s1_seeds must be a multiple of it"
+        type: number
+        default: 8
+      s2_max_states:
+        description: "S2: room in M1's compact explorer, in states (about 21 bytes each; the runner has 16 GB)"
+        type: number
+        default: 400000000
 
 permissions:
   contents: read
@@ -54,16 +67,40 @@ jobs:
     name: Group ${{ inputs.group }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      s1_shards: ${{ steps.check.outputs.s1_shards }}
     steps:
       - name: Check that the group has jobs
+        id: check
+        env:
+          SEEDS: ${{ inputs.s1_seeds }}
+          SHARDS: ${{ inputs.s1_shards }}
         run: |
+          s1="S1 at -Dpowerloss-seeds=$SEEDS: $SHARDS ReleaseSafe shards, 2 Debug halves at -Dpowerloss-seeds=2 and the torture sections, each on Linux x86-64 and ARM64"
           case "$GATE_S_GROUP" in
+            S1) runs="$s1" ;;
+            S2) runs="S2: M1 at 3 members and 4 commits, one job per case, and M2 at K = 4, on Linux x86-64" ;;
             S3) runs="S3 on Linux x86-64, Linux ARM64 (ext4) and macOS ARM64 (APFS)" ;;
             coverage) runs="the S1 coverage table on Linux x86-64, Debug" ;;
             t6) runs="T6 (#300) on Linux x86-64 (Debug, ReleaseSafe, ReleaseFast) and macOS ARM64 (ReleaseSafe)" ;;
-            all) runs="S3, the S1 coverage table, and T6" ;;
+            all) runs="$s1; S2; S3; the S1 coverage table; and T6" ;;
             *) echo "::error::Gate S group $GATE_S_GROUP has no jobs yet (#370)"; exit 1 ;;
           esac
+          # build.zig panics on these too, but only after each job has
+          # built; refuse them here, before any runner starts.
+          if [ "$GATE_S_GROUP" = S1 ] || [ "$GATE_S_GROUP" = all ]; then
+            case "$SEEDS $SHARDS" in
+              *[!0-9\ ]* | 0\ * | *\ 0) echo "::error::s1_seeds ($SEEDS) and s1_shards ($SHARDS) must be positive integers"; exit 1 ;;
+            esac
+            if [ $((SEEDS % SHARDS)) -ne 0 ]; then
+              echo "::error::s1_seeds ($SEEDS) must be a multiple of s1_shards ($SHARDS)"
+              exit 1
+            fi
+            echo "s1_shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT"
+          else
+            # Unused, but a matrix may not be empty.
+            echo "s1_shards=[1]" >> "$GITHUB_OUTPUT"
+          fi
           echo "Gate S group $GATE_S_GROUP: $runs." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # S3: Gate A's jobs, unchanged in content, on every supported platform:
@@ -265,6 +302,234 @@ jobs:
         if: always()
         with:
           name: gate-s-coverage
+          path: gate-s-logs/
+
+  # S1 (plan 3.3): power loss, ENOSPC and EIO at every event of the hooked
+  # suites, at -Dpowerloss-seeds=s1_seeds (D1: 16 per event; the calibration
+  # run before it uses 2). test-cwal's hooked half holds the CWAL and `mw`
+  # power-loss tests and pulls in test-cwal-membership;
+  # test-replicated-prepare holds the prepare sweeps. Each shard runs every
+  # s1_shards-th power-loss seed round (-Dpowerloss-shard); the tests without
+  # power-loss rounds run in full in every shard.
+  s1-sweeps:
+    name: S1 sweeps (${{ matrix.os }}, ReleaseSafe, shard ${{ matrix.shard }}/${{ inputs.s1_shards }})
+    needs: group
+    if: inputs.group == 'S1' || inputs.group == 'all'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        shard: ${{ fromJSON(needs.group.outputs.s1_shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: mkdir -p "$LOGS" && scripts/gate-s-host.sh . | tee "$LOGS/host.txt"
+      - name: Hooked suites, shard ${{ matrix.shard }} of ${{ inputs.s1_shards }}
+        run: |
+          zig build test-cwal test-cwal-membership test-replication-crash test-replicated-prepare \
+            -Doptimize=ReleaseSafe -Dpowerloss-seeds=${{ inputs.s1_seeds }} \
+            -Dpowerloss-shard=${{ matrix.shard }}/${{ inputs.s1_shards }} --summary all 2>&1 | tee "$LOGS/s1-sweeps.log"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S1 sweeps (${{ matrix.os }}, ReleaseSafe, shard ${{ matrix.shard }}/${{ inputs.s1_shards }}, seeds ${{ inputs.s1_seeds }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s1-sweeps-${{ matrix.os }}-shard${{ matrix.shard }}
+          path: gate-s-logs/
+
+  # S1 in Debug, which has safety checks in more paths than ReleaseSafe: the
+  # same suites at -Dpowerloss-seeds=2, split in test-replication-crash's two
+  # halves so that each job fits its timeout.
+  s1-debug:
+    name: S1 sweeps (${{ matrix.os }}, Debug, half ${{ matrix.half }})
+    needs: group
+    if: inputs.group == 'S1' || inputs.group == 'all'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        half: [1, 2]
+        include:
+          - { half: 1, steps: test-cwal test-cwal-membership test-replication-crash-1 }
+          - { half: 2, steps: test-replication-crash-2 test-replicated-prepare }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: mkdir -p "$LOGS" && scripts/gate-s-host.sh . | tee "$LOGS/host.txt"
+      - name: Hooked suites, half ${{ matrix.half }}
+        run: zig build ${{ matrix.steps }} -Dpowerloss-seeds=2 --summary all 2>&1 | tee "$LOGS/s1-debug.log"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S1 sweeps (${{ matrix.os }}, Debug, half ${{ matrix.half }}, seeds 2)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s1-debug-${{ matrix.os }}-half${{ matrix.half }}
+          path: gate-s-logs/
+
+  # S1: the CWAL torture sections powerloss, nfiles, dirsync, churn and
+  # allevents at --powerloss-seeds s1_seeds, on an integrated build of the
+  # CWAL prototype with test hooks. Its work directory is on the runner's
+  # temporary filesystem.
+  s1-torture:
+    name: S1 torture (${{ matrix.os }}, ReleaseSafe)
+    needs: group
+    if: inputs.group == 'S1' || inputs.group == 'all'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: mkdir -p "$LOGS" && scripts/gate-s-host.sh . "$RUNNER_TEMP" | tee "$LOGS/host.txt"
+      - name: Build the integrated CWAL prototype with test hooks
+        run: |
+          cd prototypes/cwal
+          zig build -Doptimize=ReleaseSafe -Dimpl=integrated -Dtest-hooks=true -p zig-out-s1 --summary all 2>&1 | tee "$LOGS/torture-build.log"
+      - name: Torture sections
+        env:
+          CWAL_BIN: ${{ github.workspace }}/prototypes/cwal/zig-out-s1/bin/cwal
+        run: |
+          cd prototypes/cwal
+          python3 -u torture.py --work "$RUNNER_TEMP/torture" --jobs "$(getconf _NPROCESSORS_ONLN)" \
+            --powerloss-seeds ${{ inputs.s1_seeds }} --only powerloss nfiles dirsync churn allevents 2>&1 | tee "$LOGS/torture.log"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S1 torture (${{ matrix.os }}, ReleaseSafe, seeds ${{ inputs.s1_seeds }})"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s1-torture-${{ matrix.os }}
+          path: gate-s-logs/
+
+  # S2 (plan 4.3, D2): M1 at 3 members and 4 commits (--s2; a case that sets
+  # its own commit count keeps it), one job per case, with the compact
+  # explorer's levels on the runner's temporary filesystem. The case list
+  # comes from the model itself. A case that has not finished after 335
+  # minutes stops there; its --progress lines are its growth curve.
+  s2-cases:
+    name: S2 M1 case list
+    needs: group
+    if: inputs.group == 'S2' || inputs.group == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      m1: ${{ steps.list.outputs.m1 }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          m1="$(python3 -I -c 'import json, sys; sys.path.insert(0, "tests/models/replication"); import m1_source; print(json.dumps([c[0] for c in m1_source.cases(s2=True)]))')"
+          echo "$m1"
+          echo "m1=$m1" >> "$GITHUB_OUTPUT"
+
+  s2-m1:
+    name: S2 M1 ${{ matrix.case }}
+    needs: s2-cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.s2-cases.outputs.m1 || '["none"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record host and filesystem
+        run: |
+          mkdir -p "$LOGS"
+          scripts/gate-s-host.sh . "$RUNNER_TEMP" | tee "$LOGS/host.txt"
+          python3 --version | tee -a "$LOGS/host.txt"
+      # /usr/bin/time records the peak memory; timeout stops the case before
+      # the job's limit, so the logs are kept.
+      - name: M1 at the S2 bounds
+        env:
+          CASE: ${{ matrix.case }}
+          MAX_STATES: ${{ inputs.s2_max_states }}
+        run: |
+          [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }
+          /usr/bin/time -v -o "$LOGS/time.txt" timeout 335m python3 -I -u tests/models/replication/m1_source.py \
+            --s2 --case "$CASE" --max-states "$MAX_STATES" --work-dir "$RUNNER_TEMP/m1" --progress 2>&1 | tee "$LOGS/m1.log"
+      - name: State count, time and peak memory
+        if: always()
+        run: |
+          {
+            echo "### S2 M1 ${{ matrix.case }}"
+            echo '```'
+            grep '^M1 ' "$LOGS/m1.log" || echo "no result line (see m1.log)"
+            grep -E 'Elapsed|Maximum resident|Exit status' "$LOGS/time.txt" || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S2 M1 ${{ matrix.case }} (3 members, 4 commits)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s2-m1-${{ strategy.job-index }}
+          path: gate-s-logs/
+
+  # S2: M2 at K = 4, every case (none and the mutations).
+  s2-m2:
+    name: S2 M2 (K = 4)
+    needs: group
+    if: inputs.group == 'S2' || inputs.group == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record host and filesystem
+        run: |
+          mkdir -p "$LOGS"
+          scripts/gate-s-host.sh . | tee "$LOGS/host.txt"
+          python3 --version | tee -a "$LOGS/host.txt"
+      - name: M2 at K = 4
+        run: |
+          [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }
+          /usr/bin/time -v -o "$LOGS/time.txt" python3 -I -u tests/models/replication/m2_standby.py --k 4 2>&1 | tee "$LOGS/m2.log"
+      - name: State count, time and peak memory
+        if: always()
+        run: |
+          {
+            echo "### S2 M2 (K = 4)"
+            echo '```'
+            cat "$LOGS/m2.log"
+            grep -E 'Elapsed|Maximum resident|Exit status' "$LOGS/time.txt" || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Manifest and the #517 check
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: scripts/gate-s-finish.sh "$LOGS" "S2 M2 (K = 4)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-s-s2-m2
           path: gate-s-logs/
 
   # T6 (#300, R6): prototypes/cwal/t6-run.sh on an integrated build of the
