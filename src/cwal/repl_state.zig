@@ -425,6 +425,12 @@ pub const File = struct {
     fail_before_write: bool = false,
     /// Test builds: the file's path, for CWAL's fault model (`writeSlot`).
     path: if (cwal.hooks) ?[:0]u8 else void = if (cwal.hooks) null else {},
+    /// The bytes the last decoding `load` read, and what they decode to
+    /// (#601): a `load` that reads the same bytes again returns that state
+    /// without decoding them. A `store` drops it.
+    decoded_bytes: [file_len]u8 = undefined,
+    decoded_state: State = undefined,
+    decoded: bool = false,
 
     pub const Event = enum { archive_synced, state_written, state_synced };
 
@@ -531,14 +537,27 @@ pub const File = struct {
         self.loaded = false;
     }
 
-    /// Read the current state. Fails closed (`decodeFile`).
+    /// Read the current state. Fails closed (`decodeFile`). Bytes equal to
+    /// those of the last decoding load decode to the same state, slot and
+    /// sequence, so they are not decoded again (#601: a commit token loads
+    /// the state on every call, and most calls find it unchanged).
     pub fn load(self: *File) Error!State {
         var bytes: [file_len]u8 = undefined;
         try self.readSlots(&bytes, 0);
+        // Test mutation: the last decoded state, whatever the bytes.
+        const stale = cwal.hooks and cwal.fault.mutated("repl-state-stale-decode");
+        if (self.decoded and (stale or std.mem.eql(u8, &bytes, &self.decoded_bytes))) {
+            self.loaded = self.locked;
+            return self.decoded_state;
+        }
+        self.decoded = false;
         const found = try decodeFile(&bytes);
         self.current = found.index;
         self.seq = found.decoded.seq;
         self.loaded = self.locked;
+        self.decoded_bytes = bytes;
+        self.decoded_state = found.decoded.state;
+        self.decoded = true;
         return found.decoded.state;
     }
 
@@ -569,6 +588,7 @@ pub const File = struct {
         std.debug.assert(self.locked and self.loaded);
         if (self.poisoned) return error.Io;
         errdefer self.poisoned = true;
+        self.decoded = false;
         for (archives) |archive| {
             // Test builds: the archive cell's hooks (#369 A2). The
             // mutation stores the state over unsynced records.
