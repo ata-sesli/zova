@@ -1094,14 +1094,14 @@ pub fn build(b: *std.Build) void {
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
         repl_crash_step.dependOn(&addHookedRun(b, repl_crash_tests).step);
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
-        // The same tests in two halves, which CI runs in two jobs.
-        for (0..2) |part| {
+        // The same tests in three parts, which CI runs in three jobs.
+        for (0..replication_crash_parts) |part| {
             const part_tests = b.addTest(.{
                 .name = b.fmt("test-replication-crash-{d}", .{part + 1}),
                 .root_module = repl_crash_module,
                 .filters = replicationCrashPart(b, part),
             });
-            const part_step = b.step(b.fmt("test-replication-crash-{d}", .{part + 1}), b.fmt("Run half {d} of 2 of test-replication-crash", .{part + 1}));
+            const part_step = b.step(b.fmt("test-replication-crash-{d}", .{part + 1}), b.fmt("Run part {d} of {d} of test-replication-crash", .{ part + 1, replication_crash_parts }));
             part_step.dependOn(&addHookedRun(b, part_tests).step);
         }
 
@@ -1498,21 +1498,33 @@ fn addHookedRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.R
     return run;
 }
 
-/// Tests of test-replication-crash that run in half 1 whatever their place:
-/// the heaviest, so that the halves take about the same time. "a recovery
-/// killed at every event…" takes about 21 of the 56 minutes of half 2's
-/// Debug run on an ARM64 runner (#370, #570), and half 1 took 14.
-const replication_crash_part_1 = [_][]const u8{
-    "a recovery killed at every event, once and twice in a row, converges",
+/// The parts of test-replication-crash, one per CI job: the whole suite
+/// takes about 90 minutes of a Debug run on an ARM64 runner, against the
+/// step's 60-minute limit (#370).
+const replication_crash_parts = 3;
+
+/// Tests of test-replication-crash that run in a given part (1 to
+/// `replication_crash_parts`) whatever their place: the heaviest, so that
+/// the parts take about the same time. "a recovery killed at every event…"
+/// alone takes about a fifth of the suite, so it runs with no other pinned
+/// test. The others are placed so that each part stays near a third with
+/// or without #590's tests (local Debug times per test, scaled to the
+/// ARM64 runs of the halves at 3b307452, 55 and 34 minutes).
+const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
+    .{ .name = "a source copy and cut killed at every event keeps every counted envelope, never invalidates, and continues", .part = 1 },
+    .{ .name = "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again", .part = 1 },
+    .{ .name = "#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store", .part = 1 },
+    .{ .name = "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on", .part = 2 },
+    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 3 },
 };
 
-/// The filters of half `part` (0 or 1) of test-replication-crash: the tests
-/// in `replication_crash_part_1` in half 1, and every other test by its
-/// place in the source file, every second one in each half, so that a new
-/// test needs no entry anywhere. Each test is in exactly one half: a filter
+/// The filters of part `part` (from 0) of test-replication-crash: the tests
+/// in `replication_crash_pinned` in their part, and every other test by its
+/// place in the source file, every third one in each part, so that a new
+/// test needs no entry anywhere. Each test is in exactly one part: a filter
 /// matches every test whose name contains it, so the build fails if one
-/// test's filter is part of another test's name, or if a listed test is
-/// gone.
+/// test's filter is part of another test's name, or if a pinned test is
+/// gone, listed twice or given no part.
 fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
     const source = @embedFile("src/replication_crash_tests.zig");
     var names: std.ArrayList([]const u8) = .empty;
@@ -1528,19 +1540,23 @@ fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
             if (i != j and std.mem.indexOf(u8, other, name) != null) std.debug.panic("replication_crash_tests.zig: test \"{s}\" would also run test \"{s}\"", .{ name, other });
         }
     }
-    for (replication_crash_part_1) |listed| {
+    for (replication_crash_pinned, 0..) |pin, i| {
+        if (pin.part < 1 or pin.part > replication_crash_parts) std.debug.panic("replication_crash_pinned: test \"{s}\" has no part {d}", .{ pin.name, pin.part });
+        for (replication_crash_pinned[0..i]) |earlier| {
+            if (std.mem.eql(u8, pin.name, earlier.name)) std.debug.panic("replication_crash_pinned: test \"{s}\" is listed twice", .{pin.name});
+        }
         for (names.items) |name| {
-            if (std.mem.eql(u8, name, listed)) break;
-        } else std.debug.panic("replication_crash_part_1: no test \"{s}\" in replication_crash_tests.zig", .{listed});
+            if (std.mem.eql(u8, name, pin.name)) break;
+        } else std.debug.panic("replication_crash_pinned: no test \"{s}\" in replication_crash_tests.zig", .{pin.name});
     }
     var filters: std.ArrayList([]const u8) = .empty;
     // The root's test, which brings in the file.
     filters.append(b.allocator, "replication_crash_tests suite") catch @panic("OOM");
     for (names.items, 0..) |name, index| {
-        const listed = for (replication_crash_part_1) |heavy| {
-            if (std.mem.eql(u8, name, heavy)) break true;
-        } else false;
-        const in_part = if (listed) part == 0 else index % 2 == part;
+        const pinned: ?usize = for (replication_crash_pinned) |pin| {
+            if (std.mem.eql(u8, name, pin.name)) break pin.part - 1;
+        } else null;
+        const in_part = if (pinned) |pinned_part| pinned_part == part else index % replication_crash_parts == part;
         if (in_part) filters.append(b.allocator, b.fmt("replication_crash_tests.test.{s}", .{name})) catch @panic("OOM");
     }
     return filters.items;
