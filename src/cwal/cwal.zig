@@ -7061,6 +7061,10 @@ pub const Conn = struct {
             .backpressure => c.SQLITE_LOCKED,
             // Nor a prepared transaction's hold (#403): `Busy` at once.
             .held => c.SQLITE_LOCKED,
+            // Nor a fence a statement's own death check recorded at its
+            // first write: the statement recovers it and runs again
+            // (#598, `Statement.step`).
+            .fenced => if (conn.stmt_occ and !fault.mutated("no-statement-fence-recovery")) c.SQLITE_LOCKED else c.SQLITE_BUSY,
             else => c.SQLITE_BUSY,
         };
     }
