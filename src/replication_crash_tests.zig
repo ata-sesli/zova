@@ -4945,8 +4945,6 @@ test "#594 unbind on an enabled set: a kill or power loss at each step of the un
 fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
     const context: UnbindScenario.Context = .{};
     var stats: Stats = .{};
-    // First writes of the survivor that were busy.
-    var busy: usize = 0;
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
         var s: UnbindScenario = undefined;
@@ -4966,19 +4964,11 @@ fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
             outcome = child.wait();
             if (outcome == .failed) return error.ChildFailed;
             // A commit killed after it restarted main's WAL is fenced by
-            // the survivor's death check inside SQLite's lock call, which
-            // SQLite sees as busy: the next begin recovers the fence
-            // (#598, an immediate Busy the busy timeout does not cover).
+            // the survivor's death check inside SQLite's lock call; the
+            // write recovers the fence and runs again (#598): no `Busy`.
             w.exec("insert into t values (999, 'survivor')") catch |err| {
-                if (err != error.Busy) {
-                    std.debug.print("unbind survivor, kill at event {d}: write {s}\n", .{ at, @errorName(err) });
-                    return err;
-                }
-                busy += 1;
-                w.exec("insert into t values (999, 'survivor')") catch |again| {
-                    std.debug.print("unbind survivor, kill at event {d}: write {s} after a busy one\n", .{ at, @errorName(again) });
-                    return again;
-                };
+                std.debug.print("unbind survivor, kill at event {d}: write {s}\n", .{ at, @errorName(err) });
+                return err;
             };
             const listed = [_]bool{ try listedStore(&w, "img"), try listedStore(&w, "img2") };
             if ((try Reported.read(s.cell.progress)).cycle >= 1) try testing.expect(!listed[0]);
@@ -5000,10 +4990,7 @@ fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
             return err;
         };
         stats.add(outcome, 0, 0);
-        if (outcome == .finished) {
-            std.debug.print("unbind survivor: {d} first writes busy\n", .{busy});
-            return stats;
-        }
+        if (outcome == .finished) return stats;
     }
     return error.SweepTooLong;
 }

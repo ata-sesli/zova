@@ -1722,3 +1722,254 @@ test "public prepared transactions: refused on read-only handles and plain WAL; 
         _ = try db.resolvePrepared(xid, .abort);
     }
 }
+
+// ---------------------------------------------------------------------------
+// #598: a write after a peer died between its WAL restart and the new WAL
+// header
+// ---------------------------------------------------------------------------
+
+/// Bytes `at..at+n` of `<main><suffix>`.
+fn readSide(main: [:0]const u8, comptime suffix: []const u8, comptime n: usize, at: i64) ![n]u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ suffix, .{main}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    var out: [n]u8 = undefined;
+    if (std.c.pread(fd, &out, n, at) != n) return error.ReadFailed;
+    return out;
+}
+
+/// Main's WAL header salts, on disk.
+fn walSalts(main: [:0]const u8) ![8]u8 {
+    return readSide(main, "-wal", 8, 16);
+}
+
+/// mxFrame of main's wal-index header.
+fn indexMxFrame(main: [:0]const u8) !u32 {
+    return std.mem.readInt(u32, &try readSide(main, "-shm", 4, 16), .native);
+}
+
+/// A table in main, one row, and main's WAL checkpointed whole but not
+/// restarted: the next commit to main restarts it.
+fn prepareRestart(db: *Database) !void {
+    try db.exec("create table t(id integer primary key, v text)");
+    try db.exec("insert into t values (1, 'before')");
+    const result = try db.checkpoint(.full);
+    const main = result.members()[0];
+    try std.testing.expect(main.slot == 0 and !main.busy and main.wal_frames > 0 and main.checkpointed_frames == main.wal_frames);
+}
+
+/// A forked handle (after `start`): opens the set, then with
+/// CWAL_KILL=write-m0 commits one row to main alone. Main's WAL was
+/// checkpointed whole, so SQLite restarts it in the wal-index, and the
+/// handle dies at the write of the new WAL header: a single-member commit
+/// that a death check can neither finish nor discard (#598).
+fn restartAndDie(case: *const Case) anyerror!void {
+    var db = try Database.open(case.main);
+    defer db.deinit();
+    _ = setenv("CWAL_KILL", "write-m0", 1);
+    cwal.reloadHooks();
+    try db.exec("insert into t values (2, 'dead')");
+}
+
+/// Kill `restartAndDie`'s handle and check the state it leaves: main
+/// restarted in the wal-index, its old WAL header on disk.
+fn killInRestart(case: *const Case) !void {
+    const salts = try walSalts(case.main);
+    try std.testing.expect(try indexMxFrame(case.main) != 0);
+    var child = try Child.spawn(&.{}, case, restartAndDie);
+    if (child.wait() != .killed) return error.PointNotReached;
+    if (try indexMxFrame(case.main) != 0) return error.PointNotReached;
+    if (!std.mem.eql(u8, &salts, &try walSalts(case.main))) return error.PointNotReached;
+}
+
+/// Rows 1 and, if `survivor`, 3; never the dead commit's row 2.
+fn expectRows(db: *Database, survivor: ?bool) !void {
+    var stmt = try db.sqlite_db.prepare("select group_concat(id) from (select id from t order by id)");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    const ids = stmt.columnText(0);
+    if (std.mem.eql(u8, ids, "1") and survivor != true) return;
+    if (std.mem.eql(u8, ids, "1,3") and survivor != false) return;
+    std.debug.print("rows of t: {s}\n", .{ids});
+    return error.TestUnexpectedResult;
+}
+
+/// The survivor, a handle open since before the death with a 10 s busy
+/// timeout, writes main. Null, or its write's error, and how long the
+/// write took.
+fn writeAfterDeadRestart() !struct { err: ?anyerror, ms: u64 } {
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .bind);
+    try createSet(case.main, case.store);
+    var w = try Database.openWithOptions(case.main, .{ .busy_timeout_ms = 10_000 });
+    defer w.deinit();
+    try prepareRestart(&w);
+    try killInRestart(&case);
+    const t0 = nowNs();
+    const result = w.exec("insert into t values (3, 'survivor')");
+    const ms = (nowNs() - t0) / std.time.ns_per_ms;
+    if (result) |_| {} else |err| return .{ .err = err, .ms = ms };
+    try expectRows(&w, true);
+    try expectHealthy(&w);
+    var other = try Database.open(case.main);
+    defer other.deinit();
+    try expectRows(&other, true);
+    try expectHealthy(&other);
+    return .{ .err = null, .ms = ms };
+}
+
+test "#598: a write after a peer died between its WAL restart and the new WAL header recovers the fence and does not return Busy" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const outcome = try writeAfterDeadRestart();
+    std.debug.print("#598: the survivor's write took {d} ms\n", .{outcome.ms});
+    if (outcome.err) |err| {
+        std.debug.print("#598: the survivor's write: {s}\n", .{@errorName(err)});
+        return error.TestUnexpectedResult;
+    }
+    // Waiting cannot clear the fence: the write does not spend its 10 s
+    // busy timeout on it before recovering it.
+    try std.testing.expect(outcome.ms < 5000);
+}
+
+test "#598 mutation no-statement-fence-recovery: the survivor's write returns Busy" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("no-statement-fence-recovery");
+    defer setMutation("");
+    const outcome = try writeAfterDeadRestart();
+    std.debug.print("no-statement-fence-recovery: {s} after {d} ms\n", .{ if (outcome.err) |err| @errorName(err) else "not caught", outcome.ms });
+    try std.testing.expectEqual(@as(?anyerror, error.Busy), outcome.err);
+}
+
+/// A forked survivor: it opens the set and prepares main's restart, says
+/// so, waits for `go` (the peer's death), then writes main with its hooks
+/// reloaded from `env`: the write's fence recovery and retry run under
+/// CWAL_CRASH_AT, with or without power loss.
+const Survivor = struct {
+    pid: std.c.pid_t,
+    ready: c_int,
+    go: c_int,
+
+    fn spawn(main: [:0]const u8, env: []const [2][:0]const u8) !Survivor {
+        var up: [2]c_int = undefined;
+        var down: [2]c_int = undefined;
+        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.Unexpected;
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(up[0]);
+            _ = std.c.close(down[1]);
+            run(main, env, up[1], down[0]) catch |err| {
+                std.debug.print("survivor: {s}\n", .{@errorName(err)});
+                std.c._exit(1);
+            };
+            std.c._exit(0);
+        }
+        _ = std.c.close(up[1]);
+        _ = std.c.close(down[0]);
+        return .{ .pid = pid, .ready = up[0], .go = down[1] };
+    }
+
+    fn run(main: [:0]const u8, env: []const [2][:0]const u8, ready: c_int, go: c_int) !void {
+        var w = try Database.openWithOptions(main, .{ .busy_timeout_ms = 10_000 });
+        defer w.deinit();
+        try prepareRestart(&w);
+        _ = std.c.write(ready, "r", 1);
+        var byte: [1]u8 = undefined;
+        if (std.c.read(go, &byte, 1) != 1) return error.NoGo;
+        for (env) |kv| _ = setenv(kv[0], kv[1], 1);
+        cwal.reloadHooks();
+        try w.exec("insert into t values (3, 'survivor')");
+    }
+
+    fn awaitReady(s: *Survivor) !void {
+        var byte: [1]u8 = undefined;
+        if (std.c.read(s.ready, &byte, 1) != 1) return error.SurvivorFailed;
+    }
+
+    fn wait(s: *Survivor) Outcome {
+        _ = std.c.write(s.go, "g", 1);
+        _ = std.c.close(s.go);
+        _ = std.c.close(s.ready);
+        var status: c_int = 0;
+        _ = std.c.waitpid(s.pid, &status, 0);
+        if (status & 0x7f != 0) return .killed;
+        return if ((status >> 8) & 0xff == 0) .finished else .failed;
+    }
+};
+
+/// Crash the survivor's write at every CWAL event in turn, with or without
+/// power loss, until it finishes. Each time a fresh handle then opens the
+/// set: it is healthy, the dead commit's row is not there, and the
+/// survivor's row is there if its write finished. Returns the violations.
+fn sweepDeadRestart(powerloss_seed: ?u64, stride: u64) !usize {
+    var violations: usize = 0;
+    var rounds: cwal.PowerLossRounds = .init(powerloss_seed != null, cwal.fault.mutate);
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        var runs: usize = 0;
+        while (runs < 4000) : ({
+            at += stride;
+            runs += 1;
+        }) {
+            var d = Dir.init();
+            defer d.deinit();
+            var case = try Case.init(&d, .bind);
+            try createSet(case.main, case.store);
+            var at_buf: [24]u8 = undefined;
+            var seed_buf: [24]u8 = undefined;
+            var env: [3][2][:0]const u8 = undefined;
+            var n: usize = 0;
+            env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) };
+            n += 1;
+            if (powerloss_seed) |seed| {
+                env[n] = .{ "CWAL_POWERLOSS", "1" };
+                env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{seed + at}, 0) };
+                n += 2;
+            }
+            var survivor = try Survivor.spawn(case.main, env[0..n]);
+            try survivor.awaitReady();
+            try killInRestart(&case);
+            const outcome = survivor.wait();
+            const label = if (powerloss_seed != null) " (power loss)" else "";
+            if (outcome == .failed) {
+                violations += 1;
+                std.debug.print("#598 survivor crash at {d}{s}: the write failed\n", .{ at, label });
+                continue;
+            }
+            checkAfterSurvivor(&case, if (outcome == .finished) true else null) catch |err| {
+                violations += 1;
+                std.debug.print("#598 survivor crash at {d}{s}: {s}\n", .{ at, label, @errorName(err) });
+            };
+            if (outcome == .finished) {
+                std.debug.print("#598 survivor sweep{s}: {d} runs\n", .{ label, runs + 1 });
+                if (runs == 0) {
+                    violations += 1;
+                    std.debug.print("#598 survivor sweep{s}: no crash point before the write finished\n", .{label});
+                }
+                break;
+            }
+        }
+    }
+    return violations;
+}
+
+fn checkAfterSurvivor(case: *const Case, survivor: ?bool) !void {
+    var db = try Database.openWithOptions(case.main, .{ .busy_timeout_ms = 10_000 });
+    defer db.deinit();
+    try expectHealthy(&db);
+    try expectRows(&db, survivor);
+    try db.exec("insert into t values (4, 'after')");
+}
+
+test "#598: the survivor's fence recovery and retry, killed at every CWAL event, leave a healthy set without the dead commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), try sweepDeadRestart(null, 1));
+}
+
+test "#598: the survivor's fence recovery and retry under power loss leave a healthy set without the dead commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), try sweepDeadRestart(11, 1));
+}
