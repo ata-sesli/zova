@@ -346,8 +346,8 @@ jobs:
           path: gate-s-logs/
 
   # S1 in Debug, which has safety checks in more paths than ReleaseSafe: the
-  # same suites at -Dpowerloss-seeds=2, split in test-replication-crash's two
-  # halves so that each job fits its timeout.
+  # same suites at -Dpowerloss-seeds=2, with test-replication-crash's three
+  # parts spread over two halves so that each job fits its timeout.
   s1-debug:
     name: S1 sweeps (${{ matrix.os }}, Debug, half ${{ matrix.half }})
     needs: group
@@ -361,7 +361,7 @@ jobs:
         half: [1, 2]
         include:
           - { half: 1, steps: test-cwal test-cwal-membership test-replication-crash-1 }
-          - { half: 2, steps: test-replication-crash-2 test-replicated-prepare }
+          - { half: 2, steps: test-replication-crash-2 test-replication-crash-3 test-replicated-prepare }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -384,8 +384,9 @@ jobs:
 
   # S1: the CWAL torture sections powerloss, nfiles, dirsync, churn and
   # allevents at --powerloss-seeds s1_seeds, on an integrated build of the
-  # CWAL prototype with test hooks. Its work directory is on the runner's
-  # temporary filesystem.
+  # CWAL prototype with test hooks. dirsync and churn also run Zova's
+  # membership driver and `zova check --deep`. Its work directory is on the
+  # runner's temporary filesystem.
   s1-torture:
     name: S1 torture (${{ matrix.os }}, ReleaseSafe)
     needs: group
@@ -407,9 +408,16 @@ jobs:
         run: |
           cd prototypes/cwal
           zig build -Doptimize=ReleaseSafe -Dimpl=integrated -Dtest-hooks=true -p zig-out-s1 --summary all 2>&1 | tee "$LOGS/torture-build.log"
+      - name: Build the membership driver and the CLI
+        run: |
+          zig build install cwal-membership-driver -Doptimize=ReleaseSafe --summary all 2>&1 | tee "$LOGS/driver-build.log"
+          test -x zig-out/bin/zova-cwal-membership
+          test -x zig-out/bin/zova
       - name: Torture sections
         env:
           CWAL_BIN: ${{ github.workspace }}/prototypes/cwal/zig-out-s1/bin/cwal
+          MEMBERSHIP_BIN: ${{ github.workspace }}/zig-out/bin/zova-cwal-membership
+          ZOVA_CLI: ${{ github.workspace }}/zig-out/bin/zova
         run: |
           cd prototypes/cwal
           python3 -u torture.py --work "$RUNNER_TEMP/torture" --jobs "$(getconf _NPROCESSORS_ONLN)" \
