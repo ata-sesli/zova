@@ -786,6 +786,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         .conflicted = conflicted,
         .set_busy_timeout = setBusyTimeout,
         .refusal = refusal,
+        .recover_statement = recoverStatement,
         .kept_statement = keptStatement,
     };
     var db = connection(conn);
@@ -1348,8 +1349,26 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
         // A prepared transaction holds the member (#403): the transaction
         // stays open.
         .held => error.Busy,
+        // A statement's own fence it could not recover (#598).
+        .fenced => error.Busy,
         else => null,
     };
+}
+
+/// A statement in autocommit mode failed on a fence that its own death
+/// check recorded when it took the member: a peer died in a commit that
+/// could not be discarded on the spot (#598; `Conn.deathCheck`), and
+/// waiting would not clear it (`Conn.refusalCode`). The fence is recovered
+/// now, outside any transaction, as a begin recovers a fence it finds
+/// (`Conn.beginLoop`), within the busy timeout, and the statement runs
+/// once more: the peer's death is no `Busy` of its own.
+fn recoverStatement(context: *anyopaque) bool {
+    const conn = connFrom(context);
+    if (conn.role != .writer or conn.refused != .fenced) return false;
+    if (mutated("no-statement-fence-recovery")) return false;
+    conn.recoverFence(conn.fenced_member) catch return false;
+    conn.refused = .none;
+    return true;
 }
 
 /// The lock gate refused a member outside the open transaction's declared
