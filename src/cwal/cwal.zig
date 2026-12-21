@@ -581,6 +581,8 @@ pub const PowerLossRounds = struct {
     const options = @import("cwal_options");
     /// The round a sweep runs now, which `fault.init` adds to the seed.
     pub var round: u64 = 0;
+    /// Whether `round` belongs to a sweep (not a mutation run).
+    pub var sweeping: bool = false;
 
     next_round: u64 = 0,
     /// Whether to run every round this build keeps, or round 0 once.
@@ -601,11 +603,117 @@ pub const PowerLossRounds = struct {
             rounds.next_round += 1;
             if (rounds.sweep and r % options.powerloss_shards != options.powerloss_shard) continue;
             round = r;
+            sweeping = rounds.sweep;
             if (rounds.sweep and options.powerloss_seeds > 1) std.debug.print("power-loss round {d} of {d}\n", .{ r + 1, options.powerloss_seeds });
             return r;
         }
         round = 0;
+        sweeping = false;
         return null;
+    }
+};
+
+/// Test builds only (Gate S S1 step 7, #370): every outcome of a small
+/// power loss. A power-loss sweep samples one outcome per event and seed:
+/// each unsynced write dropped, written, torn or scattered (`overlay`).
+/// With `-Dpowerloss-exhaustive=N`, an event whose power loss leaves n
+/// unsynced writes, 0 < n <= N, also runs once per outcome j < 4^n: write i
+/// takes mode (j >> 2i) & 3. Where a torn write stops and which sectors a
+/// scattered write keeps, and the metadata choices, still come from the
+/// seed. The shards share the outcomes (j mod n = i-1), in the first round
+/// each shard runs; mutation runs and kill-only runs have none.
+///
+/// A sweep runs each event as `while (outcomes.next()) { ... }`: the
+/// sampled run first, then the outcomes, each a fresh scenario.
+pub const PowerLossOutcomes = struct {
+    const options = @import("cwal_options");
+    const none = std.math.maxInt(u64);
+    /// The outcome a forked child applies at its power loss, or null.
+    pub var outcome: ?u64 = null;
+    /// A page shared with every forked child: the unsynced writes of the
+    /// last power loss, `none` when there was none.
+    var shared: ?*volatile u64 = null;
+    /// `-Dpowerloss-exhaustive`; a test of this type sets it.
+    pub var max_writes: u64 = options.powerloss_exhaustive;
+    pub const shard = options.powerloss_shard;
+    pub const shards = options.powerloss_shards;
+
+    at: u64,
+    started: bool = false,
+    active: bool,
+    count: u64 = 0,
+    next_outcome: u64 = 0,
+
+    /// The outcomes of event `at` (for the log).
+    pub fn init(at: u64) PowerLossOutcomes {
+        const active = hooks and max_writes > 0 and PowerLossRounds.sweeping and
+            PowerLossRounds.round == options.powerloss_shard;
+        return .{ .at = at, .active = active };
+    }
+
+    /// Whether to run the event once more: first the sampled run, then
+    /// each outcome of this shard, as `outcome`.
+    pub fn next(o: *PowerLossOutcomes) bool {
+        if (!o.started) {
+            o.started = true;
+            outcome = null;
+            if (o.active) page().* = none;
+            return true;
+        }
+        if (!o.active) return false;
+        if (o.count == 0) {
+            const n = page().*;
+            // No unsynced write: the sampled run was the only outcome.
+            if (n == none or n == 0 or n > max_writes) return o.stop();
+            o.count = @as(u64, 1) << @intCast(2 * n);
+            o.next_outcome = shard;
+            std.debug.print("power-loss event {d}: {d} unsynced writes, all {d} outcomes\n", .{ o.at, n, o.count });
+        }
+        if (o.next_outcome >= o.count) return o.stop();
+        outcome = o.next_outcome;
+        o.next_outcome += shards;
+        return true;
+    }
+
+    fn stop(o: *PowerLossOutcomes) bool {
+        o.active = false;
+        outcome = null;
+        return false;
+    }
+
+    fn page() *volatile u64 {
+        if (shared) |p| return p;
+        const mapped = std.c.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+        if (mapped == std.c.MAP_FAILED) @panic("power-loss outcomes: mmap");
+        shared = @ptrCast(@alignCast(mapped));
+        return shared.?;
+    }
+
+    /// At a power loss: the mode of unsynced write `i`, and the count
+    /// for the sweep.
+    fn mode(i: u64) ?u64 {
+        const j = outcome orelse return null;
+        // Test mutation: an outcome run samples like any other.
+        if (fault.mutated("pl-outcome-ignored")) return null;
+        return if (i < 32) (j >> @intCast(2 * i)) & 3 else 0;
+    }
+
+    var sub_rng: u64 = 0;
+
+    /// In an outcome run: where a torn write stops and which sectors a
+    /// scattered one keeps, from a stream of the outcome's own, so that
+    /// the seed's stream draws the same in every outcome.
+    fn random() ?u64 {
+        const j = outcome orelse return null;
+        if (sub_rng == 0) sub_rng = (j +% 1) *% 0x9e3779b97f4a7c15;
+        sub_rng ^= sub_rng << 13;
+        sub_rng ^= sub_rng >> 7;
+        sub_rng ^= sub_rng << 17;
+        return sub_rng;
+    }
+
+    fn report(n: u64) void {
+        if (shared) |p| p.* = n;
     }
 };
 
@@ -1228,25 +1336,30 @@ const overlay = struct {
                 }
             }
             for (slot.pending.items) |p| {
+                const i = unsynced_writes;
                 unsynced_writes += 1;
-                switch (fault.random() % 4) {
+                // Drawn in every run, so that an outcome run
+                // (`PowerLossOutcomes`) makes the seed's other choices.
+                const drawn = fault.random() % 4;
+                switch (PowerLossOutcomes.mode(i) orelse drawn) {
                     0 => {},
                     1 => writeRaw(slot.path, p.offset, p.data),
                     2 => {
                         const sectors = (p.data.len + 511) / 512;
-                        const keep = @min(p.data.len, (fault.random() % (sectors + 1)) * 512);
+                        const keep = @min(p.data.len, (PowerLossOutcomes.random() orelse fault.random()) % (sectors + 1) * 512);
                         writeRaw(slot.path, p.offset, p.data[0..keep]);
                     },
                     else => {
                         var s: usize = 0;
                         while (s < p.data.len) : (s += 512) {
-                            if (fault.random() % 2 == 0) writeRaw(slot.path, p.offset + @as(i64, @intCast(s)), p.data[s..@min(p.data.len, s + 512)]);
+                            if ((PowerLossOutcomes.random() orelse fault.random()) % 2 == 0) writeRaw(slot.path, p.offset + @as(i64, @intCast(s)), p.data[s..@min(p.data.len, s + 512)]);
                         }
                         scattered += 1;
                     },
                 }
             }
         }
+        PowerLossOutcomes.report(unsynced_writes);
         dirOpsLost();
         // After the files above: the model of `-cwal-snap` draws from a
         // random stream of its own.

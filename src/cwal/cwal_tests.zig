@@ -745,7 +745,13 @@ fn snapPowerLossSweep() !SnapSweep {
         while (at < 1000) : (at += 1) {
             var crashed = false;
             for (0..snap_sweep_seeds) |s| {
-                if (try snapPowerLossRun(at, at * snap_sweep_seeds + s, &sweep)) crashed = true;
+                // Every outcome of the event (`cwal.PowerLossOutcomes`),
+                // with its first seed.
+                var outcomes: cwal.PowerLossOutcomes = .init(at);
+                if (s > 0) outcomes.active = false;
+                while (outcomes.next()) {
+                    if (try snapPowerLossRun(at, at * snap_sweep_seeds + s, &sweep)) crashed = true;
+                }
             }
             if (!crashed) break;
         } else return error.SweepTooLong;
@@ -785,6 +791,96 @@ test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep mi
     cwal.fault.mutate = "snap-clean-unsynced,snap-model-off";
     const sweep = try snapPowerLossSweep();
     try std.testing.expectEqual(@as(usize, 0), sweep.reused);
+}
+
+// S1 step 7 (#370): every outcome of a small power loss.
+
+/// The two sectors of each of two 1 KiB writes after outcome `j` of a
+/// power loss that holds both: in a child, write 'b' over the first half
+/// of a file of 'a's and 'c' over the second, unsynced, and lose power.
+fn outcomeRun(path: [:0]const u8, mutation: [:0]const u8) ![4]u8 {
+    const old: [2048]u8 = @splat('a');
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = &old });
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = setenv("CWAL_POWERLOSS", "1", 1);
+        _ = setenv("CWAL_SEED", "5", 1);
+        _ = setenv("CWAL_MUTATE", mutation, 1);
+        cwal.reloadHooks();
+        const b: [1024]u8 = @splat('b');
+        const c_bytes: [1024]u8 = @splat('c');
+        if (!cwal.raw_file.held(path, 0, &b) or !cwal.raw_file.held(path, 1024, &c_bytes)) std.c._exit(3);
+        cwal.fault.crash();
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status & 0x7f == 0) return error.NotKilled;
+    var now: [2048]u8 = undefined;
+    _ = try std.Io.Dir.cwd().readFile(std.testing.io, path, &now);
+    var sectors: [4]u8 = undefined;
+    for (&sectors, 0..) |*sector, i| {
+        const bytes = now[i * 512 ..][0..512];
+        sector.* = bytes[0];
+        for (bytes) |byte| if (byte != bytes[0]) return error.SectorTorn;
+    }
+    return sectors;
+}
+
+/// Every outcome this build's shard runs of the power loss in
+/// `outcomeRun`: dropped and written writes are exact, a torn write is a
+/// prefix of sectors, and the shard runs its share of all 16.
+fn outcomeSweep(mutation: [:0]const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/f", .{tmp.sub_path}, 0);
+    const saved = cwal.PowerLossOutcomes.max_writes;
+    defer cwal.PowerLossOutcomes.max_writes = saved;
+    cwal.PowerLossOutcomes.max_writes = 2;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    _ = rounds.next().?;
+    defer while (rounds.next()) |_| {};
+    var outcomes: cwal.PowerLossOutcomes = .init(1);
+    var runs: u64 = 0;
+    var seen: [2][4]bool = @splat(@splat(false));
+    while (outcomes.next()) {
+        const sectors = try outcomeRun(path, mutation);
+        if (runs == 0) {
+            runs += 1;
+            continue;
+        }
+        const j = cwal.PowerLossOutcomes.outcome.?;
+        runs += 1;
+        for (0..2) |w| {
+            const mode: u2 = @intCast((j >> @intCast(2 * w)) & 3);
+            const new: u8 = if (w == 0) 'b' else 'c';
+            const first = sectors[2 * w] == new;
+            const second = sectors[2 * w + 1] == new;
+            switch (mode) {
+                0 => if (first or second) return error.DroppedWriteKept,
+                1 => if (!first or !second) return error.WrittenWriteLost,
+                2 => if (second and !first) return error.TornNotPrefix,
+                3 => {},
+            }
+            seen[w][mode] = true;
+        }
+    }
+    var expected: u64 = 1;
+    var k: u64 = cwal.PowerLossOutcomes.shard;
+    while (k < 16) : (k += cwal.PowerLossOutcomes.shards) expected += 1;
+    try std.testing.expectEqual(expected, runs);
+    if (cwal.PowerLossOutcomes.shards == 1) for (seen) |modes| for (modes) |m| try std.testing.expect(m);
+}
+
+test "S1 step 7: a power loss of two unsynced writes runs every one of its 16 outcomes" {
+    if (!cwal.hooks) return;
+    try outcomeSweep("");
+}
+
+test "S1 step 7 mutation pl-outcome-ignored: outcome runs that sample their modes are caught" {
+    if (!cwal.hooks) return;
+    if (outcomeSweep("pl-outcome-ignored")) |_| return error.MutationNotCaught else |_| {}
 }
 
 // #370 step 4 (group A) and step 6 (group B): a WAL truncation that undoes
@@ -1068,7 +1164,13 @@ fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
         while (at < 2000) : (at += 1) {
             var crashed = false;
             for (0..seeds) |s| {
-                if (try undoRun(path, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
+                // Every outcome of the event (`cwal.PowerLossOutcomes`),
+                // with its first seed.
+                var outcomes: cwal.PowerLossOutcomes = .init(at);
+                if (s > 0) outcomes.active = false;
+                while (outcomes.next()) {
+                    if (try undoRun(path, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
+                }
             }
             if (!crashed) break;
         } else return error.SweepTooLong;
