@@ -85,3 +85,7 @@ test "database_replication_protection_tests suite" {
 test "replication_node_state_tests suite" {
     _ = @import("replication_node_state_tests.zig");
 }
+
+test "replication_wal_growth_tests suite" {
+    _ = @import("replication_wal_growth_tests.zig");
+}
