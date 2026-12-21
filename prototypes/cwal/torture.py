@@ -15,7 +15,10 @@ The #295 sections (bind, unbind, split, churn) also need Zova's
 """
 import argparse
 import concurrent.futures as cf
+import csv
+import json
 import os
+import platform
 import random
 import re
 import shutil
@@ -2458,14 +2461,16 @@ def dirsync_section(work, mode, jobs, seeds, cap, plcap):
 # A source and its standbys, every role a process of the membership driver:
 # writers, a producer, and per standby a shipper, an applier and a reader.
 # Kills, churn, VACUUM, the copy-lag and retention limits, re-mint and
-# promotion cycles run on timers for a fixed time; resources are sampled to
-# a CSV. Churn binds a store on the source every --soak-churn-s; its
+# promotion cycles run on timers for a fixed time. The run directory gets
+# the files scripts/soak-report.py reads (samples.csv, events.csv, run.json;
+# its docstring is the contract). Churn binds a store on the source every --soak-churn-s; its
 # unbinds run on each promoted set before replication is enabled on it,
 # since an enabled set unbinds no store (docs/replication.md). Violations: a reader that saw a non-cut or went back, a standby that
 # differs from its quiesced source, a failed `check` (every acknowledged
 # write and prepare) or `zova check --deep`, and any role that failed.
 
 SOAK_CONFIGS = {"a": (3, 1), "b": (3, 4), "c": (30, 1)}  # stores, writers
+SOAK_INTERVAL_S = 10
 MIB = 1 << 20
 
 
@@ -2481,22 +2486,26 @@ def dir_bytes(path):
 
 
 def wal_files(path):
-    """Sizes of the WAL files under `path`, main's and the members': `-wal`,
-    or `-zwal` while replication protects them."""
-    main, members = 0, []
+    """{member: (size, checkpoint sequence)} of the WAL files under `path`,
+    main's and the members': `-wal`, or `-zwal` while replication protects
+    them. A member is its file name without `.zova` and the suffix. The
+    checkpoint sequence is the WAL header's (offset 12), which SQLite
+    increments at every WAL restart, so after every completed checkpoint
+    the WAL was reset after; None for a WAL without a header."""
+    out = {}
     for root, _, files in os.walk(path):
         for f in files:
             if not f.endswith(("-wal", "-zwal")):
                 continue
             try:
-                size = os.lstat(os.path.join(root, f)).st_size
+                with open(os.path.join(root, f), "rb") as fh:
+                    size = os.fstat(fh.fileno()).st_size
+                    head = fh.read(16)
             except FileNotFoundError:
                 continue
-            if f in ("main.zova-wal", "main.zova-zwal") and root == path:
-                main = size
-            else:
-                members.append(size)
-    return main, members
+            seq = int.from_bytes(head[12:16], "big") if len(head) == 16 and head[:4] in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83") else None
+            out[f.rsplit("-", 1)[0].removesuffix(".zova")] = (size, seq)
+    return out
 
 
 def proc_sample(pid):
@@ -2511,15 +2520,6 @@ def proc_sample(pid):
         return rss, fds, cpu
     except (OSError, AttributeError, IndexError):
         return None
-
-
-def lsq_slope(xs, ys):
-    n = len(xs)
-    if n < 2:
-        return 0.0
-    mx, my = sum(xs) / n, sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den if den else 0.0
 
 
 class Soak:
@@ -2537,8 +2537,9 @@ class Soak:
         self.counts = Counter()
         self.nodes = 0
         self.runs = Counter()
-        self.producer_cpu_done = 0.0
-        self.last_main_wal = 0
+        self.ckpt = {}  # wal_bytes subject -> [last sequence, completions]
+        self.t0 = time.time()
+        self.events = None  # csv writer of events.csv
         self.paused = None  # (kind, since)
         self.invalidated = False
         self.next_pause_check = 0.0
@@ -2571,15 +2572,14 @@ class Soak:
         else:
             raise ValueError(role)
         self.procs[role] = [mpopen(args, o), o]
+        if self.runs[role] > 1:
+            self.event("restart", self.proc_subject(role))
 
     def stop(self, role):
         entry = self.procs.pop(role, None)
         if entry is None:
             return None
         p, o = entry
-        if kind_of(role) == "producer":
-            s = proc_sample(p.pid)
-            self.producer_cpu_done += s[2] if s else 0.0
         if p.poll() is None:
             p.kill()
         p.wait(timeout=60)
@@ -2607,6 +2607,17 @@ class Soak:
     def violation(self, text):
         print(f"VIOLATION {text}", flush=True)
         self.violations.append(text)
+        self.event("check_fail", "harness", text)
+
+    def event(self, kind, subject, detail=""):
+        if self.events:
+            self.events.writerow([round(time.time() - self.t0, 1), kind, subject, detail])
+            self.events_file.flush()
+
+    def proc_subject(self, role):
+        """`<role>:<pid>` of a running role."""
+        name = role if isinstance(role, str) else f"{role[0]}{role[1]}"
+        return f"{name}:{self.procs[role][0].pid}"
 
     def driver(self, args, timeout=600):
         r = mrun(args, timeout=timeout)
@@ -2660,15 +2671,15 @@ class Soak:
         rmset(boot)
         self.standbys[j] = {"dir": d, "stage": stage, "name": name}
         self.counts["bootstraps"] += 1
+        self.event("bootstrap", name, os.path.basename(d))
         for kind in ("apply", "ship", "reader"):
             self.start((kind, j))
 
     def setup(self):
-        rmset(self.root)
-        os.makedirs(self.logs)
         self.source = self.new_node()
         self.must(["create", self.source, self.stores, self.stores])
         self.must(["enable", self.source])
+        self.event("enable", "source", os.path.basename(self.source))
         self.set_limits()
         self.standbys = [None] * self.a.soak_standbys
         for j in range(len(self.standbys)):
@@ -2688,6 +2699,7 @@ class Soak:
         if not roles:
             return
         role = self.rng.choice(sorted(roles, key=str))
+        self.event("kill", self.proc_subject(role))
         self.stop(role)
         self.start(role)
         self.counts["kills"] += 1
@@ -2708,12 +2720,15 @@ class Soak:
             elif kind == "ship" and rc == 3:
                 self.counts["expired"] += 1
                 j = role[1]
+                self.event("expire", f"sb{j}")
                 if self.paused and self.paused[0] == "standby" and j == len(self.standbys) - 1:
                     self.paused = None
                 self.bootstrap(j)
             elif kind in ("ship", "producer") and (rc == 4 or "History" in text):
                 st = self.status()
                 if st and st["invalidated"]:
+                    if not self.invalidated:
+                        self.event("invalidate", "source", st["reason"])
                     self.invalidated = True
                 elif kind == "ship":
                     # The source's history changed (a re-mint just ran):
@@ -2736,6 +2751,7 @@ class Soak:
             return
         self.paused = (kind, time.time())
         print(f"  pause {kind}", flush=True)
+        self.event("pause", "source", kind)
         if kind == "standby":
             self.stop(("apply", len(self.standbys) - 1))
         else:
@@ -2750,6 +2766,7 @@ class Soak:
             st = self.status()
             if st and st["invalidated"]:
                 self.counts["copy_lag_invalidations"] += 1
+                self.event("invalidate", "source", st["reason"])
                 self.paused = None
                 self.invalidated = True
                 return
@@ -2765,6 +2782,7 @@ class Soak:
         self.stop_all()
         self.must(["remint", self.source])
         self.counts["remints"] += 1
+        self.event("remint", "source")
         self.invalidated = False
         self.paused = None
         for j in range(len(self.standbys)):
@@ -2831,19 +2849,25 @@ class Soak:
         with open(ack_file, "w") as f:
             f.write("".join(k + "\n" for k in macked(self.writer_outs)))
             f.write("".join(f"{k}\nprepared:{k}\n" for k in self.prepared))
+        before = len(self.violations)
         rc, out = self.driver(["check", d, ack_file], timeout=3600)
         last = out.splitlines()[-1] if out else ""
         if rc != 0 or not last.startswith("ok"):
             self.violation(f"check {d}: {last or rc}")
         self.prepared = []
         self.deep(d)
+        if len(self.violations) == before:
+            self.event("check_pass", "source", f"acknowledged writes and prepares; {last}")
 
     def periodic_check(self):
+        before = len(self.violations)
         if self.quiesce():
             self.digests()
             for j, sb in enumerate(self.standbys):
                 if j != self.paused_standby():
                     self.deep(sb["dir"])
+            if len(self.violations) == before:
+                self.event("check_pass", "standbys", "digests and check --deep")
         self.counts["checks"] += 1
         for i in range(self.nwriters):
             self.start(("writer", i))
@@ -2861,12 +2885,16 @@ class Soak:
         self.must(["promote", self.standbys[0]["dir"]])
         rmset(self.standbys[0]["stage"])
         self.counts["promotions"] += 1
+        self.event("promote", "sb0", f"{os.path.basename(self.standbys[0]['dir'])} becomes the source")
         self.source = self.standbys[0]["dir"]
         self.full_check(self.source)
         # Membership churn's unbinds: an enabled set binds but unbinds no
         # store, so they run here, before the new history.
-        self.must(["unbind-to", self.source, max(1, self.stores - 2), self.rng.randrange(1 << 30)])
+        keep = max(1, self.stores - 2)
+        self.must(["unbind-to", self.source, keep, self.rng.randrange(1 << 30)])
+        self.event("unbind", "source", f"to {keep} stores")
         self.must(["enable", self.source])
+        self.event("enable", "source", os.path.basename(self.source))
         self.set_limits()
         self.standbys[0] = {"dir": old, "stage": old + ".stage", "name": "sb0"}
         rmset(old)
@@ -2880,42 +2908,53 @@ class Soak:
 
     # -- sampling
 
-    def sample(self, t0, writer_csv):
+    def write_run_json(self, t0):
+        here = os.path.dirname(os.path.abspath(__file__))
+        commit = os.environ.get("GITHUB_SHA") or subprocess.run(["git", "-C", here, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        fs = subprocess.run(["stat", "-f", "-c", "%T", self.root], capture_output=True, text=True).stdout.strip()
+        run = {"config": self.config, "interval_s": SOAK_INTERVAL_S, "started_unix": int(t0), "minutes": self.minutes,
+               "seed": self.seed, "commit": commit, "arch": platform.machine(), "os": platform.system(), "fs": fs,
+               "stores": self.stores, "writers": self.nwriters, "standbys": self.a.soak_standbys, "commits_per_s": self.a.soak_rate}
+        with open(os.path.join(self.root, "run.json"), "w") as f:
+            json.dump(run, f, indent=2)
+            f.write("\n")
+
+    def sample(self, out):
+        """One sample of every metric: rows (t_s, metric, subject, value)."""
+        t = round(time.time() - self.t0, 1)
+        rows = []
         st = self.status() or {}
-        main_wal, member_wals = wal_files(self.source)
-        if main_wal < self.last_main_wal:
-            self.counts["checkpoint_resets"] += 1
-        self.last_main_wal = main_wal
-        row = {
-            "t": round(time.time() - t0, 1),
-            "k": st.get("k", ""),
-            "copy_lag": st.get("lag", ""),
-            "retained": st.get("retained", ""),
-            "history_bytes": dir_bytes(os.path.join(self.source, "main.zova-repl")),
-            "wal_main": main_wal,
-            "wal_members_sum": sum(member_wals),
-            "wal_members_max": max(member_wals, default=0),
-            "checkpoint_resets": self.counts["checkpoint_resets"],
-        }
+        for key, metric in (("lag", "copy_lag_bytes"), ("retained", "retained_bytes")):
+            if key in st:
+                rows.append((metric, "source", st[key]))
+        rows.append(("history_bytes", "source", dir_bytes(os.path.join(self.source, "main.zova-repl"))))
+        nodes = [("source", self.source)] + [(f"sb{j}", sb["dir"]) for j, sb in enumerate(self.standbys)]
+        for node, d in nodes:
+            for member, (size, seq) in sorted(wal_files(d).items()):
+                subject = f"{node}:{member}"
+                rows.append(("wal_bytes", subject, size))
+                # Kept across kills and new sets: a lower sequence is a
+                # new WAL, which started after at least one checkpoint.
+                c = self.ckpt.setdefault(subject, [seq, 0])
+                if seq is not None and c[0] is not None and seq != c[0]:
+                    c[1] += seq - c[0] if seq > c[0] else 1
+                if seq is not None:
+                    c[0] = seq
+                rows.append(("checkpoint_completed", subject, c[1]))
         for j, sb in enumerate(self.standbys):
-            a = self.ack_of(sb)
-            row[f"sb{j}_applied"] = a[2] if a else ""
-            row[f"sb{j}_envelope_bytes"] = dir_bytes(os.path.join(sb["dir"], "main.zova-standby"))
-            main_wal_sb, member_wals_sb = wal_files(sb["dir"])
-            row[f"sb{j}_wal"] = main_wal_sb + sum(member_wals_sb)
-            row[f"sb{j}_stage_bytes"] = dir_bytes(sb["stage"])
-        producer_cpu = 0.0
+            rows.append(("envelope_store_bytes", f"sb{j}", dir_bytes(os.path.join(sb["dir"], "main.zova-standby", "envelopes"))))
+            rows.append(("stage_bytes", f"sb{j}", dir_bytes(sb["stage"])))
         for role in sorted(self.procs, key=str):
-            if kind_of(role) == "reader":
-                continue
             s = proc_sample(self.procs[role][0].pid)
-            name = role if isinstance(role, str) else f"{role[0]}{role[1]}"
-            row[f"{name}_rss_kib"], row[f"{name}_fds"] = (s[0], s[1]) if s else ("", "")
-            if role == "producer" and s:
-                producer_cpu = s[2]
-        row["producer_cpu_s"] = round(self.producer_cpu_done + producer_cpu, 2)
-        writer_csv(row)
-        return row
+            if not s:
+                continue
+            subject = self.proc_subject(role)
+            rows += [("rss_bytes", subject, s[0] * 1024), ("open_fds", subject, s[1])]
+            if role == "producer":
+                rows.append(("producer_cpu_s", subject, round(s[2], 2)))
+        for metric, subject, value in rows:
+            out.writerow([t, metric, subject, value])
+        return len(rows)
 
     def run(self):
         disk = self.a.soak_retention + 64 + self.a.soak_copy_lag
@@ -2923,19 +2962,20 @@ class Soak:
               f"expected disk: about {disk} MiB of history and WAL on the source, the same per standby, plus the rows "
               f"({self.a.soak_rate} commits/s); kills every 30-90 s, churn {self.a.soak_churn_s} s, VACUUM {self.a.soak_vacuum_s} s, "
               f"checks {self.a.soak_check_s} s, promotion {self.a.soak_promote_s} s, a limit reached every {self.a.soak_pause_s} s", flush=True)
+        rmset(self.root)
+        os.makedirs(self.logs)
+        self.t0 = t0 = time.time()
+        self.write_run_json(t0)
+        samples_path = os.path.join(self.root, "samples.csv")
+        samples_file = open(samples_path, "w", newline="")
+        samples = csv.writer(samples_file, lineterminator="\n")
+        samples.writerow(["t_s", "metric", "subject", "value"])
+        self.events_file = open(os.path.join(self.root, "events.csv"), "w", newline="")
+        self.events = csv.writer(self.events_file, lineterminator="\n")
+        self.events.writerow(["t_s", "event", "subject", "detail"])
+        nsamples = 0
         self.setup()
-        t0 = time.time()
         end = t0 + self.minutes * 60
-        csv_path = os.path.join(self.root, "samples.csv")
-        rows = []
-        header = []
-
-        def writer_csv(row):
-            rows.append(row)
-            for key in row:
-                if key not in header:
-                    header.append(key)
-
         timers = {"kill": t0 + self.rng.uniform(30, 90), "churn": t0 + self.a.soak_churn_s, "vacuum": t0 + self.a.soak_vacuum_s,
                   "check": t0 + self.a.soak_check_s, "promote": t0 + self.a.soak_promote_s, "pause": t0 + self.a.soak_pause_s,
                   "sample": t0, "progress": t0 + 60}
@@ -2948,8 +2988,9 @@ class Soak:
                 if self.paused:
                     self.check_pause()
                 if now >= timers["sample"]:
-                    self.sample(t0, writer_csv)
-                    timers["sample"] = now + 10
+                    nsamples += self.sample(samples)
+                    samples_file.flush()
+                    timers["sample"] = now + SOAK_INTERVAL_S
                 if now >= timers["kill"]:
                     self.kill_one()
                     timers["kill"] = now + self.rng.uniform(30, 90)
@@ -2959,13 +3000,17 @@ class Soak:
                     if rc != 0:
                         self.violation(f"bind: {out.splitlines()[-1] if out else rc}")
                     self.counts["binds" if "ack bind" in out else "binds_full"] += 1
+                    if rc == 0:
+                        self.event("bind", "source", "bound" if "ack bind" in out else "set full")
                     timers["churn"] = now + self.a.soak_churn_s
                 if now >= timers["vacuum"]:
                     rc, out = self.driver(["vacuum", self.source], timeout=300)
                     if rc == 0:
                         self.counts["vacuums"] += 1
+                        self.event("vacuum", "source", "done")
                     elif "Busy" in out:
                         self.counts["vacuums_busy"] += 1
+                        self.event("vacuum", "source", "busy")
                     else:
                         self.violation(f"vacuum: {out.splitlines()[-1] if out else rc}")
                     timers["vacuum"] = now + self.a.soak_vacuum_s
@@ -2992,26 +3037,24 @@ class Soak:
                           f"{dict(sorted(self.counts.items()))} violations={len(self.violations)}", flush=True)
                     timers["progress"] = now + 60
                 time.sleep(1)
+            nsamples += self.sample(samples)
+            before = len(self.violations)
             if self.quiesce():
                 self.digests()
             self.stop_all()
             self.full_check(self.source)
             for sb in self.standbys:
                 self.deep(sb["dir"])
+            if len(self.violations) == before:
+                self.event("check_pass", "standbys", "final digests and check --deep")
         except Exception as e:  # noqa: BLE001 - reported as a failure
             self.violation(f"harness: {e!r}")
         finally:
             self.stop_all()
-            with open(csv_path, "w") as f:
-                f.write(",".join(header) + "\n")
-                for row in rows:
-                    f.write(",".join(str(row.get(k, "")) for k in header) + "\n")
-        print(f"samples: {csv_path} ({len(rows)} rows)", flush=True)
-        third = rows[len(rows) * 2 // 3:]
-        for key in header:
-            pts = [(r["t"], r[key]) for r in third if isinstance(r.get(key), (int, float))]
-            if key != "t" and len(pts) >= 2:
-                print(f"  slope over the last third: {key} {lsq_slope([p[0] for p in pts], [p[1] for p in pts]):.4g}/s", flush=True)
+            samples_file.close()
+            self.events_file.close()
+            self.events = None
+        print(f"samples: {samples_path} ({nsamples} rows); slopes: scripts/soak-report.py {self.root}", flush=True)
         print(f"soak {self.config}: acked={len(macked(self.writer_outs))} {dict(sorted(self.counts.items()))} violations={len(self.violations)}", flush=True)
         for v in self.violations[:20]:
             print(f"    {v}", flush=True)

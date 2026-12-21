@@ -10,7 +10,7 @@ the prototype's:
 
 | Model | Follows | Checks |
 | --- | --- | --- |
-| `m1_source.py` | `src/cwal/repl_source.zig` (`reconcile`, `copy`, `sealIfCopied`, `giveUp`, `postCommit`, `checkOpen`), the gate and close rule in `src/cwal/cwal.zig`, `cut` in `src/cwal/repl_history.zig` | S1 no silent loss, S2 cut atomicity, S3 archive is the committed sequence, G generation positions (F15), FI no false invalidation, B bind activation (`bind` case) |
+| `m1_source.py` | `src/cwal/repl_source.zig` (`reconcile`, `copy`, `sealIfCopied`, `giveUp`, `postCommit`, `checkOpen`), the gate and close rule in `src/cwal/cwal.zig`, `cut` in `src/cwal/repl_history.zig` | S1 no silent loss, S2 cut atomicity, S3 archive is the committed sequence, G generation positions (F15), FI no false invalidation, B bind activation (`bind` case), U, R and I unbind (`unbind` and `rebind` cases) |
 | `m2_standby.py` | `src/replication_standby.zig` (`open`, `applyEnvelope`, `changeMembership`), the apply record and pruning in `src/replication_sidecar.zig` | R1 readers see the published cut, R2 published k never goes back, R3 recovery and redo never fail, R8 no image in another incarnation's file |
 | `m4_remint.py` | `remintHistory`, `translatePrepares` and the owed translation in `src/database/cwal_set.zig`, the state store in `src/cwal/repl_state.zig` (#489) | V no vote lost, N every file current after an open, D no discontinuity, R no resolve finds its store changed, C no cut of an identity not the state's |
 
@@ -40,6 +40,34 @@ frame of B without the store's entry in that cut or an earlier one. Its
 mutations `cut-skips-new-member`, `pending-clear-late` (both break B) and
 `delta-after-crash` (breaks S3) must be caught. `results/m1-bind.txt` holds
 the A6 run.
+
+M1's `unbind` and `rebind` cases (#594) unbind a streaming store from a
+replication-enabled set once, at 2 members and 3 commits (2 at the CI
+bounds), and in `rebind` then bind a new store into its slot. They follow
+the decisions on #594: the unbind commit R is one main commit (it deletes
+the binding row and writes the pending-unbind key) and publishes the
+membership change in its own page update; nothing routes to the store after
+it; the first cut whose snapshot holds R ends the stream and omits the
+entry, in the same state store that makes its envelope durable, so a crash
+before that store leaves the slot streaming and the next cut redoes it. The
+new store gets a new incarnation and the bind case's events, and a bind
+into the slot is `Busy` until an envelope that omits the slot is durable.
+Checks: U, no cut holds main's frame of R and an entry for the departed
+store; R, a cut writes a bootstrap of a new incarnation into the slot only
+if the last durable envelope has no entry for it (no same-cut replacement,
+#594 (c)); I, no cut continues the departed store's stream with another
+store's frames. The mutations `cut-keeps-departed` (breaks U),
+`rebind-before-cut` (breaks I: the slot keeps the old stream, and the next
+cut continues it with the new file) and `busy-until-end-stored` (breaks R)
+must be caught. The last one stores the stream's end before its envelope is
+durable, a state the engine does not have, and refuses the bind only until
+the end is stored: after a crash before that envelope, the durable history
+holds the old entry in one envelope and R with the new store's bootstrap in
+the next. `reuse-same-incarnation` is
+reported, not required: with the refusal until a durable envelope omits the
+slot, every rebind's first cut is a bootstrap whatever the incarnation, and
+no state of M1 tells the two apart; the standby's use of the incarnation is
+M2's and the engine tests'. `results/m1-unbind.txt` holds the A6 run.
 
 M1 also reports the H10 residual (`h10 residual window`): an ungated delete of
 a WAL whose frames were not all copied, followed by a reset of the shared
@@ -80,9 +108,14 @@ caught. CI runs the quick bounds in the repository checks job.
 ## What is not modelled
 
 - More than one writer process (multi-writer CWAL, D17-D20).
-- In the M1 bind case: unbind, a bind during a bootstrap export (`Busy`),
+- In the M1 bind case: a bind during a bootstrap export (`Busy`),
   the pending key's main commit (an ordinary main commit), the store file's
   protection (P3, covered by the S1 sweeps); M2 models the standby's apply.
+- In the M1 unbind cases: the pending-unbind key's reconcile that makes the
+  source file plain (it changes no history), an unbind refused while a
+  prepared transaction holds the store or `Busy` during a bootstrap export,
+  more than one unbind or rebind, and the standby's deletion of the removed
+  file (M2).
 - Retention limits, acknowledgement positions and promotion: S2 work.
 - Mechanisms below SQLite's API (the VFS, the authorizer, the page module),
   which the engine tests cover.

@@ -668,8 +668,17 @@ fn checkOthersRefuse() !void {
         var db = try set.open();
         defer db.deinit();
         try testing.expectError(error.Busy, db.disableReplication());
-        try testing.expectError(error.Misuse, db.unbindNamedStore(.vector, "a"));
+        // An unbind on a replication-enabled set (#594): `Busy` as on a
+        // plain CWAL set, and its file stays protected.
+        try testing.expectError(error.Busy, db.unbindNamedStore(.vector, "a"));
         try testing.expect(!try invalidated(&db));
+        _ = try db.storeView(.vector, "a");
+        var stmt = try db.sqlite_db.prepare("select count(*) from main._zova_meta where key = '" ++ cwal_set.pending_unbind_key ++ "'");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        try testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try testing.expect(try cwal_set.isProtected(try set.path(&buffer, "a.zova")));
     }
     try before.expectSame(&set);
     var db = try set.open();

@@ -40,6 +40,8 @@ const prepare_token_fx = @import("replication_prepare_token_tests.zig");
 const export_prepared_fx = @import("replication_export_prepared_tests.zig");
 const record_store_fx = @import("replication_record_store_tests.zig");
 const promote_fx = @import("replication_promote_prepares_tests.zig");
+const growth_fx = @import("replication_wal_growth_tests.zig");
+const unbind_fx = @import("replication_unbind_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -70,12 +72,12 @@ pub const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
 /// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
     bootstrap: [:0]const u8 = "",
-    /// A `bind_cycle`'s store file.
+    /// A `bind_cycle`'s store file; an `unbind_cycle`'s second store.
     store: [:0]const u8 = "",
     /// An apply stores each envelope in a segment of its own, so that it
     /// starts and prunes segments (#369 A2).
@@ -163,6 +165,7 @@ pub const Job = struct {
             },
             .prepare_cycle => try job.prepareCycle(),
             .bind_cycle => try job.bindCycle(),
+            .unbind_cycle => try job.unbindCycle(),
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
                 for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
@@ -185,6 +188,21 @@ pub const Job = struct {
                 for (1..source_rounds + 1) |n| {
                     try history_fx.a3Txn(&db, 0, n);
                     _ = try db.checkpoint(.truncate);
+                    job.note('C', try history_fx.cut(&db));
+                }
+            },
+            .source_auto_truncate => {
+                // Transactions with no copy between them, under a small
+                // autocheckpoint size, so the writer's begins escalate to
+                // TRUNCATE checkpoints (the copy and seal) on their own
+                // (#590); then a cut. `T<n>`: those that restarted the WAL.
+                var db = try history_fx.open(job.main);
+                defer db.deinit();
+                const conn = db.cwal_conn.?;
+                conn.autocheckpoint = 1;
+                for (1..auto_truncate_rounds + 1) |n| {
+                    for (1..auto_truncate_txns + 1) |w| try history_fx.a3Txn(&db, w, n);
+                    job.note('T', conn.stats.auto_truncates - conn.stats.auto_truncate_busy);
                     job.note('C', try history_fx.cut(&db));
                 }
             },
@@ -298,6 +316,34 @@ pub const Job = struct {
         job.note('Q', 3);
     }
 
+    /// On a replication-enabled set with vector store `img`: unbind it,
+    /// bind vector store `img2` at `job.store` into its slot after the cut
+    /// that ends `img`'s stream (#594), write to it and cut: `Q1` through
+    /// `Q5` after each step, `C<k>` the cuts. A bind before that cut is
+    /// refused; a defect that lets it through binds there.
+    fn unbindCycle(job: *const Job) !void {
+        var db = try export_tests.open(job.main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "img");
+        job.note('Q', 1);
+        const early = if (db.bindNamedStore(.vector, "img2", job.store)) |_| true else |err| switch (err) {
+            error.Busy => false,
+            else => return err,
+        };
+        var k = try export_tests.cut(&db);
+        job.note('C', k);
+        job.note('Q', 2);
+        if (!early) try db.bindNamedStore(.vector, "img2", job.store);
+        job.note('Q', 3);
+        const view = try (try db.storeView(.vector, "img2")).vectors();
+        try view.createVectorCollection("img2", .{ .dimensions = 2, .metric = .l2 });
+        try view.putVector("img2", "r0", .{ .f32 = &.{ 1, 2 } });
+        job.note('Q', 4);
+        k = try export_tests.cut(&db);
+        job.note('C', k);
+        job.note('Q', 5);
+    }
+
     /// Leave a state slot that is not durable (`StateJob`), then serve,
     /// acknowledge and checkpoint on the strength of it.
     fn sourceState(job: *const Job) !void {
@@ -395,9 +441,18 @@ pub const Job = struct {
     }
 };
 
+/// Stop on a job built from undefined memory, in the parent: the child's
+/// switch on its kind would be undefined behaviour and run some other job,
+/// differently on each architecture (#595's `CutRun`), and a panic in the
+/// child would count as a kill.
+fn expectKind(job: *const Job) void {
+    if (std.enums.fromInt(@TypeOf(job.kind), @backingInt(job.kind)) == null) @panic("a crash-test job of no kind");
+}
+
 /// Run `job` in a forked process with `env` set and CWAL's hooks reloaded.
 /// No SQLite connection of this process is open across the fork.
 pub fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
+    expectKind(job);
     const pid = std.c.fork();
     if (pid < 0) @panic("fork");
     if (pid == 0) {
@@ -442,6 +497,9 @@ pub const Reported = struct {
     cycle: u64 = 0,
     /// A `bind_cycle`'s commit token.
     token: u64 = 0,
+    /// A `source_auto_truncate` run's TRUNCATE checkpoints that restarted
+    /// the WAL.
+    truncated: u64 = 0,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -465,6 +523,7 @@ pub const Reported = struct {
                 'S' => out.shipped = @max(out.shipped, k),
                 'Q' => out.cycle = @max(out.cycle, k),
                 'K' => out.token = k,
+                'T' => out.truncated = @max(out.truncated, k),
                 else => return error.BadProgress,
             }
         }
@@ -1137,6 +1196,127 @@ test "a reader whose member list predates an applied bind opens alone with the b
     _ = std.c.waitpid(pid, &status, 0);
     child_done = true;
     try testing.expectEqual(@as(c_int, 0), status);
+}
+
+/// The reader of the next two tests: once told to, it opens the standby
+/// and expects store `one` alone. With `refresh`, it opens first, says so
+/// (`<dir>/r.opened`) and reads at a second byte, so that it lists store
+/// `two` in a refresh of its members.
+fn unbindReader(main: [:0]const u8, dir: [:0]const u8, go: c_int, refresh: bool) !void {
+    var byte: [1]u8 = undefined;
+    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    var db = try Database.openWithOptions(main, .{ .read_only = true });
+    defer db.deinit();
+    if (refresh) {
+        if (try boundStores(&db) != 1) return error.StoreListed;
+        _ = setenv("CWAL_PAUSE", "refresh-resolved", 1);
+        cwal.reloadHooks();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        touch(try std.fmt.bufPrintSentinel(&buffer, "{s}/r.opened", .{dir}, 0));
+        if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    }
+    if (try boundStores(&db) != 1) return error.StoreListed;
+    var list = try db.listStores(std.heap.c_allocator);
+    defer list.deinit(std.heap.c_allocator);
+    if (list.items.len != 1) return error.StoreListed;
+}
+
+/// A reader paused at `pause` (`unbindReader`) while the applier applies
+/// an unbind, which removes the store's file (#594), then resumes. With
+/// `refresh`, the reader opened before the store's bind was applied.
+fn readerAcrossUnbind(pause: [:0]const u8, refresh: bool) !void {
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bind_bytes = try fixture.source.cut();
+    defer a.free(bind_bytes);
+    try fixture.source.unbind("two");
+    const unbind_bytes = try fixture.source.cut();
+    defer a.free(unbind_bytes);
+    if (!refresh) {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bind_bytes);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    const dir = try a.dupeSentinel(u8, fixture.dir, 0);
+    defer a.free(dir);
+    const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.{s}.reached", .{ fixture.dir, pause }, 0);
+    defer a.free(reached);
+    const go = try std.fmt.allocPrintSentinel(a, "{s}/r.{s}.go", .{ fixture.dir, pause }, 0);
+    defer a.free(go);
+    const opened = try std.fmt.allocPrintSentinel(a, "{s}/r.opened", .{fixture.dir}, 0);
+    defer a.free(opened);
+
+    var to_child: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
+    // No SQLite connection is open across the fork.
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(to_child[1]);
+        if (!refresh) _ = setenv("CWAL_PAUSE", pause, 1);
+        _ = setenv("CWAL_PAUSE_DIR", dir, 1);
+        _ = setenv("CWAL_LABEL", "r", 1);
+        cwal.reloadHooks();
+        unbindReader(fixture.main, dir, to_child[0], refresh) catch |err| {
+            std.debug.print("reader: {s}\n", .{@errorName(err)});
+            std.c._exit(1);
+        };
+        std.c._exit(0);
+    }
+    _ = std.c.close(to_child[0]);
+    var child_done = false;
+    defer if (!child_done) {
+        _ = std.c.close(to_child[1]);
+        touch(go);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+    };
+
+    var handle = try replication.Standby.open(a, fixture.main);
+    var handle_open = true;
+    defer if (handle_open) handle.close();
+    if (refresh) {
+        try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "o", 1));
+        try waitForFile(opened);
+        try handle.receive(bind_bytes);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    try handle.receive(unbind_bytes);
+    // The reader lists store `two`, from the apply record (an open) or
+    // the map at the bind (a refresh at its next read).
+    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    try waitForFile(reached);
+    // The applier applies the unbind, which removes `two`'s file, and
+    // closes, the set's last handle.
+    try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    handle.close();
+    handle_open = false;
+    touch(go);
+    _ = std.c.close(to_child[1]);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    child_done = true;
+    try testing.expectEqual(@as(c_int, 0), status);
+    // Nothing of `two` is left once an applier opened: a reader's attach
+    // after the removal created its CWAL locks again.
+    var again = try replication.Standby.open(a, fixture.main);
+    again.close();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try unbind_fx.expectNoMemberFiles(try std.fmt.bufPrintSentinel(&dir_buffer, "{s}-standby/members", .{fixture.main}, 0), "2-");
+}
+
+test "a reader whose member list predates an applied unbind opens without the removed store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try readerAcrossUnbind("standby-members", false);
+}
+
+test "a reader that lists a store before an applied unbind removes its file reads without it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try readerAcrossUnbind("refresh-resolved", true);
 }
 
 /// A forked child of the next test: waits for `go`, sets `env` (name,
@@ -1928,13 +2108,16 @@ const invalidation_points = [_][:0]const u8{ "repl-invalidate", "repl-state-writ
 
 /// A source of main and vector store `vec`, with one cut (k 1) taken.
 const CutRun = struct {
+    /// `source_cut`, or `source_auto_truncate` (#590).
+    kind: @FieldType(Job, "kind"),
     tmp: testing.TmpDir,
     set: history_fx.Set = .{},
     progress_buffer: [std.fs.max_path_bytes]u8 = undefined,
     progress: [:0]const u8 = undefined,
 
-    fn init(run: *CutRun) !void {
-        run.* = .{ .tmp = testing.tmpDir(.{}) };
+    /// `kind` is a parameter: callers start from an undefined `CutRun`.
+    fn init(run: *CutRun, kind: @FieldType(Job, "kind")) !void {
+        run.* = .{ .kind = kind, .tmp = testing.tmpDir(.{}) };
         errdefer run.tmp.cleanup();
         try run.set.create(&run.tmp, true);
         run.progress = try testingDbPath(&run.progress_buffer, run.tmp.sub_path[0..], "progress");
@@ -1949,7 +2132,7 @@ const CutRun = struct {
     }
 
     fn job(run: *const CutRun) Job {
-        return .{ .kind = .source_cut, .main = run.set.main, .progress = run.progress };
+        return .{ .kind = run.kind, .main = run.set.main, .progress = run.progress };
     }
 
     /// After a killed (or finished) run: the history is never invalidated
@@ -1995,7 +2178,7 @@ test "a source copy and cut killed at every event keeps every counted envelope, 
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
         var run: CutRun = undefined;
-        try run.init();
+        try run.init(.source_cut);
         defer run.deinit();
         const job = run.job();
         var at_buffer: [24]u8 = undefined;
@@ -2011,6 +2194,118 @@ test "a source copy and cut killed at every event keeps every counted envelope, 
     } else return error.SweepTooLong;
     std.debug.print("source copy and cut: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
     try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+// ---------------------------------------------------------------------------
+// #590: a writer's automatic TRUNCATE checkpoints on a source
+// ---------------------------------------------------------------------------
+
+/// Cuts in a `source_auto_truncate` run, and transactions before each.
+/// Small: every event of the run is a sweep's run, on every CI half.
+const auto_truncate_rounds = 2;
+const auto_truncate_txns = 2;
+
+/// A `source_auto_truncate` run (`CutRun`): the writer's begins escalate
+/// to TRUNCATE checkpoints, which copy the WAL into the history, seal it
+/// and empty the WAL (`Conn.autoCheckpoint`).
+const AutoTruncateScenario = struct {
+    run: CutRun,
+
+    fn init(s: *AutoTruncateScenario, _: anytype) !void {
+        try s.run.init(.source_auto_truncate);
+    }
+    fn deinit(s: *AutoTruncateScenario) void {
+        s.run.deinit();
+    }
+    fn job(s: *const AutoTruncateScenario) Job {
+        return s.run.job();
+    }
+    /// `CutRun.check`; a complete run cut every round and restarted the
+    /// WAL with at least one escalated TRUNCATE. Returns whether the run
+    /// cut past k 1.
+    fn check(s: *AutoTruncateScenario, _: anytype, complete: bool) !bool {
+        const k = try s.run.check();
+        if (complete) {
+            try testing.expectEqual(@as(u64, 1 + auto_truncate_rounds), k);
+            try testing.expect((try Reported.read(s.run.progress)).truncated > 0);
+        }
+        return k > 1;
+    }
+};
+
+/// Kill (or with `power_loss`, power loss at) every event of a
+/// `source_auto_truncate` run in turn until one finishes, once per
+/// power-loss round.
+fn sweepAutoTruncate(comptime label: []const u8, power_loss: bool) !Stats {
+    var stats: Stats = .{};
+    var rounds: cwal.PowerLossRounds = .init(power_loss, "");
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            var scenario: AutoTruncateScenario = undefined;
+            try scenario.init({});
+            defer scenario.deinit();
+            const job = scenario.job();
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
+            const env: []const [2][:0]const u8 = if (power_loss)
+                &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
+            else
+                &.{try crashAtEnv(&at_buffer, at)};
+            const outcome = runChild(env, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            const advanced = scenario.check({}, outcome == .finished) catch |err| {
+                std.debug.print(label ++ ": crash at event {d}: {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            stats.add(outcome, @intFromBool(advanced), 0);
+            if (outcome == .finished) break;
+        } else return error.SweepTooLong;
+    }
+    return stats;
+}
+
+test "#590: a source whose writer escalates to TRUNCATE checkpoints, killed at every event, keeps every counted envelope and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepAutoTruncate("automatic TRUNCATE, kills", false);
+    std.debug.print("automatic TRUNCATE, kills: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+/// The WAL, database-file, archive and cut-log operations of an
+/// automatic TRUNCATE checkpoint and the cuts around it.
+const auto_truncate_fail_tags = "write-wal,sync-wal,truncate,write-db,sync-db," ++ cellTags("archive") ++ "," ++ cellTags("segment");
+
+test "#590 A2: ENOSPC or EIO at each WAL, database, archive or cut-log operation of a source whose writer escalates to TRUNCATE checkpoints recovers, and the source cuts again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const faults = try sweepCellFailures(AutoTruncateScenario, {}, "automatic TRUNCATE", auto_truncate_fail_tags);
+    std.debug.print("automatic TRUNCATE: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "#590 A2: power loss at every event of a source whose writer escalates to TRUNCATE checkpoints keeps every counted envelope and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepAutoTruncate("automatic TRUNCATE, power loss", true);
+    std.debug.print("automatic TRUNCATE, power loss: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+test "#590 mutation no-auto-truncate: a source's WAL grows past the bound, and a run escalates nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    {
+        defer cwal.fault.mutate = "";
+        cwal.fault.mutate = "no-auto-truncate";
+        const peak = try growth_fx.sourceCutEvery10Peak();
+        std.debug.print("no-auto-truncate: WAL peak {d} KiB, bound {d} KiB\n", .{ peak / 1024, growth_fx.wal_bound / 1024 });
+        try testing.expect(peak > growth_fx.wal_bound);
+    }
+    var scenario: AutoTruncateScenario = undefined;
+    try scenario.init({});
+    defer scenario.deinit();
+    const job = scenario.job();
+    try testing.expectEqual(Outcome.finished, runChild(&.{.{ "CWAL_MUTATE", "no-auto-truncate" }}, &job));
+    if (scenario.check({}, true)) |_| return error.MutationNotCaught else |_| {}
 }
 
 /// A source of main alone (an archive, no store); the child does the rest
@@ -2259,7 +2554,7 @@ test "the source killed at each named step of the copy, cut and invalidation" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (copy_cut_points) |point| {
         var run: CutRun = undefined;
-        try run.init();
+        try run.init(.source_cut);
         defer run.deinit();
         const job = run.job();
         expectKilledAt(point, runChild(&.{.{ "CWAL_KILL", point }}, &job)) catch |err| return err;
@@ -2828,7 +3123,7 @@ const CutScenario = struct {
     run: CutRun,
 
     fn init(s: *CutScenario, _: *Fixture) !void {
-        try s.run.init();
+        try s.run.init(.source_cut);
     }
     fn deinit(s: *CutScenario) void {
         s.run.deinit();
@@ -4481,6 +4776,7 @@ const HeldChild = struct {
     go_fd: c_int,
 
     fn spawn(env: []const [2][:0]const u8, job: *const Job) !HeldChild {
+        expectKind(job);
         var fds: [2]c_int = undefined;
         if (std.c.pipe(&fds) != 0) return error.Unexpected;
         const pid = std.c.fork();
@@ -4610,6 +4906,397 @@ test "#575 mutations: a candidate left protected by an undo or by the reconcile 
         std.debug.print("mutation reconcile-keeps-protection not caught\n", .{});
         return error.MutationNotCaught;
     } else |_| {}
+}
+
+// ---------------------------------------------------------------------
+// #594 (S1, #370): a store unbound from a replication-enabled set, the
+// return of its file to the plain layout, the cut that ends its stream,
+// a bind into its slot after that cut, and a standby that follows.
+// ---------------------------------------------------------------------
+
+/// The unbind's named steps (`cwal_set.hit`) and those of the bind and the
+/// cuts after it.
+const unbind_points = "unbind-gate,unbind-committed,unbind-checkpointed,unbind-departed-checkpointed,unbind-unprotected,unbind-key-deleted," ++ bind_points;
+/// Every durable write and sync of the unbind, the bind and the cuts: as
+/// the bind's (the store's bytes 18/19 and WAL renames are raw-file-*,
+/// raw-dir-*; an ended stream's archive is removed with archive-dir-op).
+const unbind_fail_tags = bind_fail_tags;
+const unbind_loss_tags = unbind_fail_tags ++ "," ++ unbind_points;
+
+/// `Job.unbindCycle` on the export tests' set with vector store `img`
+/// bound (slot 2, vector `r0`), after round 0 and a cut, with a standby
+/// created from a bootstrap of that cut.
+const UnbindScenario = struct {
+    cell: Cell,
+    set: export_tests.Set,
+    store_buffers: [2][std.Io.Dir.max_path_bytes]u8,
+    img: [:0]const u8,
+    img2: [:0]const u8,
+    /// The standby's member file of `img`.
+    departed_buffer: [64]u8,
+    departed: []const u8,
+
+    const Context = struct {};
+
+    fn init(s: *UnbindScenario, _: *const Context) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        s.set = .{};
+        try s.set.create(s.cell.tmp.sub_path[0..]);
+        s.img = try testingDbPath(&s.store_buffers[0], s.cell.tmp.sub_path[0..], "img.zova");
+        s.img2 = try testingDbPath(&s.store_buffers[1], s.cell.tmp.sub_path[0..], "img2.zova");
+        try zova.createVectorStore(s.img);
+        try zova.createVectorStore(s.img2);
+        {
+            var db = try export_tests.open(s.set.main);
+            defer db.deinit();
+            try export_tests.write(&db, 0);
+            try unbind_fx.bindWithVector(&db, "img", s.img);
+            _ = try export_tests.cut(&db);
+            _ = try db.exportBootstrap(s.set.bootstrap, null);
+        }
+        try replication.Standby.create(s.set.standby, s.set.bootstrap);
+        var names: [1024]u8 = undefined;
+        const file = unbind_fx.slotFile(try unbind_fx.standbyMemberFiles(&names, s.set.standby), 2) orelse return error.NoMemberFile;
+        @memcpy(s.departed_buffer[0..file.len], file);
+        s.departed = s.departed_buffer[0..file.len];
+    }
+    fn deinit(s: *UnbindScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const UnbindScenario) Job {
+        return .{ .kind = .unbind_cycle, .main = s.set.main, .store = s.img2, .progress = s.cell.progress };
+    }
+    /// Each reported step is durable. After a writer's open (its
+    /// reconcile) a store's file is protected exactly when the set lists
+    /// it, and no unbind is pending. Then the unbind, the bind and the
+    /// write are retried as needed, with a cut after each, and the
+    /// standby, which had `img`, follows: it has `img2` and no file of
+    /// `img`, and reads what the source reads.
+    fn check(s: *UnbindScenario, _: *const Context, complete: bool) !bool {
+        const reported = try Reported.read(s.cell.progress);
+        const done = reported.cycle;
+        if (complete) try testing.expectEqual(@as(u64, 5), done);
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        const img = try listedStore(&db, "img");
+        const img2 = try listedStore(&db, "img2");
+        if (done >= 1) try testing.expect(!img);
+        if (done >= 3) try testing.expect(img2);
+        try testing.expect(!(img and img2));
+        try testing.expectEqual(img, try cwal_set.isProtected(s.img));
+        try testing.expectEqual(img2, try cwal_set.isProtected(s.img2));
+        try testing.expect(!try unbind_fx.pendingUnbind(&db));
+        try testing.expect((try db.historyPosition()).k >= reported.cut);
+        if (img) {
+            try db.unbindNamedStore(.vector, "img");
+            try testing.expect(!try cwal_set.isProtected(s.img));
+        }
+        _ = try export_tests.cut(&db);
+        if (!img2) try db.bindNamedStore(.vector, "img2", s.img2);
+        const view = try (try db.storeView(.vector, "img2")).vectors();
+        if (!try view.hasVectorCollection("img2")) try view.createVectorCollection("img2", .{ .dimensions = 2, .metric = .l2 });
+        const has = try view.hasVector("img2", "r0");
+        if (done >= 4) try testing.expect(has);
+        if (!has) try view.putVector("img2", "r0", .{ .f32 = &.{ 1, 2 } });
+        _ = try export_tests.cut(&db);
+        var follower = try replication.Standby.open(testing.allocator, s.set.standby);
+        defer follower.close();
+        try export_tests.follow(&db, &follower);
+        try export_tests.expectSame(&db, s.set.standby, 1);
+        try expectUnbindOnStandby(s.set.standby, s.departed);
+        return done == 5;
+    }
+};
+
+fn listedStore(db: *Database, name: []const u8) !bool {
+    _ = db.storeView(.vector, name) catch |err| switch (err) {
+        error.BoundStoreNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// The standby at `main` has `img2` with `r0` and no `img`, and of `img`'s
+/// file, `departed`, nothing is left: the slot's file is another.
+fn expectUnbindOnStandby(main: [:0]const u8, departed: []const u8) !void {
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    defer reader.deinit();
+    if (try listedStore(&reader, "img")) return error.DepartedOnStandby;
+    const view = (try reader.storeView(.vector, "img2")).vectors() catch return error.StoreNotOnStandby;
+    try testing.expect(try view.hasVector("img2", "r0"));
+    try expectNoDepartedFile(main, departed);
+}
+
+fn expectNoDepartedFile(main: [:0]const u8, departed: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&buffer, "{s}-standby/members", .{main}, 0);
+    try unbind_fx.expectNoMemberFiles(dir, departed);
+}
+
+test "#594 unbind on an enabled set: a kill or power loss at each step of the unbind, the stream's end and the bind after it, and ENOSPC or EIO at each write, keep every returned step; the standby follows" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: UnbindScenario.Context = .{};
+    const kills = try sweepCellKills(UnbindScenario, &context, "unbind", unbind_points);
+    std.debug.print("unbind, kill: {d} runs, {d} killed\n", .{ kills.runs, kills.killed });
+    try testing.expect(kills.killed > 0);
+    const stats = try sweepCellPowerLoss(UnbindScenario, &context, "unbind", unbind_loss_tags, "");
+    std.debug.print("unbind, power loss: {d} runs, {d} killed, {d} before the last step, {d} complete\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(UnbindScenario, &context, "unbind", unbind_fail_tags);
+    std.debug.print("unbind: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+/// The unbinder killed at each event tagged `tags` while another handle
+/// has the set open and holds `img`, so the unbind leaves its file to a
+/// reconcile. That handle survives: it commits to main, cuts, and a
+/// standby follows it. The standby lists exactly what the survivor lists
+/// and reads what it reads. Then `UnbindScenario.check` from a fresh
+/// open, whose reconcile makes `img`'s file plain.
+fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
+    const context: UnbindScenario.Context = .{};
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var s: UnbindScenario = undefined;
+        try s.init(&context);
+        defer s.deinit();
+        const job = s.job();
+        var at_buffer: [24]u8 = undefined;
+        var child = try HeldChild.spawn(&.{ .{ "CWAL_CRASH_TAG", tags }, try crashAtEnv(&at_buffer, at) }, &job);
+        var outcome: Outcome = undefined;
+        {
+            var w = try export_tests.open(s.set.main);
+            defer w.deinit();
+            {
+                const view = try (try w.storeView(.vector, "img")).vectors();
+                try testing.expect(try view.hasVector("img", "r0"));
+            }
+            outcome = child.wait();
+            if (outcome == .failed) return error.ChildFailed;
+            // A commit killed after it restarted main's WAL is fenced by
+            // the survivor's death check inside SQLite's lock call; the
+            // write recovers the fence and runs again (#598): no `Busy`.
+            w.exec("insert into t values (999, 'survivor')") catch |err| {
+                std.debug.print("unbind survivor, kill at event {d}: write {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            const listed = [_]bool{ try listedStore(&w, "img"), try listedStore(&w, "img2") };
+            if ((try Reported.read(s.cell.progress)).cycle >= 1) try testing.expect(!listed[0]);
+            _ = try export_tests.cut(&w);
+            var follower = try replication.Standby.open(testing.allocator, s.set.standby);
+            defer follower.close();
+            try export_tests.follow(&w, &follower);
+            var reader = try Database.openWithOptions(s.set.standby, .{ .read_only = true });
+            defer reader.deinit();
+            const on_standby = [_]bool{ try listedStore(&reader, "img"), try listedStore(&reader, "img2") };
+            if (!std.mem.eql(bool, &listed, &on_standby)) {
+                std.debug.print("unbind survivor, kill at event {d}: listed {any}, on the standby {any}\n", .{ at, listed, on_standby });
+                return error.StandbyDiffers;
+            }
+            try export_tests.expectSame(&w, s.set.standby, 1);
+        }
+        _ = s.check(&context, outcome == .finished) catch |err| {
+            std.debug.print("unbind survivor, kill at event {d}: {s}\n", .{ at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, 0, 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "#594 unbind killed at each event while another handle holds the store: the survivor's cuts and its standby agree, and a reconcile makes the file plain" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepUnbindSurvivor(unbind_loss_tags);
+    std.debug.print("unbind with a survivor, kill: {d} runs, {d} killed\n", .{ stats.runs, stats.killed });
+    try testing.expect(stats.killed > 0);
+}
+
+/// A real source's history over an unbind (#594): a bootstrap with `vec`
+/// and `img` (slot 2), then the envelopes of the cut that ends `img`'s
+/// stream and of the cut that starts `img2`'s in the same slot.
+const UnbindHistory = struct {
+    tmp: std.testing.TmpDir,
+    set: export_tests.Set,
+    store_buffers: [2][std.Io.Dir.max_path_bytes]u8,
+    envelopes: std.ArrayList([]u8) = .empty,
+    /// The bootstrap's position: the envelopes follow it.
+    from_k: u64 = 0,
+
+    fn init(h: *UnbindHistory) !void {
+        h.* = .{ .tmp = testing.tmpDir(.{}), .set = .{}, .store_buffers = undefined };
+        errdefer h.deinit();
+        try h.set.create(h.tmp.sub_path[0..]);
+        const img = try testingDbPath(&h.store_buffers[0], h.tmp.sub_path[0..], "img.zova");
+        const img2 = try testingDbPath(&h.store_buffers[1], h.tmp.sub_path[0..], "img2.zova");
+        try zova.createVectorStore(img);
+        try zova.createVectorStore(img2);
+        var db = try export_tests.open(h.set.main);
+        defer db.deinit();
+        try export_tests.write(&db, 0);
+        try unbind_fx.bindWithVector(&db, "img", img);
+        _ = try export_tests.cut(&db);
+        const from = try db.exportBootstrap(h.set.bootstrap, null);
+        h.from_k = from.k;
+        try db.unbindNamedStore(.vector, "img");
+        _ = try export_tests.cut(&db);
+        try unbind_fx.bindWithVector(&db, "img2", img2);
+        const last = try export_tests.cut(&db);
+        for (from.k + 1..last + 1) |k| {
+            const bytes = try db.readEnvelope(testing.allocator, from.history_id, k);
+            errdefer testing.allocator.free(bytes);
+            try h.envelopes.append(testing.allocator, bytes);
+        }
+        try testing.expectEqual(@as(usize, 2), h.envelopes.items.len);
+    }
+    fn deinit(h: *UnbindHistory) void {
+        for (h.envelopes.items) |bytes| testing.allocator.free(bytes);
+        h.envelopes.deinit(testing.allocator);
+        h.tmp.cleanup();
+    }
+};
+
+/// A standby created from `UnbindHistory`'s bootstrap that receives its
+/// envelopes, then applies them or promotes.
+const UnbindStandbyScenario = struct {
+    cell: Cell,
+    history: *const UnbindHistory,
+    promote: bool,
+    departed_buffer: [64]u8,
+    departed: []const u8,
+
+    const Context = struct { history: *const UnbindHistory, promote: bool };
+
+    fn init(s: *UnbindStandbyScenario, fx: *const Context) !void {
+        s.history = fx.history;
+        s.promote = fx.promote;
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        try replication.Standby.create(s.cell.main, fx.history.set.bootstrap);
+        var names: [1024]u8 = undefined;
+        const file = unbind_fx.slotFile(try unbind_fx.standbyMemberFiles(&names, s.cell.main), 2) orelse return error.NoMemberFile;
+        @memcpy(s.departed_buffer[0..file.len], file);
+        s.departed = s.departed_buffer[0..file.len];
+    }
+    fn deinit(s: *UnbindStandbyScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const UnbindStandbyScenario) Job {
+        return .{ .kind = if (s.promote) .promote else .apply, .main = s.cell.main, .progress = s.cell.progress, .envelopes = s.history.envelopes.items };
+    }
+    /// A standby that finished its apply has no file of `img` before any
+    /// other open. Otherwise the standby opens (recovering), receives what
+    /// it lacks and applies or promotes again; then it, or the promoted
+    /// set, has `img2` and no file of `img`. Returns whether the run got
+    /// past the unbind's envelope (applied) or promoted.
+    fn check(s: *UnbindStandbyScenario, _: *const Context, complete: bool) !bool {
+        const main = s.cell.main;
+        const envelopes = s.history.envelopes.items;
+        const reported = try Reported.read(s.cell.progress);
+        if (complete and !s.promote) try expectNoDepartedFile(main, s.departed);
+        const was_standby = sidecar_module.exists(main);
+        if (complete and s.promote) try testing.expect(!was_standby);
+        if (was_standby) {
+            const fenced = standby.promoting(main);
+            var handle = try replication.Standby.open(testing.allocator, main);
+            if (!fenced) {
+                const received: usize = @intCast(handle.positions().received.k - s.history.from_k);
+                for (envelopes[received..]) |bytes| handle.receive(bytes) catch |err| {
+                    handle.close();
+                    return err;
+                };
+            }
+            if (s.promote) {
+                _ = try handle.promote();
+            } else {
+                defer handle.close();
+                _ = try handle.apply(0);
+                try testing.expectEqual(s.history.from_k + envelopes.len, handle.positions().applied.k);
+            }
+        }
+        if (s.promote) {
+            var db = try export_tests.open(main);
+            defer db.deinit();
+            try testing.expect(!try listedStore(&db, "img"));
+            const view = try (try db.storeView(.vector, "img2")).vectors();
+            try testing.expect(try view.hasVector("img2", "r0"));
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const dir = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ standby.promoted_dir_suffix ++ "/" ++ standby.members_name, .{main}, 0);
+            try unbind_fx.expectNoMemberFiles(dir, s.departed);
+            return !was_standby;
+        }
+        try expectUnbindOnStandby(main, s.departed);
+        return reported.applied > s.history.from_k;
+    }
+};
+
+/// `UnbindStandbyScenario` killed at every event in turn until a run
+/// finishes, with `mutation` in the child.
+fn sweepUnbindStandby(context: *const UnbindStandbyScenario.Context, mutation: [:0]const u8) !Stats {
+    var stats: Stats = .{};
+    var at: u64 = 1;
+    while (at <= max_runs) : (at += 1) {
+        var s: UnbindStandbyScenario = undefined;
+        try s.init(context);
+        defer s.deinit();
+        const job = s.job();
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_MUTATE", mutation } }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        const advanced = s.check(context, outcome == .finished) catch |err| {
+            if (mutation.len == 0) std.debug.print("standby over an unbind ({s}), killed at event {d}: {s}\n", .{ if (context.promote) "promote" else "apply", at, @errorName(err) });
+            return err;
+        };
+        stats.add(outcome, @intFromBool(advanced), 0);
+        if (outcome == .finished) return stats;
+    }
+    return error.SweepTooLong;
+}
+
+test "#594 standby over a real source's unbind: an apply or a promotion killed at every event recovers, removes the departed store's file and has the store bound into its slot" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var history: UnbindHistory = undefined;
+    try history.init();
+    defer history.deinit();
+    for ([_]bool{ false, true }) |promote| {
+        const context: UnbindStandbyScenario.Context = .{ .history = &history, .promote = promote };
+        const stats = try sweepUnbindStandby(&context, "");
+        std.debug.print("standby over an unbind ({s}): {d} runs, {d} killed, {d} before, {d} after\n", .{ if (promote) "promote" else "apply", stats.runs, stats.killed, stats.at_start, stats.advanced });
+        try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    }
+}
+
+test "#594 mutations: a cut that keeps the departed stream, an unbind that leaves the file protected, a bind before the cut, a reused incarnation and a standby that keeps the departed file are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: UnbindScenario.Context = .{};
+    for ([_][:0]const u8{ "cut-keeps-departed", "unbind-no-unprotect", "rebind-before-cut", "reuse-same-incarnation" }) |mutation| {
+        var m: UnbindScenario = undefined;
+        try m.init(&context);
+        defer m.deinit();
+        const job = m.job();
+        const outcome = runChild(&.{.{ "CWAL_MUTATE", mutation }}, &job);
+        // The cut that keeps the stream leaves the bind after it refused.
+        if (outcome != .finished) {
+            std.debug.print("mutation {s}: the run {s}\n", .{ mutation, @tagName(outcome) });
+            continue;
+        }
+        if (m.check(&context, true)) |_| {
+            std.debug.print("mutation {s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |err| std.debug.print("mutation {s}: {s}\n", .{ mutation, @errorName(err) });
+    }
+    var history: UnbindHistory = undefined;
+    try history.init();
+    defer history.deinit();
+    for ([_]bool{ false, true }) |promote| {
+        const standby_context: UnbindStandbyScenario.Context = .{ .history = &history, .promote = promote };
+        if (sweepUnbindStandby(&standby_context, "standby-keeps-departed")) |_| {
+            std.debug.print("mutation standby-keeps-departed not caught ({s})\n", .{if (promote) "promote" else "apply"});
+            return error.MutationNotCaught;
+        } else |err| if (err == error.SweepTooLong or err == error.ChildFailed) return err;
+    }
 }
 
 test "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on" {
