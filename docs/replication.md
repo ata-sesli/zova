@@ -85,15 +85,27 @@ Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
 copy out what the files hold with `zova salvage`.
 
 While replication is enabled, the set stays in CWAL mode. It can bind new
-stores, also by a split, but it unbinds none (`ZOVA_MISUSE`: disable
-replication first). A bind returns `ZOVA_BUSY` while a bootstrap export is
-copying; try it again after the export. The new store's file is protected
-from the bind on, like every member's. The store joins the history at the
-next cut: that envelope holds a bootstrap entry for it, with every page,
-including what the store received before that cut. Standbys that follow the
-history add the store when they apply the envelope and need no new export.
-Binding one of the set's files to another database is refused with
-`ZOVA_BOUND_STORE_INVALID`.
+stores, also by a split, and unbind them. A bind or an unbind returns
+`ZOVA_BUSY` while a bootstrap export is copying; try it again after the
+export. The new store's file is protected from the bind on, like every
+member's. The store joins the history at the next cut: that envelope holds a
+bootstrap entry for it, with every page, including what the store received
+before that cut. Standbys that follow the history add the store when they
+apply the envelope and need no new export. Binding one of the set's files to
+another database is refused with `ZOVA_BOUND_STORE_INVALID`.
+
+An unbound store leaves the history at the next cut: that envelope has no
+entry for it, and a standby that applies the envelope deletes the store's
+file. A standby reader that still has the store open keeps reading it until
+it lists its members again. On the source, the unbound file becomes a plain
+store again, as after an unbind without replication, once no handle of any
+set still holds it; until then it keeps its protected layout, and the next
+read-write open, bind or unbind finishes it. An unbind returns `ZOVA_BUSY`
+while a prepared transaction holds the store, and while an earlier unbind's
+file is not plain yet. A bind takes the lowest free slot; into the slot of a
+store unbound since the last cut, it returns `ZOVA_BUSY` until the next cut,
+so unbinding a store and binding another in its place needs a cut between
+them.
 
 `zova replication set` changes the policy and limits of an enabled set; every
 handle applies them from its next write or checkpoint. `zova replication
@@ -352,8 +364,9 @@ The costs that follow from the design are:
 - **Latency to standbys:** a commit reaches an envelope after up to the
   minimum cut interval, plus the producer's copy, plus your transport.
 - **Source restrictions:** enable, disable and remint need the set alone; the
-  set cannot unbind stores or leave CWAL while replication is enabled, and a
-  bind returns busy while a bootstrap export copies.
+  set cannot leave CWAL while replication is enabled; a bind or an unbind
+  returns busy while a bootstrap export copies, and a bind into the slot of a
+  store unbound since the last cut returns busy until the next cut.
 
 ## API names
 

@@ -991,8 +991,8 @@ RESTART or TRUNCATE checkpoint returns busy. Copy lag does not grow from
 the export while a producer runs, which keeps copying; the copy-lag
 policies apply as they do without an export. A history invalidated during
 the export fails it in step 5. A re-mint needs the set alone and returns
-`Busy` while the export's handle is open. A set with replication enabled
-unbinds no stores, and a bind returns `Busy` while an export copies (it
+`Busy` while the export's handle is open. On a set with replication
+enabled, a bind or an unbind returns `Busy` while an export copies (each
 checks under the history lock), so the cut's members stay the members. A
 bind's activation is one commit that also publishes the membership change, so
 an export that begins during a bind takes a cut that holds the new store,
@@ -1006,6 +1006,28 @@ envelope leaves the stream with no entry, and the next cut writes the
 bootstrap. The bootstrap reads each page from the newest WAL frame at or
 before the cut, or else from the database file; frames copied for the slot
 before it are dropped. Nothing at open starts the stream.
+
+An unbound store (#594) leaves the history at the first cut whose snapshot
+holds the unbind's commit: that cut has no entry for the slot, and it ends
+the slot's stream (member status absent) in the state store that sets
+`durable_k`, so the stream ends exactly when an envelope without the slot
+counts. The slot's archive is removed after that store; one a crash leaves is
+removed at the next open. A bind into the slot returns `Busy` while the slot's
+member record is not absent (read under the history lock), so a store bound
+into a freed slot always starts a new stream, with a new incarnation and a
+bootstrap entry, after an envelope without the slot: an unbind and a bind
+into the same slot never fall into one cut.
+
+The unbound file gets the plain layout once no handle of any set holds it,
+after a TRUNCATE checkpoint of its hidden WAL. Main's `_zova_meta` key
+`cwal_pending_unbind` lists it from the unbind's commit until then, as
+`<slot> <path>`. Like `cwal_pending_bind`, the value is tagged with the node
+that wrote it (an `n:<node id in hex> ` prefix on a set with node state), and
+another node's value is inert. A writer's reconcile (a read-write open, a
+bind or an unbind) finishes a listed file and deletes the key; while one is
+listed, another unbind returns `Busy`. An open fails with
+`BoundStoreInvalid` on a malformed value. A copy of the set drops the key,
+as it drops `history_id`.
 
 A transaction in `O_k` may be resolved, and cut, while the export copies:
 its sidecar is then retired, and the export reads the retired one. Before it
@@ -1043,6 +1065,11 @@ atomically (feasibility B8):
    truncation for each member whose `db_pages` is lower than its page
    count, and commits. Replica mode writes no commit markers.
 4. The apply record is written with the envelope's `k` and cut.
+5. The files of the members the envelope removed or replaced (#594) are
+   deleted, with their `-wal`, `-shm` and CWAL lock files. The applier's
+   open deletes every member file that no record of the map names, so a
+   crash before this step converges. A reader that has such a store
+   attached keeps the unlinked file until it lists its members again.
 
 At open, CWAL recovery ignores markers in replica mode, and every stored
 envelope after the record is applied again (redo). Applying an envelope
@@ -1122,8 +1149,9 @@ with a prepared sidecar.
 
 A promoted set does not continue the history the standby followed, and
 promotion mints no new one. Main keeps the `history_id` and any pending bind's
-`cwal_pending_bind` value it had; with role `promoted` and no current history,
-the set does not replicate. `Database.enableReplication` on the promoted set
+`cwal_pending_bind` or pending unbind's `cwal_pending_unbind` value it had
+(the source's, inert on this node); with role `promoted` and no current
+history, the set does not replicate. `Database.enableReplication` on the promoted set
 mints a new history, with main's id as its base until main adopts it. The
 first read-write open adopts the store paths (see "Node state").
 
