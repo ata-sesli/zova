@@ -334,6 +334,9 @@ pub const Source = struct {
     /// The state while `depth > 0`: loaded by the outermost `lock`.
     state: repl_state.State = undefined,
     depth: u32 = 0,
+    /// Test builds: per slot, the incarnation of the last stream a cut of
+    /// this handle ended (#594), for mutation `reuse-same-incarnation`.
+    ended: [max_members]u64 = @splat(0),
     shared: *Shared,
     archives: [max_members]c_int = @splat(-1),
     /// Test fault injection: the next copy fails with `Io` before it
@@ -385,10 +388,18 @@ pub const Source = struct {
         errdefer file.close();
         _ = try file.lock(true);
         const state = loadDurable(&file, shared);
-        file.unlock();
-        const loaded = try state;
-        const src = a.create(Source) catch return error.Io;
-        src.* = .{ .dir = dir, .file = file, .shared = shared, .state = loaded, .archives_k = loaded.durable_k };
+        const loaded = state catch |err| {
+            file.unlock();
+            return err;
+        };
+        const src = a.create(Source) catch {
+            file.unlock();
+            return error.Io;
+        };
+        src.* = .{ .dir = dir, .file = file, .shared = shared, .state = loaded, .archives_k = loaded.durable_k, .depth = 1 };
+        src.removeEndedArchives();
+        src.depth = 0;
+        src.file.unlock();
         src.publish();
         return src;
     }
@@ -728,6 +739,9 @@ pub const Source = struct {
             const st = start orelse continue;
             var incarnation: u64 = 0;
             while (incarnation == 0) c.sqlite3_randomness(@sizeOf(u64), &incarnation);
+            // Test mutation (#594): a store bound into a slot whose stream
+            // ended takes the ended stream's incarnation.
+            if (cwal.hooks and cwal.fault.mutated("reuse-same-incarnation") and src.ended[s] != 0) incarnation = src.ended[s];
             fds[n] = try src.createArchive(s, incarnation, st.page_size, 0);
             n += 1;
             src.state.members[s] = .{
@@ -751,15 +765,34 @@ pub const Source = struct {
         }
     }
 
-    /// End slot s's stream (the member left the set).
-    pub fn endMember(src: *Source, s: usize) Error!void {
-        _ = try src.lock(true);
-        defer src.unlock();
-        src.state.members[s] = .{};
-        try src.store(null);
+    /// Remove slot s's archive once its stream ended (#594): the store
+    /// of a cut that omits the slot made every record of it part of a
+    /// durable envelope. Locked; best effort (`open` removes one a crash
+    /// left).
+    pub fn endArchive(src: *Source, s: usize) void {
+        std.debug.assert(src.depth > 0);
         if (src.archives[s] >= 0) _ = sys.close(src.archives[s]);
         src.archives[s] = -1;
         @atomicStore(u64, &src.shared.seen[s], 0, .seq_cst);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = src.archivePath(s, &buf) catch return;
+        if (cellUnlink("archive", path)) cellSyncDir("archive", src.dir) catch {};
+    }
+
+    /// Under the state lock: remove the archive of each slot with no
+    /// stream, which a crash left after the cut that ended it (#594). A
+    /// stream starts (`startMembers`) under the same lock, so none is
+    /// being created.
+    fn removeEndedArchives(src: *Source) void {
+        var removed = false;
+        for (src.state.members, 0..) |m, s| {
+            if (m.status != .absent) continue;
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = src.archivePath(s, &buf) catch continue;
+            if (sys.access(path.ptr, sys.F_OK) != 0) continue;
+            removed = cellUnlink("archive", path) or removed;
+        }
+        if (removed) cellSyncDir("archive", src.dir) catch {};
     }
 
     // -----------------------------------------------------------------

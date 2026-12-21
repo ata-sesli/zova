@@ -390,7 +390,7 @@ test "a file of a replication-enabled set is refused as a bound store with nothi
     try before.expectEqual(&after);
 
     // The enabled set itself binds a store, protected before it joins
-    // (#575), and unbinds none (#361).
+    // (#575), and unbinds it, which leaves the file plain (#594).
     var db = try Database.open(paths.main);
     defer db.deinit();
     var extra_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -398,7 +398,8 @@ test "a file of a replication-enabled set is refused as a bound store with nothi
     try zova.createVectorStore(extra);
     try db.bindNamedStore(.vector, "extra", extra);
     try std.testing.expect(try cwal_set.isProtected(extra));
-    try std.testing.expectError(error.Misuse, db.unbindNamedStore(.vector, "extra"));
+    try db.unbindNamedStore(.vector, "extra");
+    try std.testing.expect(!try cwal_set.isProtected(extra));
 }
 
 test "backupTo copies a replication-enabled set as a plain set without a history" {
