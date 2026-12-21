@@ -4014,6 +4014,10 @@ pub const Stats = struct {
     /// attempts took, each under the member's R[m] EX (#417).
     auto_checkpoints: u64 = 0,
     auto_checkpoint_ns: u64 = 0,
+    /// TRUNCATE checkpoints `autoCheckpoint` escalated to (#590), and how
+    /// many of them could not restart the WAL in their reader wait.
+    auto_truncates: u64 = 0,
+    auto_truncate_busy: u64 = 0,
     /// WAL bytes past mxFrame this handle dropped (dead or failed commits).
     discarded_bytes: u64 = 0,
     /// Death checks: dead single-member commits finished or discarded, dead
@@ -4143,6 +4147,9 @@ pub const Conn = struct {
     autocheckpoint: u32 = 0,
     /// Each member's WAL when `autoCheckpoint` last tried it.
     auto_checkpoint_wal: [max_members]WalFrames = @splat(.{}),
+    /// Each member's WAL when `autoCheckpoint` last escalated it to a
+    /// TRUNCATE checkpoint that did not restart it; null after a restart.
+    auto_truncate_wal: [max_members]?WalFrames = @splat(null),
 
     // Reservations held, EX and SH. Of the EX ones: taken by the gate for
     // SQLite's own wal-index rebuild (`temp_r`), and for a write outside a
@@ -7170,6 +7177,10 @@ pub const Conn = struct {
             .backpressure => c.SQLITE_LOCKED,
             // Nor a prepared transaction's hold (#403): `Busy` at once.
             .held => c.SQLITE_LOCKED,
+            // Nor a fence a statement's own death check recorded at its
+            // first write: the statement recovers it and runs again
+            // (#598, `Statement.step`).
+            .fenced => if (conn.stmt_occ and !fault.mutated("no-statement-fence-recovery")) c.SQLITE_LOCKED else c.SQLITE_BUSY,
             else => c.SQLITE_BUSY,
         };
     }
@@ -7284,12 +7295,36 @@ pub const Conn = struct {
     /// every begin would try one and the writers would serialize on R[m]
     /// EX (#348). A no-op on readers, in plain mode, inside a transaction
     /// and with no autocheckpoint size.
+    ///
+    /// SQLite restarts a checkpointed WAL only at the writer's next write,
+    /// and only if no reader holds read marks 1..4 then and, on a
+    /// replication source, the history has copied every frame (#360 G1).
+    /// So once a member's WAL holds `auto_truncate_factor` times the
+    /// autocheckpoint size since its last restart, the checkpoint escalates
+    /// to TRUNCATE (#590): on a source it copies first under the state lock
+    /// (`replBeforeRestart`), it waits for readers up to
+    /// `auto_truncate_wait_ms`, and it empties the WAL. One that did not
+    /// restart the WAL is tried again after `auto_truncate_retry_frames`
+    /// more frames, not the autocheckpoint size.
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         for (0..max_members) |m| {
             if (!conn.has(m)) continue;
             const wal = walFrames(conn.member_db[m]);
+            if (conn.autoTruncateDue(m, wal)) {
+                conn.auto_truncate_wal[m] = wal;
+                conn.auto_checkpoint_wal[m] = wal;
+                const t0 = monotonicNs();
+                const done = conn.checkpointMemberWait(m, c.SQLITE_CHECKPOINT_TRUNCATE, auto_truncate_wait_ms * std.time.ns_per_ms) catch Checkpointed{};
+                conn.stats.auto_checkpoint_ns += monotonicNs() - t0;
+                conn.stats.auto_truncates += 1;
+                if (done.ran) {
+                    conn.auto_truncate_wal[m] = null;
+                    conn.stats.auto_checkpoints += 1;
+                } else conn.stats.auto_truncate_busy += 1;
+                continue;
+            }
             if (wal.uncopied < conn.autocheckpoint) continue;
             const last = conn.auto_checkpoint_wal[m];
             if (wal.salt == last.salt and wal.frames -| last.frames < conn.autocheckpoint) continue;
@@ -7298,6 +7333,28 @@ pub const Conn = struct {
             if (conn.checkpointMember(m) catch false) conn.stats.auto_checkpoints += 1;
             conn.stats.auto_checkpoint_ns += monotonicNs() - t0;
         }
+    }
+
+    /// `autoCheckpoint`'s TRUNCATE: a WAL of this many autocheckpoint sizes
+    /// since its last restart (4000 frames, 16 MiB of 4 KiB pages, at
+    /// SQLite's default 1000).
+    pub const auto_truncate_factor = 4;
+    /// How long its TRUNCATE waits for readers before it gives up until
+    /// the next try. A reader that began after the checkpoint copied the
+    /// WAL reads at mark 0 and does not hold the restart up, so the wait
+    /// is for transactions already open: short read transactions end
+    /// within it, and a longer one makes the writer's begin wait no longer
+    /// than this (plus the checkpoint's own I/O) before it goes on.
+    pub const auto_truncate_wait_ms = 10;
+    /// Frames after a TRUNCATE that did not restart the WAL before the
+    /// next try.
+    pub const auto_truncate_retry_frames = 256;
+
+    fn autoTruncateDue(conn: *Conn, m: usize, wal: WalFrames) bool {
+        if (fault.mutated("no-auto-truncate")) return false;
+        if (wal.frames < auto_truncate_factor * conn.autocheckpoint) return false;
+        const last = conn.auto_truncate_wal[m] orelse return true;
+        return wal.salt != last.salt or wal.frames -| last.frames >= auto_truncate_retry_frames;
     }
 
     /// PASSIVE checkpoint of member m by an idle handle, under a
@@ -7325,8 +7382,13 @@ pub const Conn = struct {
     /// wait for a member it cannot reserve at first.
     /// Any SQLite failure other than `SQLITE_BUSY` is `Io`.
     pub fn checkpointMemberMode(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
+        return conn.checkpointMemberWait(m, mode, conn.wait_ms * std.time.ns_per_ms);
+    }
+
+    /// `checkpointMemberMode` waiting for readers up to `wait_ns`.
+    fn checkpointMemberWait(conn: *Conn, m: usize, mode: c_int, wait_ns: u64) Error!Checkpointed {
         if (mode == c.SQLITE_CHECKPOINT_PASSIVE or fault.mutated("ckpt-wait-held")) return conn.checkpointAttempt(m, mode);
-        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        const deadline = monotonicNs() + wait_ns;
         _ = c.sqlite3_busy_timeout(conn.db, 0);
         defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
         var out = try conn.checkpointAttempt(m, mode);
