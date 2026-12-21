@@ -160,10 +160,13 @@ pub fn requireCurrent(value: []const u8) Error!void {
 /// Validate main's protocol key and the marker and outcome tables of
 /// member `schema_name` (`main` or an attached store). Each table needs
 /// main's key and its exact definition. For main, also its history id
-/// (`replication_identity`).
+/// (`replication_identity`) and a pending unbind's key (#594).
 pub fn validateMember(db: *sqlite.Database, schema_name: []const u8) Error!void {
     const declared = try mainDeclaresProtocol(db);
-    if (std.mem.eql(u8, schema_name, "main")) try replication_identity.validate(db);
+    if (std.mem.eql(u8, schema_name, "main")) {
+        try replication_identity.validate(db);
+        try @import("cwal_set.zig").validatePendingUnbind(db);
+    }
     for (member_tables) |table| {
         var stmt = try prepareSchemaSql(db, "select sql from {s}.sqlite_schema where name = ?1", .{schema_name});
         defer stmt.deinit();

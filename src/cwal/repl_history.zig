@@ -112,10 +112,13 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
     try refuseInvalidated(src);
     if (register) |name| try checkRegistration(&src.state, name);
     if (members[0] == null) return error.ReplicationStateCorrupt;
+    // Every member of the cut streams. A stream with no member is a store
+    // unbound since the last cut (#594): this envelope omits its entry,
+    // and the store that makes the envelope count ends the stream.
+    var departed: u32 = 0;
     for (src.state.members, 0..) |st, s| {
-        // Membership does not change on a replicated set yet: every member
-        // of the cut streams, and every stream is a member.
-        if ((st.status == .streaming) != (members[s] != null)) return error.ReplicationStateCorrupt;
+        if (members[s] != null and st.status != .streaming) return error.ReplicationStateCorrupt;
+        if (members[s] == null and st.status == .streaming) departed |= @as(u32, 1) << @intCast(s);
     }
     for (members, 0..) |maybe, s| {
         const m = maybe orelse continue;
@@ -193,6 +196,13 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
         @memcpy(src.state.open[0..open.len], open);
     }
     if (register) |name| registerStandby(&src.state, name, k);
+    // Test mutation: the departed stream is not ended.
+    const end = if (cwal.hooks and cwal.fault.mutated("cut-keeps-departed")) 0 else departed;
+    for (0..max_members) |s| {
+        if (end & (@as(u32, 1) << @intCast(s)) == 0) continue;
+        if (cwal.hooks) src.ended[s] = src.state.members[s].incarnation;
+        src.state.members[s] = .{};
+    }
     planRetention(src) catch |err| {
         src.state = before;
         return err;
@@ -209,6 +219,11 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
     src.archives_k = k;
     repl_state.crashPoint("repl-cut-counted");
     removeReclaimed(src);
+    // An ended stream's archive: every record of it is in a durable
+    // envelope. One a crash leaves is removed at the next load.
+    for (0..max_members) |s| {
+        if (end & (@as(u32, 1) << @intCast(s)) != 0) src.endArchive(s);
+    }
 
     // Every archive record is in a durable envelope now: start each
     // archive again at the cut. A failure keeps the old archive, which
