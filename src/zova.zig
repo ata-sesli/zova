@@ -4001,7 +4001,7 @@ pub const Database = struct {
         try commit_protocol.removeLeftovers(copy, &.{"main"});
         // A copy starts no replication history of its own (#359), and has
         // no node state: the node-local keys stay with the source (#402).
-        try copy.exec("delete from main._zova_meta where key in ('history_id', '" ++ cwal_set.pending_bind_key ++ "')");
+        try copy.exec("delete from main._zova_meta where key in ('history_id', '" ++ cwal_set.pending_bind_key ++ "', '" ++ cwal_set.pending_unbind_key ++ "')");
     }
 
     fn inlineBoundStoresIntoDestination(self: *Database, destination_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
@@ -4314,15 +4314,6 @@ pub const Database = struct {
         }
     };
 
-    /// A replication-enabled set binds stores (#575) but unbinds none: a
-    /// store that leaves it would have to give up its protection (P3) and
-    /// its stream in the history together (#361).
-    fn rejectReplicatedUnbind(self: *Database) Error!void {
-        if (!cwal_set.replicationEnabled(self.cwal_conn.?)) return;
-        filesystem.setDetail(error.Misuse, "a replication-enabled set cannot unbind stores; disable replication first", .{});
-        return error.Misuse;
-    }
-
     /// Bind (`.bind`) or split out (`.split`) a store of a CWAL set while
     /// other handles keep the set open and writing (#295,
     /// notes/cwal-live-membership.md sections 4.3, 4.4 and 4.6). The named
@@ -4356,6 +4347,9 @@ pub const Database = struct {
             try self.checkCwalBind(kind, name, mode);
             break :blk try cwal_set.freeSlot(conn, &self.sqlite_db, file_slots);
         };
+        // A slot whose store was unbound since the last durable cut keeps
+        // its stream until a cut ends it (#594).
+        if (replicated) try cwal_set.refuseBindIntoDepartedSlot(conn, slot);
         const schema = kind.schema(name, slot);
 
         // Step 5.
@@ -4463,10 +4457,16 @@ pub const Database = struct {
 
     /// Unbind a store of a CWAL set while other handles keep the set open
     /// and writing (#295, notes/cwal-live-membership.md section 4.5).
+    ///
+    /// On a replication-enabled set (#594) the removal commit also lists
+    /// the store's file (`cwal_set.pending_unbind_key`); after the detach
+    /// the file gets the plain layout and the key goes
+    /// (`cwal_set.finishPendingUnbind`, which the next reconcile runs if
+    /// the unbind stops first). The first cut that does not see the store
+    /// ends its stream. `Busy` while a bootstrap export copies.
     fn unbindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         const conn = self.cwal_conn.?;
         // Step 1.
-        try self.rejectReplicatedUnbind();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
@@ -4474,6 +4474,8 @@ pub const Database = struct {
         try cwal_set.lockGate(conn);
         defer cwal_set.unlockGate(conn);
         cwal_set.hit("unbind-gate");
+        const replicated = cwal_set.replicationEnabled(conn);
+        if (replicated) try cwal_set.refuseUnbindDuringExport(conn);
         try cwal_set.reconcile(conn);
         try self.syncStores();
         // Step 3: the removal commit. It reserves every member, reads which
@@ -4488,6 +4490,7 @@ pub const Database = struct {
         const slot = row.slot;
         cwal_set.setMarkerExtra(conn, try cwal_set.markersNaming(conn, &self.sqlite_db, slot));
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
+        if (replicated) try cwal_set.writePendingUnbind(conn, &self.sqlite_db, slot);
         cwal_set.setMemberOp(conn, false, slot, "unbind-window");
         try self.sqlite_db.commit();
         committed = true;
@@ -4496,6 +4499,8 @@ pub const Database = struct {
         self.idle_statements.deinit();
         cwal_set.finishUnbind(conn, slot);
         cwal_set.hit("unbind-checkpointed");
+        // Best effort: the next reconcile finishes what this cannot.
+        if (replicated) cwal_set.finishPendingUnbind(conn) catch {};
         self.syncStores() catch {};
     }
 

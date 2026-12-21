@@ -1,7 +1,7 @@
 //! A store bound on a replication-enabled set (#575): the bind protects
 //! the store's file before it joins the set (P3, #361), the first cut that
 //! sees the store active starts its stream with a bootstrap entry, and a
-//! standby follows it. Unbind stays refused.
+//! standby follows it. Unbind: replication_unbind_tests (#594).
 
 const std = @import("std");
 const testing = std.testing;
@@ -89,8 +89,7 @@ test "bind on an enabled set: the store is protected, joins at the next cut and 
     try expectStandbyVectors(set.standby, "img", 4);
     try export_tests.expectSame(&db, set.standby, 4);
 
-    // Unbind stays refused.
-    try testing.expectError(error.Misuse, db.unbindNamedStore(.vector, "img"));
+    // The unbind and what a standby makes of it: replication_unbind_tests.
 }
 
 test "a set with node state binds a store: replication enabled, then disabled" {
