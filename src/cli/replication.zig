@@ -288,7 +288,7 @@ pub fn replicationCommand(
         .standby_status => {
             var standby = zova.replication.Standby.open(allocator, parsed.path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
             defer standby.close();
-            try writeStandbyStatus(stdout, parsed.format, parsed.path, standby.positions(), standby.openPreparedRecords());
+            try writeStandbyStatus(stdout, parsed.format, parsed.path, standby.positions(), standby.openPreparedXids());
         },
         .standby_promote => {
             var standby = zova.replication.Standby.open(allocator, parsed.path) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
@@ -320,7 +320,7 @@ fn writeToggleSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: []c
     }
 }
 
-fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []const u8, positions: zova.replication.Positions, open_prepared: u32) !void {
+fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []const u8, positions: zova.replication.Positions, open_prepared: []const zova.PreparedXid) !void {
     const received = std.fmt.bytesToHex(positions.received.history_id, .lower);
     const applied = std.fmt.bytesToHex(positions.applied.history_id, .lower);
     switch (format) {
@@ -329,7 +329,8 @@ fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []cons
             try stdout.print("path: {s}\n", .{path});
             try stdout.print("received: {s} {d}\n", .{ &received, positions.received.k });
             try stdout.print("applied: {s} {d}\n", .{ &applied, positions.applied.k });
-            try stdout.print("open prepared records: {d}\n", .{open_prepared});
+            try stdout.print("open prepared records: {d}\n", .{open_prepared.len});
+            for (open_prepared) |xid| try stdout.print("open prepared: {s}\n", .{&std.fmt.bytesToHex(xid, .lower)});
         },
         .json => {
             try stdout.writeAll("{\n");
@@ -340,7 +341,9 @@ fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []cons
             try writeJsonString(stdout, path);
             try stdout.print(",\n  \"received\": {{\"history_id\": \"{s}\", \"k\": {d}}}", .{ &received, positions.received.k });
             try stdout.print(",\n  \"applied\": {{\"history_id\": \"{s}\", \"k\": {d}}}", .{ &applied, positions.applied.k });
-            try stdout.print(",\n  \"open_prepared_records\": {d}\n}}\n", .{open_prepared});
+            try stdout.print(",\n  \"open_prepared_records\": {d},\n  \"open_prepared_xids\": [", .{open_prepared.len});
+            for (open_prepared, 0..) |xid, index| try stdout.print("{s}\"{s}\"", .{ if (index == 0) "" else ", ", &std.fmt.bytesToHex(xid, .lower) });
+            try stdout.writeAll("]\n}\n");
         },
     }
 }

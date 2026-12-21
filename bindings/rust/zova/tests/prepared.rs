@@ -277,6 +277,7 @@ fn prepares_replicate_and_a_standby_refuses_them() {
     Standby::create(&standby_path, &bootstrap).unwrap();
     let standby = Standby::open(&standby_path).unwrap();
     assert_eq!(standby.open_prepared_records().unwrap(), 0);
+    assert!(standby.open_prepared_xids().unwrap().is_empty());
 
     // Prepared on the source: a token of its own, and one open record on
     // both sides once it is cut and shipped.
@@ -288,6 +289,7 @@ fn prepares_replicate_and_a_standby_refuses_them() {
     assert_eq!(token.position().unwrap().history_id, history);
     let shipped = cut_and_ship(&path, &mut db, &standby, exported.k, 1);
     assert_eq!(standby.open_prepared_records().unwrap(), 1);
+    assert_eq!(standby.open_prepared_xids().unwrap(), [xid]);
     assert!(standby
         .wait(&token, StandbyPosition::Applied, Some(Duration::ZERO))
         .unwrap());
@@ -324,6 +326,7 @@ fn prepares_replicate_and_a_standby_refuses_them() {
     let standby = Standby::open(&standby_path).unwrap();
     cut_and_ship(&path, &mut db, &standby, shipped, 0);
     assert_eq!(standby.open_prepared_records().unwrap(), 0);
+    assert!(standby.open_prepared_xids().unwrap().is_empty());
     assert!(standby
         .wait(&token, StandbyPosition::Applied, Some(Duration::ZERO))
         .unwrap());

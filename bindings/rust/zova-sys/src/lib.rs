@@ -2836,6 +2836,12 @@ extern "C" {
         standby: *mut zova_standby,
         out_count: *mut u32,
     ) -> zova_status;
+    pub fn zova_standby_open_prepared_xids(
+        standby: *mut zova_standby,
+        out_xids: *mut zova_prepared_xid,
+        capacity: usize,
+        out_count: *mut usize,
+    ) -> zova_status;
     pub fn zova_standby_wait(request: *const zova_standby_wait_request) -> zova_status;
     pub fn zova_standby_promote(request: *const zova_standby_promote_request) -> zova_status;
     pub fn zova_database_commit_token(

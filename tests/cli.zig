@@ -3999,6 +3999,30 @@ test "cli replication set, status, produce and remint (#366)" {
         defer status_text.deinit();
         try expectContains(status_text.stdout, "\nopen prepared records: 1\nretired prepared sidecars: 0\n");
 
+        // A standby lists the ids (#605).
+        const bootstrap = try std.fmt.allocPrint(std.testing.allocator, "{s}-bootstrap", .{db_path});
+        defer std.testing.allocator.free(bootstrap);
+        const standby_path = try std.fmt.allocPrint(std.testing.allocator, "{s}-copy", .{db_path});
+        defer std.testing.allocator.free(standby_path);
+        _ = try db.exportBootstrap(bootstrap, null);
+        try zova.replication.Standby.create(standby_path, bootstrap);
+        const hex = std.fmt.bytesToHex(xid, .lower);
+        var standby_text = try runCli(&.{ "zova", "replication", "standby", "status", standby_path });
+        defer standby_text.deinit();
+        try std.testing.expectEqual(@as(u8, 0), standby_text.code);
+        const listed = try std.fmt.allocPrint(std.testing.allocator, "\nopen prepared records: 1\nopen prepared: {s}\n", .{&hex});
+        defer std.testing.allocator.free(listed);
+        try expectContains(standby_text.stdout, listed);
+        var standby_run = try runCli(&.{ "zova", "replication", "standby", "status", "--json", standby_path });
+        defer standby_run.deinit();
+        try std.testing.expectEqual(@as(u8, 0), standby_run.code);
+        var standby_json = try parseJson(standby_run.stdout);
+        defer standby_json.deinit();
+        try expectJsonInt(standby_json.value.object, "open_prepared_records", 1);
+        const xids = standby_json.value.object.get("open_prepared_xids").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), xids.len);
+        try std.testing.expectEqualStrings(&hex, xids[0].string);
+
         _ = try db.resolvePrepared(xid, .commit);
 
         // Remint needs no other handle on the set.
@@ -4568,6 +4592,7 @@ test "cli info and doctor report a replication source and a standby (#366)" {
     var status_json = try parseJson(status_json_run.stdout);
     defer status_json.deinit();
     try expectJsonInt(status_json.value.object, "open_prepared_records", 0);
+    try std.testing.expectEqual(@as(usize, 0), status_json.value.object.get("open_prepared_xids").?.array.items.len);
 }
 
 test "cli reclaim releases free pages in bounded steps" {

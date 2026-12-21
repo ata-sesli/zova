@@ -250,6 +250,15 @@ impl NativeStandby {
         self.standby()?.open_prepared_records().map_err(zova_error)
     }
 
+    #[napi]
+    pub fn open_prepared_xids(&self) -> Result<Vec<Uint8Array>> {
+        let xids = self.standby()?.open_prepared_xids().map_err(zova_error)?;
+        Ok(xids
+            .into_iter()
+            .map(|xid| Uint8Array::new(xid.to_vec()))
+            .collect())
+    }
+
     /// Waits on the worker thread pool until `which` (`"received"` or
     /// `"applied"`) reaches the token, or `timeoutMs` passes (unset waits
     /// without limit); resolves to whether it was reached.

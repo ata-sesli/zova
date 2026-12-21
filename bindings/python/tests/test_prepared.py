@@ -114,6 +114,14 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
         db.begin_preparable(["main"])
         db.exec("insert into t values (4)")
         assert db.prepare_transaction(replicated).state == "available"
+        # A standby lists it, as the promoted set would.
+        bootstrap = str(tmp_path / "bootstrap")
+        standby_path = str(tmp_path / "standby.zova")
+        db.export_bootstrap(bootstrap)
+        zova.Standby.create(standby_path, bootstrap)
+        standby = zova.Standby.open(standby_path)
+        assert standby.open_prepared_xids() == [replicated]
+        standby.close()
         resolved = db.resolve_prepared(replicated, "abort")
         assert (resolved.outcome, resolved.recorded) == ("aborted", True)
         assert resolved.token.state == "available"

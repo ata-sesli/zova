@@ -351,6 +351,16 @@ pub const Standby = struct {
         return @intCast(self.applier.applied.open.len);
     }
 
+    /// The ids of the prepared transactions `openPreparedRecords` counts
+    /// (#605), ascending as bytes. Envelopes received but not applied do not
+    /// count, and `promote` applies them first; the list does not show that
+    /// every vote reached the standby. Valid until the next `apply`,
+    /// `promote` or `close`.
+    pub fn openPreparedXids(self: *const Standby) []const zova.PreparedXid {
+        if (!cwal_set.available) unreachable;
+        return self.applier.applied.open.slice();
+    }
+
     /// The positions of the standby at `path`, read without taking its
     /// handle's lock and without recovery, so they can be read while a
     /// `Standby` handle has it open; null when `path` has no standby

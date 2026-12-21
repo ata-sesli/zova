@@ -358,6 +358,16 @@ impl PyStandby {
         self.standby()?.open_prepared_records().map_err(zova_error)
     }
 
+    /// The ids (16 bytes each) of the prepared transactions
+    /// `open_prepared_records` counts, ascending. Envelopes received but not
+    /// applied do not count, and `promote` applies them first. The list does
+    /// not show that every vote reached the standby: compare its received
+    /// position with the prepares' tokens before a promotion.
+    fn open_prepared_xids<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let xids = self.standby()?.open_prepared_xids().map_err(zova_error)?;
+        Ok(xids.iter().map(|xid| PyBytes::new(py, xid)).collect())
+    }
+
     /// Wait until the standby's `which` position (`"received"` or
     /// `"applied"`) reaches `token`, or `timeout` seconds pass (None waits
     /// without limit; 0 checks once). Returns whether it was reached.

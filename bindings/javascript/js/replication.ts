@@ -191,6 +191,17 @@ export class Standby {
   }
 
   /**
+   * The ids (16 bytes each) of the prepared transactions
+   * `openPreparedRecords` counts, ascending. Envelopes received but not
+   * applied do not count, and `promote` applies them first. The list does
+   * not show that every vote reached the standby: compare its received
+   * position with the prepares' tokens before a promotion.
+   */
+  openPreparedXids(): Uint8Array[] {
+    return callNative(() => this.#native.openPreparedXids());
+  }
+
+  /**
    * Wait on the worker thread pool until the standby's `which` position
    * reaches `token`, or `timeoutMs` passes (unset waits without limit; 0
    * checks once); resolves to whether it was reached. Rejects with

@@ -329,6 +329,7 @@ int main() {
         zova_standby_apply(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_positions(nullptr, nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_open_prepared_records(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_standby_open_prepared_xids(nullptr, nullptr, 0, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_wait(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_promote(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_commit_token(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||

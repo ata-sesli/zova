@@ -1,6 +1,7 @@
 package zova
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -152,6 +153,20 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	if token.State != PreparedTokenAvailable {
 		t.Fatalf("a prepare on a replicating set: %+v", token)
 	}
+	// A standby lists it, as the promoted set would.
+	dir := t.TempDir()
+	bootstrap, standbyPath := filepath.Join(dir, "bootstrap"), filepath.Join(dir, "standby.zova")
+	_, err = db.ExportBootstrap(bootstrap, "")
+	must(t, err)
+	must(t, CreateStandby(standbyPath, bootstrap))
+	standby, err := OpenStandby(standbyPath)
+	must(t, err)
+	open, err := standby.OpenPreparedXIDs()
+	must(t, err)
+	if len(open) != 1 || open[0] != replicated {
+		t.Fatalf("open prepared ids: %v", open)
+	}
+	must(t, standby.Close())
 	resolution, err = db.ResolvePrepared(replicated, PreparedAbort)
 	must(t, err)
 	if resolution.Outcome != PreparedOutcomeAborted || !resolution.Recorded || resolution.Token.State != PreparedTokenAvailable {

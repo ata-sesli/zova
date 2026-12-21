@@ -566,14 +566,17 @@ test "status: prepares open at the last cut and retired sidecars, and a standby'
     _ = try cut(&db);
     try expect.status(&db, .{ .open = 1, .retired = 0 });
     try testing.expectEqual(@as(u32, 0), standby.openPreparedRecords());
+    try testing.expectEqual(@as(usize, 0), standby.openPreparedXids().len);
     try fx.follow(&db, &standby);
     try testing.expectEqual(@as(u32, 1), standby.openPreparedRecords());
+    try testing.expectEqualSlices(Xid, &.{xid}, standby.openPreparedXids());
     _ = try db.resolvePrepared(xid, .commit);
     try expect.status(&db, .{ .open = 1, .retired = 1 });
     _ = try cut(&db);
     try expect.status(&db, .{ .open = 0, .retired = 0 });
     try fx.follow(&db, &standby);
     try testing.expectEqual(@as(u32, 0), standby.openPreparedRecords());
+    try testing.expectEqual(@as(usize, 0), standby.openPreparedXids().len);
 }
 
 test "commit token: a handle that has read no member yet still sees a store's uncut commit" {

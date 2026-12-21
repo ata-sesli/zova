@@ -869,6 +869,7 @@ pub const zova_standby_receive = @import("c_api/replication.zig").zova_standby_r
 pub const zova_standby_apply = @import("c_api/replication.zig").zova_standby_apply;
 pub const zova_standby_positions = @import("c_api/replication.zig").zova_standby_positions;
 pub const zova_standby_open_prepared_records = @import("c_api/replication.zig").zova_standby_open_prepared_records;
+pub const zova_standby_open_prepared_xids = @import("c_api/replication.zig").zova_standby_open_prepared_xids;
 pub const zova_standby_wait = @import("c_api/replication.zig").zova_standby_wait;
 pub const zova_standby_promote = @import("c_api/replication.zig").zova_standby_promote;
 pub const zova_database_commit_token = @import("c_api/replication.zig").zova_database_commit_token;
