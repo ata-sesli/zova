@@ -286,3 +286,73 @@ test "a failed store poisons the handle: its slot may be visible, but it never s
     _ = try check.load();
     try testing.expectEqual(@as(u64, 3), check.seq);
 }
+
+/// A load returns the state its bytes decode to, whether it decodes them or
+/// they are the bytes of its last decoding load (#601): unchanged bytes give
+/// the same state, slot and sequence; bytes another handle stored, or any
+/// other change, are decoded.
+pub fn checkLoadAfterChange() !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    const initial: repl_state.State = .{ .history_id = history };
+    try repl_state.File.create(main, &initial);
+    var a = try repl_state.File.open(main);
+    defer a.close();
+    var b = try repl_state.File.open(main);
+    defer b.close();
+
+    // Unchanged bytes: the same state, twice.
+    try testing.expect(try a.lock(true));
+    const first = try a.load();
+    const again = try a.load();
+    try testing.expectEqualDeep(first, again);
+    try testing.expectEqual(@as(u64, 1), a.seq);
+    try testing.expectEqual(@as(u1, 0), a.current);
+    a.unlock();
+
+    // Another handle's store.
+    try testing.expect(try b.lock(true));
+    var state = try b.load();
+    state.durable_k = 5;
+    try b.store(&state, &.{});
+    b.unlock();
+    try testing.expect(try a.lock(true));
+    try testing.expectEqual(@as(u64, 5), (try a.load()).durable_k);
+    try testing.expectEqual(@as(u64, 2), a.seq);
+    try testing.expectEqual(@as(u1, 1), a.current);
+    a.unlock();
+
+    // Any other change: a corrupt newest slot falls back to the older one.
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}-repl/state", .{main}, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    try testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    var byte: [1]u8 = undefined;
+    const offset = repl_state.slot_len + repl_state.header_len;
+    try testing.expectEqual(@as(isize, 1), std.c.pread(fd, &byte, 1, offset));
+    byte[0] ^= 0xff;
+    try testing.expectEqual(@as(isize, 1), std.c.pwrite(fd, &byte, 1, offset));
+    try testing.expect(try a.lock(true));
+    state = try a.load();
+    try testing.expectEqual(@as(u64, 0), state.durable_k);
+    try testing.expectEqual(@as(u64, 1), a.seq);
+    try testing.expectEqual(@as(u1, 0), a.current);
+
+    // A store after it: the next sequence, read back by both handles.
+    state.durable_k = 6;
+    try a.store(&state, &.{});
+    try testing.expectEqual(@as(u64, 6), (try a.load()).durable_k);
+    a.unlock();
+    try testing.expect(try b.lock(true));
+    try testing.expectEqual(@as(u64, 6), (try b.load()).durable_k);
+    try testing.expectEqual(@as(u64, 2), b.seq);
+    b.unlock();
+}
+
+test "#601: a load decodes the state again only when its bytes changed, and returns what they decode to" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkLoadAfterChange();
+}

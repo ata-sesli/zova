@@ -34,7 +34,24 @@
 //!
 //! Both modes print, per metric, the median over passes of p50 and p99 in
 //! microseconds, and their spread (max - min over passes).
+//!
+//! Mode `source-costs` (#601, input for Gate S row S5). Each pass measures,
+//! on a replication-enabled set without a standby:
+//! - cut_commit, cut_empty: one cut after a one-row commit, and one with no
+//!   change, with the syncs of each;
+//! - token_same, token_commit: `commitToken` with no change since the last
+//!   call, and right after a one-row commit;
+//! - commits: `ops` one-row commits with replication off, on without a
+//!   producer, and on with a producer at the default interval: commits per
+//!   second, process CPU per commit (all threads) and syncs per commit;
+//! - synchronous writes: for 3 s per cut interval and writer count, each
+//!   writer (own handle, own table) commits one row and waits, polling
+//!   every 0.5 ms, for the cut its token names to be durable on the source.
+//! Syncs (`fsync` and `fdatasync` of the whole process) are counted when the
+//! benchmark runs with `LD_PRELOAD=bench/commit_modes_syncs.so` (built as
+//! that file says); otherwise they print as 0.
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
@@ -345,14 +362,16 @@ fn report(name: []const u8, passes: []const [2]f64) void {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2 or args.len > 5) {
-        std.debug.print("usage: {s} <directory> [ops (default 300)] [passes (default 5)] [components (default) | end-to-end]\n", .{args[0]});
+        std.debug.print("usage: {s} <directory> [ops (default 300)] [passes (default 5)] [components (default) | end-to-end | source-costs]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const ops = if (args.len >= 3) try std.fmt.parseInt(usize, args[2], 10) else 300;
     const passes = if (args.len >= 4) try std.fmt.parseInt(usize, args[3], 10) else 5;
     const end_to_end = args.len >= 5 and std.mem.eql(u8, args[4], "end-to-end");
-    if (args.len >= 5 and !end_to_end and !std.mem.eql(u8, args[4], "components")) return error.InvalidArgument;
+    const source_costs = args.len >= 5 and std.mem.eql(u8, args[4], "source-costs");
+    if (args.len >= 5 and !end_to_end and !source_costs and !std.mem.eql(u8, args[4], "components")) return error.InvalidArgument;
     if (ops == 0 or ops > max_ops or passes == 0 or passes > max_passes) return error.InvalidArgument;
+    if (source_costs) return sourceCosts(args[1], ops, passes);
     if (!end_to_end) {
         var results: [metric_count][max_passes][2]f64 = undefined;
         for (0..passes) |i| {
@@ -382,4 +401,234 @@ pub fn main(init: std.process.Init) !void {
             report(try std.fmt.bufPrint(&name, "{s}_{s}", .{ @tagName(op), @tagName(point) }), results[ii][oi * point_count + pi][0..passes]);
         };
     }
+}
+
+// ---------------------------------------------------------------------
+// Mode `source-costs` (#601)
+// ---------------------------------------------------------------------
+
+/// The sync counter of `bench/commit_modes_syncs.so` when it is preloaded.
+fn syncCounter() ?*const std.atomic.Value(u64) {
+    const default_handle: ?*anyopaque = switch (builtin.os.tag) {
+        .macos, .ios => @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))),
+        else => null,
+    };
+    const symbol = std.c.dlsym(default_handle, "zova_bench_syncs") orelse return null;
+    return @ptrCast(@alignCast(symbol));
+}
+
+var sync_counter: ?*const std.atomic.Value(u64) = null;
+
+fn syncs() u64 {
+    return if (sync_counter) |counter| counter.load(.monotonic) else 0;
+}
+
+/// Process CPU time (all threads, user and system) in microseconds.
+fn cpuUs() u64 {
+    const ru = std.posix.getrusage(std.posix.rusage.SELF);
+    const us = struct {
+        fn of(t: anytype) u64 {
+            return @as(u64, @intCast(t.sec)) * 1_000_000 + @as(u64, @intCast(t.usec));
+        }
+    }.of;
+    return us(ru.utime) + us(ru.stime);
+}
+
+const CostMetric = enum { cut_commit, cut_empty, token_same, token_commit };
+const cost_metric_count = std.enums.values(CostMetric).len;
+const CommitConfig = enum { off, on, on_producer };
+const commit_config_count = std.enums.values(CommitConfig).len;
+const sync_intervals = [_]u32{ 2, 10, 50 };
+const sync_writers = [_]usize{ 1, 4 };
+const sync_seconds = 3;
+
+/// One pass of the cut and token metrics: per metric p50 and p99 in us, and
+/// syncs per operation.
+fn cutsAndTokens(dir: []const u8, ops: usize, out: *[cost_metric_count][3]f64) !void {
+    var samples: [cost_metric_count]Samples = @splat(.{});
+    var synced: [cost_metric_count]u64 = @splat(0);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try openSet(dir, "s5-cuts", true, &path_buf);
+    defer std.Io.Dir.cwd().deleteTree(io(), std.fs.path.dirname(path).?) catch {};
+    var db = try zova.Database.open(path);
+    defer db.deinit();
+    for (0..ops) |i| {
+        try update(&db, i);
+        inline for (.{ CostMetric.cut_commit, CostMetric.cut_empty }) |m| {
+            const s0 = syncs();
+            const start = nowNs();
+            try cut(&db);
+            samples[@backingInt(m)].add(start);
+            synced[@backingInt(m)] += syncs() - s0;
+        }
+    }
+    for (0..ops) |_| {
+        const s0 = syncs();
+        const start = nowNs();
+        _ = try db.commitToken();
+        samples[@backingInt(CostMetric.token_same)].add(start);
+        synced[@backingInt(CostMetric.token_same)] += syncs() - s0;
+    }
+    for (0..ops) |i| {
+        try update(&db, i);
+        const s0 = syncs();
+        const start = nowNs();
+        _ = try db.commitToken();
+        samples[@backingInt(CostMetric.token_commit)].add(start);
+        synced[@backingInt(CostMetric.token_commit)] += syncs() - s0;
+    }
+    for (&samples, synced, 0..) |*s, n, i| out[i] = .{ s.quantile(0.5), s.quantile(0.99), @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(ops)) };
+}
+
+/// One pass of `ops` one-row commits: commits per second, CPU us per
+/// commit, syncs per commit.
+fn commitRun(dir: []const u8, ops: usize, config: CommitConfig) ![3]f64 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try openSet(dir, "s5-commits", config != .off, &path_buf);
+    defer std.Io.Dir.cwd().deleteTree(io(), std.fs.path.dirname(path).?) catch {};
+    var db = try zova.Database.open(path);
+    defer db.deinit();
+    var producer: ?replication.Producer = if (config == .on_producer) try replication.Producer.open(path, .{}) else null;
+    defer if (producer) |*p| p.close();
+    var runner: Runner = undefined;
+    if (producer) |*p| {
+        runner = .{ .producer = p };
+        runner.thread = try std.Thread.spawn(.{}, Runner.main, .{&runner});
+    }
+    defer if (producer) |*p| {
+        p.stop();
+        runner.thread.join();
+    };
+    const s0 = syncs();
+    const c0 = cpuUs();
+    const start = nowNs();
+    for (0..ops) |i| try update(&db, i);
+    const ns = nowNs() - start;
+    const n: f64 = @floatFromInt(ops);
+    return .{ n * std.time.ns_per_s / @as(f64, @floatFromInt(ns)), @as(f64, @floatFromInt(cpuUs() - c0)) / n, @as(f64, @floatFromInt(syncs() - s0)) / n };
+}
+
+const SyncWriter = struct {
+    path: [:0]const u8,
+    table: usize,
+    deadline: u64,
+    writes: u64 = 0,
+    result: ?anyerror = null,
+
+    fn run(self: *SyncWriter) void {
+        self.loop() catch |err| {
+            self.result = err;
+        };
+    }
+
+    fn loop(self: *SyncWriter) !void {
+        var db = try zova.Database.openWithOptions(self.path, .{ .busy_timeout_ms = 5000 });
+        defer db.deinit();
+        var sql: [96]u8 = undefined;
+        const statement = try std.fmt.bufPrintSentinel(&sql, "update w{d} set v = v + 1 where id = 1", .{self.table}, 0);
+        while (nowNs() < self.deadline) {
+            try db.exec(statement);
+            const token = try db.commitToken();
+            while ((try db.historyPosition()).k < token.k) {
+                if (nowNs() > self.deadline + 5 * std.time.ns_per_s) return error.TokenNotReached;
+                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = poll_ns }, null);
+            }
+            self.writes += 1;
+        }
+    }
+};
+
+/// One synchronous-write run: writes per second, syncs per write, cuts per
+/// second.
+fn syncWriteRun(dir: []const u8, interval_ms: u32, writers: usize) ![3]f64 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try openSet(dir, "s5-sync", true, &path_buf);
+    defer std.Io.Dir.cwd().deleteTree(io(), std.fs.path.dirname(path).?) catch {};
+    {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        var sql: [96]u8 = undefined;
+        for (0..writers) |w| {
+            try db.exec(try std.fmt.bufPrintSentinel(&sql, "create table w{d}(id integer primary key, v integer)", .{w}, 0));
+            try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into w{d} values (1, 0)", .{w}, 0));
+        }
+    }
+    var db = try zova.Database.open(path);
+    defer db.deinit();
+    var producer = try replication.Producer.open(path, .{ .min_cut_interval_ms = interval_ms });
+    defer producer.close();
+    var runner: Runner = .{ .producer = &producer };
+    runner.thread = try std.Thread.spawn(.{}, Runner.main, .{&runner});
+    defer {
+        producer.stop();
+        runner.thread.join();
+    }
+    // Settle: the commits above are cut before the clock starts.
+    const settle_token = try db.commitToken();
+    while ((try db.historyPosition()).k < settle_token.k) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = poll_ns }, null);
+    const k0 = (try db.historyPosition()).k;
+    const s0 = syncs();
+    const start = nowNs();
+    var states: [sync_writers[sync_writers.len - 1]]SyncWriter = undefined;
+    var threads: [sync_writers[sync_writers.len - 1]]std.Thread = undefined;
+    for (0..writers) |w| {
+        states[w] = .{ .path = path, .table = w, .deadline = start + sync_seconds * std.time.ns_per_s };
+        threads[w] = try std.Thread.spawn(.{}, SyncWriter.run, .{&states[w]});
+    }
+    var writes: u64 = 0;
+    for (0..writers) |w| {
+        threads[w].join();
+        if (states[w].result) |err| return err;
+        writes += states[w].writes;
+    }
+    const seconds = @as(f64, @floatFromInt(nowNs() - start)) / std.time.ns_per_s;
+    const cuts = (try db.historyPosition()).k - k0;
+    if (runner.result) |err| return err;
+    const w: f64 = @floatFromInt(writes);
+    return .{ w / seconds, @as(f64, @floatFromInt(syncs() - s0)) / w, @as(f64, @floatFromInt(cuts)) / seconds };
+}
+
+fn median(values: []f64) f64 {
+    std.mem.sort(f64, values, {}, std.sort.asc(f64));
+    return values[values.len / 2];
+}
+
+fn sourceCosts(dir: []const u8, ops: usize, passes: usize) !void {
+    sync_counter = syncCounter();
+    if (sync_counter == null) std.debug.print("note: bench/commit_modes_syncs.so not preloaded, syncs print as 0\n", .{});
+    var costs: [cost_metric_count][3][max_passes]f64 = undefined;
+    var commits: [commit_config_count][3][max_passes]f64 = undefined;
+    var sync_rates: [sync_intervals.len][sync_writers.len][3][max_passes]f64 = undefined;
+    for (0..passes) |p| {
+        std.debug.print("pass {d}/{d}: cuts and tokens\n", .{ p + 1, passes });
+        var out: [cost_metric_count][3]f64 = undefined;
+        try cutsAndTokens(dir, ops, &out);
+        for (out, 0..) |m, mi| for (m, 0..) |v, q| {
+            costs[mi][q][p] = v;
+        };
+        for (std.enums.values(CommitConfig), 0..) |config, ci| {
+            std.debug.print("pass {d}/{d}: commits, replication {s}\n", .{ p + 1, passes, @tagName(config) });
+            const r = try commitRun(dir, ops, config);
+            for (r, 0..) |v, q| commits[ci][q][p] = v;
+        }
+        for (sync_intervals, 0..) |interval, ii| for (sync_writers, 0..) |writers, wi| {
+            std.debug.print("pass {d}/{d}: synchronous writes, interval {d} ms, {d} writers\n", .{ p + 1, passes, interval, writers });
+            const r = try syncWriteRun(dir, interval, writers);
+            for (r, 0..) |v, q| sync_rates[ii][wi][q][p] = v;
+        };
+    }
+    std.debug.print("#601 source costs, {d} ops x {d} passes, medians over passes\n", .{ ops, passes });
+    std.debug.print("{s:<14} {s:>10} {s:>10} {s:>10}\n", .{ "metric", "p50 us", "p99 us", "syncs/op" });
+    for (std.enums.values(CostMetric), 0..) |m, mi| {
+        std.debug.print("{s:<14} {d:>10.1} {d:>10.1} {d:>10.2}\n", .{ @tagName(m), median(costs[mi][0][0..passes]), median(costs[mi][1][0..passes]), median(costs[mi][2][0..passes]) });
+    }
+    std.debug.print("{s:<14} {s:>10} {s:>10} {s:>10}\n", .{ "commits", "per s", "cpu us", "syncs/op" });
+    for (std.enums.values(CommitConfig), 0..) |config, ci| {
+        std.debug.print("{s:<14} {d:>10.1} {d:>10.1} {d:>10.2}\n", .{ @tagName(config), median(commits[ci][0][0..passes]), median(commits[ci][1][0..passes]), median(commits[ci][2][0..passes]) });
+    }
+    std.debug.print("{s:<14} {s:>10} {s:>10} {s:>10}\n", .{ "sync writes", "per s", "syncs/op", "cuts/s" });
+    for (sync_intervals, 0..) |interval, ii| for (sync_writers, 0..) |writers, wi| {
+        var name: [32]u8 = undefined;
+        std.debug.print("{s:<14} {d:>10.1} {d:>10.2} {d:>10.1}\n", .{ try std.fmt.bufPrint(&name, "{d} ms x{d}", .{ interval, writers }), median(sync_rates[ii][wi][0][0..passes]), median(sync_rates[ii][wi][1][0..passes]), median(sync_rates[ii][wi][2][0..passes]) });
+    };
 }
