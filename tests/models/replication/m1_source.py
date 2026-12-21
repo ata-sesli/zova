@@ -43,6 +43,12 @@ Checks:
   B   bind (#575, `bind` case): no cut holds main's frame of the activation
       commit unless the new store's bootstrap entry is in that cut or an
       earlier one.
+  U   unbind (#594): no cut holds main's frame of the unbind commit and an
+      entry for the departed store.
+  R   replacement (#594): a cut writes a bootstrap of a new incarnation into
+      the slot only if the last durable envelope has no entry for it.
+  I   incarnation (#594): no cut continues the departed store's stream
+      with another store's frames.
 
 The bind case starts with the last member unbound and binds it once:
 prepare (its file checked, WAL empty) and grow it as a pending slot, which
@@ -57,6 +63,20 @@ cut's envelope, and the next cut writes the bootstrap. A crash that drops B
 leaves the slot pending, and the next open undoes the bind. The pending
 key's main commit is an ordinary main commit and is not modelled.
 
+The unbind case (#594) starts with the last member bound and streaming and
+unbinds it once: the unbind commit R, one main commit that deletes the
+binding row, writes the pending-unbind key and publishes the membership
+change in its own page update. Nothing routes to the store after R, and no
+event of the set touches its file. The first cut whose snapshot holds R
+ends the stream and omits the entry, in the same state store that makes
+its envelope durable (`repl_history.cut`): a crash before it leaves the slot
+streaming and the next cut redoes it. The unbind-then-bind case (`rebind`)
+then binds a new store into the slot, with a new incarnation, through the
+bind case's events; a bind into the slot is Busy until an envelope that
+omits it is durable (the slot's state, read under the history lock).
+The pending-unbind key's reconcile (the file becomes plain) changes no
+history and is not modelled.
+
   ./m1_source.py                 # A6: every case, mutations included
   ./m1_source.py --case none     # one case; --trace prints the trace
   ./m1_source.py --s2            # Gate S S2 bounds (3 members, 4 commits)
@@ -64,6 +84,8 @@ key's main commit is an ordinary main commit and is not modelled.
                                  # compact explorer: N states, levels on disk
   ./m1_source.py --parity        # A6: both explorers agree on every case
   ./m1_source.py --case bind     # the bind case (2 members, 3 commits)
+  ./m1_source.py --case unbind --case rebind
+                                 # the unbind cases (2 members, 3 commits)
 """
 import argparse
 import hashlib
@@ -98,8 +120,19 @@ BIND_MUTATIONS = {
     "delta-after-crash": "the entry kind follows the stored stream, not the previous envelope, so a cut after a crash between the stream start and its envelope writes a delta",
 }
 
-# Bind states of the last member (bind case only).
-UNBOUND, PENDING, ACTIVE, STREAM_STORED, STREAMING, SKIPPED, B_PENDING = range(7)
+# Unbind mutations (#594): each must be caught in the case that lists it.
+UNBIND_MUTATIONS = {
+    "cut-keeps-departed": "a cut whose snapshot holds the unbind commit keeps the departed store's entry",
+    "reuse-same-incarnation": "a store bound again into the slot keeps the departed store's incarnation",
+    "rebind-before-cut": "a bind into the slot is not refused before the cut that ends the departed store's stream",
+    "busy-until-end-stored": "a cut stores the stream's end before its envelope is durable, and a bind into the slot is refused only until the end is stored",
+}
+
+# Bind states of the last member (bind and unbind cases). DEPARTING: the
+# unbind commit is in, the stream not yet ended; END_STORED (the mutation
+# busy-until-end-stored only): a cut stored the stream's end and crashed
+# before its envelope was durable.
+UNBOUND, PENDING, ACTIVE, STREAM_STORED, STREAMING, SKIPPED, B_PENDING, DEPARTING, END_STORED = range(9)
 
 
 class Disc(Exception):
@@ -117,22 +150,29 @@ class Viol(Exception):
 # Invalidation reasons.
 NONE, DISC, LAG = 0, 1, 2
 
+# The unbind cases' slot record (St.unb), by index: the unbind commit's id
+# (0 before it); the slot's incarnation; the incarnation of the slot's entry
+# in the last durable envelope (0: no entry); which file the slot holds (0:
+# the departed store, 1: the store bound again); which file the slot's
+# stream describes (-1: no stream).
+U_R, U_INC, U_ENV, U_FID, U_HFID = range(5)
+
 
 class St:
     __slots__ = ("mem", "slot", "seen", "inval", "ns", "commits", "window", "pending",
-                 "open", "prod", "hist", "comm", "ung", "io", "failnext", "bind")
+                 "open", "prod", "hist", "comm", "ung", "io", "failnext", "bind", "unb")
 
     def key(self):
         return (tuple(tuple(m) for m in self.mem), tuple(tuple(s) for s in self.slot),
                 tuple(tuple(x) for x in self.seen), self.inval, self.ns, self.commits,
                 self.window, self.pending, self.open, self.prod, tuple(self.hist),
-                tuple(self.comm), self.ung, self.io, self.failnext, self.bind)
+                tuple(self.comm), self.ung, self.io, self.failnext, self.bind, self.unb)
 
     @staticmethod
     def thaw(k):
         s = St()
         (mem, slot, seen, s.inval, s.ns, s.commits, s.window, s.pending, s.open, s.prod,
-         hist, comm, s.ung, s.io, s.failnext, s.bind) = k
+         hist, comm, s.ung, s.io, s.failnext, s.bind, s.unb) = k
         s.mem = [list(m) for m in mem]
         s.slot = [list(x) for x in slot]
         s.seen = [list(x) for x in seen]
@@ -144,11 +184,15 @@ class St:
 class Model:
     def __init__(self, mutation=None, members=2, commits=4, salts=6, limit=3,
                  h10=False, h10_closed=True, io_faults=0, crash=True, crash_in_window=True, crash_before_observe=True,
-                 reader_blocks=False, bind=False):
+                 reader_blocks=False, bind=False, unbind=False, rebind=False):
         self.mut = mutation
         self.n = members
-        # The bind case: the last member starts unbound.
-        self.b = members - 1 if bind else None
+        # The bind case: the last member starts unbound. The unbind cases:
+        # it starts bound and streaming, and is unbound once (and, with
+        # rebind, a new store is bound into its slot).
+        self.b = members - 1 if bind or unbind else None
+        self.unbind = unbind
+        self.rebind = rebind
         self.max_commits = commits
         self.max_salts = salts
         self.limit = limit
@@ -177,7 +221,38 @@ class Model:
         s.ung, s.io, s.failnext = False, self.io_faults, False
         # (bind state of the last member, B's commit id or 0)
         s.bind = (UNBOUND, 0) if self.b is not None else None
+        s.unb = None
+        if self.unbind:
+            # The store is bound and streaming from the start, incarnation 1.
+            s.bind = (STREAMING, 0)
+            s.unb = (0, 1, 1, 0, 0)
         return s
+
+    # -- unbind (#594) --------------------------------------------------
+    def departed(self, s, m):
+        """The departed store's file: outside the set, plain once the
+        pending-unbind key is reconciled, so no event of the set touches it."""
+        return (self.unbind and m == self.b and s.unb[U_FID] == 0
+                and s.bind[0] in (DEPARTING, END_STORED, UNBOUND))
+
+    def set_unb(self, s, i, v):
+        u = list(s.unb)
+        u[i] = v
+        s.unb = tuple(u)
+
+    def may_rebind(self, s):
+        """A bind into the departed store's slot is allowed now (once)."""
+        if not (self.rebind and s.unb[U_R] and s.unb[U_FID] == 0):
+            return False
+        st = s.bind[0]
+        if st == DEPARTING:
+            # No cut has ended the stream: Busy.
+            return self.mut == "rebind-before-cut"
+        if st == END_STORED:
+            # The end is stored, its envelope not durable: Busy.
+            return self.mut == "busy-until-end-stored"
+        # Busy until an envelope that omits the slot is durable.
+        return st == UNBOUND and (s.unb[U_ENV] == 0 or self.mut == "busy-until-end-stored")
 
     # -- bind (#575) ----------------------------------------------------
     def member(self, s, m):
@@ -206,6 +281,8 @@ class Model:
         open_cid = s.window[0] if s.window is not None else None
         covered = tuple(c for c in s.comm[b] if c != open_cid)
         s.hist[b] = tuple((0, i, c) for i, c in enumerate(covered, 1))
+        if self.unbind:
+            self.set_unb(s, U_HFID, s.unb[U_FID])
 
     # -- shared page ----------------------------------------------------
     def seen_frame(self, s, m):
@@ -429,7 +506,14 @@ class Model:
 
     def cut(self, s):
         hdrs = self.cut_headers(s)
+        entry = False  # the cut has an entry for the last member's slot
         for m in range(self.n):
+            if self.unbind and m == self.b:
+                r = self.unbind_cut(s, hdrs[m])
+                if r is None:
+                    return
+                entry = r
+                continue
             if m == self.b:
                 st, bcid = s.bind
                 if st == ACTIVE and self.mut == "cut-skips-new-member":
@@ -455,6 +539,63 @@ class Model:
             st, bcid = s.bind
             if bcid and st != STREAMING and any(r[2] == bcid for r in s.hist[0]):
                 raise Viol(f"B a cut holds main's frame of bind commit {bcid} without the new store's entry")
+        if self.unbind and s.inval == NONE:
+            rc = s.unb[U_R]
+            if entry and s.unb[U_FID] == 0 and rc and any(r[2] == rc for r in s.hist[0]):
+                raise Viol(f"U a cut holds main's frame of unbind commit {rc} and an entry for the departed store")
+            # The envelope is durable.
+            self.set_unb(s, U_ENV, s.unb[U_INC] if entry else 0)
+
+    def unbind_cut(self, s, hdr):
+        """The cut's entry for the slot in the unbind cases: True with an
+        entry, False without, None if the cut stops (an invalidation)."""
+        b = self.b
+        st, bcid = s.bind
+        rc = s.unb[U_R]
+        if st in (DEPARTING, END_STORED):
+            if st == END_STORED or any(r[2] == rc for r in s.hist[0]):
+                # The snapshot holds the unbind commit: the stream ends and
+                # the entry is omitted (Source.endMember).
+                if st == DEPARTING and self.mut == "cut-keeps-departed":
+                    self.copy(s, b, hdr)
+                    return None if s.inval else True
+                self.end_stream(s)
+                s.bind = (UNBOUND, 0)
+                return False
+            self.copy(s, b, hdr)
+            return None if s.inval else True
+        if s.unb[U_HFID] >= 0 and s.unb[U_HFID] != s.unb[U_FID]:
+            # The slot kept the departed store's stream (the mutation
+            # rebind-before-cut): the cut sees it streaming and continues it
+            # with the new store's frames.
+            raise Viol(f"I a cut continues the departed store's stream in slot {b} "
+                       f"with the frames of file {s.unb[U_FID]}")
+        if not self.member(s, b):
+            return False
+        if st == STREAMING or s.unb[U_ENV] == s.unb[U_INC]:
+            # The previous envelope has an entry for this incarnation: a
+            # delta from the stream.
+            if s.unb[U_HFID] != s.unb[U_FID]:
+                was = "no stream" if s.unb[U_HFID] < 0 else f"the stream of file {s.unb[U_HFID]}"
+                raise Viol(f"I a delta entry for slot {b} continues {was}, and the slot holds file {s.unb[U_FID]}")
+            self.copy(s, b, hdr)
+            if s.inval:
+                return None
+            s.bind = (STREAMING, bcid)
+            return True
+        # No entry for this incarnation in the previous envelope: a
+        # bootstrap (the bind case's rule).
+        if s.unb[U_ENV]:
+            raise Viol(f"R a cut replaces the store in slot {b} (a bootstrap of incarnation {s.unb[U_INC]}) "
+                       f"while the last durable envelope holds incarnation {s.unb[U_ENV]}")
+        self.start_stream(s, hdr)
+        s.bind = (STREAMING, bcid)
+        return True
+
+    def end_stream(self, s):
+        b = self.b
+        s.hist[b] = ()
+        self.set_unb(s, U_HFID, -1)
 
     # -- successors -----------------------------------------------------
     def successors(self, k):
@@ -508,7 +649,7 @@ class Model:
                 go("multi-open", self.ev_multi_open)
         if self.b is not None:
             st = s0.bind[0]
-            if st == UNBOUND and s0.commits < self.max_commits:
+            if st == UNBOUND and not self.unbind and s0.commits < self.max_commits:
                 go("bind-prepare", self.ev_bind_prepare)
             if st == PENDING and s0.commits < self.max_commits:
                 go("bind-commit", self.ev_bind_commit)
@@ -516,7 +657,17 @@ class Model:
                 go("bind-publish", self.ev_bind_publish)
             if st in (ACTIVE, SKIPPED) and s0.prod and self.crash:
                 go("crash-after-stream-start", self.ev_crash_after_stream_start)
+        if self.unbind:
+            st = s0.bind[0]
+            if st == STREAMING and not s0.unb[U_R] and s0.commits < self.max_commits:
+                go("unbind", self.ev_unbind)
+            if st == DEPARTING and s0.prod and self.crash and self.mut == "busy-until-end-stored":
+                go("crash-after-stream-end", self.ev_crash_after_stream_end)
+            if s0.commits < self.max_commits and self.may_rebind(s0):
+                go("rebind-prepare", self.ev_rebind_prepare)
         for m in range(self.n):
+            if self.departed(s0, m):
+                continue
             fs, fr, bf, hs, hm = s0.mem[m]
             if hm > bf:
                 go(f"passive{m}", lambda s, m=m: self.ev_passive(s, m))
@@ -597,6 +748,42 @@ class Model:
         s.hist[self.b] = ()
         s.bind = (STREAM_STORED, s.bind[1])
         return self.ev_crash(s)
+
+    def ev_unbind(self, s):
+        # R: one main commit deletes the binding row and writes the
+        # pending-unbind key, and publishes the membership change in its
+        # own page update. Nothing routes to the store after it.
+        cid = s.commits + 1
+        if self.write(s, 0, cid) is None:
+            return None
+        s.commits = cid
+        s.pending = (0,)
+        s.bind = (DEPARTING, 0)
+        self.set_unb(s, U_R, cid)
+        return True
+
+    def ev_crash_after_stream_end(self, s):
+        # The mutation busy-until-end-stored: a cut whose snapshot holds R
+        # stores the stream's end on its own, then every handle crashes
+        # before its envelope is durable. (The engine stores the end with
+        # the envelope's durable position, so the state does not exist.)
+        self.end_stream(s)
+        s.bind = (END_STORED, 0)
+        return self.ev_crash(s)
+
+    def ev_rebind_prepare(self, s):
+        # A new store file into the slot: the bind case's prepare, with a
+        # new incarnation (the mutation keeps the departed store's).
+        # From DEPARTING only with the mutation rebind-before-cut: the
+        # departed store's stream is not ended, and the slot keeps it.
+        s.mem[self.b] = [0, (), 0, 0, 0]
+        s.comm[self.b] = ()
+        s.seen[self.b] = [0, 0]
+        inc = s.unb[U_INC] + (self.mut != "reuse-same-incarnation")
+        self.set_unb(s, U_INC, inc)
+        self.set_unb(s, U_FID, 1)
+        s.bind = (PENDING, 0)
+        return True
 
     def ev_observe(self, s):
         for m in s.pending:
@@ -706,6 +893,10 @@ class Model:
     # -- invariants -----------------------------------------------------
     def check(self, s, label):
         for m in range(self.n):
+            if self.unbind and m == self.b and s.unb[U_HFID] != s.unb[U_FID]:
+                # The slot's stream describes the departed store, and its
+                # commits are the new store's: I and R compare them.
+                continue
             h = s.hist[m]
             cids = tuple(r[2] for r in h)
             if s.comm[m][:len(cids)] != cids:
@@ -923,6 +1114,19 @@ def cases(s2=False, quick=False):
     out.append(("bind", dict(bb), False))
     for m in BIND_MUTATIONS:
         out.append((f"bind {m}", dict(bb, mutation=m), True))
+    # #594: the second member unbound once (unbind), then a new store bound
+    # into its slot (rebind); the same bounds as bind.
+    ub = dict(members=2, commits=2 if quick else 3, unbind=True)
+    rb = dict(ub, rebind=True)
+    out.append(("unbind", dict(ub), False))
+    out.append(("unbind cut-keeps-departed", dict(ub, mutation="cut-keeps-departed"), True))
+    out.append(("rebind", dict(rb), False))
+    for m in UNBIND_MUTATIONS:
+        # With the refusal until an envelope that omits the slot is
+        # durable, every rebind's first cut is a bootstrap whatever the
+        # incarnation, so no state of M1 tells a reused incarnation apart
+        # (M2 and the engine tests own it). Reported, not required.
+        out.append((f"rebind {m}", dict(rb, mutation=m), None if m == "reuse-same-incarnation" else True))
     return out
 
 

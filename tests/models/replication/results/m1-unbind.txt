@@ -1,0 +1,12 @@
+M1 unbind                             states=  1183159    85.8s ok
+M1 unbind cut-keeps-departed          states=        5     0.0s caught: U a cut holds main's frame of unbind commit 1 and an entry for the departed store
+    trace: unbind -> cut
+M1 rebind                             states=  1605590   115.4s ok
+M1 rebind cut-keeps-departed          states=        5     0.0s caught: U a cut holds main's frame of unbind commit 1 and an entry for the departed store
+    trace: unbind -> cut
+M1 rebind reuse-same-incarnation      states=  1605590   112.1s not found (reported, not required)
+M1 rebind rebind-before-cut           states=       54     0.0s caught: I a cut continues the departed store's stream in slot 1 with the frames of file 1
+    trace: unbind -> observe -> rebind-prepare -> cut
+M1 rebind busy-until-end-stored       states=    20831     3.1s caught: R a cut replaces the store in slot 1 (a bootstrap of incarnation 2) while the last durable envelope holds incarnation 1
+    trace: unbind -> observe -> crash-after-stream-end -> reopen -> rebind-prepare -> producer-starts -> bind-commit -> multi-write0 -> multi-write1 -> cut
+exit=0
