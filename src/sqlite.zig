@@ -328,6 +328,11 @@ pub const Coordinator = struct {
     /// The error for a statement the protocol refused in a way SQLite
     /// reports as `SQLITE_LOCKED`, if it did.
     refusal: *const fn (context: *anyopaque) ?Error,
+    /// A statement in autocommit mode failed at its first step, and SQLite
+    /// ended it: true when the protocol removed the cause, so that the
+    /// statement runs once more (a fence its own death check recorded,
+    /// #598).
+    recover_statement: *const fn (context: *anyopaque) bool,
     /// Where the protocol keeps the prepared statement for `sql`, one
     /// transaction-control statement (`execKept`), or null to prepare it
     /// this time. The protocol finalizes what it keeps before the
@@ -1196,16 +1201,29 @@ pub const Statement = struct {
         // every member, which SQLite's per-file lazy reads cannot promise).
         const co = coordinatorOf(connection_handle);
         const in_transaction = c.sqlite3_get_autocommit(connection_handle) == 0;
-        if (c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction) {
-            if (co) |coord| {
-                if (isQuery(self.handle)) {
-                    try coord.begin_statement_read(coord.context, self.handle);
-                } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
-            }
-        }
         const savepoint = if (in_transaction) SavepointStatement.of(self.handle) else null;
         if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
-        const rc = c.sqlite3_step(self.handle);
+        // A first step in autocommit mode that SQLite refused as busy or
+        // locked ran nothing the caller sees: it runs once more if the
+        // protocol cleared the cause.
+        var may_retry = c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction;
+        const rc = while (true) {
+            if (c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction) {
+                if (co) |coord| {
+                    if (isQuery(self.handle)) {
+                        try coord.begin_statement_read(coord.context, self.handle);
+                    } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
+                }
+            }
+            const step_rc = c.sqlite3_step(self.handle);
+            if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED)) break step_rc;
+            may_retry = false;
+            const coord = co orelse break step_rc;
+            if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;
+            endStatementRead(connection_handle, self.handle);
+            if (!coord.recover_statement(coord.context)) break step_rc;
+            _ = c.sqlite3_reset(self.handle);
+        };
         if (rc == c.SQLITE_ROW) return .row;
         const result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
         endStatementRead(connection_handle, self.handle);
