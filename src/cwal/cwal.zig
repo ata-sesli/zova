@@ -581,6 +581,9 @@ pub const PowerLossRounds = struct {
     const options = @import("cwal_options");
     /// The round a sweep runs now, which `fault.init` adds to the seed.
     pub var round: u64 = 0;
+    /// `-Dpowerloss-scale=large` (S1 step 5): the sweeps' fixtures have 8
+    /// members and commits of more than one page per member.
+    pub const large = options.powerloss_large;
     /// Whether `round` belongs to a sweep (not a mutation run).
     pub var sweeping: bool = false;
 

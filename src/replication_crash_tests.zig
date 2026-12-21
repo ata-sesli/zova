@@ -54,6 +54,9 @@ const Database = zova.Database;
 const PreparedOutcome = zova.PreparedOutcome;
 const Fixture = fixtures.Fixture;
 const n_envelopes: u64 = fixtures.steps.len;
+/// `-Dpowerloss-scale=large`: an apply's segment limit, so that segments
+/// roll over inside the sweep (S1 step 5).
+const large_segment_limit = 32 << 10;
 
 /// No sweep may need more runs than this: a bound on a broken loop, far
 /// above the events of any one run (see `Stats`).
@@ -104,7 +107,12 @@ pub const Job = struct {
                 defer if (job.unsynced != .nothing) sidecar_module.crashPoint("recovered");
                 var handle = try replication.Standby.open(a, job.main);
                 defer handle.close();
-                if (job.small_segments) handle.applier.sidecar.segment_limit = 1;
+                if (job.small_segments) {
+                    handle.applier.sidecar.segment_limit = 1;
+                } else if (fixtures.large) {
+                    // Envelopes share segments until a large one passes it.
+                    handle.applier.sidecar.segment_limit = large_segment_limit;
+                }
                 job.note('O', handle.positions().applied.k);
                 for (job.envelopes) |bytes| {
                     try handle.receive(bytes);
@@ -2187,6 +2195,7 @@ const CutRun = struct {
         for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
         try images.expectMatches(0, run.set.main);
         try images.expectMatches(1, run.set.store);
+        for (run.set.extra, 2..) |path, slot| try images.expectMatches(slot, path);
         return position.k;
     }
 };

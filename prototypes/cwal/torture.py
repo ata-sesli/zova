@@ -3082,6 +3082,7 @@ def main():
     ap.add_argument("--dircap", type=int, default=1500, help="max crash points per dirsync matrix")
     ap.add_argument("--churn-rounds", type=int, default=8)
     ap.add_argument("--churn-seconds", type=float, default=3.0)
+    ap.add_argument("--scale", choices=("small", "large"), default="small", help="large: N-file writers add 8 KiB to every row, so a commit spans more than one page per member (#370 S1 step 5)")
     ap.add_argument("--bind-child", action="store_true", help=argparse.SUPPRESS)
     # S4 soak (#370): runs only when named (`--only soak`).
     ap.add_argument("--soak-config", choices=sorted(SOAK_CONFIGS), default="a", help="a: main + 3 stores, 1 writer; b: 4 writers; c: main + 30 stores")
@@ -3104,6 +3105,11 @@ def main():
         ownership_bind_child(a.work)
         return
     SPLIT_DIRS.extend(os.path.abspath(x) for x in a.split_dirs)
+    if a.scale == "large":
+        # Every writer the sections start inherits it (`run` and the
+        # environments built on `os.environ`).
+        os.environ["CWAL_ROW_EXTRA"] = "8192"
+        WINDOW_ENV["CWAL_ROW_EXTRA"] = "8192"
     rmset(a.work, ignore_errors=True)
     os.makedirs(a.work)
     if a.only == ["soak"]:

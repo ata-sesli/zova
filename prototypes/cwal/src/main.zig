@@ -176,6 +176,14 @@ fn tortureAutoCheckpoint(conn: *Conn) bool {
     return conn.autocheckpoint != 0;
 }
 
+/// N-file writers: with `CWAL_ROW_EXTRA=N`, N more bytes in every row, so
+/// that a commit writes more than one page per member (`torture.py --scale
+/// large`, #370 S1 step 5).
+fn rowExtra() u32 {
+    const v = c.getenv("CWAL_ROW_EXTRA") orelse return 0;
+    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch die("bad CWAL_ROW_EXTRA", .{});
+}
+
 /// A writer's checkpoint, the way Zova runs one. The multi-writer engine
 /// denies a checkpoint outside R[m] EX, so it checkpoints each member under
 /// `checkpointMemberMode`; the other builds run SQLite's over every member.
@@ -582,7 +590,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
             writerCheckpoint(conn, if (passive_only) modes[0] else modes[(r / 10) % 3]);
             continue;
         }
-        const size = 50 + rand.uintLessThan(u32, 400);
+        const size = 50 + rand.uintLessThan(u32, 400) + rowExtra();
         if (@mod(@divFloor(k, step), 2) == 1 or used == 1) {
             const f = files[rand.uintLessThan(usize, used)];
             out("try {d} 0\n", .{k});
