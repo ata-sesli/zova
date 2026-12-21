@@ -53,6 +53,7 @@ pub fn build(b: *std.Build) void {
     const powerloss: PowerLossSweep = .init(
         b.option(u32, "powerloss-seeds", "Power-loss seed rounds per event in the hooked crash sweeps (default 1)") orelse 1,
         b.option([]const u8, "powerloss-shard", "Run shard i of n of the power-loss seed rounds, as i/n (default 1/1)") orelse "1/1",
+        b.option(u32, "powerloss-exhaustive", "Also run every outcome of each power loss with at most N unsynced writes, N <= 6 (default 0: off)") orelse 0,
     );
     const enable_dynamic_extensions = b.option(bool, "enable-dynamic-extensions", "Enable dynamic .zovaext loading") orelse true;
     // Portable C/C++ plugin fixtures load on every native dynamic-loading
@@ -926,7 +927,7 @@ pub fn build(b: *std.Build) void {
         "test-replication",
         "Run replication format, identity, state file, source history, cuts, sidecar, standby, token, retention, export and protection tests",
         "src/test_replication_root.zig",
-        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_prepare_source_tests", "replication_prepare_token_tests", "prepare_exposure_tests", "replication_retention_tests", "replication_export_tests", "replication_bind_tests", "replication_unbind_tests", "replication_export_prepared_tests", "replication_record_store_tests", "replication_promote_prepares_tests", "database_replication_protection_tests", "replication_node_state_tests" },
+        &.{ "replication_format_tests", "database_replication_identity_tests", "replication_state_tests", "replication_source_tests", "replication_history_tests", "replication_producer_tests", "replication_sidecar_tests", "replication_map_tests", "replication_standby_tests", "replication_token_tests", "replication_prepare_source_tests", "replication_prepare_token_tests", "prepare_exposure_tests", "replication_retention_tests", "replication_export_tests", "replication_bind_tests", "replication_unbind_tests", "replication_export_prepared_tests", "replication_record_store_tests", "replication_promote_prepares_tests", "database_replication_protection_tests", "replication_node_state_tests", "replication_wal_growth_tests" },
         target,
         optimize,
         zova_build_options,
@@ -1465,26 +1466,32 @@ fn packageVersion(_: *std.Build) []const u8 {
 /// the hooked suites run seed rounds 0 to N-1, and this build runs the
 /// rounds r with r mod n = i-1 (`cwal.PowerLossRounds`). N must be a
 /// multiple of n, so that every shard runs every sweep at least once.
+/// `-Dpowerloss-exhaustive=N` (S1 step 7): each power loss with at most N
+/// unsynced writes also runs once per outcome, 4^N at most, which the
+/// shards share (`cwal.PowerLossOutcomes`).
 const PowerLossSweep = struct {
     seeds: u32,
     shard: u32,
     shards: u32,
+    exhaustive: u32,
 
-    const default: PowerLossSweep = .{ .seeds = 1, .shard = 0, .shards = 1 };
+    const default: PowerLossSweep = .{ .seeds = 1, .shard = 0, .shards = 1, .exhaustive = 0 };
 
-    fn init(seeds: u32, shard: []const u8) PowerLossSweep {
+    fn init(seeds: u32, shard: []const u8, exhaustive: u32) PowerLossSweep {
         const slash = std.mem.indexOfScalar(u8, shard, '/') orelse std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
         const i = std.fmt.parseInt(u32, shard[0..slash], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
         const n = std.fmt.parseInt(u32, shard[slash + 1 ..], 10) catch std.debug.panic("-Dpowerloss-shard={s}: expected i/n", .{shard});
         if (n == 0 or i == 0 or i > n) std.debug.panic("-Dpowerloss-shard={s}: expected 1 <= i <= n", .{shard});
         if (seeds == 0 or seeds % n != 0) std.debug.panic("-Dpowerloss-seeds={d} is not a multiple of the {d} shards", .{ seeds, n });
-        return .{ .seeds = seeds, .shard = i - 1, .shards = n };
+        if (exhaustive > 6) std.debug.panic("-Dpowerloss-exhaustive={d}: at most 6", .{exhaustive});
+        return .{ .seeds = seeds, .shard = i - 1, .shards = n, .exhaustive = exhaustive };
     }
 
     fn add(sweep: PowerLossSweep, options: *std.Build.Step.Options) void {
         options.addOption(u32, "powerloss_seeds", sweep.seeds);
         options.addOption(u32, "powerloss_shard", sweep.shard);
         options.addOption(u32, "powerloss_shards", sweep.shards);
+        options.addOption(u32, "powerloss_exhaustive", sweep.exhaustive);
     }
 };
 

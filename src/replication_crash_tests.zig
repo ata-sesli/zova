@@ -40,6 +40,7 @@ const prepare_token_fx = @import("replication_prepare_token_tests.zig");
 const export_prepared_fx = @import("replication_export_prepared_tests.zig");
 const record_store_fx = @import("replication_record_store_tests.zig");
 const promote_fx = @import("replication_promote_prepares_tests.zig");
+const growth_fx = @import("replication_wal_growth_tests.zig");
 const unbind_fx = @import("replication_unbind_tests.zig");
 const state_fx = @import("replication_state_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
@@ -72,7 +73,7 @@ pub const Outcome = enum { finished, failed, killed };
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
 /// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -188,6 +189,21 @@ pub const Job = struct {
                 for (1..source_rounds + 1) |n| {
                     try history_fx.a3Txn(&db, 0, n);
                     _ = try db.checkpoint(.truncate);
+                    job.note('C', try history_fx.cut(&db));
+                }
+            },
+            .source_auto_truncate => {
+                // Transactions with no copy between them, under a small
+                // autocheckpoint size, so the writer's begins escalate to
+                // TRUNCATE checkpoints (the copy and seal) on their own
+                // (#590); then a cut. `T<n>`: those that restarted the WAL.
+                var db = try history_fx.open(job.main);
+                defer db.deinit();
+                const conn = db.cwal_conn.?;
+                conn.autocheckpoint = 1;
+                for (1..auto_truncate_rounds + 1) |n| {
+                    for (1..auto_truncate_txns + 1) |w| try history_fx.a3Txn(&db, w, n);
+                    job.note('T', conn.stats.auto_truncates - conn.stats.auto_truncate_busy);
                     job.note('C', try history_fx.cut(&db));
                 }
             },
@@ -426,9 +442,18 @@ pub const Job = struct {
     }
 };
 
+/// Stop on a job built from undefined memory, in the parent: the child's
+/// switch on its kind would be undefined behaviour and run some other job,
+/// differently on each architecture (#595's `CutRun`), and a panic in the
+/// child would count as a kill.
+fn expectKind(job: *const Job) void {
+    if (std.enums.fromInt(@TypeOf(job.kind), @backingInt(job.kind)) == null) @panic("a crash-test job of no kind");
+}
+
 /// Run `job` in a forked process with `env` set and CWAL's hooks reloaded.
 /// No SQLite connection of this process is open across the fork.
 pub fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
+    expectKind(job);
     const pid = std.c.fork();
     if (pid < 0) @panic("fork");
     if (pid == 0) {
@@ -473,6 +498,9 @@ pub const Reported = struct {
     cycle: u64 = 0,
     /// A `bind_cycle`'s commit token.
     token: u64 = 0,
+    /// A `source_auto_truncate` run's TRUNCATE checkpoints that restarted
+    /// the WAL.
+    truncated: u64 = 0,
 
     fn read(path: [:0]const u8) !Reported {
         var out: Reported = .{};
@@ -496,6 +524,7 @@ pub const Reported = struct {
                 'S' => out.shipped = @max(out.shipped, k),
                 'Q' => out.cycle = @max(out.cycle, k),
                 'K' => out.token = k,
+                'T' => out.truncated = @max(out.truncated, k),
                 else => return error.BadProgress,
             }
         }
@@ -1667,30 +1696,33 @@ fn sweepTransitionRound(enable: bool, power_loss: bool) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var paths: SetPaths = .{};
-        try paths.init(&tmp);
-        try createSet(&paths, !enable);
-        const job: Job = .{ .kind = if (enable) .enable else .disable, .main = paths.main };
-        var at_buffer: [24]u8 = undefined;
-        var seed_buffer: [24]u8 = undefined;
-        const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
-        const env: []const [2][:0]const u8 = if (power_loss)
-            &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
-        else
-            &.{try crashAtEnv(&at_buffer, at)};
-        const outcome = runChild(env, &job);
-        if (outcome == .failed) return error.ChildFailed;
-        const enabled = checkTransition(&paths) catch |err| {
-            std.debug.print("{s}{s} at event {d}: {s}\n", .{ if (enable) "enable" else "disable", if (power_loss) ", power loss" else " killed", at, @errorName(err) });
-            return err;
-        };
-        if (outcome == .finished) try testing.expectEqual(enable, enabled);
-        // `at_start`: the transition was undone (enable) or not reached
-        // (disable); `advanced`: it is done.
-        stats.add(outcome, @intFromBool(enabled == enable), 0);
-        if (outcome == .finished) return stats;
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: SetPaths = .{};
+            try paths.init(&tmp);
+            try createSet(&paths, !enable);
+            const job: Job = .{ .kind = if (enable) .enable else .disable, .main = paths.main };
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
+            const env: []const [2][:0]const u8 = if (power_loss)
+                &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
+            else
+                &.{try crashAtEnv(&at_buffer, at)};
+            const outcome = runChild(env, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            const enabled = checkTransition(&paths) catch |err| {
+                std.debug.print("{s}{s} at event {d}: {s}\n", .{ if (enable) "enable" else "disable", if (power_loss) ", power loss" else " killed", at, @errorName(err) });
+                return err;
+            };
+            if (outcome == .finished) try testing.expectEqual(enable, enabled);
+            // `at_start`: the transition was undone (enable) or not reached
+            // (disable); `advanced`: it is done.
+            stats.add(outcome, @intFromBool(enabled == enable), 0);
+            if (outcome == .finished) return stats;
+        }
     }
     return error.SweepTooLong;
 }
@@ -1865,33 +1897,38 @@ fn runCreateCaseRound(case: CreateCase, mutation: [:0]const u8, parent_mutation:
     const seeds: u64 = if (case.power_loss) create_seeds else 1;
     var seed: u64 = 1;
     while (seed <= seeds) : (seed += 1) {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var paths: SetPaths = .{};
-        try paths.init(&tmp);
-        try createSet(&paths, false);
-        const job: Job = .{ .kind = .enable, .main = paths.main, .progress = paths.progress };
-        var env_buffer: [6][2][:0]const u8 = undefined;
-        var n: usize = 0;
-        for (case.env) |kv| {
-            env_buffer[n] = kv;
+        var outcomes: cwal.PowerLossOutcomes = .init(seed);
+        // One crash point: its outcomes with the first seed only.
+        if (seed > 1) outcomes.active = false;
+        while (outcomes.next()) {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: SetPaths = .{};
+            try paths.init(&tmp);
+            try createSet(&paths, false);
+            const job: Job = .{ .kind = .enable, .main = paths.main, .progress = paths.progress };
+            var env_buffer: [6][2][:0]const u8 = undefined;
+            var n: usize = 0;
+            for (case.env) |kv| {
+                env_buffer[n] = kv;
+                n += 1;
+            }
+            var seed_buffer: [24]u8 = undefined;
+            if (case.power_loss) {
+                env_buffer[n] = .{ "CWAL_POWERLOSS", "1" };
+                env_buffer[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) };
+                n += 2;
+            }
+            env_buffer[n] = .{ "CWAL_MUTATE", mutation };
             n += 1;
+            const outcome = runChild(env_buffer[0..n], &job);
+            if (outcome == .failed) return error.ChildFailed;
+            if (outcome == .finished) try testing.expect((try Reported.read(paths.progress)).failures > 0);
+            cwal.fault.mutate = parent_mutation;
+            // Rolled back: `checkTransition` enables again (the retry).
+            try testing.expect(!try checkTransition(&paths));
+            cwal.fault.mutate = saved;
         }
-        var seed_buffer: [24]u8 = undefined;
-        if (case.power_loss) {
-            env_buffer[n] = .{ "CWAL_POWERLOSS", "1" };
-            env_buffer[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) };
-            n += 2;
-        }
-        env_buffer[n] = .{ "CWAL_MUTATE", mutation };
-        n += 1;
-        const outcome = runChild(env_buffer[0..n], &job);
-        if (outcome == .failed) return error.ChildFailed;
-        if (outcome == .finished) try testing.expect((try Reported.read(paths.progress)).failures > 0);
-        cwal.fault.mutate = parent_mutation;
-        // Rolled back: `checkTransition` enables again (the retry).
-        try testing.expect(!try checkTransition(&paths));
-        cwal.fault.mutate = saved;
     }
 }
 
@@ -1957,22 +1994,27 @@ fn runWalRenameCase(case: WalRenameCase, mutation: [:0]const u8) !void {
 fn runWalRenameCaseRound(case: WalRenameCase, mutation: [:0]const u8) !void {
     var seed: u64 = 1;
     while (seed <= wal_rename_seeds) : (seed += 1) {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var paths: SetPaths = .{};
-        try paths.init(&tmp);
-        try createSet(&paths, !case.enable);
-        const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main, .write_first = case.enable };
-        var seed_buffer: [24]u8 = undefined;
-        const env = [_][2][:0]const u8{
-            .{ "CWAL_CRASH_TAG", "raw-dir-sync" },
-            .{ "CWAL_CRASH_AT", case.at },
-            .{ "CWAL_POWERLOSS", "1" },
-            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
-            .{ "CWAL_MUTATE", mutation },
-        };
-        try testing.expectEqual(Outcome.killed, runChild(&env, &job));
-        _ = try checkTransition(&paths);
+        var outcomes: cwal.PowerLossOutcomes = .init(seed);
+        // One crash point: its outcomes with the first seed only.
+        if (seed > 1) outcomes.active = false;
+        while (outcomes.next()) {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: SetPaths = .{};
+            try paths.init(&tmp);
+            try createSet(&paths, !case.enable);
+            const job: Job = .{ .kind = if (case.enable) .enable else .disable, .main = paths.main, .write_first = case.enable };
+            var seed_buffer: [24]u8 = undefined;
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_CRASH_TAG", "raw-dir-sync" },
+                .{ "CWAL_CRASH_AT", case.at },
+                .{ "CWAL_POWERLOSS", "1" },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
+                .{ "CWAL_MUTATE", mutation },
+            };
+            try testing.expectEqual(Outcome.killed, runChild(&env, &job));
+            _ = try checkTransition(&paths);
+        }
     }
 }
 
@@ -2018,30 +2060,35 @@ fn runDisableSyncSweepRound(mutation: [:0]const u8) !usize {
     var seed: u64 = 1;
     while (seed <= wal_rename_seeds) : (seed += 1) {
         var at: u64 = 1;
-        while (at <= max_runs) : (at += 1) {
-            var tmp = testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var paths: SetPaths = .{};
-            try paths.init(&tmp);
-            try createSet(&paths, true);
-            const job: Job = .{ .kind = .disable, .main = paths.main, .write_first = true };
-            var at_buffer: [24]u8 = undefined;
-            var seed_buffer: [24]u8 = undefined;
-            const env = [_][2][:0]const u8{
-                .{ "CWAL_CRASH_TAG", "raw-file-sync" },
-                .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{at}, 0) },
-                .{ "CWAL_POWERLOSS", "1" },
-                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
-                .{ "CWAL_MUTATE", mutation },
-            };
-            const outcome = runChild(&env, &job);
-            if (outcome == .failed) return error.ChildFailed;
-            _ = checkTransition(&paths) catch |err| {
-                std.debug.print("disable with frames, power loss at file sync {d}, seed {d}: {s}\n", .{ at, seed, @errorName(err) });
-                return err;
-            };
-            if (outcome == .finished) break;
-            killed += 1;
+        events: while (at <= max_runs) : (at += 1) {
+            var outcomes: cwal.PowerLossOutcomes = .init(at);
+            // The outcomes of each sync with the first seed only.
+            if (seed > 1) outcomes.active = false;
+            while (outcomes.next()) {
+                var tmp = testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var paths: SetPaths = .{};
+                try paths.init(&tmp);
+                try createSet(&paths, true);
+                const job: Job = .{ .kind = .disable, .main = paths.main, .write_first = true };
+                var at_buffer: [24]u8 = undefined;
+                var seed_buffer: [24]u8 = undefined;
+                const env = [_][2][:0]const u8{
+                    .{ "CWAL_CRASH_TAG", "raw-file-sync" },
+                    .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{at}, 0) },
+                    .{ "CWAL_POWERLOSS", "1" },
+                    .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed}, 0) },
+                    .{ "CWAL_MUTATE", mutation },
+                };
+                const outcome = runChild(&env, &job);
+                if (outcome == .failed) return error.ChildFailed;
+                _ = checkTransition(&paths) catch |err| {
+                    std.debug.print("disable with frames, power loss at file sync {d}, seed {d}: {s}\n", .{ at, seed, @errorName(err) });
+                    return err;
+                };
+                if (outcome == .finished) break :events;
+                killed += 1;
+            }
         } else return error.SweepTooLong;
     }
     return killed;
@@ -2080,13 +2127,16 @@ const invalidation_points = [_][:0]const u8{ "repl-invalidate", "repl-state-writ
 
 /// A source of main and vector store `vec`, with one cut (k 1) taken.
 const CutRun = struct {
+    /// `source_cut`, or `source_auto_truncate` (#590).
+    kind: @FieldType(Job, "kind"),
     tmp: testing.TmpDir,
     set: history_fx.Set = .{},
     progress_buffer: [std.fs.max_path_bytes]u8 = undefined,
     progress: [:0]const u8 = undefined,
 
-    fn init(run: *CutRun) !void {
-        run.* = .{ .tmp = testing.tmpDir(.{}) };
+    /// `kind` is a parameter: callers start from an undefined `CutRun`.
+    fn init(run: *CutRun, kind: @FieldType(Job, "kind")) !void {
+        run.* = .{ .kind = kind, .tmp = testing.tmpDir(.{}) };
         errdefer run.tmp.cleanup();
         try run.set.create(&run.tmp, true);
         run.progress = try testingDbPath(&run.progress_buffer, run.tmp.sub_path[0..], "progress");
@@ -2101,7 +2151,7 @@ const CutRun = struct {
     }
 
     fn job(run: *const CutRun) Job {
-        return .{ .kind = .source_cut, .main = run.set.main, .progress = run.progress };
+        return .{ .kind = run.kind, .main = run.set.main, .progress = run.progress };
     }
 
     /// After a killed (or finished) run: the history is never invalidated
@@ -2147,7 +2197,7 @@ test "a source copy and cut killed at every event keeps every counted envelope, 
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
         var run: CutRun = undefined;
-        try run.init();
+        try run.init(.source_cut);
         defer run.deinit();
         const job = run.job();
         var at_buffer: [24]u8 = undefined;
@@ -2163,6 +2213,118 @@ test "a source copy and cut killed at every event keeps every counted envelope, 
     } else return error.SweepTooLong;
     std.debug.print("source copy and cut: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
     try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+// ---------------------------------------------------------------------------
+// #590: a writer's automatic TRUNCATE checkpoints on a source
+// ---------------------------------------------------------------------------
+
+/// Cuts in a `source_auto_truncate` run, and transactions before each.
+/// Small: every event of the run is a sweep's run, on every CI half.
+const auto_truncate_rounds = 2;
+const auto_truncate_txns = 2;
+
+/// A `source_auto_truncate` run (`CutRun`): the writer's begins escalate
+/// to TRUNCATE checkpoints, which copy the WAL into the history, seal it
+/// and empty the WAL (`Conn.autoCheckpoint`).
+const AutoTruncateScenario = struct {
+    run: CutRun,
+
+    fn init(s: *AutoTruncateScenario, _: anytype) !void {
+        try s.run.init(.source_auto_truncate);
+    }
+    fn deinit(s: *AutoTruncateScenario) void {
+        s.run.deinit();
+    }
+    fn job(s: *const AutoTruncateScenario) Job {
+        return s.run.job();
+    }
+    /// `CutRun.check`; a complete run cut every round and restarted the
+    /// WAL with at least one escalated TRUNCATE. Returns whether the run
+    /// cut past k 1.
+    fn check(s: *AutoTruncateScenario, _: anytype, complete: bool) !bool {
+        const k = try s.run.check();
+        if (complete) {
+            try testing.expectEqual(@as(u64, 1 + auto_truncate_rounds), k);
+            try testing.expect((try Reported.read(s.run.progress)).truncated > 0);
+        }
+        return k > 1;
+    }
+};
+
+/// Kill (or with `power_loss`, power loss at) every event of a
+/// `source_auto_truncate` run in turn until one finishes, once per
+/// power-loss round.
+fn sweepAutoTruncate(comptime label: []const u8, power_loss: bool) !Stats {
+    var stats: Stats = .{};
+    var rounds: cwal.PowerLossRounds = .init(power_loss, "");
+    while (rounds.next()) |_| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            var scenario: AutoTruncateScenario = undefined;
+            try scenario.init({});
+            defer scenario.deinit();
+            const job = scenario.job();
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
+            const env: []const [2][:0]const u8 = if (power_loss)
+                &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
+            else
+                &.{try crashAtEnv(&at_buffer, at)};
+            const outcome = runChild(env, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            const advanced = scenario.check({}, outcome == .finished) catch |err| {
+                std.debug.print(label ++ ": crash at event {d}: {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            stats.add(outcome, @intFromBool(advanced), 0);
+            if (outcome == .finished) break;
+        } else return error.SweepTooLong;
+    }
+    return stats;
+}
+
+test "#590: a source whose writer escalates to TRUNCATE checkpoints, killed at every event, keeps every counted envelope and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepAutoTruncate("automatic TRUNCATE, kills", false);
+    std.debug.print("automatic TRUNCATE, kills: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+/// The WAL, database-file, archive and cut-log operations of an
+/// automatic TRUNCATE checkpoint and the cuts around it.
+const auto_truncate_fail_tags = "write-wal,sync-wal,truncate,write-db,sync-db," ++ cellTags("archive") ++ "," ++ cellTags("segment");
+
+test "#590 A2: ENOSPC or EIO at each WAL, database, archive or cut-log operation of a source whose writer escalates to TRUNCATE checkpoints recovers, and the source cuts again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const faults = try sweepCellFailures(AutoTruncateScenario, {}, "automatic TRUNCATE", auto_truncate_fail_tags);
+    std.debug.print("automatic TRUNCATE: {d} failed operations (ENOSPC and EIO)\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+test "#590 A2: power loss at every event of a source whose writer escalates to TRUNCATE checkpoints keeps every counted envelope and continues" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const stats = try sweepAutoTruncate("automatic TRUNCATE, power loss", true);
+    std.debug.print("automatic TRUNCATE, power loss: {d} runs, {d} killed, {d} at k 1, {d} later\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+}
+
+test "#590 mutation no-auto-truncate: a source's WAL grows past the bound, and a run escalates nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    {
+        defer cwal.fault.mutate = "";
+        cwal.fault.mutate = "no-auto-truncate";
+        const peak = try growth_fx.sourceCutEvery10Peak();
+        std.debug.print("no-auto-truncate: WAL peak {d} KiB, bound {d} KiB\n", .{ peak / 1024, growth_fx.wal_bound / 1024 });
+        try testing.expect(peak > growth_fx.wal_bound);
+    }
+    var scenario: AutoTruncateScenario = undefined;
+    try scenario.init({});
+    defer scenario.deinit();
+    const job = scenario.job();
+    try testing.expectEqual(Outcome.finished, runChild(&.{.{ "CWAL_MUTATE", "no-auto-truncate" }}, &job));
+    if (scenario.check({}, true)) |_| return error.MutationNotCaught else |_| {}
 }
 
 /// A source of main alone (an archive, no store); the child does the rest
@@ -2231,27 +2393,30 @@ fn sweepInvalidationRound(comptime label: []const u8, power_loss: bool) !Stats {
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
-        var run: InvalidationRun = undefined;
-        try run.init();
-        defer run.deinit();
-        const job = run.job();
-        var at_buffer: [24]u8 = undefined;
-        var seed_buffer: [24]u8 = undefined;
-        const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
-        const env: []const [2][:0]const u8 = if (power_loss)
-            &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
-        else
-            &.{try crashAtEnv(&at_buffer, at)};
-        const outcome = runChild(env, &job);
-        if (outcome == .failed) return error.ChildFailed;
-        const invalidated = run.check() catch |err| {
-            std.debug.print(label ++ ": crash at event {d}: {s}\n", .{ at, @errorName(err) });
-            return err;
-        };
-        if (outcome == .finished) try testing.expect(invalidated);
-        // `at_start`: not invalidated; `advanced`: invalidated.
-        stats.add(outcome, @intFromBool(invalidated), 0);
-        if (outcome == .finished) return stats;
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            var run: InvalidationRun = undefined;
+            try run.init();
+            defer run.deinit();
+            const job = run.job();
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const seed = try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0);
+            const env: []const [2][:0]const u8 = if (power_loss)
+                &.{ try crashAtEnv(&at_buffer, at), .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_SEED", seed } }
+            else
+                &.{try crashAtEnv(&at_buffer, at)};
+            const outcome = runChild(env, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            const invalidated = run.check() catch |err| {
+                std.debug.print(label ++ ": crash at event {d}: {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            if (outcome == .finished) try testing.expect(invalidated);
+            // `at_start`: not invalidated; `advanced`: invalidated.
+            stats.add(outcome, @intFromBool(invalidated), 0);
+            if (outcome == .finished) return stats;
+        }
     }
     return error.SweepTooLong;
 }
@@ -2411,7 +2576,7 @@ test "the source killed at each named step of the copy, cut and invalidation" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (copy_cut_points) |point| {
         var run: CutRun = undefined;
-        try run.init();
+        try run.init(.source_cut);
         defer run.deinit();
         const job = run.job();
         expectKilledAt(point, runChild(&.{.{ "CWAL_KILL", point }}, &job)) catch |err| return err;
@@ -2802,22 +2967,25 @@ fn sweepAdoption(power_loss: bool, reader_first: bool, mutation: [:0]const u8) !
 fn sweepAdoptionRound(power_loss: bool, reader_first: bool, mutation: [:0]const u8) !usize {
     var after: u64 = 0;
     while (after <= max_runs) : (after += 1) {
-        var fixture: AdoptFixture = undefined;
-        try fixture.init();
-        defer fixture.deinit();
-        const job: Job = .{ .kind = .adopt, .main = fixture.main, .after = after };
-        var seed: [24]u8 = undefined;
-        const outcome = runChild(&.{
-            .{ "CWAL_MUTATE", mutation },
-            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed, "{d}", .{after + 1}, 0) },
-            .{ if (power_loss) "CWAL_POWERLOSS" else "CWAL_UNUSED", "1" },
-        }, &job);
-        if (outcome == .failed) return error.ChildFailed;
-        fixture.check(reader_first) catch |err| {
-            if (mutation.len == 0) std.debug.print("path adoption killed {d} events after its commit (power loss {}): {s}\n", .{ after, power_loss, @errorName(err) });
-            return err;
-        };
-        if (outcome == .finished) return after;
+        var outcomes: cwal.PowerLossOutcomes = .init(after);
+        while (outcomes.next()) {
+            var fixture: AdoptFixture = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            const job: Job = .{ .kind = .adopt, .main = fixture.main, .after = after };
+            var seed: [24]u8 = undefined;
+            const outcome = runChild(&.{
+                .{ "CWAL_MUTATE", mutation },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed, "{d}", .{after + 1}, 0) },
+                .{ if (power_loss) "CWAL_POWERLOSS" else "CWAL_UNUSED", "1" },
+            }, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            fixture.check(reader_first) catch |err| {
+                if (mutation.len == 0) std.debug.print("path adoption killed {d} events after its commit (power loss {}): {s}\n", .{ after, power_loss, @errorName(err) });
+                return err;
+            };
+            if (outcome == .finished) return after;
+        }
     }
     return error.SweepTooLong;
 }
@@ -2980,7 +3148,7 @@ const CutScenario = struct {
     run: CutRun,
 
     fn init(s: *CutScenario, _: *Fixture) !void {
-        try s.run.init();
+        try s.run.init(.source_cut);
     }
     fn deinit(s: *CutScenario) void {
         s.run.deinit();
@@ -3201,27 +3369,30 @@ fn sweepCellPowerLossSeeded(comptime Scenario: type, fx: anytype, comptime label
     var stats: Stats = .{};
     var at: u64 = 1;
     while (at <= max_runs) : (at += 1) {
-        var scenario: Scenario = undefined;
-        try scenario.init(fx);
-        defer scenario.deinit();
-        const job = scenario.job();
-        var at_buffer: [24]u8 = undefined;
-        var seed_buffer: [24]u8 = undefined;
-        const env = [_][2][:0]const u8{
-            .{ "CWAL_CRASH_TAG", tags },
-            try crashAtEnv(&at_buffer, at),
-            .{ "CWAL_POWERLOSS", "1" },
-            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
-            .{ "CWAL_MUTATE", mutation },
-        };
-        const outcome = runChild(&env, &job);
-        if (outcome == .failed) return error.ChildFailed;
-        const advanced = scenario.check(fx, outcome == .finished) catch |err| {
-            if (mutation.len == 0) std.debug.print(label ++ ", power loss at event {d}: {s}\n", .{ at, @errorName(err) });
-            return err;
-        };
-        stats.add(outcome, @intFromBool(advanced), 0);
-        if (outcome == .finished) return stats;
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            var scenario: Scenario = undefined;
+            try scenario.init(fx);
+            defer scenario.deinit();
+            const job = scenario.job();
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const env = [_][2][:0]const u8{
+                .{ "CWAL_CRASH_TAG", tags },
+                try crashAtEnv(&at_buffer, at),
+                .{ "CWAL_POWERLOSS", "1" },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
+                .{ "CWAL_MUTATE", mutation },
+            };
+            const outcome = runChild(&env, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            const advanced = scenario.check(fx, outcome == .finished) catch |err| {
+                if (mutation.len == 0) std.debug.print(label ++ ", power loss at event {d}: {s}\n", .{ at, @errorName(err) });
+                return err;
+            };
+            stats.add(outcome, @intFromBool(advanced), 0);
+            if (outcome == .finished) return stats;
+        }
     }
     return error.SweepTooLong;
 }
@@ -3950,15 +4121,18 @@ test "S1 cut open set: power loss at every step of a cut that adds a prepare lea
     var rounds: cwal.PowerLossRounds = .init(true, "");
     while (rounds.next()) |_| {
         var at: u64 = 1;
-        while (at <= max_runs) : (at += 1) {
-            runs += 1;
-            const done = prepare_source_fx.checkOpenSetPowerLoss(at, 0, "") catch |err| {
-                std.debug.print("cut open set, power loss at event {d}: {s}\n", .{ at, @errorName(err) });
-                return err;
-            };
-            if (done) {
-                finished += 1;
-                break;
+        events: while (at <= max_runs) : (at += 1) {
+            var outcomes: cwal.PowerLossOutcomes = .init(at);
+            while (outcomes.next()) {
+                runs += 1;
+                const done = prepare_source_fx.checkOpenSetPowerLoss(at, 0, "") catch |err| {
+                    std.debug.print("cut open set, power loss at event {d}: {s}\n", .{ at, @errorName(err) });
+                    return err;
+                };
+                if (done) {
+                    finished += 1;
+                    break :events;
+                }
             }
         } else return error.SweepTooLong;
     }
@@ -4348,28 +4522,31 @@ fn sweepUnsyncedRound(stream: *Stream, unsynced: Unsynced, mutation: [:0]const u
     var n: u64 = if (unsynced == .record_failed) 2 else 1;
     while (true) : (n += 1) {
         var at: u64 = 1;
-        while (at <= max_runs) : (at += 1) {
-            var scenario: RecordApplyScenario = undefined;
-            try scenario.init(stream);
-            defer scenario.deinit();
-            if (!try leaveUnsynced(&scenario, unsynced, n)) return stats;
-            const job: Job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress, .unsynced = unsynced };
-            var at_buffer: [24]u8 = undefined;
-            var seed_buffer: [24]u8 = undefined;
-            const outcome = runChild(&.{
-                .{ "CWAL_CRASH_TAG", recovery_loss_tags },
-                try crashAtEnv(&at_buffer, at),
-                .{ "CWAL_POWERLOSS", "1" },
-                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
-                .{ "CWAL_MUTATE", mutation },
-            }, &job);
-            if (outcome == .failed) return error.ChildFailed;
-            if (outcome == .finished) break;
-            const advanced = scenario.check(stream, false) catch |err| {
-                if (mutation.len == 0) std.debug.print("unsynced {t} {d}, power loss at event {d} of the recovery: {s}\n", .{ unsynced, n, at, @errorName(err) });
-                return err;
-            };
-            stats.add(outcome, @intFromBool(advanced), 0);
+        events: while (at <= max_runs) : (at += 1) {
+            var outcomes: cwal.PowerLossOutcomes = .init(at);
+            while (outcomes.next()) {
+                var scenario: RecordApplyScenario = undefined;
+                try scenario.init(stream);
+                defer scenario.deinit();
+                if (!try leaveUnsynced(&scenario, unsynced, n)) return stats;
+                const job: Job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress, .unsynced = unsynced };
+                var at_buffer: [24]u8 = undefined;
+                var seed_buffer: [24]u8 = undefined;
+                const outcome = runChild(&.{
+                    .{ "CWAL_CRASH_TAG", recovery_loss_tags },
+                    try crashAtEnv(&at_buffer, at),
+                    .{ "CWAL_POWERLOSS", "1" },
+                    .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
+                    .{ "CWAL_MUTATE", mutation },
+                }, &job);
+                if (outcome == .failed) return error.ChildFailed;
+                if (outcome == .finished) break :events;
+                const advanced = scenario.check(stream, false) catch |err| {
+                    if (mutation.len == 0) std.debug.print("unsynced {t} {d}, power loss at event {d} of the recovery: {s}\n", .{ unsynced, n, at, @errorName(err) });
+                    return err;
+                };
+                stats.add(outcome, @intFromBool(advanced), 0);
+            }
         } else return error.SweepTooLong;
     }
 }
@@ -4633,6 +4810,7 @@ const HeldChild = struct {
     go_fd: c_int,
 
     fn spawn(env: []const [2][:0]const u8, job: *const Job) !HeldChild {
+        expectKind(job);
         var fds: [2]c_int = undefined;
         if (std.c.pipe(&fds) != 0) return error.Unexpected;
         const pid = std.c.fork();
@@ -5201,33 +5379,36 @@ test "#416 record store: a recovery that cannot make its record or its last enve
         var rounds: cwal.PowerLossRounds = .init(power_loss, "");
         while (rounds.next()) |_| {
             var n: u64 = 1;
-            while (true) : (n += 1) {
-                var scenario: RecordApplyScenario = undefined;
-                try scenario.init(&stream);
-                defer scenario.deinit();
-                const main = scenario.cell.main;
-                if (!try leaveUnsynced(&scenario, step.unsynced, n)) break;
-                const before = [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) };
-                const job: Job = .{ .kind = .recover, .main = main, .progress = scenario.cell.progress, .unsynced = step.unsynced };
-                const env = [_][2][:0]const u8{
-                    .{ "CWAL_FAIL_TAG", step.tag },
-                    .{ "CWAL_FAIL_AT", "1" },
-                    .{ "CWAL_FAIL_KIND", kind },
-                    .{ "CWAL_CRASH_TAG", "recovered" },
-                    .{ "CWAL_CRASH_AT", "1" },
-                    .{ "CWAL_POWERLOSS", "1" },
-                };
-                // With `power_loss`, the power fails right after the open did.
-                const outcome = runChild(if (power_loss) &env else env[0..3], &job);
-                try testing.expectEqual(if (power_loss) Outcome.killed else .finished, outcome);
-                if (!power_loss) {
-                    try testing.expectEqual(@as(u64, 1), (try Reported.read(job.progress)).failures);
-                    try testing.expectEqual(before, [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) });
+            events: while (true) : (n += 1) {
+                var outcomes: cwal.PowerLossOutcomes = .init(n);
+                while (outcomes.next()) {
+                    var scenario: RecordApplyScenario = undefined;
+                    try scenario.init(&stream);
+                    defer scenario.deinit();
+                    const main = scenario.cell.main;
+                    if (!try leaveUnsynced(&scenario, step.unsynced, n)) break :events;
+                    const before = [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) };
+                    const job: Job = .{ .kind = .recover, .main = main, .progress = scenario.cell.progress, .unsynced = step.unsynced };
+                    const env = [_][2][:0]const u8{
+                        .{ "CWAL_FAIL_TAG", step.tag },
+                        .{ "CWAL_FAIL_AT", "1" },
+                        .{ "CWAL_FAIL_KIND", kind },
+                        .{ "CWAL_CRASH_TAG", "recovered" },
+                        .{ "CWAL_CRASH_AT", "1" },
+                        .{ "CWAL_POWERLOSS", "1" },
+                    };
+                    // With `power_loss`, the power fails right after the open did.
+                    const outcome = runChild(if (power_loss) &env else env[0..3], &job);
+                    try testing.expectEqual(if (power_loss) Outcome.killed else .finished, outcome);
+                    if (!power_loss) {
+                        try testing.expectEqual(@as(u64, 1), (try Reported.read(job.progress)).failures);
+                        try testing.expectEqual(before, [_]usize{ try sidecarFiles(main, sidecar_module.envelopes_name), try sidecarFiles(main, sidecar_module.prepared_name) });
+                    }
+                    _ = scenario.check(&stream, false) catch |err| {
+                        std.debug.print("unsynced {t} {d}, {s} ({s}) in the recovery{s}: {s}\n", .{ step.unsynced, n, step.tag, kind, if (power_loss) ", then power loss" else "", @errorName(err) });
+                        return err;
+                    };
                 }
-                _ = scenario.check(&stream, false) catch |err| {
-                    std.debug.print("unsynced {t} {d}, {s} ({s}) in the recovery{s}: {s}\n", .{ step.unsynced, n, step.tag, kind, if (power_loss) ", then power loss" else "", @errorName(err) });
-                    return err;
-                };
             }
             try testing.expect(n > 1);
         }
@@ -5248,28 +5429,31 @@ fn sweepUnsyncedCreationRound(stream: *Stream, mutation: [:0]const u8) !void {
     const seeds = 8;
     var run: u64 = seeds;
     while (run <= max_runs) : (run += 1) {
-        const at = run / seeds;
-        var scenario: RecordCreateScenario = undefined;
-        try scenario.init(stream);
-        defer scenario.deinit();
-        if (runChild(&.{.{ "CWAL_KILL", "sidecar-record_created" }}, &scenario.job()) != .killed) return error.PointNotReached;
-        const job: Job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress, .unsynced = .creation };
-        var at_buffer: [24]u8 = undefined;
-        var seed_buffer: [24]u8 = undefined;
-        const outcome = runChild(&.{
-            .{ "CWAL_CRASH_TAG", recovery_loss_tags },
-            try crashAtEnv(&at_buffer, at),
-            .{ "CWAL_POWERLOSS", "1" },
-            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{run}, 0) },
-            .{ "CWAL_MUTATE", mutation },
-        }, &job);
-        if (outcome == .failed) return error.ChildFailed;
-        if (outcome == .finished) return testing.expect(at > 1);
-        const opened = (try Reported.read(job.progress)).applied != 0;
-        const created = try scenario.check(stream, false);
-        if (opened and !created) {
-            if (mutation.len == 0) std.debug.print("interrupted creation: the opened standby is gone after power loss at event {d}\n", .{at});
-            return error.StandbyLost;
+        var outcomes: cwal.PowerLossOutcomes = .init(run);
+        while (outcomes.next()) {
+            const at = run / seeds;
+            var scenario: RecordCreateScenario = undefined;
+            try scenario.init(stream);
+            defer scenario.deinit();
+            if (runChild(&.{.{ "CWAL_KILL", "sidecar-record_created" }}, &scenario.job()) != .killed) return error.PointNotReached;
+            const job: Job = .{ .kind = .recover, .main = scenario.cell.main, .progress = scenario.cell.progress, .unsynced = .creation };
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const outcome = runChild(&.{
+                .{ "CWAL_CRASH_TAG", recovery_loss_tags },
+                try crashAtEnv(&at_buffer, at),
+                .{ "CWAL_POWERLOSS", "1" },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{run}, 0) },
+                .{ "CWAL_MUTATE", mutation },
+            }, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            if (outcome == .finished) return testing.expect(at > 1);
+            const opened = (try Reported.read(job.progress)).applied != 0;
+            const created = try scenario.check(stream, false);
+            if (opened and !created) {
+                if (mutation.len == 0) std.debug.print("interrupted creation: the opened standby is gone after power loss at event {d}\n", .{at});
+                return error.StandbyLost;
+            }
         }
     }
     return error.SweepTooLong;
@@ -5640,43 +5824,46 @@ fn sweepSourceStateRound(case: StateCase, settle_fail: ?[:0]const u8, kind: [:0]
     var n: u64 = 1;
     while (n <= max_runs) : (n += 1) {
         var at: u64 = 1;
-        while (at <= max_runs) : (at += 1) {
-            var run: StateRun = undefined;
-            try run.init();
-            defer run.deinit();
-            var job: Job = .{ .kind = .source_state, .main = run.set.main, .progress = run.progress, .unsynced = case.unsynced, .state = .{ .who = case.who, .rounds = case.rounds, .fail_at = n, .loss_at = at, .seed = seed, .settle_fail = settle_fail } };
-            var n_buffer: [40]u8 = undefined;
-            var at_buffer: [24]u8 = undefined;
-            var seed_buffer: [24]u8 = undefined;
-            var outcome: Outcome = undefined;
-            if (case.who == .reopened) {
-                var first = job;
-                first.state = .{ .who = .same, .rounds = case.rounds };
-                const point = try std.fmt.bufPrintSentinel(&n_buffer, "repl-state_written:{d}", .{n}, 0);
-                switch (runChild(&.{.{ "CWAL_KILL", point }}, &first)) {
-                    .killed => {},
-                    .finished => return losses,
-                    .failed => return error.ChildFailed,
+        events: while (at <= max_runs) : (at += 1) {
+            var outcomes: cwal.PowerLossOutcomes = .init(at);
+            while (outcomes.next()) {
+                var run: StateRun = undefined;
+                try run.init();
+                defer run.deinit();
+                var job: Job = .{ .kind = .source_state, .main = run.set.main, .progress = run.progress, .unsynced = case.unsynced, .state = .{ .who = case.who, .rounds = case.rounds, .fail_at = n, .loss_at = at, .seed = seed, .settle_fail = settle_fail } };
+                var n_buffer: [40]u8 = undefined;
+                var at_buffer: [24]u8 = undefined;
+                var seed_buffer: [24]u8 = undefined;
+                var outcome: Outcome = undefined;
+                if (case.who == .reopened) {
+                    var first = job;
+                    first.state = .{ .who = .same, .rounds = case.rounds };
+                    const point = try std.fmt.bufPrintSentinel(&n_buffer, "repl-state_written:{d}", .{n}, 0);
+                    switch (runChild(&.{.{ "CWAL_KILL", point }}, &first)) {
+                        .killed => {},
+                        .finished => return losses,
+                        .failed => return error.ChildFailed,
+                    }
+                    const at_env = try crashAtEnv(&at_buffer, at);
+                    outcome = runChild(&.{
+                        .{ "CWAL_CRASH_TAG", state_loss_tags },
+                        at_env,
+                        .{ "CWAL_POWERLOSS", "1" },
+                        .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
+                        .{ "CWAL_MUTATE", mutation },
+                    }, &job);
+                } else {
+                    outcome = runChild(&.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_FAIL_KIND", kind } }, &job);
+                    if (outcome == .finished and (try Reported.read(run.progress)).failures == 0) return losses;
                 }
-                const at_env = try crashAtEnv(&at_buffer, at);
-                outcome = runChild(&.{
-                    .{ "CWAL_CRASH_TAG", state_loss_tags },
-                    at_env,
-                    .{ "CWAL_POWERLOSS", "1" },
-                    .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
-                    .{ "CWAL_MUTATE", mutation },
-                }, &job);
-            } else {
-                outcome = runChild(&.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_FAIL_KIND", kind } }, &job);
-                if (outcome == .finished and (try Reported.read(run.progress)).failures == 0) return losses;
+                if (outcome == .failed) return error.ChildFailed;
+                if (outcome == .killed) losses += 1;
+                run.check() catch |err| {
+                    if (mutation.len == 0) std.debug.print("source state, {t} handle, {t}: store {d}, power loss at event {d}: {s}\n", .{ case.who, case.unsynced, n, at, @errorName(err) });
+                    return err;
+                };
+                if (outcome == .finished) break :events;
             }
-            if (outcome == .failed) return error.ChildFailed;
-            if (outcome == .killed) losses += 1;
-            run.check() catch |err| {
-                if (mutation.len == 0) std.debug.print("source state, {t} handle, {t}: store {d}, power loss at event {d}: {s}\n", .{ case.who, case.unsynced, n, at, @errorName(err) });
-                return err;
-            };
-            if (outcome == .finished) break;
         } else return error.SweepTooLong;
     }
     return error.SweepTooLong;

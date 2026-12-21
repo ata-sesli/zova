@@ -10,7 +10,9 @@
 //!
 //!   create DIR STORES BOUND      STORES files, s1..sBOUND bound
 //!   create-split DIR STORES      main holds collection c; no store bound
-//!   writer DIR TAG SEED COUNT    prints `ack <key>` after each commit
+//!   writer DIR TAG SEED COUNT [PAUSEMS]
+//!                                prints `ack <key>` after each commit,
+//!                                then sleeps PAUSEMS (S4 soak pacing)
 //!   prep-writer DIR COUNT        as writer, through prepared transactions
 //!                                over main and s1, enabling and disabling
 //!                                replication between them (#302); prints
@@ -24,11 +26,30 @@
 //!   check DIR [ACKS]             reopen and check I1-I4, then `ok`; ACKS
 //!                                holds keys, `prepared:<key>` and
 //!                                `repl:<0|1>`
+//!
+//! The S4 soak (#370, `torture.py --only soak`) adds replication roles; a
+//! standby is a directory as well, `<dir>/main.zova` its path:
+//!   enable DIR | remint DIR | vacuum DIR | status DIR
+//!   bind-one DIR SEED            bind one store more (at most 30)
+//!   unbind-to DIR N SEED         unbind random stores until N are bound
+//!   limits DIR POLICY COPYLAG RETENTION      policy and limits, in bytes
+//!   producer DIR CUTMS           the producer until killed
+//!   export DIR BOOT NAME         bootstrap for standby NAME, registered
+//!   standby-create DIR BOOT | promote DIR
+//!   ship SRC STAGE NAME          envelopes to STAGE, acknowledgements back;
+//!                                exits 3 when NAME expired, 4 when the
+//!                                history ended
+//!   apply DIR STAGE              receive and apply from STAGE
+//!   prepare DIR KEY              leave one prepared transaction
+//!   digest DIR                   digest of `t`, to compare a caught-up
+//!                                standby with its source
+//!   (`reader` also reports a snapshot with fewer rows than an earlier one)
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
+const replication = @import("replication.zig");
 
 const Database = zova.Database;
 const gpa = std.heap.c_allocator;
@@ -122,7 +143,7 @@ fn boundNames(db: *Database, names: *std.ArrayList([]u8)) !void {
     }
 }
 
-fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize) !void {
+fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize, pause_ms: u64) !void {
     var db = try Database.open(mainPath(dir));
     defer db.deinit();
     var rng = std.Random.DefaultPrng.init(seed);
@@ -154,6 +175,7 @@ fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize) !void {
         };
         say("ack {s}", .{key});
         k += 1;
+        if (pause_ms > 0) sleepMs(pause_ms);
     }
     say("done {d} retried {d} events={d}", .{ k, failures, cwal.fault.count() });
 }
@@ -274,6 +296,8 @@ fn reader(dir: []const u8, ms: u64) !void {
     var reads: usize = 0;
     var mixed: usize = 0;
     var retried: usize = 0;
+    var stepbacks: usize = 0;
+    var most_rows: usize = 0;
     while (nowMs() < end) {
         // db.begin: on a read-only handle a raw SQL BEGIN does not take
         // the coordinated snapshot of every member.
@@ -282,7 +306,7 @@ fn reader(dir: []const u8, ms: u64) !void {
             retried += 1;
             continue;
         };
-        _ = checkSnapshot(&db, &mixed, false) catch |err| {
+        const rows = checkSnapshot(&db, &mixed, false) catch |err| {
             db.rollback() catch {};
             if (!retriable(err)) return err;
             retried += 1;
@@ -290,8 +314,15 @@ fn reader(dir: []const u8, ms: u64) !void {
         };
         try db.commit();
         reads += 1;
+        // Rows are never deleted: a snapshot with fewer than an earlier
+        // one went back (P-R2 on a standby).
+        if (rows < most_rows) {
+            say("stepback {d} after {d}", .{ rows, most_rows });
+            stepbacks += 1;
+        }
+        most_rows = @max(most_rows, rows);
     }
-    say("reads {d} mixed {d} retried {d}", .{ reads, mixed, retried });
+    say("reads {d} mixed {d} retried {d} stepbacks {d} rows {d}", .{ reads, mixed, retried, stepbacks, most_rows });
 }
 
 fn member(dir: []const u8, op: []const u8, i: usize) !void {
@@ -477,6 +508,499 @@ fn checkFree(dir: []const u8, list: *const zova.StoreList) !usize {
     return owned;
 }
 
+/// The files of stores `s1` to `sN` (S4 soak). On a set `create` made they
+/// are `<dir>/s<i>.zova`; a promoted set has them under
+/// `main.zova-stores/`, so `<dir>/stores` keeps each one's path as seen
+/// while it was bound, for `bind-one` to bind it again.
+const StoreFiles = struct {
+    paths: std.ArrayList(?[:0]u8) = .empty,
+
+    fn load(db: *Database, dir: []const u8) !StoreFiles {
+        var files: StoreFiles = .{};
+        errdefer files.deinit();
+        if (try readWhole(pathZ("{s}/stores", .{dir}))) |bytes| {
+            defer gpa.free(bytes);
+            var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+            while (lines.next()) |line| {
+                const space = std.mem.indexOfScalar(u8, line, ' ') orelse return error.BadStoreFiles;
+                try files.set(try std.fmt.parseInt(usize, line[0..space], 10), line[space + 1 ..]);
+            }
+        }
+        var list = try db.listStores(gpa);
+        defer list.deinit(gpa);
+        for (list.items) |*row| {
+            if (row.kind != .vector or !std.mem.startsWith(u8, row.name, "s")) continue;
+            const i = std.fmt.parseInt(usize, row.name[1..], 10) catch continue;
+            try files.set(i, row.path);
+        }
+        var i: usize = 1;
+        while (std.c.access(storePath(dir, i), std.c.F_OK) == 0) : (i += 1) {
+            if (files.path(i) == null) try files.set(i, storePath(dir, i));
+        }
+        return files;
+    }
+
+    fn save(files: *const StoreFiles, dir: []const u8) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (files.paths.items, 1..) |p, n| if (p) |file| try text.print(gpa, "{d} {s}\n", .{ n, file });
+        try writeWhole(pathZ("{s}/stores", .{dir}), text.items);
+    }
+
+    fn set(files: *StoreFiles, i: usize, file: []const u8) !void {
+        if (i == 0) return error.BadStoreFiles;
+        while (files.paths.items.len < i) try files.paths.append(gpa, null);
+        // `file` may be the path held now.
+        const copy = try gpa.dupeSentinel(u8, file, 0);
+        if (files.paths.items[i - 1]) |old| gpa.free(old);
+        files.paths.items[i - 1] = copy;
+    }
+
+    fn path(files: *const StoreFiles, i: usize) ?[:0]const u8 {
+        return if (i == 0 or i > files.paths.items.len) null else files.paths.items[i - 1];
+    }
+
+    fn count(files: *const StoreFiles) usize {
+        return files.paths.items.len;
+    }
+
+    fn deinit(files: *StoreFiles) void {
+        for (files.paths.items) |p| if (p) |file| gpa.free(file);
+        files.paths.deinit(gpa);
+    }
+};
+
+/// At most this many stores are bound (Gate S scale, D14).
+const max_stores = 30;
+
+/// `bind-one DIR SEED`: bind one store that is not bound, which a set with
+/// replication enabled allows (it unbinds none): a file of `StoreFiles`
+/// this node has, else a new store. A new store gets collection `c`
+/// through a scratch set first, so no writer finds it without one.
+fn bindOne(dir: []const u8, seed: u64) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    var files = try StoreFiles.load(&db, dir);
+    defer files.deinit();
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    try boundNames(&db, &names);
+    if (names.items.len >= max_stores) {
+        say("full {d}", .{names.items.len});
+        return;
+    }
+    var free: std.ArrayList(usize) = .empty;
+    defer free.deinit(gpa);
+    var name_buf: [16]u8 = undefined;
+    for (1..files.count() + 2) |i| {
+        const name = storeName(&name_buf, i);
+        var bound = false;
+        for (names.items) |n| bound = bound or std.mem.eql(u8, n, name);
+        if (!bound) try free.append(gpa, i);
+    }
+    var rng = std.Random.DefaultPrng.init(seed);
+    const i = free.items[rng.random().uintLessThan(usize, free.items.len)];
+    const file: [:0]const u8 = if (files.path(i)) |p| (if (std.c.access(p, std.c.F_OK) == 0) p else null) orelse storePath(dir, i) else storePath(dir, i);
+    if (std.c.access(file, std.c.F_OK) != 0) try newStore(dir, file);
+    const name = storeName(&name_buf, i);
+    const end = nowMs() + 60_000;
+    while (true) break db.bindNamedStore(.vector, name, file) catch |err| {
+        if ((!retriable(err) and err != error.MemberOwned) or nowMs() > end) return err;
+        sleepMs(10);
+        continue;
+    };
+    try files.set(i, file);
+    try files.save(dir);
+    say("ack bind {s}", .{name});
+}
+
+/// A new vector store at `file` with collection `c`, made in a scratch set
+/// and unbound from it again.
+fn newStore(dir: []const u8, file: [:0]const u8) !void {
+    try zova.createVectorStore(file);
+    var scratch_buf: [1024]u8 = undefined;
+    const scratch = try std.fmt.bufPrintSentinel(&scratch_buf, "{s}/scratch.zova", .{dir}, 0);
+    _ = std.c.unlink(scratch);
+    var db = try Database.create(scratch);
+    defer {
+        db.deinit();
+        _ = std.c.unlink(scratch);
+    }
+    try db.bindNamedStore(.vector, "n", file);
+    const view = try (try db.storeView(.vector, "n")).vectors();
+    try view.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    try db.unbindNamedStore(.vector, "n");
+}
+
+/// `unbind-to DIR N SEED`: unbind random stores until N are bound; on a
+/// set without replication (a promoted one, before its enable).
+fn unbindTo(dir: []const u8, n: usize, seed: u64) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    var files = try StoreFiles.load(&db, dir);
+    defer files.deinit();
+    try files.save(dir);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var rng = std.Random.DefaultPrng.init(seed);
+    var unbound: usize = 0;
+    while (true) {
+        try boundNames(&db, &names);
+        if (names.items.len <= n) break;
+        const name = names.items[rng.random().uintLessThan(usize, names.items.len)];
+        const end = nowMs() + 60_000;
+        while (true) break db.unbindNamedStore(.vector, name) catch |err| {
+            if ((!retriable(err) and err != error.MemberOwned) or nowMs() > end) return err;
+            sleepMs(10);
+            continue;
+        };
+        unbound += 1;
+    }
+    say("unbound {d}", .{unbound});
+}
+
+// -- S4 soak (#370): replication roles ------------------------------------------
+//
+// A node is a directory whose set is `<dir>/main.zova`, as above: the source,
+// or a standby (`standby-create`), which `promote` turns into a source. The
+// shipper and the applier of one standby share a staging directory: the
+// shipper writes envelope k as `e<k>`, the applier writes its positions to
+// `ack`, both by a rename, so a kill of either leaves whole files.
+
+/// How many envelopes the shipper writes ahead of the applier's last
+/// acknowledged receipt.
+const ship_window = 64;
+
+fn openRetry(path: [:0]const u8) !Database {
+    const end = nowMs() + 60_000;
+    while (true) return Database.open(path) catch |err| {
+        if (!retriable(err) or nowMs() > end) return err;
+        sleepMs(5);
+        continue;
+    };
+}
+
+fn readWhole(path: [:0]const u8) !?[]u8 {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    const size = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (size < 0 or std.c.lseek(fd, 0, std.c.SEEK.SET) != 0) return error.ReadFailed;
+    const bytes = try gpa.alloc(u8, @intCast(size));
+    errdefer gpa.free(bytes);
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const n = std.c.read(fd, bytes[at..].ptr, bytes.len - at);
+        if (n <= 0) return error.ReadFailed;
+        at += @intCast(n);
+    }
+    return bytes;
+}
+
+/// Write `path` whole: a temporary file, then a rename over `path`.
+fn writeWhole(path: [:0]const u8, bytes: []const u8) !void {
+    var tmp_buf: [1024]u8 = undefined;
+    const tmp = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}.tmp", .{path}, 0);
+    const fd = std.c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o644));
+    if (fd < 0) return error.WriteFailed;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const n = std.c.write(fd, bytes[at..].ptr, bytes.len - at);
+        if (n <= 0) {
+            _ = std.c.close(fd);
+            return error.WriteFailed;
+        }
+        at += @intCast(n);
+    }
+    _ = std.c.close(fd);
+    if (std.c.rename(tmp, path) != 0) return error.WriteFailed;
+}
+
+fn envelopePath(stage: []const u8, k: u64) [:0]const u8 {
+    return pathZ("{s}/e{d}", .{ stage, k });
+}
+
+/// The positions in `<stage>/ack`: `<history> <received k> <applied k>`.
+fn readAck(stage: []const u8) !?replication.Positions {
+    const bytes = (try readWhole(pathZ("{s}/ack", .{stage}))) orelse return null;
+    defer gpa.free(bytes);
+    var it = std.mem.tokenizeAny(u8, bytes, " \n");
+    var history: replication.HistoryId = undefined;
+    _ = try std.fmt.hexToBytes(&history, it.next() orelse return error.BadAck);
+    const received = try std.fmt.parseInt(u64, it.next() orelse return error.BadAck, 10);
+    const applied = try std.fmt.parseInt(u64, it.next() orelse return error.BadAck, 10);
+    return .{ .received = .{ .history_id = history, .k = received }, .applied = .{ .history_id = history, .k = applied } };
+}
+
+fn writeAck(stage: []const u8, p: replication.Positions) !void {
+    var buf: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{s} {d} {d}\n", .{ std.fmt.bytesToHex(p.received.history_id, .lower), p.received.k, p.applied.k });
+    try writeWhole(pathZ("{s}/ack", .{stage}), text);
+}
+
+fn samePositions(x: replication.Positions, y: replication.Positions) bool {
+    return std.mem.eql(u8, &x.received.history_id, &y.received.history_id) and x.received.k == y.received.k and x.applied.k == y.applied.k;
+}
+
+/// The end of a history for this standby: exit 3 when it expired, 4 when
+/// the history was invalidated or replaced.
+fn historyEnd(err: anyerror) !u8 {
+    switch (err) {
+        error.ReplicationHistoryUnavailable => {
+            say("expired", .{});
+            return 3;
+        },
+        error.ReplicationHistoryInvalidated, error.ReplicationHistoryDiscontinuity, error.ReplicationHistoryMismatch => {
+            say("invalidated {s}", .{@errorName(err)});
+            return 4;
+        },
+        else => return err,
+    }
+}
+
+/// `enable DIR`: enable replication (the set alone).
+fn enableCmd(dir: []const u8) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    if (!db.replicationEnabled()) try db.enableReplication(.{});
+    say("enabled", .{});
+}
+
+/// `limits DIR POLICY COPYLAG RETENTION`: the policy and both limits, in
+/// bytes (0: the default).
+fn limits(dir: []const u8, policy: []const u8, copy_lag: u64, retention: u64) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    const p = std.meta.stringToEnum(Database.ReplicationPolicy, policy) orelse return error.Usage;
+    try db.setReplicationOptions(.{ .policy = p, .copy_lag_limit_bytes = copy_lag, .retention_limit_bytes = retention });
+    say("limits {s} {d} {d}", .{ policy, copy_lag, retention });
+}
+
+/// `producer DIR CUTMS`: the set's producer until killed or the history
+/// ends (`error producer <reason>`).
+fn produce(dir: []const u8, cut_ms: u32) !void {
+    var producer = while (true) break replication.Producer.open(mainPath(dir), .{ .min_cut_interval_ms = cut_ms }) catch |err| {
+        if (!retriable(err)) return err;
+        sleepMs(10);
+        continue;
+    };
+    defer producer.close();
+    say("producing", .{});
+    try producer.run();
+}
+
+/// `export DIR BOOT NAME`: a bootstrap for standby NAME, registered for
+/// retention at its cut (a former registration of NAME is forgotten).
+fn exportTo(dir: []const u8, boot: []const u8, name: []const u8) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    try db.forgetStandby(name);
+    const end = nowMs() + 60_000;
+    const p = while (true) break db.exportBootstrap(boot, name) catch |err| {
+        if (!retriable(err) or nowMs() > end) return err;
+        sleepMs(10);
+        continue;
+    };
+    say("exported {d}", .{p.k});
+}
+
+/// `standby-create DIR BOOT`.
+fn standbyCreate(dir: []const u8, boot: []const u8) !void {
+    try replication.Standby.create(mainPath(dir), boot);
+    say("created", .{});
+}
+
+/// `ship SRC STAGE NAME`: acknowledge the applier's positions for standby
+/// NAME at the source (again every second, so a standby that stopped
+/// still learns it expired), and write the envelopes after its receipt
+/// to STAGE, at most `ship_window` ahead. Exits 3 or 4 at the history's
+/// end for NAME (`historyEnd`).
+fn ship(src: []const u8, stage: []const u8, name: []const u8) !u8 {
+    var db = try openRetry(mainPath(src));
+    defer db.deinit();
+    var next: u64 = 0;
+    var acked: ?replication.Positions = null;
+    var acked_ms: u64 = 0;
+    while (true) {
+        const ack = (try readAck(stage)) orelse {
+            sleepMs(5);
+            continue;
+        };
+        if (acked == null or !samePositions(acked.?, ack) or nowMs() - acked_ms >= 1000) {
+            if (db.acknowledge(name, ack.received, ack.applied)) |_| {
+                acked = ack;
+                acked_ms = nowMs();
+            } else |err| if (!retriable(err)) return historyEnd(err);
+        }
+        next = @max(next, ack.received.k + 1);
+        const position = db.historyPosition() catch |err| return historyEnd(err);
+        if (!std.mem.eql(u8, &position.history_id, &ack.received.history_id)) return historyEnd(error.ReplicationHistoryMismatch);
+        var shipped = false;
+        while (next <= position.k and next <= ack.received.k + ship_window) : (next += 1) {
+            const bytes = db.readEnvelope(gpa, position.history_id, next) catch |err| {
+                if (err == error.ReplicationEnvelopeNotReady or retriable(err)) break;
+                return historyEnd(err);
+            };
+            defer gpa.free(bytes);
+            try writeWhole(envelopePath(stage, next), bytes);
+            shipped = true;
+        }
+        if (!shipped) sleepMs(2);
+    }
+}
+
+/// `apply DIR STAGE`: the standby's receive-and-apply loop, from STAGE in
+/// order; its positions go to `<STAGE>/ack` after every change.
+fn applyLoop(dir: []const u8, stage: []const u8) !void {
+    var standby = while (true) break replication.Standby.open(gpa, mainPath(dir)) catch |err| {
+        if (!retriable(err)) return err;
+        sleepMs(10);
+        continue;
+    };
+    defer standby.close();
+    var written: ?replication.Positions = null;
+    var cleaned_ms: u64 = 0;
+    while (true) {
+        var worked = false;
+        const received = standby.positions().received.k;
+        const path = envelopePath(stage, received + 1);
+        if (try readWhole(path)) |bytes| {
+            defer gpa.free(bytes);
+            try standby.receive(bytes);
+            _ = std.c.unlink(path);
+            worked = true;
+        }
+        const p = standby.positions();
+        if (p.applied.k < p.received.k) {
+            _ = try standby.apply(0);
+            worked = true;
+        }
+        const now = standby.positions();
+        if (written == null or !samePositions(written.?, now)) {
+            try writeAck(stage, now);
+            written = now;
+        }
+        // Envelopes the shipper wrote again after their receipt.
+        if (nowMs() - cleaned_ms > 10_000) {
+            var k = now.received.k;
+            while (k > 0 and k + 2 * ship_window > now.received.k) : (k -= 1) _ = std.c.unlink(envelopePath(stage, k));
+            cleaned_ms = nowMs();
+        }
+        if (!worked) sleepMs(2);
+    }
+}
+
+/// `promote DIR`: promote the standby (no reader may have it open).
+fn promote(dir: []const u8) !void {
+    const end = nowMs() + 60_000;
+    while (true) {
+        var standby = try replication.Standby.open(gpa, mainPath(dir));
+        const p = standby.promote() catch |err| {
+            if (!retriable(err) or nowMs() > end) return err;
+            sleepMs(10);
+            continue;
+        };
+        say("promoted {d}", .{p.k});
+        return;
+    }
+}
+
+/// `remint DIR`: a new history (the set alone).
+fn remint(dir: []const u8) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    try db.remintHistory();
+    say("reminted", .{});
+}
+
+/// `vacuum DIR`: VACUUM main.
+fn vacuum(dir: []const u8) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    const end = nowMs() + 60_000;
+    while (true) break db.vacuum() catch |err| {
+        if (!retriable(err) or nowMs() > end) return err;
+        sleepMs(10);
+        continue;
+    };
+    say("vacuumed", .{});
+}
+
+/// `status DIR`: the source's replication status, one line.
+fn status(dir: []const u8) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    const st = try db.replicationStatus(gpa);
+    say("status k={d} lag={d} retained={d} invalidated={d} reason={s} producer={d} history={s}", .{ st.last_k, st.copy_lag_bytes, st.retained_bytes, @intFromBool(st.invalidated), @tagName(st.invalidation_reason), @intFromBool(st.producer_running), std.fmt.bytesToHex(st.history_id, .lower) });
+}
+
+/// `prepare DIR KEY`: one transaction over main and a bound store,
+/// prepared and left open; prints `prepared KEY`.
+fn prepareOne(dir: []const u8, key: []const u8) !void {
+    var db = try openRetry(mainPath(dir));
+    defer db.deinit();
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    try boundNames(&db, &names);
+    if (names.items.len == 0) return error.NoStoreBound;
+    const store = names.items[0];
+    const end = nowMs() + 60_000;
+    while (true) {
+        prepareTxn(&db, key, store) catch |err| {
+            db.rollback() catch {};
+            if (!retriable(err) or nowMs() > end) return err;
+            sleepMs(10);
+            continue;
+        };
+        break;
+    }
+    say("prepared {s}", .{key});
+}
+
+fn prepareTxn(db: *Database, key: []const u8, store: []const u8) !void {
+    try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .vector, .name = store } } } });
+    var stmt = try db.sqlite_db.prepare("insert into t values (?1, ?2)");
+    defer stmt.deinit();
+    try stmt.bindText(1, key);
+    try stmt.bindText(2, store);
+    _ = try stmt.step();
+    const values: [2]f32 = .{ 1, @floatFromInt(key.len) };
+    const view = try (try db.storeView(.vector, store)).vectors();
+    try view.putVector("c", key, .{ .f32 = &values });
+    _ = try db.prepareTransaction(xidOf(key));
+}
+
+/// `digest DIR`: a digest of `t` and its pairs, read-only, so a caught-up
+/// standby and its source print the same line.
+fn digest(dir: []const u8) !void {
+    var db = try Database.openWithOptions(mainPath(dir), .{ .read_only = true });
+    defer db.deinit();
+    try db.begin();
+    defer db.rollback() catch {};
+    var hash = std.hash.Wyhash.init(0);
+    var stmt = try db.sqlite_db.prepare("select k, s from t order by k");
+    defer stmt.deinit();
+    var rows: usize = 0;
+    while (try stmt.step() == .row) : (rows += 1) {
+        hash.update(stmt.columnText(0));
+        hash.update(&.{0});
+        hash.update(stmt.columnText(1));
+        hash.update(&.{0});
+    }
+    var mixed: usize = 0;
+    _ = try checkSnapshot(&db, &mixed, false);
+    say("digest {x} rows {d} mixed {d}", .{ hash.final(), rows, mixed });
+}
+
 fn arg(args: []const [:0]const u8, i: usize) ![:0]const u8 {
     if (i >= args.len) return error.Usage;
     return args[i];
@@ -504,7 +1028,7 @@ fn run(cmd: []const u8, dir: []const u8, args: []const [:0]const u8) !void {
     } else if (std.mem.eql(u8, cmd, "create-split")) {
         try create(dir, try int(args, 3), 0, true);
     } else if (std.mem.eql(u8, cmd, "writer")) {
-        try writer(dir, try arg(args, 3), try int(args, 4), try int(args, 5));
+        try writer(dir, try arg(args, 3), try int(args, 4), try int(args, 5), if (args.len > 6) try int(args, 6) else 0);
     } else if (std.mem.eql(u8, cmd, "prep-writer")) {
         try prepWriter(dir, try int(args, 3));
     } else if (std.mem.eql(u8, cmd, "reader")) {
@@ -513,6 +1037,37 @@ fn run(cmd: []const u8, dir: []const u8, args: []const [:0]const u8) !void {
         try member(dir, cmd, try int(args, 3));
     } else if (std.mem.eql(u8, cmd, "churn")) {
         try churn(dir, try int(args, 3), try int(args, 4));
+    } else if (std.mem.eql(u8, cmd, "bind-one")) {
+        try bindOne(dir, try int(args, 3));
+    } else if (std.mem.eql(u8, cmd, "unbind-to")) {
+        try unbindTo(dir, try int(args, 3), try int(args, 4));
+    } else if (std.mem.eql(u8, cmd, "enable")) {
+        try enableCmd(dir);
+    } else if (std.mem.eql(u8, cmd, "limits")) {
+        try limits(dir, try arg(args, 3), try int(args, 4), try int(args, 5));
+    } else if (std.mem.eql(u8, cmd, "producer")) {
+        try produce(dir, @intCast(try int(args, 3)));
+    } else if (std.mem.eql(u8, cmd, "export")) {
+        try exportTo(dir, try arg(args, 3), try arg(args, 4));
+    } else if (std.mem.eql(u8, cmd, "standby-create")) {
+        try standbyCreate(dir, try arg(args, 3));
+    } else if (std.mem.eql(u8, cmd, "ship")) {
+        const code = try ship(dir, try arg(args, 3), try arg(args, 4));
+        std.process.exit(code);
+    } else if (std.mem.eql(u8, cmd, "apply")) {
+        try applyLoop(dir, try arg(args, 3));
+    } else if (std.mem.eql(u8, cmd, "promote")) {
+        try promote(dir);
+    } else if (std.mem.eql(u8, cmd, "remint")) {
+        try remint(dir);
+    } else if (std.mem.eql(u8, cmd, "vacuum")) {
+        try vacuum(dir);
+    } else if (std.mem.eql(u8, cmd, "status")) {
+        try status(dir);
+    } else if (std.mem.eql(u8, cmd, "prepare")) {
+        try prepareOne(dir, try arg(args, 3));
+    } else if (std.mem.eql(u8, cmd, "digest")) {
+        try digest(dir);
     } else if (std.mem.eql(u8, cmd, "check")) {
         const code = try check(dir, if (args.len > 3) args[3] else null);
         if (code != 0) std.process.exit(code);
