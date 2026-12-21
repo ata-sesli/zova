@@ -41,6 +41,7 @@ const export_prepared_fx = @import("replication_export_prepared_tests.zig");
 const record_store_fx = @import("replication_record_store_tests.zig");
 const promote_fx = @import("replication_promote_prepares_tests.zig");
 const unbind_fx = @import("replication_unbind_tests.zig");
+const state_fx = @import("replication_state_tests.zig");
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -5834,4 +5835,11 @@ test "S1 discontinuity mutation: a new generation adopted durably before the dis
     if (!cwal_set.available) return error.SkipZigTest;
     var none: void = {};
     try expectPowerLossCaught(DiscontinuityScenario, &none, discontinuity_loss_tags, "discontinuity-adopt-first");
+}
+
+test "#601 mutation: a load that returns its last decoded state for changed bytes is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "repl-state-stale-decode";
+    try expectCaught("repl-state-stale-decode", state_fx.checkLoadAfterChange());
 }

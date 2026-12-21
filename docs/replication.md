@@ -220,12 +220,15 @@ zova replication token main.zova
 The token is 64 opaque bytes. It names an envelope that contains every commit
 finished on the set before it was taken, on any handle. It is portable: store
 it or send it to another process or machine. Taking one adds no work to
-commits. Right after an enable, a token already names envelope 1: the
-enable's reopen adopts the new history in main, and that adoption is the
-history's first commit. A token also covers every prepare and resolution
-finished before it (docs/concurrency.md, "With replication"). Taking one fails
-with `ZOVA_BUSY` in the rare case that another process stopped in the middle
-of a commit: ask again.
+commits. The call itself takes the history's lock and reads its 16 KiB state
+file, which it decodes again only when the file changed since the handle's
+last read: about 30 to 50 µs on a desktop SSD, so a token after every commit
+of a fast writer is a measurable share of its CPU. Right after an enable, a
+token already names envelope 1: the enable's reopen adopts the new history in
+main, and that adoption is the history's first commit. A token also covers
+every prepare and resolution finished before it (docs/concurrency.md, "With
+replication"). Taking one fails with `ZOVA_BUSY` in the rare case that another
+process stopped in the middle of a commit: ask again.
 
 A bind does not make a token wait or fail. From a bind until the next cut, a
 token names that next cut (the last envelope number plus one): the bind's
