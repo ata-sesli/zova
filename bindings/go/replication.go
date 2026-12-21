@@ -822,6 +822,38 @@ func (s *Standby) OpenPreparedRecords() (uint32, error) {
 	return uint32(count), err
 }
 
+// OpenPreparedXIDs returns the ids of the prepared transactions
+// OpenPreparedRecords counts, ascending. Envelopes received but not applied
+// do not count, and Promote applies them first. The list does not show that
+// every vote reached the standby: compare its received position with the
+// prepares' tokens before a promotion.
+func (s *Standby) OpenPreparedXIDs() ([]PreparedXID, error) {
+	var result []PreparedXID
+	err := s.withLock(func() error {
+		var arena cArena
+		defer arena.free()
+		count := (*C.size_t)(arena.alloc(1, unsafe.Sizeof(C.size_t(0))))
+		if status := C.zova_standby_open_prepared_xids(s.ptr, nil, 0, count); status != C.ZOVA_OK {
+			return statusWithMessage(status, "")
+		}
+		capacity := int(*count)
+		if capacity == 0 {
+			return nil
+		}
+		// The lock keeps an apply from changing the count between the calls.
+		xids := (*C.zova_prepared_xid)(arena.alloc(capacity, unsafe.Sizeof(C.zova_prepared_xid{})))
+		if status := C.zova_standby_open_prepared_xids(s.ptr, xids, C.size_t(capacity), count); status != C.ZOVA_OK {
+			return statusWithMessage(status, "")
+		}
+		result = make([]PreparedXID, int(*count))
+		for i, xid := range unsafe.Slice(xids, len(result)) {
+			C.memcpy(unsafe.Pointer(&result[i][0]), unsafe.Pointer(&xid.bytes[0]), 16)
+		}
+		return nil
+	})
+	return result, err
+}
+
 func positionFromC(position *C.zova_replication_position) ReplicationPosition {
 	return ReplicationPosition{
 		HistoryID: C.GoStringN(&position.history_id[0], C.ZOVA_REPLICATION_HISTORY_ID_LEN),

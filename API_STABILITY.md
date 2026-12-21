@@ -84,7 +84,7 @@ Replication (`zova_database_enable_replication`,
 `_commit_token`, `zova_replication_token_position`, the `zova_producer` handle
 and its `open`, `run`, `stop` and `close` calls, the `zova_standby` handle and
 its `create`, `open`, `close`, `receive`, `apply`, `positions`,
-`open_prepared_records`, `wait` and `promote` calls, the statuses 100–109 and `zova replication`) is an alpha
+`open_prepared_records`, `open_prepared_xids`, `wait` and `promote` calls, the statuses 100–109 and `zova replication`) is an alpha
 surface in the 2.0 pre-releases; [Replication](docs/replication.md) describes
 it. Names and
 shapes may still change until 2.0.0-beta.1 freezes them. It needs CWAL, so the

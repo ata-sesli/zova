@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import native from "../index.js";
-import { AsyncDatabase, Database, UnknownCodeError, ZovaError, isDefinitelyNotPrepared } from "../js/index.js";
+import { AsyncDatabase, Database, Standby, UnknownCodeError, ZovaError, isDefinitelyNotPrepared } from "../js/index.js";
 import { preparedToken } from "../js/prepared.js";
 
 const temporaryDirectories: string[] = [];
@@ -131,6 +131,17 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
     db.beginPreparable({ writes: ["main"] });
     db.exec("insert into t values (4)");
     expect(db.prepareTransaction(onReplicated).state).toBe("available");
+    // A standby lists it, as the promoted set would.
+    const bootstrap = join(dir, "bootstrap");
+    const standbyPath = join(dir, "standby.zova");
+    db.exportBootstrap(bootstrap);
+    Standby.create(standbyPath, bootstrap);
+    const standby = Standby.open(standbyPath);
+    try {
+      expect(standby.openPreparedXids().map((id) => Array.from(id))).toEqual([Array.from(onReplicated)]);
+    } finally {
+      standby.close();
+    }
     const aborted = db.resolvePrepared(onReplicated, "abort");
     expect([aborted.outcome, aborted.recorded, aborted.token.state]).toEqual(["aborted", true, "available"]);
   } finally {

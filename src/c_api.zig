@@ -740,6 +740,10 @@ pub fn zova_standby_open_prepared_records(standby: ?*zova_standby, out_count: ?*
     return internal.zova_standby_open_prepared_records(standby, out_count);
 }
 
+pub fn zova_standby_open_prepared_xids(standby: ?*zova_standby, out_xids: ?[*]zova_prepared_xid, capacity: usize, out_count: ?*usize) callconv(.c) zova_status {
+    return internal.zova_standby_open_prepared_xids(standby, out_xids, capacity, out_count);
+}
+
 pub fn zova_standby_wait(request: ?*const zova_standby_wait_request) callconv(.c) zova_status {
     return internal.zova_standby_wait(request);
 }

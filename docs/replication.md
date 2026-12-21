@@ -302,7 +302,12 @@ once, with no other handle open, to finish the promotion.
 
 A transaction prepared on the source and unresolved at the promoted position
 is prepared on the promoted set too, under the same id. It holds its members
-there until it is resolved as its coordinator decided.
+there until it is resolved as its coordinator decided. Before a promotion,
+`zova replication standby status` lists the ids open at the **applied**
+position. Promotion applies every received envelope first, which can add or
+remove ids. The list does not show that every vote reached the standby:
+compare its received position with the prepares' tokens
+([With replication](concurrency.md#with-replication)).
 
 Until that first read-write open, the promoted set can be moved as a whole
 directory. After it, the stores' paths in main are absolute, as for any bound
@@ -395,7 +400,8 @@ and set `struct_size` in it and in `zova_replication_status`.
 | Open or close a standby | `zova_standby_open`, `zova_standby_close` | `replication.Standby.open`, `.close` | — |
 | Receive, apply | `zova_standby_receive`, `zova_standby_apply` | `Standby.receive`, `Standby.apply` | — |
 | Standby positions | `zova_standby_positions` | `Standby.positions` | `standby status` |
-| Open prepared transactions | `zova_standby_open_prepared_records` | `Standby.openPreparedRecords` | `standby status` |
+| Count of open prepared transactions | `zova_standby_open_prepared_records` | `Standby.openPreparedRecords` | `standby status` |
+| Ids of open prepared transactions | `zova_standby_open_prepared_xids` | `Standby.openPreparedXids` | `standby status` |
 | Wait for a token | `zova_standby_wait` | `Standby.wait` | — |
 | Promote | `zova_standby_promote` | `Standby.promote` | `standby promote` |
 

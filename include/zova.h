@@ -1462,6 +1462,13 @@ typedef struct zova_database_set_commit_protocol_request {
  * the applied position (at most 8): those that a promotion there leaves in
  * doubt.
  *
+ * zova_standby_open_prepared_xids copies up to capacity of their ids into
+ * out_xids (NULL when capacity is 0), ascending as bytes, and sets *out_count
+ * to how many there are. Envelopes received but not applied do not count, and
+ * zova_standby_promote applies them first. The list does not show that every
+ * vote reached the standby: compare its received position with the prepares'
+ * tokens before a promotion ("With replication" in docs/concurrency.md).
+ *
  * A commit token names the cut of a source history that holds every commit
  * finished on the set before zova_database_commit_token, on any handle.
  * It is ZOVA_REPLICATION_TOKEN_LEN opaque, portable bytes: a token taken in
@@ -3654,6 +3661,7 @@ zova_status zova_standby_receive(const zova_standby_receive_request *request);
 zova_status zova_standby_apply(const zova_standby_apply_request *request);
 zova_status zova_standby_positions(zova_standby *standby, zova_replication_position *out_received, zova_replication_position *out_applied);
 zova_status zova_standby_open_prepared_records(zova_standby *standby, uint32_t *out_count);
+zova_status zova_standby_open_prepared_xids(zova_standby *standby, zova_prepared_xid *out_xids, size_t capacity, size_t *out_count);
 zova_status zova_standby_wait(const zova_standby_wait_request *request);
 zova_status zova_standby_promote(const zova_standby_promote_request *request);
 zova_status zova_database_commit_token(zova_database *db, zova_replication_token *out_token);

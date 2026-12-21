@@ -4846,6 +4846,13 @@ test "c api standby handle: create, open, receive, apply, positions and the stan
         try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_open_prepared_records(standby, null));
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open_prepared_records(standby, &open_records));
         try std.testing.expectEqual(@as(u32, 0), open_records);
+        var xids: [1]c_api_internal.zova_prepared_xid = undefined;
+        var xid_count: usize = 99;
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_open_prepared_xids(null, &xids, xids.len, &xid_count));
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_open_prepared_xids(standby, &xids, xids.len, null));
+        try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, c_api_internal.zova_standby_open_prepared_xids(standby, null, 1, &xid_count));
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open_prepared_xids(standby, &xids, xids.len, &xid_count));
+        try std.testing.expectEqual(@as(usize, 0), xid_count);
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_positions(standby, &received, &applied));
         try std.testing.expectEqualStrings("0123456789abcdeffedcba9876543210", &received.history_id);
         try std.testing.expectEqualStrings("0123456789abcdeffedcba9876543210", &applied.history_id);
@@ -5038,6 +5045,22 @@ test "c api prepared transactions (#410)" {
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_replication_status(&.{ .db = db, .out_status = &status }));
     try std.testing.expectEqual(@as(u32, 1), status.open_prepared_records);
     try std.testing.expectEqual(@as(u32, 0), status.retired_prepared_sidecars);
+    // A standby of that bootstrap lists it (#605).
+    const standby_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/standby.zova", .{tmp.sub_path[0..]}, 0);
+    defer a.free(standby_path);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_create(&.{ .path = standby_path, .bootstrap_dir = bootstrap }));
+    var standby: ?*c_api_internal.zova_standby = null;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open(&.{ .path = standby_path, .out_standby = &standby }));
+    var open_count: usize = 0;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open_prepared_xids(standby, null, 0, &open_count));
+    try std.testing.expectEqual(@as(usize, 1), open_count);
+    var open_xids: [2]c_api_internal.zova_prepared_xid = @splat(.{ .bytes = @splat(0) });
+    open_count = 0;
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_open_prepared_xids(standby, &open_xids, open_xids.len, &open_count));
+    try std.testing.expectEqual(@as(usize, 1), open_count);
+    try std.testing.expectEqual(replicated, open_xids[0]);
+    try std.testing.expectEqual(zero, open_xids[1]);
+    try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_close(standby));
     // A disable is refused while it is outstanding; a re-mint keeps it
     // (#489). It stays prepared.
     try std.testing.expectEqual(zova_status.BUSY, c_api_internal.zova_database_disable_replication(db));

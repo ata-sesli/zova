@@ -11,6 +11,7 @@
 use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};
 use crate::object::{empty_buffer, take_buffer};
+use crate::prepared::PreparedXid;
 use crate::sized::struct_size;
 use crate::Database;
 use std::path::Path;
@@ -861,6 +862,45 @@ impl Standby {
             unsafe { zova_sys::zova_standby_open_prepared_records(self.raw.as_ptr(), &mut count) };
         check(status, &mut empty_message())?;
         Ok(count)
+    }
+
+    /// The ids of the prepared transactions [`Self::open_prepared_records`]
+    /// counts, ascending. Envelopes received but not applied do not count,
+    /// and [`Self::promote`] applies them first. The list does not show that
+    /// every vote reached the standby: compare its received position with the
+    /// prepares' tokens before a promotion.
+    pub fn open_prepared_xids(&self) -> Result<Vec<PreparedXid>> {
+        loop {
+            let mut count = 0usize;
+            // SAFETY: capacity 0 with a null array only counts.
+            let status = unsafe {
+                zova_sys::zova_standby_open_prepared_xids(
+                    self.raw.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    &mut count,
+                )
+            };
+            check(status, &mut empty_message())?;
+            let mut raw = vec![zova_sys::zova_prepared_xid { bytes: [0; 16] }; count];
+            let mut total = 0usize;
+            // SAFETY: the array has `count` elements and outlives the call.
+            let status = unsafe {
+                zova_sys::zova_standby_open_prepared_xids(
+                    self.raw.as_ptr(),
+                    raw.as_mut_ptr(),
+                    count,
+                    &mut total,
+                )
+            };
+            check(status, &mut empty_message())?;
+            // An apply between the two calls: list again.
+            if total > count {
+                continue;
+            }
+            raw.truncate(total);
+            return Ok(raw.into_iter().map(|xid| xid.bytes).collect());
+        }
     }
 
     /// Wait until the standby's `which` position reaches `token`, or

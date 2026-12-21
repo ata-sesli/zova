@@ -32,6 +32,7 @@ const zova_database_set_replication_options_request = types.zova_database_set_re
 const zova_producer = types.zova_producer;
 const zova_producer_open_request = types.zova_producer_open_request;
 const zova_producer_run_request = types.zova_producer_run_request;
+const zova_prepared_xid = types.zova_prepared_xid;
 const zova_replication_status = types.zova_replication_status;
 const zova_replication_options = types.zova_replication_options;
 const zova_replication_position = types.zova_replication_position;
@@ -411,6 +412,22 @@ pub fn zova_standby_open_prepared_records(standby: ?*zova_standby, out_count: ?*
     handle.mutex.lock();
     defer handle.mutex.unlock();
     out.* = handle.standby.openPreparedRecords();
+    return .OK;
+}
+
+pub fn zova_standby_open_prepared_xids(standby: ?*zova_standby, out_xids: ?[*]zova_prepared_xid, capacity: usize, out_count: ?*usize) callconv(.c) zova_status {
+    const handle = standbyHandle(standby) orelse return .INVALID_ARGUMENT;
+    const count = out_count orelse return .INVALID_ARGUMENT;
+    count.* = 0;
+    if (capacity != 0 and out_xids == null) return .INVALID_ARGUMENT;
+    handle.mutex.lock();
+    defer handle.mutex.unlock();
+    const xids = handle.standby.openPreparedXids();
+    const n = @min(xids.len, capacity);
+    if (n != 0) for (xids[0..n], out_xids.?[0..n]) |xid, *out| {
+        out.* = .{ .bytes = xid };
+    };
+    count.* = xids.len;
     return .OK;
 }
 

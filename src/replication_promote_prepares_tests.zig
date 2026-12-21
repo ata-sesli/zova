@@ -204,6 +204,52 @@ test "promotion: the prepares open at the promoted cut are prepared on the promo
     try checkPromote();
 }
 
+/// `handle` lists the ids of the prepares open at cut `n`, ascending.
+fn expectOpen(stream: *const Stream, handle: *const replication.Standby, n: usize) !void {
+    const want = stream.cuts.items[n].open.items;
+    const open = handle.openPreparedXids();
+    try testing.expectEqual(want.len, open.len);
+    for (want) |w| {
+        for (open) |*xid| {
+            if (std.mem.eql(u8, xid, &w.xid)) break;
+        } else return error.TestExpectedEqual;
+    }
+}
+
+test "promotion: a standby lists the ids at its applied cut, and they are the promoted set's (#605)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var stream: Stream = undefined;
+    try stream.init();
+    defer stream.deinit();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try stream.pathOf(&buffer, "s.zova");
+    try stream.create(main);
+    var ids: [2]Xid = undefined;
+    {
+        var handle = try replication.Standby.open(a, main);
+        errdefer handle.close();
+        try expectOpen(&stream, &handle, 0);
+        try handle.receive(stream.envelopes.items[0]);
+        // Received and not applied yet.
+        try expectOpen(&stream, &handle, 0);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+        try expectOpen(&stream, &handle, 1);
+        const open = handle.openPreparedXids();
+        try testing.expectEqual(ids.len, open.len);
+        @memcpy(&ids, open);
+        handle.close();
+    }
+    try testing.expect(std.mem.lessThan(u8, &ids[0], &ids[1]));
+    try promote(main);
+    var listed: [4]cwal_set.PreparedTransaction = undefined;
+    try testing.expectEqual(ids.len, try cwal_set.listPrepared(main, &listed));
+    for (&ids) |*id| {
+        for (listed[0..ids.len]) |*l| {
+            if (std.mem.eql(u8, id, &l.xid)) break;
+        } else return error.TestExpectedEqual;
+    }
+}
+
 test "promotion: a prepare on a store bound after the bootstrap keeps its identity, and its base is still checked" {
     if (!cwal_set.available) return error.SkipZigTest;
     var stream: Stream = undefined;

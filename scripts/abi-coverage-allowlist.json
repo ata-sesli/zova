@@ -52,6 +52,7 @@
     "zova_standby_apply": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_standby_positions": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_standby_open_prepared_records": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
+    "zova_standby_open_prepared_xids": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_set_replication_options": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_replication_status": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
     "zova_database_remint_history": "replication needs CWAL, which needs WAL mode and POSIX file locks; the browser build does not compile it",
