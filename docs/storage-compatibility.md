@@ -145,8 +145,13 @@ that has the set alone rolls it back to a set without replication, history
 discarded, before it opens. A read-write open while another handle has the
 set returns `Busy`. Binding any file of a replication-enabled set to another
 database is refused with `BoundStoreInvalid` before anything is written. An
-enabled set can bind new stores, protected from the bind on, but unbinds
-none, and it stays in CWAL mode until replication is disabled.
+enabled set can bind new stores, protected from the bind on, and unbind
+them, and it stays in CWAL mode until replication is disabled. An unbound
+store's file gets the plain layout again once no handle holds it; until then
+main's `_zova_meta` key `cwal_pending_unbind` lists it, and a writer's next
+reconcile finishes it (docs/replication-format.md). An open fails with
+`BoundStoreInvalid` on a malformed value of that key. The key is part of
+format 16 and needs no migration.
 
 A new native database is format 16 and a one-member `cwal-2` set, unless its
 create options ask for plain WAL; a build without CWAL (Windows) and an
@@ -676,7 +681,9 @@ create table _zova_bound_stores (
   when a caller gives none.
 - `slot` is the store's member slot, unique across all kinds. Main is slot 0
   and has no row. A bind takes the lowest free slot, and a slot becomes free
-  only once an unbind has removed the store's row. The limit is
+  only once an unbind has removed the store's row. On a replication-enabled
+  set, a bind into the slot of a store unbound since the last cut returns
+  `Busy` until the next cut ends that store's stream. The limit is
   `SQLITE_MAX_ATTACHED = 30`, with which every Zova build compiles SQLite, since
   main is not attached. A bind when all 30 slots are taken fails with
   `BoundStoreLimit` (`ZOVA_BOUND_STORE_LIMIT`, `64`) and leaves the store file

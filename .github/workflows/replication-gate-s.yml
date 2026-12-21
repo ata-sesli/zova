@@ -346,8 +346,8 @@ jobs:
           path: gate-s-logs/
 
   # S1 in Debug, which has safety checks in more paths than ReleaseSafe: the
-  # same suites at -Dpowerloss-seeds=2, split in test-replication-crash's two
-  # halves so that each job fits its timeout.
+  # same suites at -Dpowerloss-seeds=2, with test-replication-crash's three
+  # parts spread over two halves so that each job fits its timeout.
   s1-debug:
     name: S1 sweeps (${{ matrix.os }}, Debug, half ${{ matrix.half }})
     needs: group
@@ -361,7 +361,7 @@ jobs:
         half: [1, 2]
         include:
           - { half: 1, steps: test-cwal test-cwal-membership test-replication-crash-1 }
-          - { half: 2, steps: test-replication-crash-2 test-replicated-prepare }
+          - { half: 2, steps: test-replication-crash-2 test-replication-crash-3 test-replicated-prepare }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
