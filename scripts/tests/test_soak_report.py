@@ -35,10 +35,10 @@ def write_run(root, samples, events=(), run=RUN):
         w.writerows(events)
 
 
-def run_report(root):
+def run_report(root, *args):
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = MODULE.main([str(root)])
+        code = MODULE.main([str(root), *args])
     return code, out.getvalue(), err.getvalue()
 
 
@@ -85,6 +85,7 @@ class AnalyseTests(unittest.TestCase):
     def test_writes_the_report_and_exits_zero_with_a_check_failure(self):
         self.assertEqual(self.code, 0, self.err)
         self.assertIn("1 check failures", self.out)
+        self.assertIn("0 WAL limit failures", self.out)
 
     def test_a_growing_level_has_its_slope_and_projected_growth(self):
         row = self.slopes[("wal_bytes", "a:main")]
@@ -130,6 +131,71 @@ class AnalyseTests(unittest.TestCase):
         self.assertIn(f"| a:main | {4096 + 100 * END} |", self.manifest)
         self.assertIn("| config | a |", self.manifest)
         self.assertIn("No pass rule for growth is applied here", self.manifest)
+
+
+MIB64 = 64 * 1024 * 1024
+
+
+def wal_run():
+    """Ten samples at 10 s: source:main is above 64 MiB from t = 30 s and peaks
+    at t = 70 s; sb0:main stays at exactly 64 MiB; history_bytes, which is
+    not a WAL, is far above it."""
+    rows = []
+    for i in range(10):
+        t = i * 10
+        main = MIB64 - 1000 + 500 * i if i < 7 else MIB64 + 100
+        if i == 7:
+            main = MIB64 + 5000
+        rows.append([t, "wal_bytes", "source:main", main])
+        rows.append([t, "wal_bytes", "sb0:main", MIB64])
+        rows.append([t, "history_bytes", "source", 10 * MIB64])
+    return rows
+
+
+class WalLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "run"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_wal_above_64_mib_fails_the_report_naming_subject_time_and_value(self):
+        write_run(self.root, wal_run())
+        code, out, err = run_report(self.root)
+        self.assertEqual(code, 1, err)
+        # source:main is MIB64 - 1000 + 500 * i: above the limit from i = 3.
+        self.assertIn(f"wal_bytes source:main above the WAL limit ({MIB64} bytes): 7 samples, "
+                      f"first at t_s=30 with {MIB64 + 500}, peak {MIB64 + 5000} at t_s=70", err)
+        self.assertNotIn("sb0:main", err)
+        self.assertIn("1 WAL limit failures", out)
+        # The report is still written, with the failure among the checks.
+        manifest = (self.root / "MANIFEST.md").read_text()
+        self.assertTrue((self.root / "slopes.csv").is_file())
+        self.assertIn(f"WAL limit: {MIB64} bytes (64 MiB). WAL limit failures: 1.", manifest)
+        self.assertIn(f"| source:main | 7 | 30 | {MIB64 + 500} | 70 | {MIB64 + 5000} |", manifest)
+
+    def test_a_wal_of_exactly_64_mib_and_other_metrics_above_it_pass(self):
+        write_run(self.root, [r for r in wal_run() if r[2] != "source:main"])
+        code, out, err = run_report(self.root)
+        self.assertEqual(code, 0, err)
+        self.assertIn("0 WAL limit failures", out)
+        self.assertIn(f"WAL limit: {MIB64} bytes (64 MiB). WAL limit failures: 0.",
+                      (self.root / "MANIFEST.md").read_text())
+
+    def test_the_limit_is_an_option(self):
+        write_run(self.root, wal_run())
+        code, _, err = run_report(self.root, "--wal-limit", str(MIB64 + 5000))
+        self.assertEqual(code, 0, err)
+        code, _, err = run_report(self.root, "--wal-limit", str(MIB64 - 1))
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"wal_bytes sb0:main above the WAL limit ({MIB64 - 1} bytes): 10 samples, first at t_s=0", err)
+
+    def test_a_limit_that_is_not_positive_is_refused(self):
+        write_run(self.root, wal_run())
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            MODULE.main([str(self.root), "--wal-limit", "0"])
+        self.assertEqual(e.exception.code, 2)
 
 
 class InputTests(unittest.TestCase):

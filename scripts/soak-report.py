@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Slopes and a MANIFEST.md for one Gate S S4 soak run (#370, plan 6.2).
 
-    scripts/soak-report.py RUN_DIR
+    scripts/soak-report.py [--wal-limit BYTES] RUN_DIR
 
 RUN_DIR is one soak run's output, as the S4 harness writes it:
 
@@ -22,12 +22,20 @@ The script writes RUN_DIR/slopes.csv and RUN_DIR/MANIFEST.md. Keep RUN_DIR
 apart from the job's log directory, whose MANIFEST.md gate-s-finish.sh
 writes.
 
+WAL limit: every wal_bytes sample of every `<node>:<member>` must be at
+most --wal-limit bytes, by default 64 MiB (67108864), a fixed bound the
+maintainer approved for S4 (#370, #590). A member with a sample above it is
+a WAL limit failure: the script names the member, its first sample above
+the limit (time and value), its peak and how many samples were above, on
+standard error and in the MANIFEST's checks, and exits 1.
+
 Bounded growth is #301's rule: each metric levels off, and its least-squares
 slope over the run's last third is within noise. Neither #301 nor the plan
-says how much noise, so this script decides nothing about growth: per
-metric and subject it records the slope over the final third, the growth
-that slope projects over the final third, the residual standard deviation
-and the level, for the maintainer to read. Metrics are read three ways:
+says how much noise, so apart from the WAL limit this script decides nothing
+about growth: per metric and subject it records the slope over the final
+third, the growth that slope projects over the final third, the residual
+standard deviation and the level, for the maintainer to read. Metrics are
+read three ways:
 
     level    every metric not named below (bytes, descriptors, backlogs):
              fitted on its values.
@@ -41,9 +49,10 @@ The T8 bound, peak WAL at most 1.25 times plain WAL's, is #301's criterion,
 not part of S4's, and S4 runs no plain-WAL baseline. The report gives the
 peak WAL of each member and says the ratio is not evaluated.
 
-The exit status is 0 when the report was written, also when the run has a
-check_fail event (the harness fails its job for those), and 2 when the input
-is missing or malformed.
+The exit status is 0 when the report was written and no WAL was above the
+limit, also when the run has a check_fail event (the harness fails its job
+for those); 1 when the report was written and a WAL was above the limit;
+and 2 when the input is missing or malformed.
 """
 import argparse
 import csv
@@ -58,6 +67,9 @@ EVENTS_HEADER = ["t_s", "event", "subject", "detail"]
 RUN_FIELDS = ["config", "interval_s", "started_unix", "minutes", "seed", "commit", "arch", "os", "fs", "stores", "writers"]
 RATE_METRICS = {"producer_cpu_s"}
 COUNTER_METRICS = {"checkpoint_completed"}
+WAL_METRIC = "wal_bytes"
+# The default WAL limit: 64 MiB, approved for S4 (#370, #590).
+DEFAULT_WAL_LIMIT = 64 * 1024 * 1024
 # A fit needs at least this many points in the final third.
 MIN_FIT_POINTS = 3
 SLOPES_HEADER = [
@@ -213,6 +225,28 @@ def analyse(series, end):
     return rows
 
 
+def wal_limit_failures(series, limit):
+    """One dict per wal_bytes series with a sample above limit: subject,
+    count, (first t_s, value) and (peak t_s, value), ordered by the first
+    such sample's time."""
+    out = []
+    for (metric, subject), points in series.items():
+        if metric != WAL_METRIC:
+            continue
+        above = [p for p in points if p[1] > limit]
+        if above:
+            out.append({"subject": subject, "count": len(above), "first": above[0],
+                        "peak": max(above, key=lambda p: p[1])})
+    out.sort(key=lambda f: (f["first"][0], f["subject"]))
+    return out
+
+
+def wal_failure_text(f, limit):
+    return (f"{WAL_METRIC} {f['subject']} above the WAL limit ({limit} bytes): {f['count']} samples, "
+            f"first at t_s={fmt(f['first'][0])} with {fmt(f['first'][1])}, "
+            f"peak {fmt(f['peak'][1])} at t_s={fmt(f['peak'][0])}")
+
+
 def fmt(value):
     if value is None:
         return ""
@@ -238,7 +272,7 @@ def md_table(header, rows):
     return out
 
 
-def manifest(run, rows, events, end):
+def manifest(run, rows, events, end, wal_limit, wal_failures):
     start = end * 2 / 3
     lines = [f"# S4 soak report: configuration {run['config']}", ""]
     lines += md_table(["Field", "Value"], [[k, fmt(run[k])] for k in RUN_FIELDS])
@@ -249,6 +283,7 @@ def manifest(run, rows, events, end):
         "",
         "No pass rule for growth is applied here: #301 asks for a slope within",
         "noise and names no threshold. The maintainer reads the slopes below.",
+        "The one fixed bound is the WAL limit, under Checks.",
         "",
     ]
 
@@ -259,6 +294,15 @@ def manifest(run, rows, events, end):
     if fails:
         lines += ["", "**Check failures:**", ""]
         lines += md_table(["t_s", "subject", "detail"], [[fmt(t), s, d] for t, _, s, d in fails])
+    lines += ["", f"WAL limit: {wal_limit} bytes ({fmt(wal_limit / (1024 * 1024))} MiB). "
+              f"WAL limit failures: {len(wal_failures)}."]
+    if wal_failures:
+        lines += ["", f"**Members whose {WAL_METRIC} went above the WAL limit:**", ""]
+        lines += md_table(
+            ["Member", "Samples above", "First t_s", "First value", "Peak t_s", "Peak value"],
+            [[f["subject"], str(f["count"]), fmt(f["first"][0]), fmt(f["first"][1]),
+              fmt(f["peak"][0]), fmt(f["peak"][1])] for f in wal_failures],
+        )
     lines.append("")
 
     lines += ["## Events", ""]
@@ -311,9 +355,21 @@ def manifest(run, rows, events, end):
     return "\n".join(lines)
 
 
+def positive_int(text):
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"{text} is not positive")
+    return value
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run_dir", type=Path)
+    ap.add_argument("--wal-limit", type=positive_int, default=DEFAULT_WAL_LIMIT, metavar="BYTES",
+                    help=f"the most bytes any wal_bytes sample may have (default {DEFAULT_WAL_LIMIT}, 64 MiB)")
     a = ap.parse_args(argv)
     try:
         run, series, events = load(a.run_dir)
@@ -323,11 +379,14 @@ def main(argv=None):
     end = max(points[-1][0] for points in series.values())
     rows = analyse(series, end)
     write_slopes(a.run_dir / "slopes.csv", rows)
-    (a.run_dir / "MANIFEST.md").write_text(manifest(run, rows, events, end))
+    wal_failures = wal_limit_failures(series, a.wal_limit)
+    (a.run_dir / "MANIFEST.md").write_text(manifest(run, rows, events, end, a.wal_limit, wal_failures))
     fails = sum(1 for e in events if e[1] == "check_fail")
-    print(f"soak-report: {len(rows)} series, {len(events)} events, {fails} check failures; "
-          f"wrote {a.run_dir / 'slopes.csv'} and {a.run_dir / 'MANIFEST.md'}")
-    return 0
+    print(f"soak-report: {len(rows)} series, {len(events)} events, {fails} check failures, "
+          f"{len(wal_failures)} WAL limit failures; wrote {a.run_dir / 'slopes.csv'} and {a.run_dir / 'MANIFEST.md'}")
+    for f in wal_failures:
+        print(f"soak-report: {wal_failure_text(f, a.wal_limit)}", file=sys.stderr)
+    return 1 if wal_failures else 0
 
 
 if __name__ == "__main__":

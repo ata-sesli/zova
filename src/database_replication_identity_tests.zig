@@ -110,3 +110,34 @@ test "a store file opened alone never carries a history id" {
     try raw.exec("insert into _zova_meta (key, value) values ('history_id', '00112233445566778899aabbccddeeff')");
     try std.testing.expectError(error.NotZovaDatabase, validation.validateVectorStoreDatabaseExpected(&raw, format_version));
 }
+
+test "a pending unbind's key must be well formed; one naming a missing file is dropped by a writer's open" {
+    if (!cwal_available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "repl.zova");
+    {
+        var db = try Database.create(path);
+        db.deinit();
+    }
+    for ([_][:0]const u8{ "", "2", "2 ", "0 /x.zova", "99 /x.zova", "n:00 2 /x.zova", "n:00112233445566778899aabbccddeefg 2 /x.zova" }) |bad| {
+        var sql: [256]u8 = undefined;
+        try execRaw(path, try std.fmt.bufPrintSentinel(&sql, "insert or replace into _zova_meta (key, value) values ('cwal_pending_unbind', '{s}'); pragma wal_checkpoint(truncate)", .{bad}, 0));
+        try std.testing.expectError(error.BoundStoreInvalid, Database.open(path));
+        try std.testing.expectError(error.BoundStoreInvalid, Database.openWithOptions(path, .{ .read_only = true }));
+    }
+    // Without node state an untagged key is this node's: the file is gone,
+    // so the open only deletes the key.
+    try execRaw(path, "update _zova_meta set value = '2 /nonexistent/x.zova' where key = 'cwal_pending_unbind'; pragma wal_checkpoint(truncate)");
+    {
+        var reader = try Database.openWithOptions(path, .{ .read_only = true });
+        reader.deinit();
+    }
+    var db = try Database.open(path);
+    defer db.deinit();
+    var stmt = try db.sqlite_db.prepare("select count(*) from main._zova_meta where key = 'cwal_pending_unbind'");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+}

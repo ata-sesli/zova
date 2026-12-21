@@ -58,6 +58,10 @@ test "replication_bind_tests suite" {
     _ = @import("replication_bind_tests.zig");
 }
 
+test "replication_unbind_tests suite" {
+    _ = @import("replication_unbind_tests.zig");
+}
+
 test "replication_export_prepared_tests suite" {
     _ = @import("replication_export_prepared_tests.zig");
 }
@@ -80,4 +84,8 @@ test "database_replication_protection_tests suite" {
 
 test "replication_node_state_tests suite" {
     _ = @import("replication_node_state_tests.zig");
+}
+
+test "replication_wal_growth_tests suite" {
+    _ = @import("replication_wal_growth_tests.zig");
 }
