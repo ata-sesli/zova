@@ -1962,6 +1962,13 @@ fn createCwalSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
     try db.commit();
 }
 
+/// Until file times move on: a clean close's stamp cannot see a same-size
+/// write in its own clock tick, 15.6 ms on Windows (`FileStamp` in
+/// src/cwal/cwal.zig), and the next open then skips the markers.
+fn waitFileTick() !void {
+    try std.Io.sleep(defaultIo(), .fromMilliseconds(50), .awake);
+}
+
 /// The `commit_protocol` object of a check or doctor JSON report on a CWAL
 /// set whose two members both carry the last cross-file commit's marker.
 fn expectCwalReport(root: std.json.ObjectMap, writer_present: bool) !void {
@@ -2379,6 +2386,7 @@ test "cli doctor reports a CWAL set with a checkpointed torn commit and leaves i
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "torn-vectors.zova");
     try createCwalSet(main_path, store_path);
+    try waitFileTick();
 
     // The store forgets the last cross-file commit that main records, as a
     // checkpoint outside the protocol would leave it: CWAL's open recovery
@@ -2411,6 +2419,7 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "refused-salvaged.zova");
     try createCwalSet(main_path, store_path);
+    try waitFileTick();
 
     // A checkpointed torn commit, as in the doctor test: the open refuses.
     {
