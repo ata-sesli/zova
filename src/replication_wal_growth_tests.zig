@@ -18,6 +18,7 @@
 const std = @import("std");
 const testing = std.testing;
 const zova = @import("zova.zig");
+const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const os = @import("cwal/cwal.zig").os;
 const replication = @import("replication.zig");
@@ -157,6 +158,8 @@ const ReaderThread = struct {
     hold_ms: u64,
     stop: std.atomic.Value(bool) = .init(false),
     reads: usize = 0,
+    /// The longest transaction, in ms.
+    longest: u64 = 0,
     result: ?anyerror = null,
     thread: std.Thread = undefined,
 
@@ -171,6 +174,7 @@ const ReaderThread = struct {
         var db = try Database.openWithOptions(self.path, .{ .read_only = true, .busy_timeout_ms = 5000 });
         defer db.deinit();
         while (!self.stop.load(.seq_cst)) {
+            const start = monotonicMs();
             try db.begin();
             var stmt = try db.sqlite_db.prepare("select count(*) from t");
             _ = stmt.step() catch |err| {
@@ -182,6 +186,7 @@ const ReaderThread = struct {
             if (self.hold_ms != 0) os.sleepUs(self.hold_ms * std.time.us_per_ms);
             try db.commit();
             self.reads += 1;
+            self.longest = @max(self.longest, monotonicMs() - start);
         }
     }
 };
@@ -203,7 +208,11 @@ fn expectBoundedUnderReader(what: []const u8, hold_ms: u64) !void {
     r.thread.join();
     if (r.result) |err| return err;
     try testing.expect(r.reads > 0);
-    try expectBounded(what, try peak);
+    expectBounded(what, try peak) catch |err| {
+        const st = db.cwal_conn.?.stats;
+        std.debug.print("#590 {s}: {d} reads, longest {d} ms; {d} TRUNCATEs, {d} refused, {d} ms in checkpoints\n", .{ what, r.reads, r.longest, st.auto_truncates, st.auto_truncate_busy, st.auto_checkpoint_ns / std.time.ns_per_ms });
+        return err;
+    };
 }
 
 test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
@@ -216,6 +225,15 @@ test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
 test "#590: a CWAL set's WAL stays bounded under a continuous reader with 30 ms transactions" {
     if (!cwal_set.available) return error.SkipZigTest;
     try expectBoundedUnderReader("continuous 30 ms reader", 30);
+}
+
+// Each checkpoint's own sync outlasts the longest wait for readers
+// (`auto_truncate_max_wait_ms`), as on a slow drive.
+test "#590: a CWAL set's WAL stays bounded under a continuous reader when a sync takes 300 ms" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.test_delay.db_sync_delay_us = 300_000;
+    defer cwal.test_delay.db_sync_delay_us = 0;
+    try expectBoundedUnderReader("continuous 30 ms reader, 300 ms syncs", 30);
 }
 
 // Nothing can restart the WAL while this read is open. The writer may wait
