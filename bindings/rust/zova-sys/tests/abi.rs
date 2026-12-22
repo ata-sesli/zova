@@ -143,12 +143,12 @@ fn abi_version_and_status_names_are_available() {
     unsafe {
         assert_eq!(zova_sys::zova_abi_version_major(), 1);
         assert_eq!(zova_sys::zova_abi_version_minor(), 6);
-        assert_eq!(zova_sys::zova_abi_version_patch(), 0);
+        assert_eq!(zova_sys::zova_abi_version_patch(), 1);
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_abi_version_string())
                 .to_str()
                 .unwrap(),
-            "1.6.0"
+            "1.6.1"
         );
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_status_name(zova_sys::ZOVA_OK))
