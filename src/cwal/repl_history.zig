@@ -28,11 +28,11 @@
 //! retention step or cache load.
 
 const std = @import("std");
-const sys = @import("cwal_sys");
 const format = @import("../replication_format.zig");
 const repl_source = @import("repl_source.zig");
 const repl_state = @import("repl_state.zig");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 
 const Source = repl_source.Source;
 const Error = repl_source.Error;
@@ -83,7 +83,7 @@ pub const Cache = struct {
     end: u64 = 0,
 
     pub fn close(cache: *Cache) void {
-        if (cache.fd >= 0) _ = sys.close(cache.fd);
+        if (cache.fd >= 0) os.close(cache.fd);
         cache.* = .{};
     }
 };
@@ -579,9 +579,8 @@ fn loadCache(src: *Source) Error!void {
         const first_k = holder orelse return error.ReplicationStateCorrupt;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try segmentPath(src, first_k, &buf);
-        const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.ReplicationStateCorrupt;
-        errdefer _ = sys.close(fd);
+        const fd = os.open(path, .{ .access = .read_write }) catch return error.ReplicationStateCorrupt;
+        errdefer os.close(fd);
         const last = try readEntries(src, fd, first_k, k, &next.prev);
         next.fd = fd;
         next.first_k = first_k;
@@ -640,9 +639,8 @@ fn lastCut(src: *Source, prev: *[max_members]?Prev) Error!void {
     const first_k = holder orelse return error.ReplicationStateCorrupt;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
-    const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.ReplicationStateCorrupt;
-    defer _ = sys.close(fd);
+    const fd = os.open(path, .{}) catch return error.ReplicationStateCorrupt;
+    defer os.close(fd);
     _ = try readEntries(src, fd, first_k, k, prev);
 }
 
@@ -652,12 +650,12 @@ fn openSegment(src: *Source, first_k: u64) Error!void {
     const cache = &src.history;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
-    const fd = try repl_source.cellCreate("segment", path, sys.O_TRUNC);
-    errdefer _ = sys.close(fd);
+    const fd = try repl_source.cellCreate("segment", path);
+    errdefer os.close(fd);
     var h: [format.segment_header_len]u8 = undefined;
     (format.SegmentHeader{ .role = .source, .history_id = src.state.history_id, .first_k = first_k }).encode(&h);
     try repl_source.cellWrite("segment", fd, &h, 0);
-    if (cache.fd >= 0) _ = sys.close(cache.fd);
+    if (cache.fd >= 0) os.close(cache.fd);
     cache.fd = fd;
     cache.first_k = first_k;
     cache.end = format.segment_header_len;
@@ -683,7 +681,7 @@ fn registerStandby(state: *repl_state.State, name: []const u8, k: u64) void {
     const sb = state.findStandby(name) orelse for (&state.standbys) |*free| {
         if (!free.used()) break free;
     } else unreachable;
-    sb.* = .{ .name_len = @intCast(name.len), .registered_k = k, .time = repl_source.unixSeconds() };
+    sb.* = .{ .name_len = @intCast(name.len), .registered_k = k, .time = os.unixSeconds() };
     @memcpy(sb.name[0..name.len], name);
 }
 
@@ -716,11 +714,9 @@ fn planRetention(src: *Source) Error!void {
         if (first_k < state.first_k or first_k > state.durable_k) continue;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try segmentPath(src, first_k, &buf);
-        const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
-        defer _ = sys.close(fd);
-        const end = sys.lseek(fd, 0, sys.SEEK_END);
-        if (end < 0) return error.Io;
+        const fd = os.open(path, .{}) catch return error.Io;
+        defer os.close(fd);
+        const end = os.fileSize(fd) orelse return error.Io;
         firsts.append(a, first_k) catch return error.Io;
         sizes.append(a, @intCast(end)) catch return error.Io;
     }
@@ -815,7 +811,7 @@ pub fn acknowledge(src: *Source, name: []const u8, received: Position, applied: 
     if (applied.k > received.k or received.k > src.state.durable_k) return error.InvalidArgument;
     try checkRegistration(&src.state, name);
     const before = src.state;
-    const now = repl_source.unixSeconds();
+    const now = os.unixSeconds();
     if (src.state.findStandby(name)) |sb| {
         if (sb.expired_k != 0) return error.ReplicationHistoryUnavailable;
         sb.received_k = @max(sb.received_k, received.k);
@@ -872,9 +868,8 @@ pub fn readEnvelope(src: *Source, allocator: std.mem.Allocator, history_id: [16]
     const first_k = holder orelse return error.ReplicationStateCorrupt;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
-    const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.ReplicationStateCorrupt;
-    defer _ = sys.close(fd);
+    const fd = os.open(path, .{}) catch return error.ReplicationStateCorrupt;
+    defer os.close(fd);
     try checkHeader(src, fd, first_k);
     const at = try seek(src, fd, first_k, k);
     const bytes = allocator.alloc(u8, std.math.cast(usize, at.len) orelse return error.Io) catch return error.Io;

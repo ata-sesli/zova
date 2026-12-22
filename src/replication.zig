@@ -133,7 +133,7 @@ pub const Producer = struct {
                 continue;
             }
             if (last_cut) |at| {
-                const since = monotonicNs() -| at;
+                const since = cwal_set.monotonicNs() -| at;
                 if (since < interval_ns) {
                     self.sleep(interval_ns - since);
                     continue;
@@ -146,7 +146,7 @@ pub const Producer = struct {
                 },
                 else => return err,
             };
-            last_cut = monotonicNs();
+            last_cut = cwal_set.monotonicNs();
         }
     }
 
@@ -168,12 +168,6 @@ pub const Producer = struct {
     /// Sleep `ns`, or until `stop`.
     fn sleep(self: *Producer, ns: u64) void {
         cwal_set.waitWord(&self.stopping, 0, ns);
-    }
-
-    fn monotonicNs() u64 {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 };
 

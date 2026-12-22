@@ -29,15 +29,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sys = @import("cwal_sys");
 const c = @import("sqlite_c");
 const cwal = @import("cwal/cwal.zig");
+const os = cwal.os;
 const format = @import("replication_format.zig");
 const sidecar_module = @import("replication_sidecar.zig");
 
 const Conn = cwal.Conn;
 const Record = sidecar_module.Record;
-const libc = sidecar_module.libc;
 
 extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, out: ?*anyopaque, out_len: c_int) c_int;
 
@@ -58,7 +57,7 @@ pub var test_during_copy: if (builtin.is_test) ?*const fn () anyerror!void else 
 pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) Error!Position {
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dest_dir}, 0) catch return error.Io;
-    if (sidecar_module.cellMkdir("export", dir) != 0) return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
+    sidecar_module.cellMkdir("export", dir) catch |err| return if (err == error.Exists) error.DestinationExists else error.Io;
     var copier: Copier = .{ .dir = dir };
     errdefer copier.removeFiles();
     // `copy` runs only after the cut, and its registration, is stored.
@@ -129,7 +128,7 @@ const Copier = struct {
             const fd = try self.create(name);
             self.files[self.count] = .{ .slot = member.slot, .page_size = member.page_size, .db_pages = member.db_pages };
             self.count += 1;
-            defer _ = sys.close(fd);
+            defer os.close(fd);
             const page = buffer[0..member.page_size];
             var pgno: u32 = 1;
             while (pgno <= member.db_pages) : (pgno += 1) {
@@ -154,7 +153,7 @@ const Copier = struct {
         format.encodeBootstrapPrepared(history_id, k, records, bytes);
         const fd = try self.create(sidecar_module.bootstrap_prepared_name);
         self.prepared_written = true;
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         try sidecar_module.cellWrite("export", fd, bytes, 0);
         sidecar_module.crashPoint("export-prepared");
         try sidecar_module.cellSync("export", fd, .full);
@@ -169,7 +168,7 @@ const Copier = struct {
     fn writeFile(self: *Copier, name: []const u8, bytes: []const u8) Error!void {
         const fd = try self.create(name);
         self.position_written = true;
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         try sidecar_module.cellWrite("export", fd, bytes, 0);
         try sidecar_module.cellSync("export", fd, .full);
     }
@@ -180,19 +179,19 @@ const Copier = struct {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (self.position_written) {
             if (std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{self.dir}, 0)) |path| {
-                _ = sys.unlink(path.ptr);
+                os.unlink(path) catch {};
             } else |_| {}
         }
         if (self.prepared_written) {
             if (std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{self.dir}, 0)) |path| {
-                _ = sys.unlink(path.ptr);
+                os.unlink(path) catch {};
             } else |_| {}
         }
         for (self.files[0..self.count]) |file| {
             if (std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ self.dir, file.slot }, 0)) |path| {
-                _ = sys.unlink(path.ptr);
+                os.unlink(path) catch {};
             } else |_| {}
         }
-        _ = sys.rmdir(self.dir.ptr);
+        os.rmdir(self.dir) catch {};
     }
 };

@@ -49,9 +49,8 @@
 //! the record (`readRecord`) take no lock.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const sys = @import("cwal_sys");
 const cwal = @import("cwal/cwal.zig");
+const os = cwal.os;
 const format = @import("replication_format.zig");
 const defaultIo = @import("database/paths.zig").defaultIo;
 
@@ -462,13 +461,13 @@ pub fn writePrepared(dir: [:0]const u8, history_id: HistoryId, k: u64, records: 
     if (records.len == 0) return;
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const prepared_dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}/" ++ prepared_name, .{dir}, 0) catch return error.Io;
-    if (cellMkdir("prepared", prepared_dir) != 0 and std.c._errno().* != sys.EEXIST) return error.Io;
+    cellMkdir("prepared", prepared_dir) catch |err| if (err != error.Exists) return error.Io;
     for (records) |record| {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try preparedPath(&buffer, dir, &record.xid);
-        if (sys.access(path.ptr, sys.F_OK) == 0) try cellUnlink("prepared", path);
+        if (os.exists(path)) try cellUnlink("prepared", path);
         const fd = try cellCreate("prepared", path);
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         var header: [format.bootstrap_prepared_header_len]u8 = undefined;
         format.encodePreparedRecordHeader(history_id, k, record.bytes, &header);
         try cellWrite("prepared", fd, &header, 0);
@@ -489,14 +488,14 @@ pub fn writePrepared(dir: [:0]const u8, history_id: HistoryId, k: u64, records: 
 pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []const u8) Error!void {
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = cwal.Conn.sidecarDir(&dir_buffer, main_path) catch return error.Io;
-    if (cellMkdir("prep", dir) != 0 and std.c._errno().* != sys.EEXIST) return error.Io;
+    cellMkdir("prep", dir) catch |err| if (err != error.Exists) return error.Io;
     if (cwal.hooks and cwal.fault.mutated("remint-tmp-in-place")) return writePrepareFileInPlace(main_path, dir, xid, bytes);
     var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp = cwal.Conn.sidecarPath(&tmp_buffer, main_path, xid, true) catch return error.Io;
-    if (sys.access(tmp.ptr, sys.F_OK) == 0) try cellUnlink("prep", tmp);
+    if (os.exists(tmp)) try cellUnlink("prep", tmp);
     {
         const fd = try cellCreate("prep", tmp);
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         try cellWrite("prep", fd, bytes, 0);
         // Test mutation: the file is published unsynced.
         if (!(cwal.hooks and cwal.fault.mutated("promote-prep-unsynced"))) try cellSync("prep", fd, .full);
@@ -504,7 +503,7 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
     crashPoint("promote-prep-written");
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
-    if ((if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else sys.rename(tmp.ptr, path.ptr)) != 0) return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else os.rename(tmp, path)) catch return error.Io;
     crashPoint("promote-prep-renamed");
     try cellSyncDir("prep", dir);
     // `<main>-prep` itself may be new, also when an attempt that failed
@@ -516,9 +515,9 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
 fn writePrepareFileInPlace(main_path: []const u8, dir: [:0]const u8, xid: *const format.Xid, bytes: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
-    if (sys.access(path.ptr, sys.F_OK) == 0) try cellUnlink("prep", path);
+    if (os.exists(path)) try cellUnlink("prep", path);
     const fd = try cellCreate("prep", path);
-    defer _ = sys.close(fd);
+    defer os.close(fd);
     try cellWrite("prep", fd, bytes, 0);
     try cellSyncDir("prep", dir);
 }
@@ -556,16 +555,15 @@ pub fn dirPath(buffer: []u8, main_path: []const u8) Error![:0]u8 {
 pub fn exists(main_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = dirPath(&buffer, main_path) catch return false;
-    return sys.access(dir.ptr, sys.F_OK) == 0;
+    return os.exists(dir);
 }
 
 /// Read the current apply record without taking the standby's lock.
 pub fn readRecord(main_path: []const u8) Error!Record {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ dir_suffix ++ "/" ++ record_name, .{main_path}, 0) catch return error.Io;
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.ReplicationNeedsBootstrap;
-    defer _ = sys.close(fd);
+    const fd = os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
+    defer os.close(fd);
     var bytes: [record_file_len]u8 = undefined;
     try readExact(fd, &bytes, 0);
     return (try decodeRecordFile(&bytes)).decoded.record;
@@ -603,10 +601,9 @@ pub fn readPositions(allocator: std.mem.Allocator, main_path: []const u8) Error!
     scan: for (names.items) |first_k| {
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{d:0>20}" ++ segment_extension, .{ envelopes, first_k }, 0) catch return error.Io;
-        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
         // Deleted under the scan: the record covers it now.
-        if (fd < 0) continue;
-        defer _ = sys.close(fd);
+        const fd = os.open(path, .{}) catch continue;
+        defer os.close(fd);
         const size = fileSize(fd) orelse break;
         const bytes = allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
         defer allocator.free(bytes);
@@ -692,9 +689,7 @@ pub const Sidecar = struct {
     pub fn createDir(main_path: []const u8) Error!void {
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = try dirPath(&dir_buffer, main_path);
-        if (cellMkdir("record", dir) != 0) {
-            return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else error.Io;
-        }
+        cellMkdir("record", dir) catch |err| return if (err == error.Exists) error.DestinationExists else error.Io;
     }
 
     /// The second half of `create`: `envelopes/` and the apply record, then
@@ -704,11 +699,11 @@ pub const Sidecar = struct {
         const dir = try dirPath(&dir_buffer, main_path);
         var envelopes_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const envelopes_dir = std.fmt.bufPrintSentinel(&envelopes_buffer, "{s}/" ++ envelopes_name, .{dir}, 0) catch return error.Io;
-        if (cellMkdir("record", envelopes_dir) != 0) return error.Io;
+        cellMkdir("record", envelopes_dir) catch return error.Io;
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
         const fd = try cellCreate("record", path);
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         var bytes: [record_file_len]u8 = @splat(0);
         encodeRecordSlot(initial, 1, bytes[0..record_slot_len]);
         try cellWrite("record", fd, &bytes, 0);
@@ -730,15 +725,9 @@ pub const Sidecar = struct {
         errdefer allocator.free(dir);
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.ReplicationNeedsBootstrap;
-        errdefer _ = sys.close(fd);
-        while (sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB) != 0) {
-            const errno = std.c._errno().*;
-            if (errno == sys.EINTR) continue;
-            if (errno == sys.EWOULDBLOCK) return error.Busy;
-            return error.Io;
-        }
+        const fd = os.open(path, .{ .access = .read_write }) catch return error.ReplicationNeedsBootstrap;
+        errdefer os.close(fd);
+        os.lockFile(fd, .exclusive, .no_wait) catch |err| return if (err == error.Busy) error.Busy else error.Io;
         var bytes: [record_file_len]u8 = undefined;
         try readExact(fd, &bytes, 0);
         const found = try decodeRecordFile(&bytes);
@@ -782,8 +771,8 @@ pub const Sidecar = struct {
     }
 
     pub fn close(self: *Sidecar) void {
-        if (self.tail_fd >= 0) _ = sys.close(self.tail_fd);
-        _ = sys.close(self.record_fd);
+        if (self.tail_fd >= 0) os.close(self.tail_fd);
+        os.close(self.record_fd);
         self.segments.deinit(self.allocator);
         self.allocator.free(self.dir);
         self.* = undefined;
@@ -812,7 +801,7 @@ pub const Sidecar = struct {
         };
         if (needs_segment) try self.startSegment(view.k);
         const tail = &self.segments.items[self.segments.items.len - 1];
-        if (self.tail_fd < 0) self.tail_fd = try self.openSegment(tail.first_k, sys.O_RDWR);
+        if (self.tail_fd < 0) self.tail_fd = try self.openSegment(tail.first_k, .{ .access = .read_write });
         try cellWrite("store", self.tail_fd, bytes, tail.len);
         try self.reached(.envelope_written);
         // Test mutation: an envelope is received unsynced (#369 A2).
@@ -855,7 +844,7 @@ pub const Sidecar = struct {
     fn deletePrepared(self: *Sidecar, xid: *const format.Xid) Error!void {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try preparedPath(&buffer, self.dir, xid);
-        if (sys.access(path.ptr, sys.F_OK) != 0) return;
+        if (!os.exists(path)) return;
         try cellUnlink("prepared", path);
         crashPoint("sidecar-prepared_deleted");
     }
@@ -876,9 +865,8 @@ pub const Sidecar = struct {
     /// one is `ReplicationNeedsBootstrap`.
     pub fn readPrepared(self: *const Sidecar, xid: *const format.Xid) Error![]u8 {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const fd = libc.open((try preparedPath(&buffer, self.dir, xid)).ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return if (std.c._errno().* == sys.ENOENT) error.ReplicationNeedsBootstrap else error.Io;
-        defer _ = sys.close(fd);
+        const fd = os.open(try preparedPath(&buffer, self.dir, xid), .{}) catch |err| return if (err == error.NotFound) error.ReplicationNeedsBootstrap else error.Io;
+        defer os.close(fd);
         const size = fileSize(fd) orelse return error.Io;
         const bytes = self.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
         errdefer self.allocator.free(bytes);
@@ -894,7 +882,7 @@ pub const Sidecar = struct {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ prepared_name, .{self.dir}, 0) catch return error.Io;
         // Created with the first record.
-        if (sys.access(path.ptr, sys.F_OK) != 0 or cwal.fault.mutated("prep-sweep-skipped")) return;
+        if (!os.exists(path) or cwal.fault.mutated("prep-sweep-skipped")) return;
         var stale: std.ArrayList(format.Xid) = .empty;
         defer stale.deinit(self.allocator);
         {
@@ -978,18 +966,16 @@ pub const Sidecar = struct {
         return std.fmt.bufPrintSentinel(buffer, "{s}/" ++ envelopes_name, .{self.dir}, 0) catch error.Io;
     }
 
-    fn openSegment(self: *const Sidecar, first_k: u64, flags: c_int) Error!c_int {
+    fn openSegment(self: *const Sidecar, first_k: u64, flags: os.OpenFlags) Error!c_int {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const fd = libc.open((try self.segmentPath(&buffer, first_k)).ptr, flags | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
-        return fd;
+        return os.open(try self.segmentPath(&buffer, first_k), flags) catch error.Io;
     }
 
     /// Create segment `first_k` with its header, synced with its directory
     /// before anything is appended.
     fn startSegment(self: *Sidecar, first_k: u64) Error!void {
         self.segments.ensureUnusedCapacity(self.allocator, 1) catch return error.NoMemory;
-        if (self.tail_fd >= 0) _ = sys.close(self.tail_fd);
+        if (self.tail_fd >= 0) os.close(self.tail_fd);
         self.tail_fd = -1;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try self.segmentPath(&buffer, first_k);
@@ -1026,8 +1012,8 @@ pub const Sidecar = struct {
     }
 
     fn readSegment(self: *const Sidecar, segment: Segment) Error![]u8 {
-        const fd = try self.openSegment(segment.first_k, sys.O_RDONLY);
-        defer _ = sys.close(fd);
+        const fd = try self.openSegment(segment.first_k, .{});
+        defer os.close(fd);
         const len = std.math.cast(usize, segment.len) orelse return error.NoMemory;
         const bytes = self.allocator.alloc(u8, len) catch return error.NoMemory;
         errdefer self.allocator.free(bytes);
@@ -1044,8 +1030,8 @@ pub const Sidecar = struct {
 
         for (names.items, 0..) |first_k, index| {
             const last = index == names.items.len - 1;
-            const fd = try self.openSegment(first_k, sys.O_RDWR);
-            defer _ = sys.close(fd);
+            const fd = try self.openSegment(first_k, .{ .access = .read_write });
+            defer os.close(fd);
             const size = fileSize(fd) orelse return error.Io;
             const bytes = self.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
             defer self.allocator.free(bytes);
@@ -1149,9 +1135,13 @@ pub const Sidecar = struct {
 /// files (`member`), the promotion's fence (`fence`), and the promotion's
 /// rename of the sidecar directory and its directory syncs (`promote`).
 pub fn cellCreate(comptime cell: []const u8, path: [:0]const u8) Error!c_int {
+    return cellCreateNew(cell, path) catch error.Io;
+}
+
+/// As `cellCreate`; `Exists` when there is a file already.
+pub fn cellCreateNew(comptime cell: []const u8, path: [:0]const u8) os.Error!c_int {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).creating()) return error.Io;
-    const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-    if (fd < 0) return error.Io;
+    const fd = try os.open(path, .{ .access = .read_write, .create = true, .exclusive = true });
     if (cwal.hooks) cwal.raw_file.Cell(cell).created(fd);
     return fd;
 }
@@ -1167,53 +1157,37 @@ pub fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset
 
 pub fn cellSync(comptime cell: []const u8, fd: c_int, kind: SyncKind) Error!void {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).syncing(fd)) return error.Io;
-    if (syncDurably(fd, kind) != 0) return error.Io;
+    os.sync(fd, kind) catch return error.Io;
     if (cwal.hooks) cwal.raw_file.Cell(cell).synced(fd);
 }
 
 fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) Error!void {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).truncating(fd, size)) return error.Io;
-    if (sys.ftruncate(fd, @intCast(size)) != 0) return error.Io;
+    os.truncate(fd, size) catch return error.Io;
 }
 
 pub fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) Error!void {
-    if ((if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else sys.unlink(path.ptr)) != 0) return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else os.unlink(path)) catch return error.Io;
 }
 
 /// `rename(2)` within one directory.
 pub fn cellRename(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) Error!void {
-    if ((if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else sys.rename(from.ptr, to.ptr)) != 0) return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else os.rename(from, to)) catch return error.Io;
 }
 
-/// `mkdir(2)`; nonzero with errno set when it fails.
-pub fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) c_int {
-    return if (cwal.hooks) cwal.raw_file.Cell(cell).mkdir(path) else std.c.mkdir(path.ptr, 0o755);
+pub fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) os.Error!void {
+    return if (cwal.hooks) cwal.raw_file.Cell(cell).mkdir(path) else os.mkdir(path);
 }
 
 pub fn cellSyncDir(comptime cell: []const u8, path: [:0]const u8) Error!void {
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
+    const fd = os.openDir(path) catch return error.Io;
+    defer os.close(fd);
     if (cwal.hooks and !cwal.raw_file.Cell(cell).dirSyncing()) return error.Io;
-    if (syncDurably(fd, .full) != 0) return error.Io;
+    os.sync(fd, .full) catch return error.Io;
     if (cwal.hooks) cwal.raw_file.Cell(cell).dirSynced(path);
 }
 
-/// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does, with
-/// fsync as the fallback for a filesystem without it (as `cwal.zig`).
-const full_fsync = builtin.os.tag.isDarwin();
-
-pub const SyncKind = enum { data, full };
-
-pub fn syncDurably(fd: c_int, kind: SyncKind) c_int {
-    if (full_fsync) {
-        if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
-        return sys.fsync(fd);
-    } else return switch (kind) {
-        .data => std.c.fdatasync(fd),
-        .full => sys.fsync(fd),
-    };
-}
+pub const SyncKind = os.SyncKind;
 
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
@@ -1225,19 +1199,14 @@ pub fn parentOf(path: [:0]u8) [:0]const u8 {
 }
 
 pub fn fileSize(fd: c_int) ?u64 {
-    const end = sys.lseek(fd, 0, sys.SEEK_END);
-    if (end < 0) return null;
-    return @intCast(end);
+    return @intCast(os.fileSize(fd) orelse return null);
 }
 
 pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) return error.Io;
         if (n == 0) return error.Io;
         done += @intCast(n);
     }
@@ -1248,33 +1217,12 @@ pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
 pub fn readExact(fd: c_int, bytes: []u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) return error.Io;
         if (n == 0) return error.ReplicationNeedsBootstrap;
         done += @intCast(n);
     }
 }
-
-/// `open`, `pread` and `pwrite` go through `std.c`, as in `repl_state.zig`;
-/// every other libc function this file shares with `cwal.zig` (`access`,
-/// `unlink`, `close`, `lseek`) goes through `cwal_sys` as there. Generated
-/// C must not declare one function with two types.
-pub const libc = struct {
-    pub fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
-        return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
-    }
-
-    fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
-        return std.c.pread(fd, buf, len, @intCast(offset));
-    }
-
-    fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
-        return std.c.pwrite(fd, buf, len, @intCast(offset));
-    }
-};
 
 fn get32(bytes: []const u8, off: usize) u32 {
     return std.mem.readInt(u32, bytes[off..][0..4], .little);

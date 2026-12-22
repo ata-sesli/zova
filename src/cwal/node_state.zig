@@ -22,11 +22,9 @@
 
 const std = @import("std");
 const c = @import("sqlite_c");
-const sys = @import("cwal_sys");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const repl_state = @import("repl_state.zig");
-
-const libc = repl_state.libc;
 
 pub const Error = error{ Io, UnsupportedZovaVersion, NodeStateCorrupt };
 
@@ -345,17 +343,13 @@ pub fn pathOf(buffer: []u8, main_path: []const u8, new: bool) Error![:0]u8 {
 pub fn read(main_path: []const u8) Error!?State {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const p = try pathOf(&buffer, main_path, false);
-    const fd = libc.open(p.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return if (std.c._errno().* == sys.ENOENT) null else error.Io;
-    defer _ = sys.close(fd);
+    const fd = os.open(p, .{}) catch |err| return if (err == error.NotFound) null else error.Io;
+    defer os.close(fd);
     var bytes: [max_file_len + 1]u8 = undefined;
     var len: usize = 0;
     while (len < bytes.len) {
-        const n = libc.pread(fd, bytes[len..].ptr, bytes.len - len, len);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pread(fd, bytes[len..].ptr, bytes.len - len, len);
+        if (n < 0) return error.Io;
         if (n == 0) break;
         len += @intCast(n);
     }
@@ -374,11 +368,10 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
     var final_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const final = try pathOf(&final_buffer, main_path, false);
     // A leftover from a crashed write is never read.
-    _ = std.c.unlink(new.ptr);
+    os.unlink(new) catch {};
     if (cwal.hooks and cwal.raw_file.failStep("raw-file-create")) return error.Io;
-    const fd = libc.open(new.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
+    const fd = os.open(new, .{ .access = .read_write, .create = true, .exclusive = true }) catch return error.Io;
+    defer os.close(fd);
     if (cwal.hooks) cwal.raw_file.created(new);
     var held = false;
     if (cwal.hooks) {
@@ -398,12 +391,11 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
             }
             cwal.raw_file.syncing(new);
         }
-        if (repl_state.syncDurably(fd, .full) != 0) return error.Io;
+        os.sync(fd, .full) catch return error.Io;
         if (cwal.hooks) cwal.raw_file.synced(new);
     }
     crashPoint("node-state-written");
-    const rc = if (cwal.hooks) cwal.raw_file.rename(new, final) else sys.rename(new.ptr, final.ptr);
-    if (rc != 0) return error.Io;
+    (if (cwal.hooks) cwal.raw_file.rename(new, final) else os.rename(new, final)) catch return error.Io;
     crashPoint("node-state-renamed");
     repl_state.syncDir(repl_state.parentOf(final)) catch return error.Io;
 }
@@ -412,12 +404,9 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
 /// directory. Nothing if neither exists.
 pub fn remove(main_path: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    _ = std.c.unlink((try pathOf(&buffer, main_path, true)).ptr);
+    os.unlink(try pathOf(&buffer, main_path, true)) catch {};
     const p = try pathOf(&buffer, main_path, false);
-    if (std.c.unlink(p.ptr) != 0) {
-        if (std.c._errno().* == sys.ENOENT) return;
-        return error.Io;
-    }
+    os.unlink(p) catch |err| return if (err == error.NotFound) {} else error.Io;
     repl_state.syncDir(repl_state.parentOf(p)) catch return error.Io;
 }
 

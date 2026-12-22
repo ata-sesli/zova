@@ -3219,7 +3219,8 @@ pub fn takeProducerLease(conn: *Conn) Error!c_int {
 }
 
 pub fn releaseProducerLease(fd: c_int) void {
-    _ = std.c.close(fd);
+    if (!available) return;
+    cwal.os.close(fd);
 }
 
 /// Whether a producer holds the lease of the set this handle has open.
@@ -3251,12 +3252,16 @@ pub fn wakeCommitWaiters(conn: *Conn) void {
 /// sleep of `timeout_ns` where there is no futex.
 pub fn waitWord(word: *u32, expected: u32, timeout_ns: u64) void {
     if (!available) return;
-    cwal.repl_source.waitWord(word, expected, timeout_ns);
+    cwal.os.waitWord(word, expected, timeout_ns);
 }
 
 pub fn wakeWord(word: *u32) void {
     if (!available) return;
-    cwal.repl_source.wakeWord(word);
+    cwal.os.wakeWord(word);
+}
+
+pub fn monotonicNs() u64 {
+    return if (available) cwal.os.monotonicNs() else 0;
 }
 
 /// Envelope k of the source history (`Database.readEnvelope`).

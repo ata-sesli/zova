@@ -86,7 +86,7 @@ COVER_MARK = re.compile(r"raw_file\.|overlay\.|Cell\(|\bcell[A-Z]\w*\(|\bhooks\b
 COVER_LINES = 8
 # I/O helpers: functions whose own syscalls have no hook. A call to one is
 # checked like a syscall.
-HELPERS = ("writeAll", "pwrite", "syncDurably", "syncDir")
+HELPERS = ("writeAll", "syncDir")
 IMPORT = re.compile(r"\bconst (\w+) = @import\(\"([^\"]+\.zig)\"\)")
 ALIAS = re.compile(r"\bconst (\w+) = (\w+)\.(\w+);")
 HELPER_CALL = re.compile(r"(?<![\w.])(?:(\w+)\.)?(" + "|".join(HELPERS) + r")\(")
@@ -114,7 +114,12 @@ REASONS = {
 }
 # The reasons above are written out in notes/zova-2.0-gate-s-plan.md, 3.3.
 SYSCALL_NAMES = ("fsync", "fdatasync", "rename", "renameat", "unlink", "unlinkat", "ftruncate", "pwrite", "write", "rmdir", "mkdir")
-SYSCALL = re.compile(r"\b(?:sys|libc|std\.c|posix)\.(?:" + "|".join(SYSCALL_NAMES) + r")\(|F_FULLFSYNC")
+# The same through the OS layer (src/cwal/os_posix.zig), which is the only
+# file of CWAL and replication that calls the system.
+OS_NAMES = ("sync", "syncMapping", "rename", "unlink", "link", "truncate", "pwrite", "append", "rmdir", "mkdir")
+OS_LAYER = "src/cwal/os_posix.zig"
+SYSCALL = re.compile(r"\b(?:sys|libc|std\.c|posix)\.(?:" + "|".join(SYSCALL_NAMES) + r")\(|F_FULLFSYNC"
+                     r"|\b(?:cwal\.)?os\.(?:" + "|".join(OS_NAMES) + r")\(")
 LAYER_STRUCTS = re.compile(r"^(pub )?const (fault|raw_file|overlay|test_delay) = struct \{")
 FN = re.compile(r"^\s*(pub )?(inline |noinline |export )?fn (\w+)\(")
 
@@ -186,7 +191,7 @@ def engine_sources(root):
     for dirpath, _, files in sorted(os.walk(os.path.join(root, "src"))):
         for name in sorted(files):
             path = relative(os.path.join(dirpath, name), root)
-            if not engine_file(path):
+            if not engine_file(path) or path == OS_LAYER:
                 continue
             with open(os.path.join(root, path)) as f:
                 lines = f.read().splitlines()
@@ -348,7 +353,7 @@ def report(out, markdown):
         yn = lambda ok: "yes" if ok else "**no**"
         o.append(f"| `{name}` | {yn('kill-point' in points[name])} | {yn('powerloss-point' in points[name])} |")
     o.append("")
-    o.append(f"Durable syscalls ({', '.join(sorted(set(SYSCALL_NAMES)))}) and calls of the I/O helpers "
+    o.append(f"Durable syscalls ({', '.join(sorted(set(SYSCALL_NAMES)))}), their calls through the OS layer and calls of the I/O helpers "
              f"({', '.join(HELPERS)}) with no power-loss model or failure hook on their line or the {COVER_LINES} "
              "lines before (`raw_file`, `overlay`, a `Cell` step or a hooks-only branch). No sweep can drop, tear "
              "or fail these writes. A static list, per call; the reason column says why an entry needs no sweep.")

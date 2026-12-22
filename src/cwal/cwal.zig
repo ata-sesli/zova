@@ -20,40 +20,14 @@
 //! wal-index header (walformat.html) while the writer holds the WAL write
 //! lock, and repairs WAL files only when no connection has the set open.
 const std = @import("std");
-const builtin = @import("builtin");
 const c = @import("sqlite_c");
-const sys = @import("cwal_sys");
+/// The operating system calls (#304).
+pub const os = @import("os_posix.zig");
 /// The source history of a replication-enabled set (#360).
 pub const repl_source = @import("repl_source.zig");
 pub const repl_history = @import("repl_history.zig");
 const repl_state = @import("repl_state.zig");
 
-/// The libc functions that Zig's std declares as well, called through
-/// `std.c` instead of `cwal_sys`: generated C must not declare one function
-/// twice with different types. Same shapes as the `cwal_sys` calls.
-const libc = struct {
-    fn bits(comptime T: type, value: c_int) T {
-        return @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @intCast(value)));
-    }
-
-    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
-        return std.c.open(path, bits(std.c.O, flags), mode);
-    }
-
-    fn pread(fd: c_int, buf: *anyopaque, len: usize, offset: anytype) isize {
-        return std.c.pread(fd, @ptrCast(buf), len, @intCast(offset));
-    }
-
-    fn pwrite(fd: c_int, buf: *const anyopaque, len: usize, offset: anytype) isize {
-        return std.c.pwrite(fd, @ptrCast(buf), len, @intCast(offset));
-    }
-
-    /// A shared mapping of `len` bytes of `fd`, or null.
-    fn mmapShared(len: usize, prot: c_int, fd: c_int) ?*anyopaque {
-        const mapped = std.c.mmap(null, len, bits(std.c.PROT, prot), bits(std.c.MAP, sys.MAP_SHARED), fd, 0);
-        return if (mapped == std.c.MAP_FAILED) null else mapped;
-    }
-};
 /// Fault injection, mutations, delay and pause points, and the debug log.
 /// False in every build except CWAL's own tests.
 pub const hooks = @import("cwal_options").test_hooks;
@@ -99,18 +73,6 @@ const shm_dms = 128;
 // WAL_FRAME_HDRSIZE).
 const wal_write_lock = 0;
 const native_endian = @import("builtin").cpu.arch.endian();
-/// Darwin's fsync neither flushes the drive's write cache nor orders writes;
-/// only F_FULLFSYNC does both. The protocol depends on the order in which
-/// synced WALs and markers reach the disk, so CWAL sets use it there.
-const full_fsync = @import("builtin").os.tag.isDarwin();
-
-/// Sync `fd` to stable storage. On Darwin this is F_FULLFSYNC, with fsync
-/// as the fallback for a filesystem that does not support it (as SQLite's
-/// own full_fsync does).
-fn syncDurably(fd: c_int) c_int {
-    if (full_fsync and sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
-    return sys.fsync(fd);
-}
 const wal_ckpt_lock = 1;
 /// WAL_READ_LOCK(0): a checkpointer takes it after choosing how far to
 /// copy and before recording that choice (nBackfillAttempted).
@@ -122,87 +84,10 @@ const wal_header_size = 32;
 const emptied_wal_size = wal_header_size;
 const wal_frame_header_size = 24;
 
-/// One-byte open-file-description (OFD) locks, the lock primitive of the
-/// multi-writer protocol (`-cwal-lock`, notes/cwal-multiwriter-engine.md).
-/// A lock belongs to the open file description, not the process: two
-/// handles in one process that open the file separately exclude each other,
-/// closing another descriptor of the file releases nothing, and the kernel
-/// releases a lock when its last descriptor closes, including at process
-/// death. `src/cwal/lock_tests.zig` checks these properties on each platform.
-pub const ofd = struct {
-    // F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW: Linux <bits/fcntl-linux.h>
-    // (glibc defines them only with _GNU_SOURCE), Darwin <sys/fcntl.h>.
-    const cmd: struct { getlk: c_int, setlk: c_int, setlkw: c_int } = switch (builtin.os.tag) {
-        .linux => .{ .getlk = 36, .setlk = 37, .setlkw = 38 },
-        else => .{ .getlk = 92, .setlk = 90, .setlkw = 91 },
-    };
-
-    pub const Access = enum { shared, exclusive };
-
-    fn request(fd: c_int, command: c_int, l_type: c_int, byte: i64) bool {
-        return requestRange(fd, command, l_type, byte, 1);
-    }
-
-    fn requestRange(fd: c_int, command: c_int, l_type: c_int, byte: i64, len: i64) bool {
-        var fl = std.mem.zeroes(sys.struct_flock);
-        fl.l_type = @intCast(l_type);
-        fl.l_whence = sys.SEEK_SET;
-        fl.l_start = @intCast(byte);
-        fl.l_len = @intCast(len);
-        while (true) {
-            if (sys.fcntl(fd, command, &fl) == 0) return true;
-            if (std.c._errno().* != sys.EINTR) return false;
-        }
-    }
-
-    fn lockType(kind: Access) c_int {
-        return if (kind == .exclusive) sys.F_WRLCK else sys.F_RDLCK;
-    }
-
-    /// Take `byte` without waiting (or convert this description's lock on
-    /// it). False if another description holds a conflicting lock.
-    pub fn tryLock(fd: c_int, byte: i64, kind: Access) bool {
-        return request(fd, cmd.setlk, lockType(kind), byte);
-    }
-
-    /// Take `byte`, waiting for conflicting holders.
-    pub fn lockWait(fd: c_int, byte: i64, kind: Access) bool {
-        return request(fd, cmd.setlkw, lockType(kind), byte);
-    }
-
-    pub fn unlock(fd: c_int, byte: i64) void {
-        _ = request(fd, cmd.setlk, sys.F_UNLCK, byte);
-    }
-
-    /// `tryLock` of `len` bytes from `byte` in one request: all or none.
-    pub fn tryLockRange(fd: c_int, byte: i64, len: i64, kind: Access) bool {
-        return requestRange(fd, cmd.setlk, lockType(kind), byte, len);
-    }
-
-    pub fn unlockRange(fd: c_int, byte: i64, len: i64) void {
-        _ = requestRange(fd, cmd.setlk, sys.F_UNLCK, byte, len);
-    }
-
-    /// Whether another open file description holds any lock on `byte`. It
-    /// only queries, so a live holder keeps its lock; this description's own
-    /// lock does not count. A failed query counts as held.
-    pub fn heldElsewhere(fd: c_int, byte: i64) bool {
-        var fl = std.mem.zeroes(sys.struct_flock);
-        fl.l_type = @intCast(sys.F_WRLCK);
-        fl.l_whence = sys.SEEK_SET;
-        fl.l_start = @intCast(byte);
-        fl.l_len = 1;
-        while (true) {
-            if (sys.fcntl(fd, cmd.getlk, &fl) == 0) return fl.l_type != sys.F_UNLCK;
-            if (std.c._errno().* != sys.EINTR) return true;
-        }
-    }
-};
+pub const ofd = os.ofd;
 
 fn envU64(name: [*:0]const u8) ?u64 {
-    const value = sys.getenv(name);
-    if (value == null) return null;
-    return std.fmt.parseInt(u64, std.mem.span(value), 10) catch null;
+    return std.fmt.parseInt(u64, std.mem.span(os.getenv(name) orelse return null), 10) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -395,26 +280,26 @@ pub const fault = struct {
 
     pub fn init() void {
         if (!hooks) return;
-        cover_dir = sys.getenv("CWAL_COVER_DIR");
+        cover_dir = os.getenv("CWAL_COVER_DIR");
         crash_at = envU64("CWAL_CRASH_AT") orelse 0;
         powerloss = (envU64("CWAL_POWERLOSS") orelse 0) != 0;
         if (powerloss) overlay.readDirSync();
         trace = (envU64("CWAL_TRACE") orelse 0) != 0;
         // With CWAL_CRASH_TAG (a comma-separated list), CWAL_CRASH_AT counts
         // only events with one of those tags.
-        if (sys.getenv("CWAL_CRASH_TAG")) |tag| crash_tag = std.mem.span(tag);
-        if (sys.getenv("CWAL_MUTATE")) |m| mutate = std.mem.span(m);
+        if (os.getenv("CWAL_CRASH_TAG")) |tag| crash_tag = std.mem.span(tag);
+        if (os.getenv("CWAL_MUTATE")) |m| mutate = std.mem.span(m);
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
         // Round r of a power-loss sweep (`PowerLossRounds`) adds r << 32,
         // so round 0 is the sweep's own seed.
         const seed = (envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32);
         rng ^= seed *% 0x2545f4914f6cdd1d;
         snap_model.seed(seed);
-        if (sys.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
-        if (sys.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
+        if (os.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
+        if (os.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
         fail_at = envU64("CWAL_FAIL_AT") orelse 0;
         fail_sticky = (envU64("CWAL_FAIL_STICKY") orelse 0) != 0;
-        if (sys.getenv("CWAL_FAIL_KIND")) |kind| fail_full = std.mem.eql(u8, std.mem.span(kind), "full");
+        if (os.getenv("CWAL_FAIL_KIND")) |kind| fail_full = std.mem.eql(u8, std.mem.span(kind), "full");
     }
 
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
@@ -535,8 +420,7 @@ pub const fault = struct {
         const frames: []const usize = if (with_stack) std.debug.captureCurrentStackTrace(.{}, &addresses).return_addresses else &.{};
         const base = std.process.getBaseAddress();
         var exe_buf: [1024]u8 = undefined;
-        const exe_len = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
-        const exe: []const u8 = if (exe_len > 0) exe_buf[0..@intCast(exe_len)] else "?";
+        const exe = os.exePath(&exe_buf) orelse "?";
         var hash = std.hash.Fnv1a_64.init();
         hash.update(kind);
         hash.update(" ");
@@ -549,10 +433,9 @@ pub const fault = struct {
         for (frames) |a| w.print(" {x}", .{a}) catch return null;
         w.print("\nexe {s}\n", .{exe}) catch return null;
         const path = std.fmt.bufPrintSentinel(path_buf, "{s}/{s}-{x:0>16}", .{ std.mem.span(dir), kind, hash.final() }, 0) catch return null;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return null;
-        _ = std.c.write(fd, w.buffered().ptr, w.buffered().len);
-        _ = std.c.close(fd);
+        const fd = os.open(path, .{ .access = .write, .create = true, .exclusive = true }) catch return null;
+        os.append(fd, w.buffered());
+        os.close(fd);
         return path;
     }
 
@@ -565,8 +448,7 @@ pub const fault = struct {
 
     pub fn crash() noreturn {
         if (powerloss) overlay.powerLoss();
-        _ = sys.kill(sys.getpid(), sys.SIGKILL);
-        while (true) _ = sys.pause();
+        os.crash();
     }
 };
 
@@ -686,9 +568,7 @@ pub const PowerLossOutcomes = struct {
 
     fn page() *volatile u64 {
         if (shared) |p| return p;
-        const mapped = std.c.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
-        if (mapped == std.c.MAP_FAILED) @panic("power-loss outcomes: mmap");
-        shared = @ptrCast(@alignCast(mapped));
+        shared = @ptrCast(os.mapInherited(4096) orelse @panic("power-loss outcomes: mmap"));
         return shared.?;
     }
 
@@ -750,7 +630,7 @@ const overlay = struct {
     var dir_mode: DirSync = .durable;
 
     fn readDirSync() void {
-        const value = std.mem.span(sys.getenv("CWAL_PL_DIRSYNC") orelse return);
+        const value = std.mem.span(os.getenv("CWAL_PL_DIRSYNC") orelse return);
         dir_mode = if (std.mem.eql(u8, value, "darwin"))
             .darwin
         else if (std.mem.eql(u8, value, "darwin-fallback"))
@@ -850,17 +730,15 @@ const overlay = struct {
     }
 
     fn writeRaw(path: [:0]const u8, offset: i64, bytes: []const u8) void {
-        const fd = libc.open(renamedTo(path).ptr, sys.O_WRONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return;
-        defer _ = sys.close(fd);
-        _ = libc.pwrite(fd, bytes.ptr, bytes.len, offset);
+        const fd = os.open(renamedTo(path), .{ .access = .write }) catch return;
+        defer os.close(fd);
+        _ = os.pwrite(fd, bytes.ptr, bytes.len, offset);
     }
 
     fn truncateRaw(path: [:0]const u8, size: i64) void {
-        const fd = libc.open(renamedTo(path).ptr, sys.O_WRONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return;
-        defer _ = sys.close(fd);
-        _ = sys.ftruncate(fd, size);
+        const fd = os.open(renamedTo(path), .{ .access = .write }) catch return;
+        defer os.close(fd);
+        os.truncate(fd, @intCast(size)) catch {};
     }
 
     fn freeList(list: *std.ArrayList(Pending)) void {
@@ -981,7 +859,7 @@ const overlay = struct {
             slot.handed = false;
             slot.created = false;
             if (slot.deleted) |saved| {
-                _ = sys.unlink(saved.ptr);
+                os.unlink(saved) catch {};
                 allocator.free(saved);
                 slot.deleted = null;
             }
@@ -997,7 +875,7 @@ const overlay = struct {
             slot.created = false;
             slot.handed = false;
             if (slot.deleted) |saved| {
-                _ = sys.unlink(saved.ptr);
+                os.unlink(saved) catch {};
                 allocator.free(saved);
                 slot.deleted = null;
             }
@@ -1027,9 +905,8 @@ const overlay = struct {
             if (end > size) g.data = g.data[0..@intCast(size - g.offset)];
             i += 1;
         }
-        const fd = libc.open(renamedTo(slot.path).ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return;
-        defer _ = sys.close(fd);
+        const fd = os.open(renamedTo(slot.path), .{}) catch return;
+        defer os.close(fd);
         var end = fileSize(fd) orelse return;
         if (slot.undo) |u| {
             if (size >= u.offset) return;
@@ -1037,7 +914,7 @@ const overlay = struct {
         }
         if (end <= size) return;
         const cut = allocator.alloc(u8, @intCast(end - size)) catch @panic("oom");
-        if (libc.pread(fd, cut.ptr, cut.len, size) != cut.len) {
+        if (os.pread(fd, cut.ptr, cut.len, size) != cut.len) {
             allocator.free(cut);
             return;
         }
@@ -1073,7 +950,7 @@ const overlay = struct {
     /// file is renamed aside and may come back at a crash. Returns the
     /// unix VFS result for a missing file.
     fn delete(path: [:0]const u8, sync_dir: c_int) c_int {
-        if (sys.access(path.ptr, sys.F_OK) != 0) return unix_vfs.*.xDelete.?(unix_vfs, path.ptr, sync_dir);
+        if (!os.exists(path)) return unix_vfs.*.xDelete.?(unix_vfs, path.ptr, sync_dir);
         const slot = find(path, true).?;
         freeList(&slot.pending);
         freeList(&slot.ghosts);
@@ -1083,14 +960,14 @@ const overlay = struct {
         if (slot.created or slot.deleted != null) {
             // Its creation was never durable: at a crash the older file (if
             // a deletion before it was not durable either) or nothing.
-            _ = sys.unlink(path.ptr);
+            os.unlink(path) catch {};
             slot.created = false;
         } else {
             const saved = std.fmt.allocPrintSentinel(allocator, "{s}-cwal-deleted", .{path}, 0) catch @panic("oom");
-            if (sys.rename(path.ptr, saved.ptr) != 0) {
+            os.rename(path, saved) catch {
                 allocator.free(saved);
                 return c.SQLITE_IOERR_DELETE;
-            }
+            };
             slot.deleted = saved;
         }
         if (sync_dir & 1 != 0) dirSynced(path);
@@ -1147,7 +1024,7 @@ const overlay = struct {
     /// so the entry's directory can still be removed.
     fn asidePath(path: []const u8) [:0]u8 {
         asides += 1;
-        return std.fmt.allocPrintSentinel(allocator, "{s}/cwal-aside-{d}-{d}", .{ dirName(dirName(path)), sys.getpid(), asides }, 0) catch @panic("oom");
+        return std.fmt.allocPrintSentinel(allocator, "{s}/cwal-aside-{d}-{d}", .{ dirName(dirName(path)), os.processId(), asides }, 0) catch @panic("oom");
     }
 
     fn record(op: DirOp) void {
@@ -1156,7 +1033,7 @@ const overlay = struct {
 
     fn freeOp(op: *DirOp, keep_saved: bool) void {
         if (op.saved) |s| {
-            if (!keep_saved) _ = sys.unlink(s.ptr);
+            if (!keep_saved) os.unlink(s) catch {};
             allocator.free(s);
         }
         if (op.from) |f| allocator.free(f);
@@ -1181,40 +1058,21 @@ const overlay = struct {
         }
     }
 
-    fn opRename(from: [:0]const u8, to: [:0]const u8) c_int {
-        var saved: ?[:0]u8 = null;
-        if (sys.access(to.ptr, sys.F_OK) == 0) {
-            const aside = asidePath(to);
-            if (sys.link(to.ptr, aside.ptr) != 0) {
-                allocator.free(aside);
-                return -1;
-            }
-            saved = aside;
-        }
-        if (sys.rename(from.ptr, to.ptr) != 0) {
-            if (saved) |s| {
-                const errno = std.c._errno().*;
-                _ = sys.unlink(s.ptr);
-                allocator.free(s);
-                std.c._errno().* = errno;
-            }
-            return -1;
-        }
+    fn opRename(from: [:0]const u8, to: [:0]const u8) os.Error!void {
+        const saved: ?[:0]u8 = if (os.exists(to)) asidePath(to) else null;
+        errdefer if (saved) |s| allocator.free(s);
+        if (saved) |s| try os.link(to, s);
+        errdefer if (saved) |s| os.unlink(s) catch {};
+        try os.rename(from, to);
         record(.{ .kind = .rename, .dir = dupeZ(dirName(to)), .path = dupeZ(to), .from = dupeZ(from), .saved = saved });
         renames.append(allocator, .{ .from = dupeZ(from), .to = dupeZ(to) }) catch @panic("oom");
-        return 0;
     }
 
-    fn opUnlink(path: [:0]const u8) c_int {
+    fn opUnlink(path: [:0]const u8) os.Error!void {
         const aside = asidePath(path);
-        if (sys.rename(path.ptr, aside.ptr) != 0) {
-            const errno = std.c._errno().*;
-            allocator.free(aside);
-            std.c._errno().* = errno;
-            return -1;
-        }
+        errdefer allocator.free(aside);
+        try os.rename(path, aside);
         record(.{ .kind = .unlink, .dir = dupeZ(dirName(path)), .path = dupeZ(path), .saved = aside });
-        return 0;
     }
 
     fn opDir(kind: @FieldType(DirOp, "kind"), dir: [:0]const u8) void {
@@ -1281,14 +1139,14 @@ const overlay = struct {
             undone_dir_ops += 1;
             if (op.handed) handed_lost += 1;
             switch (op.kind) {
-                .create => _ = sys.unlink(op.path.ptr),
+                .create => os.unlink(op.path) catch {},
                 .rename => {
-                    _ = sys.rename(op.path.ptr, op.from.?.ptr);
-                    if (op.saved) |s| _ = sys.rename(s.ptr, op.path.ptr);
+                    os.rename(op.path, op.from.?) catch {};
+                    if (op.saved) |s| os.rename(s, op.path) catch {};
                 },
-                .unlink => _ = sys.rename(op.saved.?.ptr, op.path.ptr),
+                .unlink => os.rename(op.saved.?, op.path) catch {},
                 .mkdir => removeTree(op.path),
-                .rmdir => _ = sys.mkdir(op.path.ptr, 0o755),
+                .rmdir => os.mkdir(op.path) catch {},
             }
             freeOp(op, true);
         }
@@ -1303,7 +1161,7 @@ const overlay = struct {
             // A failed sync's writes never reach the disk.
             freeList(&slot.ghosts);
             if (slot.deleted) |saved| {
-                _ = sys.unlink(saved.ptr);
+                os.unlink(saved) catch {};
                 allocator.free(saved);
                 slot.deleted = null;
             }
@@ -1315,15 +1173,15 @@ const overlay = struct {
             if (slot.deleted) |saved| {
                 if (fault.random() % 2 == 0) {
                     // The deletion (and any re-creation) is lost.
-                    _ = sys.rename(saved.ptr, slot.path.ptr);
+                    os.rename(saved, slot.path) catch {};
                     revived += 1;
                     if (slot.handed) handed_lost += 1;
                     continue;
                 }
-                _ = sys.unlink(saved.ptr);
+                os.unlink(saved) catch {};
             }
             if (slot.created and fault.random() % 3 == 0) {
-                _ = sys.unlink(slot.path.ptr);
+                os.unlink(slot.path) catch {};
                 lost_entries += 1;
                 if (slot.handed) handed_lost += 1;
                 continue;
@@ -1367,14 +1225,13 @@ const overlay = struct {
         // After the files above: the model of `-cwal-snap` draws from a
         // random stream of its own.
         snap_model.powerLoss();
-        if (sys.getenv("CWAL_PL_LOG")) |log_path| {
-            const fd = libc.open(log_path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
-            if (fd >= 0) {
+        if (os.getenv("CWAL_PL_LOG")) |log_path| {
+            if (os.open(log_path, .{ .access = .write, .create = true, .append = true })) |fd| {
                 var buf: [256]u8 = undefined;
                 const line = std.fmt.bufPrint(&buf, "pl unsynced_writes={d} lost_entries={d} revived={d} undone_truncates={d} scattered={d} ghosts={d} undone_dir_ops={d} handed_lost={d} failures={d} snap_pages_older={d}\n", .{ unsynced_writes, lost_entries, revived, undone_truncates, scattered, ghost_writes, undone_dir_ops, handed_lost, fault.failureCount(), snap_model.older_pages }) catch "";
-                _ = sys.write(fd, line.ptr, line.len);
-                _ = sys.close(fd);
-            }
+                os.append(fd, line);
+                os.close(fd);
+            } else |_| {}
         }
     }
 };
@@ -1435,14 +1292,14 @@ const snap_model = struct {
     /// The number of versions in the tail, null if it has none.
     fn count(fd: c_int) ?usize {
         var header: Header = undefined;
-        if (libc.pread(fd, &header, @sizeOf(Header), snap_page_size) != @sizeOf(Header)) return null;
+        if (os.pread(fd, &header, @sizeOf(Header), snap_page_size) != @sizeOf(Header)) return null;
         if (header.magic != magic or header.count == 0 or header.count > max_versions) return null;
         return header.count;
     }
 
     fn setCount(fd: c_int, n: usize) void {
         const header: Header = .{ .magic = magic, .count = @intCast(n) };
-        _ = libc.pwrite(fd, &header, @sizeOf(Header), snap_page_size);
+        _ = os.pwrite(fd, &header, @sizeOf(Header), snap_page_size);
     }
 
     fn pageOf(page: *const SnapPage) *const Page {
@@ -1482,7 +1339,7 @@ const snap_model = struct {
     }
 
     fn syncedImage(fd: c_int, image: *const Page) void {
-        if (libc.pwrite(fd, image, image.len, versionAt(0)) != image.len) return;
+        if (os.pwrite(fd, image, image.len, versionAt(0)) != image.len) return;
         setCount(fd, 1);
     }
 
@@ -1493,12 +1350,12 @@ const snap_model = struct {
         if (n == max_versions) {
             var older: Page = undefined;
             for (2..n) |i| {
-                if (libc.pread(fd, &older, older.len, versionAt(i)) != older.len) return;
-                if (libc.pwrite(fd, &older, older.len, versionAt(i - 1)) != older.len) return;
+                if (os.pread(fd, &older, older.len, versionAt(i)) != older.len) return;
+                if (os.pwrite(fd, &older, older.len, versionAt(i - 1)) != older.len) return;
             }
             last = n - 1;
         }
-        if (libc.pwrite(fd, pageOf(page), snap_page_size, versionAt(last)) != snap_page_size) return;
+        if (os.pwrite(fd, pageOf(page), snap_page_size, versionAt(last)) != snap_page_size) return;
         setCount(fd, last + 1);
     }
 
@@ -1509,12 +1366,11 @@ const snap_model = struct {
         for (paths.items) |known| {
             if (known.open == 0) continue;
             const path = known.path;
-            const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-            if (fd < 0) continue;
-            defer _ = sys.close(fd);
+            const fd = os.open(path, .{ .access = .read_write }) catch continue;
+            defer os.close(fd);
             const n = count(fd) orelse continue;
             var image: Page = undefined;
-            if (libc.pread(fd, &image, image.len, 0) != image.len) continue;
+            if (os.pread(fd, &image, image.len, 0) != image.len) continue;
             if (!fault.mutated("snap-model-off")) {
                 var at: usize = 0;
                 while (at < image.len) : (at += os_page) {
@@ -1522,11 +1378,11 @@ const snap_model = struct {
                     const pick = random() % (n + 1);
                     if (pick == n) continue;
                     var older: [os_page]u8 = undefined;
-                    if (libc.pread(fd, &older, os_page, versionAt(pick) + @as(i64, @intCast(at))) != os_page) continue;
+                    if (os.pread(fd, &older, os_page, versionAt(pick) + @as(i64, @intCast(at))) != os_page) continue;
                     if (!std.mem.eql(u8, &older, image[at..][0..os_page])) older_pages += 1;
                     @memcpy(image[at..][0..os_page], &older);
                 }
-                _ = libc.pwrite(fd, &image, image.len, 0);
+                _ = os.pwrite(fd, &image, image.len, 0);
             }
             syncedImage(fd, &image);
         }
@@ -1537,7 +1393,7 @@ const snap_model = struct {
 /// through its own descriptor, not through SQLite (the replication state
 /// file, #361 A2). Callers reach it only when `hooks` is set.
 pub const raw_file = struct {
-    const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+    const PathBuf = os.PathBuf;
 
     /// `path` as the power-loss model names files: its directory's real
     /// path (absolute, symlinks resolved, as SQLite names a database file)
@@ -1550,8 +1406,7 @@ pub const raw_file = struct {
         var dir_buf: PathBuf = undefined;
         const dir = bufPrintZ(&dir_buf, "{s}", .{if (slash) |i| (if (i == 0) "/" else path[0..i]) else "."}) catch return path;
         var real: PathBuf = undefined;
-        if (std.c.realpath(dir.ptr, &real) == null) return path;
-        const r = std.mem.sliceTo(&real, 0);
+        const r = os.realPath(dir, &real) orelse return path;
         const base = if (slash) |i| path[i + 1 ..] else path;
         return bufPrintZ(buf, "{s}/{s}", .{ if (std.mem.eql(u8, r, "/")) "" else r, base }) catch path;
     }
@@ -1559,28 +1414,7 @@ pub const raw_file = struct {
     /// Directory `dir` as the power-loss model names it.
     fn modelDir(dir: [:0]const u8, buf: *PathBuf) [:0]const u8 {
         if (!fault.powerLoss()) return dir;
-        if (std.c.realpath(dir.ptr, buf) == null) return dir;
-        return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(buf)), 0);
-    }
-
-    /// The path of the file `fd` is open on, as the power-loss model names
-    /// it; null where the system cannot tell.
-    fn fdPath(fd: c_int, buf: *PathBuf) ?[:0]const u8 {
-        switch (builtin.os.tag) {
-            .linux => {
-                var link_buf: [32]u8 = undefined;
-                const link = bufPrintZ(&link_buf, "/proc/self/fd/{d}", .{fd}) catch return null;
-                const n = std.c.readlink(link.ptr, buf, buf.len - 1);
-                if (n <= 0) return null;
-                buf[@intCast(n)] = 0;
-                return buf[0..@intCast(n) :0];
-            },
-            .macos => {
-                if (std.c.fcntl(fd, std.c.F.GETPATH, buf) != 0) return null;
-                return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(buf)), 0);
-            },
-            else => return null,
-        }
+        return os.realPath(dir, buf) orelse dir;
     }
 
     /// Before writing `bytes` at `offset`: true when the power-loss model
@@ -1666,47 +1500,43 @@ pub const raw_file = struct {
     }
 
     /// A fault event before a raw durable step, and its injected failure
-    /// (`CWAL_FAIL_TAG`): true when the step fails, with errno ENOSPC
-    /// (CWAL_FAIL_KIND=full) or EIO. Tags: raw-file-create, raw-file-write,
-    /// raw-file-sync (a file's creation and bytes), raw-dir-op (an entry
-    /// created, renamed or removed), raw-dir-sync (a directory's sync)
-    /// (#369 A2); and the same steps of replication's other durable files
-    /// under their cell's prefix (`Cell`).
+    /// (`CWAL_FAIL_TAG`): true when the step fails, which its caller gets
+    /// as `Io`. Tags: raw-file-create, raw-file-write, raw-file-sync (a
+    /// file's creation and bytes), raw-dir-op (an entry created, renamed or
+    /// removed), raw-dir-sync (a directory's sync) (#369 A2); and the same
+    /// steps of replication's other durable files under their cell's prefix
+    /// (`Cell`).
     pub fn failStep(comptime tag: []const u8) bool {
         fault.event(tag);
-        if (!fault.shouldFail(tag)) return false;
-        std.c._errno().* = if (fault.fail_full) sys.ENOSPC else sys.EIO;
-        return true;
+        return fault.shouldFail(tag);
     }
 
     /// `rename(2)` (within one directory), volatile until the directory's
     /// sync under the power-loss model.
-    pub fn rename(from: [:0]const u8, to: [:0]const u8) c_int {
+    pub fn rename(from: [:0]const u8, to: [:0]const u8) os.Error!void {
         return renameIn("raw", from, to);
     }
 
     /// `unlink(2)`, volatile likewise. A missing file is no step.
-    pub fn unlink(path: [:0]const u8) c_int {
+    pub fn unlink(path: [:0]const u8) os.Error!void {
         return unlinkIn("raw", path);
     }
 
-    pub fn mkdir(dir: [:0]const u8) c_int {
-        if (failStep("raw-dir-op")) return -1;
-        if (sys.mkdir(dir.ptr, 0o755) != 0) return -1;
+    pub fn mkdir(dir: [:0]const u8) os.Error!void {
+        if (failStep("raw-dir-op")) return error.Io;
+        try os.mkdir(dir);
         var buf: PathBuf = undefined;
         if (fault.powerLoss()) overlay.opDir(.mkdir, modelPath(dir, &buf));
-        return 0;
     }
 
     /// `rmdir(2)`, volatile likewise. A missing directory is no step.
-    pub fn rmdir(dir: [:0]const u8) c_int {
-        if (sys.access(dir.ptr, sys.F_OK) != 0) return sys.rmdir(dir.ptr);
-        if (failStep("raw-dir-op")) return -1;
+    pub fn rmdir(dir: [:0]const u8) os.Error!void {
+        if (!os.exists(dir)) return os.rmdir(dir);
+        if (failStep("raw-dir-op")) return error.Io;
         var buf: PathBuf = undefined;
         const p = modelPath(dir, &buf);
-        if (sys.rmdir(dir.ptr) != 0) return -1;
+        try os.rmdir(dir);
         if (fault.powerLoss()) overlay.opDir(.rmdir, p);
-        return 0;
     }
 
     /// A file `path` was created (its entry volatile until the directory's
@@ -1734,18 +1564,18 @@ pub const raw_file = struct {
         if (fault.powerLoss()) overlay.ownDirSynced(modelDir(dir, &buf));
     }
 
-    fn renameIn(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) c_int {
-        if (failStep(cell ++ "-dir-op")) return -1;
-        if (!fault.powerLoss()) return sys.rename(from.ptr, to.ptr);
+    fn renameIn(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) os.Error!void {
+        if (failStep(cell ++ "-dir-op")) return error.Io;
+        if (!fault.powerLoss()) return os.rename(from, to);
         var from_buf: PathBuf = undefined;
         var to_buf: PathBuf = undefined;
         return overlay.opRename(modelPath(from, &from_buf), modelPath(to, &to_buf));
     }
 
-    fn unlinkIn(comptime cell: []const u8, path: [:0]const u8) c_int {
-        if (sys.access(path.ptr, sys.F_OK) != 0) return sys.unlink(path.ptr);
-        if (failStep(cell ++ "-dir-op")) return -1;
-        if (!fault.powerLoss()) return sys.unlink(path.ptr);
+    fn unlinkIn(comptime cell: []const u8, path: [:0]const u8) os.Error!void {
+        if (!os.exists(path)) return os.unlink(path);
+        if (failStep(cell ++ "-dir-op")) return error.Io;
+        if (!fault.powerLoss()) return os.unlink(path);
         var buf: PathBuf = undefined;
         return overlay.opUnlink(modelPath(path, &buf));
     }
@@ -1776,7 +1606,7 @@ pub const raw_file = struct {
             pub fn created(fd: c_int) void {
                 if (!fault.powerLoss()) return;
                 var buf: PathBuf = undefined;
-                if (fdPath(fd, &buf)) |p| overlay.opCreated(p);
+                if (os.fdPath(fd, &buf)) |p| overlay.opCreated(p);
             }
 
             pub const Write = enum { write, held, failed };
@@ -1787,11 +1617,11 @@ pub const raw_file = struct {
             pub fn write(fd: c_int, bytes: []const u8, offset: u64) Write {
                 var buf: PathBuf = undefined;
                 if (failStep(cell ++ "-file-write")) {
-                    if (fdPath(fd, &buf)) |p| writeFailed(p, offset, bytes);
+                    if (os.fdPath(fd, &buf)) |p| writeFailed(p, offset, bytes);
                     return .failed;
                 }
                 if (!fault.powerLoss()) return .write;
-                const p = fdPath(fd, &buf) orelse return .write;
+                const p = os.fdPath(fd, &buf) orelse return .write;
                 overlay.add(p, @intCast(offset), bytes);
                 return .held;
             }
@@ -1800,7 +1630,7 @@ pub const raw_file = struct {
             /// the disk, the rest never do).
             pub fn syncing(fd: c_int) bool {
                 var buf: PathBuf = undefined;
-                const p = fdPath(fd, &buf);
+                const p = os.fdPath(fd, &buf);
                 if (failStep(cell ++ "-file-sync")) {
                     if (fault.powerLoss()) if (p) |path| overlay.failSync(path);
                     return false;
@@ -1812,7 +1642,7 @@ pub const raw_file = struct {
             pub fn synced(fd: c_int) void {
                 if (!fault.powerLoss()) return;
                 var buf: PathBuf = undefined;
-                if (fdPath(fd, &buf)) |p| overlay.synced(p, false);
+                if (os.fdPath(fd, &buf)) |p| overlay.synced(p, false);
             }
 
             /// Before `ftruncate(2)` to `size`: false when it fails. The
@@ -1822,25 +1652,24 @@ pub const raw_file = struct {
                 if (failStep(cell ++ "-file-truncate")) return false;
                 if (!fault.powerLoss()) return true;
                 var buf: PathBuf = undefined;
-                const p = fdPath(fd, &buf) orelse return true;
+                const p = os.fdPath(fd, &buf) orelse return true;
                 overlay.truncatingHeld(p, @intCast(size));
                 return true;
             }
 
-            pub fn rename(from: [:0]const u8, to: [:0]const u8) c_int {
+            pub fn rename(from: [:0]const u8, to: [:0]const u8) os.Error!void {
                 return renameIn(cell, from, to);
             }
 
-            pub fn unlink(path: [:0]const u8) c_int {
+            pub fn unlink(path: [:0]const u8) os.Error!void {
                 return unlinkIn(cell, path);
             }
 
-            pub fn mkdir(dir: [:0]const u8) c_int {
-                if (failStep(cell ++ "-dir-op")) return -1;
-                if (sys.mkdir(dir.ptr, 0o755) != 0) return -1;
+            pub fn mkdir(dir: [:0]const u8) os.Error!void {
+                if (failStep(cell ++ "-dir-op")) return error.Io;
+                try os.mkdir(dir);
                 var buf: PathBuf = undefined;
                 if (fault.powerLoss()) overlay.opDir(.mkdir, modelPath(dir, &buf));
-                return 0;
             }
 
             /// Before a directory's sync: false when it fails.
@@ -1867,13 +1696,13 @@ fn truncateDurably(fd: c_int, path: [:0]const u8, size: i64, comptime tag: []con
     fault.event(tag ++ "-truncate");
     if (fault.shouldFail(tag ++ "-truncate")) return error.Io;
     if (fault.powerLoss()) overlay.truncating(path, size);
-    if (sys.ftruncate(fd, size) != 0) return error.Io;
+    os.truncate(fd, @intCast(size)) catch return error.Io;
     fault.event(tag ++ "-fsync");
     if (fault.shouldFail(tag ++ "-fsync")) return error.Io;
     // Test mutation (#370 step 4): the truncation is left unsynced, so a
     // power loss before the file's next sync brings the cut frames back.
     if (hooks and fault.mutated(tag ++ "-truncate-unsynced")) return;
-    if (syncDurably(fd) != 0) return error.Io;
+    os.sync(fd, .full) catch return error.Io;
     if (fault.powerLoss()) overlay.synced(path, false);
 }
 
@@ -2056,9 +1885,8 @@ pub const test_delay = struct {
     var npoints: usize = 0;
 
     fn parsePoints() void {
-        const value = sys.getenv("CWAL_DELAY_POINTS");
-        if (value == null) return;
-        var it = std.mem.tokenizeScalar(u8, std.mem.span(value), ',');
+        const value = std.mem.span(os.getenv("CWAL_DELAY_POINTS") orelse return);
+        var it = std.mem.tokenizeScalar(u8, value, ',');
         while (it.next()) |item| {
             const eq = std.mem.indexOfScalar(u8, item, '=') orelse continue;
             if (npoints == points.len) break;
@@ -2078,7 +1906,7 @@ pub const test_delay = struct {
         if (!hooks) return;
         fault.event(name);
         for (points[0..npoints]) |p| {
-            if (std.mem.eql(u8, p.name, name)) _ = sys.usleep(p.us);
+            if (std.mem.eql(u8, p.name, name)) os.sleepUs(p.us);
         }
     }
 
@@ -2104,17 +1932,16 @@ pub const test_delay = struct {
         defer resumed(record);
         var buf: [1100]u8 = undefined;
         const reached = bufPrintZ(&buf, "{s}.reached", .{base}) catch return;
-        const fd = libc.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
-        if (fd >= 0) _ = sys.close(fd);
+        if (os.open(reached, .{ .access = .write, .create = true })) |fd| os.close(fd) else |_| {}
         const go = bufPrintZ(&buf, "{s}.go", .{base}) catch return;
         const deadline = monotonicNs() + 30 * std.time.ns_per_s;
-        while (sys.access(go.ptr, sys.F_OK) != 0) {
+        while (!os.exists(go)) {
             if (monotonicNs() > deadline) {
                 std.debug.print("pause {s}: timed out\n", .{name});
                 resumed(record);
-                sys._exit(5);
+                os.exit(5);
             }
-            _ = sys.usleep(1000);
+            os.sleepUs(1000);
         }
     }
 
@@ -2127,14 +1954,14 @@ pub const test_delay = struct {
     }
 
     fn resumed(record: ?[:0]const u8) void {
-        if (record) |path| _ = sys.unlink(path.ptr);
+        if (record) |path| os.unlink(path) catch {};
     }
 
     /// For a test's `point_hook`: the process ends at named point `name`
     /// (exit 0), recorded as a kill there (CWAL_COVER_DIR).
     pub fn exitAt(name: []const u8) noreturn {
         fault.cover("kill-point", name, true);
-        sys._exit(0);
+        os.exit(0);
     }
 
     /// For a test's `point_hook` and CWAL_KILL: crash at named point `name`
@@ -2173,7 +2000,7 @@ pub const test_delay = struct {
     var label: []const u8 = "p";
 
     fn parseList(env: [*:0]const u8, out: *[16]Hit, count: *usize) void {
-        const value = sys.getenv(env) orelse return;
+        const value = os.getenv(env) orelse return;
         var it = std.mem.tokenizeScalar(u8, std.mem.span(value), ',');
         while (it.next()) |item| {
             if (count.* == out.len) break;
@@ -2188,8 +2015,8 @@ pub const test_delay = struct {
     fn parseHits() void {
         parseList("CWAL_PAUSE", &pauses, &npauses);
         parseList("CWAL_KILL", &kills, &nkills);
-        if (sys.getenv("CWAL_PAUSE_DIR")) |v| pause_dir = std.mem.span(v);
-        if (sys.getenv("CWAL_LABEL")) |v| label = std.mem.span(v);
+        if (os.getenv("CWAL_PAUSE_DIR")) |v| pause_dir = std.mem.span(v);
+        if (os.getenv("CWAL_LABEL")) |v| label = std.mem.span(v);
     }
 
     fn matches(list: []Hit, name: []const u8) bool {
@@ -2219,17 +2046,16 @@ pub const test_delay = struct {
         defer resumed(record);
         var buf: [1100]u8 = undefined;
         const reached = bufPrintZ(&buf, "{s}/{s}.{s}.reached", .{ dir, label, name }) catch return;
-        const fd = libc.open(reached.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
-        if (fd >= 0) _ = sys.close(fd);
+        if (os.open(reached, .{ .access = .write, .create = true })) |fd| os.close(fd) else |_| {}
         const go = bufPrintZ(&buf, "{s}/{s}.{s}.go", .{ dir, label, name }) catch return;
         const deadline = monotonicNs() + 120 * std.time.ns_per_s;
-        while (sys.access(go.ptr, sys.F_OK) != 0) {
+        while (!os.exists(go)) {
             if (monotonicNs() > deadline) {
                 std.debug.print("pause {s}: timed out\n", .{name});
                 resumed(record);
-                sys._exit(5);
+                os.exit(5);
             }
-            _ = sys.usleep(1000);
+            os.sleepUs(1000);
         }
     }
 
@@ -2249,8 +2075,8 @@ fn registerHooks() void {
     test_delay.alive_delay_us = @intCast(envU64("CWAL_ALIVE_DELAY_US") orelse 0);
     test_delay.hdr_delay_us = @intCast(envU64("CWAL_HDR_DELAY_US") orelse 0);
     test_delay.parsePoints();
-    if (sys.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
-    if (sys.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
+    if (os.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
+    if (os.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
     test_delay.parseHits();
 }
 
@@ -2336,7 +2162,7 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             f.path = open_name;
         }
     }
-    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and sys.access(open_name, sys.F_OK) != 0;
+    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and !os.exists(open_name);
     const rc = unix_vfs.*.xOpen.?(unix_vfs, open_name, f.real, flags, out_flags);
     if (rc != c.SQLITE_OK) {
         if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);
@@ -2674,7 +2500,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             test_delay.point("ckpt-post-dec");
         }
         if (cn.ckpt_ex[f.member] and offset == wal_read_lock0 and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and hooks and test_delay.ckpt_scan_delay_us != 0) {
-            _ = sys.usleep(test_delay.ckpt_scan_delay_us);
+            os.sleepUs(test_delay.ckpt_scan_delay_us);
         }
     }
     if (conn) |cn| if (offset == 1 and n >= 2 and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE) cn.rebuilt(f.member);
@@ -2789,7 +2615,7 @@ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
             const b = slotBit(f.member);
             if (conn.in_commit and conn.frame_seen & b != 0 and conn.write_locked & b != 0) {
                 test_delay.hitm("hdr-m", f.member);
-                if (test_delay.hdr_delay_us > 0) _ = sys.usleep(test_delay.hdr_delay_us);
+                if (test_delay.hdr_delay_us > 0) os.sleepUs(test_delay.hdr_delay_us);
             }
         }
     }
@@ -2829,7 +2655,7 @@ const LastCommit = struct { start: i64, end: i64 = 0, writes_page: bool, page_fr
 /// chain. Null if the WAL holds no valid commit.
 fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(fd, &header, header.len, 0) != header.len) return null;
+    if (os.pread(fd, &header, header.len, 0) != header.len) return null;
     const magic = std.mem.readInt(u32, header[0..4], .big);
     if (magic & 0xffff_fffe != 0x377f_0682) return null;
     const big = magic & 1 != 0;
@@ -2849,7 +2675,7 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     var last_frame: i64 = 0;
     var offset: i64 = wal_header_size;
     while (true) : (offset += @intCast(frame_size)) {
-        if (libc.pread(fd, frame.ptr, frame_size, offset) != frame_size) break;
+        if (os.pread(fd, frame.ptr, frame_size, offset) != frame_size) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
         if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
         walChecksum(big, frame[0..8], &s);
@@ -2899,7 +2725,7 @@ const WalTail = struct {
 fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail {
     var tail: WalTail = .{};
     var header: [wal_header_size]u8 = undefined;
-    const got = libc.pread(fd, &header, header.len, 0);
+    const got = os.pread(fd, &header, header.len, 0);
     if (got < 0) return error.Io;
     if (got != header.len) return tail;
     const magic = std.mem.readInt(u32, header[0..4], .big);
@@ -2922,13 +2748,13 @@ fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail 
         }
         // The checksum chain goes on from the last kept frame's.
         var sums: [8]u8 = undefined;
-        if (libc.pread(fd, &sums, sums.len, offset - @as(i64, @intCast(frame_size)) + 16) != sums.len) return error.Io;
+        if (os.pread(fd, &sums, sums.len, offset - @as(i64, @intCast(frame_size)) + 16) != sums.len) return error.Io;
         s = .{ std.mem.readInt(u32, sums[0..4], .big), std.mem.readInt(u32, sums[4..8], .big) };
     };
     var start = offset;
     var marked = false;
     while (true) : (offset += @intCast(frame_size)) {
-        const n = libc.pread(fd, frame.ptr, frame_size, offset);
+        const n = os.pread(fd, frame.ptr, frame_size, offset);
         if (n < 0) return error.Io;
         if (n != frame_size) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
@@ -3022,32 +2848,15 @@ pub const FileId = struct {
     }
 };
 
-/// stat(2) of a path, following symlinks; null (errno set) if it fails.
-/// Zig's libc bindings give struct stat only outside Linux, and statx(2)
-/// on Linux.
+/// The file at a path, following symlinks; null if that fails.
 pub fn fileId(path: [*:0]const u8) ?FileId {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true, .BTIME = true }, &stx) != 0) return null;
-        const btime = if (stx.mask.BTIME) birthStamp(stx.btime.sec, stx.btime.nsec) else 0;
-        return .{ .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor, .ino = stx.ino, .links = stx.nlink, .btime = btime };
-    }
-    var st: std.c.Stat = undefined;
-    if (std.c.stat(path, &st) != 0) return null;
-    const btime = if (@hasDecl(std.c.Stat, "birthtime")) birthStamp(st.birthtime().sec, st.birthtime().nsec) else 0;
-    return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink), .btime = btime };
-}
-
-/// A birth time as nanoseconds since the epoch; 0 (unknown) for none.
-fn birthStamp(sec: anytype, nsec: anytype) u64 {
-    if (sec <= 0) return 0;
-    return @as(u64, @intCast(sec)) *% std.time.ns_per_s +% @as(u64, @intCast(nsec));
+    return os.fileId(path) catch null;
 }
 
 /// A file's identity, size and change times. Equal stamps mean nothing
 /// wrote the file in between, up to the file system's timestamp
 /// granularity: a same-size write within one tick goes unseen.
-const FileStamp = extern struct {
+pub const FileStamp = extern struct {
     dev: u64 = 0,
     ino: u64 = 0,
     size: u64 = 0,
@@ -3061,36 +2870,6 @@ const FileStamp = extern struct {
     }
 };
 
-/// stat(2) of a path, following symlinks; null if it fails.
-fn fileStamp(path: [*:0]const u8) ?FileStamp {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &stx) != 0) return null;
-        return .{
-            .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor,
-            .ino = stx.ino,
-            .size = stx.size,
-            .mtime_sec = stx.mtime.sec,
-            .mtime_nsec = stx.mtime.nsec,
-            .ctime_sec = stx.ctime.sec,
-            .ctime_nsec = stx.ctime.nsec,
-        };
-    }
-    var st: std.c.Stat = undefined;
-    if (std.c.stat(path, &st) != 0) return null;
-    const mtime = st.mtime();
-    const ctime = st.ctime();
-    return .{
-        .dev = @bitCast(@as(i64, st.dev)),
-        .ino = @intCast(st.ino),
-        .size = @intCast(st.size),
-        .mtime_sec = @intCast(mtime.sec),
-        .mtime_nsec = @intCast(mtime.nsec),
-        .ctime_sec = @intCast(ctime.sec),
-        .ctime_nsec = @intCast(ctime.nsec),
-    };
-}
-
 /// Header and checkpoint info of a member's wal-index (`-shm`), read raw:
 /// the first connection to open the member truncates it.
 const ShmHead = [136]u8;
@@ -3098,11 +2877,10 @@ const ShmHead = [136]u8;
 fn readShmHead(path: [:0]const u8) ?ShmHead {
     var buf: [1100]u8 = undefined;
     const shm_path = bufPrintZ(&buf, "{s}-shm", .{path}) catch return null;
-    const fd = libc.open(shm_path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return null;
-    defer _ = sys.close(fd);
+    const fd = os.open(shm_path, .{}) catch return null;
+    defer os.close(fd);
     var shm: ShmHead = undefined;
-    if (libc.pread(fd, &shm, shm.len, 0) != shm.len) return null;
+    if (os.pread(fd, &shm, shm.len, 0) != shm.len) return null;
     return shm;
 }
 
@@ -3120,7 +2898,7 @@ fn backfilledPast(head: ?ShmHead, wal_fd: c_int, keep: i64) Error!bool {
     // Two equal, initialised copies of the header.
     if (!std.mem.eql(u8, shm[0..48], shm[48..96]) or shm[12] == 0) return false;
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
+    if (os.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     // A restart increments salt-1 (walRestartHdr); both are stored big-endian.
     if (std.mem.readInt(u32, shm[32..36], .big) == std.mem.readInt(u32, header[16..20], .big) +% 1) return true;
     if (!std.mem.eql(u8, shm[32..40], header[16..24])) return false;
@@ -3140,7 +2918,7 @@ fn noneAttemptedPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
     const shm = head orelse return false;
     if (!hdrValid(shm[0..48], shm[0..48]) or std.mem.readInt(u32, shm[108..112], native_endian) == 0) return false;
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return false;
+    if (os.pread(wal_fd, &header, header.len, 0) != header.len) return false;
     if (!std.mem.eql(u8, shm[32..40], header[16..24])) return false;
     const frame_size: i64 = wal_frame_header_size + @as(i64, std.mem.readInt(u32, header[8..12], .big));
     const kept: u32 = @intCast(@divTrunc(keep - wal_header_size, frame_size));
@@ -3211,24 +2989,14 @@ fn resetShm(path: [:0]const u8) Error!void {
     const shm = bufPrintZ(&buf, "{s}-shm", .{path}) catch return error.Io;
     if (fault.mutated("shm-unlink")) {
         fault.event("recover-reset-shm");
-        _ = sys.unlink(shm.ptr);
+        os.unlink(shm) catch {};
         return;
     }
-    const fd = libc.open(shm.ptr, sys.O_RDWR | sys.O_CLOEXEC | sys.O_NOFOLLOW, 0);
-    if (fd < 0) return if (std.c._errno().* == sys.ENOENT) {} else error.Io;
-    defer _ = sys.close(fd);
-    if (!fault.mutated("no-shm-dms-check")) {
-        var fl = std.mem.zeroes(sys.struct_flock);
-        fl.l_type = @intCast(sys.F_WRLCK);
-        fl.l_whence = sys.SEEK_SET;
-        fl.l_start = shm_dms;
-        fl.l_len = 1;
-        while (sys.fcntl(fd, sys.F_SETLK, &fl) != 0) {
-            if (std.c._errno().* != sys.EINTR) return error.Busy;
-        }
-    }
+    const fd = os.open(shm, .{ .access = .read_write, .no_follow = true }) catch |err| return if (err == error.NotFound) {} else error.Io;
+    defer os.close(fd);
+    if (!fault.mutated("no-shm-dms-check") and !os.tryProcessLock(fd, shm_dms)) return error.Busy;
     fault.event("recover-reset-shm");
-    if (sys.ftruncate(fd, 3) != 0) return error.Io;
+    os.truncate(fd, 3) catch return error.Io;
 }
 
 /// Whether database page `page` in the file at `path` equals the WAL frame
@@ -3239,11 +3007,11 @@ fn resetShm(path: [:0]const u8) Error!void {
 /// of the database would drop its handle's POSIX locks.
 fn pageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, page: u32, frame: i64) Error!bool {
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
+    if (os.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     const page_size: usize = std.mem.readInt(u32, header[8..12], .big);
     const buf = std.heap.c_allocator.alloc(u8, 2 * page_size) catch return error.Io;
     defer std.heap.c_allocator.free(buf);
-    if (libc.pread(wal_fd, buf.ptr, page_size, frame + wal_frame_header_size) != page_size) return error.Io;
+    if (os.pread(wal_fd, buf.ptr, page_size, frame + wal_frame_header_size) != page_size) return error.Io;
     const at: i64 = @as(i64, page - 1) * @as(i64, @intCast(page_size));
     if (!try readDatabase(db, path, buf[page_size..], at)) return false;
     return std.mem.eql(u8, buf[0..page_size], buf[page_size..]);
@@ -3314,7 +3082,7 @@ const written_unit = 4096;
 fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, start: i64, end: i64, partial: bool) Error!bool {
     const allocator = std.heap.c_allocator;
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
+    if (os.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     const page_size: usize = std.mem.readInt(u32, header[8..12], .big);
     const compared = if (partial and !fault.mutated("whole-page-only")) @min(page_size, written_unit) else page_size;
     const frame_size: i64 = wal_frame_header_size + @as(i64, @intCast(page_size));
@@ -3326,7 +3094,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int,
     var fh: [wal_frame_header_size]u8 = undefined;
     var offset: i64 = wal_header_size;
     while (offset < start) : (offset += frame_size) {
-        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        if (os.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         earlier.put(allocator, std.mem.readInt(u32, fh[0..4], .big), {}) catch return error.Io;
         const commit_pages = std.mem.readInt(u32, fh[4..8], .big);
         if (commit_pages != 0) kept_pages = commit_pages;
@@ -3338,7 +3106,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int,
     var torn_pages: u32 = 0;
     offset = start;
     while (offset < end) : (offset += frame_size) {
-        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        if (os.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         const page = std.mem.readInt(u32, fh[0..4], .big);
         if (!earlier.contains(page)) torn.put(allocator, page, offset) catch return error.Io;
         const commit_pages = std.mem.readInt(u32, fh[4..8], .big);
@@ -3362,7 +3130,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int,
         const page = entry.key_ptr.*;
         if (kept_pages != 0 and page > kept_pages) continue;
         if (lowest != null and page > lowest.?) continue;
-        if (libc.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
+        if (os.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
         const at: i64 = @as(i64, page - 1) * @as(i64, @intCast(page_size));
         if (try readDatabase(db, path, buf[page_size..], at) and std.mem.eql(u8, buf[0..compared], buf[page_size..][0..compared])) lowest = page;
     }
@@ -3378,7 +3146,7 @@ fn tornPageCheckpointed(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int,
 fn keptPagesCut(file: *c.sqlite3_file, wal_fd: c_int, start: i64) Error!bool {
     const allocator = std.heap.c_allocator;
     var header: [wal_header_size]u8 = undefined;
-    if (libc.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
+    if (os.pread(wal_fd, &header, header.len, 0) != header.len) return error.Io;
     const page_size: i64 = std.mem.readInt(u32, header[8..12], .big);
     var bytes: c.sqlite3_int64 = 0;
     if (file.pMethods.*.xFileSize.?(file, &bytes) != c.SQLITE_OK) return error.Io;
@@ -3389,7 +3157,7 @@ fn keptPagesCut(file: *c.sqlite3_file, wal_fd: c_int, start: i64) Error!bool {
     var fh: [wal_frame_header_size]u8 = undefined;
     var offset: i64 = wal_header_size;
     while (offset < start) : (offset += wal_frame_header_size + page_size) {
-        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        if (os.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         const page = std.mem.readInt(u32, fh[0..4], .big);
         if (page > in_file) past.put(allocator, page, {}) catch return error.Io;
         const commit_pages = std.mem.readInt(u32, fh[4..8], .big);
@@ -3422,13 +3190,13 @@ fn lowerPageUncopied(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, en
     var fh: [wal_frame_header_size]u8 = undefined;
     var offset: i64 = wal_header_size;
     while (offset < end) : (offset += frame_size) {
-        if (libc.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
+        if (os.pread(wal_fd, &fh, fh.len, offset) != fh.len) return error.Io;
         const page = std.mem.readInt(u32, fh[0..4], .big);
         if (page < below and (size == 0 or page <= size)) newest.put(allocator, page, offset) catch return error.Io;
     }
     var it = newest.iterator();
     while (it.next()) |entry| {
-        if (libc.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
+        if (os.pread(wal_fd, buf.ptr, page_size, entry.value_ptr.* + wal_frame_header_size) != page_size) return error.Io;
         const at: i64 = @as(i64, entry.key_ptr.* - 1) * @as(i64, @intCast(page_size));
         if (!try readDatabase(db, path, buf[page_size..], at) or !std.mem.eql(u8, buf[0..page_size], buf[page_size..])) return true;
     }
@@ -4483,7 +4251,7 @@ pub const Conn = struct {
             c.SQLITE_INSERT, c.SQLITE_UPDATE, c.SQLITE_DELETE, c.SQLITE_DROP_TABLE, c.SQLITE_DROP_TEMP_TABLE => isMarker(a1),
             c.SQLITE_ALTER_TABLE, c.SQLITE_CREATE_TRIGGER, c.SQLITE_CREATE_TEMP_TRIGGER => isMarker(a2),
             c.SQLITE_PRAGMA => a2 != null and (isName(a1, "journal_mode") or isName(a1, "locking_mode") or isName(a1, "synchronous") or isName(a1, "writable_schema") or
-                (full_fsync and (isName(a1, "fullfsync") or isName(a1, "checkpoint_fullfsync")))),
+                (os.full_fsync and (isName(a1, "fullfsync") or isName(a1, "checkpoint_fullfsync")))),
             // Also refuses VACUUM and VACUUM INTO, which attach their
             // output as `vacuum_db` (sqlite3RunVacuum) through this check,
             // unless `beginVacuum` approved them.
@@ -4520,10 +4288,10 @@ pub const Conn = struct {
     /// the set open any more although one had at the `-alive` check.
     fn aloneAfterMapping(conn: *Conn) Error!bool {
         if (conn.opened_alone or fault.mutated("no-late-alone")) return false;
-        if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) return true;
+        if (lock(conn.alive_fd, .exclusive, .no_wait)) return true;
         // A failed conversion drops the shared lock (flock(2)). Take it back:
         // only openers holding the gate take `-alive` exclusively.
-        if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+        if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
         return false;
     }
 
@@ -4562,7 +4330,7 @@ pub const Conn = struct {
         if (options.mode == .cwal) {
             // Connection-wide: SQLite's commit and checkpoint syncs on every
             // member become F_FULLFSYNC.
-            if (full_fsync) try conn.exec("pragma fullfsync=1; pragma checkpoint_fullfsync=1");
+            if (os.full_fsync) try conn.exec("pragma fullfsync=1; pragma checkpoint_fullfsync=1");
             // Every member must be in WAL mode. Switch one that is not (WAL
             // mode persists); this fails while another connection has it
             // open in another mode.
@@ -4672,15 +4440,14 @@ pub const Conn = struct {
     fn memberTail(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!WalTail {
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
-        const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return if (std.c._errno().* == sys.ENOENT) .{} else error.Io;
-        defer _ = sys.close(fd);
+        const fd = os.open(wal, .{}) catch |err| return if (err == error.NotFound) .{} else error.Io;
+        defer os.close(fd);
         return walTail(fd, saved, num, mask);
     }
 
     fn releaseGate(conn: *Conn) void {
         if (!conn.gate_held) return;
-        _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
+        os.unlockFile(conn.gate_fd);
         conn.gate_held = false;
     }
 
@@ -4726,10 +4493,10 @@ pub const Conn = struct {
 
     fn takeAlone(conn: *Conn, over_prepares: bool) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
-        if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
-        defer _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
-        if (!lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
-            if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+        if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
+        defer os.unlockFile(conn.gate_fd);
+        if (!lock(conn.alive_fd, .exclusive, .no_wait)) {
+            if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
             return false;
         }
         const exempt_was = conn.hold_exempt;
@@ -4737,7 +4504,7 @@ pub const Conn = struct {
         const acquired = conn.acquireDeclared(conn.present, conn.present);
         conn.hold_exempt = exempt_was;
         acquired catch |err| {
-            _ = lock(conn.alive_fd, sys.LOCK_SH);
+            _ = lock(conn.alive_fd, .shared, .wait);
             return err;
         };
         conn.releaseAll();
@@ -4748,9 +4515,9 @@ pub const Conn = struct {
     /// Share `-alive` again after `holdAlone`.
     pub fn releaseAlone(conn: *Conn) Error!void {
         conn.alone_held = false;
-        if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
-        defer _ = sys.flock(conn.gate_fd, sys.LOCK_UN);
-        if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+        if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
+        defer os.unlockFile(conn.gate_fd);
+        if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
     }
 
     /// Run `sql` with the authorizer's marker-table checks suspended, for a
@@ -4770,11 +4537,11 @@ pub const Conn = struct {
         if (!fault.mutated("close-ignores-fence")) conn.opened_alone = false;
         // Unmap the wal-indexes and leave `-alive` under the gate (see
         // openCoordination).
-        if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, sys.LOCK_EX);
+        if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, .exclusive, .wait);
         // The last handle to close checkpoints on close (SQLite's EXCLUSIVE
         // lock, see ioLock) if no commit is unfinished. A failed conversion
         // drops the shared `-alive` lock, which a closer under the gate may.
-        if (conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
+        if (conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, .exclusive, .no_wait)) {
             const masks = conn.pageMasks();
             if (masks.win | masks.fence == 0) conn.alone_held = true;
         }
@@ -4793,32 +4560,30 @@ pub const Conn = struct {
             if (conn.stampMembers(&page.stamps)) @atomicStore(u32, &page.clean, 1, .seq_cst);
             if (hooks) snap_model.written(conn.snap_fd, page);
         };
-        // std.c's munmap, not cwal_sys's: generated C must not declare
-        // the same libc function twice with different types.
         if (conn.snap) |page| {
-            _ = std.c.munmap(@ptrCast(@alignCast(page)), snap_page_size);
+            os.unmap(@ptrCast(@alignCast(page)), snap_page_size);
             if (hooks) snap_model.closed(conn.paths[0]);
         }
         conn.snap = null;
         // Closing the lock file releases this handle's writer slot and
         // reservations.
         for ([_]*c_int{ &conn.lock_fd, &conn.snap_fd, &conn.alive_fd }) |fd| {
-            if (fd.* >= 0) _ = sys.close(fd.*);
+            if (fd.* >= 0) os.close(fd.*);
             fd.* = -1;
         }
         conn.releaseGate();
-        if (conn.gate_fd >= 0) _ = sys.close(conn.gate_fd);
+        if (conn.gate_fd >= 0) os.close(conn.gate_fd);
         conn.gate_fd = -1;
         // Give up the members last: until here this handle had them open.
         // A close that could not checkpoint main gives up retained members
         // too, as a crash would (#295 section 9.3).
         for (&conn.own_fd, &conn.claimed_fd) |*fd, *claimed| {
             for ([_]*c_int{ fd, claimed }) |each| {
-                if (each.* >= 0) _ = sys.close(each.*);
+                if (each.* >= 0) os.close(each.*);
                 each.* = -1;
             }
         }
-        for (conn.retained.items) |kept| _ = sys.close(kept.fd);
+        for (conn.retained.items) |kept| os.close(kept.fd);
         conn.retained.deinit(allocator);
         if (conn.id != 0) {
             @atomicStore(u64, &registry_set[conn.id], 0, .seq_cst);
@@ -5362,8 +5127,7 @@ pub const Conn = struct {
         _ = conn;
         std.debug.assert(r.depth > 0 and floor != 0);
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const fd = repl_source.openFile(try leasePath(&buf, r), sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        const fd = os.open(try leasePath(&buf, r), .{ .access = .read_write, .create = true }) catch return error.Io;
         for (0..repl_source.max_export_pins) |i| {
             // Test mutation: take slot 0 without its lock.
             if (fault.mutated("export-pin-slot-shared")) {
@@ -5374,7 +5138,7 @@ pub const Conn = struct {
             @atomicStore(u64, &r.shared.export_pins[i], floor, .seq_cst);
             return .{ .fd = fd, .slot = @intCast(i) };
         }
-        _ = sys.close(fd);
+        os.close(fd);
         return error.Busy;
     }
 
@@ -5385,7 +5149,7 @@ pub const Conn = struct {
         // Test mutation: a pin never released.
         if (fault.mutated("export-pin-kept")) return;
         @atomicStore(u64, &r.shared.export_pins[pin.slot], 0, .seq_cst);
-        _ = sys.close(pin.fd);
+        os.close(pin.fd);
     }
 
     /// Whether a bootstrap export is copying (#575: a bind waits for it).
@@ -5417,14 +5181,13 @@ pub const Conn = struct {
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var fd: c_int = -1;
         defer if (fd >= 0) {
-            _ = sys.close(fd);
+            os.close(fd);
         };
         for (0..repl_source.max_export_pins) |i| {
             if (@atomicLoad(u64, &r.shared.export_pins[i], .seq_cst) == 0) continue;
             if (fd < 0) {
                 const path = leasePath(&buf, r) catch return true;
-                fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-                if (fd < 0) return true;
+                fd = os.open(path, .{}) catch return true;
             }
             // A fresh description: this handle's own export counts as held.
             if (ofd.heldElsewhere(fd, repl_source.exportPinByte(i))) return true;
@@ -5515,7 +5278,7 @@ pub const Conn = struct {
             var waited_ms: u32 = 0;
             while (lives[m] == null) : (waited_ms += 1) {
                 if (waited_ms == 100) return null;
-                _ = sys.usleep(1000);
+                os.sleepUs(1000);
                 lives[m] = conn.replLive(m);
             }
         }
@@ -5572,10 +5335,9 @@ pub const Conn = struct {
         const r = conn.repl orelse return error.ProtocolViolation;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return error.Io;
-        const fd = repl_source.openFile(path, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
+        const fd = os.open(path, .{ .access = .read_write, .create = true }) catch return error.Io;
         if (!ofd.tryLock(fd, 0, .exclusive)) {
-            _ = sys.close(fd);
+            os.close(fd);
             return error.Busy;
         }
         return fd;
@@ -5587,9 +5349,8 @@ pub const Conn = struct {
         const r = conn.repl orelse return false;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return false;
-        const fd = repl_source.openFile(path, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return false;
-        defer _ = sys.close(fd);
+        const fd = os.open(path, .{}) catch return false;
+        defer os.close(fd);
         return ofd.heldElsewhere(fd, 0);
     }
 
@@ -5668,13 +5429,12 @@ pub const Conn = struct {
         if (!hooks or !fault.debug) return;
         var pbuf: [1100]u8 = undefined;
         const path = bufPrintZ(&pbuf, "{s}-cwal-debug", .{conn.paths[0]}) catch return;
-        const fd = libc.open(path.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, @as(c_uint, 0o644));
-        if (fd < 0) return;
-        defer _ = sys.close(fd);
+        const fd = os.open(path, .{ .access = .write, .create = true, .append = true }) catch return;
+        defer os.close(fd);
         var buf: [512]u8 = undefined;
-        const head = std.fmt.bufPrint(&buf, "{d} {s} ev={d} ", .{ sys.getpid(), @tagName(conn.role), fault.count() }) catch return;
+        const head = std.fmt.bufPrint(&buf, "{d} {s} ev={d} ", .{ os.processId(), @tagName(conn.role), fault.count() }) catch return;
         const body = std.fmt.bufPrint(buf[head.len..], fmt ++ "\n", args) catch return;
-        _ = sys.write(fd, &buf, head.len + body.len);
+        os.append(fd, buf[0 .. head.len + body.len]);
     }
 
     fn queryIs(conn: *Conn, sql: [:0]const u8, want: []const u8) Error!bool {
@@ -5810,18 +5570,14 @@ pub const Conn = struct {
     fn openSideFile(base: []const u8, suffix: []const u8) Error!c_int {
         var buf: [1100]u8 = undefined;
         const path = bufPrintZ(&buf, "{s}-cwal-{s}", .{ base, suffix }) catch return error.Io;
-        const creating = fault.powerLoss() and sys.access(path.ptr, sys.F_OK) != 0;
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, @as(c_uint, 0o644));
-        if (fd < 0) return error.Io;
+        const creating = fault.powerLoss() and !os.exists(path);
+        const fd = os.open(path, .{ .access = .read_write, .create = true }) catch return error.Io;
         if (creating) overlay.created(path);
         return fd;
     }
 
-    fn lock(fd: c_int, op: c_int) bool {
-        while (true) {
-            if (sys.flock(fd, op) == 0) return true;
-            if (std.c._errno().* != sys.EINTR) return false;
-        }
+    fn lock(fd: c_int, kind: os.Access, wait: os.Wait) bool {
+        return if (os.lockFile(fd, kind, wait)) |_| true else |_| false;
     }
 
     /// `-alive` is held shared by every open handle and taken exclusively
@@ -5841,26 +5597,25 @@ pub const Conn = struct {
     fn openCoordination(conn: *Conn) Error!void {
         conn.gate_fd = try conn.openLockFile("gate");
         if (!fault.mutated("no-open-gate")) {
-            if (!lock(conn.gate_fd, sys.LOCK_EX)) return error.Io;
+            if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
             conn.gate_held = true;
         }
         conn.alive_fd = try conn.openLockFile("alive");
         conn.lock_fd = try conn.openLockFile("lock");
         conn.snap_fd = try conn.openLockFile("snap");
         const snap_size = fileSize(conn.snap_fd) orelse return error.Io;
-        if (snap_size < snap_page_size and sys.ftruncate(conn.snap_fd, snap_page_size) != 0) return error.Io;
-        const mapped = libc.mmapShared(snap_page_size, sys.PROT_READ | sys.PROT_WRITE, conn.snap_fd) orelse return error.Io;
-        conn.snap = @ptrCast(@alignCast(mapped));
+        if (snap_size < snap_page_size) os.truncate(conn.snap_fd, snap_page_size) catch return error.Io;
+        conn.snap = @ptrCast(os.mapShared(conn.snap_fd, snap_page_size) orelse return error.Io);
         if (hooks) snap_model.opened(conn.paths[0], conn.snap_fd, conn.snap.?, snap_size < snap_page_size);
 
         fault.event("open-alive");
-        if (lock(conn.alive_fd, sys.LOCK_EX | sys.LOCK_NB)) {
+        if (lock(conn.alive_fd, .exclusive, .no_wait)) {
             conn.opened_alone = true;
             // `recover` reads the heads once it owns every member (#351).
             if (fault.mutated("heads-before-ownership")) conn.readShmHeads();
             try conn.recoverAlone();
         } else {
-            if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+            if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
             // The handle that opened alone initialised the page before it
             // shared `-alive`; another layout is another build's page.
             if (@atomicLoad(u32, &conn.snap.?.layout, .seq_cst) != snap_layout) {
@@ -5882,7 +5637,7 @@ pub const Conn = struct {
                 if (conn.onlyHandleInProcess()) conn.readShmHeads();
             } else if (fault.mutated("heads-despite-handle") or !conn.otherHandleOfSet()) conn.readShmHeads();
             test_delay.pause("open-shared");
-            if (hooks and test_delay.alive_delay_us != 0) _ = sys.usleep(test_delay.alive_delay_us);
+            if (hooks and test_delay.alive_delay_us != 0) os.sleepUs(test_delay.alive_delay_us);
         }
         if (conn.role == .writer) try conn.claimWriterSlot();
         test_delay.hit("open-sqlite");
@@ -5980,8 +5735,7 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             if (!path_keyed) {
                 // A missing member fails later, when SQLite opens it.
-                ids[i] = fileId(conn.paths[i].ptr);
-                if (ids[i] == null and std.c._errno().* != sys.ENOENT) return error.Io;
+                ids[i] = os.fileId(conn.paths[i].ptr) catch |err| if (err == error.NotFound) null else return error.Io;
             }
             for (0..i) |j| {
                 if (!conn.has(j)) continue;
@@ -6020,28 +5774,29 @@ pub const Conn = struct {
     fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
-        defer _ = sys.close(gate);
-        if (!lock(gate, sys.LOCK_EX)) return error.Io;
+        defer os.close(gate);
+        if (!lock(gate, .exclusive, .wait)) return error.Io;
         const fd = try openSideFile(path, "own");
-        errdefer _ = sys.close(fd);
-        if (sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB) == 0) {
-            const wrote = libc.pwrite(fd, id.ptr, id.len, 0);
-            if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len or sys.ftruncate(fd, @intCast(id.len)) != 0) return error.Io;
+        errdefer os.close(fd);
+        const unowned = if (os.lockFile(fd, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
+        if (unowned) {
+            const wrote = os.pwrite(fd, id.ptr, id.len, 0);
+            if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
+            os.truncate(fd, id.len) catch return error.Io;
             // flock(2) converts by unlocking first; openers wait at the gate.
-            if (!lock(fd, sys.LOCK_SH)) return error.Io;
+            if (!lock(fd, .shared, .wait)) return error.Io;
             return fd;
         }
-        if (std.c._errno().* != sys.EWOULDBLOCK) return error.Io;
         // Owned: only by holders of shared locks, since the exclusive lock is
         // taken only under the gate.
         const size = fileSize(fd) orelse return error.Io;
         if (size != id.len) return error.MemberOwned;
         const recorded = allocator.alloc(u8, id.len) catch return error.Io;
         defer allocator.free(recorded);
-        const got = libc.pread(fd, recorded.ptr, recorded.len, 0);
+        const got = os.pread(fd, recorded.ptr, recorded.len, 0);
         if (got < 0 or @as(usize, @intCast(got)) != id.len) return error.Io;
         if (!std.mem.eql(u8, recorded, id)) return error.MemberOwned;
-        if (!lock(fd, sys.LOCK_SH | sys.LOCK_NB)) return error.Io;
+        if (!lock(fd, .shared, .no_wait)) return error.Io;
         return fd;
     }
 
@@ -6053,8 +5808,8 @@ pub const Conn = struct {
         own: c_int,
 
         pub fn release(u: Unowned) void {
-            _ = sys.close(u.own);
-            _ = sys.close(u.gate);
+            os.close(u.own);
+            os.close(u.gate);
         }
     };
 
@@ -6064,18 +5819,15 @@ pub const Conn = struct {
         const full = try fullPath(path);
         defer allocator.free(full);
         const gate = try openSideFile(full, "mgate");
-        errdefer _ = sys.close(gate);
-        if (!lock(gate, sys.LOCK_EX)) return error.Io;
+        errdefer os.close(gate);
+        if (!lock(gate, .exclusive, .wait)) return error.Io;
         const own = try openSideFile(full, "own");
-        if (sys.flock(own, sys.LOCK_EX | sys.LOCK_NB) != 0) {
-            const held = std.c._errno().* == sys.EWOULDBLOCK;
-            _ = sys.close(own);
-            if (held) {
-                _ = sys.close(gate);
-                return null;
-            }
-            return error.Io;
-        }
+        os.lockFile(own, .exclusive, .no_wait) catch |err| {
+            os.close(own);
+            if (err != error.Busy) return error.Io;
+            os.close(gate);
+            return null;
+        };
         return .{ .gate = gate, .own = own };
     }
 
@@ -6208,17 +5960,12 @@ pub const Conn = struct {
         @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
         if (hooks) snap_model.written(conn.snap_fd, p);
-        if (!lock(conn.alive_fd, sys.LOCK_SH)) return error.Io;
+        if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
     }
 
-    /// Write `-cwal-snap`'s mapping to the disk: msync, which POSIX defines
-    /// for a shared mapping, then F_FULLFSYNC on Darwin, whose msync does
-    /// not flush the drive's write cache (`syncDurably`). On Linux, msync
-    /// with MS_SYNC syncs the file range as fdatasync does.
+    /// Write `-cwal-snap`'s mapping to the disk.
     fn syncSnap(conn: *Conn) Error!void {
-        const base: *align(std.heap.page_size_min) const anyopaque = @ptrCast(@alignCast(conn.snap.?));
-        if (std.c.msync(base, snap_page_size, std.c.MSF.SYNC) != 0) return error.Io;
-        if (full_fsync and syncDurably(conn.snap_fd) != 0) return error.Io;
+        os.syncMapping(@ptrCast(@alignCast(conn.snap.?)), snap_page_size, conn.snap_fd) catch return error.Io;
         if (hooks) snap_model.synced(conn.snap_fd, conn.snap.?);
     }
 
@@ -6292,7 +6039,7 @@ pub const Conn = struct {
         }
         var fds: [max_members]c_int = @splat(-1);
         defer for (fds) |fd| {
-            if (fd >= 0) _ = sys.close(fd);
+            if (fd >= 0) os.close(fd);
         };
         var keep: [max_members]i64 = @splat(0);
         var done: u32 = 0;
@@ -6338,8 +6085,7 @@ pub const Conn = struct {
                     }
                     var buf: [1100]u8 = undefined;
                     const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
-                    fds[i] = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-                    if (fds[i] < 0) return conn.refuseRecovery("no WAL", n);
+                    fds[i] = os.open(wal, .{ .access = .read_write }) catch return conn.refuseRecovery("no WAL", n);
                     const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
                     // A commit from outside the protocol on top of the torn
                     // one: that one is not the last, and dropping it would
@@ -6416,7 +6162,7 @@ pub const Conn = struct {
         for (0..max_members) |i| {
             stamps[i] = .{};
             if (!conn.has(i)) continue;
-            stamps[i] = fileStamp(conn.paths[i].ptr) orelse return false;
+            stamps[i] = os.fileStamp(conn.paths[i].ptr) orelse return false;
         }
         return true;
     }
@@ -6425,7 +6171,7 @@ pub const Conn = struct {
     fn membersUnchanged(conn: *Conn, stamps: *const [max_members]FileStamp) bool {
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            const now = fileStamp(conn.paths[i].ptr) orelse return false;
+            const now = os.fileStamp(conn.paths[i].ptr) orelse return false;
             if (!now.same(stamps[i])) return false;
         }
         return true;
@@ -6438,12 +6184,11 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             var buf: [1100]u8 = undefined;
             const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
-            const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-            if (fd < 0) {
-                if (std.c._errno().* == sys.ENOENT) continue;
+            const fd = os.open(wal, .{}) catch |err| {
+                if (err == error.NotFound) continue;
                 return true;
-            }
-            defer _ = sys.close(fd);
+            };
+            defer os.close(fd);
             const size = fileSize(fd) orelse return true;
             if (size > wal_header_size) return true;
         }
@@ -6460,7 +6205,7 @@ pub const Conn = struct {
     // -- Shared page ------------------------------------------------------------
 
     fn pageLock(conn: *Conn) void {
-        while (!ofd.lockWait(conn.lock_fd, lock_page, .exclusive)) _ = sys.usleep(100);
+        while (!ofd.lockWait(conn.lock_fd, lock_page, .exclusive)) os.sleepUs(100);
         const p = conn.snap.?;
         // A holder died mid-update: its version never became current.
         if (@atomicLoad(u64, &p.seq, .seq_cst) & 1 != 0) _ = @atomicRmw(u64, &p.seq, .Add, 1, .seq_cst);
@@ -6513,7 +6258,7 @@ pub const Conn = struct {
                 if (@atomicLoad(u64, &p.seq, .seq_cst) == s1) _ = @atomicRmw(u64, &p.seq, .Add, 1, .seq_cst);
                 conn.pageUnlock();
             }
-            _ = sys.usleep(20);
+            os.sleepUs(20);
         }
     }
 
@@ -6592,7 +6337,7 @@ pub const Conn = struct {
             }
             // The rebuild path then refuses the write as `Busy`.
             if (monotonicNs() > deadline) return true;
-            _ = sys.usleep(10);
+            os.sleepUs(10);
             if (readHeaderCopies(f, &hdr) orelse return true) return false;
         }
     }
@@ -6620,7 +6365,7 @@ pub const Conn = struct {
                 return;
             }
             if (tries > 100_000) return error.ProtocolViolation;
-            _ = sys.usleep(10);
+            os.sleepUs(10);
         }
     }
 
@@ -6689,7 +6434,7 @@ pub const Conn = struct {
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         while (!conn.tryR(m, ex)) {
             if (!wait or monotonicNs() > deadline) return error.Busy;
-            _ = sys.usleep(100);
+            os.sleepUs(100);
         }
         return conn.heldR(m, ex);
     }
@@ -6705,7 +6450,7 @@ pub const Conn = struct {
         var delay_us: u64 = @as(u64, 20) << @intCast(@min(conn.occ_fails[m], 6));
         while (!conn.tryR(m, true)) {
             if (monotonicNs() > deadline) return error.Busy;
-            _ = sys.usleep(@intCast(delay_us / 2 + conn.nextRandom() % (delay_us / 2 + 1)));
+            os.sleepUs(delay_us / 2 + conn.nextRandom() % (delay_us / 2 + 1));
             delay_us = @min(delay_us * 2, 4000);
         }
         return conn.heldR(m, true);
@@ -6878,7 +6623,7 @@ pub const Conn = struct {
         const deadline = monotonicNs() + ms * std.time.ns_per_ms;
         while (pinWriteLock(f) != c.SQLITE_OK) {
             if (monotonicNs() > deadline) return error.Busy;
-            _ = sys.usleep(100);
+            os.sleepUs(100);
         }
         return f;
     }
@@ -6893,13 +6638,12 @@ pub const Conn = struct {
         try conn.liveHeader(m, &hdr, true);
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
-        const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return;
-        defer _ = sys.close(fd);
+        const fd = os.open(wal, .{ .access = .read_write }) catch return;
+        defer os.close(fd);
         const mx = hdrMx(&hdr);
         var keep: i64 = emptied_wal_size;
         var file_hdr: [wal_header_size]u8 = undefined;
-        const got = libc.pread(fd, &file_hdr, file_hdr.len, 0);
+        const got = os.pread(fd, &file_hdr, file_hdr.len, 0);
         if (mx != 0) {
             if (got != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
             keep = frameEnd(&hdr);
@@ -7272,7 +7016,7 @@ pub const Conn = struct {
             while (realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
                 conn.stats.reset_waits += 1;
                 if (monotonicNs() > deadline) return;
-                _ = sys.usleep(100);
+                os.sleepUs(100);
             }
             held[m] = true;
         }
@@ -7395,7 +7139,7 @@ pub const Conn = struct {
         if (out.wait != .readers) return out;
         while (monotonicNs() <= deadline) {
             test_delay.hit("ckpt-wait");
-            _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
+            os.sleepUs(500 + conn.nextRandom() % 1000);
             const again = try conn.checkpointAttempt(m, mode);
             // An attempt that did not get R[m] has no frame counts.
             if (again.wait == .reservation) continue;
@@ -7509,7 +7253,7 @@ pub const Conn = struct {
             }
             conn.ckpt_skipped[member] = true;
             conn.ckpt_start[member] = @intCast(w >> 32);
-            if (hooks and test_delay.ckpt_open_delay_us != 0) _ = sys.usleep(test_delay.ckpt_open_delay_us);
+            if (hooks and test_delay.ckpt_open_delay_us != 0) os.sleepUs(test_delay.ckpt_open_delay_us);
             test_delay.hitm("open-skip-m", member);
             return true;
         }
@@ -7708,12 +7452,12 @@ pub const Conn = struct {
             fd = try acquireMember(path, identity_text);
         }
         const own_path = allocator.dupeSentinel(u8, path, 0) catch {
-            _ = sys.close(fd);
+            os.close(fd);
             return error.Io;
         };
         const own_schema = allocator.dupeSentinel(u8, schema, 0) catch {
             allocator.free(own_path);
-            _ = sys.close(fd);
+            os.close(fd);
             return error.Io;
         };
         // A member from here on: `present` first, so the gate treats its
@@ -7799,7 +7543,7 @@ pub const Conn = struct {
         if (retain != .release and !fault.mutated("own-release-early")) {
             conn.retainFd(s, conn.own_fd[s], retain);
         } else if (conn.own_fd[s] >= 0) {
-            _ = sys.close(conn.own_fd[s]);
+            os.close(conn.own_fd[s]);
         }
         conn.own_fd[s] = -1;
         conn.member_id[s] = null;
@@ -7865,7 +7609,7 @@ pub const Conn = struct {
                 i += 1;
                 continue;
             }
-            _ = sys.close(r.fd);
+            os.close(r.fd);
             conn.log("released retained member {d}", .{r.slot});
             _ = conn.retained.swapRemove(i);
         }
@@ -7904,7 +7648,7 @@ pub const Conn = struct {
         const fd = conn.claimed_fd[s];
         conn.claimed_fd[s] = -1;
         if (fd < 0) return;
-        if (retain != .release) conn.retainFd(s, fd, retain) else _ = sys.close(fd);
+        if (retain != .release) conn.retainFd(s, fd, retain) else os.close(fd);
     }
 
     /// FULL-checkpoint main until its database file holds its whole WAL,
@@ -7929,7 +7673,7 @@ pub const Conn = struct {
             const done = try conn.checkpointAttempt(m, mode);
             if (done.ran and done.log_frames == done.checkpointed_frames) return true;
             if (monotonicNs() > deadline) return false;
-            _ = sys.usleep(@intCast(500 + conn.nextRandom() % 1000));
+            os.sleepUs(500 + conn.nextRandom() % 1000);
         }
     }
 
@@ -7939,11 +7683,14 @@ pub const Conn = struct {
     pub fn lockGate(conn: *Conn) Error!void {
         if (conn.mode != .cwal or conn.gate_held) return error.ProtocolViolation;
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
-        while (sys.flock(conn.gate_fd, sys.LOCK_EX | sys.LOCK_NB) != 0) {
-            const e = std.c._errno().*;
-            if (e != sys.EWOULDBLOCK and e != sys.EINTR) return error.Io;
-            if (monotonicNs() > deadline) return error.Busy;
-            _ = sys.usleep(1000);
+        while (true) {
+            os.lockFile(conn.gate_fd, .exclusive, .no_wait) catch |err| {
+                if (err != error.Busy) return error.Io;
+                if (monotonicNs() > deadline) return error.Busy;
+                os.sleepUs(1000);
+                continue;
+            };
+            break;
         }
         conn.gate_held = true;
         // `opened_alone` with the gate lets SQLite take an EXCLUSIVE lock
@@ -8112,7 +7859,7 @@ pub const Conn = struct {
         defer conn.internal = false;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            if (i != 0 and gap_us != 0) _ = sys.usleep(gap_us);
+            if (i != 0 and gap_us != 0) os.sleepUs(gap_us);
             var buf: [96]u8 = undefined;
             const sql = bufPrintZ(&buf, "select 1 from {s}.sqlite_schema limit 0", .{conn.schemas[i]}) catch return error.Io;
             try conn.stepCached(&conn.pin_stmts[i], sql, null);
@@ -8133,7 +7880,7 @@ pub const Conn = struct {
         }
         for (0..max_members) |m| {
             if (!conn.has(m)) continue;
-            if (m != 0 and gap_us != 0) _ = sys.usleep(gap_us);
+            if (m != 0 and gap_us != 0) os.sleepUs(gap_us);
             conn.refused = .none;
             var snapshot: c.sqlite3_snapshot = .{ .hidden = conn.cut[m] };
             const rc = c.sqlite3_snapshot_open(conn.db, conn.schemas[m].ptr, &snapshot);
@@ -8367,13 +8114,12 @@ pub const Conn = struct {
     fn tornFramesCopied(conn: *Conn, m: usize, start: i64, last: u32) Error!bool {
         var buf: [1100]u8 = undefined;
         const wal = try memberWalPath(&buf, conn.paths[m]);
-        const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
-        defer _ = sys.close(fd);
+        const fd = os.open(wal, .{}) catch return error.Io;
+        defer os.close(fd);
         var header: [wal_header_size]u8 = undefined;
         const size = fileSize(fd) orelse return error.Io;
         if (size <= start) return false;
-        if (libc.pread(fd, &header, header.len, 0) != header.len) return error.Io;
+        if (os.pread(fd, &header, header.len, 0) != header.len) return error.Io;
         const frame_size: i64 = wal_frame_header_size + @as(i64, std.mem.readInt(u32, header[8..12], .big));
         const end = wal_header_size + frame_size * @min(@as(i64, last), @divTrunc(size - wal_header_size, frame_size));
         if (end <= start) return false;
@@ -9526,7 +9272,7 @@ pub const Conn = struct {
         const page_size: i64 = @intCast(out.len);
         if (same_gen) if (try walIndexFrame(f, pgno, hdrMx(saved))) |frame| {
             const off: i64 = wal_header_size + @as(i64, frame - 1) * (wal_frame_header_size + page_size) + wal_frame_header_size;
-            if (libc.pread(wal_fd, out.ptr, out.len, off) != out.len) return error.Io;
+            if (os.pread(wal_fd, out.ptr, out.len, off) != out.len) return error.Io;
             return;
         };
         const rc = ioRead(@ptrCast(f), out.ptr, @intCast(out.len), @as(i64, pgno - 1) * page_size);
@@ -9630,18 +9376,14 @@ pub const Conn = struct {
 
     /// Open a sidecar to read it. Tests fail it as a process out of
     /// descriptors.
-    fn openSidecar(path: [:0]const u8) c_int {
-        if (fault.shouldFail("prep-sidecar-open")) {
-            std.c._errno().* = sys.EMFILE;
-            return -1;
-        }
-        return libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    fn openSidecar(path: [:0]const u8) os.Error!c_int {
+        if (fault.shouldFail("prep-sidecar-open")) return error.Io;
+        return os.open(path, .{});
     }
 
     fn readSidecarFile(path: [:0]const u8, xid: ?*const Xid) SidecarError!?Sidecar {
-        const fd = openSidecar(path);
-        if (fd < 0) return if (std.c._errno().* == sys.ENOENT) null else error.Io;
-        defer _ = sys.close(fd);
+        const fd = openSidecar(path) catch |err| return if (err == error.NotFound) null else error.Io;
+        defer os.close(fd);
         const size = fileSize(fd) orelse return error.Io;
         if (size < sidecar_header_size + 4) return error.ProtocolViolation;
         if (fault.shouldFail("prep-sidecar-alloc")) return error.Io;
@@ -9650,7 +9392,7 @@ pub const Conn = struct {
         defer if (!ok) std.heap.c_allocator.free(bytes);
         var done: usize = 0;
         while (done < bytes.len) {
-            const n = if (fault.shouldFail("prep-sidecar-read")) -1 else libc.pread(fd, bytes[done..].ptr, bytes.len - done, done);
+            const n = if (fault.shouldFail("prep-sidecar-read")) -1 else os.pread(fd, bytes[done..].ptr, bytes.len - done, done);
             if (n < 0) return error.Io;
             if (n == 0) return error.ProtocolViolation;
             done += @intCast(n);
@@ -9747,12 +9489,12 @@ pub const Conn = struct {
                 if (retired) |r| {
                     var buf: [1100]u8 = undefined;
                     const other = retiredSidecarPath(&buf, main_path, &xid) catch return error.Io;
-                    if (sys.access(other.ptr, sys.F_OK) != 0) r.* += 1;
+                    if (!os.exists(other)) r.* += 1;
                 }
                 if (!remove_tmp) continue;
                 var buf: [1100]u8 = undefined;
                 const tmp = bufPrintZ(&buf, "{s}/{s}", .{ dir, name }) catch return error.Io;
-                _ = sys.unlink(tmp.ptr);
+                os.unlink(tmp) catch {};
                 continue;
             }
             if (!std.mem.eql(u8, rest, sidecar_ext)) continue;
@@ -9774,14 +9516,13 @@ pub const Conn = struct {
     pub fn sidecarInstalled(main_path: []const u8, xid: *const Xid) error{Io}!?bool {
         var buf: [1100]u8 = undefined;
         const path = sidecarPath(&buf, main_path, xid, false) catch return error.Io;
-        const fd = openSidecar(path);
-        if (fd < 0) {
-            if (std.c._errno().* == sys.ENOENT) return null;
+        const fd = openSidecar(path) catch |err| {
+            if (err == error.NotFound) return null;
             return if (fault.mutated("prep-install-unread-here")) true else error.Io;
-        }
-        defer _ = sys.close(fd);
+        };
+        defer os.close(fd);
         var head: [sidecar_header_size]u8 = undefined;
-        const n = libc.pread(fd, &head, head.len, 0);
+        const n = os.pread(fd, &head, head.len, 0);
         if (n < 0) return error.Io;
         if (n != head.len) return true;
         if (!std.mem.eql(u8, head[0..8], sidecar_magic) or std.mem.readInt(u32, head[8..12], .little) != sidecar_version) return true;
@@ -9838,7 +9579,7 @@ pub const Conn = struct {
         if (fault.mutated("prep-settle-no-sync")) return;
         var buf: [1100]u8 = undefined;
         const dir = try sidecarDir(&buf, conn.paths[0]);
-        if (sys.access(dir.ptr, sys.F_OK) != 0) return if (std.c._errno().* == sys.ENOENT) {} else error.Io;
+        os.access(dir) catch |err| return if (err == error.NotFound) {} else error.Io;
         try protect.syncParent(dir);
         try protect.syncParent(try sidecarPath(&buf, conn.paths[0], &@as(Xid, @splat(0)), false));
     }
@@ -9877,7 +9618,7 @@ pub const Conn = struct {
                 continue;
             }
             var buf: [1100]u8 = undefined;
-            if (sidecarPath(&buf, conn.paths[0], &h.xid, true)) |tmp| _ = sys.unlink(tmp.ptr) else |_| {}
+            if (sidecarPath(&buf, conn.paths[0], &h.xid, true)) |tmp| os.unlink(tmp) catch {} else |_| {}
             h.* = .{};
         }
         recomputeHoldMask(d);
@@ -9937,9 +9678,8 @@ pub const Conn = struct {
         if (last < first) return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
-        const fd = libc.open(wal.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
-        defer _ = sys.close(fd);
+        const fd = os.open(wal, .{}) catch return error.Io;
+        defer os.close(fd);
         var latest = std.AutoHashMap(u32, u32).init(gpa);
         defer latest.deinit();
         var ntrunc: u32 = 0;
@@ -9947,7 +9687,7 @@ pub const Conn = struct {
         var i = first;
         while (i <= last) : (i += 1) {
             const off: i64 = wal_header_size + @as(i64, i - 1) * (wal_frame_header_size + page_size);
-            if (libc.pread(fd, &fh, fh.len, off) != fh.len) return error.Io;
+            if (os.pread(fd, &fh, fh.len, off) != fh.len) return error.Io;
             const pgno = std.mem.readInt(u32, fh[0..4], .big);
             const db_size = std.mem.readInt(u32, fh[4..8], .big);
             latest.put(pgno, i) catch return error.Io;
@@ -9981,7 +9721,7 @@ pub const Conn = struct {
             out.appendSlice(gpa, &pg) catch return error.Io;
             const at = out.items.len;
             out.resize(gpa, at + page_size) catch return error.Io;
-            if (libc.pread(fd, out.items[at..].ptr, page_size, off) != page_size) return error.Io;
+            if (os.pread(fd, out.items[at..].ptr, page_size, off) != page_size) return error.Io;
         }
     }
 
@@ -9990,8 +9730,11 @@ pub const Conn = struct {
     fn writeSidecar(conn: *Conn, xid: *const Xid, bytes: []const u8, named: *bool) Error!void {
         var dbuf: [1100]u8 = undefined;
         const dir = try sidecarDir(&dbuf, conn.paths[0]);
-        const made = (if (hooks) raw_file.Cell("prep").mkdir(dir) else std.c.mkdir(dir.ptr, 0o755)) == 0;
-        if (!made and std.c._errno().* != sys.EEXIST) return error.Io;
+        var made = true;
+        (if (hooks) raw_file.Cell("prep").mkdir(dir) else os.mkdir(dir)) catch |err| {
+            if (err != error.Exists) return error.Io;
+            made = false;
+        };
         // The directory's own entry, also when another process made it: that
         // one may have died before its sync (#416). Once per handle.
         if (made or (!conn.prep_dir_synced and !fault.mutated("prep-dir-unsynced"))) try protect.syncParent(dir);
@@ -10002,13 +9745,12 @@ pub const Conn = struct {
         const final = try sidecarPath(&fbuf, conn.paths[0], xid, false);
         // Test builds: what an interrupted write left goes first, so the
         // power-loss model sees a new file (#370).
-        if (hooks and sys.access(tmp.ptr, sys.F_OK) == 0 and raw_file.Cell("prep").unlink(tmp) != 0) return error.Io;
+        if (hooks and os.exists(tmp)) raw_file.Cell("prep").unlink(tmp) catch return error.Io;
         if (hooks and !raw_file.Cell("prep").creating()) return error.Io;
-        const fd = libc.open(tmp.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, @as(c_uint, 0o644));
-        if (fd < 0) return error.Io;
+        const fd = os.open(tmp, .{ .access = .read_write, .create = true, .truncate = true }) catch return error.Io;
         if (hooks) raw_file.Cell("prep").created(fd);
         {
-            defer _ = sys.close(fd);
+            defer os.close(fd);
             const held = if (hooks) switch (raw_file.Cell("prep").write(fd, bytes, 0)) {
                 .failed => return error.Io,
                 .held => true,
@@ -10016,7 +9758,7 @@ pub const Conn = struct {
             } else false;
             var off: usize = if (held) bytes.len else 0;
             while (off < bytes.len) {
-                const n = libc.pwrite(fd, bytes[off..].ptr, bytes.len - off, off);
+                const n = os.pwrite(fd, bytes[off..].ptr, bytes.len - off, off);
                 if (n <= 0) return error.Io;
                 off += @intCast(n);
             }
@@ -10025,13 +9767,13 @@ pub const Conn = struct {
             // Test mutation: the sidecar is renamed into place unsynced.
             if (!(hooks and fault.mutated("prep-sidecar-unsynced"))) {
                 if (hooks and !raw_file.Cell("prep").syncing(fd)) return error.Io;
-                if (syncDurably(fd) != 0) return error.Io;
+                os.sync(fd, .full) catch return error.Io;
                 if (hooks) raw_file.Cell("prep").synced(fd);
             }
         }
         test_delay.hit("prep-before-rename");
         named.* = true;
-        if ((if (hooks) raw_file.Cell("prep").rename(tmp, final) else sys.rename(tmp.ptr, final.ptr)) != 0) return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(tmp, final) else os.rename(tmp, final)) catch return error.Io;
         test_delay.hit("prep-renamed");
         try protect.syncParent(final);
         fault.event("prep-sidecar-durable");
@@ -10046,7 +9788,7 @@ pub const Conn = struct {
         var buf: [1100]u8 = undefined;
         const path = try sidecarPath(&buf, conn.paths[0], xid, false);
         test_delay.hit("prep-failed");
-        if ((if (hooks) raw_file.Cell("prep").unlink(path) else sys.unlink(path.ptr)) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+        (if (hooks) raw_file.Cell("prep").unlink(path) else os.unlink(path)) catch |err| if (err != error.NotFound) return error.Io;
         test_delay.hit("prep-failed-unlinked");
         try protect.syncParent(path);
     }
@@ -10135,7 +9877,7 @@ pub const Conn = struct {
                 if (!fault.mutated("prep-unlink-unchecked")) rolled = false;
             };
             var buf: [1100]u8 = undefined;
-            if (sidecarPath(&buf, conn.paths[0], &xid, true)) |path| _ = sys.unlink(path.ptr) else |_| {}
+            if (sidecarPath(&buf, conn.paths[0], &xid, true)) |path| os.unlink(path) catch {} else |_| {}
         }
         test_delay.hit("prep-before-install");
         conn.pageLock();
@@ -10262,8 +10004,7 @@ pub const Conn = struct {
             if (holdOf(&holds, &xid) != null) return error.Duplicate;
             var buf: [1100]u8 = undefined;
             const path = try sidecarPath(&buf, conn.paths[0], &xid, false);
-            if (sys.access(path.ptr, sys.F_OK) == 0) return error.Duplicate;
-            if (std.c._errno().* != sys.ENOENT) return error.Io;
+            if (os.access(path)) |_| return error.Duplicate else |err| if (err != error.NotFound) return error.Io;
             for (0..max_members) |m| {
                 if (written & slotBit(m) != 0 and try conn.outcomeOn(m, &xid) != .unknown) return error.Duplicate;
             }
@@ -10748,8 +10489,8 @@ pub const Conn = struct {
         if (conn.repl != null and !fault.mutated("retire-unlinks")) {
             var rbuf: [1100]u8 = undefined;
             const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
-            if ((if (hooks) raw_file.Cell("prep").rename(path, retired) else sys.rename(path.ptr, retired.ptr)) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
-        } else if ((if (hooks) raw_file.Cell("prep").unlink(path) else sys.unlink(path.ptr)) != 0 and std.c._errno().* != sys.ENOENT) return error.Io;
+            (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
+        } else (if (hooks) raw_file.Cell("prep").unlink(path) else os.unlink(path)) catch |err| if (err != error.NotFound) return error.Io;
         test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }
@@ -10789,10 +10530,10 @@ pub const Conn = struct {
             }
             const path = retiredSidecarPath(&last, conn.paths[0], xid) catch continue;
             last_len = path.len;
-            if (sys.unlink(path.ptr) == 0) {
+            if (os.unlink(path)) |_| {
                 removed = true;
                 conn.stats.retired_deleted += 1;
-            }
+            } else |_| {}
         }
         if (removed) protect.syncParent(last[0..last_len :0]) catch {};
     }
@@ -10837,7 +10578,7 @@ pub const Conn = struct {
         var any: ?[:0]u8 = null;
         for (ids[0..@min(n, ids.len)]) |*xid| {
             const path = retiredSidecarPath(&buf, main_path, xid) catch continue;
-            if (sys.unlink(path.ptr) == 0) any = path;
+            if (os.unlink(path)) |_| any = path else |_| {}
         }
         if (any) |path| protect.syncParent(path) catch {};
     }
@@ -10958,7 +10699,7 @@ pub const Conn = struct {
             if (foot & slotBit(s) == 0) continue;
             while (!conn.tryR(s, true)) {
                 if (monotonicNs() > deadline) return error.Busy;
-                _ = sys.usleep(100);
+                os.sleepUs(100);
             }
             held |= slotBit(s);
         }
@@ -11091,12 +10832,12 @@ pub const Conn = struct {
         const shm = shmOf(f) orelse return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[s]) catch return error.Io;
-        const fd = libc.open(wal.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
+        const fd: c_int = os.open(wal, .{ .access = .read_write }) catch -1;
         defer if (fd >= 0) {
-            _ = sys.close(fd);
+            os.close(fd);
         };
         var file_hdr: [wal_header_size]u8 = undefined;
-        const got = if (fd >= 0) libc.pread(fd, &file_hdr, file_hdr.len, 0) else 0;
+        const got = if (fd >= 0) os.pread(fd, &file_hdr, file_hdr.len, 0) else 0;
         if (got < 0) return error.Io;
         const size = if (fd >= 0) fileSize(fd) orelse return error.Io else 0;
         // The commit did not restart this WAL: the saved frames must be in
@@ -11167,7 +10908,7 @@ pub const Conn = struct {
                 if (exclusive and !fault.mutated("fence-ckpt-held")) ckptUnlock(f);
             }
             if (monotonicNs() > deadline) return error.Busy;
-            _ = sys.usleep(100);
+            os.sleepUs(100);
         }
         defer if (exclusive) ckptUnlock(f);
         if (fd >= 0) {
@@ -11241,17 +10982,5 @@ pub var last_recovery: []const u8 = "none";
 /// frame (`recover`).
 pub var last_recovery_read_markers: bool = false;
 
-pub fn monotonicNs() u64 {
-    // std.c's clock_gettime, not cwal_sys's: generated C must not declare
-    // the same libc function twice with different types.
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
-
-/// A file's size without struct stat (opaque under musl's translate-c).
-/// Moves the file offset; all I/O on these descriptors is positional.
-pub fn fileSize(fd: c_int) ?i64 {
-    const size = sys.lseek(fd, 0, sys.SEEK_END);
-    return if (size < 0) null else size;
-}
+pub const monotonicNs = os.monotonicNs;
+pub const fileSize = os.fileSize;
