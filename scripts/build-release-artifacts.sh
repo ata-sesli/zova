@@ -96,8 +96,18 @@ CABI_PREFIX="$TMP/c-abi-install"
 # artifact could use instructions (such as AVX-512) that users' CPUs lack.
 RELEASE_CPU="baseline"
 
+# Without -Dtarget, Zig stamps the macOS version of the machine running the
+# build as the binaries' minimum (LC_BUILD_VERSION minos), so artifacts built
+# on a new runner would refuse to load on older macOS. Name the minimum.
+MACOS_MINIMUM="14.0"
+TARGET_ARGS=""
+case "$ARTIFACT_ID" in
+    macos-arm64) TARGET_ARGS="-Dtarget=aarch64-macos.$MACOS_MINIMUM" ;;
+    macos-x86_64) TARGET_ARGS="-Dtarget=x86_64-macos.$MACOS_MINIMUM" ;;
+esac
+
 echo "building CLI artifact for $ARTIFACT_ID"
-zig build -Doptimize=ReleaseSafe -Dcpu="$RELEASE_CPU" -p "$CLI_PREFIX"
+zig build -Doptimize=ReleaseSafe -Dcpu="$RELEASE_CPU" $TARGET_ARGS -p "$CLI_PREFIX"
 
 CLI_BIN="$CLI_PREFIX/bin/zova"
 CLI_ARCHIVE="$OUT_DIR/zova-v$VERSION-$ARTIFACT_ID-cli.tar.gz"
@@ -118,7 +128,7 @@ write_manifest "$CLI_DIR" "zova-cli" "$VERSION" "$ARTIFACT_ID"
 tar -czf "$CLI_ARCHIVE" -C "$TMP" "$(basename "$CLI_DIR")"
 
 echo "building C ABI artifact for $ARTIFACT_ID"
-zig build c-abi -Doptimize=ReleaseSafe -Dcpu="$RELEASE_CPU" -p "$CABI_PREFIX"
+zig build c-abi -Doptimize=ReleaseSafe -Dcpu="$RELEASE_CPU" $TARGET_ARGS -p "$CABI_PREFIX"
 if [ "$(uname -s)" = "Darwin" ]; then
     sh "$ROOT/scripts/repack-darwin-c-abi.sh" "$CABI_PREFIX/lib/libzova_c.a"
 fi
@@ -145,6 +155,11 @@ tar -czf "$CABI_ARCHIVE" -C "$TMP" "$(basename "$CABI_DIR")"
 case "$(uname -s)" in
     Linux|Darwin)
         sh "$ROOT/scripts/check-native-c-abi.sh" "$CABI_ARCHIVE"
+        ;;
+esac
+case "$ARTIFACT_ID" in
+    macos-*)
+        python3 "$ROOT/scripts/check-macos-minimum.py" "$MACOS_MINIMUM" "$CLI_ARCHIVE" "$CABI_ARCHIVE"
         ;;
 esac
 
