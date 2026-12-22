@@ -260,7 +260,7 @@ const TwoReads = struct {
             _ = try stmt.step();
             stmt.reset() catch {};
             self.open.store(true, .seq_cst);
-            _ = std.c.nanosleep(&.{ .sec = @intCast(self.hold_ms / 1000), .nsec = @intCast(self.hold_ms % 1000 * std.time.ns_per_ms) }, null);
+            os.sleepUs(self.hold_ms * std.time.us_per_ms);
             try db.commit();
         }
     }
@@ -297,7 +297,7 @@ test "#590: a try outlasts the read open at its start and the one after it" {
 
     var reads: TwoReads = .{ .path = path, .hold_ms = 1400 };
     const thread = try std.Thread.spawn(.{}, TwoReads.main, .{&reads});
-    while (!reads.open.load(.seq_cst)) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+    while (!reads.open.load(.seq_cst)) os.sleepUs(std.time.us_per_ms);
     // Past the first read's snapshot.
     const committed = db.exec("insert into t values (1)");
     // The next write escalates, as after tries that readers refused.
