@@ -1039,6 +1039,12 @@ pub fn build(b: *std.Build) void {
     // CWAL tests run once without and once with the test hooks compiled in.
     // A target without CWAL (Windows) runs only those of its OS layer.
     const cwal_test_step = b.step("test-cwal", "Run CWAL tests");
+    // The same tests in parts, which CI runs in Windows jobs of their own.
+    const cwal_part_steps = [_]*std.Build.Step{
+        b.step("test-cwal-1", "Run part 1 of 3 of test-cwal, without the live-membership tests"),
+        b.step("test-cwal-2", "Run part 2 of 3 of test-cwal, without the live-membership tests"),
+        b.step("test-cwal-3", "Run part 3 of 3 of test-cwal, without the live-membership tests"),
+    };
     if (cwal_modules) |cwal| {
         for ([_]bool{ false, true }) |test_hooks| {
             const cwal_options = b.addOptions();
@@ -1049,6 +1055,14 @@ pub fn build(b: *std.Build) void {
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = addSpawningTest(b, .{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
+            for (cwal_part_steps, 0..) |part_step, part| {
+                const part_tests = addSpawningTest(b, .{
+                    .name = b.fmt("{s}-{d}", .{ cwal_tests.name, part + 1 }),
+                    .root_module = module,
+                    .filters = cwalTestPart(b, part),
+                });
+                part_step.dependOn(&(if (test_hooks) addHookedRun(b, part_tests) else b.addRunArtifact(part_tests)).step);
+            }
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
         // compiled in, so a forked handle can be killed at a membership step
@@ -1176,13 +1190,22 @@ pub fn build(b: *std.Build) void {
         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
     } else {
-        // The OS layer the port rests on (#304).
+        // The commit protocol's tests, with hooks only: the library does not
+        // offer CWAL here yet (#304).
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", true);
         powerloss.add(cwal_options);
-        const module = createZigTestModule(b, "src/test_cwal_os_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
+        const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
         module.addOptions("cwal_options", cwal_options);
-        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-os", .root_module = module })).step);
+        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-hooks", .root_module = module })).step);
+        for (cwal_part_steps, 0..) |part_step, part| {
+            const part_tests = addSpawningTest(b, .{
+                .name = b.fmt("test-cwal-hooks-{d}", .{part + 1}),
+                .root_module = module,
+                .filters = cwalTestPart(b, part),
+            });
+            part_step.dependOn(&b.addRunArtifact(part_tests).step);
+        }
     }
     test_step.dependOn(cwal_test_step);
 
@@ -1539,6 +1562,25 @@ fn addHookedRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.R
     const run = b.addRunArtifact(tests);
     if (b.graph.environ_map.get("CWAL_COVER_DIR") != null) run.has_side_effects = true;
     return run;
+}
+
+/// The filters of part `part` of test-cwal (#304): the multi-writer process
+/// tests, cwal_tests with its power-loss sweeps, or every other file that
+/// src/test_cwal_root.zig names. The whole suite takes about 30 minutes on a
+/// Windows runner, where a test's child is a new process.
+fn cwalTestPart(b: *std.Build, part: usize) []const []const u8 {
+    const own = [_][]const u8{ "mw_process_tests", "cwal_tests" };
+    if (part < own.len) return b.allocator.dupe([]const u8, own[part..][0..1]) catch @panic("OOM");
+    var filters: std.ArrayList([]const u8) = .empty;
+    var imports = std.mem.splitSequence(u8, @embedFile("src/test_cwal_root.zig"), "@import(\"cwal/");
+    _ = imports.next();
+    while (imports.next()) |rest| {
+        const name = std.mem.cutScalar(u8, rest, '.').?[0];
+        for (own) |other| {
+            if (std.mem.eql(u8, name, other)) break;
+        } else filters.append(b.allocator, name) catch @panic("OOM");
+    }
+    return filters.items;
 }
 
 /// The parts of test-replication-crash, one per CI job: the whole suite

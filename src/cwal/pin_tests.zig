@@ -441,6 +441,8 @@ test "pin: another connection of this process opening and closing a member keeps
 
 test "pin: a second handle that closes its own -shm descriptor drops the process's pin (mutation)" {
     if (!cwal.hooks) return error.SkipZigTest;
+    // Closing a file drops no lock of another handle there.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     registerOnce();
     const saved = cwal.fault.mutate;
     cwal.fault.mutate = "heads-despite-handle";

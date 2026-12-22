@@ -12,6 +12,7 @@
 //! agree.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const cwal_child = @import("child.zig");
 const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
@@ -48,9 +49,12 @@ const Set = struct {
             if (c.sqlite3_open_v2(set.paths[i].ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
             if (vacuum and c.sqlite3_exec(db, "pragma auto_vacuum = full", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v blob)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+            // One transaction: a sync per row costs Windows minutes (#304).
+            if (c.sqlite3_exec(db, "begin", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             for (0..base) |_| {
                 if (c.sqlite3_exec(db, "insert into t(v) values (randomblob(300))", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             }
+            if (c.sqlite3_exec(db, "commit", null, null, null) != c.SQLITE_OK) return error.Sqlite;
         }
     }
 
@@ -256,7 +260,7 @@ fn scenarioReopen() anyerror!void {
     // the sidecars.
     var snap_buf: [300]u8 = undefined;
     const snap = try std.fmt.bufPrintSentinel(&snap_buf, "{s}-cwal-snap", .{set.paths[0]}, 0);
-    _ = std.c.unlink(snap.ptr);
+    os.unlink(snap) catch {};
     const w = try cwal.Conn.open(set.slice(), writer);
     defer w.close();
     try std.testing.expectEqual(@as(usize, 1), holdCount(w));
@@ -344,8 +348,8 @@ fn changeBase(set: *Set, xid: cwal.Xid, alloc: bool) !*cwal.Conn {
     const aside = try std.fmt.bufPrintSentinel(&abuf, "{s}.aside", .{path}, 0);
     var snap_buf: [300]u8 = undefined;
     const snap = try std.fmt.bufPrintSentinel(&snap_buf, "{s}-cwal-snap", .{set.paths[0]}, 0);
-    if (std.c.rename(path.ptr, aside.ptr) != 0) return error.TestUnexpectedResult;
-    _ = std.c.unlink(snap.ptr);
+    try os.rename(path, aside);
+    os.unlink(snap) catch {};
     {
         const w = try cwal.Conn.open(set.slice(), writer);
         defer w.close();
@@ -357,8 +361,8 @@ fn changeBase(set: *Set, xid: cwal.Xid, alloc: bool) !*cwal.Conn {
             for (0..50) |_| try w.autocommit("insert into main.u(v) values (randomblob(3000))");
         }
     }
-    if (std.c.rename(aside.ptr, path.ptr) != 0) return error.TestUnexpectedResult;
-    _ = std.c.unlink(snap.ptr);
+    try os.rename(aside, path);
+    os.unlink(snap) catch {};
     const w = try cwal.Conn.open(set.slice(), writer);
     errdefer w.close();
     try std.testing.expectEqual(@as(usize, 1), holdCount(w));
@@ -1385,12 +1389,12 @@ fn scenarioLost() anyerror!void {
     const path = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(12), false);
     var aside_buf: [1100]u8 = undefined;
     const aside = try std.fmt.bufPrintSentinel(&aside_buf, "{s}.aside", .{set.paths[0]}, 0);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(path.ptr, aside.ptr));
+    try os.rename(path, aside);
     for ([_]bool{ true, false }) |commit_it| {
         try std.testing.expectError(error.ProtocolViolation, w.resolveOutcome(xidOf(12), commit_it));
         try expectStillHeld(w, xidOf(12));
     }
-    try std.testing.expectEqual(@as(c_int, 0), std.c.rename(aside.ptr, path.ptr));
+    try os.rename(aside, path);
     try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(12), true)).outcome);
     try expectRows(w, .committed);
 }
@@ -1571,7 +1575,7 @@ fn scenarioDirUnsynced() anyerror!void {
         defer set.deinit();
         var buf: [1100]u8 = undefined;
         const dir = try cwal.Conn.sidecarDir(&buf, set.paths[0]);
-        try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir.ptr, 0o755));
+        try os.mkdir(dir);
         var child = try cwal_child.spawn(prepareUnsynced, .{ set.slice(), dir, seed }, .{});
         // Killed by the crash, not an exit code.
         try std.testing.expectEqual(test_child.Result.killed, try child.wait());

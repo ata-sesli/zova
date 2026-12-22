@@ -9,7 +9,8 @@ on:
       - src/cwal/**
       - src/test_child.zig
       - src/test_child_runner.zig
-      - src/test_cwal_os_root.zig
+      - src/test_cwal_root.zig
+      - build.zig
       - .github/workflows/windows-cwal.yml
   workflow_dispatch:
 
@@ -22,17 +23,18 @@ concurrency:
 
 jobs:
   test:
-    name: Windows CWAL tests (${{ matrix.os }})
+    name: Windows CWAL tests ${{ matrix.part }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
-      - run: zig build test-cwal --summary all --test-timeout 5m
+      - run: zig build test-cwal-${{ matrix.part }} --summary all --test-timeout 5m

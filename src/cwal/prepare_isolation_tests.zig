@@ -12,6 +12,7 @@
 //! is read-only shared state.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const c = @import("sqlite_c");
 
 var registered = false;
@@ -256,9 +257,7 @@ test "prepare isolation: an OCC writer that read a held member serializes before
 }
 
 fn monoMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+    return @intCast(os.monotonicNs() / std.time.ns_per_ms);
 }
 
 /// W, optimistic with a long busy timeout, writes Y, then X while A's
