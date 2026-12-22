@@ -28,7 +28,8 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
         suite:
-          - { name: engine, steps: test-cwal }
+          - { name: engine 1, steps: test-cwal-1 }
+          - { name: engine 2, steps: test-cwal-2 }
           - { name: core, steps: test-core test-c-api test-migration test-online-index }
           - { name: replication, steps: test-replication }
           - { name: tools, steps: c-abi-test check-storage-compat e2e test-cli }
