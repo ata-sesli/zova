@@ -278,7 +278,8 @@ fn syncWals(state: State, wal: [:0]const u8, hidden: [:0]const u8) Error!void {
 /// Sync the file at `path`: a fault event, an injectable failure and the
 /// power-loss model's sync in test builds.
 fn syncFile(path: [:0]const u8) Error!void {
-    const fd = os.open(path, .{}) catch return error.Io;
+    // Windows syncs only a file opened for writing.
+    const fd = os.open(path, .{ .access = .read_write }) catch return error.Io;
     defer os.close(fd);
     if (cwal.hooks) {
         if (cwal.raw_file.failStep("raw-file-sync")) {
