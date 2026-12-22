@@ -713,7 +713,7 @@ test "outstanding prepares: an enabled set without its state file or with an unp
     const away = try set.path(&buffers[1], "away");
     const free_store = try set.path(&buffers[2], "d.zova");
     for ([_]bool{ true, false }) |state_gone| {
-        if (state_gone) try std.Io.Dir.cwd().rename(state, std.Io.Dir.cwd(), away, io) else try protect.unprotect(free_store);
+        if (state_gone) try std.Io.Dir.cwd().rename(state, std.Io.Dir.cwd(), away, io) else try protect.unprotect(free_store, null);
         try testing.expectError(error.Busy, set.open());
         try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = true }));
         try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
@@ -721,7 +721,7 @@ test "outstanding prepares: an enabled set without its state file or with an unp
             var sc = try cwal.Conn.readSidecar(set.main, xid) orelse return error.PrepareFileInvalid;
             sc.deinit();
         }
-        if (state_gone) try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io) else try protect.protect(free_store);
+        if (state_gone) try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io) else try protect.protect(free_store, null);
         var db = try set.open();
         defer db.deinit();
         try expectHeld(&db);

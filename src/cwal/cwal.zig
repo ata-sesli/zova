@@ -307,7 +307,7 @@ pub const fault = struct {
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
     /// read-wal, read-db, compare-read (recovery reads the database file to
-    /// look for copies, #416), open-wal, open-db, recover-truncate, recover-fsync,
+    /// look for copies, #416), open-wal, reopen-wal (`OpenWal.reopen`), open-db, recover-truncate, recover-fsync,
     /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync,
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
@@ -1763,6 +1763,9 @@ const File = extern struct {
     /// A protected file's WAL: the hidden name SQLite's unix VFS opened, kept
     /// for as long as the file is open.
     wal_name: [wal_name_len]u8,
+    /// The name SQLite opened the file by: a WAL's plain name, whatever its
+    /// database file's layout. SQLite keeps it as long as the file.
+    given: [*c]const u8,
 };
 
 /// SQLite's unix VFS limits paths to 512 bytes (MAX_PATHNAME); room for the
@@ -1855,6 +1858,114 @@ fn memberWalPath(buf: []u8, path: []const u8) Error![:0]u8 {
 pub fn setFileProtection(conn: *Conn, slot: usize, on: bool) void {
     const f = conn.member_db[slot] orelse return;
     if (on) addProtected(f) else removeProtected(f);
+}
+
+/// A member's WAL as a connection has it open, for the rename of a
+/// protection change (protect.zig). SQLite's pager holds the shim's file, so
+/// the file under it can be closed and opened again by its new name; Windows
+/// renames no file that SQLite has open (#304). Only while the caller holds
+/// the set alone and the WAL holds no frame: nobody uses the WAL then, and
+/// SQLite takes no lock on it.
+pub const OpenWal = struct {
+    file: *File,
+
+    /// Member `slot`'s WAL; null if `conn` does not have it open.
+    pub fn of(conn: *Conn, slot: usize) ?OpenWal {
+        return .{ .file = conn.member_wal[slot] orelse return null };
+    }
+
+    /// Until `reopen`, every call on the file fails with an I/O error.
+    pub fn close(w: OpenWal) void {
+        _ = realMethods(w.file).xClose.?(w.file.real);
+        w.file.base.pMethods = &closed_methods;
+    }
+
+    /// Open the WAL, which exists, by the name of the layout given by
+    /// `protected`. If that fails the file stays closed: the transition
+    /// fails, and the next open of the set repairs it.
+    pub fn reopen(w: OpenWal, protected: bool) error{Io}!void {
+        const f = w.file;
+        f.path = f.given;
+        if (protected) {
+            const plain = std.mem.span(f.given);
+            @memset(&f.wal_name, 0);
+            _ = std.fmt.bufPrint(f.wal_name[0 .. f.wal_name.len - 2], "{s}" ++ protect.hidden_wal_suffix, .{plain[0 .. plain.len - "-wal".len]}) catch return error.Io;
+            f.path = @ptrCast(&f.wal_name);
+        }
+        if (fault.shouldFail("reopen-wal")) return error.Io;
+        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_WAL;
+        var out_flags: c_int = 0;
+        if (unix_vfs.*.xOpen.?(unix_vfs, f.path, f.real, flags, &out_flags) != c.SQLITE_OK) {
+            if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);
+            return error.Io;
+        }
+        f.base.pMethods = &io_methods;
+        // The rename's caller syncs the directory.
+        f.dir_sync_pending = false;
+    }
+};
+
+/// The methods of a WAL that `OpenWal.close` closed.
+const closed_methods = c.sqlite3_io_methods{
+    .iVersion = 1,
+    .xClose = &closedClose,
+    .xRead = &closedRead,
+    .xWrite = &closedWrite,
+    .xTruncate = &closedTruncate,
+    .xSync = &closedSync,
+    .xFileSize = &closedFileSize,
+    .xLock = &closedSync,
+    .xUnlock = &closedSync,
+    .xCheckReservedLock = &closedCheckReservedLock,
+    .xFileControl = &closedFileControl,
+    .xSectorSize = &closedSectorSize,
+    .xDeviceCharacteristics = &closedDeviceCharacteristics,
+};
+
+fn closedClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
+    forgetWal(asFile(file));
+    return c.SQLITE_OK;
+}
+
+fn closedRead(_: [*c]c.sqlite3_file, _: ?*anyopaque, _: c_int, _: c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_READ;
+}
+
+fn closedWrite(_: [*c]c.sqlite3_file, _: ?*const anyopaque, _: c_int, _: c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_WRITE;
+}
+
+fn closedTruncate(_: [*c]c.sqlite3_file, _: c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_TRUNCATE;
+}
+
+fn closedSync(_: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
+    return c.SQLITE_IOERR_FSYNC;
+}
+
+fn closedFileSize(_: [*c]c.sqlite3_file, _: [*c]c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_FSTAT;
+}
+
+fn closedCheckReservedLock(_: [*c]c.sqlite3_file, _: [*c]c_int) callconv(.c) c_int {
+    return c.SQLITE_IOERR_CHECKRESERVEDLOCK;
+}
+
+fn closedFileControl(_: [*c]c.sqlite3_file, _: c_int, _: ?*anyopaque) callconv(.c) c_int {
+    return c.SQLITE_NOTFOUND;
+}
+
+fn closedSectorSize(_: [*c]c.sqlite3_file) callconv(.c) c_int {
+    return 4096;
+}
+
+fn closedDeviceCharacteristics(_: [*c]c.sqlite3_file) callconv(.c) c_int {
+    return 0;
+}
+
+fn forgetWal(f: *File) void {
+    const conn = connFor(f) orelse return;
+    if (conn.member_wal[f.member] == f) conn.member_wal[f.member] = null;
 }
 
 /// Whether member `slot`'s database file open on `conn` is protected.
@@ -2169,6 +2280,7 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.base.pMethods = null;
     f.real = @ptrCast(@alignCast(@as([*]u8, @ptrCast(f)) + @sizeOf(File)));
     f.path = name;
+    f.given = name;
     f.kind = if (flags & c.SQLITE_OPEN_MAIN_DB != 0) .main_db else if (flags & c.SQLITE_OPEN_WAL != 0) .wal else .other;
     f.member = 0;
     f.conn_id = 0;
@@ -2209,6 +2321,8 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
         if (rawVersions(f)) |bytes| {
             if (protect.versionsProtected(&bytes)) addProtected(f);
         }
+    } else if (f.kind == .wal) {
+        if (connFor(f)) |conn| conn.member_wal[f.member] = f;
     }
     return rc;
 }
@@ -2264,7 +2378,7 @@ fn ioClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
         if (connFor(f)) |conn| {
             if (conn.member_db[f.member] == f) conn.member_db[f.member] = null;
         }
-    }
+    } else if (f.kind == .wal) forgetWal(f);
     return realMethods(f).xClose.?(f.real);
 }
 
@@ -3896,6 +4010,8 @@ pub const Conn = struct {
     /// Each member's schema name on `db` (`Options.schemas`), owned.
     schemas: [max_members][:0]const u8 = schema_names,
     member_db: [max_members]?*File = @splat(null),
+    /// The same for the members' WAL files (`OpenWal`).
+    member_wal: [max_members]?*File = @splat(null),
     /// Each member's `pinMembers` and `writeMarkers` statements, prepared
     /// at first use and kept (`stepCached`).
     pin_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
@@ -4081,6 +4197,9 @@ pub const Conn = struct {
     /// The wal-index before the rebuild that runs now: its first header copy
     /// and nBackfillAttempted.
     rebuild_start: ?struct { hdr: [48]u8, attempted: u32 } = null,
+    /// This handle's SQLite found main's wal-index empty and rebuilt it: no
+    /// handle had it mapped (`aloneAfterMapping`).
+    main_index_new: bool = false,
     /// Per member: this handle holds an exclusive lock on the checkpoint
     /// byte that the counter includes.
     ckpt_ex: [max_members]bool = @splat(false),
@@ -4226,10 +4345,7 @@ pub const Conn = struct {
             // Recover as the first handle would have. Close without a
             // checkpoint: the rebuilt state may be torn.
             conn.log("alone after mapping", .{});
-            _ = c.sqlite3_db_config(conn.db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
-            conn.finalizeCached();
-            _ = c.sqlite3_close_v2(conn.db);
-            conn.db = null;
+            conn.closeUnchecked();
             if (fault.mutated("no-early-heads")) conn.readShmHeads();
             try conn.recoverAlone();
             try conn.openSqlite(options);
@@ -4322,13 +4438,40 @@ pub const Conn = struct {
 
     /// After openSqlite, while the gate is held: whether no other handle has
     /// the set open any more although one had at the `-alive` check.
+    ///
+    /// Every live handle has main's wal-index mapped (`openCoordination`). So
+    /// if SQLite made that index anew just now, whoever still holds `-alive`
+    /// is a dead process whose locks the system has not all released: Windows
+    /// does that some time after the death, in no documented order (#304).
+    /// Wait for it, within the busy timeout, instead of trusting an index
+    /// rebuilt without recovery; `Busy` if the lock stays. A store's index
+    /// says nothing: a live handle can have the store not attached yet, and
+    /// `pinMapped` looks at what happened to a store meanwhile.
     fn aloneAfterMapping(conn: *Conn) Error!bool {
         if (conn.opened_alone or fault.mutated("no-late-alone")) return false;
-        if (lock(conn.alive_fd, .exclusive, .no_wait)) return true;
-        // A failed conversion drops the shared lock (flock(2)). Take it back:
-        // only openers holding the gate take `-alive` exclusively.
-        if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
-        return false;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (true) {
+            if (lock(conn.alive_fd, .exclusive, .no_wait)) return true;
+            // A failed conversion drops the shared lock (flock(2)). Take it
+            // back: only openers holding the gate take `-alive` exclusively.
+            if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+            if (!conn.main_index_new or fault.mutated("no-lingering-alive")) return false;
+            if (monotonicNs() >= deadline) {
+                conn.log("main's wal-index was gone, but -alive is still held", .{});
+                conn.closeUnchecked();
+                return error.Busy;
+            }
+            os.sleepUs(1000);
+        }
+    }
+
+    /// Close SQLite without a checkpoint: the wal-indexes it just rebuilt may
+    /// count a torn commit.
+    fn closeUnchecked(conn: *Conn) void {
+        _ = c.sqlite3_db_config(conn.db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        conn.finalizeCached();
+        _ = c.sqlite3_close_v2(conn.db);
+        conn.db = null;
     }
 
     /// Open SQLite on every member and, in CWAL mode, map its wal-index.
@@ -8167,6 +8310,7 @@ pub const Conn = struct {
         const shm = shmOf(conn.member_db[m].?) orelse return;
         var hdr: [48]u8 = undefined;
         for (&hdr, 0..) |*byte, i| byte.* = shm[i];
+        if (m == 0 and std.mem.allEqual(u8, &hdr, 0)) conn.main_index_new = true;
         conn.rebuild_start = .{ .hdr = hdr, .attempted = @atomicLoad(u32, attempted, .seq_cst) };
     }
 
@@ -9888,9 +10032,26 @@ pub const Conn = struct {
         var buf: [1100]u8 = undefined;
         const path = try sidecarPath(&buf, conn.paths[0], xid, false);
         test_delay.hit("prep-failed");
-        (if (hooks) raw_file.Cell("prep").unlink(path) else os.unlink(path)) catch |err| if (err != error.NotFound) return error.Io;
-        test_delay.hit("prep-failed-unlinked");
+        try conn.unlinkSidecar(xid, path, "prep-failed-unlinked");
+    }
+
+    /// Delete `xid`'s live sidecar at `path`, durably: it goes back to its
+    /// temporary name, that is synced, and only then the file is deleted.
+    /// A file system may bring a deleted file back after a power loss (on
+    /// Windows nothing can sync the delete, 5.3 of notes/cwal-windows.md);
+    /// under the temporary name it is no prepare. `unlinked` is the point
+    /// between the rename and its sync.
+    fn unlinkSidecar(conn: *Conn, xid: *const Xid, path: [:0]const u8, comptime unlinked: []const u8) Error!void {
+        var buf: [1100]u8 = undefined;
+        const tmp = try sidecarPath(&buf, conn.paths[0], xid, true);
+        (if (hooks) raw_file.Cell("prep").rename(path, tmp) else os.rename(path, tmp)) catch |err| if (err != error.NotFound) return error.Io;
+        test_delay.hit(unlinked);
+        // Also when the name was gone: whoever took it may have died before
+        // its sync.
         try protect.syncParent(path);
+        // One that stays is removed by the next opener that has the set
+        // alone (`scanSidecars`).
+        (if (hooks) raw_file.Cell("prep").unlink(tmp) else os.unlink(tmp)) catch {};
     }
 
     /// Phase two of a prepare (see the section comment).
@@ -10582,15 +10743,14 @@ pub const Conn = struct {
     /// (renamed `<xid>.zprep-retired`, decisions 7.5 point 2): a cut whose
     /// snapshot still has the hold reads its images for a `prepared`
     /// record, and `deleteRetired` removes it once no cut can. Elsewhere it
-    /// is unlinked.
+    /// is deleted (`unlinkSidecar`).
     fn dropSidecar(conn: *Conn, xid: *const Xid) Error!void {
         var buf: [1100]u8 = undefined;
         const path = try sidecarPath(&buf, conn.paths[0], xid, false);
-        if (conn.repl != null and !fault.mutated("retire-unlinks")) {
-            var rbuf: [1100]u8 = undefined;
-            const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
-            (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
-        } else (if (hooks) raw_file.Cell("prep").unlink(path) else os.unlink(path)) catch |err| if (err != error.NotFound) return error.Io;
+        if (conn.repl == null or fault.mutated("retire-unlinks")) return conn.unlinkSidecar(xid, path, "resolve-unlinked");
+        var rbuf: [1100]u8 = undefined;
+        const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
+        (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
         test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }

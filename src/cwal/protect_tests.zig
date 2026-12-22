@@ -97,11 +97,11 @@ test "a protected file refuses a plain SQLite opener without a change and opens 
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(files.db));
     try std.testing.expect(!try protect.isProtected(files.db));
 
-    try protect.protect(files.db);
+    try protect.protect(files.db, null);
     try std.testing.expect(try protect.isProtected(files.db));
     try std.testing.expectEqual([2]u8{ 3, 3 }, try rawVersions(files.db));
     // Repeating a transition changes nothing.
-    try protect.protect(files.db);
+    try protect.protect(files.db, null);
 
     // SQLite's unix VFS refuses the file.
     {
@@ -150,8 +150,8 @@ test "a protected file refuses a plain SQLite opener without a change and opens 
     try std.testing.expect(!exists(files.wal));
     try std.testing.expectEqual([2]u8{ 3, 3 }, try rawVersions(files.db));
 
-    try protect.unprotect(files.db);
-    try protect.unprotect(files.db);
+    try protect.unprotect(files.db, null);
+    try protect.unprotect(files.db, null);
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(files.db));
     const db = try open(files.db, null);
     defer _ = c.sqlite3_close(db);
@@ -187,7 +187,7 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
         const fd = std.c.open(path.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
         _ = std.c.close(fd);
     }
-    try protect.protect(files.db);
+    try protect.protect(files.db, null);
     try std.testing.expect(!exists(files.wal));
     try std.testing.expect(exists(files.hidden));
 
@@ -197,7 +197,7 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
         const fd = std.c.open(files.wal.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
         _ = std.c.close(fd);
     }
-    try protect.unprotect(files.db);
+    try protect.unprotect(files.db, null);
     try std.testing.expect(exists(files.wal));
     try std.testing.expect(!exists(files.hidden));
 
@@ -206,7 +206,7 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
         const fd = std.c.open(files.hidden.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
         _ = std.c.close(fd);
     }
-    try protect.unprotect(files.db);
+    try protect.unprotect(files.db, null);
     try std.testing.expect(exists(files.wal));
     try std.testing.expect(!exists(files.hidden));
 
@@ -217,7 +217,7 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
         const junk: [64]u8 = @splat(1);
         try std.testing.expectEqual(@as(isize, 64), std.c.pwrite(fd, &junk, junk.len, 0));
     }
-    try std.testing.expectError(error.ProtocolViolation, protect.protect(files.db));
+    try std.testing.expectError(error.ProtocolViolation, protect.protect(files.db, null));
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(files.db));
 }
 
@@ -284,10 +284,10 @@ test "header reads and writes keep this process's SQLite locks on the file (#528
     try std.testing.expectEqual(protect.Read.short, try protect.readDatabaseFile(files.db, &header, 1 << 20));
     try std.testing.expect(try holdsSharedLock(files.db));
     // The transitions write bytes 18/19 and sync them.
-    try protect.protect(files.db);
+    try protect.protect(files.db, null);
     try std.testing.expectEqual([2]u8{ 3, 3 }, try rawVersionsKeepingLocks(files.db));
     try std.testing.expect(try holdsSharedLock(files.db));
-    try protect.unprotect(files.db);
+    try protect.unprotect(files.db, null);
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersionsKeepingLocks(files.db));
     try std.testing.expect(try holdsSharedLock(files.db));
 
@@ -311,4 +311,108 @@ test "a missing database file reads as missing (#528)" {
     var header: [100]u8 = undefined;
     try std.testing.expectEqual(protect.Read.missing, try protect.readDatabaseFile(files.db, &header, 0));
     try std.testing.expect(!try protect.isProtected(files.db));
+}
+
+/// How many descriptors of this process name a WAL file of `path`, in either
+/// layout. Linux only.
+fn openWals(path: []const u8) !usize {
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, "/proc/self/fd", .{ .iterate = true });
+    defer dir.close(io);
+    var found: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        var target: [std.c.PATH_MAX]u8 = undefined;
+        const len = dir.readLink(io, entry.name, &target) catch continue;
+        const name = target[0..len];
+        if (std.mem.endsWith(u8, name, "wal") and std.mem.indexOf(u8, name, path) != null) found += 1;
+    }
+    return found;
+}
+
+const AtRename = struct {
+    var path: []const u8 = "";
+    var open_wals: ?usize = null;
+
+    fn point(name: []const u8) void {
+        if (std.mem.eql(u8, name, "protect-wal-closed")) open_wals = openWals(path) catch null;
+    }
+};
+
+// Windows refuses to rename a file that SQLite has open, so the connection
+// that runs a transition closes its WAL for the rename (#304).
+test "a connection's own WAL is closed for the rename and used by its new name after it (#304)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{};
+    try files.init(&tmp);
+    try createPlain(files.db);
+    const list = [_][]const u8{files.db};
+    {
+        const conn = try cwal.Conn.open(&list, .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0 });
+        defer conn.close();
+        AtRename.path = files.db[".zig-cache/tmp/".len..];
+        cwal.test_delay.point_hook = AtRename.point;
+        defer cwal.test_delay.point_hook = null;
+        var rows: i64 = 3;
+        for ([_]bool{ true, false, true }) |on| {
+            try std.testing.expect(try conn.holdAlone());
+            try std.testing.expect(try conn.checkpointPolled(0, c.SQLITE_CHECKPOINT_TRUNCATE));
+            try std.testing.expectEqual(@as(usize, 1), try openWals(AtRename.path));
+            AtRename.open_wals = null;
+            const wal = cwal.OpenWal.of(conn, 0).?;
+            if (on) try protect.protect(files.db, wal) else try protect.unprotect(files.db, wal);
+            cwal.setFileProtection(conn, 0, on);
+            try std.testing.expectEqual(@as(?usize, 0), AtRename.open_wals);
+            try std.testing.expectEqual(@as(usize, 1), try openWals(AtRename.path));
+            // The connection writes its frames to the file of the new name.
+            try conn.exec("insert into t values (9)");
+            rows += 1;
+            try std.testing.expect(size(if (on) files.hidden else files.wal) > 32);
+            try std.testing.expect(!exists(if (on) files.wal else files.hidden));
+            try std.testing.expectEqual(rows, try count(conn.db));
+            try conn.releaseAlone();
+        }
+    }
+    const db = try open(files.db, "cwal");
+    defer _ = c.sqlite3_close(db);
+    try std.testing.expectEqual(@as(i64, 6), try count(db));
+}
+
+test "a WAL that cannot be opened again fails the transition, and a repeated one finishes it (#304)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{};
+    try files.init(&tmp);
+    try createPlain(files.db);
+    const list = [_][]const u8{files.db};
+    for ([_]bool{ true, false }) |on| {
+        {
+            const conn = try cwal.Conn.open(&list, .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0 });
+            defer conn.close();
+            try std.testing.expect(try conn.holdAlone());
+            try std.testing.expect(try conn.checkpointPolled(0, c.SQLITE_CHECKPOINT_TRUNCATE));
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = 1;
+            cwal.fault.fail_tag = "reopen-wal";
+            defer {
+                cwal.fault.fail_tag = null;
+                cwal.fault.fail_at = 0;
+            }
+            const wal = cwal.OpenWal.of(conn, 0).?;
+            try std.testing.expectError(error.Io, if (on) protect.protect(files.db, wal) else protect.unprotect(files.db, wal));
+            // The connection has no WAL to write to: it reports an I/O error.
+            try std.testing.expect(c.SQLITE_OK != exec(conn.db, "insert into t values (9)"));
+            try conn.releaseAlone();
+        }
+        if (on) try protect.protect(files.db, null) else try protect.unprotect(files.db, null);
+        try std.testing.expectEqual(on, try protect.isProtected(files.db));
+        const conn = try cwal.Conn.open(&list, .{ .mode = .cwal, .role = .writer, .busy_timeout_ms = 0 });
+        defer conn.close();
+        try std.testing.expectEqual(@as(i64, 3), try count(conn.db));
+    }
 }

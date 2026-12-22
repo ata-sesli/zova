@@ -1124,7 +1124,16 @@ pub fn build(b: *std.Build) void {
         const replicated_prepare_tests = addSpawningTest(b, .{
             .name = "test-replicated-prepare",
             .root_module = replicated_prepare_module,
-            .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests", "replicated_prepare_remint_tests" },
+            .filters = &.{
+                "replicated_prepare_base_tests",
+                "replicated_prepare_reenable_tests",
+                "replicated_prepare_process_tests",
+                "replicated_prepare_remint_tests",
+                // One standby test that needs the hooks. It is here because
+                // test-replication-crash does not run on Windows (#305).
+                "replication_standby_tests promotion suite",
+                "promotion: another handle finishes it",
+            },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with test hooks");
         replicated_prepare_step.dependOn(&addHookedRun(b, replicated_prepare_tests).step);

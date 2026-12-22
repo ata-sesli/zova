@@ -125,6 +125,17 @@ const Foreign = struct {
                     handle.?.autocommit("insert into main.t(v) values ('foreign handle')") catch break :blk 254;
                     break :blk 0;
                 },
+                // Die in a commit of both members once main's frames are
+                // synced and before the second member's are.
+                'D' => {
+                    cwal.test_delay.point_hook = dieAtSecond;
+                    const conn = handle.?;
+                    conn.beginDeclared(0b11, 0b11) catch return;
+                    conn.exec("insert into main.t(v) values ('torn')") catch return;
+                    conn.exec("insert into m1.t(v) values ('torn')") catch return;
+                    conn.commit() catch return;
+                    return;
+                },
                 else => blk: {
                     var o = Outside.open(main) catch break :blk 255;
                     defer o.close();
@@ -141,6 +152,10 @@ const Foreign = struct {
             };
             try test_child.parent.send(&.{result});
         }
+    }
+
+    fn dieAtSecond(name: []const u8) void {
+        if (std.mem.eql(u8, name, "sync-m1")) cwal.test_delay.exitAt(name);
     }
 
     fn run(child: *Foreign, cmd: u8) !c_int {
@@ -272,6 +287,105 @@ test "pin: a handle's death releases it" {
     try std.testing.expectEqual(@as(i64, 1), try rowCount(conn, "select count(*) from main.t where v = 'foreign handle'"));
     try conn.autocommit("insert into main.t(v) values ('after')");
     try std.testing.expectEqual(c.SQLITE_BUSY, o.write());
+}
+
+/// The `-alive` lock of a dead handle, which Windows releases some time after
+/// the process ends and not together with its other locks (#304).
+const Lingering = struct {
+    fd: c_int,
+
+    fn take(set: *const Set) !Lingering {
+        var buf: [300]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-alive", .{set.paths[0]}, 0);
+        const fd = try cwal.os.open(path, .{ .access = .read_write });
+        errdefer cwal.os.close(fd);
+        try cwal.os.lockFile(fd, .shared, .no_wait);
+        return .{ .fd = fd };
+    }
+
+    fn release(l: Lingering) void {
+        cwal.os.close(l.fd);
+    }
+
+    fn releaseLater(l: Lingering) void {
+        cwal.os.sleepUs(100 * std.time.us_per_ms);
+        l.release();
+    }
+};
+
+/// A handle that died in a commit, whose `-alive` lock remains while nothing
+/// has main's wal-index mapped any more; a connection outside the protocol
+/// then committed to main.
+fn dieLingering(set: *Set) !Lingering {
+    const first = try cwal.Conn.open(set.slice(), writer);
+    var child = Foreign.spawn(set) catch |err| {
+        first.close();
+        return err;
+    };
+    const opened = child.run('H');
+    const lingering = Lingering.take(set);
+    first.close();
+    try std.testing.expectEqual(c.SQLITE_OK, try opened);
+    const l = try lingering;
+    errdefer l.release();
+    try child.process.send("D");
+    try child.process.finish();
+    var o = try Outside.open(set.paths[0]);
+    defer o.close();
+    try std.testing.expectEqual(c.SQLITE_OK, o.write());
+    return l;
+}
+
+test "pin: an open that finds main's wal-index gone waits for a dead handle's -alive lock, then recovers (#304)" {
+    registerOnce();
+    for ([_]enum { gone, stays, released }{ .gone, .stays, .released }) |case| {
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        const lingering = try dieLingering(&set);
+        var options = writer;
+        var releaser: ?std.Thread = null;
+        defer if (releaser) |t| t.join();
+        switch (case) {
+            // Control: the open is alone and recovers.
+            .gone => lingering.release(),
+            .stays => {
+                defer lingering.release();
+                try std.testing.expectError(error.Busy, cwal.Conn.open(set.slice(), writer));
+            },
+            .released => {
+                options.busy_timeout_ms = 10_000;
+                releaser = try std.Thread.spawn(.{}, Lingering.releaseLater, .{lingering});
+            },
+        }
+        const conn = try cwal.Conn.open(set.slice(), options);
+        defer conn.close();
+        try expectOutsideKept(conn);
+    }
+}
+
+/// Both commits of `dieLingering` are there, and the set takes another.
+fn expectOutsideKept(conn: *cwal.Conn) !void {
+    try conn.autocommit("insert into main.t(v) values ('after')");
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(conn, "select count(*) from main.t where v = 'torn'"));
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(conn, "select count(*) from m1.t where v = 'torn'"));
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(conn, "select count(*) from main.t where v = 'outside'"));
+}
+
+test "pin: without the wait, the set opens without recovery and refuses the next commit (mutation)" {
+    if (!cwal.hooks) return;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "no-lingering-alive";
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const lingering = try dieLingering(&set);
+    defer lingering.release();
+    const conn = try cwal.Conn.open(set.slice(), writer);
+    defer conn.close();
+    try std.testing.expectError(error.ProtocolViolation, expectOutsideKept(conn));
 }
 
 test "pin: without it, a connection outside the protocol writes while a handle is open (mutation)" {

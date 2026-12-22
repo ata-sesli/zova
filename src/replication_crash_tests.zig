@@ -2727,7 +2727,7 @@ test "a promotion killed at each named step" {
     if (!cwal_set.available) return error.SkipZigTest;
     // Whether the standby is still fenced (not yet renamed) after the kill.
     const points = [_]struct { [:0]const u8, bool }{
-        .{ "promote-fence", true }, .{ "promote-state", true }, .{ "promote-retire", false }, .{ "promote-promoted", false },
+        .{ "promote-fence", true }, .{ "promote-state", true }, .{ "promote-released", true }, .{ "promote-retire", false }, .{ "promote-promoted", false },
     };
     for (points) |p| {
         var fixture: fixtures.ZovaStandby = undefined;
