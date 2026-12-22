@@ -469,6 +469,21 @@ pub fn realPath(path: [*:0]const u8, buf: *PathBuf) ?[:0]const u8 {
     return fdPath(fd, buf);
 }
 
+/// `realPath`, or for a file that does not exist its directory's and the
+/// last component: one name for a file, whatever junction, symbolic link,
+/// short name or letter case `path` has.
+pub fn resolveName(path: [:0]const u8, buf: *PathBuf) ?[:0]const u8 {
+    if (realPath(path, buf)) |name| return name;
+    const base = if (lastSeparator(path)) |i| i + 1 else 0;
+    var dir_buf: PathBuf = undefined;
+    // With its separator: `C:` alone is the drive's current directory.
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{if (base == 0) "." else path[0..base]}, 0) catch return null;
+    var real: PathBuf = undefined;
+    const name = realPath(dir, &real) orelse return null;
+    const sep = if (std.mem.endsWith(u8, name, "\\")) "" else "\\";
+    return std.fmt.bufPrintSentinel(buf, "{s}{s}{s}", .{ name, sep, path[base..] }, 0) catch null;
+}
+
 /// The path of the file `fd` is open on; null where the system cannot tell.
 pub fn fdPath(fd: c_int, buf: *PathBuf) ?[:0]const u8 {
     var wide: [WidePath.max]u16 = undefined;
