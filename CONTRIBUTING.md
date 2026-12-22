@@ -1,9 +1,8 @@
 # Contributing To Zova
 
-Thanks for taking a look at Zova. This project is still pre-1.0, so the best
-contributions are small, careful changes that make the storage runtime easier
-to trust: bug fixes, tests, docs, examples, binding polish, and focused API
-improvements.
+Thanks for taking a look at Zova. The best contributions are small, careful
+changes that make the storage runtime easier to trust: bug fixes, tests, docs,
+examples, binding polish, and focused API improvements.
 
 ## Before You Start
 
@@ -29,7 +28,7 @@ Expected tools:
 - Zig `0.17.0` or newer
 - Rust `1.79` or newer
 - Go `1.22` or newer
-- Python `3.10` or newer
+- Python `3.13` or newer
 - `uv`
 - a C compiler/linker
 
