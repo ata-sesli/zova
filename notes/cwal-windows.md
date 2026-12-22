@@ -450,9 +450,10 @@ for which only the index tells the files apart.
 creation time stay the identity on Windows, with no new stored field. The
 limit: a file that has both the index and the creation time of an earlier
 file on the same volume is taken for that file. For a file deleted and
-recreated that needs exactly a multiple of 65,535 reuses of its file record
-while the creation time stays the same, which the probe never saw. A tool
-that sets the creation time removes the second condition. The user
+recreated, the index has to come back, which the probe saw after 65,535
+reuses of a file record, while the creation time is still the old one, which
+it never saw. A tool that
+sets the creation time can bring back the second value by itself. The user
 documentation gets this limit when CWAL ships on Windows (PR 8).
 
 The probe keeps two hard checks: a recreated file never has the index of the
