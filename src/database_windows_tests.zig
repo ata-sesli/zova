@@ -69,6 +69,15 @@ test "a set opened through a linked directory is the same set" {
     try testing.expectEqual(@as(i64, 3), try count(&b, "select count(*) from t"));
 }
 
+/// `path` in upper case, but for the extension, which Zova compares as is.
+fn otherCase(buffer: *PathBuffer, path: []const u8) ![:0]const u8 {
+    const extension = std.fs.path.extension(path);
+    const upper = std.ascii.upperString(buffer, path[0 .. path.len - extension.len]);
+    @memcpy(buffer[upper.len..path.len], extension);
+    buffer[path.len] = 0;
+    return buffer[0..path.len :0];
+}
+
 test "a set opened with other letter case is the same set (Windows)" {
     if (!cwal_available or !windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -78,10 +87,15 @@ test "a set opened with other letter case is the same set (Windows)" {
     var a = try Database.open(set.main);
     defer a.deinit();
     var buffer: PathBuffer = undefined;
-    const upper = std.ascii.upperString(&buffer, set.main);
-    buffer[upper.len] = 0;
-    var b = try Database.open(buffer[0..upper.len :0]);
+    var b = try Database.open(try otherCase(&buffer, set.main));
     defer b.deinit();
+    // A store bound by such a name is the row's file when the set opens.
+    var second_buffer: PathBuffer = undefined;
+    const second = try testingDbPath(&second_buffer, tmp.sub_path[0..], "second.zova");
+    try zova.createObjectStore(second);
+    try a.bindNamedStore(.object, "second", try otherCase(&buffer, second));
+    var reopened = try Database.open(set.main);
+    reopened.deinit();
     try a.exec("insert into t values (1)");
     try b.exec("insert into t values (2)");
     try testing.expectEqual(@as(i64, 2), try count(&a, "select count(*) from t"));
