@@ -657,12 +657,18 @@ const RoutedSet = struct {
 
     /// `moveStore` while a handle holds the store open. Windows moves no
     /// open file: there it copies the store, and the handle keeps the file
-    /// at the old path, which no override and no adoption names.
-    fn moveOpenStore(self: *const RoutedSet) !void {
-        if (!windows) return self.moveStore();
+    /// at the old path, which no override and no adoption names. A copy has
+    /// no wal-index, which a renamed store keeps: the reader returned, for
+    /// the caller to close, has built it and keeps it.
+    fn moveOpenStore(self: *const RoutedSet) !?Database {
+        if (!windows) {
+            try self.moveStore();
+            return null;
+        }
         const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io(), std.fs.path.dirname(self.moved).?);
-        // The WAL as well; SQLite builds the index again from it.
+        const moved_dir = std.fs.path.dirname(self.moved).?;
+        // It can be a junction, which `createDirPath` refuses.
+        cwd.access(io(), moved_dir, .{}) catch try cwd.createDirPath(io(), moved_dir);
         for ([_][]const u8{ "", "-wal" }) |suffix| {
             var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
             const from = try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ self.store, suffix });
@@ -673,6 +679,7 @@ const RoutedSet = struct {
             defer testing.allocator.free(bytes);
             try cwd.writeFile(io(), .{ .sub_path = try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ self.moved, suffix }), .data = bytes });
         }
+        return try Database.openWithOptions(self.main, .{ .read_only = true });
     }
 
     const Forge = struct {
@@ -977,7 +984,8 @@ pub fn checkBusyPathAdoption() !void {
     var holder = try Database.open(set.main);
     defer holder.deinit();
     try set.forge(.{ .pending = true });
-    try set.moveOpenStore();
+    var keeper = try set.moveOpenStore();
+    defer if (keeper) |*k| k.deinit();
     {
         try holder.sqlite_db.beginImmediate();
         defer holder.sqlite_db.rollback() catch {};
@@ -1031,7 +1039,8 @@ pub fn checkPathIdentity() !void {
         var link: [std.fs.max_path_bytes]u8 = undefined;
         try testingLinkDirectory(target, try std.fmt.bufPrint(&link, "{s}\\moved", .{root}));
     }
-    try set.moveOpenStore();
+    var keeper = try set.moveOpenStore();
+    defer if (keeper) |*k| k.deinit();
     var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
     const original = try rowPath(set.main, &buffers[0]);
     var db = blk: {
