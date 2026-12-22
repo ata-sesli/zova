@@ -9,6 +9,7 @@ const zova = @import("zova.zig");
 const filesystem = @import("database/filesystem.zig");
 const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingLinkDirectory = @import("zova_test_support.zig").testingLinkDirectory;
 
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
@@ -41,19 +42,6 @@ fn count(db: *Database, comptime sql: [:0]const u8) !i64 {
     return stmt.columnInt64(0);
 }
 
-/// Make `link` lead to the directory `target`: a junction on Windows, where
-/// a symbolic link needs a privilege.
-fn linkDirectory(target: []const u8, link: []const u8) !void {
-    if (!windows) return std.Io.Dir.cwd().symLink(testing.io, target, link, .{ .is_directory = true });
-    const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "cmd.exe", "/c", "mklink", "/J", link, target } });
-    defer testing.allocator.free(result.stdout);
-    defer testing.allocator.free(result.stderr);
-    if (!std.meta.eql(result.term, .{ .exited = 0 })) {
-        std.debug.print("mklink: {any}: {s}{s}\n", .{ result.term, result.stdout, result.stderr });
-        return error.Unexpected;
-    }
-}
-
 test "a set opened through a linked directory is the same set" {
     if (!cwal_available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -63,7 +51,7 @@ test "a set opened through a linked directory is the same set" {
     const root = full_buffer[0..try tmp.dir.realPath(testing.io, &full_buffer)];
     var buffers: [4]PathBuffer = undefined;
     const sep = std.fs.path.sep_str;
-    try linkDirectory(
+    try testingLinkDirectory(
         try std.fmt.bufPrint(&buffers[0], "{s}" ++ sep ++ "real", .{root}),
         try std.fmt.bufPrint(&buffers[1], "{s}" ++ sep ++ "link", .{root}),
     );
@@ -79,6 +67,24 @@ test "a set opened through a linked directory is the same set" {
     try a.exec("insert into t values (3)");
     try testing.expectEqual(@as(i64, 3), try count(&a, "select count(*) from t"));
     try testing.expectEqual(@as(i64, 3), try count(&b, "select count(*) from t"));
+}
+
+test "a set opened with other letter case is the same set (Windows)" {
+    if (!cwal_available or !windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    var a = try Database.open(set.main);
+    defer a.deinit();
+    var buffer: PathBuffer = undefined;
+    const upper = std.ascii.upperString(&buffer, set.main);
+    buffer[upper.len] = 0;
+    var b = try Database.open(buffer[0..upper.len :0]);
+    defer b.deinit();
+    try a.exec("insert into t values (1)");
+    try b.exec("insert into t values (2)");
+    try testing.expectEqual(@as(i64, 2), try count(&a, "select count(*) from t"));
 }
 
 test "a main file with a second hard link is refused while the link exists" {

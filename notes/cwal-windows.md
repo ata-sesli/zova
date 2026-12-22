@@ -61,7 +61,7 @@ Statements about Zova itself come from reading the code at `e4198b2a`.
 | `mmap` of `-cwal-snap` | `CreateFileMappingW`, `MapViewOfFile` | Views of one file are coherent between processes [[D]][CreateFileMappingW]; new bytes of a grown file are not guaranteed to be zero [[D]][CreateFileMappingW] | Atomics on the view work as on POSIX. Growth writes explicit zeros, under the gate |
 | `msync`/`fsync` of the page | `FlushViewOfFile`, then `FlushFileBuffers` | `FlushViewOfFile` alone does not wait for the disk [[D]][FlushViewOfFile] | Same order: page on disk before the step that relies on it |
 | `stat` dev, ino, nlink, btime | `GetFileInformationByHandle`; creation time | Section 5 | Section 5 |
-| `realpath`, path compare | `GetFinalPathNameByHandleW`, case-insensitive compare | Resolves junctions and links [[D]][GetFinalPathNameByHandleW] | Aliases still end at one identity; identity, not the name, decides |
+| `realpath`, path compare | `GetFinalPathNameByHandleW`, case-insensitive compare | Resolves junctions and links [[D]][GetFinalPathNameByHandleW] | Aliases still end at one identity; identity, not the name, decides. As built, SQLite on Windows resolves nothing, so the engine gives it the resolved name: a junction, a symbolic link, a short name or another letter case leads to the same set and the same side files |
 | `fsync`, `F_FULLFSYNC` | `FlushFileBuffers` | Needs `GENERIC_WRITE` [[D]][FlushFileBuffers] | Same place in every sequence. The open mode of each handle that syncs gets write access |
 | directory `fsync` | none documented | Section 5.3 | Section 5.3 |
 | `rename`, `unlink`, `rmdir`, `ftruncate` | section 3 | Open handles block them | Section 3 |
