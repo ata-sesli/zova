@@ -30,23 +30,20 @@ concurrency:
 
 jobs:
   test:
-    name: Windows CWAL tests (${{ matrix.os }})
+    name: Windows CWAL ${{ matrix.step }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        step: [test-cwal-1, test-cwal-2, test-replication, test-core]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      # A test that hangs is named instead of the job being cancelled.
-      - run: zig build test-cwal --summary all --test-timeout 5m
-      # Zova's own allowlist still refuses CWAL on Windows; this build option
-      # does not (build.zig).
-      - run: zig build test-core -Dwindows-cwal --summary all --test-timeout 5m
-        if: ${{ !cancelled() }}
-      - run: zig build test-replication -Dcrash-suites=false -Dwindows-cwal --summary all --test-timeout 5m
-        if: ${{ !cancelled() }}
+      # A test that hangs is named instead of the job being cancelled. Zova's
+      # own allowlist still refuses CWAL on Windows; -Dwindows-cwal does not
+      # (build.zig).
+      - run: zig build ${{ matrix.step }} -Dcrash-suites=false -Dwindows-cwal --summary all --test-timeout 5m
