@@ -14,6 +14,12 @@ host foundation.
 
 Current package version: `2.0.0-alpha.1`.
 
+This is a prerelease of Zova 2.0: its API, ABI and storage format may still
+change before 2.0.0, and a database it wrote may then not open or migrate. Keep
+the originals and backups of your data. The latest stable release is 1.6.1. The
+[release notes](.github/release-notes/v2.0.0-alpha.1.md) list what changed
+since then and the known limits.
+
 Zova `1.0.0` established the stable native 1.x contract. The current
 `.zova` file `format_version` is `16`, and the
 earliest migratable format is `9`. Open never migrates silently: format-9,
@@ -27,8 +33,9 @@ format-16 destination and never mutates the source. The destination uses the
 cross-file commit protocol (CWAL) by default, or plain WAL on request
 (`zova migrate --plain-wal`); a clean Zova 1.6.0 CWAL set migrates too.
 
-[API stability](API_STABILITY.md) defines the stable 1.x public
-contract. [Storage compatibility](docs/storage-compatibility.md) is the normative 1.x
+[API stability](API_STABILITY.md) defines the public contract, what 2.0 breaks
+in it, and which 2.0 features are still alpha.
+[Storage compatibility](docs/storage-compatibility.md) is the normative storage
 contract. It distinguishes package version, C ABI version, SQLite version, and
 Zova storage format, states which formats migrate forward, and documents the
 migration workflow, offline locking, bound-store naming, temporary disk
@@ -45,8 +52,9 @@ Native builds also enable SQLite's snapshot interface
 default for new databases; it adds no Zova API and is not
 enabled in WASM builds. Native
 and WASM builds enable SQLite's preupdate hook
-(`SQLITE_ENABLE_PREUPDATE_HOOK`) for change tracking; it adds no Zova API and
-costs nothing while no table is tracked. Native
+(`SQLITE_ENABLE_PREUPDATE_HOOK`) for
+[change tracking](docs/change-tracking.md); it costs nothing while no table is
+tracked. Native
 builds allow 30 attached databases per connection (`SQLITE_MAX_ATTACHED=30`,
 SQLite's default is 10); WASM builds keep the default.
 
@@ -61,8 +69,7 @@ CPython 3.13 stable-ABI coverage for Python 3.13 and 3.14. Storage
 is format 16 with explicit 15→16 migration; format 16 records named bound
 stores, each with a persistent CWAL member slot, in a rebuilt binding table.
 Format 15 reserved the on-disk
-markers of an experimental cross-file commit protocol and changes nothing
-else, and a file that carries them is refused by every build of this release.
+markers of the cross-file commit protocol and changed nothing else.
 Format 14 added opt-in per-chunk LZ4 compression for objects; migrated chunks
 stay uncompressed. Format 13 added a
 chunk-reference index for fast object deletes; new files use incremental
@@ -87,24 +94,37 @@ See the
 12. [SQL-Native Graph Traversal](#sql-native-graph-traversal)
 13. [Operational Safety](#operational-safety)
 14. [App Events](#app-events)
-15. [Extensions](#extensions)
-16. [Diagnostics And Salvage](#diagnostics-and-salvage)
-17. [CLI](#cli)
-18. [Bindings](#bindings)
-19. [Build From Source](#build-from-source)
-20. [Storage Compatibility](#storage-compatibility)
-21. [SQLite Policy](#sqlite-policy)
-22. [Current Boundaries](#current-boundaries)
-23. [Testing](#testing)
-24. [Release Package Policy](#release-package-policy)
-25. [License](#license)
+15. [Replication, Prepared Transactions, Change Tracking And Online Indexes](#replication-prepared-transactions-change-tracking-and-online-indexes)
+16. [Extensions](#extensions)
+17. [Diagnostics And Salvage](#diagnostics-and-salvage)
+18. [CLI](#cli)
+19. [Bindings](#bindings)
+20. [Build From Source](#build-from-source)
+21. [Storage Compatibility](#storage-compatibility)
+22. [SQLite Policy](#sqlite-policy)
+23. [Current Boundaries](#current-boundaries)
+24. [Testing](#testing)
+25. [Release Package Policy](#release-package-policy)
+26. [License](#license)
 
 ## Install
+
+`2.0.0-alpha.1` is a prerelease, so package managers install it only when you
+name it. Without a version, the commands below install 1.6.1, whose API and
+storage format differ from this document.
+
+JavaScript / TypeScript:
+
+```sh
+bun add zova-js@next
+# or
+npm install zova-js@next
+```
 
 Rust:
 
 ```sh
-cargo add zova
+cargo add zova@2.0.0-alpha.1
 ```
 
 or:
@@ -117,13 +137,13 @@ zova = "2.0.0-alpha.1"
 Python:
 
 ```sh
-uv add zova
+uv add "zova==2.0.0-alpha.1"
 ```
 
 or:
 
 ```sh
-python -m pip install zova
+python -m pip install "zova==2.0.0-alpha.1"
 ```
 
 Go:
@@ -132,8 +152,8 @@ Go:
 go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1
 ```
 
-The Go binding uses cgo over Zova's C ABI. Build or provide the C ABI library
-before using it from another project.
+The Go binding uses cgo over Zova's C ABI. The released module carries the
+prebuilt C ABI library for each supported platform; see [Go](#go).
 
 C ABI:
 
@@ -158,10 +178,10 @@ Zova vendors SQLite. You do not need a system SQLite installation.
 
 | Path | Main Command | Needs Zig | Needs Rust | Needs C Compiler | Notes |
 |---|---|---:|---:|---:|---|
-| JavaScript / TypeScript | `bun add zova-js` / `npm install zova-js` | no | no | no | prebuilt Node-API 8 packages for Node 22/24 and Bun |
-| Rust | `cargo add zova` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
-| Python | `uv add zova` / `pip install zova` | no | no | no | stable-ABI wheels are published for Linux x86_64/arm64, macOS arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
-| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux x86_64/arm64, macOS arm64 and Windows x86_64 (MinGW), and 1.5.0 to 1.6.0 also for macOS x86_64; 1.4.0 and earlier need a release C ABI archive |
+| JavaScript / TypeScript | `bun add zova-js@next` / `npm install zova-js@next` | no | no | no | prebuilt Node-API 8 packages for Node 22/24 and Bun |
+| Rust | `cargo add zova@2.0.0-alpha.1` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
+| Python | `uv add "zova==2.0.0-alpha.1"` / `pip install "zova==2.0.0-alpha.1"` | no | no | no | stable-ABI wheels are published for Linux x86_64/arm64, macOS arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
+| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux x86_64/arm64, macOS arm64 and Windows x86_64 (MinGW), and 1.5.0 to 1.6.1 also for macOS x86_64; 1.4.0 and earlier need a release C ABI archive |
 | C ABI | release archive or `zig build c-abi` | no, if using a release archive | no | no, if using a release archive | static C ABI library and `zova.h` |
 | Zig | package source | yes | no | yes | native API |
 | CLI | release archive or `zig build` | no, if using a release archive | no | no, if using a release archive | source-built or prebuilt command line tool |
@@ -221,9 +241,10 @@ fn main() -> Result<(), zova::Error> {
         zova::VectorCollectionOptions {
             dimensions: 2,
             metric: zova::VectorMetric::L2,
+            element_type: zova::VectorElementType::F32,
         },
     )?;
-    db.put_vector("chunks", "chunk:1", &[0.0, 1.0])?;
+    db.put_vector("chunks", "chunk:1", zova::VectorValues::F32(&[0.0, 1.0]))?;
 
     println!("stored object: {object_id:?}");
     Ok(())
@@ -248,7 +269,7 @@ with zova.Database.create("app.zova") as db:
         "chunks",
         zova.VectorCollectionOptions(2, zova.VectorMetric.L2),
     )
-    db.put_vector("chunks", "chunk:1", [0.0, 1.0])
+    db.put_vector("chunks", "chunk:1", zova.VectorElementType.F32, [0.0, 1.0])
 ```
 
 ### Go
@@ -429,10 +450,9 @@ sequential reader whose memory stays bounded independently of object size.
 
 ### Optional Bound Object, Vector, And Graph Stores
 
-Single-file `.zova` remains the default. Since v1.0.0, applications can opt into
-one bound object store, one bound vector store, and one bound graph store when
-large object bytes, vector rows, or graph topology should live beside the main
-records database:
+Single-file `.zova` remains the default. Applications can opt into bound
+object, vector and graph stores, up to 30 in all, when large object bytes,
+vector rows, or graph topology should live beside the main records database:
 
 ```sh
 zova object-store create objects.zova
@@ -470,18 +490,34 @@ routes `_zova_objects`, `_zova_chunks`, and manifests through the internal
 `object_store` schema. A bound vector store similarly routes vector collections
 and vector rows through the internal `vector_store` schema. A bound graph store
 routes graphs, nodes, and edges through the internal `graph_store` schema.
-User SQL records stay in the main database. If a store file is moved, run
-`bind` again with the new path:
-
-```sh
-zova object-store bind main.zova new/path/objects.zova
-zova vector-store bind main.zova new/path/vectors.zova
-zova graph-store bind main.zova new/path/graphs.zova
-```
+User SQL records stay in the main database.
 
 Use the matching `object-store unbind`, `vector-store unbind`, or
 `graph-store unbind` command to remove binding metadata without deleting the
 store file.
+
+The main database records each store's path as `bind` received it. SQLite
+resolves a relative path against the working directory of the process that opens
+the database, so bind with an absolute path unless every process starts in the
+same directory.
+
+To move a store file, close every handle of the database, unbind the store,
+move the file, and bind it at its new path:
+
+```sh
+zova object-store unbind main.zova
+mv objects.zova /new/path/objects.zova
+zova object-store bind main.zova /new/path/objects.zova
+```
+
+If the file was moved first, the database no longer opens:
+
+- On a CWAL set, the default for new databases, every command fails, `unbind`
+  and `doctor` included. Put the file back at its recorded path, or put a
+  symbolic link to it there, then follow the steps above. The same applies
+  after a directory that holds a store was renamed.
+- On a plain-WAL database, `unbind` and then `bind` with the new path work
+  while the file is missing.
 
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. `bind`,
@@ -509,17 +545,16 @@ The same create, bind, split, unbind and info operations are in the C ABI
 `zova_database_split_store`, `zova_database_unbind_store` and
 `zova_database_bound_store_info`) and in every native binding.
 
-`bind` is a safe set-or-replace operation for already-empty or already-bound
-storage: Zova validates the new store file before updating the main database's
-binding metadata. It rejects a first-time bind when the main file already
-contains object/vector/graph rows, because that would hide existing data. Use
-`split` for that case. The main database records store identity, a bound-set id,
-and object/vector/graph epochs. Normal open rejects missing stores, wrong stores,
-marker mismatches, and split bound sets instead of silently continuing. `doctor` and
-`check --deep` report those as `bound_store` diagnostics so the problem is
-visible without mutating any file. For a moved store path, run `bind` again with
-the new location; marker mismatches are treated as consistency problems, not
-path-repair prompts.
+`bind` validates the store file before it updates the main database's binding
+metadata. It never replaces a binding: a kind and name that are already bound
+fail with `ZOVA_BOUND_STORE_EXISTS`, so unbind the store first. It also rejects
+a bind when the main file already contains rows of that kind, because that would
+hide existing data. Use `split` for that case. The main database records each
+store's identity and a bound-set id. Normal open rejects missing stores, wrong
+stores and marker mismatches instead of silently continuing. On a plain-WAL
+database, `doctor` and `check --deep` report those as `bound_store` diagnostics
+without mutating any file. On a CWAL set they open the whole set like any other
+handle, so a missing store makes them fail as the open does.
 
 `backup`, `compact`, and `restore` are bound-store-aware. When every bound
 store is named `default`, they copy its data back into the new destination so
@@ -538,17 +573,21 @@ caller rollback removes both. Vector collection and vector row mutations follow
 the same transaction/savepoint stack when a vector store is bound. Graph
 mutations likewise route transparently and advance the graph epoch once
 per successful mutation or batch when a graph store is bound.
-Store management is still explicit: `bind`, `unbind`, and replacement binds are
-rejected while the main database has an active transaction or savepoint.
+Store management is still explicit: `bind` and `unbind` are rejected while the
+main database has an active transaction or savepoint.
 
-SQLite's `ATTACH` rules still matter. Multi-file transactions are crash-atomic
-only under SQLite's documented journal-mode conditions. Zova does not claim a
-stronger guarantee; the bound-set id and epoch exist so Zova can detect and
-explain split-file states during open, `doctor`, and `check --deep`.
+On a CWAL set, the default for new databases, a transaction that writes several
+files commits atomically across them, even across a crash, and a read
+transaction sees every file at one commit. A plain-WAL database gives up both:
+SQLite commits each attached file on its own in WAL mode, so a crash can leave
+some files with a transaction and others without it.
+[Bound stores](docs/concurrency.md#bound-stores) describes both protocols.
+
+Replacing or restoring a single file of a set outside Zova's APIs is
+unsupported, and open does not detect it. Copy a set with `backup`.
 
 This is local, manual storage placement. It is not distributed storage, cloud
-sync, automatic path repair, or a multi-file transaction guarantee. Zova
-binds at most 30 stores.
+sync, or automatic path repair.
 
 The streaming `ObjectWriter` is the one object API that still rejects a
 caller-owned transaction for the main file, because it holds no transaction
@@ -765,10 +804,11 @@ let event = listener.try_receive()?.unwrap();
 assert_eq!(event.payload, "changed");
 ```
 
-Notifications are explicit, local to one open database handle, in-memory, and
-non-persistent. They are delivered to subscription queues after commit. Rollback
-discards pending notifications. Savepoint rollback discards inner pending
-notifications; savepoint release preserves them for the outer scope.
+Notifications are explicit, in-memory, and non-persistent. They are local to one
+open database handle, or shared by every handle of one pool. They are delivered
+to subscription queues after commit. Rollback discards pending notifications.
+Savepoint rollback discards inner pending notifications; savepoint release
+preserves them for the outer scope.
 SQL `zova_notify(...)` participates in this model when transactions/savepoints
 are opened through Zova helpers; raw SQL transaction scopes that Zova cannot
 track are rejected instead of guessed.
@@ -793,7 +833,8 @@ same transaction when your app wants listeners to refresh graph-derived views.
 KV mutation batches commit atomically with a caller-owned transaction, so a
 single explicit `notify` next to the batch fires exactly once on commit — use it
 as an aggregate cache-invalidation signal. It is not cross-process delivery,
-replay, replication, audit logging, or automatic mutation tracking.
+replay, replication, audit logging, or automatic mutation tracking. For a durable
+record of which rows changed, use [change tracking](docs/change-tracking.md).
 
 The JavaScript bindings expose events on both the synchronous and asynchronous
 database wrappers:
@@ -904,6 +945,26 @@ notification per committed transaction. Numbers are a snapshot for one host;
 they demonstrate the measurement harness and relative costs, not absolute
 cross-language throughput.
 
+## Replication, Prepared Transactions, Change Tracking And Online Indexes
+
+These 2.0 features are an alpha surface: names and shapes may change until
+2.0.0-beta.1 freezes them. Every native binding offers them; the browser package
+does not.
+
+- **Replication** (CWAL sets). A source records its commits as a history of
+  envelopes; read-only standbys receive and apply them, and one can be promoted
+  to a writable set. Zova provides no transport, orchestration, failover or
+  fencing. See [Replication](docs/replication.md) and `zova replication`.
+- **Prepared transactions** (CWAL sets). A database can take part in a two-phase
+  commit that an external coordinator runs. See
+  [Prepared transactions](docs/concurrency.md#prepared-transactions).
+- **Change tracking.** A tracked table keeps a log of the keys that changed,
+  which consumers read in pages and acknowledge. See
+  [Change tracking](docs/change-tracking.md) and `zova tracking status`.
+- **Online index builds.** `create index` in short batches, so other connections
+  keep reading and writing the table. See
+  [Online index builds](docs/online-index.md) and `zova index`.
+
 ## Extensions
 
 Zova includes the extension host, controlled app-defined SQL
@@ -983,10 +1044,11 @@ zova extension verify --smoke ./sample_ext.zovaext
 At the low-level C ABI, apps can register scalar SQL functions on Zova-owned
 connections with `zova_database_register_function`. Callback arguments are
 borrowed for the call only, result bytes are copied by Zova, and callbacks must
-not re-enter the same `zova_database` handle. Safe high-level Rust, Go, Python,
-and JavaScript callback APIs are not exposed. See
-`examples/c_callbacks/` for C callback snippets and `examples/zig_bridge/` for
-a minimal native Zig registry bridge.
+not re-enter the same `zova_database` handle. The Rust, Go, Python and
+JavaScript packages wrap it (`register_function`, `RegisterFunction`,
+`registerFunction`); see each binding's README. See `examples/c_callbacks/` for
+C callback snippets and `examples/zig_bridge/` for a minimal native Zig registry
+bridge.
 
 `install` succeeds only for extensions registered in the current process or
 bundled with Zova. The default Zova process registry includes `trgm`, so this
@@ -1142,13 +1204,16 @@ zova graph-walk --max-depth 2 --limit 50 app.zova app message:123
 zova tables app.zova
 zova check --deep app.zova
 zova format --json app.zova
-zova migrate --dry-run old-9.zova new-10.zova
-zova migrate --json old-9.zova new-10.zova
+zova migrate --dry-run old.zova new.zova
+zova migrate --json old.zova new.zova
 zova doctor --json app.zova
 zova object-store info app.zova
 zova vector-store info app.zova
 zova graph-store info app.zova
 zova split --graphs app.zova graphs.zova
+zova index status app.zova
+zova tracking status app.zova
+zova replication status app.zova
 zova extension list app.zova
 zova extension check app.zova
 ```
@@ -1218,13 +1283,13 @@ native library can be supplied through `ZOVA_LIB_DIR`.
 Install from PyPI:
 
 ```sh
-uv add zova
+uv add "zova==2.0.0-alpha.1"
 ```
 
 or:
 
 ```sh
-python -m pip install zova
+python -m pip install "zova==2.0.0-alpha.1"
 ```
 
 The Python package is a PyO3/maturin extension backed by the Rust `zova` crate.
@@ -1232,8 +1297,8 @@ It exposes records, prepared statements, transactions, savepoints, app events,
 backup, compact, restore, objects, `ObjectWriter`, vectors, graphs,
 SQL-native vector and graph helpers, and bundled extension lifecycle APIs.
 
-PyPI releases include CPython 3.13 stable-ABI wheels for Linux/macOS
-x86_64/arm64 and Windows x86_64. Linux wheels target glibc 2.28 or newer. The same wheels are
+PyPI releases include CPython 3.13 stable-ABI wheels for Linux x86_64/arm64,
+macOS arm64 and Windows x86_64. Linux wheels target glibc 2.28 or newer. The same wheels are
 tested on CPython 3.13 and 3.14 and do not require Zig, Rust, Cargo, or a local
 C compiler. Zova does not publish a Python source distribution; unsupported
 platform and interpreter combinations fail without attempting a native source
@@ -1263,7 +1328,7 @@ import zova "github.com/ata-sesli/zova/bindings/go/v2"
 
 The Go package uses cgo over `include/zova.h` and links `libzova_c.a`.
 Release versions 1.5.0 and later include `zova.h` and a prebuilt `libzova_c.a` for
-Linux x86_64/arm64, macOS arm64 and Windows x86_64 (1.5.0 to 1.6.0 also for
+Linux x86_64/arm64, macOS arm64 and Windows x86_64 (1.5.0 to 1.6.1 also for
 macOS x86_64), so `go get` is enough to build on those platforms; cgo still needs a C compiler (MinGW GCC on Windows).
 
 Version 1.4.0 and earlier need a prebuilt C ABI archive from the GitHub Release.
@@ -1313,8 +1378,9 @@ manifests, vectors, collection lists, and search results are owned by Zova and
 must be freed with the matching `zova_*_free` function.
 
 One `zova_database *` handle is internally serialized. Calls on the same handle
-run one at a time. Multiple handles are the path for true concurrency and follow
-normal SQLite locking behavior; see
+run one at a time. Multiple handles are the path for true concurrency: a CWAL set
+admits several writers at once, and a plain-WAL database follows normal SQLite
+locking; see
 [Concurrency with multiple handles](docs/concurrency.md).
 
 The v0.25 C ABI includes opaque-key graph batch mutation and lookup, keyed
@@ -1419,14 +1485,17 @@ contract, including operational rules and a recorded format-9 migration.
 
 ## SQLite Policy
 
-Zova does not hide SQLite. SQL remains SQLite SQL, locking remains SQLite
-locking, and PRAGMAs remain application policy.
+Zova does not hide SQLite. SQL remains SQLite SQL, and PRAGMAs remain application
+policy, with one exception: `journal_mode`. Native databases use WAL mode, and
+Zova refuses to open one with a file in any other mode. A plain-WAL database keeps
+SQLite's locking; a CWAL set, the default, adds locks of its own so that several
+writers can commit at once.
 
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11
 private graph and vector cascades remain enforced. Files Zova creates use
 `PRAGMA auto_vacuum = INCREMENTAL` (since format 13), so `zova reclaim` can release
-free pages in place; Zova never vacuums automatically and does not change
-journal and synchronous settings.
+free pages in place; Zova never vacuums automatically and leaves `synchronous` at
+SQLite's default.
 
 ## Current Boundaries
 
@@ -1443,12 +1512,12 @@ Published Zova `2.0.0-alpha.1` does not include:
 - embedding generation
 - Swift bindings
 - background worker threads hidden inside Zova
-- cross-process notifications, durable notification replay, or automatic
-  mutation logging
+- cross-process notifications or durable notification replay
 - in-place repair
 - overwrite mode for backup/compact/restore/salvage
 - bundle backup or multi-file restore packages
 - automatic bound-store path repair
+- a transport, orchestration or automatic failover for replication
 - remote sync, S3 compatibility, NATS integration, or Redis-like behavior
 - Python wheels outside the current Linux x86_64/arm64, macOS arm64 and Windows x86_64 CPython
   3.13/3.14 matrix, including free-threaded CPython builds
@@ -1517,7 +1586,7 @@ use production builds for all performance gates and before/after comparisons.
 Zova publishes several release artifact types:
 
 - GitHub Release CLI archives for Linux x86_64, Linux arm64, macOS arm64, and
-  Windows x86_64. Releases up to 1.6.0 also carried macOS x86_64; 2.0 drops it.
+  Windows x86_64. Releases up to 1.6.1 also carried macOS x86_64; 2.0 drops it.
 - GitHub Release C ABI archives for the same platform set.
 - GitHub Release generated-C source archives, used to prove the no-Zig native
   build path.

@@ -623,8 +623,17 @@ metadata join example.
 
 ## Bound Stores
 
-In v0.25, a `.zova` file may be bound to one object store, one vector store,
-and one graph store through the native Zig API or CLI. The Rust object, vector,
-and graph methods above transparently use those stores after `Database::open`
-or `SharedDatabase::open`.
-Store create/bind/unbind/split management is not exposed as a Rust API yet.
+A database can bind up to 30 object, vector and graph stores, each under a name.
+The object, vector, and graph methods above transparently use the stores named
+`default` after `Database::open` or `SharedDatabase::open`.
+
+`create_store(role, path)` creates an empty store file. `bind_store`,
+`split_store` (which moves existing rows), `unbind_store` and `bound_store` act on
+the store named `default`; `bind_named_store`, `split_named_store`,
+`unbind_named_store` and `named_store` take a name, and `list_stores` lists every
+store. `store_view(kind, name)` returns a view with that store's own object,
+vector or graph methods.
+
+`bind_store` fails with `ZOVA_BOUND_STORE_EXISTS` when the kind and name are
+already bound. To move a store file, unbind it first; see
+[Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).

@@ -49,10 +49,11 @@ flowchart LR
 
 ## Install
 
-After the Python package is published to PyPI:
+`2.0.0-alpha.1` is a prerelease, so pip installs it only when you name the
+version; without one, it installs 1.6.1:
 
 ```sh
-python -m pip install zova
+python -m pip install "zova==2.0.0-alpha.1"
 ```
 
 The Python package is backed by a PyO3 extension built through maturin and
@@ -590,11 +591,20 @@ directed walks with `depth`, `predecessor_node_id`, and `edge_type` columns.
 
 ## Bound Stores
 
-In v0.25, a `.zova` file may be bound to one object store, one vector store,
-and one graph store through the native Zig API or CLI. The Python object,
-vector, and graph methods above transparently use those stores after
-`Database.open`. Store
-create/bind/unbind/split management is not exposed as a Python API yet.
+A database can bind up to 30 object, vector and graph stores, each under a name.
+The object, vector, and graph methods above transparently use the stores named
+`default` after `Database.open`.
+
+`zova.create_store(role, path)` creates an empty store file, with `role` one of
+`"object"`, `"vector"` or `"graph"`. `Database.bind_store`, `split_store` (which
+moves existing rows), `unbind_store` and `bound_store` act on the store named
+`default`, or on the one their `name` argument gives; `list_stores()` lists every
+store. `store(kind, name)` returns a view with that store's own object, vector or
+graph methods.
+
+`bind_store` fails with `ZOVA_BOUND_STORE_EXISTS` when the kind and name are
+already bound. To move a store file, unbind it first; see
+[Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).
 
 ## Low-Level Surfaces
 
