@@ -465,9 +465,11 @@ typedef struct {
     uint64_t index, created;
 } Seen;
 
+/* By index, then creation time, so that equal pairs are neighbours. */
 static int by_index(const void *a, const void *b) {
-    uint64_t x = ((const Seen *)a)->index, y = ((const Seen *)b)->index;
-    return x < y ? -1 : x > y;
+    const Seen *x = a, *y = b;
+    if (x->index != y->index) return x->index < y->index ? -1 : 1;
+    return x->created < y->created ? -1 : x->created > y->created;
 }
 
 static uint64_t index_of(HANDLE h, uint64_t *created) {
@@ -528,6 +530,7 @@ static void probe_index(long rounds, int replace) {
     info(kind, "repeated indexes with an equal creation time", both);
     check(kind, same_next == 0, "a recreated file never has the index of the file it replaces");
     check(kind, repeats == 0, "no index repeats in any round");
+    check(kind, both == 0, "no index repeats together with its creation time");
     free(seen);
 }
 
@@ -639,7 +642,7 @@ static void probe_locks(void) {
     check("mandatory", read_at(d, 0, got, 10) == 0 && write_at(d, 0, "0", 1) == 0, "a lock at 0x40000000 does not block content");
     try_ex(content, 5);
     info("mandatory", "ReadFile over an exclusively locked byte, error", read_at(d, 0, got, 10));
-    view = map_file(d, 4096, 0);
+    view = map_file(d, 0, 0); /* a read-only mapping cannot exceed the file */
     check("mandatory", view != NULL && view[5] == '5', "a mapped view reads a locked byte");
     if (view) UnmapViewOfFile(view);
     CloseHandle(d);
@@ -768,13 +771,17 @@ static FILE_BASIC_INFO times(const WCHAR *path) {
     return b;
 }
 
-static void probe_change_time(void) {
+/* Same-size writes by another process, `pause_ms` after the times were read.
+ * Without a pause a write can fall into the clock tick of the one before. */
+static void change_time_rounds(const char *kind, DWORD pause_ms) {
     enum { ROUNDS = 100 };
     int i, open_change = 0, open_write = 0, closed_change = 0, closed_write = 0;
     write_text(in_dir(L"member"), "same");
     for (i = 0; i < ROUNDS; i++) {
         FILE_BASIC_INFO before = times(in_dir(L"member")), after;
-        Child c = spawn(L"write");
+        Child c;
+        Sleep(pause_ms);
+        c = spawn(L"write");
         if (report(&c) != 1) fatal("child");
         after = times(in_dir(L"member"));
         open_change += after.ChangeTime.QuadPart != before.ChangeTime.QuadPart;
@@ -787,11 +794,22 @@ static void probe_change_time(void) {
         tell(&c);
         reap(&c);
     }
-    info("Q8", "same-size writes by another process", ROUNDS);
-    info("Q8", "change time moved while the writer's handle was open", open_change);
-    info("Q8", "last write time moved while the writer's handle was open", open_write);
-    check("Q8", closed_change == ROUNDS, "the change time moves for every write once the writer closed");
-    check("Q8", closed_write == ROUNDS, "the last write time moves for every write once the writer closed");
+    info(kind, "same-size writes by another process", ROUNDS);
+    info(kind, "change time moved while the writer's handle was open", open_change);
+    info(kind, "last write time moved while the writer's handle was open", open_write);
+    info(kind, "change time moved once the writer closed", closed_change);
+    info(kind, "last write time moved once the writer closed", closed_write);
+    if (pause_ms == 0) return;
+    check(kind, closed_change == ROUNDS, "the change time moves for every write once the writer closed");
+    check(kind, closed_write == ROUNDS, "the last write time moves for every write once the writer closed");
+}
+
+static void probe_change_time(void) {
+    DWORD adjustment = 0, increment = 0;
+    BOOL disabled;
+    if (GetSystemTimeAdjustment(&adjustment, &increment, &disabled)) info("Q8", "system clock tick, us", increment / 10);
+    change_time_rounds("Q8 (no pause)", 0);
+    change_time_rounds("Q8 (50 ms pause)", 50);
 }
 
 /* A ReadFile that returns less than a view already showed is stale. */
