@@ -61,6 +61,7 @@ pub fn nodeStateError(main_path: []const u8, err: anyerror) Error {
             break :blk error.CommitSetNeedsRepair;
         },
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.Busy => error.Busy,
         else => error.CantOpen,
     };
 }
@@ -90,11 +91,12 @@ fn canonicalDir(main_path: []const u8) Error![]u8 {
     const allocator = std.heap.c_allocator;
     const dir = std.fs.path.dirname(main_path) orelse ".";
     if (comptime available) {
-        var dir_buffer: [std.c.PATH_MAX]u8 = undefined;
+        const os = @import("../cwal/cwal.zig").os;
+        var dir_buffer: os.PathBuf = undefined;
         if (std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dir}, 0)) |dir_z| {
-            var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
-            if (std.c.realpath(dir_z.ptr, &resolved_buffer)) |resolved| {
-                return allocator.dupe(u8, std.mem.span(resolved)) catch error.NoMemory;
+            var resolved_buffer: os.PathBuf = undefined;
+            if (os.realPath(dir_z.ptr, &resolved_buffer)) |resolved| {
+                return allocator.dupe(u8, resolved) catch error.NoMemory;
             }
         } else |_| {}
     }

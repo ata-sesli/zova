@@ -3,6 +3,7 @@
 //! suite until it is ported (phase 7).
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const cwal_child = @import("child.zig");
 const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
@@ -33,11 +34,13 @@ const Paths = struct {
 };
 
 /// Creates a WAL-mode database with table `t(k integer primary key, v)`.
+/// Not flushed: no test loses power while its members are created, and the
+/// flushes were most of a crash sweep's time on Windows (#304).
 fn createMember(path: [:0]const u8) !void {
     var db: ?*c.sqlite3 = null;
     defer _ = c.sqlite3_close(db);
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
-    if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v text)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    if (c.sqlite3_exec(db, "pragma synchronous=off; pragma journal_mode=wal; create table t(k integer primary key, v text)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
 }
 
 fn count(conn: *cwal.Conn, comptime sql: [:0]const u8) !i64 {
@@ -155,7 +158,7 @@ test "register adds the cwal VFS without changing the default" {
     registerOnce();
     try std.testing.expect(c.sqlite3_vfs_find("cwal") != null);
     try std.testing.expectEqual(before, c.sqlite3_vfs_find(null));
-    try std.testing.expectEqualStrings("unix", std.mem.span(c.sqlite3_vfs_find(null).*.zName));
+    try std.testing.expectEqualStrings(os.vfs_name, std.mem.span(c.sqlite3_vfs_find(null).*.zName));
 }
 
 test "a cross-file commit writes both members and their markers" {
@@ -371,11 +374,11 @@ test "a single-member commit in a set of two updates the page (#294)" {
 fn clearCleanFlag(main_path: []const u8) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     const zero = [_]u8{ 0, 0, 0, 0 };
-    if (std.c.pwrite(fd, &zero, zero.len, 48) != zero.len) return error.Write;
+    if (os.pwrite(fd, &zero, zero.len, 48) != zero.len) return error.Write;
 }
 
 test "a lone open reads the markers unless the last handle closed cleanly and no member changed since (#303)" {
@@ -433,7 +436,10 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
         try std.testing.expect(!cwal.last_recovery_read_markers);
     }
     // A foreign commit checkpointed into a member leaves no WAL frame, but
-    // changes the member file: recovery reads the markers.
+    // changes the member file: recovery reads the markers. A stamp cannot
+    // see a same-size write in the clock tick it was taken in, 15.6 ms on
+    // Windows (`FileStamp`), so the commit comes later than that.
+    os.sleepUs(50 * std.time.us_per_ms);
     {
         var db: ?*c.sqlite3 = null;
         defer _ = c.sqlite3_close(db);
@@ -456,10 +462,10 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
 fn snapPage0(main_path: []const u8, page: *[4096]u8, comptime write: bool) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
-    const n = if (write) std.c.pwrite(fd, page, page.len, 0) else std.c.pread(fd, page, page.len, 0);
+    defer os.close(fd);
+    const n = if (write) os.pwrite(fd, page, page.len, 0) else os.pread(fd, page, page.len, 0);
     if (n != page.len) return error.Io;
 }
 
@@ -1000,27 +1006,41 @@ fn copyMember(source: []const u8, dest: []const u8) !void {
     try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{source}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{dest}));
 }
 
-/// The set (main, s1, s2) before T is undone, with k 1 on main and m1.
-/// Returns the holder for `fence` and `discard`.
-fn undoSetup(path: Undo, tmp: *std.testing.TmpDir, paths: *Paths) !?test_child.Child {
-    const names = [_][]const u8{ "main.db", "s1.db", "s2.db" };
-    var members: [names.len][:0]const u8 = undefined;
-    for (&members, names) |*m, name| m.* = try paths.add(&tmp.sub_path, name);
-    if (path == .recover) {
-        // As "recovery rolls back a cross-file commit that reached only
-        // one member": main after T, s1 and s2 before it.
+const undo_names = [_][]const u8{ "main.db", "s1.db", "s2.db" };
+
+/// The members that a sweep's recoveries start from, made once per sweep.
+/// As "recovery rolls back a cross-file commit that reached only one
+/// member": main after T, s1 and s2 before it.
+const UndoSource = struct {
+    tmp: std.testing.TmpDir,
+    paths: Paths = .{},
+
+    fn init(source: *UndoSource) !void {
+        source.* = .{ .tmp = std.testing.tmpDir(.{}) };
+        errdefer source.tmp.cleanup();
+        for (undo_names) |name| _ = try source.paths.add(&source.tmp.sub_path, name);
         var src: Paths = .{};
-        for (names) |name| {
+        for (undo_names) |name| {
             var buf: [32]u8 = undefined;
-            try createMember(try src.add(&tmp.sub_path, try std.fmt.bufPrint(&buf, "src-{s}", .{name})));
+            try createMember(try src.add(&source.tmp.sub_path, try std.fmt.bufPrint(&buf, "src-{s}", .{name})));
         }
         const conn = try cwal.Conn.open(src.slice(), writer);
         defer conn.close();
         try crossCommit(conn, 1);
-        try copyMember(src.list[1], members[1]);
-        try copyMember(src.list[2], members[2]);
+        try copyMember(src.list[1], source.paths.list[1]);
+        try copyMember(src.list[2], source.paths.list[2]);
         try crossCommit(conn, 2);
-        try copyMember(src.list[0], members[0]);
+        try copyMember(src.list[0], source.paths.list[0]);
+    }
+};
+
+/// The set (main, s1, s2) before T is undone, with k 1 on main and m1.
+/// Returns the holder for `fence` and `discard`.
+fn undoSetup(path: Undo, source: *const UndoSource, tmp: *std.testing.TmpDir, paths: *Paths) !?test_child.Child {
+    var members: [undo_names.len][:0]const u8 = undefined;
+    for (&members, undo_names) |*m, name| m.* = try paths.add(&tmp.sub_path, name);
+    if (path == .recover) {
+        for (source.paths.slice(), members) |from, to| try copyMember(from, to);
         return null;
     }
     for (members) |m| try createMember(m);
@@ -1051,11 +1071,11 @@ const UndoFault = union(enum) {
 
 /// One run of `path` with fault `f`. Returns whether the truncating
 /// process was killed.
-fn undoRun(path: Undo, f: UndoFault, sweep: *UndoSweep) !bool {
+fn undoRun(path: Undo, source: *const UndoSource, f: UndoFault, sweep: *UndoSweep) !bool {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
-    var holder = try undoSetup(path, &tmp, &paths);
+    var holder = try undoSetup(path, source, &tmp, &paths);
     defer if (holder) |*child| child.kill();
 
     var env: [8][2][]const u8 = undefined;
@@ -1128,6 +1148,9 @@ fn undoCheck(path: Undo, paths: []const []const u8, sweep: *UndoSweep) !void {
 /// each with `power_loss`), once per power-loss round when unmutated.
 fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
     registerOnce();
+    var source: UndoSource = undefined;
+    try source.init();
+    defer source.tmp.cleanup();
     var sweep: UndoSweep = .{};
     var rounds: cwal.PowerLossRounds = .init(power_loss, cwal.fault.mutate);
     const seeds: u64 = if (power_loss) undo_seeds else 1;
@@ -1141,7 +1164,7 @@ fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
                 var outcomes: cwal.PowerLossOutcomes = .init(at);
                 if (s > 0) outcomes.active = false;
                 while (outcomes.next()) {
-                    if (try undoRun(path, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
+                    if (try undoRun(path, &source, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
                 }
             }
             if (!crashed) break;
@@ -1154,41 +1177,75 @@ fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
 /// ENOSPC and EIO at the truncation and at its sync, each once.
 fn undoFailures(comptime path: Undo) !UndoSweep {
     registerOnce();
+    var source: UndoSource = undefined;
+    try source.init();
+    defer source.tmp.cleanup();
     var sweep: UndoSweep = .{};
     inline for (.{ "-truncate", "-fsync" }) |step| {
         for ([_]bool{ false, true }) |full| {
-            _ = try undoRun(path, .{ .fail = .{ .tag = @tagName(path) ++ step, .full = full } }, &sweep);
+            _ = try undoRun(path, &source, .{ .fail = .{ .tag = @tagName(path) ++ step, .full = full } }, &sweep);
         }
     }
     return sweep;
 }
 
-test "#370: power loss, a kill, ENOSPC or EIO at a WAL truncation that undoes a commit leaves it on every member or none, never beside a later commit" {
+/// One test per path: all four in one take over five minutes on a slow
+/// Windows runner (#304).
+fn checkUndo(comptime path: Undo) !void {
     if (!cwal.hooks) return;
-    inline for (.{ Undo.recover, .fence, .discard, .rollback }) |path| {
-        for ([_]bool{ false, true }) |power_loss| {
-            const sweep = try undoSweep(path, power_loss);
-            std.debug.print("#370 undo {s}, {s}: {d} runs, {d} killed, {d} broken\n", .{ @tagName(path), if (power_loss) "power loss" else "kill", sweep.runs, sweep.killed, sweep.broken });
-            try std.testing.expect(sweep.finished and sweep.killed > 0);
-            try std.testing.expectEqual(@as(usize, 0), sweep.broken);
-        }
-        const failures = try undoFailures(path);
-        std.debug.print("#370 undo {s}: {d} failed operations (ENOSPC and EIO), {d} broken\n", .{ @tagName(path), failures.failed, failures.broken });
-        try std.testing.expectEqual(@as(usize, 4), failures.failed);
-        try std.testing.expectEqual(@as(usize, 0), failures.broken);
+    for ([_]bool{ false, true }) |power_loss| {
+        const sweep = try undoSweep(path, power_loss);
+        std.debug.print("#370 undo {s}, {s}: {d} runs, {d} killed, {d} broken\n", .{ @tagName(path), if (power_loss) "power loss" else "kill", sweep.runs, sweep.killed, sweep.broken });
+        try std.testing.expect(sweep.finished and sweep.killed > 0);
+        try std.testing.expectEqual(@as(usize, 0), sweep.broken);
     }
+    const failures = try undoFailures(path);
+    std.debug.print("#370 undo {s}: {d} failed operations (ENOSPC and EIO), {d} broken\n", .{ @tagName(path), failures.failed, failures.broken });
+    try std.testing.expectEqual(@as(usize, 4), failures.failed);
+    try std.testing.expectEqual(@as(usize, 0), failures.broken);
 }
 
-test "#370 mutations <path>-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+/// The power-loss sweep finds the undone commit again.
+fn checkUndoMutation(comptime path: Undo) !void {
     if (!cwal.hooks) return;
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
-    inline for (.{ Undo.recover, .fence, .discard, .rollback }) |path| {
-        cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced";
-        const sweep = try undoSweep(path, true);
-        std.debug.print("#370 undo {s}, mutation {s}: {d} runs, {d} broken\n", .{ @tagName(path), cwal.fault.mutate, sweep.runs, sweep.broken });
-        try std.testing.expect(sweep.broken > 0);
-    }
+    cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced";
+    const sweep = try undoSweep(path, true);
+    std.debug.print("#370 undo {s}, mutation {s}: {d} runs, {d} broken\n", .{ @tagName(path), cwal.fault.mutate, sweep.runs, sweep.broken });
+    try std.testing.expect(sweep.broken > 0);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at recovery's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.recover);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a fence's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.fence);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a discard's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.discard);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a rollback's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.rollback);
+}
+
+test "#370 mutation recover-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.recover);
+}
+
+test "#370 mutation fence-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.fence);
+}
+
+test "#370 mutation discard-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.discard);
+}
+
+test "#370 mutation rollback-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.rollback);
 }
 
 test "a member open in one set is refused to another set" {
@@ -1224,11 +1281,11 @@ test "a member listed twice in one set is a protocol violation" {
 }
 
 fn hardLink(existing: [:0]const u8, alias: [:0]const u8) !void {
-    if (std.c.link(existing.ptr, alias.ptr) != 0) return error.Link;
+    try os.link(existing, alias);
 }
 
 fn unlinkPath(path: [:0]const u8) !void {
-    if (std.c.unlink(path.ptr) != 0) return error.Unlink;
+    try os.unlink(path);
 }
 
 test "two names for one member in one set are a protocol violation" {
@@ -1288,7 +1345,7 @@ test "a file in two sets through a hard link is refused while the first set has 
     // Nothing reached the WAL of the alias name.
     var buf: [300]u8 = undefined;
     const alias_wal = try std.fmt.bufPrintSentinel(&buf, "{s}-wal", .{alias}, 0);
-    try std.testing.expect(std.c.access(alias_wal.ptr, std.c.F_OK) != 0);
+    try std.testing.expect(!os.exists(alias_wal));
     try unlinkPath(alias);
     const same = try cwal.Conn.open(a.slice(), reader);
     defer same.close();
@@ -1353,23 +1410,23 @@ fn gapCommit(conn: *cwal.Conn, k: i64) !void {
 fn snapWord(main_path: []const u8, comptime T: type, offset: u64) !T {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var bytes: [@sizeOf(T)]u8 = undefined;
-    if (std.c.pread(fd, &bytes, bytes.len, @intCast(offset)) != bytes.len) return error.Read;
+    if (os.pread(fd, &bytes, bytes.len, offset) != bytes.len) return error.Read;
     return std.mem.readInt(T, &bytes, @import("builtin").cpu.arch.endian());
 }
 
 fn writeSnapLayout(main_path: []const u8, layout: u32) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, layout, @import("builtin").cpu.arch.endian());
-    if (std.c.pwrite(fd, &bytes, bytes.len, 44) != bytes.len) return error.Write;
+    if (os.pwrite(fd, &bytes, bytes.len, 44) != bytes.len) return error.Write;
 }
 
 test "slots with gaps index the markers, and the shared page records them" {

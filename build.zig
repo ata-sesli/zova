@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         if (sqlite_invariants) &.{"-DSQLITE_DEBUG"} else &.{},
     }) catch @panic("out of memory");
     // CI runs these suites in a job of their own (.github/workflows/ci.yml).
-    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true)") orelse true;
+    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true, but false on Windows, where they do not run yet: #305)") orelse (target.result.os.tag != .windows);
     const package_version = packageVersion(b);
     // Gate S S1 (#370): every power-loss sweep of the hooked suites runs
     // once per seed round; this build runs the rounds of one shard.
@@ -66,16 +66,16 @@ pub fn build(b: *std.Build) void {
     const zova_build_options = b.addOptions();
     zova_build_options.addOption(bool, "enable_dynamic_extensions", enable_dynamic_extensions);
     // CWAL is compiled into every build for a qualified target: every module
-    // that compiles the Zova sources gets CWAL's POSIX bindings and its
-    // production options (no test hooks); see addZovaBuildOptions. Windows
-    // builds without CWAL until #304; src/database/cwal_set.zig rejects every
-    // other target at compile time.
+    // that compiles the Zova sources gets CWAL's POSIX bindings (none on
+    // Windows) and its production options (no test hooks); see
+    // addZovaBuildOptions. src/database/cwal_set.zig rejects every other
+    // target at compile time.
     if (cwalQualified(target.result)) {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", false);
         PowerLossSweep.default.add(cwal_options);
         cwal_modules = .{
-            .sys = b.addTranslateC(.{
+            .sys = if (target.result.os.tag == .windows) null else b.addTranslateC(.{
                 .root_source_file = b.path("src/cwal/sys.h"),
                 .target = target,
                 .optimize = optimize,
@@ -1037,18 +1037,31 @@ pub fn build(b: *std.Build) void {
     }) |suite_step| test_step.dependOn(suite_step);
 
     // CWAL tests run once without and once with the test hooks compiled in.
-    // A target without CWAL (Windows) runs only those of its OS layer.
     const cwal_test_step = b.step("test-cwal", "Run CWAL tests");
+    // The same tests in parts, which CI runs in Windows jobs of their own.
+    const cwal_part_steps = [_]*std.Build.Step{
+        b.step("test-cwal-1", "Run part 1 of 3 of test-cwal, without the live-membership tests"),
+        b.step("test-cwal-2", "Run part 2 of 3 of test-cwal, without the live-membership tests"),
+        b.step("test-cwal-3", "Run part 3 of 3 of test-cwal, without the live-membership tests"),
+    };
     if (cwal_modules) |cwal| {
         for ([_]bool{ false, true }) |test_hooks| {
             const cwal_options = b.addOptions();
             cwal_options.addOption(bool, "test_hooks", test_hooks);
             powerloss.add(cwal_options);
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
-            module.addImport("cwal_sys", cwal.sys);
+            if (cwal.sys) |sys| module.addImport("cwal_sys", sys);
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = addSpawningTest(b, .{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
+            for (cwal_part_steps, 0..) |part_step, part| {
+                const part_tests = addSpawningTest(b, .{
+                    .name = b.fmt("{s}-{d}", .{ cwal_tests.name, part + 1 }),
+                    .root_module = module,
+                    .filters = cwalTestPart(b, part),
+                });
+                part_step.dependOn(&(if (test_hooks) addHookedRun(b, part_tests) else b.addRunArtifact(part_tests)).step);
+            }
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
         // compiled in, so a forked handle can be killed at a membership step
@@ -1062,7 +1075,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         membership_module.addOptions("zova_build_options", zova_build_options);
-        membership_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| membership_module.addImport("cwal_sys", sys);
         membership_module.addOptions("cwal_options", hooked_options);
         membership_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(membership_module, b, sqlite_lib);
@@ -1084,7 +1097,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         repl_crash_module.addOptions("zova_build_options", zova_build_options);
-        repl_crash_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| repl_crash_module.addImport("cwal_sys", sys);
         repl_crash_module.addOptions("cwal_options", hooked_options);
         repl_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(repl_crash_module, b, sqlite_lib);
@@ -1117,7 +1130,7 @@ pub fn build(b: *std.Build) void {
             .error_tracing = true,
         });
         replicated_prepare_module.addOptions("zova_build_options", zova_build_options);
-        replicated_prepare_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| replicated_prepare_module.addImport("cwal_sys", sys);
         replicated_prepare_module.addOptions("cwal_options", hooked_options);
         replicated_prepare_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(replicated_prepare_module, b, sqlite_lib);
@@ -1147,7 +1160,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         oi_crash_module.addOptions("zova_build_options", zova_build_options);
-        oi_crash_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| oi_crash_module.addImport("cwal_sys", sys);
         oi_crash_module.addOptions("cwal_options", hooked_options);
         oi_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(oi_crash_module, b, sqlite_lib);
@@ -1168,21 +1181,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         driver_module.addOptions("zova_build_options", zova_build_options);
-        driver_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| driver_module.addImport("cwal_sys", sys);
         driver_module.addOptions("cwal_options", hooked_options);
         driver_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(driver_module, b, sqlite_lib);
         const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
-    } else {
-        // The OS layer the port rests on (#304).
-        const cwal_options = b.addOptions();
-        cwal_options.addOption(bool, "test_hooks", true);
-        powerloss.add(cwal_options);
-        const module = createZigTestModule(b, "src/test_cwal_os_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
-        module.addOptions("cwal_options", cwal_options);
-        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-os", .root_module = module })).step);
     }
     test_step.dependOn(cwal_test_step);
 
@@ -1416,9 +1421,9 @@ fn addSpawningTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Ste
     return b.addTest(spawning);
 }
 
-/// CWAL's POSIX bindings and production options, set when the target is
-/// qualified for CWAL.
-const CwalModules = struct { sys: *std.Build.Module, options: *std.Build.Step.Options };
+/// CWAL's POSIX bindings (none on Windows) and production options, set when
+/// CWAL is compiled in.
+const CwalModules = struct { sys: ?*std.Build.Module, options: *std.Build.Step.Options };
 var cwal_modules: ?CwalModules = null;
 
 /// The targets CWAL is qualified on. Keep in step with `qualified` in
@@ -1429,6 +1434,7 @@ fn cwalQualified(target: std.Target) bool {
             .x86_64, .aarch64 => true,
             else => false,
         },
+        .windows => target.cpu.arch == .x86_64,
         else => false,
     };
 }
@@ -1438,7 +1444,7 @@ fn cwalQualified(target: std.Target) bool {
 fn addZovaBuildOptions(module: *std.Build.Module, zova_build_options: *std.Build.Step.Options) void {
     module.addOptions("zova_build_options", zova_build_options);
     if (cwal_modules) |cwal| {
-        module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| module.addImport("cwal_sys", sys);
         module.addOptions("cwal_options", cwal.options);
     }
 }
@@ -1539,6 +1545,25 @@ fn addHookedRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.R
     const run = b.addRunArtifact(tests);
     if (b.graph.environ_map.get("CWAL_COVER_DIR") != null) run.has_side_effects = true;
     return run;
+}
+
+/// The filters of part `part` of test-cwal (#304): the multi-writer process
+/// tests, cwal_tests with its power-loss sweeps, or every other file that
+/// src/test_cwal_root.zig names. The whole suite takes about 30 minutes on a
+/// Windows runner, where a test's child is a new process.
+fn cwalTestPart(b: *std.Build, part: usize) []const []const u8 {
+    const own = [_][]const u8{ "mw_process_tests", "cwal_tests" };
+    if (part < own.len) return b.allocator.dupe([]const u8, own[part..][0..1]) catch @panic("OOM");
+    var filters: std.ArrayList([]const u8) = .empty;
+    var imports = std.mem.splitSequence(u8, @embedFile("src/test_cwal_root.zig"), "@import(\"cwal/");
+    _ = imports.next();
+    while (imports.next()) |rest| {
+        const name = std.mem.cutScalar(u8, rest, '.').?[0];
+        for (own) |other| {
+            if (std.mem.eql(u8, name, other)) break;
+        } else filters.append(b.allocator, name) catch @panic("OOM");
+    }
+    return filters.items;
 }
 
 /// The parts of test-replication-crash, one per CI job: the whole suite

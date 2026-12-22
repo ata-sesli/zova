@@ -137,9 +137,7 @@ func (db *DB) IsReadOnly() (bool, error) {
 }
 
 // SetCommitProtocol switches the set this handle has open to protocol, then
-// opens it again through the same handle. Only libraries for
-// Linux and macOS support it; others (Windows) fail with
-// StatusUnsupportedZovaVersion for either protocol. A set already in protocol
+// opens it again through the same handle. A set already in protocol
 // returns nil without any change. CommitProtocolCWAL first switches every
 // member to WAL mode; CommitProtocolPlainWAL leaves every member in WAL mode.
 // Any other value fails with StatusMisuse.

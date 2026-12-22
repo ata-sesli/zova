@@ -27,6 +27,7 @@ const Stream = store_fx.Stream;
 const Xid = format.Xid;
 const a = testing.allocator;
 const io = testing.io;
+const windows = @import("builtin").os.tag == .windows;
 
 /// Of `Stream.init`: a row of `t` with x = 101 is prepared on main as id 2,
 /// the vector `p100` on the store as id 1. Both are open at cut 1.
@@ -345,6 +346,7 @@ test "promotion: a prepare whose store identity is not the slot's store is refus
 
 /// The standby's main replaced by a copy under an open handle: `promote`
 /// checks the installation again (`promote-copy-ok`), as `open` does.
+/// Windows renames no open file, so there the copy waits for the close.
 pub fn checkCopiedStandby() !void {
     var stream: Stream = undefined;
     try stream.init();
@@ -354,7 +356,15 @@ pub fn checkCopiedStandby() !void {
     const kept = try stream.pathOf(&buffers[1], "kept.zova");
     try stream.standbyAt(main, 1);
     const cwd = std.Io.Dir.cwd();
-    {
+    if (windows) {
+        {
+            var handle = try replication.Standby.open(a, main);
+            defer handle.close();
+            if (cwd.rename(main, cwd, kept, io)) |_| return error.TestExpectedError else |_| {}
+        }
+        try cwd.rename(main, cwd, kept, io);
+        try cwd.copyFile(kept, cwd, main, io, .{});
+    } else {
         var handle = try replication.Standby.open(a, main);
         cwd.rename(main, cwd, kept, io) catch |err| {
             handle.close();

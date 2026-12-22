@@ -37,9 +37,6 @@
 //! of a set with prepared transactions refuses read-write opens until they
 //! are resolved on the original installation. Standbys refuse prepared
 //! transactions ([`Status::ReplicationStandby`]).
-//!
-//! Only native libraries for Linux and macOS support prepared transactions;
-//! others fail with [`Status::UnsupportedZovaVersion`].
 
 use crate::bound_store::StoreKind;
 use crate::database::cstring;

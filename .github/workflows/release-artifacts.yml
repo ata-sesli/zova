@@ -241,8 +241,8 @@ jobs:
       - run: bun run test
         working-directory: bindings/javascript
         env:
-          # CWAL tests must not skip where CWAL is built (not Windows until #304).
-          ZOVA_REQUIRE_CWAL: ${{ matrix.platform != 'windows-x86_64' && '1' || '0' }}
+          # CWAL tests must not skip: every native build has CWAL.
+          ZOVA_REQUIRE_CWAL: "1"
       - run: node bindings/javascript/tests/runtime-smoke.mjs
       - run: node bindings/javascript/tests/runtime-smoke.cjs
       - run: bun bindings/javascript/tests/runtime-smoke.mjs

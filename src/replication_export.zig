@@ -31,6 +31,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const cwal = @import("cwal/cwal.zig");
+const max_path_bytes = @import("cwal/path_limit.zig").max_path_bytes;
 const os = cwal.os;
 const format = @import("replication_format.zig");
 const sidecar_module = @import("replication_sidecar.zig");
@@ -55,7 +56,7 @@ pub var test_during_copy: if (builtin.is_test) ?*const fn () anyerror!void else 
 /// retention at k in the cut's own state store (#364); an error after the
 /// cut forgets it again, best effort.
 pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) Error!Position {
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dest_dir}, 0) catch return error.Io;
     sidecar_module.cellMkdir("export", dir) catch |err| return if (err == error.Exists) error.DestinationExists else error.Io;
     var copier: Copier = .{ .dir = dir };
@@ -96,7 +97,7 @@ pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const
     try copier.writeFile(sidecar_module.bootstrap_position_name, &position);
     sidecar_module.crashPoint("export-position");
     try sidecar_module.cellSyncDir("export", dir);
-    var parent_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var parent_buffer: [max_path_bytes]u8 = undefined;
     const parent_path = std.fmt.bufPrintSentinel(&parent_buffer, "{s}", .{dest_dir}, 0) catch return error.Io;
     try sidecar_module.cellSyncDir("export", sidecar_module.parentOf(parent_path));
     return .{ .history_id = copier.history_id, .k = k };
@@ -160,7 +161,7 @@ const Copier = struct {
     }
 
     fn create(self: *Copier, name: []const u8) Error!c_int {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ self.dir, name }, 0) catch return error.Io;
         return sidecar_module.cellCreate("export", path);
     }
@@ -176,7 +177,7 @@ const Copier = struct {
     /// After a failed export: remove `position` first, then the member
     /// files and the directory. Best effort.
     fn removeFiles(self: *Copier) void {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         if (self.position_written) {
             if (std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{self.dir}, 0)) |path| {
                 os.unlink(path) catch {};

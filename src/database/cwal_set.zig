@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("../sqlite.zig");
+const max_path_bytes = @import("../cwal/path_limit.zig").max_path_bytes;
 
 const bound_stores = @import("bound_stores.zig");
 const commit_protocol = @import("commit_protocol.zig");
@@ -25,7 +26,8 @@ const paths = @import("paths.zig");
 const wal_mode = @import("wal.zig");
 const Footprint = sqlite.Footprint;
 
-/// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64.
+/// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64,
+/// and Windows x86_64 (#304).
 /// Keep in step with `cwalQualified` in build.zig and with
 /// scripts/update-generated-c.sh, which supply CWAL's modules.
 const qualified = switch (builtin.os.tag) {
@@ -33,6 +35,7 @@ const qualified = switch (builtin.os.tag) {
         .x86_64, .aarch64 => true,
         else => false,
     },
+    .windows => builtin.cpu.arch == .x86_64,
     else => false,
 };
 
@@ -40,11 +43,11 @@ const qualified = switch (builtin.os.tag) {
 pub const available = qualified and !paths.wasm_opfs;
 
 comptime {
-    // The browser build keeps its own path. Windows builds without CWAL
-    // until #304 qualifies it. No other target falls back to plain WAL: its
-    // default crash guarantees would differ from every other build's.
-    if (!qualified and !paths.wasm_opfs and builtin.os.tag != .windows) {
-        @compileError(std.fmt.comptimePrint("CWAL is not qualified on {s}-{s}; it is qualified on Linux and macOS, x86_64 and aarch64", .{
+    // The browser build keeps its own path. No other target falls back to
+    // plain WAL: its default crash guarantees would differ from every other
+    // build's.
+    if (!qualified and !paths.wasm_opfs) {
+        @compileError(std.fmt.comptimePrint("CWAL is not qualified on {s}-{s}; it is qualified on Linux and macOS, x86_64 and aarch64, and on Windows x86_64", .{
             @tagName(builtin.cpu.arch), @tagName(builtin.os.tag),
         }));
     }
@@ -255,7 +258,7 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
         if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = try store_routing.resolve(routing, .{
             .slot = @intCast(slot),
             .role = stmt.columnText(0),
@@ -327,7 +330,7 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
     defer if (db) |*file| file.deinit();
     const rows = if (db) |*file| tableExists(file, "_zova_bound_stores") catch false else false;
     for (record.cut.slice()[1..]) |member| {
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = standby.memberPath(&path_buffer, main_path, member.slot, member.incarnation) catch |err| return standbyError(err);
         var schema_buffer: [96]u8 = undefined;
         const schema = (if (rows) fileSchemaName(&db.?, &schema_buffer, member.slot) else null) orelse
@@ -412,7 +415,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
                 if (slot < 1 or slot > max_bound_store_slot) return error.ProtocolViolation;
                 var schema_buffer: [96]u8 = undefined;
                 const schema = memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
-                var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                var path_buffer: [max_path_bytes]u8 = undefined;
                 const path = store_routing.resolve(routing, .{
                     .slot = @intCast(slot),
                     .role = columnText(statement, 1),
@@ -709,6 +712,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         for (0..members.len) |index| {
             member_paths[index] = members.paths[index];
             member_schemas[index] = members.schemas[index];
+            try filesystem.requireCwal(members.paths[index], if (index == 0) .main else .store);
         }
         var cwal_options: cwal.Options = .{
             .mode = .cwal,
@@ -2442,6 +2446,7 @@ fn unprotectRefusedDetail(path: []const u8) void {
 fn mapProtectError(err: anyerror) Error {
     return switch (err) {
         error.ProtocolViolation => error.CommitSetNeedsRepair,
+        error.Busy => error.Busy,
         else => error.CantOpen,
     };
 }
@@ -2520,6 +2525,18 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     };
     try stopAfter(db, .repl_enable_checkpoints);
 
+    enableProtected(conn, db, &node, &initial) catch |err| {
+        // Windows only (#304): another program keeps a file of the set open
+        // in a way that refuses its rename. Undo, so `Busy` means nothing
+        // changed; if the undo is refused too, the handle turns read-only
+        // and the next read-write open undoes it (`transitionUnfinished`).
+        if (err == error.Busy) rollBackReplication(conn, db) catch {};
+        return err;
+    };
+}
+
+/// Steps 4 to 6 of `enableReplication`.
+fn enableProtected(conn: *Conn, db: *sqlite.Database, node: *node_state.State, initial: *repl_state.State) Error!void {
     for (1..cwal.max_members) |slot| {
         if (!conn.has(slot)) continue;
         try setProtection(conn, db, slot, true);
@@ -2529,11 +2546,11 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     try stopAfter(db, .repl_enable_protect_main);
 
     initial.history_id = node.current.?;
-    repl_state.File.create(main_path, &initial) catch return error.CantOpen;
+    repl_state.File.create(conn.paths[0], initial) catch |err| return if (err == error.Busy) error.Busy else error.CantOpen;
     try stopAfter(db, .repl_enable_state);
 
     node.role = .enabled;
-    try writeNode(conn, &node);
+    try writeNode(conn, node);
 }
 
 /// The preflight of an enable over outstanding prepares (#416), with the
@@ -2718,7 +2735,7 @@ fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: 
         .path = columnText(statement, 4),
     };
     if (!store_routing.keyMatches(o, row)) return .none;
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var path_buffer: [max_path_bytes]u8 = undefined;
     const routed = try store_routing.overridePath(routing, o, &path_buffer);
     return if (std.mem.eql(u8, routed, row.path)) .its_path else .other_path;
 }
@@ -2937,9 +2954,9 @@ pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
         if (!conn.has(o.slot)) continue;
         if (try overrideRow(conn.db.?, routing, o) != .other_path and !mutated("path-adopt-any-row")) continue;
         if (!mutated("path-adopt-no-identity")) {
-            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var path_buffer: [max_path_bytes]u8 = undefined;
             const routed = try store_routing.overridePath(routing, o, &path_buffer);
-            var z_buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+            var z_buffer: [max_path_bytes + 1]u8 = undefined;
             const routed_z = std.fmt.bufPrintSentinel(&z_buffer, "{s}", .{routed}, 0) catch return error.CantOpen;
             const file = cwal.fileId(routed_z.ptr) orelse continue;
             const attached = conn.memberId(o.slot) orelse continue;
@@ -2994,7 +3011,7 @@ fn pathCommit(db: *sqlite.Database, routing: *const store_routing.Routing, node:
     defer stmt.deinit();
     for (node.overrideSlice()) |*o| {
         if (adopt & (@as(u32, 1) << @intCast(o.slot)) == 0) continue;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const routed = try store_routing.overridePath(routing, o, &path_buffer);
         const store_hex = std.fmt.bytesToHex(o.store_id, .lower);
         const set_hex = std.fmt.bytesToHex(o.bound_set_id, .lower);
@@ -3344,6 +3361,13 @@ pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     try rollBackReplication(conn, db);
     // No history is left to need them (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
+}
+
+/// Whether an enable or a disable that failed left the set between the two
+/// layouts. The handle must not write to it then; the next read-write open
+/// rolls it back (`finishReplicationTransition`).
+pub fn transitionUnfinished(conn: *Conn, db: *sqlite.Database) bool {
+    return (replicationLayout(conn, db) catch return true) == .interrupted;
 }
 
 /// Roll back the interrupted enable or disable an open found

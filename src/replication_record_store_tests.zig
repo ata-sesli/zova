@@ -409,7 +409,7 @@ fn checkDamage(damage: Damage) !void {
     const bytes = try standby_fx.readFile(a, path);
     defer a.free(bytes);
     switch (damage) {
-        .missing => try testing.expectEqual(@as(c_int, 0), std.c.unlink(path.ptr)),
+        .missing => try cwal.os.unlink(path),
         .torn => try standby_fx.writeFile(path, bytes[0 .. bytes.len / 2]),
         .flipped => {
             bytes[bytes.len / 2] ^= 1;

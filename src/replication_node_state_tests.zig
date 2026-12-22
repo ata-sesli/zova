@@ -3,6 +3,7 @@
 //! adoption, the installation identity and the fail-closed rules.
 
 const std = @import("std");
+const windows = @import("builtin").os.tag == .windows;
 const testing = std.testing;
 const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
@@ -12,6 +13,7 @@ const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else s
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const replication_identity = @import("database/replication_identity.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingLinkDirectory = @import("zova_test_support.zig").testingLinkDirectory;
 
 const Database = zova.Database;
 
@@ -653,6 +655,33 @@ const RoutedSet = struct {
         try self.forge(.{ .matching = matching });
     }
 
+    /// `moveStore` while a handle holds the store open. Windows moves no
+    /// open file: there it copies the store, and the handle keeps the file
+    /// at the old path, which no override and no adoption names. A copy has
+    /// no wal-index, which a renamed store keeps: the reader returned, for
+    /// the caller to close, has built it and keeps it.
+    fn moveOpenStore(self: *const RoutedSet) !?Database {
+        if (!windows) {
+            try self.moveStore();
+            return null;
+        }
+        const cwd = std.Io.Dir.cwd();
+        const moved_dir = std.fs.path.dirname(self.moved).?;
+        // It can be a junction, which `createDirPath` refuses.
+        cwd.access(io(), moved_dir, .{}) catch try cwd.createDirPath(io(), moved_dir);
+        for ([_][]const u8{ "", "-wal" }) |suffix| {
+            var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+            const from = try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ self.store, suffix });
+            const bytes = cwd.readFileAlloc(io(), from, testing.allocator, .limited(64 << 20)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            defer testing.allocator.free(bytes);
+            try cwd.writeFile(io(), .{ .sub_path = try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ self.moved, suffix }), .data = bytes });
+        }
+        return try Database.openWithOptions(self.main, .{ .read_only = true });
+    }
+
     const Forge = struct {
         matching: bool = true,
         /// The override's path, relative to the set's directory.
@@ -955,7 +984,8 @@ pub fn checkBusyPathAdoption() !void {
     var holder = try Database.open(set.main);
     defer holder.deinit();
     try set.forge(.{ .pending = true });
-    try set.moveStore();
+    var keeper = try set.moveOpenStore();
+    defer if (keeper) |*k| k.deinit();
     {
         try holder.sqlite_db.beginImmediate();
         defer holder.sqlite_db.rollback() catch {};
@@ -996,8 +1026,22 @@ pub fn checkPathIdentity() !void {
     var holder = try Database.open(set.main);
     defer holder.deinit();
     try set.forge(.{ .pending = true });
-    try set.moveStore();
-    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const moved_dir = std.fs.path.dirname(set.moved).?;
+    var aside_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const aside = try std.fmt.bufPrint(&aside_buffer, "{s}/aside", .{set.dir});
+    // Windows renames no directory with an open file in it: there `moved`
+    // is a junction to `aside` from the start.
+    if (windows) {
+        try std.Io.Dir.cwd().createDirPath(io(), aside);
+        var full: [2][std.fs.max_path_bytes]u8 = undefined;
+        const root = full[0][0..try std.Io.Dir.cwd().realPathFile(io(), set.dir, &full[0])];
+        const target = try std.fmt.bufPrint(&full[1], "{s}\\aside", .{root});
+        var link: [std.fs.max_path_bytes]u8 = undefined;
+        try testingLinkDirectory(target, try std.fmt.bufPrint(&link, "{s}\\moved", .{root}));
+    }
+    var keeper = try set.moveOpenStore();
+    defer if (keeper) |*k| k.deinit();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
     const original = try rowPath(set.main, &buffers[0]);
     var db = blk: {
         try holder.sqlite_db.beginImmediate();
@@ -1007,13 +1051,14 @@ pub fn checkPathIdentity() !void {
     defer db.deinit();
     try testing.expect(try pendingSlots(set.main) != 0);
     // Another store takes the override's path; `db` keeps the old file.
-    const moved_dir = std.fs.path.dirname(set.moved).?;
-    const aside = try std.fmt.bufPrint(&buffers[1], "{s}/aside", .{set.dir});
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), moved_dir, std.Io.Dir.cwd(), aside, io());
+    if (windows)
+        try std.Io.Dir.cwd().deleteDir(io(), moved_dir)
+    else
+        try std.Io.Dir.rename(std.Io.Dir.cwd(), moved_dir, std.Io.Dir.cwd(), aside, io());
     try std.Io.Dir.cwd().createDirPath(io(), moved_dir);
     try zova.createVectorStore(set.moved);
     try cwal_set.adoptPaths(db.cwal_conn.?, &db.sqlite_db);
-    try testing.expectEqualStrings(original, try rowPath(set.main, &buffers[2]));
+    try testing.expectEqualStrings(original, try rowPath(set.main, &buffers[1]));
     try testing.expect(try pendingSlots(set.main) != 0);
 }
 
@@ -1156,7 +1201,7 @@ const fuzz_corpus = @import("fuzz_corpus.zig");
 fn expectCanonicalNode(bytes: []const u8) !void {
     const state = node_state.decode(bytes) catch |err| switch (err) {
         error.NodeStateCorrupt, error.UnsupportedZovaVersion => return,
-        error.Io => return err,
+        error.Io, error.Busy => return err,
     };
     const again = try encodeAlloc(&state);
     defer testing.allocator.free(again);

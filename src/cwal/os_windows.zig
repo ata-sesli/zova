@@ -7,6 +7,7 @@
 //! (`Win32 handles are the same size on 32-bit and 64-bit Windows`), so the
 //! integer is the handle itself.
 const std = @import("std");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const w = std.os.windows;
 const cwal = @import("cwal.zig");
 const FileId = cwal.FileId;
@@ -15,7 +16,7 @@ const FileStamp = cwal.FileStamp;
 /// The failures that callers tell apart; `Io` is every other one.
 pub const Error = error{ NotFound, Exists, Busy, NotEmpty, Io };
 
-pub const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+pub const PathBuf = [max_path_bytes]u8;
 
 const k32 = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, w.DWORD, w.DWORD, ?*w.SECURITY_ATTRIBUTES, w.DWORD, w.DWORD, ?w.HANDLE) callconv(.winapi) w.HANDLE;
@@ -54,6 +55,15 @@ const k32 = struct {
     extern "kernel32" fn AcquireSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
     extern "kernel32" fn ReleaseSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
 };
+
+const ntdll = struct {
+    extern "ntdll" fn RtlGetLastNtStatus() callconv(.winapi) u32;
+};
+
+/// What a process held (locks, mapped views) can outlive it, by about a
+/// millisecond where it was measured; nothing documents a limit. This is how
+/// long a caller repeats what such a remnant refused (4.4, 3.7).
+pub const remnant_ms: u64 = 1000;
 
 const Overlapped = extern struct {
     internal: usize = 0,
@@ -122,6 +132,8 @@ fn handle(fd: c_int) w.HANDLE {
 }
 
 fn failed() Error {
+    // Both read the thread's last failure, and neither changes it.
+    const status = ntdll.RtlGetLastNtStatus();
     return switch (@backingInt(w.GetLastError())) {
         2, 3 => error.NotFound, // FILE_NOT_FOUND, PATH_NOT_FOUND
         80, 183 => error.Exists, // FILE_EXISTS, ALREADY_EXISTS
@@ -129,6 +141,10 @@ fn failed() Error {
         // DELETE_PENDING, USER_MAPPED_FILE.
         32, 33, 303, 1224 => error.Busy,
         145 => error.NotEmpty, // DIR_NOT_EMPTY
+        // ACCESS_DENIED is also what a file that someone is deleting gives
+        // (STATUS_DELETE_PENDING), and a delete of a file that is mapped
+        // (STATUS_CANNOT_DELETE).
+        5 => if (status == 0xC0000056 or status == 0xC0000121) error.Busy else error.Io,
         else => error.Io,
     };
 }
@@ -225,12 +241,16 @@ pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
 /// needs write access.
 pub fn openDir(path: [*:0]const u8) Error!c_int {
     const fd = try openWith(path, generic_read | generic_write, 3, flag_backup_semantics);
-    var info: ByHandle = undefined;
-    if (k32.GetFileInformationByHandle(handle(fd), &info) == 0 or info.attributes & attribute_directory == 0) {
+    if (!isDirectory(fd)) {
         close(fd);
         return error.Io;
     }
     return fd;
+}
+
+fn isDirectory(fd: c_int) bool {
+    var info: ByHandle = undefined;
+    return k32.GetFileInformationByHandle(handle(fd), &info) != 0 and info.attributes & attribute_directory != 0;
 }
 
 fn openWith(path: [*:0]const u8, wanted: u32, disposition: u32, flags: u32) Error!c_int {
@@ -254,6 +274,19 @@ pub fn pread(fd: c_int, buf: *anyopaque, len: usize, offset: anytype) isize {
         return if (@backingInt(w.GetLastError()) == 38) 0 else -1; // HANDLE_EOF
     }
     return n;
+}
+
+/// Read the start of a file whose bytes other processes may lock and map:
+/// false if it is shorter or the read fails. Through a view, which locks do
+/// not apply to and which shows what other views wrote.
+pub fn readLocked(fd: c_int, buf: []u8) bool {
+    if ((fileSize(fd) orelse return false) < buf.len) return false;
+    const section = k32.CreateFileMappingW(handle(fd), null, 0x2, 0, 0, null) orelse return false; // PAGE_READONLY
+    defer _ = k32.CloseHandle(section);
+    const view = k32.MapViewOfFile(section, 0x4, 0, 0, buf.len) orelse return false; // FILE_MAP_READ
+    defer _ = k32.UnmapViewOfFile(view);
+    @memcpy(buf, @as([*]const volatile u8, @ptrCast(view)));
+    return true;
 }
 
 /// Write at `offset`: the number of bytes, or -1.
@@ -287,6 +320,20 @@ pub fn fileSize(fd: c_int) ?i64 {
     return if (k32.GetFileSizeEx(handle(fd), &size) == 0) null else size;
 }
 
+/// SQLite's VFS for this system.
+pub const vfs_name = "win32";
+
+/// What separates the components of a path.
+pub const separators = "\\/";
+
+/// The last separator of a path.
+pub fn lastSeparator(path: []const u8) ?usize {
+    return std.mem.lastIndexOfAny(u8, path, separators);
+}
+
+/// FlushFileBuffers reaches the disk, so SQLite needs no setting for it.
+pub const full_fsync = false;
+
 pub const SyncKind = enum {
     /// The bytes, and the size if a read needs it.
     data,
@@ -310,14 +357,41 @@ pub fn exists(path: [*:0]const u8) bool {
 }
 
 /// Open what `path` itself names, a link too, to rename or delete it.
-fn openEntry(path: [*:0]const u8, flags: u32) Error!c_int {
-    return openWith(path, delete_access | synchronize, 3, flag_open_reparse_point | flags);
+fn openEntry(path: [*:0]const u8, access_mask: u32, flags: u32) Error!c_int {
+    return openWith(path, delete_access | synchronize | access_mask, 3, flag_open_reparse_point | flags);
+}
+
+/// How long a rename or a delete is repeated while another handle refuses
+/// it. A program that scans or copies files opens them for a moment, and a
+/// process that was just killed can still have some open. The busy timeout
+/// does not apply: a caller without one must not fail for such a moment.
+const entry_retry_ms = 1000;
+
+/// `change(args)`, repeated while it is `Busy`, at most `entry_retry_ms`.
+fn whileBusy(comptime change: anytype, args: anytype) Error!void {
+    const deadline = monotonicNs() + entry_retry_ms * std.time.ns_per_ms;
+    while (true) {
+        return @call(.auto, change, args) catch |err| {
+            if (err != error.Busy or monotonicNs() >= deadline) return err;
+            sleepUs(1000);
+            continue;
+        };
+    }
 }
 
 /// Rename with POSIX semantics (Windows 10 1607): handles that have the
 /// replaced file open keep it. `Busy` if one of them was opened without
-/// FILE_SHARE_DELETE, as SQLite does, or if `from` is open that way.
+/// FILE_SHARE_DELETE, as SQLite does, or if `from` is open that way, and
+/// stays so for a second.
+///
+/// The renamed file is flushed: Windows stores a file's metadata, its name
+/// too, when the file is flushed, and documents nothing about a flushed
+/// directory (5.3 of notes/cwal-windows.md).
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
+    return whileBusy(renameOnce, .{ from, to });
+}
+
+fn renameOnce(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     var target: WidePath = undefined;
     const name = try target.setFull(to);
     // FILE_RENAME_INFO with the name after it.
@@ -333,17 +407,30 @@ pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     info.name_bytes = @intCast(name.len * 2);
     @memcpy(info.name[0..name.len], name);
     info.name[name.len] = 0;
-    const fd = try openEntry(from, flag_backup_semantics);
+    const fd = try openEntry(from, generic_write, flag_backup_semantics);
     defer close(fd);
     const len = @offsetOf(Info, "name") + (name.len + 1) * 2;
-    return check(k32.SetFileInformationByHandle(handle(fd), file_rename_info_ex, &info, @intCast(@max(len, 24))));
+    if (k32.SetFileInformationByHandle(handle(fd), file_rename_info_ex, &info, @intCast(@max(len, 24))) == 0) {
+        const err = failed();
+        // A directory with an open file in it: ACCESS_DENIED, although this
+        // handle may rename it.
+        const denied = @backingInt(w.GetLastError()) == 5;
+        return if (denied and isDirectory(fd)) error.Busy else err;
+    }
+    // Not `Busy`: the file has its new name.
+    if (k32.FlushFileBuffers(handle(fd)) == 0) return error.Io;
 }
 
 /// Delete a file with POSIX semantics: its name is gone on return, and
 /// handles that have it open keep it. `Busy` if one of them was opened
-/// without FILE_SHARE_DELETE, or while a view of the file is mapped.
+/// without FILE_SHARE_DELETE, or while a view of the file is mapped, and
+/// stays so for a second.
 pub fn unlink(path: [*:0]const u8) Error!void {
-    const fd = try openEntry(path, 0);
+    return whileBusy(unlinkOnce, .{path});
+}
+
+fn unlinkOnce(path: [*:0]const u8) Error!void {
+    const fd = try openEntry(path, 0, 0);
     defer close(fd);
     const flags: u32 = 0x1 | 0x2; // DELETE, POSIX_SEMANTICS
     return check(k32.SetFileInformationByHandle(handle(fd), file_disposition_info_ex, &flags, @sizeOf(u32)));
@@ -362,6 +449,10 @@ pub fn mkdir(path: [*:0]const u8) Error!void {
 }
 
 pub fn rmdir(path: [*:0]const u8) Error!void {
+    return whileBusy(rmdirOnce, .{path});
+}
+
+fn rmdirOnce(path: [*:0]const u8) Error!void {
     var wide: WidePath = undefined;
     return check(k32.RemoveDirectoryW(try wide.set(path)));
 }
@@ -377,6 +468,21 @@ pub fn realPath(path: [*:0]const u8, buf: *PathBuf) ?[:0]const u8 {
     const fd = openQuery(path) catch return null;
     defer close(fd);
     return fdPath(fd, buf);
+}
+
+/// `realPath`, or for a file that does not exist its directory's and the
+/// last component: one name for a file, whatever junction, symbolic link,
+/// short name or letter case `path` has.
+pub fn resolveName(path: [:0]const u8, buf: *PathBuf) ?[:0]const u8 {
+    if (realPath(path, buf)) |name| return name;
+    const base = if (lastSeparator(path)) |i| i + 1 else 0;
+    var dir_buf: PathBuf = undefined;
+    // With its separator: `C:` alone is the drive's current directory.
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{if (base == 0) "." else path[0..base]}, 0) catch return null;
+    var real: PathBuf = undefined;
+    const name = realPath(dir, &real) orelse return null;
+    const sep = if (std.mem.endsWith(u8, name, "\\")) "" else "\\";
+    return std.fmt.bufPrintSentinel(buf, "{s}{s}{s}", .{ name, sep, path[base..] }, 0) catch null;
 }
 
 /// The path of the file `fd` is open on; null where the system cannot tell.
@@ -545,13 +651,16 @@ pub const ofd = struct {
 
 /// The bytes each handle holds through `ofd`.
 const held_locks = struct {
-    const Held = struct { fd: c_int, bits: u128 };
+    /// Bytes 0 to 255: the last one in use is 128, the dead-man switch of a
+    /// `-shm`.
+    const Bits = u256;
+    const Held = struct { fd: c_int, bits: Bits };
     const gpa = std.heap.c_allocator;
     var entries: std.ArrayList(Held) = .empty;
     var srw: ?*anyopaque = null;
 
-    fn bit(byte: i64) u128 {
-        return @as(u128, 1) << @intCast(byte);
+    fn bit(byte: i64) Bits {
+        return @as(Bits, 1) << @intCast(byte);
     }
 
     fn find(fd: c_int) ?*Held {
@@ -697,8 +806,12 @@ pub fn exit(code: u8) noreturn {
     unreachable;
 }
 
+/// The exit code of a process that ended in `crash`. Windows has no signals,
+/// so the code says it.
+pub const crash_code = 0xC0DE;
+
 /// End the process as a kill from outside does.
 pub fn crash() noreturn {
-    _ = k32.TerminateProcess(k32.GetCurrentProcess(), 0xC0DE);
+    _ = k32.TerminateProcess(k32.GetCurrentProcess(), crash_code);
     unreachable;
 }

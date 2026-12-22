@@ -5,6 +5,7 @@
 //! rows, and the same bytes except page 1 bytes 24-27 and 92-99 (P-R7).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
 const format = @import("replication_format.zig");
@@ -12,12 +13,15 @@ const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig"
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const replication = @import("replication.zig");
 const zova = @import("zova.zig");
+const test_support = @import("zova_test_support.zig");
 const Database = zova.Database;
 const c = @import("sqlite_c");
 const sqlite = @import("sqlite.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const node_state = @import("cwal/node_state.zig");
+const windows_tests = @import("database_windows_tests.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const os = cwal.os;
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const test_child = @import("test_child.zig");
 
@@ -156,7 +160,7 @@ const Source = struct {
     /// A bootstrap of the last cut in `dir`: `position` and each member's
     /// image as `<slot>.zova`.
     fn writeBootstrap(source: *Source, dir: [:0]const u8) !void {
-        try testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir.ptr, 0o755));
+        try os.mkdir(dir.ptr);
         var record: sidecar_module.Record = .{ .history_id = history, .k = source.k, .cut_generation = source.k, .cut = .{} };
         for (source.members.items, 0..) |m, i| {
             record.cut.members[i] = .{
@@ -206,10 +210,10 @@ fn exec(db: ?*c.sqlite3, sql: [:0]const u8) !void {
 }
 
 pub fn readFile(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    const fd = os.open(path, .{}) catch -1;
     if (fd < 0) return error.Io;
-    defer _ = std.c.close(fd);
-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    defer os.close(fd);
+    const end = os.fileSize(fd) orelse -1;
     if (end < 0) return error.Io;
     const bytes = try allocator.alloc(u8, @intCast(end));
     errdefer allocator.free(bytes);
@@ -218,9 +222,9 @@ pub fn readFile(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
 }
 
 pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
+    const fd = os.open(path, .{ .access = .read_write, .create = true, .truncate = true }) catch -1;
     if (fd < 0) return error.Io;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     try sidecar_module.writeAll(fd, bytes, 0);
 }
 
@@ -745,10 +749,11 @@ fn memberFiles(db: *Database, main: []const u8) !i64 {
     while (try stmt.step() == .row) {
         const file = stmt.columnText(1);
         if (std.mem.eql(u8, stmt.columnText(0), "main")) {
-            try testing.expect(std.mem.endsWith(u8, file, main[std.mem.lastIndexOfScalar(u8, main, '/').? + 1 ..]));
+            try testing.expect(std.mem.endsWith(u8, file, std.fs.path.basename(main)));
             continue;
         }
-        try testing.expect(std.mem.indexOf(u8, file, sidecar_module.dir_suffix ++ "/" ++ standby.members_name ++ "/") != null);
+        const sep = std.fs.path.sep_str;
+        try testing.expect(std.mem.indexOf(u8, file, sidecar_module.dir_suffix ++ sep ++ standby.members_name ++ sep) != null);
         count += 1;
     }
     return count;
@@ -919,7 +924,7 @@ fn suffixed(buffer: []u8, main: []const u8, suffix: []const u8) ![:0]u8 {
 }
 
 fn pathExists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 /// The marker number in store `name`'s marker row (`main` for main).
@@ -957,20 +962,20 @@ pub fn expectPromoted(fixture: *ZovaStandby, vectors: []const [2][]const u8) !vo
     for (vectors) |v| try testing.expect(try hasVector(&db, v[0], v[1]));
     // Every attached store is a file in `<main>-stores/members/`, and its
     // row names it.
-    var resolved: [std.c.PATH_MAX]u8 = undefined;
-    const real_main = std.mem.span(std.c.realpath(fixture.main.ptr, &resolved).?);
+    var resolved: os.PathBuf = undefined;
+    const real_main = os.realPath(fixture.main, &resolved).?;
     const prefix = try std.fmt.bufPrint(&buffer, "{s}" ++ standby.promoted_dir_suffix ++ "/" ++ standby.members_name ++ "/", .{real_main});
     var stmt = try db.sqlite_db.prepare("select name, file from pragma_database_list where name not in ('main', 'temp')");
     defer stmt.deinit();
     var attached: usize = 0;
     while (try stmt.step() == .row) {
-        try testing.expect(std.mem.startsWith(u8, stmt.columnText(1), prefix));
+        try testing.expect(test_support.testingPathStartsWith(stmt.columnText(1), prefix));
         attached += 1;
     }
     try testing.expectEqual(@as(usize, 2), attached);
     for ([_][]const u8{ "one", "two" }) |name| {
         var row_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        try testing.expect(std.mem.startsWith(u8, try storeRowPath(&db, &row_buffer, name), prefix));
+        try testing.expect(test_support.testingPathStartsWith(try storeRowPath(&db, &row_buffer, name), prefix));
     }
     try db.exec("pragma main.quick_check");
 }
@@ -1076,13 +1081,13 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
 
     // `<main>-stores` exists: refused before anything changes.
     const stores = try suffixed(&buffer, fixture.main, standby.promoted_dir_suffix);
-    try testing.expectEqual(@as(c_int, 0), std.c.mkdir(stores.ptr, 0o755));
+    try os.mkdir(stores.ptr);
     {
         var handle = try replication.Standby.open(a, fixture.main);
         try testing.expectError(error.DestinationExists, handle.promote());
     }
     try testing.expect(!standby.promoting(fixture.main));
-    try testing.expectEqual(@as(c_int, 0), std.c.rmdir(stores.ptr));
+    try os.rmdir(stores.ptr);
 
     // A promotion that fenced the standby and stopped (as a crash would).
     try sourcePut(&fixture, "one", "b");
@@ -1327,13 +1332,13 @@ pub fn checkMarkerFloor() !void {
     }
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const snap = try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-snap", .{fixture.main}, 0);
-    const fd = std.c.open(snap.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(snap, .{ .access = .read_write }) catch -1;
     try testing.expect(fd >= 0);
     {
-        defer _ = std.c.close(fd);
+        defer os.close(fd);
         const zero: [8]u8 = @splat(0);
         // `SnapPage.ctr`, after `seq` and `cur`.
-        try testing.expectEqual(@as(isize, 8), std.c.pwrite(fd, &zero, 8, 16));
+        try testing.expectEqual(@as(isize, 8), os.pwrite(fd, &zero, 8, 16));
     }
     var db = try Database.open(fixture.main);
     defer db.deinit();
@@ -1380,4 +1385,60 @@ test "promotion: a promotion stopped after the rename refuses a reader until a w
     try node_state.write(fixture.main, &node);
     try checkPromotingRepair(fixture.main);
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+}
+
+test "a node state another process does not share makes a standby's create and promotion Busy, and both can be done again (Windows)" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    var node_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const node_path = try std.fmt.bufPrint(&node_buffer, "{s}-node", .{fixture.main});
+
+    // Before the rename of the standby: it stays one, fenced, and is
+    // promoted when asked again.
+    var holder = try windows_tests.Holder.start(node_path);
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        try testing.expectError(error.Busy, handle.promote());
+    }
+    try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
+    try holder.end();
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        _ = try handle.promote();
+    }
+
+    // After it, with only the role `promoted` missing: the next read-write
+    // open writes that.
+    var node = (try node_state.read(fixture.main)).?;
+    node.role = .promoting;
+    try node_state.write(fixture.main, &node);
+    holder = try windows_tests.Holder.start(node_path);
+    try testing.expectError(error.Busy, standby.finishPromotion(fixture.main));
+    try testing.expectError(error.Busy, Database.open(fixture.main));
+    try holder.end();
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    try testing.expectEqual(node_state.Role.promoted, (try node_state.read(fixture.main)).?.role);
+
+    // A create that finds an older node state in use leaves its files, as a
+    // crash does: they are deleted before the next try.
+    var bootstrap_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bootstrap = try std.fmt.bufPrint(&bootstrap_buffer, "{s}/bootstrap", .{fixture.dir});
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrintSentinel(&other_buffer, "{s}/other.zova", .{fixture.dir}, 0);
+    var other_node_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other_node = try std.fmt.bufPrint(&other_node_buffer, "{s}-node", .{other});
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = other_node, .data = "old" });
+    holder = try windows_tests.Holder.start(other_node);
+    try testing.expectError(error.Busy, replication.Standby.create(other, bootstrap));
+    try testing.expectError(error.DestinationExists, replication.Standby.create(other, bootstrap));
+    try holder.end();
+    var other_dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.Io.Dir.cwd().deleteFile(io(), other);
+    try std.Io.Dir.cwd().deleteTree(io(), try std.fmt.bufPrint(&other_dir_buffer, "{s}-standby", .{other}));
+    try replication.Standby.create(other, bootstrap);
+    var handle = try replication.Standby.open(testing.allocator, other);
+    handle.close();
 }

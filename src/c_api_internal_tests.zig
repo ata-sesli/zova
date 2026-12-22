@@ -3926,9 +3926,11 @@ fn expectCwalStatuses() !void {
     try std.testing.expectEqual(zova_status.OK, zova_database_close(db));
 
     // A member with a second hard link is refused while the link exists.
-    try std.testing.expectEqual(@as(c_int, 0), std.c.link(db_path.ptr, alias_path.ptr));
+    const link_io = std.Io.Threaded.global_single_threaded.io();
+    // Zig's `hardLink` has no Windows implementation.
+    try @import("cwal/cwal.zig").os.link(db_path, alias_path);
     try expectOpenStatus(db_path, .MEMBER_OWNED, "hard link");
-    try std.testing.expectEqual(@as(c_int, 0), std.c.unlink(alias_path.ptr));
+    try std.Io.Dir.cwd().deleteFile(link_io, alias_path);
 
     // The CWAL flag in the header without CWAL's marker tables.
     try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
@@ -4810,7 +4812,7 @@ test "c api standby handle: create, open, receive, apply, positions and the stan
     const io = std.Io.Threaded.global_single_threaded.io();
     const image = try std.Io.Dir.cwd().readFileAlloc(io, source_path, a, .unlimited);
     defer a.free(image);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(bootstrap.ptr, 0o755));
+    try std.Io.Dir.cwd().createDir(std.Io.Threaded.global_single_threaded.io(), bootstrap, .default_dir);
     var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name_buffer, "{s}/0.zova", .{bootstrap}), .data = image });
     const page_size: u32 = std.mem.readInt(u16, image[16..18], .big);
@@ -5202,7 +5204,7 @@ test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_token(db, &later));
         var waiter: StandbyWaiter = .{ .standby = standby, .token = later };
         const thread = try std.Thread.spawn(.{}, StandbyWaiter.run, .{&waiter});
-        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+        try std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(20), .awake);
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_close(standby));
         thread.join();
         try std.testing.expectEqual(zova_status.MISUSE, waiter.status);
@@ -5323,7 +5325,7 @@ test "c api replication options, status, producer, envelopes, invalidation and r
         const thread = try std.Thread.spawn(.{}, ProducerRunner.run, .{&runner});
         try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(2)" }));
         var waited: usize = 0;
-        while (try historyPositionK(db) == 0 and waited < 500) : (waited += 1) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        while (try historyPositionK(db) == 0 and waited < 500) : (waited += 1) try std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(10), .awake);
         // A producer that runs refuses a second run and a close.
         try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_producer_close(producer));
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_producer_stop(producer));

@@ -207,10 +207,11 @@ zova compact app.zova app.compact.zova
 Wait before moving a production app to Zova if:
 
 - you do not have an export, backup, or rollback path,
-- you need a stable 1.0 file format guarantee today,
+- you plan to use a 2.0 pre-release: its storage format may still change before
+  2.0.0,
 - you need ANN indexes for million-scale vector search,
-- you need TypeScript or Swift bindings right now,
-- you need platform wheels for Python without a local native build,
+- you need Swift bindings,
+- you need Python on a platform without a published wheel,
 - you need Zova to automatically repair damaged production files in place.
 
 ## Rollback Plan

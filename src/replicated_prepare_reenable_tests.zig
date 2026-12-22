@@ -230,11 +230,23 @@ pub const Set = struct {
         try set.expectOriginals(2);
     }
 
+    /// Enable in a process that dies at `point`.
+    fn enableKilledAt(set: *const Set, point: []const u8) !void {
+        const enable = struct {
+            fn run(main: [:0]const u8) !void {
+                var db = try Database.open(main);
+                defer db.deinit();
+                try db.enableReplication(.{});
+            }
+        }.run;
+        var child = try cwal_child.spawn(enable, .{set.main}, .{ .env = &.{.{ "CWAL_KILL", point }} });
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+    }
+
     /// Enable in a process that dies after the first prepare file's
     /// replacement: the streams have started, one file is translated.
     pub fn enablePartly(set: *const Set) !void {
-        const job: crash.Job = .{ .kind = .enable, .main = set.main, .progress = set.progress };
-        try testing.expectEqual(crash.Outcome.killed, crash.runChild(&.{.{ "CWAL_KILL", "promote-prep-renamed" }}, &job));
+        try set.enableKilledAt("promote-prep-renamed");
         try set.expectOriginals(1);
     }
 
@@ -537,8 +549,7 @@ fn checkLeftoverTmp() !void {
         defer a.free(bytes);
         try standby_fx.writeFile(try cwal.Conn.sidecarPath(&buffer, set.main, &other, true), bytes);
     }
-    const job: crash.Job = .{ .kind = .enable, .main = set.main, .progress = set.progress };
-    try testing.expectEqual(crash.Outcome.killed, crash.runChild(&.{.{ "CWAL_KILL", "promote-prep-written" }}, &job));
+    try set.enableKilledAt("promote-prep-written");
     try set.expectOriginals(2);
     var listed: [8]cwal_set.PreparedTransaction = undefined;
     try testing.expectEqual(xids.len, try cwal_set.listPrepared(set.main, &listed));
@@ -1085,6 +1096,7 @@ fn sweepKills(context: *EnableScenario.Context, point: ?[:0]const u8, mutation: 
 }
 
 test "kills: an enable over prepares killed throughout keeps every hold and vote, and completes" {
+    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     var context: EnableScenario.Context = undefined;
     try context.init();
@@ -1099,6 +1111,7 @@ test "kills: an enable over prepares killed throughout keeps every hold and vote
 const open_points = [_][:0]const u8{ "repl_enable_state", "promote-prep-written", "promote-prep-renamed" };
 
 test "kills: the open that rolls back or completes an interrupted enable over prepares, killed throughout, converges" {
+    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     for (open_points, 0..) |point, i| {
         var context: EnableScenario.Context = undefined;
@@ -1114,6 +1127,7 @@ test "kills: the open that rolls back or completes an interrupted enable over pr
 const enable_loss_tags = crash.cellTags("prep") ++ ",repl_enable_state,node-state-written,node-state-renamed,repl-state_written,promote-prep-written,promote-prep-renamed";
 
 test "power loss at each step of an enable over prepares, and ENOSPC or EIO at each prepare file operation, keep every hold and vote, and the retry completes" {
+    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     var context: EnableScenario.Context = undefined;
     try context.init();
@@ -1132,8 +1146,7 @@ fn checkRolledBack() !void {
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
-    const job: crash.Job = .{ .kind = .enable, .main = set.main, .progress = set.progress };
-    try testing.expectEqual(crash.Outcome.killed, crash.runChild(&.{.{ "CWAL_KILL", "repl_enable_state" }}, &job));
+    try set.enableKilledAt("repl_enable_state");
     {
         var db = try set.open();
         defer db.deinit();
@@ -1147,6 +1160,7 @@ fn checkRolledBack() !void {
 }
 
 test "enable mutations: no preflight, a late outcome check, an enable or checkpoint refused over a hold, files left untranslated, cut before translation, translated before a rollback or in part, a silent bad identity, every transition exempt and an unsynced file are caught" {
+    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     const checks = [_]*const fn () anyerror!void{ checkEnable, checkPreflight, checkOutcomeFirst, checkReader, checkRolledBack, checkBadIdentity, checkOthersRefuse };
     for (checks) |check| try check();

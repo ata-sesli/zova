@@ -998,9 +998,8 @@ typedef struct zova_database_restore_to_memory_request {
  * Fresh-database options. page_size = 0 preserves SQLite's default.
  * commit_protocol is a zova_commit_protocol value; 0 means
  * ZOVA_COMMIT_PROTOCOL_CWAL, a one-member CWAL set, and
- * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL creates a plain WAL database. A library
- * without CWAL (Windows), an in-memory database and the browser package
- * create plain WAL either way. Any other value returns ZOVA_INVALID_ARGUMENT.
+ * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL creates a plain WAL database. An
+ * in-memory database and the browser package create plain WAL either way. Any other value returns ZOVA_INVALID_ARGUMENT.
  */
 typedef struct zova_database_create_options_request {
     const char *path;
@@ -1235,9 +1234,9 @@ typedef struct zova_database_checkpoint_request {
  * its bound stores): ZOVA_COMMIT_PROTOCOL_CWAL or
  * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL. The value 0 is not defined, and
  * zova_database_set_commit_protocol returns ZOVA_MISUSE for 0 or any other
- * undefined value. Only libraries for Linux and macOS can switch the
- * protocol; other builds (Windows) return ZOVA_UNSUPPORTED_ZOVA_VERSION for either
- * value. A set already in the requested protocol returns ZOVA_OK without any
+ * undefined value. On Windows, CWAL needs NTFS
+ * (ZOVA_UNSUPPORTED_FILESYSTEM) and limits the length of a member's path
+ * (ZOVA_CANT_OPEN); see docs/concurrency.md. A set already in the requested protocol returns ZOVA_OK without any
  * change.
  *
  * With CWAL, a transaction that writes several members commits atomically
@@ -1434,7 +1433,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * that position. path, its -wal and -shm, and <path>-standby must not exist
  * (ZOVA_DESTINATION_EXISTS). A missing or invalid bootstrap returns
  * ZOVA_REPLICATION_NEEDS_BOOTSTRAP or ZOVA_REPLICATION_ENVELOPE_CORRUPT. A
- * crash during create leaves a standby that open refuses; delete path and
+ * crash during create, or an error after it began (ZOVA_BUSY too, on
+ * Windows), leaves a standby that open refuses; delete path and
  * <path>-standby, then create it again.
  *
  * zova_standby_open recovers the standby (replica recovery, then the redo of
@@ -1504,7 +1504,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * old history. The promoted set does not replicate: call
  * zova_database_enable_replication on it to mint a new history. The call
  * closes and frees the handle whatever its result; do not close it again.
- * ZOVA_BUSY while a reader has the standby open (nothing changes);
+ * ZOVA_BUSY while a reader has the standby open (nothing changes), and on
+ * Windows while another program keeps one of its files open (go on as after
+ * a crash);
  * ZOVA_DESTINATION_EXISTS if <path>-stores exists. After a crash or another
  * error, open the standby and promote again; if open returns
  * ZOVA_REPLICATION_NEEDS_BOOTSTRAP, the set is already promoted.
@@ -1791,9 +1793,8 @@ typedef struct zova_replication_token {
  * ZOVA_OBJECT_TRANSACTION_ACTIVE; prepare_transaction returns ZOVA_MISUSE
  * without an open preparable one. The calls return ZOVA_INVALID_ARGUMENT
  * for a NULL or all-zero xid, ZOVA_MISUSE on a set without CWAL and
- * ZOVA_REPLICATION_STANDBY on a standby. Prepared transactions need a CWAL set and are not available in
- * the browser build; a native build without CWAL (Windows) returns
- * ZOVA_UNSUPPORTED_ZOVA_VERSION. On a store view (zova_database_store_view),
+ * ZOVA_REPLICATION_STANDBY on a standby. Prepared transactions need a CWAL
+ * set and are not available in the browser build. On a store view (zova_database_store_view),
  * zova_database_begin_preparable and zova_database_prepare_transaction act
  * on the view's database, as the other transaction calls do; the rest return
  * ZOVA_MISUSE.

@@ -21,12 +21,16 @@
 //! `NodeStateCorrupt`, never treated as missing.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const os = cwal.os;
 const repl_state = @import("repl_state.zig");
 
-pub const Error = error{ Io, UnsupportedZovaVersion, NodeStateCorrupt };
+/// `Busy`: another handle refuses the replacement of the file, which only
+/// Windows does; the old state stands.
+pub const Error = error{ Io, Busy, UnsupportedZovaVersion, NodeStateCorrupt };
 
 pub const magic = "ZOVANODE";
 pub const format_version: u32 = 1;
@@ -118,9 +122,11 @@ pub const Override = struct {
 /// A path an override may hold: relative, without a NUL, no `..` component.
 pub fn validPath(p: []const u8) bool {
     if (p.len == 0 or p.len > max_path_len) return false;
-    if (p[0] == '/') return false;
+    if (std.mem.indexOfScalar(u8, os.separators, p[0]) != null) return false;
     if (std.mem.indexOfScalar(u8, p, 0) != null) return false;
-    var it = std.mem.splitScalar(u8, p, '/');
+    // A drive, or a stream of a file.
+    if (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, p, ':') != null) return false;
+    var it = std.mem.splitAny(u8, p, os.separators);
     while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
     return true;
 }
@@ -341,7 +347,7 @@ pub fn pathOf(buffer: []u8, main_path: []const u8, new: bool) Error![:0]u8 {
 /// The node state of the set whose main file is `main_path`; null when the
 /// file does not exist.
 pub fn read(main_path: []const u8) Error!?State {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const p = try pathOf(&buffer, main_path, false);
     const fd = os.open(p, .{}) catch |err| return if (err == error.NotFound) null else error.Io;
     defer os.close(fd);
@@ -363,9 +369,9 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
     var bytes: [max_file_len]u8 = undefined;
     const encoded = bytes[0..encodedLen(state)];
     encode(state, encoded);
-    var new_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var new_buffer: [max_path_bytes]u8 = undefined;
     const new = try pathOf(&new_buffer, main_path, true);
-    var final_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var final_buffer: [max_path_bytes]u8 = undefined;
     const final = try pathOf(&final_buffer, main_path, false);
     // A leftover from a crashed write is never read.
     os.unlink(new) catch {};
@@ -395,7 +401,7 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
         if (cwal.hooks) cwal.raw_file.synced(new);
     }
     crashPoint("node-state-written");
-    (if (cwal.hooks) cwal.raw_file.rename(new, final) else os.rename(new, final)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.rename(new, final) else os.rename(new, final)) catch |err| return cwal.ioOrBusy(err);
     crashPoint("node-state-renamed");
     repl_state.syncDir(repl_state.parentOf(final)) catch return error.Io;
 }
@@ -403,7 +409,7 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
 /// Remove `<main>-node` and a leftover `<main>-node.new`, then sync the
 /// directory. Nothing if neither exists.
 pub fn remove(main_path: []const u8) Error!void {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     os.unlink(try pathOf(&buffer, main_path, true)) catch {};
     const p = try pathOf(&buffer, main_path, false);
     os.unlink(p) catch |err| return if (err == error.NotFound) {} else error.Io;

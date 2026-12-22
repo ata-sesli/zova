@@ -32,7 +32,7 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	must(t, db.SetBusyTimeout(5000))
 	must(t, db.Exec("create table t(x)"))
 	scope := PreparableScope{Writes: []PreparedMember{PreparedMain}}
-	// A build without CWAL (Windows) creates a plain WAL set and refuses to
+	// A build without CWAL creates a plain WAL set and refuses to
 	// switch it.
 	err = db.SetCommitProtocol(CommitProtocolCWAL)
 	if errorStatusIs(err, StatusUnsupportedZovaVersion) {

@@ -9,6 +9,7 @@ const std = @import("std");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const format = @import("replication_format.zig");
 const replication = @import("replication.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
@@ -28,7 +29,7 @@ fn cut(db: *Database) !u64 {
 }
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepUs(ms * 1000);
 }
 
 /// A replication-enabled set: main with table `t` and, with `with_store`,
@@ -233,7 +234,7 @@ test "commit token liveness: with a producer running, a token's cut comes; idle 
 /// the standby's positions; main keeps the source's replication protection,
 /// so readers refuse the standby until the export (#363) prepares it.
 fn writeBootstrap(dir: [:0]const u8, envelope: []const u8) !void {
-    try testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir.ptr, 0o755));
+    try os.mkdir(dir.ptr);
     const view = try format.decode(envelope);
     try testing.expectEqual(@as(u64, 1), view.k);
     var entries = view.entries();

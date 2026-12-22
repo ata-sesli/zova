@@ -865,6 +865,8 @@ pub fn migrateDatabaseInternal(
         main_final = try allocator.dupeSentinel(u8, destination_path, 0);
         // Every destination member is a sibling of main, in one directory.
         try filesystem.requireWritableLocal(main_final.?);
+        const cwal_output = options.commit_protocol == .cwal and cwal_set.available;
+        if (cwal_output) try filesystem.requireCwal(main_final.?, .main);
         try ensureDestinationZovaPathAvailable(main_final.?);
         publication = try @import("database/migration_publication.zig").Publication.init(allocator, destination_path);
         try publication.?.reserve(0, main_final.?);
@@ -872,6 +874,7 @@ pub fn migrateDatabaseInternal(
             const sibling = try migrationSiblingPath(allocator, destination_path, binding.suffix);
             allocator.free(binding.final_path);
             binding.final_path = sibling;
+            if (cwal_output) try filesystem.requireCwal(sibling, .store);
             try publication.?.reserve(index, binding.final_path);
         }
         if (fault_hook) |hook| try hook(.after_destination_reservation);
@@ -1180,6 +1183,7 @@ pub const Database = struct {
             // A network filesystem is refused, and read-only media cannot
             // hold a new database (#296).
             try filesystem.requireWritableLocal(path);
+            if (options.commit_protocol == .cwal and cwal_set.available) try filesystem.requireCwal(path, .main);
 
             if (@import("database/paths.zig").wasm_opfs) {
                 try @import("database/paths.zig").reserveDestinationZovaFile(path);
@@ -1774,6 +1778,10 @@ pub const Database = struct {
             .cwal => {
                 var buffer: [max_set_members]wal_mode.Member = undefined;
                 const members = self.setMembers(&buffer);
+                for (members) |member| {
+                    const file = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, member.schema) orelse return error.Misuse;
+                    try filesystem.requireCwal(std.mem.span(file), if (member.member == .main) .main else .store);
+                }
                 try wal_mode.enableAll(&self.sqlite_db, members);
                 var schemas: [max_set_members][:0]const u8 = undefined;
                 for (members, 0..) |member, index| schemas[index] = member.schema;
@@ -1938,8 +1946,10 @@ pub const Database = struct {
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
-            // Refused before anything changed: the handle stays writable.
-            if (err == error.Busy or err == error.PreparedMemberChanged) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
+            // Refused before anything changed, or undone: the handle stays
+            // writable.
+            const refused = err == error.Busy or err == error.PreparedMemberChanged;
+            if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
@@ -1957,7 +1967,9 @@ pub const Database = struct {
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
         cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
-            if (err == error.Busy) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
+            // `Busy` after the disable began (Windows, a file another program
+            // keeps open): the next read-write open finishes it.
+            if (err == error.Busy and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
@@ -4322,6 +4334,7 @@ pub const Database = struct {
         const conn = self.cwal_conn.?;
         const storage = StoreStorage(kind);
         // Step 1.
+        try filesystem.requireCwal(path, .store);
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
@@ -6438,6 +6451,7 @@ comptime {
         _ = @import("database_cwal_strategy_tests.zig");
         _ = @import("database_nested_begin_tests.zig");
         _ = @import("database_filesystem_tests.zig");
+        _ = @import("database_windows_tests.zig");
         _ = @import("database_journal_mode_tests.zig");
         _ = @import("database/filesystem.zig");
     }

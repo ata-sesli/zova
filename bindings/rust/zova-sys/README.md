@@ -22,7 +22,7 @@ Build order:
 
 1. `ZOVA_LIB_DIR`: link a caller-provided compatible static library.
 2. `ZOVA_SOURCE_DIR`: build an explicit Zig source tree for Cargo's target
-   (requires Zig 0.16.0).
+   (requires Zig 0.17.0).
 3. Compile the matching platform package with Clang.
 
 `ZOVA_INCLUDE_DIR` overrides exported header metadata. `CC`, `CFLAGS`,
@@ -51,8 +51,8 @@ details.
 `zova-sys` exposes the low-level C ABI surface, including
 opaque-key graph batch mutation and lookup, keyed neighbors and topology scans,
 edge payload access, prepared fresh graph builds, and the generic fresh-build
-session. These declarations are unsafe raw FFI; the safe `zova` crate does not
-yet wrap the new graph publication APIs.
+session. These declarations are unsafe raw FFI; the safe `zova` crate wraps
+them.
 
 It exposes the raw C ABI structs and functions for scalar SQL registration and
 trusted `.zovaext` bundle loading. Callbacks are unsafe FFI: argument pointers
@@ -61,8 +61,8 @@ copied by Zova before SQLite observes them, and callbacks must not re-enter the
 same `zova_database` handle.
 
 From 1.2.0, the safe Rust `zova` crate exposes explicit trusted bundle selection
-at create/open; app-defined SQL callbacks remain raw C/sys. Go and Python
-callback APIs are also deferred.
+at create/open. Application SQL functions are available in the safe crate as
+`Database::register_function`.
 
 From 1.2.0, generated-C packages enable the same trusted native loader as Zig
 hosts on Linux, macOS and Windows. This is not present in published 1.1.0
@@ -71,5 +71,5 @@ or `zova_database_open_with_extensions`; opening never grants trust or loads
 paths from database metadata. Libraries remain owned by the C handle until all
 callbacks and child resources are released. C++ runtime/dependency packaging
 belongs to the author. Browser WASM remains separate. The source tree also
-declares explicit extension-data upgrade APIs; safe wrappers are separate work.
+declares explicit extension-data upgrade APIs, which the safe crate wraps.
 See the [extension capability matrix](../../../docs/extensions.md#availability-and-binding-matrix).

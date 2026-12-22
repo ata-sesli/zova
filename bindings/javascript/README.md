@@ -30,8 +30,8 @@ bun run build
 bun run test
 ```
 
-The CWAL tests return early, and pass, on a library without CWAL (Windows);
-CI sets `ZOVA_REQUIRE_CWAL=1` on Linux and macOS to make them fail instead.
+The CWAL tests return early, and pass, on a library without CWAL; CI sets
+`ZOVA_REQUIRE_CWAL=1` to make them fail instead.
 
 Node and Bun load the same `.node` addon:
 
@@ -103,15 +103,13 @@ The synchronous `Database` facade exposes:
   only, not `AsyncDatabase`
 - a new file database is a one-member CWAL set;
   `Database.createWithOptions(path, { commitProtocol: "plain_wal" })` creates
-  a plain WAL database instead, and libraries without CWAL (Windows) create
-  plain WAL either way. Opening a database from Zova 1.x fails with
+  a plain WAL database instead. Opening a database from Zova 1.x fails with
   `ZOVA_MIGRATION_REQUIRED` and leaves its files unchanged
 - `commitProtocol()`, also on `AsyncDatabase`, which returns `"cwal"` or
   `"plain_wal"`, and `setCommitProtocol("cwal" | "plain_wal")`,
   which switches the set to or from the cross-file commit protocol (CWAL) and
   reopens the handle; `"cwal"` first switches every member to WAL mode, and
-  `"plain_wal"` leaves every member in WAL mode. Only native libraries for
-  Linux and macOS support switching (see `docs/concurrency.md`)
+  `"plain_wal"` leaves every member in WAL mode (see `docs/concurrency.md`)
 - storage-format probing and explicit copy-forward migration (`probeFormat`,
   `migrateDatabase`, and their async `AsyncDatabase` counterparts), with the
   same optional `ExtensionOptions` as `Database.open` for databases with a

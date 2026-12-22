@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const os = cwal.os;
 
 /// A crash point of the source's process-kill tests (Gate A row A1,
@@ -439,9 +440,10 @@ pub const File = struct {
     /// directory and its parent are synced. `state` is the commit point of
     /// an enable (cwal_set.zig `replicationLayout`), so it never exists
     /// without its whole first state (#369 A2); a `-repl` without it is an
-    /// interrupted enable.
-    pub fn create(main_path: []const u8, initial: *const State) Error!void {
-        var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    /// interrupted enable. `Busy` when another program keeps the new file
+    /// open (Windows only).
+    pub fn create(main_path: []const u8, initial: *const State) (Error || error{Busy})!void {
+        var dir_buf: [max_path_bytes]u8 = undefined;
         const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}" ++ dir_suffix, .{main_path}, 0) catch return error.Io;
         // Test builds: each step is a fault event with an injectable
         // failure, and the power-loss model holds the write until the
@@ -449,11 +451,11 @@ pub const File = struct {
         // (cwal.zig `raw_file`, #369 A2).
         (if (cwal.hooks) cwal.raw_file.mkdir(dir) else os.mkdir(dir)) catch return error.Io;
         crashPoint("repl-state-dir-created");
-        var final_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var final_buf: [max_path_bytes]u8 = undefined;
         const final = std.fmt.bufPrintSentinel(&final_buf, "{s}/" ++ file_name, .{dir}, 0) catch return error.Io;
         // Test mutation: create the file in place, as before #369 A2.
         const in_place = cwal.hooks and cwal.fault.mutated("repl-state-in-place-create");
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [max_path_bytes]u8 = undefined;
         const path = if (in_place) final else std.fmt.bufPrintSentinel(&path_buf, "{s}/" ++ new_file_name, .{dir}, 0) catch return error.Io;
         if (cwal.hooks and cwal.raw_file.failStep("raw-file-create")) return error.Io;
         const fd = os.open(path, .{ .access = .read_write, .create = true, .exclusive = true }) catch return error.Io;
@@ -482,7 +484,7 @@ pub const File = struct {
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         os.sync(fd, .full) catch return error.Io;
         if (cwal.hooks) cwal.raw_file.synced(path);
-        if (!in_place) (if (cwal.hooks) cwal.raw_file.rename(path, final) else os.rename(path, final)) catch return error.Io;
+        if (!in_place) (if (cwal.hooks) cwal.raw_file.rename(path, final) else os.rename(path, final)) catch |err| return cwal.ioOrBusy(err);
         try syncDir(dir);
         try syncDir(parentOf(dir));
     }
@@ -493,7 +495,7 @@ pub const File = struct {
 
     /// As `open`; null when there is no state file.
     pub fn openIfExists(main_path: []const u8) Error!?File {
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buf, "{s}" ++ dir_suffix ++ "/" ++ file_name, .{main_path}, 0) catch return error.Io;
         const fd = os.open(path, .{ .access = .read_write }) catch |err| return if (err == error.NotFound) null else error.Io;
         var file: File = .{ .fd = fd };
@@ -663,7 +665,7 @@ pub fn syncDir(path: [:0]const u8) Error!void {
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
 pub fn parentOf(path: [:0]u8) [:0]const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+    const slash = os.lastSeparator(path) orelse return ".";
     if (slash == 0) return "/";
     path[slash] = 0;
     return path[0..slash :0];

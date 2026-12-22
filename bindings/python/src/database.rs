@@ -429,8 +429,7 @@ impl PyDatabase {
     /// it is. "cwal" first switches every member to WAL mode; "plain_wal"
     /// leaves every member in WAL mode.
     ///
-    /// Only native libraries for Linux and macOS support it; others
-    /// (Windows) raise `ZovaError` with `ZOVA_UNSUPPORTED_ZOVA_VERSION`. It needs
+    /// It needs
     /// a read-write handle on a file (`ZOVA_MISUSE` for an in-memory
     /// database), outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on
     /// the set (`ZOVA_BUSY`), and with no open statements, object readers or
@@ -461,9 +460,7 @@ impl PyDatabase {
     /// and enabling it reopens the set, with the same rules as
     /// `set_commit_protocol`: no open statements, object readers or writers,
     /// subscriptions, or registered SQL functions on this handle
-    /// (`ZOVA_MISUSE`), and no other handle on the set (`ZOVA_BUSY`). Native
-    /// libraries without CWAL (Windows) raise
-    /// `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
+    /// (`ZOVA_MISUSE`), and no other handle on the set (`ZOVA_BUSY`).
     ///
     /// Outstanding prepared transactions stay prepared and held, and resolve
     /// in the new history. If the members of one are no longer what it

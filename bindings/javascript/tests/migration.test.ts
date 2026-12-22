@@ -132,7 +132,7 @@ describe("Storage-format migration", () => {
 
   test("migrateDatabase writes CWAL by default and plain WAL on request", async () => {
     const source = format9FixtureCopy("migrate-protocol-source.zova");
-    const cwalExpected = process.platform === "linux" || process.platform === "darwin"
+    const cwalExpected = ["linux", "darwin", "win32"].includes(process.platform)
       ? "cwal"
       : "plain_wal";
     const protocolOf = (path: string) => {

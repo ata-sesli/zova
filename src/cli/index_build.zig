@@ -4,7 +4,6 @@
 //! Windows, Ctrl-C and Ctrl-Break) stop a running build at the next step
 //! boundary; the build stays resumable and is never cancelled implicitly.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const zova = @import("zova");
 
@@ -82,6 +81,7 @@ pub fn indexCommand(
     defer allocator.free(path);
     // Before the build starts: a signal during the start stops the build
     // before its first step.
+    stop_requested.store(false, .seq_cst);
     const signals: ?StopSignals = if (parsed.action == .status) null else StopSignals.install();
     defer if (signals) |s| s.uninstall();
     var db = (if (parsed.action == .status) openInspectionDatabase(ctx, path) else openDatabase(ctx, path)) catch |err| {
@@ -130,64 +130,11 @@ pub fn indexCommand(
 /// handler.
 var stop_requested = std.atomic.Value(bool).init(false);
 
-const StopSignals = if (builtin.os.tag == .windows) WindowsStopSignals else PosixStopSignals;
+fn requestStop() void {
+    stop_requested.store(true, .seq_cst);
+}
 
-const PosixStopSignals = struct {
-    previous_int: std.posix.Sigaction,
-    previous_term: std.posix.Sigaction,
-
-    fn handle(_: std.posix.SIG) callconv(.c) void {
-        stop_requested.store(true, .seq_cst);
-    }
-
-    fn install() PosixStopSignals {
-        stop_requested.store(false, .seq_cst);
-        const action: std.posix.Sigaction = .{
-            .handler = .{ .handler = handle },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        var signals: PosixStopSignals = undefined;
-        std.posix.sigaction(.INT, &action, &signals.previous_int);
-        std.posix.sigaction(.TERM, &action, &signals.previous_term);
-        return signals;
-    }
-
-    fn uninstall(self: *const PosixStopSignals) void {
-        std.posix.sigaction(.INT, &self.previous_int, null);
-        std.posix.sigaction(.TERM, &self.previous_term, null);
-    }
-};
-
-/// The C runtime turns the console's Ctrl-C into SIGINT and Ctrl-Break into
-/// SIGBREAK, and runs the handler on a thread of its own. Windows never
-/// delivers SIGTERM.
-const WindowsStopSignals = struct {
-    previous_int: ?*const anyopaque,
-    previous_break: ?*const anyopaque,
-
-    const sigint = 2;
-    const sigbreak = 21;
-
-    extern "c" fn signal(sig: c_int, handler: ?*const anyopaque) ?*const anyopaque;
-
-    fn handle(sig: c_int) callconv(.c) void {
-        // The runtime resets the signal to its default, which ends the
-        // process, before it calls the handler.
-        _ = signal(sig, &handle);
-        stop_requested.store(true, .seq_cst);
-    }
-
-    fn install() WindowsStopSignals {
-        stop_requested.store(false, .seq_cst);
-        return .{ .previous_int = signal(sigint, &handle), .previous_break = signal(sigbreak, &handle) };
-    }
-
-    fn uninstall(self: *const WindowsStopSignals) void {
-        _ = signal(sigint, self.previous_int);
-        _ = signal(sigbreak, self.previous_break);
-    }
-};
+const StopSignals = @import("stop_signals.zig").StopSignals(requestStop);
 
 /// Step until done (true) or until a stop signal arrives between steps
 /// (false). Each step commits or rolls back on its own, so stopping (or

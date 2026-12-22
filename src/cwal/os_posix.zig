@@ -9,13 +9,18 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("cwal_sys");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const FileId = cwal.FileId;
 const FileStamp = cwal.FileStamp;
 
 /// The failures that callers tell apart; `Io` is every other one.
 pub const Error = error{ NotFound, Exists, Busy, NotEmpty, Io };
 
-pub const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+/// How long what a dead process held can refuse a caller: not at all, a
+/// process that has ended holds nothing.
+pub const remnant_ms: u64 = 0;
+
+pub const PathBuf = [max_path_bytes]u8;
 
 fn failed() Error {
     return switch (std.c._errno().*) {
@@ -98,6 +103,12 @@ pub fn pread(fd: c_int, buf: *anyopaque, len: usize, offset: anytype) isize {
     }
 }
 
+/// Read the start of a file whose bytes other processes may lock and map:
+/// false if it is shorter or the read fails.
+pub fn readLocked(fd: c_int, buf: []u8) bool {
+    return pread(fd, buf.ptr, buf.len, 0) == buf.len;
+}
+
 /// Write at `offset`: the number of bytes, or -1.
 pub fn pwrite(fd: c_int, buf: *const anyopaque, len: usize, offset: anytype) isize {
     while (true) {
@@ -129,6 +140,17 @@ pub const SyncKind = enum {
     /// The bytes and every attribute.
     full,
 };
+
+/// SQLite's VFS for this system.
+pub const vfs_name = "unix";
+
+/// What separates the components of a path.
+pub const separators = "/";
+
+/// The last separator of a path.
+pub fn lastSeparator(path: []const u8) ?usize {
+    return std.mem.lastIndexOfAny(u8, path, separators);
+}
 
 /// Darwin's fsync neither flushes the drive's write cache nor orders writes;
 /// only F_FULLFSYNC does both. The protocol depends on the order in which

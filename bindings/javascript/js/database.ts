@@ -414,8 +414,7 @@ export class Database {
    * switches every member to WAL mode; `"plain_wal"` leaves every member in
    * WAL mode.
    *
-   * Only native libraries for Linux and macOS support it; others (Windows)
-   * throw `ZOVA_UNSUPPORTED_ZOVA_VERSION`. It needs a read-write handle on a
+   * It needs a read-write handle on a
    * file (`ZOVA_MISUSE` for an in-memory database), outside a transaction
    * (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on the set
    * (`ZOVA_BUSY`), and with no open statements, object readers or writers,
@@ -443,8 +442,6 @@ export class Database {
    * Outstanding prepared transactions stay prepared and held, and resolve in
    * the new history; if the members of one are no longer what it prepared,
    * this throws `ZOVA_PREPARED_MEMBER_CHANGED` and changes nothing.
-   * Native libraries without CWAL (Windows) throw
-   * `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
    */
   enableReplication(options?: ReplicationOptions): void {
     callNative(() => this.#native.enableReplication(options));

@@ -88,8 +88,8 @@ uv run --isolated --with pytest python -m pytest
 The native build uses maturin, Cargo, and the Rust `zova` crate. Users do not
 need to locate a shared C library manually.
 
-The CWAL tests skip on a library without CWAL (Windows); CI sets
-`ZOVA_REQUIRE_CWAL=1` on Linux and macOS to make them fail instead.
+The CWAL tests skip on a library without CWAL; CI sets
+`ZOVA_REQUIRE_CWAL=1` to make them fail instead.
 
 The Python API is part of the stable 1.x contract described in
 `../../API_STABILITY.md`.
@@ -266,8 +266,7 @@ with zova.Database.open("app.zova") as db:
 
 A new file database is a one-member CWAL set;
 `Database.create(path, commit_protocol="plain_wal")` creates a plain WAL
-database instead. Libraries without CWAL (Windows) create plain WAL either way.
-Opening a database from Zova 1.x fails with `ZOVA_MIGRATION_REQUIRED`
+database instead. Opening a database from Zova 1.x fails with `ZOVA_MIGRATION_REQUIRED`
 ("this database was created by Zova 1.x; run `zova migrate`") and leaves its files unchanged.
 
 The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
@@ -275,9 +274,7 @@ The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
 member to WAL mode and the set to the cross-file commit protocol (CWAL), so a
 transaction that writes several members commits atomically across them, and
 `set_commit_protocol("plain_wal")` switches back and leaves every member in WAL
-mode. Switching reopens the handle, and only libraries for Linux and macOS
-support it; others (Windows) fail with
-`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
+mode. Switching reopens the handle. The handle must be on a file and the only one
 on the set, outside a
 transaction, with no open child handles or registered SQL functions; register
 SQL functions after switching. A CWAL set allows up to 64 read-write handles and

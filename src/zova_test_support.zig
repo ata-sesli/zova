@@ -18,6 +18,30 @@ pub fn testingDbPath(buffer: []u8, sub_path: []const u8, filename: []const u8) !
     return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ sub_path, filename }, 0);
 }
 
+/// Whether `path` starts with `prefix`; Windows writes a separator either way.
+pub fn testingPathStartsWith(path: []const u8, prefix: []const u8) bool {
+    if (path.len < prefix.len) return false;
+    for (path[0..prefix.len], prefix) |a, b| {
+        const same = a == b or (@import("builtin").os.tag == .windows and std.fs.path.isSep(a) and std.fs.path.isSep(b));
+        if (!same) return false;
+    }
+    return true;
+}
+
+/// Make `link` lead to the directory `target`: a junction on Windows, where
+/// a symbolic link needs a privilege. Both are absolute paths.
+pub fn testingLinkDirectory(target: []const u8, link: []const u8) !void {
+    const testing = std.testing;
+    if (@import("builtin").os.tag != .windows) return std.Io.Dir.cwd().symLink(testing.io, target, link, .{ .is_directory = true });
+    const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "cmd.exe", "/c", "mklink", "/J", link, target } });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    if (!std.meta.eql(result.term, .{ .exited = 0 })) {
+        std.debug.print("mklink: {any}: {s}{s}\n", .{ result.term, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
 pub fn testingWriteMetadata(db: *sqlite.Database, magic: []const u8, version_value: []const u8) !void {
     try db.exec(
         \\create table _zova_meta (

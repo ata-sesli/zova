@@ -169,8 +169,8 @@ pub const CreateOptions = struct {
     /// Zero preserves SQLite's default page size.
     page_size: u32 = 0,
     /// Commit protocol of the new database: a one-member CWAL set, or plain
-    /// WAL. A build without CWAL (Windows), an in-memory database and the
-    /// browser package create plain WAL either way.
+    /// WAL. An in-memory database and the browser package create plain WAL
+    /// either way.
     commit_protocol: CommitProtocol = .cwal,
 };
 
@@ -610,9 +610,8 @@ pub const CommitProtocol = enum {
 pub const MigrateOptions = struct {
     /// Open and validate the migrated destination set after copying.
     verify: bool = true,
-    /// Commit protocol of the destination set. A build without CWAL
-    /// (Windows) writes plain WAL either way, and the browser package keeps
-    /// its own journal mode.
+    /// Commit protocol of the destination set. The browser package keeps its
+    /// own journal mode.
     commit_protocol: CommitProtocol = .cwal,
     /// Receives copy, migrate, verify, and publish progress. The event after
     /// the destination main database is published follows the commit, so an

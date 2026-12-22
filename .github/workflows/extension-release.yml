@@ -91,7 +91,7 @@ jobs:
         run: |
           set -eu
           (cd dist && sha256sum -c ./*.sha256)
-          test "$(ls dist/*.tar.gz | wc -l)" -eq 5
+          test "$(ls dist/*.tar.gz | wc -l)" -eq 4
           archive="$(ls dist/*-linux-x86_64.tar.gz)"
           manifest="$(tar -xzOf "$archive" "$NAME.zovaext/extension.json")"
           version="$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"

@@ -1,6 +1,7 @@
 # CWAL on Windows: design note (#304)
 
-Status: the decisions of section 12 are approved, and the port has started.
+Status: the decisions of section 12 are approved. The port is written, in the
+pull requests of section 7; the last one turns CWAL on for Windows x86_64.
 Written against main at `e4198b2a`; target Windows x86_64 on NTFS. Sections
 4.4, 5.2, 10 and 13 were corrected after the first probe runs. The file
 identity was decided after them: keep the three fields and document the
@@ -61,7 +62,7 @@ Statements about Zova itself come from reading the code at `e4198b2a`.
 | `mmap` of `-cwal-snap` | `CreateFileMappingW`, `MapViewOfFile` | Views of one file are coherent between processes [[D]][CreateFileMappingW]; new bytes of a grown file are not guaranteed to be zero [[D]][CreateFileMappingW] | Atomics on the view work as on POSIX. Growth writes explicit zeros, under the gate |
 | `msync`/`fsync` of the page | `FlushViewOfFile`, then `FlushFileBuffers` | `FlushViewOfFile` alone does not wait for the disk [[D]][FlushViewOfFile] | Same order: page on disk before the step that relies on it |
 | `stat` dev, ino, nlink, btime | `GetFileInformationByHandle`; creation time | Section 5 | Section 5 |
-| `realpath`, path compare | `GetFinalPathNameByHandleW`, case-insensitive compare | Resolves junctions and links [[D]][GetFinalPathNameByHandleW] | Aliases still end at one identity; identity, not the name, decides |
+| `realpath`, path compare | `GetFinalPathNameByHandleW`, case-insensitive compare | Resolves junctions and links [[D]][GetFinalPathNameByHandleW] | Aliases still end at one identity; identity, not the name, decides. As built, SQLite on Windows resolves nothing, so the engine gives it the resolved name: a junction, a symbolic link, a short name or another letter case leads to the same set and the same side files |
 | `fsync`, `F_FULLFSYNC` | `FlushFileBuffers` | Needs `GENERIC_WRITE` [[D]][FlushFileBuffers] | Same place in every sequence. The open mode of each handle that syncs gets write access |
 | directory `fsync` | none documented | Section 5.3 | Section 5.3 |
 | `rename`, `unlink`, `rmdir`, `ftruncate` | section 3 | Open handles block them | Section 3 |
@@ -212,6 +213,17 @@ stored change.
 | `.zprep` → `.zprep-retired` (`dropSidecar`) | **a cut in another process may be reading the source** | a reader opens it, reads it whole and closes it, so a busy retry is enough. If the timeout still ends, the call returns `Busy`. The outcome is already durable, so the hold is released by the next resolve or by `sweepResolved` at a writer's open, as after a crash there |
 | standby prepare files, tmp → final (`writePrepareFile`) | none | plain rename |
 
+"Busy retry" means: `os_windows.rename` and `unlink` repeat a call that
+another handle refuses for at most one second, and then return `Busy`, which
+the engine passes on instead of `Io`. The time does not depend on the busy
+timeout, since a connection without one must not fail because a scanner had
+the file open for a moment.
+
+An enable of replication that ends this way after its first step undoes what
+it did, so `Busy` still means that nothing changed. A disable cannot: its
+history is already gone. It returns `Busy`, its handle stays read-only, and
+the next read-write open finishes it, as after a crash.
+
 ### 3.6 Every delete
 
 | Operation | Who may have the file open | On Windows |
@@ -222,7 +234,7 @@ stored change.
 | `deleteRetired`, `removeRetired`, `sweepRetired` | nobody under the history lock | best effort already |
 | `takeBackSidecar` | nobody | must succeed; busy retry, then the existing "not rolled back" path (fence) |
 | `node_state.remove` | called only by tests today | POSIX delete |
-| `removeDeparted`: files of a store that left the standby | **readers that still have the store attached through SQLite handles** | the delete fails, the files stay until `removeUnmapped` at the next applier open. Already best effort; the cost is disk space. This is the one visible difference from Linux |
+| `removeDeparted`: files of a store that left the standby | **readers that still have the store attached through SQLite handles** | the delete fails, the files stay until `removeUnmapped` at the next applier open. Already best effort; the cost is disk space, and one second for the apply: the first refused file ends the attempt. This is the one visible difference from Linux |
 | `writeMemberFile`: leftovers of an interrupted bootstrap | nobody expected | `Io` becomes `Busy` on a sharing violation |
 | `deletePrepared`, `prune`, `sweepPrepared`, `removeUnlistedPrepares`, `removeSidecarFiles`, export `removeFiles` | nobody, or the own process | close own handles first; busy retry |
 | SQLite's own WAL and `-shm` delete at the last close | SQLite closes its handle first | `winDelete` retries by itself [S, line 54377] |
@@ -237,7 +249,7 @@ runs on Windows (`CreateHardLinkW`) and does not change.
 | --- | --- |
 | WAL: TRUNCATE checkpoint, `rollBackMember`, `discardUnpublished` | the WAL is never mapped. No difference |
 | Database file | never mapped: the shim offers no `xFetch`. No difference |
-| `-shm`: `resetShm`, and SQLite's own truncate by the first opener (`winLockSharedMemory`) | fails if any view is still mapped. A process that is being torn down can still have one, and SQLite then returns an I/O error, not busy. The shim retries that open within the busy timeout [V] |
+| `-shm`: `resetShm`, and SQLite's own truncate by the first opener (`winLockSharedMemory`) | fails if any view is still mapped. A process that is being torn down can still have one, and SQLite then returns an I/O error, not busy. The shim repeats that open for at most one second: SQLite keeps its handles after the failure, so the same `xShmMap` call can be made again |
 | `-cwal-own` | content written under its own lock; never mapped |
 | `-cwal-snap` | only grown, under the gate, before it is mapped. Fill with zeros by writing |
 
@@ -364,8 +376,8 @@ dying process can leave that state on POSIX by itself (it closes its
 descriptors one after another) is not known. The fix is platform-neutral.
 
 `-cwal-own` can also outlive its process: a set opened under another main
-path then gets `MemberOwned`. The open repeats that check within the busy
-timeout.
+path then gets `MemberOwned`. On Windows that check is repeated for at most
+one second.
 
 ### 4.5 Mandatory locks
 
@@ -500,17 +512,19 @@ So #304's reason ("NTFS metadata journaling") supports atomicity, not
 durability. An acknowledged step whose rename is lost in a power cut would
 be reported as done and then be undone.
 
-**Proposal:** one OS-layer call, `replaceDurably(new, final)`:
+**Rule.** `os_windows.rename` does steps 2 and 3 in one call, on the handle
+it renames through, so every rename of the engine follows it and callers stay
+the same on every platform:
 
 1. write and `FlushFileBuffers` on `new`, close it;
 2. rename (POSIX semantics where the target can be open);
-3. open `final`, `FlushFileBuffers`, close.
+3. `FlushFileBuffers` on the renamed file, close.
 
 Step 3 follows the documented rule that metadata is stored by flushing *the
 file*. That this covers the file's new directory entry is [V]: a power cut
 cannot be tested on hosted CI, so the proof belongs to #305's NTFS
-power-loss work. `syncDir` additionally tries `FlushFileBuffers` on a
-directory handle if the CI probe shows that call succeeds. For WAL and
+power-loss work. `syncDir` additionally calls `FlushFileBuffers` on a
+directory handle, which the CI probe showed to succeed. For WAL and
 database files SQLite's `winSync` does the flush; it never syncs a directory
 on Windows, and plain WAL on Windows already relies on that.
 
@@ -572,6 +586,15 @@ meet it, for microseconds.
   that is too long must fail when the set is created or the feature is
   enabled, not halfway. Decision 10.
 
+As built (`filesystem.requireCwal`): the longest name is
+`<main>-standby/members/<slot>-<incarnation>.zova-cwal-mgate`, 56 characters,
+so the full path of a CWAL set's main file can have at most 203 characters,
+and that of a store 248 (it adds only `-cwal-mgate`). The same limit holds for
+every CWAL set, replicated or not, so enabling replication later cannot fail
+on it. A longer path is `CantOpen` with a detail that names the limit, at
+create, migration to CWAL, a switch to CWAL, bind, split, open, and creating
+or opening a standby. Plain WAL sets are not checked.
+
 ### 6.4 `src/database/filesystem.zig`
 
 On Windows every path is reported as local and writable. CWAL needs:
@@ -582,6 +605,21 @@ On Windows every path is reported as local and writable. CWAL needs:
   `UnsupportedFilesystem` on anything but NTFS, because file ids on FAT,
   exFAT and ReFS cannot carry alias safety (5.1). Plain WAL stays available
   there. Decision 9.
+
+As built, each question goes to a handle of the directory, so a junction, a
+mapped drive or a `subst` drive counts as what it leads to:
+
+- network: the final path of the handle starts with `\\?\UNC\`. Not
+  `GetDriveTypeW`, which only sees the drive letter it is given;
+- read-only volume: `FILE_READ_ONLY_VOLUME`;
+- a directory or file this process may not write: an open that asks for the
+  right to add a file (or write data) is denied. The read-only attribute of a
+  directory means nothing on Windows;
+- the file system name: `GetVolumeInformationByHandleW`. `requireCwal`
+  refuses at the same places as the path limit.
+
+The network, read-only volume and read-only directory rules hold for plain WAL
+too, as on Linux and macOS.
 
 ## 7. The split into PRs
 
@@ -637,9 +675,11 @@ So #304 moves **117** tests.
   mounts a tmpfs in a namespace of its own (`unshare`), which only Linux has.
 - The crash suites (#305) keep `fork`, and so do three helpers that only they
   call: `checkExportKill`, `checkOpenSetRecovery` and `checkOpenSetPowerLoss`.
-- Still POSIX only after the move, for PRs 5 and 6: the tests that stop a
-  child with SIGSTOP, and the Unix sockets of
-  `replicated_prepare_process_tests.zig`.
+- Eight tests of `test-replicated-prepare` (kills, power loss and mutations
+  of an enable and a re-mint) use the crash suite's forked jobs. They are not
+  among the 117 or the 105. They are skipped on Windows and belong to #305.
+- `replicated_prepare_process_tests.zig` keeps its Unix sockets: Windows has
+  them too, through `ws2_32`.
 
 ## 9. Effort
 

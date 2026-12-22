@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("sqlite_c");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 /// The operating system calls (#304).
 pub const os = if (builtin.os.tag == .windows) @import("os_windows.zig") else @import("os_posix.zig");
 /// The source history of a replication-enabled set (#360).
@@ -818,7 +819,7 @@ const overlay = struct {
     }
 
     fn dirName(path: []const u8) []const u8 {
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+        const slash = os.lastSeparator(path) orelse return ".";
         return path[0..slash];
     }
 
@@ -1164,12 +1165,12 @@ const overlay = struct {
             undone_dir_ops += 1;
             if (op.handed) handed_lost += 1;
             switch (op.kind) {
-                .create => os.unlink(op.path) catch {},
+                .create => must(os.unlink(op.path), op.path),
                 .rename => {
-                    os.rename(op.path, op.from.?) catch {};
-                    if (op.saved) |s| os.rename(s, op.path) catch {};
+                    must(os.rename(op.path, op.from.?), op.path);
+                    if (op.saved) |s| must(os.rename(s, op.path), op.path);
                 },
-                .unlink => os.rename(op.saved.?, op.path) catch {},
+                .unlink => must(os.rename(op.saved.?, op.path), op.path),
                 .mkdir => removeTree(op.path),
                 .rmdir => os.mkdir(op.path) catch {},
             }
@@ -1193,20 +1194,29 @@ const overlay = struct {
         }
     }
 
+    /// A step of a crash that must happen: skipped, the sweep would count a
+    /// loss that it did not make. An entry that is already gone is fine.
+    fn must(result: os.Error!void, path: []const u8) void {
+        result catch |err| if (err != error.NotFound) {
+            std.debug.print("power-loss model: {s}: {t}\n", .{ path, err });
+            os.exit(70);
+        };
+    }
+
     fn powerLoss() void {
         for (slots.items) |*slot| {
             if (slot.deleted) |saved| {
                 if (fault.random() % 2 == 0) {
                     // The deletion (and any re-creation) is lost.
-                    os.rename(saved, slot.path) catch {};
+                    must(os.rename(saved, slot.path), slot.path);
                     revived += 1;
                     if (slot.handed) handed_lost += 1;
                     continue;
                 }
-                os.unlink(saved) catch {};
+                must(os.unlink(saved), saved);
             }
             if (slot.created and fault.random() % 3 == 0) {
-                os.unlink(slot.path) catch {};
+                must(os.unlink(slot.path), slot.path);
                 lost_entries += 1;
                 if (slot.handed) handed_lost += 1;
                 continue;
@@ -1258,6 +1268,27 @@ const overlay = struct {
                 os.close(fd);
             } else |_| {}
         }
+    }
+};
+
+/// Test builds only (#304): the power-loss model renames and deletes files
+/// that this process has open. Windows refuses that for a file that SQLite
+/// opened, without FILE_SHARE_DELETE, so SQLite's opens get it while the
+/// model is on.
+const share_delete = struct {
+    const w = std.os.windows;
+    const CreateFile = fn ([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?w.HANDLE) callconv(.winapi) w.HANDLE;
+    var create_file: ?*const CreateFile = null;
+
+    fn install() void {
+        if (builtin.os.tag != .windows or create_file != null) return;
+        create_file = @ptrCast(unix_vfs.*.xGetSystemCall.?(unix_vfs, "CreateFileW"));
+        std.debug.assert(unix_vfs.*.xSetSystemCall.?(unix_vfs, "CreateFileW", @ptrCast(&open)) == c.SQLITE_OK);
+    }
+
+    fn open(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?w.HANDLE) callconv(.winapi) w.HANDLE {
+        const share_delete_flag = 0x4;
+        return create_file.?(path, access, if (fault.powerLoss()) share | share_delete_flag else share, security, disposition, flags, template);
     }
 };
 
@@ -1427,7 +1458,7 @@ pub const raw_file = struct {
     /// resolve.
     fn modelPath(path: [:0]const u8, buf: *PathBuf) [:0]const u8 {
         if (!fault.powerLoss()) return path;
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const slash = os.lastSeparator(path);
         var dir_buf: PathBuf = undefined;
         const dir = bufPrintZ(&dir_buf, "{s}", .{if (slash) |i| (if (i == 0) "/" else path[0..i]) else "."}) catch return path;
         var real: PathBuf = undefined;
@@ -2249,8 +2280,9 @@ pub fn reloadHooks() void {
 /// before the first `Conn.open`.
 pub fn register() void {
     if (hooks) registerHooks();
-    unix_vfs = c.sqlite3_vfs_find("unix");
+    unix_vfs = c.sqlite3_vfs_find(os.vfs_name);
     std.debug.assert(unix_vfs != null);
+    if (hooks) share_delete.install();
     cwal_vfs = unix_vfs.*;
     cwal_vfs.iVersion = 2;
     cwal_vfs.pNext = null;
@@ -2589,7 +2621,18 @@ fn ioDeviceCharacteristics(file: [*c]c.sqlite3_file) callconv(.c) c_int {
 
 fn ioShmMap(file: [*c]c.sqlite3_file, page: c_int, size: c_int, extend: c_int, out: [*c]?*volatile anyopaque) callconv(.c) c_int {
     const f = asFile(file);
-    const rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+    var rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+    // The first opener truncates the file, which Windows refuses while a
+    // process that is ending still has a view of it (3.7 of
+    // notes/cwal-windows.md). SQLite reports an I/O error for that, not
+    // busy, and keeps its handles, so the same call can be made again.
+    if (os.remnant_ms != 0 and rc == c.SQLITE_IOERR_TRUNCATE) {
+        const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
+        while (rc == c.SQLITE_IOERR_TRUNCATE and monotonicNs() < deadline) {
+            os.sleepUs(1000);
+            rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+        }
+    }
     if (rc == c.SQLITE_OK and page == 0 and out.* != null) f.shm0 = @volatileCast(out.*);
     return rc;
 }
@@ -2966,11 +3009,16 @@ const Marker = struct { txn: u64 = 0, mask: u32 = 0, root: u32 = 0 };
 
 /// The name SQLite gives a file: absolute, with symlinks resolved. SQLite
 /// puts a database's -wal and -shm next to this name, so recovery and the
-/// set's lock files must use it too.
+/// set's lock files must use it too. SQLite on Windows resolves nothing,
+/// so there it is given the resolved name.
 fn fullPath(p: []const u8) Error![:0]u8 {
-    const vfs = c.sqlite3_vfs_find("unix") orelse return error.Io;
+    const vfs = c.sqlite3_vfs_find(os.vfs_name) orelse return error.Io;
     var in: [1100]u8 = undefined;
     const z = bufPrintZ(&in, "{s}", .{p}) catch return error.Io;
+    if (builtin.os.tag == .windows) {
+        var real: os.PathBuf = undefined;
+        if (os.resolveName(z, &real)) |name| return std.heap.c_allocator.dupeSentinel(u8, name, 0) catch error.Io;
+    }
     var out: [1024]u8 = @splat(0);
     // SQLITE_OK_SYMLINK (SQLITE_OK with an extended code) means a symlink
     // was followed.
@@ -3025,7 +3073,7 @@ fn readShmHead(path: [:0]const u8) ?ShmHead {
     const fd = os.open(shm_path, .{}) catch return null;
     defer os.close(fd);
     var shm: ShmHead = undefined;
-    if (os.pread(fd, &shm, shm.len, 0) != shm.len) return null;
+    if (!os.readLocked(fd, &shm)) return null;
     return shm;
 }
 
@@ -3708,6 +3756,12 @@ pub const Role = enum { writer, reader };
 /// since the prepare (its base, #405, or its store identity, #407), or an
 /// abort its lowest write member (its store identity).
 pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged };
+
+/// The error of a rename or a delete that failed: `Busy` if another handle
+/// refuses it, which only Windows does.
+pub fn ioOrBusy(err: os.Error) error{ Io, Busy } {
+    return if (err == error.Busy) error.Busy else error.Io;
+}
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
@@ -5305,7 +5359,7 @@ pub const Conn = struct {
     fn pinExport(conn: *Conn, r: *repl_source.Source, floor: u64) ReplError!ExportPin {
         _ = conn;
         std.debug.assert(r.depth > 0 and floor != 0);
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const fd = os.open(try leasePath(&buf, r), .{ .access = .read_write, .create = true }) catch return error.Io;
         for (0..repl_source.max_export_pins) |i| {
             // Test mutation: take slot 0 without its lock.
@@ -5357,7 +5411,7 @@ pub const Conn = struct {
     fn exportPinned(conn: *Conn, r: *repl_source.Source) bool {
         _ = conn;
         std.debug.assert(r.depth > 0);
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         var fd: c_int = -1;
         defer if (fd >= 0) {
             os.close(fd);
@@ -5512,7 +5566,7 @@ pub const Conn = struct {
     /// descriptor that holds it; `Busy` while another producer holds it.
     pub fn replTakeLease(conn: *Conn) ReplError!c_int {
         const r = conn.repl orelse return error.ProtocolViolation;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return error.Io;
         const fd = os.open(path, .{ .access = .read_write, .create = true }) catch return error.Io;
         if (!ofd.tryLock(fd, 0, .exclusive)) {
@@ -5526,7 +5580,7 @@ pub const Conn = struct {
     /// takes nothing).
     pub fn replProducerRunning(conn: *Conn) bool {
         const r = conn.repl orelse return false;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return false;
         const fd = os.open(path, .{}) catch return false;
         defer os.close(fd);
@@ -5951,7 +6005,20 @@ pub const Conn = struct {
         }
     }
 
+    /// `acquireMemberOnce`, repeated for `os.remnant_ms` while another set owns
+    /// the member: that set's last process may be a dead one.
     fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+        const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
+        while (true) {
+            return acquireMemberOnce(path, id) catch |err| {
+                if (err != error.MemberOwned or monotonicNs() >= deadline) return err;
+                os.sleepUs(1000);
+                continue;
+            };
+        }
+    }
+
+    fn acquireMemberOnce(path: []const u8, id: []const u8) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
         defer os.close(gate);
@@ -10033,7 +10100,7 @@ pub const Conn = struct {
         }
         test_delay.hit("prep-before-rename");
         named.* = true;
-        (if (hooks) raw_file.Cell("prep").rename(tmp, final) else os.rename(tmp, final)) catch return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(tmp, final) else os.rename(tmp, final)) catch |err| return ioOrBusy(err);
         test_delay.hit("prep-renamed");
         try protect.syncParent(final);
         fault.event("prep-sidecar-durable");
@@ -10060,7 +10127,7 @@ pub const Conn = struct {
     fn unlinkSidecar(conn: *Conn, xid: *const Xid, path: [:0]const u8, comptime unlinked: []const u8) Error!void {
         var buf: [1100]u8 = undefined;
         const tmp = try sidecarPath(&buf, conn.paths[0], xid, true);
-        (if (hooks) raw_file.Cell("prep").rename(path, tmp) else os.rename(path, tmp)) catch |err| if (err != error.NotFound) return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(path, tmp) else os.rename(path, tmp)) catch |err| if (err != error.NotFound) return ioOrBusy(err);
         test_delay.hit(unlinked);
         // Also when the name was gone: whoever took it may have died before
         // its sync.
@@ -10597,8 +10664,10 @@ pub const Conn = struct {
         test_delay.hit("resolve-before-unlink");
         // The sidecar goes first: a hold without one is resolved, while a
         // sidecar without its hold would come back as a hold after a
-        // restart. Both go only once the outcome is durable.
-        try conn.dropSidecar(&xid);
+        // restart. Both go only once the outcome is durable. So a file that
+        // another program keeps open (Windows) is not `Busy`, which says
+        // that this call recorded nothing (include/zova.h).
+        conn.dropSidecar(&xid) catch |err| return if (err == error.Busy) error.Io else err;
         test_delay.hit("resolve-before-release");
         try conn.releaseHold(idx, &xid);
         if (recorded) conn.stats.resolved += 1;
@@ -10766,7 +10835,7 @@ pub const Conn = struct {
         if (conn.repl == null or fault.mutated("retire-unlinks")) return conn.unlinkSidecar(xid, path, "resolve-unlinked");
         var rbuf: [1100]u8 = undefined;
         const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
-        (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return ioOrBusy(err);
         test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }
