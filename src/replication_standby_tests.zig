@@ -1112,11 +1112,14 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
 /// Another handle that gets in while `promote` has let the standby go.
 const Second = struct {
     var main: [:0]const u8 = "";
+    /// Its own `promote` passes the same point.
+    var entered = false;
     var promoted: ?replication.Position = null;
     var failed: ?anyerror = null;
 
     fn promoteOnce(name: []const u8) void {
-        if (promoted != null or failed != null or !std.mem.eql(u8, name, "promote-released")) return;
+        if (entered or !std.mem.eql(u8, name, "promote-released")) return;
+        entered = true;
         if (run()) |p| promoted = p else |err| failed = err;
     }
 
@@ -1132,6 +1135,7 @@ test "promotion: another handle finishes it while the first has closed the stand
     try fixture.init(true);
     defer fixture.deinit();
     Second.main = fixture.main;
+    Second.entered = false;
     Second.promoted = null;
     Second.failed = null;
     cwal.test_delay.point_hook = Second.promoteOnce;
