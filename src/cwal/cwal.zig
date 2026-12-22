@@ -2186,7 +2186,9 @@ pub const test_delay = struct {
     /// checkpoint of m holds R[m]), fence-begin, fence-reserved,
     /// fence-member-m and fence-truncated-m (online fence recovery),
     /// attempted-m (m's nBackfillAttempted about to be lowered),
-    /// open-sqlite (an open has its writer slot, SQLite not open yet).
+    /// slot-locked (an open holds a writer slot's byte and has not looked
+    /// whether a dead writer's commit is still in it), open-sqlite (an open
+    /// has its writer slot, SQLite not open yet).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -5917,6 +5919,7 @@ pub const Conn = struct {
         for (0..max_writers) |w| {
             const byte = lock_slot0 + @as(i64, @intCast(w));
             if (!ofd.tryLock(conn.lock_fd, byte, .exclusive)) continue;
+            test_delay.hit("slot-locked");
             conn.pageLock();
             const active = conn.view().commit[w].active != 0;
             conn.pageUnlock();
@@ -6804,6 +6807,10 @@ pub const Conn = struct {
         }
     }
 
+    /// How long a death check waits for the slot byte of a writer that holds
+    /// no reservation, before it takes that writer for a live one.
+    const slot_recheck_ms = 1000;
+
     fn slotAlive(conn: *Conn, w: usize) bool {
         if (conn.slot != null and conn.slot.? == w) return true;
         return ofd.heldElsewhere(conn.lock_fd, lock_slot0 + @as(i64, @intCast(w)));
@@ -6812,23 +6819,39 @@ pub const Conn = struct {
     /// Called holding R[m] and the page lock. An entry that names m as a
     /// write member, or (for EX) as a read member, belongs to a writer that
     /// no longer holds R[m]: it died, or failed and could not undo.
+    ///
+    /// A dead writer's slot byte can still be held for a moment: by an open
+    /// that took it and waits for the page lock to see that the slot is not
+    /// free (`claimWriterSlot`), or by a dying process whose locks do not go
+    /// at once (#304). So a held byte is asked for again, up to
+    /// `slot_recheck_ms`, with the page lock released between two tries: an
+    /// open needs it before it can give the byte back. The entries are read
+    /// again each time.
     fn deathCheck(conn: *Conn, m: usize, ex: bool) Error!void {
         const b = slotBit(m);
         var dead: [max_writers]usize = undefined;
         var ndead: usize = 0;
-        for (conn.view().commit, 0..) |e, w| {
-            if (e.active == 0) continue;
-            if (e.wmask & b != 0 or (ex and e.rmask & b != 0)) {
-                dead[ndead] = w;
-                ndead += 1;
+        const deadline = monotonicNs() + slot_recheck_ms * std.time.ns_per_ms;
+        while (true) {
+            ndead = 0;
+            for (conn.view().commit, 0..) |e, w| {
+                if (e.active == 0) continue;
+                if (e.wmask & b != 0 or (ex and e.rmask & b != 0)) {
+                    dead[ndead] = w;
+                    ndead += 1;
+                }
             }
-        }
-        for (dead[0..ndead]) |w| {
-            if (conn.slotAlive(w)) {
-                conn.log("live writer slot {d} named member {d} without its reservation", .{ w, m });
-                if (hooks) std.debug.print("cwal: LIVE: slot {d} is alive but R[{d}] was free\n", .{ w, m });
+            const live = for (dead[0..ndead]) |w| {
+                if (conn.slotAlive(w)) break w;
+            } else break;
+            if (monotonicNs() > deadline or fault.mutated("no-slot-recheck")) {
+                conn.log("live writer slot {d} named member {d} without its reservation", .{ live, m });
+                if (hooks) std.debug.print("cwal: LIVE: slot {d} is alive but R[{d}] was free\n", .{ live, m });
                 return error.ProtocolViolation;
             }
+            conn.pageUnlock();
+            _ = sys.usleep(100);
+            conn.pageLock();
         }
         for (dead[0..ndead]) |w| {
             const e = conn.view().commit[w];

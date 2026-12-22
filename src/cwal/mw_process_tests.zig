@@ -1375,6 +1375,30 @@ fn c3SoloDiscard(s: *Scenario) !void {
     s.note("reader: {?s}", .{r.read()});
 }
 
+/// t1 w[1] is killed after syncing m1. A new writer holds the dead writer's
+/// slot byte, before it finds the slot taken, while another handle's death
+/// check finds t1: the check must not take t1 for a live writer (#304).
+fn d1SlotClaim(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "sync-m1" }} });
+    const b = try s.proc("b", .{});
+    _ = a.begin(1, 0, 2, null);
+    _ = a.put(1, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    const n = try s.proc("n", .{ .env = &.{.{ "CWAL_PAUSE", "slot-locked" }}, .wait_ready = false });
+    if (!n.reached("slot-locked")) s.violation("HARNESS n did not reach slot-locked", .{});
+    b.send("ckpt 1", .{});
+    s.note("ckpt m1 waits: {}", .{!b.fill(200)});
+    n.go("slot-locked");
+    const ckpt = b.reply(15_000);
+    if (!isOk(ckpt)) s.violation("SLOT ckpt m1: {?s}", .{ckpt});
+    s.note("n opens: {?s}", .{n.reply(15_000)});
+    s.note("t2 begin: {?s}", .{n.begin(2, 0, 2, null)});
+    const put = n.put(1, 0);
+    const done = n.commit(15_000);
+    if (!isOk(put) or !isOk(done)) s.violation("SLOT t2: put {?s}, commit {?s}", .{ put, done });
+}
+
 /// t1 w[0,1] and t2 w[2,3] are both killed after their first member synced.
 fn c4(s: *Scenario) !void {
     const a = try s.proc("a", .{ .env = &.{.{ "CWAL_PAUSE", "sync-m0" }} });
@@ -3841,6 +3865,10 @@ test "mw C3 dead solo commit" {
         .{ .mode = .occ, .mutate = "no-solo-discard" },
         .{ .mode = .declared, .mutate = "no-solo-discard" },
     });
+}
+
+test "mw D1 a death check beside a writer that claims the dead writer's slot (#304)" {
+    try directed("D1 slot claim", 2, d1SlotClaim, both, &.{.{ .mode = .declared, .mutate = "no-slot-recheck" }});
 }
 
 test "mw C4 two torn commits" {
