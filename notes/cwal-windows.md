@@ -2,8 +2,9 @@
 
 Status: the decisions of section 12 are approved, and the port has started.
 Written against main at `e4198b2a`; target Windows x86_64 on NTFS. Sections
-4.4, 5.2, 10 and 13 were corrected after the first probe runs. One decision
-is open: whether the planned file identity is enough (5.2).
+4.4, 5.2, 10 and 13 were corrected after the first probe runs. The file
+identity was decided after them: keep the three fields and document the
+limit (5.2).
 
 ## 1. Summary
 
@@ -35,7 +36,8 @@ The three points to settle first:
    probe (section 4).
 3. **Identity:** volume serial, file index and creation time fit the stored
    fields. NTFS can give a recreated file its old creation time, so on NTFS
-   the file index must tell the two apart, not the birth time (section 5).
+   the file index must tell the two apart, not the birth time. The index
+  itself comes back after 65,535 reuses, a documented limit (section 5).
 
 ### How claims are marked
 
@@ -444,10 +446,19 @@ for which only the index tells the files apart.
   database but not an older copy with the same history. A standby's open
   (`checkNode`) relies on the identity alone.
 
-**Open decision.** Keep these three fields and document the limit, or add a
-stored field, which is a stored-format change. Until it is decided, the
-probe's check "no index repeats in any round" stays failing, and no Windows
-code that depends on the identity is written.
+**Decided (2026-12-22): keep and document.** Volume serial, file index and
+creation time stay the identity on Windows, with no new stored field. The
+limit: a file that has both the index and the creation time of an earlier
+file on the same volume is taken for that file. For a file deleted and
+recreated, the index has to come back, which the probe saw after 65,535
+reuses of a file record, while the creation time is still the old one, which
+it never saw. A tool that
+sets the creation time can bring back the second value by itself. The user
+documentation gets this limit when CWAL ships on Windows (PR 8).
+
+The probe keeps two hard checks: a recreated file never has the index of the
+file it directly replaced, and no index repeats together with its creation
+time. If either fails, the decision has to be made again.
 
 **Clean-close stamps** also hold size, modification and change time. Windows
 updates the last write time fully only when all writing handles are closed
@@ -657,7 +668,7 @@ noted.
 | --- | --- | --- |
 | 1 | `FileRenameInfoEx` and `FileDispositionInfoEx` work through `SetFileInformationByHandle` | Yes |
 | 2 | POSIX rename replaces a target open with `FILE_SHARE_DELETE` | Yes, also when another process has it open. The old handle keeps the old file. A target open without that share mode is refused with a sharing violation (32) |
-| 3 | A recreated file never repeats its file index in many rounds | **No**: it repeats after 65,535 reuses. Decision open (5.2) |
+| 3 | A recreated file never has the index of the file it replaced, and no index repeats together with its creation time | Yes. The index alone does repeat, after 65,535 reuses; that limit is accepted (5.2) |
 | 4 | The five lock properties | Yes, and the shared death probe of 4.3 works. `lock_tests.zig` itself runs with `os_windows.zig` |
 | 5 | How long, and in which order, locks survive `TerminateProcess` | At most 1.2 ms in 800 kills, median of the last one 0.23 to 0.36 ms. They often went at different times, but never `R[m]` before the writer slot or the `-shm` lock before `-alive`. Nothing documents that order, so both retries of 4.4 stay, with 1 s |
 | 6 | `FlushFileBuffers` on a directory handle succeeds | Yes, on a handle opened for writing; access denied (5) on a read-only one |
@@ -673,8 +684,8 @@ stays open until #305.
 
 ## 11. What changes the scope of alpha.1
 
-- One finding could force a stored-format change: NTFS repeats a file index
-  after 65,535 reuses (5.2). The decision is open.
+- NTFS repeats a file index after 65,535 reuses. The identity keeps its
+  fields and the limit is documented (5.2), so no stored format changes.
 - The port is larger than the mapping in #304 suggests: three rename cases
   need engine changes, two recovery checks need a retry, and 117 tests move
   off `fork`.
