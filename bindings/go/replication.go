@@ -141,8 +141,7 @@ type StandbyPositions struct {
 // StatusMisuse (enable CWAL first). Outstanding prepared transactions stay
 // prepared and held, and resolve in the new history; if the members of one are
 // no longer what it prepared, the call fails with StatusPreparedMemberChanged
-// and changes nothing. An enabled set is left as it is. Only libraries for Linux and macOS support it; others fail
-// with StatusUnsupportedZovaVersion.
+// and changes nothing. An enabled set is left as it is.
 func (db *DB) EnableReplication(options ReplicationOptions) error {
 	cOptions := options.toC()
 	defer C.free(unsafe.Pointer(cOptions))

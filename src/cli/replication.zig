@@ -3,7 +3,6 @@
 //! acknowledge or forget a standby, and create, inspect or promote a standby.
 //! Envelope transport stays with the caller.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const zova = @import("zova");
 
@@ -257,8 +256,10 @@ pub fn replicationCommand(
             defer allocator.free(path);
             var producer = zova.replication.Producer.open(path, .{ .min_cut_interval_ms = parsed.options.min_cut_interval_ms }) catch |err| return openErrorFormat(stderr, command, parsed.format, err);
             defer producer.close();
-            const restore = installStopSignals(&producer);
-            defer restore.uninstall();
+            signal_producer.store(&producer, .seq_cst);
+            defer signal_producer.store(null, .seq_cst);
+            const signals: StopSignals = .install();
+            defer signals.uninstall();
             producer.run() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             const position = producer.db.historyPosition() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
             try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
@@ -348,41 +349,15 @@ fn writeStandbyStatus(stdout: *std.Io.Writer, format: OutputFormat, path: []cons
     }
 }
 
-/// The producer `zova replication produce` runs; SIGINT and SIGTERM stop it.
+/// The producer `zova replication produce` runs; a stop signal stops it.
 /// `Producer.stop` is an atomic store and futex wakes, safe in a handler.
 var signal_producer = std.atomic.Value(?*zova.replication.Producer).init(null);
 
-fn stopSignalProducer(_: std.posix.SIG) callconv(.c) void {
+fn stopSignalProducer() void {
     if (signal_producer.load(.seq_cst)) |producer| producer.stop();
 }
 
-const StopSignals = struct {
-    previous_int: if (builtin.os.tag == .windows) void else std.posix.Sigaction = if (builtin.os.tag == .windows) {} else undefined,
-    previous_term: if (builtin.os.tag == .windows) void else std.posix.Sigaction = if (builtin.os.tag == .windows) {} else undefined,
-
-    fn uninstall(self: *const StopSignals) void {
-        if (builtin.os.tag != .windows) {
-            std.posix.sigaction(.INT, &self.previous_int, null);
-            std.posix.sigaction(.TERM, &self.previous_term, null);
-        }
-        signal_producer.store(null, .seq_cst);
-    }
-};
-
-fn installStopSignals(producer: *zova.replication.Producer) StopSignals {
-    signal_producer.store(producer, .seq_cst);
-    var signals: StopSignals = .{};
-    if (builtin.os.tag != .windows) {
-        const action: std.posix.Sigaction = .{
-            .handler = .{ .handler = stopSignalProducer },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(.INT, &action, &signals.previous_int);
-        std.posix.sigaction(.TERM, &action, &signals.previous_term);
-    }
-    return signals;
-}
+const StopSignals = @import("stop_signals.zig").StopSignals(stopSignalProducer);
 
 fn writePositionSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: []const u8, path: []const u8, position: zova.replication.Position) !void {
     const history_id = std.fmt.bytesToHex(position.history_id, .lower);

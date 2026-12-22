@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         if (sqlite_invariants) &.{"-DSQLITE_DEBUG"} else &.{},
     }) catch @panic("out of memory");
     // CI runs these suites in a job of their own (.github/workflows/ci.yml).
-    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true)") orelse true;
+    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true, but false on Windows, where they do not run yet: #305)") orelse (target.result.os.tag != .windows);
     const package_version = packageVersion(b);
     // Gate S S1 (#370): every power-loss sweep of the hooked suites runs
     // once per seed round; this build runs the rounds of one shard.
@@ -66,13 +66,11 @@ pub fn build(b: *std.Build) void {
     const zova_build_options = b.addOptions();
     zova_build_options.addOption(bool, "enable_dynamic_extensions", enable_dynamic_extensions);
     // CWAL is compiled into every build for a qualified target: every module
-    // that compiles the Zova sources gets CWAL's POSIX bindings and its
-    // production options (no test hooks); see addZovaBuildOptions. Windows
-    // builds without CWAL until #304; src/database/cwal_set.zig rejects every
-    // other target at compile time.
-    const windows_cwal = b.option(bool, "windows-cwal", "Compile CWAL into Windows x86_64 builds, to test the port (#304)") orelse false;
-    if (windows_cwal) zova_build_options.addOption(bool, "windows_cwal", true);
-    if (cwalQualified(target.result) or windows_cwal) {
+    // that compiles the Zova sources gets CWAL's POSIX bindings (none on
+    // Windows) and its production options (no test hooks); see
+    // addZovaBuildOptions. src/database/cwal_set.zig rejects every other
+    // target at compile time.
+    if (cwalQualified(target.result)) {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", false);
         PowerLossSweep.default.add(cwal_options);
@@ -1039,7 +1037,6 @@ pub fn build(b: *std.Build) void {
     }) |suite_step| test_step.dependOn(suite_step);
 
     // CWAL tests run once without and once with the test hooks compiled in.
-    // A target without CWAL (Windows) runs only those of its OS layer.
     const cwal_test_step = b.step("test-cwal", "Run CWAL tests");
     // The same tests in parts, which CI runs in Windows jobs of their own.
     const cwal_part_steps = [_]*std.Build.Step{
@@ -1191,23 +1188,6 @@ pub fn build(b: *std.Build) void {
         const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
-    } else {
-        // The commit protocol's tests, with hooks only: the library does not
-        // offer CWAL here yet (#304).
-        const cwal_options = b.addOptions();
-        cwal_options.addOption(bool, "test_hooks", true);
-        powerloss.add(cwal_options);
-        const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
-        module.addOptions("cwal_options", cwal_options);
-        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-hooks", .root_module = module })).step);
-        for (cwal_part_steps, 0..) |part_step, part| {
-            const part_tests = addSpawningTest(b, .{
-                .name = b.fmt("test-cwal-hooks-{d}", .{part + 1}),
-                .root_module = module,
-                .filters = cwalTestPart(b, part),
-            });
-            part_step.dependOn(&b.addRunArtifact(part_tests).step);
-        }
     }
     test_step.dependOn(cwal_test_step);
 
@@ -1454,6 +1434,7 @@ fn cwalQualified(target: std.Target) bool {
             .x86_64, .aarch64 => true,
             else => false,
         },
+        .windows => target.cpu.arch == .x86_64,
         else => false,
     };
 }

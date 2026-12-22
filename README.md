@@ -42,7 +42,7 @@ SQLite's C interface; enabling it does not add a high-level Zova array API.
 for databases opened through an unrelated system SQLite build.
 Native builds also enable SQLite's snapshot interface
 (`SQLITE_ENABLE_SNAPSHOT`), for the cross-file commit protocol (CWAL), the
-default for new databases on Linux and macOS; it adds no Zova API and is not
+default for new databases; it adds no Zova API and is not
 enabled in WASM builds. Native
 and WASM builds enable SQLite's preupdate hook
 (`SQLITE_ENABLE_PREUPDATE_HOOK`) for change tracking; it adds no Zova API and

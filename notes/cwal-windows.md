@@ -1,6 +1,7 @@
 # CWAL on Windows: design note (#304)
 
-Status: the decisions of section 12 are approved, and the port has started.
+Status: the decisions of section 12 are approved. The port is written, in the
+pull requests of section 7; the last one turns CWAL on for Windows x86_64.
 Written against main at `e4198b2a`; target Windows x86_64 on NTFS. Sections
 4.4, 5.2, 10 and 13 were corrected after the first probe runs. The file
 identity was decided after them: keep the three fields and document the

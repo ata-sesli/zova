@@ -331,12 +331,11 @@ outside Zova's APIs is unsupported, and on a CWAL set nothing detects it.
 
 ### Cross-file commit protocol
 
-Native libraries for Linux and macOS commit with the cross-file commit
+Native libraries commit with the cross-file commit
 protocol (CWAL) by default. On a CWAL set, a transaction that writes several
 members commits atomically across them, even across a crash, and one read
 transaction sees every member at one commit, so neither limit above applies.
-Windows builds create plain WAL databases and refuse a switch to CWAL with an
-unsupported-version error.
+Windows has [limits of its own](#cwal-on-windows).
 
 A new database is a one-member CWAL set unless its create options ask for
 plain WAL:
@@ -386,7 +385,8 @@ with the calls below.
   member's `-shm` file. While any other SQLite connection, in this process
   or another (an `sqlite3` shell, another program), has a member file open,
   that open waits up to its busy timeout and then fails with a busy error.
-  Close such connections, then open again.
+  Close such connections, then open again. In Python, close a `sqlite3`
+  connection with `close()`: its `with` block only ends the transaction.
 - **Do not open a member file with another SQLite library in the same
   process,** such as Python's `sqlite3` or a second copy of SQLite linked into
   the application. POSIX file locks belong to the process, so closing that
@@ -409,6 +409,49 @@ with the calls below.
   `CommitSetNeedsRepair`; a member file that another open set owns fails with
   `MemberOwned`.
 - The browser package does not offer CWAL.
+
+### CWAL on Windows
+
+CWAL works on Windows x86_64 from Windows 10 version 1607 and Windows Server
+2016 on, with these limits. Only the last one applies to plain WAL
+databases.
+
+- **Not qualified against crashes and power loss yet.** The 2.0.0 alpha
+  passes the same functional tests on Windows as on Linux and macOS, but the
+  crash and power-loss suites do not run there yet.
+- **NTFS only.** On any other file system (exFAT, FAT32, ReFS) create,
+  migrate, bind, a switch to CWAL and an open fail with
+  `ZOVA_UNSUPPORTED_FILESYSTEM`. Because new databases are CWAL sets, a
+  create or `zova migrate` there needs the plain WAL option above.
+- **Path length.** The full path of a CWAL set's main file can have at most
+  203 characters, and that of a store file 248, because Zova adds longer
+  names beside them and Windows allows 260. A longer path fails with
+  `ZOVA_CANT_OPEN` before anything is written, and the message names the
+  limit.
+- **Recreated files.** Prepared transactions and standbys recognise the
+  installation they belong to by the main file's volume, file index and
+  creation time. On NTFS a file index can come back once its file record
+  was reused 65,535 times, and a tool can set a creation time. A file that has both values of
+  an earlier file on the same volume is taken for that file. Do not put a
+  copy in place of a main file that has prepared transactions or is part of
+  replication.
+- **Files another program holds open.** Windows refuses to rename or delete
+  a file while a program has it open without allowing that, as a backup or
+  virus scanner can. Zova repeats such a step for one second and then fails
+  with a busy error. Once the other program has closed the file, repeat the
+  call. Some calls need more than that:
+  - Enabling or disabling replication can leave the handle read-only. The
+    next read-write open undoes the enable or finishes the disable.
+  - Creating a standby can leave files behind. Delete `<path>` and
+    `<path>-standby`, then create it again.
+  - Promoting a standby closes its handle. Open the standby and promote it
+    again. If opening it returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, it is
+    already promoted, and the next read-write open of the set finishes the
+    promotion.
+  - Resolving a prepared transaction returns `ZOVA_CANT_OPEN` instead,
+    because its outcome can be recorded by then. Repeat it with the same
+    decision.
+- **Network shares** are refused, also through a mapped drive or a junction.
 
 ### A crash that leaves a set unusable
 
@@ -846,8 +889,8 @@ database is written only through its own worker connection.
 
   A read-write open in these places succeeds as a read-only handle;
   `isReadOnly` (`zova_database_is_read_only`) reports it, and writes return
-  `ZOVA_READ_ONLY`. FUSE and 9P mounts are not detected. Windows does not
-  check yet.
+  `ZOVA_READ_ONLY`. FUSE and 9P mounts are not detected. On Windows any
+  network share counts as a network filesystem.
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
   machine. It does not work across a network filesystem, so Zova refuses one.
 - **Long read transactions make the WAL file grow.** SQLite moves WAL content

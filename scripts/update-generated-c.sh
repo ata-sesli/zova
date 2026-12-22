@@ -75,18 +75,18 @@ zig translate-c -target "$ZIG_TARGET" -O ReleaseSafe -lc \
     -DSQLITE_ENABLE_PREUPDATE_HOOK \
     -I "$SQLITE_DIR" "$SQLITE_DIR/sqlite3.h" >"$TMP/sqlite_c.zig"
 
-# CWAL's POSIX bindings and production options (no test hooks), for the
-# targets CWAL is qualified on (cwalQualified in build.zig). Windows builds
-# without CWAL until #304.
-CWAL_OPTIONS=
-set --
+# CWAL's production options (no test hooks), and its POSIX bindings: Windows
+# has none (src/cwal/os_windows.zig). Every target above is one CWAL is
+# qualified on (cwalQualified in build.zig).
+CWAL_OPTIONS="$TMP/cwal_options.zig"
+printf '%s\n' 'pub const test_hooks = false;' >"$CWAL_OPTIONS"
+CWAL_SYS=
 case "$ZIG_TARGET" in
-    x86_64-linux-gnu | aarch64-linux-gnu | x86_64-macos | aarch64-macos)
-        CWAL_OPTIONS="$TMP/cwal_options.zig"
-        printf '%s\n' 'pub const test_hooks = false;' >"$CWAL_OPTIONS"
+    *-windows-*) ;;
+    *)
+        CWAL_SYS="$TMP/cwal_sys.zig"
         zig translate-c -target "$ZIG_TARGET" -O ReleaseSafe -lc \
-            "$ROOT/src/cwal/sys.h" >"$TMP/cwal_sys.zig"
-        set -- --dep cwal_sys --dep cwal_options
+            "$ROOT/src/cwal/sys.h" >"$CWAL_SYS"
         ;;
 esac
 
@@ -101,12 +101,13 @@ zig build-lib \
     --global-cache-dir "$TMP/global-zig-cache" \
     --dep zova_build_options \
     --dep sqlite_c \
-    "$@" \
+    ${CWAL_SYS:+--dep cwal_sys} \
+    --dep cwal_options \
     -Mroot="$ROOT/src/c_api.zig" \
     -Mzova_build_options="$BUILD_OPTIONS" \
     -Msqlite_c="$TMP/sqlite_c.zig" \
-    ${CWAL_OPTIONS:+"-Mcwal_sys=$TMP/cwal_sys.zig"} \
-    ${CWAL_OPTIONS:+"-Mcwal_options=$CWAL_OPTIONS"}
+    ${CWAL_SYS:+"-Mcwal_sys=$CWAL_SYS"} \
+    "-Mcwal_options=$CWAL_OPTIONS"
 
 cp "$ZIG_LIB_DIR/zig.h" "$OUT/zig.h"
 chmod u+w "$OUT/zig.h"

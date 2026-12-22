@@ -32,7 +32,7 @@ const scratch_root = ".zig-cache/tmp/check-storage-compat";
 const MigrationSet = struct {
     format: u32,
     members: []const []const u8,
-    /// A Zova 1.6.0 cwal-1 set. A build without CWAL (Windows) cannot read
+    /// A Zova 1.6.0 cwal-1 set. A build without CWAL cannot read
     /// it, so migration must fail with `UnsupportedZovaVersion` instead.
     cwal1: bool = false,
 };

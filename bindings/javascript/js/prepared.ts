@@ -34,8 +34,7 @@
  * reused, also not after `forgetPrepared`. A file-level copy of a set with
  * prepared transactions refuses read-write opens until they are resolved on
  * the original installation. Standbys refuse prepared transactions
- * (`ZOVA_REPLICATION_STANDBY`). They need Linux or macOS: where CWAL is not
- * built (Windows), every call throws `ZOVA_UNSUPPORTED_ZOVA_VERSION`.
+ * (`ZOVA_REPLICATION_STANDBY`).
  */
 
 import type { NativePreparedResolution, NativePreparedToken } from "../index.js";

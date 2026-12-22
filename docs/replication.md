@@ -8,12 +8,9 @@ envelopes in order and applies them, so its contents follow the source's.
 
 Replication is part of the 2.0 pre-releases as an **alpha surface**: names
 and shapes may still change until 2.0.0-beta.1 freezes them (see
-[API stability](../API_STABILITY.md)). It works only on a CWAL set, so only
-native Linux and macOS builds offer it, and the browser package does not
-include it. On Windows builds the calls return `ZOVA_UNSUPPORTED_ZOVA_VERSION`,
-with two exceptions: `zova_database_replication_status` succeeds and reports
-`enabled` 0, and `zova_replication_token_position`, which needs no database,
-works.
+[API stability](../API_STABILITY.md)). It works only on a CWAL set. Every
+native build offers it, and the browser package does not include it. Windows
+has [limits of its own](concurrency.md#cwal-on-windows).
 
 ## What Zova does and does not do
 
@@ -122,7 +119,7 @@ zova replication produce main.zova
 The producer opens the set with a handle of its own and takes the set's
 producer lease; a second live producer returns `ZOVA_BUSY`, and the lease of a
 producer that died is taken over. It runs until stopped (`SIGINT` or
-`SIGTERM` for the CLI, `zova_producer_stop` from any thread in the C ABI), and
+`SIGTERM` for the CLI, on Windows Ctrl-C or Ctrl-Break, `zova_producer_stop` from any thread in the C ABI), and
 stops by itself with `ZOVA_REPLICATION_HISTORY_INVALIDATED` or
 `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` when the history ends.
 

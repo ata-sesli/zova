@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("zova_build_options");
 const sqlite = @import("../sqlite.zig");
 const max_path_bytes = @import("../cwal/path_limit.zig").max_path_bytes;
 
@@ -27,7 +26,8 @@ const paths = @import("paths.zig");
 const wal_mode = @import("wal.zig");
 const Footprint = sqlite.Footprint;
 
-/// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64.
+/// The targets CWAL is qualified on: Linux and macOS, x86_64 and aarch64,
+/// and Windows x86_64 (#304).
 /// Keep in step with `cwalQualified` in build.zig and with
 /// scripts/update-generated-c.sh, which supply CWAL's modules.
 const qualified = switch (builtin.os.tag) {
@@ -35,8 +35,7 @@ const qualified = switch (builtin.os.tag) {
         .x86_64, .aarch64 => true,
         else => false,
     },
-    // Test builds of the port (#304), with -Dwindows-cwal.
-    .windows => builtin.cpu.arch == .x86_64 and @hasDecl(build_options, "windows_cwal") and build_options.windows_cwal,
+    .windows => builtin.cpu.arch == .x86_64,
     else => false,
 };
 
@@ -44,11 +43,11 @@ const qualified = switch (builtin.os.tag) {
 pub const available = qualified and !paths.wasm_opfs;
 
 comptime {
-    // The browser build keeps its own path. Windows builds without CWAL
-    // until #304 qualifies it. No other target falls back to plain WAL: its
-    // default crash guarantees would differ from every other build's.
-    if (!qualified and !paths.wasm_opfs and builtin.os.tag != .windows) {
-        @compileError(std.fmt.comptimePrint("CWAL is not qualified on {s}-{s}; it is qualified on Linux and macOS, x86_64 and aarch64", .{
+    // The browser build keeps its own path. No other target falls back to
+    // plain WAL: its default crash guarantees would differ from every other
+    // build's.
+    if (!qualified and !paths.wasm_opfs) {
+        @compileError(std.fmt.comptimePrint("CWAL is not qualified on {s}-{s}; it is qualified on Linux and macOS, x86_64 and aarch64, and on Windows x86_64", .{
             @tagName(builtin.cpu.arch), @tagName(builtin.os.tag),
         }));
     }

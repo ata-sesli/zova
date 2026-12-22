@@ -63,7 +63,7 @@ fn prepare_resolve_forget_and_the_busy_points() {
     db.set_busy_timeout(5000).unwrap();
     db.exec("create table t(x)").unwrap();
     let xid = [0x51u8; 16];
-    // A build without CWAL (Windows) creates a plain WAL set and refuses
+    // A build without CWAL creates a plain WAL set and refuses
     // to switch it.
     match db.set_commit_protocol(CommitProtocol::Cwal) {
         Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
@@ -239,7 +239,7 @@ fn prepares_replicate_and_a_standby_refuses_them() {
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
     match db.begin_preparable(&main_scope()) {
-        // A build without CWAL (Windows) refuses prepared transactions.
+        // A build without CWAL refuses prepared transactions.
         Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
             fail_if_cwal_required();
             return;
@@ -348,7 +348,7 @@ fn a_remint_keeps_an_outstanding_prepare() {
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
     match db.enable_replication(ReplicationOptions::default()) {
-        // A build without CWAL (Windows) has no replication.
+        // A build without CWAL has no replication.
         Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
             fail_if_cwal_required();
             return;
