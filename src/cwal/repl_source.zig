@@ -1030,8 +1030,6 @@ pub const Source = struct {
         const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.new", .{path}, 0) catch return error.Io;
         if (src.archives[s] >= 0) os.close(src.archives[s]);
         src.archives[s] = -1;
-        const fd = try cellCreate("archive", tmp);
-        errdefer os.close(fd);
         var h: [archive_header_len]u8 = @splat(0);
         @memcpy(h[0..8], archive_magic);
         std.mem.writeInt(u32, h[8..12], archive_version, .little);
@@ -1042,12 +1040,17 @@ pub const Source = struct {
         @memcpy(h[32..48], &src.state.history_id);
         std.mem.writeInt(u64, h[48..56], base, .little);
         std.mem.writeInt(u32, h[60..64], crc32c.hash(h[0..60]), .little);
-        try cellWrite("archive", fd, &h, 0);
-        try cellSync("archive", fd);
+        {
+            // Closed before the rename: Windows does not document the
+            // rename of a file that is open (#304).
+            const new = try cellCreate("archive", tmp);
+            defer os.close(new);
+            try cellWrite("archive", new, &h, 0);
+            try cellSync("archive", new);
+        }
         try cellRename("archive", tmp, path);
         try cellSyncDir("archive", src.dir);
-        src.archives[s] = fd;
-        return fd;
+        return src.archiveFd(s);
     }
 
     pub fn archiveFd(src: *Source, s: usize) Error!c_int {

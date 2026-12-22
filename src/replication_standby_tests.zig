@@ -1109,6 +1109,43 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
     try testing.expect(!try hasVector(&db, "one", "b"));
 }
 
+/// Another handle that gets in while `promote` has let the standby go.
+const Second = struct {
+    var main: [:0]const u8 = "";
+    var promoted: ?replication.Position = null;
+    var failed: ?anyerror = null;
+
+    fn promoteOnce(name: []const u8) void {
+        if (promoted != null or failed != null or !std.mem.eql(u8, name, "promote-released")) return;
+        if (run()) |p| promoted = p else |err| failed = err;
+    }
+
+    fn run() !replication.Position {
+        var handle = try replication.Standby.open(testing.allocator, main);
+        return handle.promote();
+    }
+};
+
+test "promotion: another handle finishes it while the first has closed the standby's files, and both return the same position (#304)" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    Second.main = fixture.main;
+    Second.promoted = null;
+    Second.failed = null;
+    cwal.test_delay.point_hook = Second.promoteOnce;
+    defer cwal.test_delay.point_hook = null;
+    var handle = try replication.Standby.open(testing.allocator, fixture.main);
+    const promoted = try handle.promote();
+    if (Second.failed) |err| return err;
+    try testing.expectEqual(promoted, Second.promoted orelse return error.HookNotReached);
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    var db = try Database.open(fixture.main);
+    defer db.deinit();
+    try writePromoted(&db);
+}
+
 /// Give the source's main the history id the envelopes carry, as a
 /// replicating source's main holds once adopted, and ship it.
 fn shipSourceHistory(fixture: *ZovaStandby) !void {

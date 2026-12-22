@@ -1504,14 +1504,19 @@ fn failedPrepareKills() anyerror!void {
     }
 }
 
-/// A resolver killed between its unlink and the directory's sync: the next
-/// one syncs it before the hold goes.
+/// A resolver killed after the prepare file lost its name and before the
+/// directory's sync: the next one syncs it before the hold goes. The file is
+/// under its temporary name until then, so that one which comes back after a
+/// power loss is no prepare (#304).
 fn scenarioUnlinkUnsynced() anyerror!void {
     var set: Set = undefined;
     try set.init(base_rows);
     defer set.deinit();
-    const w = (try killResolver(&set, "resolve-unlinked", true)).?;
+    var w = (try killResolver(&set, "resolve-unlinked", true)).?;
     defer w.close();
+    var buf: [1100]u8 = undefined;
+    const tmp = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(7), true);
+    try std.testing.expect(cwal.os.exists(tmp));
     {
         failFrom("raw-dir-sync", 1, true);
         defer failNone();
@@ -1522,6 +1527,19 @@ fn scenarioUnlinkUnsynced() anyerror!void {
     try std.testing.expectEqual(cwal.Conn.Resolution{ .outcome = .committed, .recorded = false }, try w.resolveOutcome(xidOf(7), true));
     try std.testing.expectEqual(@as(usize, 0), holdCount(w));
     try expectRows(w, .committed);
+    // The next open that has the set alone removes the leftover.
+    w.close();
+    w = try cwal.Conn.open(set.slice(), writer);
+    try std.testing.expect(!cwal.os.exists(tmp));
+    try expectRows(w, .committed);
+    // A resolution that is not interrupted leaves none.
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.prepare(xidOf(9));
+    _ = try w.resolveOutcome(xidOf(9), false);
+    const other = try cwal.Conn.sidecarPath(&buf, set.paths[0], &xidOf(9), true);
+    try std.testing.expect(!cwal.os.exists(other));
 }
 
 /// A child's body: a prepare in `dir`, which another process made and left

@@ -9836,9 +9836,26 @@ pub const Conn = struct {
         var buf: [1100]u8 = undefined;
         const path = try sidecarPath(&buf, conn.paths[0], xid, false);
         test_delay.hit("prep-failed");
-        (if (hooks) raw_file.Cell("prep").unlink(path) else os.unlink(path)) catch |err| if (err != error.NotFound) return error.Io;
-        test_delay.hit("prep-failed-unlinked");
+        try conn.unlinkSidecar(xid, path, "prep-failed-unlinked");
+    }
+
+    /// Delete `xid`'s live sidecar at `path`, durably: it goes back to its
+    /// temporary name, that is synced, and only then the file is deleted.
+    /// A file system may bring a deleted file back after a power loss (on
+    /// Windows nothing can sync the delete, 5.3 of notes/cwal-windows.md);
+    /// under the temporary name it is no prepare. `unlinked` is the point
+    /// between the rename and its sync.
+    fn unlinkSidecar(conn: *Conn, xid: *const Xid, path: [:0]const u8, comptime unlinked: []const u8) Error!void {
+        var buf: [1100]u8 = undefined;
+        const tmp = try sidecarPath(&buf, conn.paths[0], xid, true);
+        (if (hooks) raw_file.Cell("prep").rename(path, tmp) else os.rename(path, tmp)) catch |err| if (err != error.NotFound) return error.Io;
+        test_delay.hit(unlinked);
+        // Also when the name was gone: whoever took it may have died before
+        // its sync.
         try protect.syncParent(path);
+        // One that stays is removed by the next opener that has the set
+        // alone (`scanSidecars`).
+        (if (hooks) raw_file.Cell("prep").unlink(tmp) else os.unlink(tmp)) catch {};
     }
 
     /// Phase two of a prepare (see the section comment).
@@ -10530,15 +10547,14 @@ pub const Conn = struct {
     /// (renamed `<xid>.zprep-retired`, decisions 7.5 point 2): a cut whose
     /// snapshot still has the hold reads its images for a `prepared`
     /// record, and `deleteRetired` removes it once no cut can. Elsewhere it
-    /// is unlinked.
+    /// is deleted (`unlinkSidecar`).
     fn dropSidecar(conn: *Conn, xid: *const Xid) Error!void {
         var buf: [1100]u8 = undefined;
         const path = try sidecarPath(&buf, conn.paths[0], xid, false);
-        if (conn.repl != null and !fault.mutated("retire-unlinks")) {
-            var rbuf: [1100]u8 = undefined;
-            const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
-            (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
-        } else (if (hooks) raw_file.Cell("prep").unlink(path) else os.unlink(path)) catch |err| if (err != error.NotFound) return error.Io;
+        if (conn.repl == null or fault.mutated("retire-unlinks")) return conn.unlinkSidecar(xid, path, "resolve-unlinked");
+        var rbuf: [1100]u8 = undefined;
+        const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
+        (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
         test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }

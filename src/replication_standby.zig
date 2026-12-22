@@ -330,6 +330,8 @@ pub const Applier = struct {
     fail_at: ?FailAt = null,
     /// The promotion's fence exists (`fence_name`).
     promoting: bool = false,
+    /// `promote` closed `sidecar` and `map`.
+    released: bool = false,
 
     pub const FailAt = struct { point: Point, k: u64 };
 
@@ -366,10 +368,17 @@ pub const Applier = struct {
 
     pub fn close(self: *Applier) void {
         if (self.conn) |conn| conn.close();
-        self.map.close();
-        self.sidecar.close();
+        self.releaseFiles();
         self.allocator.free(self.main_path);
         self.* = undefined;
+    }
+
+    /// Close the files open in `<main>-standby`, with the standby's lock.
+    fn releaseFiles(self: *Applier) void {
+        if (self.released) return;
+        self.map.close();
+        self.sidecar.close();
+        self.released = true;
     }
 
     pub fn receivedPosition(self: *const Applier) Position {
@@ -432,7 +441,10 @@ pub const Applier = struct {
     ///    the newest marker number in the members (the source's) and in the
     ///    open prepares.
     /// 5. The page's marker counter passes the floor (`raiseMarkerCounter`);
-    ///    the connection closes.
+    ///    the connection and the files in `<main>-standby` close, which
+    ///    releases the standby's lock: Windows renames no directory with an
+    ///    open file in it (#304). Another handle that opens the standby now
+    ///    can only finish this promotion.
     /// 6. `<main>-standby` is renamed `<main>-stores`, which ends the replica
     ///    role, and the parent directory is synced. The next open has the
     ///    set alone and rebuilds the prepares' holds from their files.
@@ -487,12 +499,15 @@ pub const Applier = struct {
         raiseMarkerCounter(conn, node.marker_floor);
         alone = false;
         try conn.releaseAlone();
+        const wait_ms = conn.wait_ms;
         conn.close();
         self.conn = null;
+        self.releaseFiles();
+        sidecar_module.crashPoint("promote-released");
 
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, self.main_path);
-        try sidecar_module.cellRename("promote", sidecar_dir, stores_dir);
+        try renameStandby(self.main_path, sidecar_dir, stores_dir, promoted, wait_ms);
         try sidecar_module.cellSyncDir("promote", sidecar_module.parentOf(sidecar_dir));
         sidecar_module.crashPoint("promote-retire");
         if (!cwal.fault.mutated("promote-skip-promoting")) try finishPromotion(self.main_path);
@@ -1042,6 +1057,31 @@ pub fn finishPromotion(main_path: []const u8) Error!void {
     if (node.role != .promoting) return;
     node.role = .promoted;
     node_state.write(main_path, &node) catch return error.Io;
+}
+
+/// Step 6 of `promote`, with no file of the standby open here. `Busy` when
+/// another handle keeps a file in it open past `wait_ms` (Windows only). One
+/// that finished this promotion meanwhile has renamed the directory: then
+/// there is nothing left to do.
+fn renameStandby(main_path: []const u8, from: [:0]const u8, to: [:0]const u8, promoted: Position, wait_ms: u64) Error!void {
+    const deadline = os.monotonicNs() + wait_ms * std.time.ns_per_ms;
+    while (true) {
+        (if (cwal.hooks) cwal.raw_file.Cell("promote").rename(from, to) else os.rename(from, to)) catch |err| switch (err) {
+            error.Busy => {
+                if (os.monotonicNs() >= deadline) return error.Busy;
+                os.sleepUs(1000);
+                continue;
+            },
+            error.NotFound => {
+                const node = (node_state.read(main_path) catch return error.Io) orelse return error.Io;
+                const ended = node.ended orelse return error.Io;
+                const same = std.mem.eql(u8, &ended.history_id, &promoted.history_id) and ended.k == promoted.k;
+                if ((node.role != .promoting and node.role != .promoted) or !same or !os.exists(to)) return error.Io;
+            },
+            else => return error.Io,
+        };
+        return;
+    }
 }
 
 /// Mutation `promote-writes-main`: the main commit promotion made before
