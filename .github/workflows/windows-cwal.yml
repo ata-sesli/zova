@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        step: [test-cwal-1, test-cwal-2, test-replication]
+        step: [test-cwal-1, test-cwal-2, test-cwal-3, test-replication]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
