@@ -1142,10 +1142,13 @@ pub fn build(b: *std.Build) void {
                 "replicated_prepare_reenable_tests",
                 "replicated_prepare_process_tests",
                 "replicated_prepare_remint_tests",
-                // One standby test that needs the hooks. It is here because
-                // test-replication-crash does not run on Windows (#305).
+                // One standby test and one source test that need the hooks.
+                // They are here because test-replication-crash does not run
+                // on Windows (#305).
                 "replication_standby_tests promotion suite",
                 "promotion: another handle finishes it",
+                "replication_prepare_source_tests kills suite",
+                "kills: between release and cut",
             },
         });
         const replicated_prepare_step = b.step("test-replicated-prepare", "Run prepared transactions on replication-enabled sets (#416) with test hooks");
