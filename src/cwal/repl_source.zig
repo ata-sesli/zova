@@ -224,8 +224,8 @@ pub fn commitSeq(shared: *const Shared) u64 {
 
 /// Sleep until `commit_seq` passes `seen`, a `notifyCommit` wakes this
 /// waiter, or `timeout_ns` passes; spurious returns are possible. Without
-/// a cross-process wait primitive (no CWAL target today: CWAL runs on
-/// Linux and macOS) it sleeps `poll_ns` at most: bounded polling.
+/// a cross-process wait primitive (Windows) it sleeps `poll_ns` at most:
+/// bounded polling.
 pub fn waitCommit(shared: *Shared, seen: u64, timeout_ns: u64, poll_ns: u64) void {
     @atomicStore(u32, &shared.waiters, 1, .seq_cst);
     if (commitSeq(shared) != seen) return;
