@@ -13,6 +13,7 @@ const cwal = @import("cwal.zig");
 const test_child = @import("../test_child.zig");
 const os = cwal.os;
 const ofd = os.ofd;
+const windows = @import("builtin").os.tag == .windows;
 
 const File = struct {
     tmp: std.testing.TmpDir,
@@ -110,10 +111,12 @@ test "lock (a): a lock belongs to the open file description, not the process" {
     os.close(other);
     try std.testing.expect(!ofd.tryLock(b, 1, .shared));
     // A duplicated descriptor shares the description and its lock.
-    const dup = std.c.dup(a);
-    try std.testing.expect(dup >= 0);
-    ofd.unlock(dup, 1);
-    _ = std.c.close(dup);
+    if (!windows) {
+        const dup = std.c.dup(a);
+        try std.testing.expect(dup >= 0);
+        ofd.unlock(dup, 1);
+        _ = std.c.close(dup);
+    } else ofd.unlock(a, 1);
     try std.testing.expect(ofd.tryLock(b, 1, .exclusive));
 }
 
@@ -149,7 +152,7 @@ test "lock (b): shared and exclusive modes" {
 fn convertShared(fd: c_int) u8 {
     if (!ofd.tryLock(fd, 1, .shared)) return 2;
     // The panic's report is expected: keep it out of the test output.
-    _ = std.c.close(2);
+    if (!windows) _ = std.c.close(2);
     return @intFromBool(ofd.tryLock(fd, 1, .exclusive));
 }
 
@@ -177,13 +180,9 @@ test "lock (c): a try returns at once; a wait blocks until the holder releases" 
     const b = try f.open();
     defer os.close(b);
     try std.testing.expect(ofd.tryLock(a, 1, .exclusive));
-    var start: std.c.timespec = undefined;
-    var end: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &start);
+    const start = os.monotonicNs();
     try std.testing.expect(!ofd.tryLock(b, 1, .exclusive));
-    _ = std.c.clock_gettime(.MONOTONIC, &end);
-    const ns = (end.sec - start.sec) * std.time.ns_per_s + (end.nsec - start.nsec);
-    try std.testing.expect(ns < 100 * std.time.ns_per_ms);
+    try std.testing.expect(os.monotonicNs() - start < 100 * std.time.ns_per_ms);
 
     // A waiting child is still blocked 100 ms after it has started, and gets
     // the lock once the parent releases it.
@@ -209,19 +208,40 @@ test "lock (d): a holder's presence is visible without disturbing it" {
     try std.testing.expect(!ofd.heldElsewhere(a, 64));
     var child = try Child.spawn(&f, holdSlot);
     try std.testing.expectEqual(@as(u8, 1), try child.report());
-    // Exclusive and shared holders are both reported, repeatedly, and the
-    // queries leave them holding.
+    // The holder is reported, repeatedly, and the queries leave it holding.
+    // A shared holder is not on Windows, where a shared try asks; the engine
+    // asks only about bytes that their owners hold exclusively.
     for (0..3) |_| {
         try std.testing.expect(ofd.heldElsewhere(a, 64));
-        try std.testing.expect(ofd.heldElsewhere(a, 2));
+        try std.testing.expectEqual(!windows, ofd.heldElsewhere(a, 2));
     }
     try std.testing.expect(!ofd.tryLock(a, 64, .shared));
     try std.testing.expect(!ofd.tryLock(a, 2, .exclusive));
     try std.testing.expect(!ofd.heldElsewhere(a, 65));
     // Once the holder is gone, the query says so.
     child.kill();
-    try std.testing.expect(!ofd.heldElsewhere(a, 64));
+    try std.testing.expect(eventually(a, 64, notHeld));
     try std.testing.expect(!ofd.heldElsewhere(a, 2));
+}
+
+/// Whether `condition` holds. On Windows the locks of a dead process can
+/// outlive it for a moment, so there within 1 s (4.4 of
+/// notes/cwal-windows.md).
+fn eventually(fd: c_int, byte: i64, condition: fn (c_int, i64) bool) bool {
+    const deadline = os.monotonicNs() + std.time.ns_per_s;
+    while (!condition(fd, byte)) {
+        if (!windows or os.monotonicNs() > deadline) return false;
+        os.sleepUs(100);
+    }
+    return true;
+}
+
+fn notHeld(fd: c_int, byte: i64) bool {
+    return !ofd.heldElsewhere(fd, byte);
+}
+
+fn takeExclusive(fd: c_int, byte: i64) bool {
+    return ofd.tryLock(fd, byte, .exclusive);
 }
 
 test "lock (e): a holder's death and a close release its locks" {
@@ -234,14 +254,14 @@ test "lock (e): a holder's death and a close release its locks" {
     try std.testing.expectEqual(@as(u8, 1), try child.report());
     try std.testing.expect(!ofd.tryLock(a, 1, .shared));
     child.kill();
-    try std.testing.expect(ofd.tryLock(a, 1, .exclusive));
+    try std.testing.expect(eventually(a, 1, takeExclusive));
     ofd.unlock(a, 1);
     // Death of a shared holder.
     child = try Child.spawn(&f, holdShared);
     try std.testing.expectEqual(@as(u8, 1), try child.report());
     try std.testing.expect(!ofd.tryLock(a, 1, .exclusive));
     child.kill();
-    try std.testing.expect(ofd.tryLock(a, 1, .exclusive));
+    try std.testing.expect(eventually(a, 1, takeExclusive));
     ofd.unlock(a, 1);
     // Closing the holding description, in this process.
     const b = try f.open();
