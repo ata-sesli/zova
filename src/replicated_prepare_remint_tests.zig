@@ -454,23 +454,33 @@ fn checkFailure(at: u64, same: bool) !bool {
 }
 
 fn checkFailures() !void {
-    for ([_]bool{ true, false }) |same| {
-        var at: u64 = 1;
-        while (at < 64) : (at += 1) {
-            const failed = checkFailure(at, same) catch |err| {
-                if (cwal.fault.mutate.len == 0) std.debug.print("re-mint failing from prepare file operation {d}, same handle {}\n", .{ at, same });
-                return err;
-            };
-            if (!failed) break;
-        } else return error.SweepTooLong;
-        // Two files out and two in, each with several operations.
-        try testing.expect(at > 8);
-    }
+    try checkFailuresOn(true);
+    try checkFailuresOn(false);
 }
 
-test "re-mint: a failed prepare file write inside the call leaves every prepare resolvable, on its handle and a new one" {
+fn checkFailuresOn(same: bool) !void {
+    var at: u64 = 1;
+    while (at < 64) : (at += 1) {
+        const failed = checkFailure(at, same) catch |err| {
+            if (cwal.fault.mutate.len == 0) std.debug.print("re-mint failing from prepare file operation {d}, same handle {}\n", .{ at, same });
+            return err;
+        };
+        if (!failed) break;
+    } else return error.SweepTooLong;
+    // Two files out and two in, each with several operations.
+    try testing.expect(at > 8);
+}
+
+// Two tests: both sweeps in one take over five minutes on a slow Windows
+// runner (#304).
+test "re-mint: a failed prepare file write inside the call leaves every prepare resolvable on its handle" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try checkFailures();
+    try checkFailuresOn(true);
+}
+
+test "re-mint: a failed prepare file write inside the call leaves every prepare resolvable on a new handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkFailuresOn(false);
 }
 
 // -- A member that changes after the preflight ----------------------------------------
