@@ -31,9 +31,8 @@
 //! `forgetStandby`, option changes) store the state (#360, #361, #364).
 
 const std = @import("std");
-const builtin = @import("builtin");
-const sys = @import("cwal_sys");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 
 /// A crash point of the source's process-kill tests (Gate A row A1,
 /// src/replication_crash_tests.zig): a CWAL fault event, which
@@ -448,9 +447,7 @@ pub const File = struct {
         // failure, and the power-loss model holds the write until the
         // file's sync and each new entry until its directory's sync
         // (cwal.zig `raw_file`, #369 A2).
-        if (cwal.hooks) {
-            if (cwal.raw_file.mkdir(dir) != 0) return error.Io;
-        } else if (std.c.mkdir(dir.ptr, 0o755) != 0) return error.Io;
+        (if (cwal.hooks) cwal.raw_file.mkdir(dir) else os.mkdir(dir)) catch return error.Io;
         crashPoint("repl-state-dir-created");
         var final_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const final = std.fmt.bufPrintSentinel(&final_buf, "{s}/" ++ file_name, .{dir}, 0) catch return error.Io;
@@ -459,9 +456,8 @@ pub const File = struct {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = if (in_place) final else std.fmt.bufPrintSentinel(&path_buf, "{s}/" ++ new_file_name, .{dir}, 0) catch return error.Io;
         if (cwal.hooks and cwal.raw_file.failStep("raw-file-create")) return error.Io;
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644);
-        if (fd < 0) return error.Io;
-        defer _ = sys.close(fd);
+        const fd = os.open(path, .{ .access = .read_write, .create = true, .exclusive = true }) catch return error.Io;
+        defer os.close(fd);
         if (cwal.hooks) cwal.raw_file.created(path);
         crashPoint("repl-state-file-created");
         var bytes: [file_len]u8 = @splat(0);
@@ -484,21 +480,22 @@ pub const File = struct {
             cwal.raw_file.syncing(path);
         }
         // A new file: fsync, not fdatasync, so its size reaches the disk.
-        if (syncDurably(fd, .full) != 0) return error.Io;
+        os.sync(fd, .full) catch return error.Io;
         if (cwal.hooks) cwal.raw_file.synced(path);
-        if (!in_place) {
-            const rc = if (cwal.hooks) cwal.raw_file.rename(path, final) else sys.rename(path.ptr, final.ptr);
-            if (rc != 0) return error.Io;
-        }
+        if (!in_place) (if (cwal.hooks) cwal.raw_file.rename(path, final) else os.rename(path, final)) catch return error.Io;
         try syncDir(dir);
         try syncDir(parentOf(dir));
     }
 
     pub fn open(main_path: []const u8) Error!File {
+        return try openIfExists(main_path) orelse error.Io;
+    }
+
+    /// As `open`; null when there is no state file.
+    pub fn openIfExists(main_path: []const u8) Error!?File {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buf, "{s}" ++ dir_suffix ++ "/" ++ file_name, .{main_path}, 0) catch return error.Io;
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
+        const fd = os.open(path, .{ .access = .read_write }) catch |err| return if (err == error.NotFound) null else error.Io;
         var file: File = .{ .fd = fd };
         if (cwal.hooks) file.path = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch null;
         return file;
@@ -506,7 +503,7 @@ pub const File = struct {
 
     pub fn close(self: *File) void {
         if (self.locked) self.unlock();
-        _ = sys.close(self.fd);
+        os.close(self.fd);
         self.fd = -1;
         if (cwal.hooks) if (self.path) |p| {
             std.heap.c_allocator.free(p);
@@ -519,12 +516,10 @@ pub const File = struct {
     /// it.
     pub fn lock(self: *File, block: bool) Error!bool {
         std.debug.assert(!self.locked);
-        while (sys.flock(self.fd, sys.LOCK_EX | if (block) @as(c_int, 0) else sys.LOCK_NB) != 0) {
-            const errno = std.c._errno().*;
-            if (errno == sys.EINTR) continue;
-            if (!block and errno == sys.EWOULDBLOCK) return false;
+        os.lockFile(self.fd, .exclusive, if (block) .wait else .no_wait) catch |err| {
+            if (!block and err == error.Busy) return false;
             return error.Io;
-        }
+        };
         self.locked = true;
         self.loaded = false;
         return true;
@@ -532,7 +527,7 @@ pub const File = struct {
 
     pub fn unlock(self: *File) void {
         std.debug.assert(self.locked);
-        _ = sys.flock(self.fd, sys.LOCK_UN);
+        os.unlockFile(self.fd);
         self.locked = false;
         self.loaded = false;
     }
@@ -594,7 +589,7 @@ pub const File = struct {
             // mutation stores the state over unsynced records.
             if (!(cwal.hooks and cwal.fault.mutated("archive-unsynced-store"))) {
                 if (cwal.hooks and !cwal.raw_file.Cell("archive").syncing(archive)) return error.Io;
-                if (syncDurably(archive, .data) != 0) return error.Io;
+                os.sync(archive, .data) catch return error.Io;
                 if (cwal.hooks) cwal.raw_file.Cell("archive").synced(archive);
             }
             try self.reached(.archive_synced);
@@ -652,31 +647,16 @@ pub const File = struct {
             }
             cwal.raw_file.syncing(p);
         };
-        if (syncDurably(self.fd, .data) != 0) return error.Io;
+        os.sync(self.fd, .data) catch return error.Io;
         if (cwal.hooks) if (self.path) |p| cwal.raw_file.synced(p);
     }
 };
 
-/// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does, with
-/// fsync as the fallback for a filesystem without it (as `cwal.zig`).
-const full_fsync = builtin.os.tag.isDarwin();
-
-pub fn syncDurably(fd: c_int, kind: enum { data, full }) c_int {
-    if (full_fsync) {
-        if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
-        return sys.fsync(fd);
-    } else return switch (kind) {
-        .data => std.c.fdatasync(fd),
-        .full => sys.fsync(fd),
-    };
-}
-
 pub fn syncDir(path: [:0]const u8) Error!void {
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
+    const fd = os.openDir(path) catch return error.Io;
+    defer os.close(fd);
     if (cwal.hooks and cwal.raw_file.failStep("raw-dir-sync")) return error.Io;
-    if (syncDurably(fd, .full) != 0) return error.Io;
+    os.sync(fd, .full) catch return error.Io;
     if (cwal.hooks) cwal.raw_file.dirSynced(path);
 }
 
@@ -692,11 +672,8 @@ pub fn parentOf(path: [:0]u8) [:0]const u8 {
 pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) return error.Io;
         if (n == 0) return error.Io;
         done += @intCast(n);
     }
@@ -705,32 +682,13 @@ pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
 fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) return error.Io;
         // A short file was not created by `create`: fail closed.
         if (n == 0) return error.ReplicationStateCorrupt;
         done += @intCast(n);
     }
 }
-
-/// The libc functions that Zig's std declares as well go through `std.c`,
-/// as in `cwal.zig`: generated C must not declare one function twice.
-pub const libc = struct {
-    pub fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
-        return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
-    }
-
-    pub fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
-        return std.c.pread(fd, buf, len, @intCast(offset));
-    }
-
-    pub fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
-        return std.c.pwrite(fd, buf, len, @intCast(offset));
-    }
-};
 
 fn enumFrom(comptime T: type, value: u32) ?T {
     return std.enums.fromInt(T, value);
