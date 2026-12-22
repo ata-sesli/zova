@@ -434,7 +434,10 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
         try std.testing.expect(!cwal.last_recovery_read_markers);
     }
     // A foreign commit checkpointed into a member leaves no WAL frame, but
-    // changes the member file: recovery reads the markers.
+    // changes the member file: recovery reads the markers. A stamp cannot
+    // see a same-size write in the clock tick it was taken in, 15.6 ms on
+    // Windows (`FileStamp`), so the commit comes later than that.
+    os.sleepUs(50 * std.time.us_per_ms);
     {
         var db: ?*c.sqlite3 = null;
         defer _ = c.sqlite3_close(db);
