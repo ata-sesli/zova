@@ -1236,7 +1236,7 @@ typedef struct zova_database_checkpoint_request {
  * zova_database_set_commit_protocol returns ZOVA_MISUSE for 0 or any other
  * undefined value. On Windows, CWAL needs NTFS
  * (ZOVA_UNSUPPORTED_FILESYSTEM) and limits the length of a member's path
- * (ZOVA_CANTOPEN); see docs/concurrency.md. A set already in the requested protocol returns ZOVA_OK without any
+ * (ZOVA_CANT_OPEN); see docs/concurrency.md. A set already in the requested protocol returns ZOVA_OK without any
  * change.
  *
  * With CWAL, a transaction that writes several members commits atomically

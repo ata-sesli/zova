@@ -426,7 +426,7 @@ databases.
 - **Path length.** The full path of a CWAL set's main file can have at most
   203 characters, and that of a store file 248, because Zova adds longer
   names beside them and Windows allows 260. A longer path fails with
-  `ZOVA_CANTOPEN` before anything is written, and the message names the
+  `ZOVA_CANT_OPEN` before anything is written, and the message names the
   limit.
 - **Recreated files.** Prepared transactions and standbys recognise the
   installation they belong to by the main file's volume, file index and
@@ -438,9 +438,19 @@ databases.
 - **Files another program holds open.** Windows refuses to rename or delete
   a file while a program has it open without allowing that, as a backup or
   virus scanner can. Zova repeats such a step for one second and then fails
-  with a busy error. After a busy disable of replication the handle is
-  read-only, and the next read-write open finishes the disable. After any
-  other busy call nothing has changed; try again.
+  with a busy error. Once the other program has closed the file, repeat the
+  call. Some calls need more than that:
+  - Enabling or disabling replication can leave the handle read-only. The
+    next read-write open undoes the enable or finishes the disable.
+  - Creating a standby can leave files behind. Delete `<path>` and
+    `<path>-standby`, then create it again.
+  - Promoting a standby closes its handle. Open the standby and promote it
+    again. If opening it returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, it is
+    already promoted, and the next read-write open of the set finishes the
+    promotion.
+  - Resolving a prepared transaction returns `ZOVA_CANT_OPEN` instead,
+    because its outcome can be recorded by then. Repeat it with the same
+    decision.
 - **Network shares** are refused, also through a mapped drive or a junction.
 
 ### A crash that leaves a set unusable
