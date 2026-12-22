@@ -1047,7 +1047,7 @@ pub fn build(b: *std.Build) void {
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
             module.addImport("cwal_sys", cwal.sys);
             module.addOptions("cwal_options", cwal_options);
-            const cwal_tests = b.addTest(.{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
+            const cwal_tests = addSpawningTest(b, .{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
@@ -1066,7 +1066,7 @@ pub fn build(b: *std.Build) void {
         membership_module.addOptions("cwal_options", hooked_options);
         membership_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(membership_module, b, sqlite_lib);
-        const membership_tests = b.addTest(.{
+        const membership_tests = addSpawningTest(b, .{
             .name = "test-cwal-membership",
             .root_module = membership_module,
             .filters = &.{"database_cwal_membership_tests"},
@@ -1088,7 +1088,7 @@ pub fn build(b: *std.Build) void {
         repl_crash_module.addOptions("cwal_options", hooked_options);
         repl_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(repl_crash_module, b, sqlite_lib);
-        const repl_crash_tests = b.addTest(.{
+        const repl_crash_tests = addSpawningTest(b, .{
             .name = "test-replication-crash",
             .root_module = repl_crash_module,
             .filters = &.{"replication_crash_tests"},
@@ -1098,7 +1098,7 @@ pub fn build(b: *std.Build) void {
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
         // The same tests in three parts, which CI runs in three jobs.
         for (0..replication_crash_parts) |part| {
-            const part_tests = b.addTest(.{
+            const part_tests = addSpawningTest(b, .{
                 .name = b.fmt("test-replication-crash-{d}", .{part + 1}),
                 .root_module = repl_crash_module,
                 .filters = replicationCrashPart(b, part),
@@ -1121,7 +1121,7 @@ pub fn build(b: *std.Build) void {
         replicated_prepare_module.addOptions("cwal_options", hooked_options);
         replicated_prepare_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(replicated_prepare_module, b, sqlite_lib);
-        const replicated_prepare_tests = b.addTest(.{
+        const replicated_prepare_tests = addSpawningTest(b, .{
             .name = "test-replicated-prepare",
             .root_module = replicated_prepare_module,
             .filters = &.{ "replicated_prepare_base_tests", "replicated_prepare_reenable_tests", "replicated_prepare_process_tests", "replicated_prepare_remint_tests" },
@@ -1142,7 +1142,7 @@ pub fn build(b: *std.Build) void {
         oi_crash_module.addOptions("cwal_options", hooked_options);
         oi_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(oi_crash_module, b, sqlite_lib);
-        const oi_crash_tests = b.addTest(.{
+        const oi_crash_tests = addSpawningTest(b, .{
             .name = "test-online-index-crash",
             .root_module = oi_crash_module,
             .filters = &.{"online_index_crash_tests"},
@@ -1377,7 +1377,7 @@ fn addZigTestSuite(
     sqlite_lib: *std.Build.Step.Compile,
 ) *std.Build.Step {
     const suite_step = b.step(name, description);
-    const tests = b.addTest(.{
+    const tests = addSpawningTest(b, .{
         .name = name,
         .root_module = createZigTestModule(b, root_source, target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib),
         .filters = filters,
@@ -1385,6 +1385,18 @@ fn addZigTestSuite(
     const test_cmd = b.addRunArtifact(tests);
     suite_step.dependOn(&test_cmd.step);
     return suite_step;
+}
+
+/// A test program whose tests can start it again as their child process
+/// (src/test_child.zig).
+fn addSpawningTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
+    // The runner sees the imports of the module it runs.
+    options.root_module.addAnonymousImport("standard_test_runner", .{
+        .root_source_file = .{ .relative = .{ .base = .zig_lib, .sub_path = "compiler/test_runner.zig" } },
+    });
+    var spawning = options;
+    spawning.test_runner = .{ .path = b.path("src/test_child_runner.zig"), .mode = .server };
+    return b.addTest(spawning);
 }
 
 /// CWAL's POSIX bindings and production options, set when the target is

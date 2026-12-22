@@ -278,21 +278,9 @@ fn checkOutcomeFirst() !void {
     var set: Set = undefined;
     try initEnabled(&set);
     defer set.deinit();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const ready = try set.path(&buffer, "ready");
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        crash.waitForFile(ready) catch std.c._exit(2);
-        re.resolveAndDie(set.main) catch std.c._exit(3);
-        std.c._exit(4);
-    }
     var db = try set.open();
     defer db.deinit();
-    crash.touch(ready);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+    try re.killResolver(set.main);
     try testing.expectEqual(@as(u32, 2), re.holds(&db, &on_one));
     const old = try historyId(&db);
     try db.remintHistory();

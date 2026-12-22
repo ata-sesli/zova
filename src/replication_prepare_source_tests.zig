@@ -17,6 +17,8 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 const format = @import("replication_format.zig");
 const replication = @import("replication.zig");
 const fx = @import("replication_export_tests.zig");
@@ -875,21 +877,17 @@ fn exitAt(name: []const u8) void {
 
 /// Run `body` in a child that exits at `at` (or at its end, with no
 /// handle closed); fail unless it exited 0.
-pub fn inChild(main: [:0]const u8, at: []const u8, body: *const fn (main: [:0]const u8) anyerror!void) !void {
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        kill_at = at;
-        cwal.test_delay.point_hook = exitAt;
-        body(main) catch |err| {
-            std.debug.print("child: {s}\n", .{@errorName(err)});
-            std.c._exit(3);
-        };
-        std.c._exit(if (at.len == 0) 0 else 4);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    try testing.expectEqual(@as(c_int, 0), status);
+pub fn inChild(main: [:0]const u8, at: []const u8, comptime body: fn (main: [:0]const u8) anyerror!void) !void {
+    const run = struct {
+        fn run(child_main: [:0]const u8, child_at: []const u8) !void {
+            kill_at = child_at;
+            cwal.test_delay.point_hook = exitAt;
+            try body(child_main);
+            if (child_at.len != 0) return error.PointNotReached;
+        }
+    }.run;
+    var child = try cwal_child.spawn(run, .{ main, at }, .{});
+    try child.finish();
 }
 
 const kill_xid = xidOf(12);
@@ -930,25 +928,20 @@ fn expectResolvedAfterKill(main: [:0]const u8) !void {
 
 test "kills: between release and cut, between retire and release, and between the cut's state store and its deletion, the history still resolves the prepare and no retired sidecar stays" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const Case = struct { at: []const u8, body: *const fn (main: [:0]const u8) anyerror!void };
-    const cases = [_]Case{
-        .{ .at = "", .body = childResolve },
-        .{ .at = "resolve-before-release", .body = childResolve },
-        .{ .at = "", .body = childResolveCut },
-    };
-    for (cases) |case| {
+    const Case = struct { at: []const u8, cuts: bool = false };
+    for ([_]Case{ .{ .at = "" }, .{ .at = "resolve-before-release" }, .{ .at = "", .cuts = true } }) |case| {
         // `repl-cut-before-retired` is a crash point of hook builds only.
-        if (case.body == &childResolveCut and !cwal.hooks) continue;
+        if (case.cuts and !cwal.hooks) continue;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var set: fx.Set = .{};
         try set.create(tmp.sub_path[0..]);
-        try inChild(set.main, case.at, case.body);
-        if (case.body == &childResolveCut) {
+        if (case.cuts) {
+            try inChild(set.main, case.at, childResolveCut);
             // Stored without the prepare, not yet deleted: a writer's
             // open deletes it.
             try testing.expect(try retiredExists(set.main, kill_xid));
-        }
+        } else try inChild(set.main, case.at, childResolve);
         expectResolvedAfterKill(set.main) catch |err| {
             std.debug.print("kill at '{s}'\n", .{case.at});
             return err;

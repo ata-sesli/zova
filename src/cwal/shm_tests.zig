@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cwal = @import("cwal.zig");
+const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
 
@@ -94,58 +95,40 @@ fn expectBusy(set: *const Set) !void {
     } else |err| try std.testing.expectEqual(error.Busy, err);
 }
 
-/// A forked child: runs `body` (which must not use SQLite connections of
-/// the parent), reports its byte, then waits for the parent before exiting.
+/// A child process: runs `body` with the member's path and its -shm's,
+/// reports its byte, then waits for the parent before exiting.
 const Child = struct {
-    pid: std.c.pid_t,
-    from_child: c_int,
-    to_child: c_int,
+    process: test_child.Child,
 
-    fn spawn(comptime body: fn () u8) !Child {
-        var up: [2]c_int = undefined;
-        var down: [2]c_int = undefined;
-        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.PipeFailed;
-        const pid = std.c.fork();
-        if (pid == 0) {
-            _ = std.c.close(up[0]);
-            _ = std.c.close(down[1]);
-            const result = body();
-            _ = std.c.write(up[1], @ptrCast(&result), 1);
-            var go: u8 = 0;
-            _ = std.c.read(down[0], @ptrCast(&go), 1);
-            std.c._exit(0);
-        }
-        if (pid < 0) return error.ForkFailed;
-        _ = std.c.close(up[1]);
-        _ = std.c.close(down[0]);
-        return .{ .pid = pid, .from_child = up[0], .to_child = down[1] };
+    fn spawn(comptime body: fn (path: [:0]const u8, shm: [:0]const u8) u8, set: *const Set) !Child {
+        const run = struct {
+            fn run(path: [:0]const u8, shm: [:0]const u8) !void {
+                const result = body(path, shm);
+                try test_child.parent.send(&.{result});
+                var go: [1]u8 = undefined;
+                test_child.parent.receive(&go) catch {};
+            }
+        }.run;
+        return .{ .process = try test_child.spawn(run, .{ set.paths[1], set.shm }, .{}) };
     }
 
     fn report(child: *Child) !u8 {
-        var b: u8 = 0;
-        if (std.c.read(child.from_child, @ptrCast(&b), 1) != 1) return error.ChildDied;
-        return b;
+        var b: [1]u8 = undefined;
+        try child.process.receive(&b);
+        return b[0];
     }
 
     /// Let the child exit (closing what it opened) and reap it.
     fn release(child: *Child) void {
-        const go: u8 = 1;
-        _ = std.c.write(child.to_child, @ptrCast(&go), 1);
-        var status: c_int = 0;
-        _ = std.c.waitpid(child.pid, &status, 0);
-        _ = std.c.close(child.from_child);
-        _ = std.c.close(child.to_child);
+        child.process.endInput();
+        _ = child.process.wait() catch {};
     }
 };
 
-/// The member path a child works on (a child body takes no arguments).
-var child_path: [:0]const u8 = undefined;
-var child_shm: [:0]const u8 = undefined;
-
 /// 1 if another process holds a lock on the -shm's dead-man-switch byte
 /// (as every connection that maps it does), 0 if none does.
-fn dmsHeldElsewhere() u8 {
-    const fd = std.c.open(child_shm.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+fn dmsHeldElsewhere(_: [:0]const u8, shm: [:0]const u8) u8 {
+    const fd = std.c.open(shm.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
     if (fd < 0) return 2;
     defer _ = std.c.close(fd);
     var fl = std.mem.zeroes(sys.struct_flock);
@@ -158,8 +141,8 @@ fn dmsHeldElsewhere() u8 {
 }
 
 /// Open the member, read it, write a row, and keep the connection open.
-fn holdPlain() u8 {
-    const db = openPlain(child_path) catch return 0;
+fn holdPlain(path: [:0]const u8, _: [:0]const u8) u8 {
+    const db = openPlain(path) catch return 0;
     if (c.sqlite3_exec(db, "insert into t(v) values ('child')", null, null, null) != c.SQLITE_OK) return 0;
     return 1;
 }
@@ -168,9 +151,9 @@ fn holdPlain() u8 {
 /// connection: close(2) of any descriptor of a file drops every POSIX lock
 /// the process holds on it. The connection keeps the -shm mapped and its
 /// dead-man-switch lock.
-fn holdPlainBroken() u8 {
-    if (holdPlain() != 1) return 0;
-    const fd = std.c.open(child_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+fn holdPlainBroken(path: [:0]const u8, shm: [:0]const u8) u8 {
+    if (holdPlain(path, shm) != 1) return 0;
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return 0;
     _ = std.c.close(fd);
     return 1;
@@ -189,8 +172,7 @@ fn sameProcessHolder(set: *Set) anyerror!void {
     const before = inode(set.shm) orelse return error.NoShm;
     try expectBusy(set);
     try std.testing.expectEqual(before, inode(set.shm).?);
-    child_shm = set.shm;
-    var child = try Child.spawn(dmsHeldElsewhere);
+    var child = try Child.spawn(dmsHeldElsewhere, set);
     const held = try child.report();
     child.release();
     if (held != 1) return error.DmsLockLost;
@@ -216,8 +198,7 @@ test "shm: an alone open returns Busy while another process has a member open" {
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
-    child_path = set.paths[1];
-    var child = try Child.spawn(holdPlain);
+    var child = try Child.spawn(holdPlain, &set);
     var released = false;
     defer if (!released) child.release();
     try std.testing.expectEqual(@as(u8, 1), try child.report());
@@ -234,8 +215,7 @@ test "shm: an alone open returns Busy while another process has a member open" {
 /// A process maps the member's -shm but lost its database-file lock: the
 /// opener owns the member, and the dead-man-switch byte refuses the reset.
 fn brokenLockHolder(set: *Set) anyerror!void {
-    child_path = set.paths[1];
-    var child = try Child.spawn(holdPlainBroken);
+    var child = try Child.spawn(holdPlainBroken, set);
     defer child.release();
     try std.testing.expectEqual(@as(u8, 1), try child.report());
     try expectBusy(set);
@@ -271,8 +251,7 @@ test "shm: an alone open leaves the -shm of a member this process cannot write a
     const r = try cwal.Conn.open(set.slice(), .{ .mode = .cwal, .role = .reader, .busy_timeout_ms = 0 });
     defer r.close();
     try std.testing.expectEqual(before, inode(set.shm).?);
-    child_shm = set.shm;
-    var child = try Child.spawn(dmsHeldElsewhere);
+    var child = try Child.spawn(dmsHeldElsewhere, &set);
     const held = try child.report();
     child.release();
     if (held != 1) return error.DmsLockLost;

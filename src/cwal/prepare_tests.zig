@@ -4,7 +4,7 @@
 //! A prepared transaction is invisible and durable in its sidecar, and its
 //! members are held: no other R EX until it is resolved. A commit applies
 //! its images and an abort records its row, on the prepare's lowest write
-//! member, before the sidecar and the hold go. The kill matrix forks a
+//! member, before the sidecar and the hold go. The kill matrix starts a
 //! child that resolves and dies at a named point; the parent then retries
 //! with the same or the opposite decision, with another handle open (the
 //! death check and fence recovery) or with none (recovery by the next
@@ -12,6 +12,8 @@
 //! agree.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const cwal_child = @import("child.zig");
+const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
 
 var registered = false;
@@ -573,6 +575,7 @@ fn failNone() void {
 
 // -- Kill matrix --------------------------------------------------------------
 
+/// In a child: the point that ends it.
 var kill_point: []const u8 = "";
 
 fn killAt(name: []const u8) void {
@@ -600,43 +603,26 @@ fn decidedAt(case: Case) bool {
     return std.mem.eql(u8, case.point, "resolve-before-unlink") or std.mem.eql(u8, case.point, "resolve-unlinked") or std.mem.eql(u8, case.point, "resolve-before-release");
 }
 
-fn runChild(set: *Set, case: Case, go: c_int) noreturn {
-    var byte: u8 = 0;
-    if (std.c.read(go, @ptrCast(&byte), 1) != 1) std.c._exit(2);
-    const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
-    prepareRows(w, xidOf(7)) catch std.c._exit(4);
+/// A child's body; it ends at its point with exit code 0 (a clean `_exit`
+/// leaves no handle behind but releases nothing in the shared page, as a
+/// crash).
+fn resolveUntil(paths: []const []const u8, case: Case) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try prepareRows(w, xidOf(7));
     kill_point = case.point;
     cwal.test_delay.point_hook = killAt;
-    _ = w.resolveOutcome(xidOf(7), case.commit) catch std.c._exit(5);
-    // The point was never reached.
-    std.c._exit(6);
+    _ = try w.resolveOutcome(xidOf(7), case.commit);
+    return error.PointNotReached;
 }
 
 fn killCase(case: Case, online: bool, same: bool) !void {
     var set: Set = undefined;
     try set.init(base_rows);
     defer set.deinit();
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.Unexpected;
-    const pid = std.c.fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[1]);
-        runChild(&set, case, fds[0]);
-    }
-    _ = std.c.close(fds[0]);
     const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
     defer if (keeper) |k| k.close();
-    const byte: u8 = 1;
-    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
-    _ = std.c.close(fds[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    // Exit 0: died at the point (a clean _exit leaves no handle behind but
-    // releases nothing in the shared page, as a crash).
-    if (status != 0) {
-        std.debug.print("kill case {s} commit={} online={}: child status {d}\n", .{ case.point, case.commit, online, status });
-        return error.TestUnexpectedResult;
-    }
+    var child = try cwal_child.spawn(resolveUntil, .{ set.slice(), case }, .{});
+    try child.finish();
 
     const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
     var w_open = keeper == null;
@@ -691,34 +677,26 @@ test "prepare: a resolver killed at any point is finished by a retry (44 cases)"
 const prepare_points = [_][]const u8{ "prep-before-rename", "prep-renamed", "prep-sidecar-durable", "prep-before-rollback", "prep-before-install" };
 
 /// The failure `killPrepare`'s child has from its prepare on.
-var child_fail: ?struct { tag: []const u8, at: u64 } = null;
+var child_fail: ?ChildFail = null;
+const ChildFail = struct { tag: []const u8, at: u64 };
+
+/// A child's body, as `resolveUntil`.
+fn prepareUntil(paths: []const []const u8, point: []const u8, fail: ?ChildFail) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    kill_point = point;
+    cwal.test_delay.point_hook = killAt;
+    if (fail) |f| failFrom(f.tag, f.at, false);
+    try prepareRows(w, xidOf(8));
+    return error.PointNotReached;
+}
 
 /// Kill a child at `point` of a prepare of `xidOf(8)`. Returns the handle
 /// that had the set open meanwhile (`online`), else null.
 fn killPrepare(set: *const Set, point: []const u8, online: bool) !?*cwal.Conn {
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.Unexpected;
-    const pid = std.c.fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[1]);
-        var byte: u8 = 0;
-        if (std.c.read(fds[0], @ptrCast(&byte), 1) != 1) std.c._exit(2);
-        const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
-        kill_point = point;
-        cwal.test_delay.point_hook = killAt;
-        if (child_fail) |f| failFrom(f.tag, f.at, false);
-        prepareRows(w, xidOf(8)) catch std.c._exit(4);
-        std.c._exit(6);
-    }
-    _ = std.c.close(fds[0]);
     const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
     errdefer if (keeper) |k| k.close();
-    const byte: u8 = 1;
-    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
-    _ = std.c.close(fds[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status != 0) return error.TestUnexpectedResult;
+    var child = try cwal_child.spawn(prepareUntil, .{ set.slice(), point, child_fail }, .{});
+    try child.finish();
     return keeper;
 }
 
@@ -1101,22 +1079,10 @@ test "prepare: a sidecar records main's birth time; another birth time is anothe
 /// Kill a child at `point` of its commit of `xidOf(7)`. Returns the handle
 /// that had the set open meanwhile (`online`), else null.
 fn killResolver(set: *Set, point: []const u8, online: bool) !?*cwal.Conn {
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.Unexpected;
-    const pid = std.c.fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[1]);
-        runChild(set, .{ .commit = true, .point = point }, fds[0]);
-    }
-    _ = std.c.close(fds[0]);
     const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
     errdefer if (keeper) |k| k.close();
-    const byte: u8 = 1;
-    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
-    _ = std.c.close(fds[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status != 0) return error.TestUnexpectedResult;
+    var child = try cwal_child.spawn(resolveUntil, .{ set.slice(), .{ .commit = true, .point = point } }, .{});
+    try child.finish();
     return keeper;
 }
 
@@ -1179,38 +1145,30 @@ fn prepareOne(conn: *cwal.Conn, xid: cwal.Xid) cwal.Conn.PrepareError!void {
 
 const SoloStep = enum { prepare, commit, abort, forget };
 
+/// A child's body, as `resolveUntil`.
+fn soloUntil(paths: []const []const u8, step: SoloStep, point: []const u8) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    kill_point = point;
+    if (step == .prepare) cwal.test_delay.point_hook = killAt;
+    try prepareOne(w, xidOf(9));
+    if (step == .forget) _ = try w.resolveOutcome(xidOf(9), true);
+    cwal.test_delay.point_hook = killAt;
+    if (step == .forget) {
+        _ = try w.forgetOutcome(xidOf(9));
+    } else {
+        _ = try w.resolveOutcome(xidOf(9), step == .commit);
+    }
+    return error.PointNotReached;
+}
+
 /// A child runs `step` for `xidOf(9)`, prepared on m1 alone, and is killed
 /// at `point`, with m1 published and its window open. Returns a handle that
 /// was open meanwhile.
 fn killSolo(set: *const Set, step: SoloStep, point: []const u8) !*cwal.Conn {
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.Unexpected;
-    const pid = std.c.fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[1]);
-        var byte: u8 = 0;
-        if (std.c.read(fds[0], @ptrCast(&byte), 1) != 1) std.c._exit(2);
-        const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
-        kill_point = point;
-        if (step == .prepare) cwal.test_delay.point_hook = killAt;
-        prepareOne(w, xidOf(9)) catch std.c._exit(4);
-        if (step == .forget) _ = w.resolveOutcome(xidOf(9), true) catch std.c._exit(5);
-        cwal.test_delay.point_hook = killAt;
-        _ = (if (step == .forget) w.forgetOutcome(xidOf(9)) else if (w.resolveOutcome(xidOf(9), step == .commit)) |_| true else |err| err) catch std.c._exit(6);
-        std.c._exit(7);
-    }
-    _ = std.c.close(fds[0]);
     const keeper = try cwal.Conn.open(set.slice(), writer);
     errdefer keeper.close();
-    const byte: u8 = 1;
-    _ = std.c.write(fds[1], @ptrCast(&byte), 1);
-    _ = std.c.close(fds[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status != 0) {
-        std.debug.print("solo {s} at {s}: child status {d}\n", .{ @tagName(step), point, status });
-        return error.TestUnexpectedResult;
-    }
+    var child = try cwal_child.spawn(soloUntil, .{ set.slice(), step, point }, .{});
+    try child.finish();
     return keeper;
 }
 
@@ -1566,6 +1524,26 @@ fn scenarioUnlinkUnsynced() anyerror!void {
     try expectRows(w, .committed);
 }
 
+/// A child's body: a prepare in `dir`, which another process made and left
+/// unsynced, then a power loss, the `seed`th.
+fn prepareUnsynced(paths: []const []const u8, dir: [:0]const u8, seed: usize) !void {
+    for (0..seed) |_| _ = cwal.fault.random();
+    cwal.fault.powerloss = true;
+    const w = try cwal.Conn.open(paths, writer);
+    // The first commit syncs the new WALs' entries, in the same
+    // directory. The other process makes `<main>-prep` after it.
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.commit();
+    try w.beginDeclared(0b11, 0b11);
+    cwal.raw_file.leftUnsyncedDir(dir);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.prepare(xidOf(13));
+    cwal.fault.crash();
+}
+
 /// The directory `<main>-prep` made by a process that died before it synced
 /// its entry: a prepare in it survives a power loss.
 fn scenarioDirUnsynced() anyerror!void {
@@ -1576,28 +1554,9 @@ fn scenarioDirUnsynced() anyerror!void {
         var buf: [1100]u8 = undefined;
         const dir = try cwal.Conn.sidecarDir(&buf, set.paths[0]);
         try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir.ptr, 0o755));
-        const pid = std.c.fork();
-        if (pid == 0) {
-            for (0..seed) |_| _ = cwal.fault.random();
-            cwal.fault.powerloss = true;
-            const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
-            // The first commit syncs the new WALs' entries, in the same
-            // directory. The other process makes `<main>-prep` after it.
-            w.beginDeclared(0b11, 0b11) catch std.c._exit(4);
-            w.exec("insert into main.t(v) values (1)") catch std.c._exit(4);
-            w.exec("insert into m1.t(v) values (1)") catch std.c._exit(4);
-            w.commit() catch std.c._exit(4);
-            w.beginDeclared(0b11, 0b11) catch std.c._exit(4);
-            cwal.raw_file.leftUnsyncedDir(dir);
-            w.exec("insert into main.t(v) values (1)") catch std.c._exit(4);
-            w.exec("insert into m1.t(v) values (1)") catch std.c._exit(4);
-            w.prepare(xidOf(13)) catch std.c._exit(5);
-            cwal.fault.crash();
-        }
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
+        var child = try cwal_child.spawn(prepareUnsynced, .{ set.slice(), dir, seed }, .{});
         // Killed by the crash, not an exit code.
-        try std.testing.expectEqual(@as(c_int, 9), status & 0x7f);
+        try std.testing.expectEqual(test_child.Result.killed, try child.wait());
         const w = try cwal.Conn.open(set.slice(), writer);
         defer w.close();
         try std.testing.expectEqual(cwal.Conn.Outcome.prepared, try w.lookupOutcome(xidOf(13)));
@@ -1609,76 +1568,56 @@ fn scenarioDirUnsynced() anyerror!void {
 /// A child process whose prepare of `xidOf(13)` starts when a point of the
 /// parent's resolution says so, and stops at `point` until `finish`.
 const LivePrepare = struct {
-    pid: c_int,
-    start: c_int,
-    reached: c_int,
+    child: test_child.Child,
 
-    var child: LivePrepare = undefined;
+    /// In the child.
     var child_point: []const u8 = "";
 
-    /// Forks: no handle of the set may be open in this process yet.
+    /// Returns once the child has the set open.
     fn init(set: *const Set, point: []const u8) !LivePrepare {
-        var down: [2]c_int = undefined;
-        var up: [2]c_int = undefined;
-        if (std.c.pipe(&down) != 0) return error.Unexpected;
-        if (std.c.pipe(&up) != 0) return error.Unexpected;
-        const pid = std.c.fork();
-        if (pid == 0) {
-            _ = std.c.close(down[1]);
-            _ = std.c.close(up[0]);
-            child = .{ .pid = 0, .start = down[0], .reached = up[1] };
-            child_point = point;
-            const w = cwal.Conn.open(set.slice(), writer) catch std.c._exit(3);
-            waitByte(child.start) catch std.c._exit(2);
-            cwal.test_delay.point_hook = atPoint;
-            prepareRows(w, xidOf(13)) catch std.c._exit(4);
-            w.close();
-            std.c._exit(0);
-        }
-        _ = std.c.close(down[0]);
-        _ = std.c.close(up[1]);
-        if (pid < 0) return error.Unexpected;
-        return .{ .pid = pid, .start = down[1], .reached = up[0] };
+        var self: LivePrepare = .{ .child = try cwal_child.spawn(body, .{ set.slice(), point }, .{}) };
+        errdefer self.child.kill();
+        var byte: [1]u8 = undefined;
+        try self.child.receive(&byte);
+        return self;
     }
+    fn body(paths: []const []const u8, point: []const u8) !void {
+        const w = try cwal.Conn.open(paths, writer);
+        try test_child.parent.send("o");
+        var byte: [1]u8 = undefined;
+        try test_child.parent.receive(&byte);
+        child_point = point;
+        cwal.test_delay.point_hook = atPoint;
+        try prepareRows(w, xidOf(13));
+        w.close();
+    }
+    /// Ends the child when the parent closes its end or dies, too.
     fn atPoint(name: []const u8) void {
         if (!std.mem.eql(u8, name, child_point)) return;
         child_point = "";
-        sendByte(child.reached) catch std.c._exit(5);
-        waitByte(child.start) catch std.c._exit(2);
-    }
-    /// Ends when the other side closes or dies, too.
-    fn waitByte(fd: c_int) !void {
-        var byte: u8 = 0;
-        if (std.c.read(fd, @ptrCast(&byte), 1) != 1) return error.ChildDied;
-    }
-    fn sendByte(fd: c_int) !void {
-        const byte: u8 = 1;
-        if (std.c.write(fd, @ptrCast(&byte), 1) != 1) return error.ChildDied;
+        test_child.parent.send("p") catch test_child.exit(5);
+        var byte: [1]u8 = undefined;
+        test_child.parent.receive(&byte) catch test_child.exit(2);
     }
     /// The child's prepare runs, and has reached its point.
-    fn run(self: *const LivePrepare) !void {
-        try sendByte(self.start);
-        try waitByte(self.reached);
+    fn run(self: *LivePrepare) !void {
+        try self.child.send("s");
+        var byte: [1]u8 = undefined;
+        try self.child.receive(&byte);
     }
     /// Let the prepare end, and the child with it.
     fn finish(self: *LivePrepare) !void {
-        const pid = self.pid;
-        self.pid = 0;
-        sendByte(self.start) catch {};
-        _ = std.c.close(self.start);
-        _ = std.c.close(self.reached);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-        if (status != 0) return error.ChildFailed;
+        try self.child.send("e");
+        try self.child.finish();
     }
     fn deinit(self: *LivePrepare) void {
-        if (self.pid != 0) self.finish() catch {};
+        self.child.kill();
     }
 };
 
 /// What happens at `race_point` of a resolution.
 var race_point: []const u8 = "";
-var race_child: ?*const LivePrepare = null;
+var race_child: ?*LivePrepare = null;
 var race_other: ?*cwal.Conn = null;
 var race_result: anyerror!void = {};
 
@@ -1700,7 +1639,7 @@ fn race() !void {
 }
 
 /// `w`'s resolution of `xidOf(13)` with `race` at `point`.
-fn resolveRaced(w: *cwal.Conn, commit_it: bool, point: []const u8, child: ?*const LivePrepare, other: ?*cwal.Conn) !cwal.Conn.Resolution {
+fn resolveRaced(w: *cwal.Conn, commit_it: bool, point: []const u8, child: ?*LivePrepare, other: ?*cwal.Conn) !cwal.Conn.Resolution {
     race_point = point;
     race_child = child;
     race_other = other;

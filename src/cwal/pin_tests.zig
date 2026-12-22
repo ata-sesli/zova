@@ -7,7 +7,7 @@
 //! lock), that PASSIVE checkpoints and reads still run, and that a close or
 //! a death releases it.
 //!
-//! A "foreign" process is forked before the parent opens anything, so its
+//! A "foreign" process is started before the parent opens anything, so its
 //! SQLite has no state for the files and takes every lock with fcntl, as
 //! another program's SQLite would. Every connection outside the protocol
 //! opens after the set's first handle: that open removes each member's
@@ -15,6 +15,7 @@
 //! file.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
 
 var registered = false;
@@ -102,45 +103,32 @@ const Outside = struct {
     }
 };
 
-/// A forked process that runs one command per byte from the parent and
+/// A child process that runs one command per byte from the parent and
 /// answers each with one byte: a SQLite result code, or 255 on failure.
 const Foreign = struct {
-    pid: std.c.pid_t,
-    from_child: c_int,
-    to_child: c_int,
+    process: test_child.Child,
 
     fn spawn(set: *const Set) !Foreign {
-        var up: [2]c_int = undefined;
-        var down: [2]c_int = undefined;
-        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.PipeFailed;
-        const pid = std.c.fork();
-        if (pid < 0) return error.ForkFailed;
-        if (pid == 0) {
-            _ = std.c.close(up[0]);
-            _ = std.c.close(down[1]);
-            childMain(set, down[0], up[1]);
-        }
-        _ = std.c.close(up[1]);
-        _ = std.c.close(down[0]);
-        return .{ .pid = pid, .from_child = up[0], .to_child = down[1] };
+        return .{ .process = try test_child.spawn(childMain, .{ set.paths[0], set.paths[1] }, .{}) };
     }
 
-    fn childMain(set: *const Set, in: c_int, out: c_int) noreturn {
+    fn childMain(main: [:0]const u8, second: [:0]const u8) !void {
+        registerOnce();
         var handle: ?*cwal.Conn = null;
         while (true) {
-            var cmd: u8 = 0;
-            if (std.c.read(in, @ptrCast(&cmd), 1) != 1) std.c._exit(0);
-            const result: u8 = switch (cmd) {
+            var cmd: [1]u8 = undefined;
+            test_child.parent.receive(&cmd) catch return;
+            const result: u8 = switch (cmd[0]) {
                 // A handle of the set that writes main (and so pins it).
                 'H' => blk: {
-                    handle = cwal.Conn.open(set.slice(), writer) catch break :blk 255;
+                    handle = cwal.Conn.open(&.{ main, second }, writer) catch break :blk 255;
                     handle.?.autocommit("insert into main.t(v) values ('foreign handle')") catch break :blk 254;
                     break :blk 0;
                 },
                 else => blk: {
-                    var o = Outside.open(set.paths[0]) catch break :blk 255;
+                    var o = Outside.open(main) catch break :blk 255;
                     defer o.close();
-                    break :blk @intCast(switch (cmd) {
+                    break :blk @intCast(switch (cmd[0]) {
                         'w' => o.write(),
                         'r' => o.read(),
                         'p' => o.checkpoint(c.SQLITE_CHECKPOINT_PASSIVE),
@@ -151,33 +139,25 @@ const Foreign = struct {
                     });
                 },
             };
-            _ = std.c.write(out, @ptrCast(&result), 1);
+            try test_child.parent.send(&.{result});
         }
     }
 
     fn run(child: *Foreign, cmd: u8) !c_int {
-        if (std.c.write(child.to_child, @ptrCast(&cmd), 1) != 1) return error.ChildDied;
-        var b: u8 = 0;
-        if (std.c.read(child.from_child, @ptrCast(&b), 1) != 1) return error.ChildDied;
-        if (b >= 254) return error.ChildFailed;
-        return b;
+        try child.process.send(&.{cmd});
+        var b: [1]u8 = undefined;
+        try child.process.receive(&b);
+        if (b[0] >= 254) return error.ChildFailed;
+        return b[0];
     }
 
     fn kill(child: *Foreign) void {
-        _ = std.c.kill(child.pid, std.c.SIG.KILL);
-        child.wait();
+        child.process.kill();
     }
 
     fn stop(child: *Foreign) void {
-        _ = std.c.close(child.to_child);
-        child.wait();
-    }
-
-    fn wait(child: *Foreign) void {
-        var status: c_int = 0;
-        _ = std.c.waitpid(child.pid, &status, 0);
-        _ = std.c.close(child.from_child);
-        _ = std.c.close(child.to_child);
+        child.process.endInput();
+        _ = child.process.wait() catch {};
     }
 };
 

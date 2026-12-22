@@ -18,6 +18,8 @@ const sqlite = @import("sqlite.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const node_state = @import("cwal/node_state.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 
 /// `-Dpowerloss-scale=large` (#370 S1 step 5): the crash sweeps' fixtures
 /// grow to 8 members, and their commits write more than one page per
@@ -801,9 +803,9 @@ test "a read-only open of a Zova standby reads its stores and follows a bind, an
 
 /// The cross-process reader: it holds a transaction across the parent's
 /// apply of an unbind, then sees it at its next one.
-fn readerChild(main: [:0]const u8, go: c_int, done: c_int) !void {
+fn readerChild(main: [:0]const u8) !void {
     var byte: [1]u8 = undefined;
-    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    try test_child.parent.receive(&byte);
     var reader = try Database.openWithOptions(main, .{ .read_only = true });
     defer reader.deinit();
     if (try storeCount(&reader) != 2) return error.Before;
@@ -813,8 +815,8 @@ fn readerChild(main: [:0]const u8, go: c_int, done: c_int) !void {
     try reader.exec("begin");
     if (try queryInt(&reader, "select count(*) from main._zova_bound_stores") != 2) return error.Before;
     if (try memberFiles(&reader, main) != 2) return error.Before;
-    if (std.c.write(done, "1", 1) != 1) return error.Pipe;
-    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+    try test_child.parent.send("1");
+    try test_child.parent.receive(&byte);
     // The envelope is applied: inside its transaction the reader keeps
     // both members and their data.
     if (try queryInt(&reader, "select count(*) from main._zova_bound_stores") != 2) return error.During;
@@ -844,43 +846,15 @@ test "a reader in another process keeps its members across an applied unbind unt
     defer fixture.deinit();
     try fixture.source.unbind("two");
 
-    var to_child: [2]c_int = undefined;
-    var to_parent: [2]c_int = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_parent));
-    // No SQLite connection is open across the fork.
-    const pid = std.c.fork();
-    try testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = std.c.close(to_child[1]);
-        _ = std.c.close(to_parent[0]);
-        readerChild(fixture.main, to_child[0], to_parent[1]) catch |err| {
-            std.debug.print("reader child: {s}\n", .{@errorName(err)});
-            std.c._exit(1);
-        };
-        std.c._exit(0);
-    }
-    _ = std.c.close(to_child[0]);
-    _ = std.c.close(to_parent[1]);
-    defer _ = std.c.close(to_parent[0]);
-    var child_done = false;
-    defer if (!child_done) {
-        _ = std.c.close(to_child[1]);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
-
-    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    var child = try cwal_child.spawn(readerChild, .{fixture.main}, .{});
+    defer child.kill();
+    try child.send("g");
     var byte: [1]u8 = undefined;
-    try testing.expectEqual(@as(isize, 1), std.c.read(to_parent[0], &byte, 1));
+    try child.receive(&byte);
     // The child is inside its transaction: apply the unbind.
     try fixture.ship();
-    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
-    _ = std.c.close(to_child[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    child_done = true;
-    try testing.expectEqual(@as(c_int, 0), status);
+    try child.send("g");
+    try child.finish();
 
     // In this process too, a new reader has the new membership.
     var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });

@@ -405,6 +405,7 @@ pub const fault = struct {
         if (sys.getenv("CWAL_CRASH_TAG")) |tag| crash_tag = std.mem.span(tag);
         if (sys.getenv("CWAL_MUTATE")) |m| mutate = std.mem.span(m);
         debug = (envU64("CWAL_DEBUG") orelse 0) != 0;
+        PowerLossOutcomes.initChild();
         // Round r of a power-loss sweep (`PowerLossRounds`) adds r << 32,
         // so round 0 is the sweep's own seed.
         const seed = (envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32);
@@ -631,11 +632,12 @@ pub const PowerLossRounds = struct {
 pub const PowerLossOutcomes = struct {
     const options = @import("cwal_options");
     const none = std.math.maxInt(u64);
-    /// The outcome a forked child applies at its power loss, or null.
+    /// The outcome a child process applies at its power loss, or null.
     pub var outcome: ?u64 = null;
-    /// A page shared with every forked child: the unsynced writes of the
-    /// last power loss, `none` when there was none.
-    var shared: ?*volatile u64 = null;
+    /// The file a child leaves the count of unsynced writes of its power
+    /// loss in, while a sweep asks for it.
+    pub var report_path: ?[:0]const u8 = null;
+    var report_buf: [64]u8 = undefined;
     /// `-Dpowerloss-exhaustive`; a test of this type sets it.
     pub var max_writes: u64 = options.powerloss_exhaustive;
     pub const shard = options.powerloss_shard;
@@ -660,12 +662,12 @@ pub const PowerLossOutcomes = struct {
         if (!o.started) {
             o.started = true;
             outcome = null;
-            if (o.active) page().* = none;
+            if (o.active) startReport();
             return true;
         }
         if (!o.active) return false;
         if (o.count == 0) {
-            const n = page().*;
+            const n = takeReport();
             // No unsynced write: the sampled run was the only outcome.
             if (n == none or n == 0 or n > max_writes) return o.stop();
             o.count = @as(u64, 1) << @intCast(2 * n);
@@ -684,12 +686,30 @@ pub const PowerLossOutcomes = struct {
         return false;
     }
 
-    fn page() *volatile u64 {
-        if (shared) |p| return p;
-        const mapped = std.c.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
-        if (mapped == std.c.MAP_FAILED) @panic("power-loss outcomes: mmap");
-        shared = @ptrCast(@alignCast(mapped));
-        return shared.?;
+    fn startReport() void {
+        report_path = bufPrintZ(&report_buf, ".zig-cache/tmp/power-loss-{d}", .{sys.getpid()}) catch unreachable;
+        _ = sys.unlink(report_path.?.ptr);
+    }
+
+    /// The unsynced writes of the last power loss, `none` when there was
+    /// none.
+    fn takeReport() u64 {
+        const path = report_path orelse return none;
+        report_path = null;
+        const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, @as(c_uint, 0));
+        if (fd < 0) return none;
+        defer _ = sys.close(fd);
+        _ = sys.unlink(path.ptr);
+        var n: u64 = undefined;
+        if (sys.read(fd, &n, @sizeOf(u64)) != @sizeOf(u64)) return none;
+        return n;
+    }
+
+    /// In a child that shares no memory with the sweep.
+    fn initChild() void {
+        if (envU64("CWAL_OUTCOME")) |j| outcome = j;
+        if (sys.getenv("CWAL_OUTCOME_FILE")) |path| report_path = std.mem.span(path);
+        if (envU64("CWAL_ROUND")) |r| PowerLossRounds.round = r;
     }
 
     /// At a power loss: the mode of unsynced write `i`, and the count
@@ -716,7 +736,10 @@ pub const PowerLossOutcomes = struct {
     }
 
     fn report(n: u64) void {
-        if (shared) |p| p.* = n;
+        const path = report_path orelse return;
+        const fd = libc.open(path.ptr, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, @as(c_uint, 0o644));
+        if (fd < 0 or sys.write(fd, &n, @sizeOf(u64)) != @sizeOf(u64)) @panic("power-loss outcomes: report");
+        _ = sys.close(fd);
     }
 };
 

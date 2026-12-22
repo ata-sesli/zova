@@ -3,6 +3,8 @@
 //! suite until it is ported (phase 7).
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const cwal_child = @import("child.zig");
+const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
 
 var registered = false;
@@ -650,13 +652,11 @@ test "#561 mutation snap-clean-unsynced: a lost first page reuses marker numbers
 
 // #567: #561 as a power-loss sweep. Sessions 1 and 2 of
 // `openAfterLostPage0` close cleanly in this process; session 3, in a
-// forked child, opens, commits across both members and closes, with a
+// child process, opens, commits across both members and closes, with a
 // power loss at each CWAL event in turn. The power-loss model of
 // `-cwal-snap` (`snap_model`) chooses each of its OS pages from the
 // versions writeback may have stored, the oldest of them being session 1's
 // clean close when nothing synced the page since.
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 /// Seeds per crash point. A version is chosen per OS page, so the stale
 /// first page beside newer stamps is one choice among many: with the
@@ -664,6 +664,13 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 const snap_sweep_seeds = 2;
 
 const SnapSweep = struct { runs: usize = 0, finished: bool = false, reused: usize = 0, marker_reads: usize = 0 };
+
+fn snapSession(paths: []const []const u8) !void {
+    const conn = try cwal.Conn.open(paths, writer);
+    try crossCommit(conn, 4);
+    conn.close();
+    cwal.flushPending();
+}
 
 /// Session 3 with a power loss at event `at` of the child, seed `seed`.
 /// Returns false once the child finishes before event `at`.
@@ -686,29 +693,15 @@ fn snapPowerLossRun(at: u64, seed: u64, sweep: *SnapSweep) !bool {
     }
     var at_buf: [24]u8 = undefined;
     var seed_buf: [24]u8 = undefined;
-    var mutate_buf: [256]u8 = undefined;
-    const at_z = try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0);
-    const seed_z = try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{seed}, 0);
-    const mutate_z = try std.fmt.bufPrintSentinel(&mutate_buf, "{s}", .{cwal.fault.mutate}, 0);
-    const pid = std.c.fork();
-    if (pid < 0) return error.Unexpected;
-    if (pid == 0) {
-        _ = setenv("CWAL_CRASH_AT", at_z, 1);
-        _ = setenv("CWAL_POWERLOSS", "1", 1);
-        _ = setenv("CWAL_SEED", seed_z, 1);
-        _ = setenv("CWAL_MUTATE", mutate_z, 1);
-        cwal.reloadHooks();
-        const conn = cwal.Conn.open(paths.slice(), writer) catch std.c._exit(3);
-        crossCommit(conn, 4) catch std.c._exit(4);
-        conn.close();
-        cwal.flushPending();
-        std.c._exit(0);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    const killed = status & 0x7f != 0;
-    if (!killed and status != 0) {
-        std.debug.print("#567 sweep: child at {d} seed {d} exited with status {d}\n", .{ at, seed, status });
+    var child = try cwal_child.spawn(snapSession, .{paths.slice()}, .{ .env = &.{
+        .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&at_buf, "{d}", .{at}) },
+        .{ "CWAL_POWERLOSS", "1" },
+        .{ "CWAL_SEED", try std.fmt.bufPrint(&seed_buf, "{d}", .{seed}) },
+    } });
+    const result = try child.wait();
+    const killed = result == .killed;
+    if (!killed and result.exited != 0) {
+        std.debug.print("#567 sweep: child at {d} seed {d}: {any}\n", .{ at, seed, result });
         return error.TestUnexpectedResult;
     }
     sweep.runs += 1;
@@ -795,27 +788,25 @@ test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep mi
 
 // S1 step 7 (#370): every outcome of a small power loss.
 
+fn outcomePowerLoss(path: [:0]const u8) !void {
+    const b: [1024]u8 = @splat('b');
+    const c_bytes: [1024]u8 = @splat('c');
+    if (!cwal.raw_file.held(path, 0, &b) or !cwal.raw_file.held(path, 1024, &c_bytes)) return error.NotHeld;
+    cwal.fault.crash();
+}
+
 /// The two sectors of each of two 1 KiB writes after outcome `j` of a
 /// power loss that holds both: in a child, write 'b' over the first half
 /// of a file of 'a's and 'c' over the second, unsynced, and lose power.
-fn outcomeRun(path: [:0]const u8, mutation: [:0]const u8) ![4]u8 {
+fn outcomeRun(path: [:0]const u8, mutation: []const u8) ![4]u8 {
     const old: [2048]u8 = @splat('a');
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = &old });
-    const pid = std.c.fork();
-    if (pid < 0) return error.Unexpected;
-    if (pid == 0) {
-        _ = setenv("CWAL_POWERLOSS", "1", 1);
-        _ = setenv("CWAL_SEED", "5", 1);
-        _ = setenv("CWAL_MUTATE", mutation, 1);
-        cwal.reloadHooks();
-        const b: [1024]u8 = @splat('b');
-        const c_bytes: [1024]u8 = @splat('c');
-        if (!cwal.raw_file.held(path, 0, &b) or !cwal.raw_file.held(path, 1024, &c_bytes)) std.c._exit(3);
-        cwal.fault.crash();
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status & 0x7f == 0) return error.NotKilled;
+    var child = try cwal_child.spawn(outcomePowerLoss, .{path}, .{ .env = &.{
+        .{ "CWAL_POWERLOSS", "1" },
+        .{ "CWAL_SEED", "5" },
+        .{ "CWAL_MUTATE", mutation },
+    } });
+    if (try child.wait() != .killed) return error.NotKilled;
     var now: [2048]u8 = undefined;
     _ = try std.Io.Dir.cwd().readFile(std.testing.io, path, &now);
     var sectors: [4]u8 = undefined;
@@ -830,7 +821,7 @@ fn outcomeRun(path: [:0]const u8, mutation: [:0]const u8) ![4]u8 {
 /// Every outcome this build's shard runs of the power loss in
 /// `outcomeRun`: dropped and written writes are exact, a torn write is a
 /// prefix of sectors, and the shard runs its share of all 16.
-fn outcomeSweep(mutation: [:0]const u8) !void {
+fn outcomeSweep(mutation: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [256]u8 = undefined;
@@ -929,38 +920,26 @@ const undo_write_failed = 40;
 /// Seeds per crash point of the power-loss sweep.
 const undo_seeds = 2;
 
-var undo_ready_fd: c_int = -1;
-
-/// Runs `body` in a forked child with `env` set and the hooks reloaded.
-fn undoFork(env: []const [2][:0]const u8, comptime body: fn ([]const []const u8, Undo) u8, paths: []const []const u8, path: Undo) !c_int {
-    const pid = std.c.fork();
-    if (pid < 0) return error.Unexpected;
-    if (pid == 0) {
-        for (env) |e| _ = setenv(e[0], e[1], 1);
-        cwal.reloadHooks();
-        const code = body(paths, path);
-        cwal.flushPending();
-        std.c._exit(code);
-    }
-    return pid;
-}
-
-fn undoWait(pid: c_int) c_int {
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    return status;
-}
-
-fn undoKill(pid: c_int) void {
-    _ = std.c.kill(pid, std.c.SIG.KILL);
-    _ = undoWait(pid);
+/// Runs `body` in a child process, which exits with its result.
+fn undoSpawn(env: []const [2][]const u8, comptime body: fn ([]const []const u8, Undo) u8, paths: []const []const u8, path: Undo) !test_child.Child {
+    const run = struct {
+        fn run(body_paths: []const []const u8, body_path: Undo) void {
+            const code = body(body_paths, body_path);
+            cwal.flushPending();
+            test_child.exit(code);
+        }
+    }.run;
+    return cwal_child.spawn(run, .{ paths, path }, .{ .env = env });
 }
 
 /// Keeps the set open, as a reader, until killed.
 fn undoHolder(paths: []const []const u8, _: Undo) u8 {
     _ = cwal.Conn.open(paths, reader) catch return 2;
-    _ = std.c.write(undo_ready_fd, "r", 1);
-    while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+    test_child.parent.send("r") catch return 3;
+    // The parent sends nothing.
+    var byte: [1]u8 = undefined;
+    test_child.parent.receive(&byte) catch {};
+    return 0;
 }
 
 /// T, killed at its `CWAL_KILL` point: across both members for `fence`,
@@ -1022,8 +1001,8 @@ fn copyMember(source: []const u8, dest: []const u8) !void {
 }
 
 /// The set (main, s1, s2) before T is undone, with k 1 on main and m1.
-/// Returns the holder's pid for `fence` and `discard`.
-fn undoSetup(path: Undo, tmp: *std.testing.TmpDir, paths: *Paths) !?c_int {
+/// Returns the holder for `fence` and `discard`.
+fn undoSetup(path: Undo, tmp: *std.testing.TmpDir, paths: *Paths) !?test_child.Child {
     const names = [_][]const u8{ "main.db", "s1.db", "s2.db" };
     var members: [names.len][:0]const u8 = undefined;
     for (&members, names) |*m, name| m.* = try paths.add(&tmp.sub_path, name);
@@ -1051,20 +1030,15 @@ fn undoSetup(path: Undo, tmp: *std.testing.TmpDir, paths: *Paths) !?c_int {
         try crossCommit(conn, 1);
     }
     if (path == .rollback) return null;
-    var ready: [2]c_int = undefined;
-    if (std.c.pipe(&ready) != 0) return error.Unexpected;
-    defer for (ready) |fd| {
-        _ = std.c.close(fd);
-    };
-    undo_ready_fd = ready[1];
-    const holder = try undoFork(&.{}, undoHolder, paths.slice(), path);
-    errdefer undoKill(holder);
+    var holder = try undoSpawn(&.{}, undoHolder, paths.slice(), path);
+    errdefer holder.kill();
     var byte: [1]u8 = undefined;
-    if (std.c.read(ready[0], &byte, 1) != 1) return error.HolderFailed;
-    const point: [:0]const u8 = if (path == .fence) "write-m1" else "sync-m0";
-    const status = undoWait(try undoFork(&.{.{ "CWAL_KILL", point }}, undoDying, paths.slice(), path));
-    if (status & 0x7f == 0) {
-        std.debug.print("#370 undo {s}: T exited with status {d} instead of dying at {s}\n", .{ @tagName(path), status, point });
+    holder.receive(&byte) catch return error.HolderFailed;
+    const point: []const u8 = if (path == .fence) "write-m1" else "sync-m0";
+    var dying = try undoSpawn(&.{.{ "CWAL_KILL", point }}, undoDying, paths.slice(), path);
+    const result = try dying.wait();
+    if (result != .killed) {
+        std.debug.print("#370 undo {s}: T {any} instead of dying at {s}\n", .{ @tagName(path), result, point });
         return error.TestUnexpectedResult;
     }
     return holder;
@@ -1082,15 +1056,12 @@ fn undoRun(path: Undo, f: UndoFault, sweep: *UndoSweep) !bool {
     defer tmp.cleanup();
     var paths: Paths = .{};
     var holder = try undoSetup(path, &tmp, &paths);
-    defer if (holder) |pid| undoKill(pid);
+    defer if (holder) |*child| child.kill();
 
-    var env: [8][2][:0]const u8 = undefined;
+    var env: [8][2][]const u8 = undefined;
     var n: usize = 0;
     var at_buf: [24]u8 = undefined;
     var seed_buf: [24]u8 = undefined;
-    var mutate_buf: [256]u8 = undefined;
-    env[n] = .{ "CWAL_MUTATE", try std.fmt.bufPrintSentinel(&mutate_buf, "{s}", .{cwal.fault.mutate}, 0) };
-    n += 1;
     if (path == .rollback) {
         env[n] = .{ "CWAL_FAIL_TAG", "sync-wal" };
         env[n + 1] = .{ "CWAL_FAIL_AT", "2" };
@@ -1098,8 +1069,8 @@ fn undoRun(path: Undo, f: UndoFault, sweep: *UndoSweep) !bool {
     }
     switch (f) {
         .crash => |crash| {
-            env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{crash.at}, 0) };
-            env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buf, "{d}", .{crash.seed}, 0) };
+            env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&at_buf, "{d}", .{crash.at}) };
+            env[n + 1] = .{ "CWAL_SEED", try std.fmt.bufPrint(&seed_buf, "{d}", .{crash.seed}) };
             env[n + 2] = .{ "CWAL_POWERLOSS", if (crash.power_loss) "1" else "0" };
             n += 3;
         },
@@ -1109,16 +1080,17 @@ fn undoRun(path: Undo, f: UndoFault, sweep: *UndoSweep) !bool {
             n += 2;
         },
     }
-    const status = undoWait(try undoFork(env[0..n], undoWriter, paths.slice(), path));
-    if (holder) |pid| undoKill(pid);
+    var truncating = try undoSpawn(env[0..n], undoWriter, paths.slice(), path);
+    const result = try truncating.wait();
+    if (holder) |*child| child.kill();
     holder = null;
-    const killed = status & 0x7f != 0;
-    const code: u8 = if (killed) 0 else @intCast((status >> 8) & 0xff);
+    const killed = result == .killed;
+    const code: u8 = if (killed) 0 else result.exited;
     const failed = code & 1 != 0;
     const step = code & ~@as(u8, 1);
     const allowed = step == 0 or (f == .fail and failed and (step == undo_open_failed or step == undo_write_failed));
     if (!killed and !allowed) {
-        std.debug.print("#370 undo {s}: the truncating process exited with status {d} ({any})\n", .{ @tagName(path), status, f });
+        std.debug.print("#370 undo {s}: the truncating process: {any} ({any})\n", .{ @tagName(path), result, f });
         return error.TestUnexpectedResult;
     }
     sweep.runs += 1;
