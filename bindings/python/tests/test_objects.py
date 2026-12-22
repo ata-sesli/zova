@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import sqlite3
 
@@ -254,7 +255,9 @@ def test_lz4_object_compression_is_opt_in_and_keeps_ids_and_bytes(tmp_path):
     def encoded_chunks(db):
         # The chunk table is private; this test inspects it with plain SQLite.
         db.close()
-        with sqlite3.connect(path) as raw:
+        # `with sqlite3.connect(...)` alone leaves the connection open, and the
+        # next first open of the set then fails with Busy on Windows.
+        with contextlib.closing(sqlite3.connect(path)) as raw:
             return raw.execute("select count(*) from _zova_chunks where encoding = 1").fetchone()[0]
 
     db = zova.Database.create(str(path))

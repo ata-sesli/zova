@@ -385,7 +385,8 @@ with the calls below.
   member's `-shm` file. While any other SQLite connection, in this process
   or another (an `sqlite3` shell, another program), has a member file open,
   that open waits up to its busy timeout and then fails with a busy error.
-  Close such connections, then open again.
+  Close such connections, then open again. In Python, close a `sqlite3`
+  connection with `close()`: its `with` block only ends the transaction.
 - **Do not open a member file with another SQLite library in the same
   process,** such as Python's `sqlite3` or a second copy of SQLite linked into
   the application. POSIX file locks belong to the process, so closing that
