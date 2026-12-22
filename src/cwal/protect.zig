@@ -27,7 +27,8 @@ const c = @import("sqlite_c");
 const cwal = @import("cwal.zig");
 const os = cwal.os;
 
-pub const Error = error{ Io, ProtocolViolation };
+/// `Busy`: another handle refuses a rename or a delete (Windows only).
+pub const Error = error{ Io, ProtocolViolation, Busy };
 
 /// The name suffix of a protected file's WAL, in place of `-wal`.
 pub const hidden_wal_suffix = "-zwal";
@@ -210,7 +211,7 @@ pub fn protect(path: []const u8, open: ?cwal.OpenWal) Error!void {
     if (state.wal_size != null) {
         try syncWals(state, wal, hidden);
         if (state.protected and state.hidden_size != null) {
-            unlink(wal) catch return error.Io;
+            unlink(wal) catch |err| return cwal.ioOrBusy(err);
         } else try renameWal(wal, hidden, open, true);
         try syncParent(path);
     }
@@ -247,7 +248,7 @@ pub fn unprotect(path: []const u8, open: ?cwal.OpenWal) Error!void {
     if (state.hidden_size != null) {
         if (state.protected or state.wal_size == null) {
             try renameWal(hidden, wal, open, false);
-        } else unlink(hidden) catch return error.Io;
+        } else unlink(hidden) catch |err| return cwal.ioOrBusy(err);
         try syncParent(path);
     }
 }
@@ -260,7 +261,7 @@ fn renameWal(from: [:0]const u8, to: [:0]const u8, open: ?cwal.OpenWal, protecte
     cwal.test_delay.hit("protect-wal-closed");
     const renamed = rename(from, to);
     if (open) |w| try w.reopen(if (renamed) |_| protected else |_| !protected);
-    renamed catch return error.Io;
+    renamed catch |err| return cwal.ioOrBusy(err);
 }
 
 /// Sync each WAL of `state` before its rename or unlink: a TRUNCATE
@@ -366,26 +367,26 @@ pub fn removeStateDir(main_path: []const u8, dir_suffix: []const u8, file_name: 
     const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}{s}", .{ main_path, dir_suffix }, 0) catch return error.Io;
     var file_buf: [max_path]u8 = undefined;
     const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}", .{ dir, file_name }, 0) catch return error.Io;
-    unlink(file) catch |err| if (err != error.NotFound) return error.Io;
+    unlink(file) catch |err| if (err != error.NotFound) return cwal.ioOrBusy(err);
     // The state file of a creation a crash interrupted (repl_state.zig
     // `File.create`).
     const new_file = std.fmt.bufPrintSentinel(&file_buf, "{s}/{s}.new", .{ dir, file_name }, 0) catch return error.Io;
-    unlink(new_file) catch |err| if (err != error.NotFound) return error.Io;
+    unlink(new_file) catch |err| if (err != error.NotFound) return cwal.ioOrBusy(err);
     // The source history's archives (repl_source.zig): `archive-<slot>`,
     // and `archive-<slot>.new` while one is being created.
     for (0..archive_slots) |slot| {
         inline for (.{ "", ".new" }) |suffix| {
             const archive = std.fmt.bufPrintSentinel(&file_buf, "{s}/archive-{d}" ++ suffix, .{ dir, slot }, 0) catch return error.Io;
-            unlink(archive) catch |err| if (err != error.NotFound) return error.Io;
+            unlink(archive) catch |err| if (err != error.NotFound) return cwal.ioOrBusy(err);
         }
     }
     try removeSegments(dir);
     const lease = std.fmt.bufPrintSentinel(&file_buf, "{s}/" ++ producer_lease_name, .{dir}, 0) catch return error.Io;
-    unlink(lease) catch |err| if (err != error.NotFound) return error.Io;
+    unlink(lease) catch |err| if (err != error.NotFound) return cwal.ioOrBusy(err);
     rmdir(dir) catch |err| return switch (err) {
         error.NotFound => {},
         error.NotEmpty, error.Exists => error.ProtocolViolation,
-        else => error.Io,
+        else => cwal.ioOrBusy(err),
     };
     try syncParent(main_path);
 }
@@ -406,7 +407,7 @@ pub fn removeSegments(dir: [:0]const u8) Error!void {
         if (name.len != segment_prefix.len + segment_digits or !std.mem.startsWith(u8, name, segment_prefix)) continue;
         _ = std.fmt.parseUnsigned(u64, name[segment_prefix.len..], 10) catch continue;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch return error.Io;
-        unlink(path) catch |err| if (err != error.NotFound) return error.Io;
+        unlink(path) catch |err| if (err != error.NotFound) return cwal.ioOrBusy(err);
     }
 }
 

@@ -1167,13 +1167,14 @@ pub fn build(b: *std.Build) void {
         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
     } else {
-        // The OS layer the port rests on (#304).
+        // The commit protocol's tests, with hooks only: the library does not
+        // offer CWAL here yet (#304).
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", true);
         powerloss.add(cwal_options);
         const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
         module.addOptions("cwal_options", cwal_options);
-        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-os", .root_module = module })).step);
+        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-hooks", .root_module = module })).step);
     }
     test_step.dependOn(cwal_test_step);
 

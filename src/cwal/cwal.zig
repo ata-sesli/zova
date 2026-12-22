@@ -2585,7 +2585,18 @@ fn ioDeviceCharacteristics(file: [*c]c.sqlite3_file) callconv(.c) c_int {
 
 fn ioShmMap(file: [*c]c.sqlite3_file, page: c_int, size: c_int, extend: c_int, out: [*c]?*volatile anyopaque) callconv(.c) c_int {
     const f = asFile(file);
-    const rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+    var rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+    // The first opener truncates the file, which Windows refuses while a
+    // process that is ending still has a view of it (3.7 of
+    // notes/cwal-windows.md). SQLite reports an I/O error for that, not
+    // busy, and keeps its handles, so the same call can be made again.
+    if (os.remnant_ms != 0 and rc == c.SQLITE_IOERR_TRUNCATE) {
+        const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
+        while (rc == c.SQLITE_IOERR_TRUNCATE and monotonicNs() < deadline) {
+            os.sleepUs(1000);
+            rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+        }
+    }
     if (rc == c.SQLITE_OK and page == 0 and out.* != null) f.shm0 = @volatileCast(out.*);
     return rc;
 }
@@ -3704,6 +3715,12 @@ pub const Role = enum { writer, reader };
 /// since the prepare (its base, #405, or its store identity, #407), or an
 /// abort its lowest write member (its store identity).
 pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged };
+
+/// The error of a rename or a delete that failed: `Busy` if another handle
+/// refuses it, which only Windows does.
+pub fn ioOrBusy(err: os.Error) error{ Io, Busy } {
+    return if (err == error.Busy) error.Busy else error.Io;
+}
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
@@ -5942,7 +5959,20 @@ pub const Conn = struct {
         }
     }
 
+    /// `acquireMemberOnce`, repeated for `os.remnant_ms` while another set owns
+    /// the member: that set's last process may be a dead one.
     fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+        const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
+        while (true) {
+            return acquireMemberOnce(path, id) catch |err| {
+                if (err != error.MemberOwned or monotonicNs() >= deadline) return err;
+                os.sleepUs(1000);
+                continue;
+            };
+        }
+    }
+
+    fn acquireMemberOnce(path: []const u8, id: []const u8) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
         defer os.close(gate);
@@ -9965,7 +9995,7 @@ pub const Conn = struct {
         }
         test_delay.hit("prep-before-rename");
         named.* = true;
-        (if (hooks) raw_file.Cell("prep").rename(tmp, final) else os.rename(tmp, final)) catch return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(tmp, final) else os.rename(tmp, final)) catch |err| return ioOrBusy(err);
         test_delay.hit("prep-renamed");
         try protect.syncParent(final);
         fault.event("prep-sidecar-durable");
@@ -9992,7 +10022,7 @@ pub const Conn = struct {
     fn unlinkSidecar(conn: *Conn, xid: *const Xid, path: [:0]const u8, comptime unlinked: []const u8) Error!void {
         var buf: [1100]u8 = undefined;
         const tmp = try sidecarPath(&buf, conn.paths[0], xid, true);
-        (if (hooks) raw_file.Cell("prep").rename(path, tmp) else os.rename(path, tmp)) catch |err| if (err != error.NotFound) return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(path, tmp) else os.rename(path, tmp)) catch |err| if (err != error.NotFound) return ioOrBusy(err);
         test_delay.hit(unlinked);
         // Also when the name was gone: whoever took it may have died before
         // its sync.
@@ -10698,7 +10728,7 @@ pub const Conn = struct {
         if (conn.repl == null or fault.mutated("retire-unlinks")) return conn.unlinkSidecar(xid, path, "resolve-unlinked");
         var rbuf: [1100]u8 = undefined;
         const retired = try retiredSidecarPath(&rbuf, conn.paths[0], xid);
-        (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return error.Io;
+        (if (hooks) raw_file.Cell("prep").rename(path, retired) else os.rename(path, retired)) catch |err| if (err != error.NotFound) return ioOrBusy(err);
         test_delay.hit("resolve-unlinked");
         try protect.syncParent(path);
     }

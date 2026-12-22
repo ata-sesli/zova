@@ -2442,6 +2442,7 @@ fn unprotectRefusedDetail(path: []const u8) void {
 fn mapProtectError(err: anyerror) Error {
     return switch (err) {
         error.ProtocolViolation => error.CommitSetNeedsRepair,
+        error.Busy => error.Busy,
         else => error.CantOpen,
     };
 }

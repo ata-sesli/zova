@@ -55,6 +55,15 @@ const k32 = struct {
     extern "kernel32" fn ReleaseSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
 };
 
+const ntdll = struct {
+    extern "ntdll" fn RtlGetLastNtStatus() callconv(.winapi) u32;
+};
+
+/// What a process held (locks, mapped views) can outlive it, by about a
+/// millisecond where it was measured; nothing documents a limit. This is how
+/// long a caller repeats what such a remnant refused (4.4, 3.7).
+pub const remnant_ms: u64 = 1000;
+
 const Overlapped = extern struct {
     internal: usize = 0,
     internal_high: usize = 0,
@@ -122,6 +131,8 @@ fn handle(fd: c_int) w.HANDLE {
 }
 
 fn failed() Error {
+    // Both read the thread's last failure, and neither changes it.
+    const status = ntdll.RtlGetLastNtStatus();
     return switch (@backingInt(w.GetLastError())) {
         2, 3 => error.NotFound, // FILE_NOT_FOUND, PATH_NOT_FOUND
         80, 183 => error.Exists, // FILE_EXISTS, ALREADY_EXISTS
@@ -129,6 +140,10 @@ fn failed() Error {
         // DELETE_PENDING, USER_MAPPED_FILE.
         32, 33, 303, 1224 => error.Busy,
         145 => error.NotEmpty, // DIR_NOT_EMPTY
+        // ACCESS_DENIED is also what a file that someone is deleting gives
+        // (STATUS_DELETE_PENDING), and a delete of a file that is mapped
+        // (STATUS_CANNOT_DELETE).
+        5 => if (status == 0xC0000056 or status == 0xC0000121) error.Busy else error.Io,
         else => error.Io,
     };
 }
@@ -334,14 +349,41 @@ pub fn exists(path: [*:0]const u8) bool {
 }
 
 /// Open what `path` itself names, a link too, to rename or delete it.
-fn openEntry(path: [*:0]const u8, flags: u32) Error!c_int {
-    return openWith(path, delete_access | synchronize, 3, flag_open_reparse_point | flags);
+fn openEntry(path: [*:0]const u8, access_mask: u32, flags: u32) Error!c_int {
+    return openWith(path, delete_access | synchronize | access_mask, 3, flag_open_reparse_point | flags);
+}
+
+/// How long a rename or a delete is repeated while another handle refuses
+/// it. A program that scans or copies files opens them for a moment, and a
+/// process that was just killed can still have some open. The busy timeout
+/// does not apply: a caller without one must not fail for such a moment.
+const entry_retry_ms = 1000;
+
+/// `change(args)`, repeated while it is `Busy`, at most `entry_retry_ms`.
+fn whileBusy(comptime change: anytype, args: anytype) Error!void {
+    const deadline = monotonicNs() + entry_retry_ms * std.time.ns_per_ms;
+    while (true) {
+        return @call(.auto, change, args) catch |err| {
+            if (err != error.Busy or monotonicNs() >= deadline) return err;
+            sleepUs(1000);
+            continue;
+        };
+    }
 }
 
 /// Rename with POSIX semantics (Windows 10 1607): handles that have the
 /// replaced file open keep it. `Busy` if one of them was opened without
-/// FILE_SHARE_DELETE, as SQLite does, or if `from` is open that way.
+/// FILE_SHARE_DELETE, as SQLite does, or if `from` is open that way, and
+/// stays so for a second.
+///
+/// The renamed file is flushed: Windows stores a file's metadata, its name
+/// too, when the file is flushed, and documents nothing about a flushed
+/// directory (5.3 of notes/cwal-windows.md).
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
+    return whileBusy(renameOnce, .{ from, to });
+}
+
+fn renameOnce(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     var target: WidePath = undefined;
     const name = try target.setFull(to);
     // FILE_RENAME_INFO with the name after it.
@@ -357,17 +399,24 @@ pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     info.name_bytes = @intCast(name.len * 2);
     @memcpy(info.name[0..name.len], name);
     info.name[name.len] = 0;
-    const fd = try openEntry(from, flag_backup_semantics);
+    const fd = try openEntry(from, generic_write, flag_backup_semantics);
     defer close(fd);
     const len = @offsetOf(Info, "name") + (name.len + 1) * 2;
-    return check(k32.SetFileInformationByHandle(handle(fd), file_rename_info_ex, &info, @intCast(@max(len, 24))));
+    try check(k32.SetFileInformationByHandle(handle(fd), file_rename_info_ex, &info, @intCast(@max(len, 24))));
+    // Not `Busy`: the file has its new name.
+    if (k32.FlushFileBuffers(handle(fd)) == 0) return error.Io;
 }
 
 /// Delete a file with POSIX semantics: its name is gone on return, and
 /// handles that have it open keep it. `Busy` if one of them was opened
-/// without FILE_SHARE_DELETE, or while a view of the file is mapped.
+/// without FILE_SHARE_DELETE, or while a view of the file is mapped, and
+/// stays so for a second.
 pub fn unlink(path: [*:0]const u8) Error!void {
-    const fd = try openEntry(path, 0);
+    return whileBusy(unlinkOnce, .{path});
+}
+
+fn unlinkOnce(path: [*:0]const u8) Error!void {
+    const fd = try openEntry(path, 0, 0);
     defer close(fd);
     const flags: u32 = 0x1 | 0x2; // DELETE, POSIX_SEMANTICS
     return check(k32.SetFileInformationByHandle(handle(fd), file_disposition_info_ex, &flags, @sizeOf(u32)));
@@ -386,6 +435,10 @@ pub fn mkdir(path: [*:0]const u8) Error!void {
 }
 
 pub fn rmdir(path: [*:0]const u8) Error!void {
+    return whileBusy(rmdirOnce, .{path});
+}
+
+fn rmdirOnce(path: [*:0]const u8) Error!void {
     var wide: WidePath = undefined;
     return check(k32.RemoveDirectoryW(try wide.set(path)));
 }

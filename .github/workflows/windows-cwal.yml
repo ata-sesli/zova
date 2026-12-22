@@ -9,7 +9,8 @@ on:
       - src/cwal/**
       - src/test_child.zig
       - src/test_child_runner.zig
-      - src/test_cwal_os_root.zig
+      - src/test_cwal_root.zig
+      - build.zig
       - .github/workflows/windows-cwal.yml
   workflow_dispatch:
 

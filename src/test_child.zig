@@ -144,21 +144,6 @@ pub const Child = struct {
         return false;
     }
 
-    /// Whether the child has stopped itself with SIGSTOP (POSIX only).
-    pub fn stopped(child: *Child) bool {
-        const id = child.process.id orelse return false;
-        var status: c_int = undefined;
-        if (child.ended != null or std.c.waitpid(id, &status, std.c.W.UNTRACED | std.c.W.NOHANG) != id) return false;
-        if (std.c.W.IFSTOPPED(@bitCast(status))) return true;
-        child.ended = .of(status);
-        return false;
-    }
-
-    /// Let a stopped child go on.
-    pub fn proceed(child: *Child) void {
-        _ = std.c.kill(child.process.id orelse return, .CONT);
-    }
-
     pub fn wait(child: *Child) !Result {
         if (child.ended) |result| {
             child.forget();

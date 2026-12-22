@@ -15,6 +15,10 @@ const FileStamp = cwal.FileStamp;
 /// The failures that callers tell apart; `Io` is every other one.
 pub const Error = error{ NotFound, Exists, Busy, NotEmpty, Io };
 
+/// How long what a dead process held can refuse a caller: not at all, a
+/// process that has ended holds nothing.
+pub const remnant_ms: u64 = 0;
+
 pub const PathBuf = [std.Io.Dir.max_path_bytes]u8;
 
 fn failed() Error {

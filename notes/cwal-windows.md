@@ -212,6 +212,12 @@ stored change.
 | `.zprep` → `.zprep-retired` (`dropSidecar`) | **a cut in another process may be reading the source** | a reader opens it, reads it whole and closes it, so a busy retry is enough. If the timeout still ends, the call returns `Busy`. The outcome is already durable, so the hold is released by the next resolve or by `sweepResolved` at a writer's open, as after a crash there |
 | standby prepare files, tmp → final (`writePrepareFile`) | none | plain rename |
 
+"Busy retry" means: `os_windows.rename` and `unlink` repeat a call that
+another handle refuses for at most one second, and then return `Busy`, which
+the engine passes on instead of `Io`. The time does not depend on the busy
+timeout, since a connection without one must not fail because a scanner had
+the file open for a moment.
+
 ### 3.6 Every delete
 
 | Operation | Who may have the file open | On Windows |
@@ -237,7 +243,7 @@ runs on Windows (`CreateHardLinkW`) and does not change.
 | --- | --- |
 | WAL: TRUNCATE checkpoint, `rollBackMember`, `discardUnpublished` | the WAL is never mapped. No difference |
 | Database file | never mapped: the shim offers no `xFetch`. No difference |
-| `-shm`: `resetShm`, and SQLite's own truncate by the first opener (`winLockSharedMemory`) | fails if any view is still mapped. A process that is being torn down can still have one, and SQLite then returns an I/O error, not busy. The shim retries that open within the busy timeout [V] |
+| `-shm`: `resetShm`, and SQLite's own truncate by the first opener (`winLockSharedMemory`) | fails if any view is still mapped. A process that is being torn down can still have one, and SQLite then returns an I/O error, not busy. The shim repeats that open for at most one second: SQLite keeps its handles after the failure, so the same `xShmMap` call can be made again |
 | `-cwal-own` | content written under its own lock; never mapped |
 | `-cwal-snap` | only grown, under the gate, before it is mapped. Fill with zeros by writing |
 
@@ -364,8 +370,8 @@ dying process can leave that state on POSIX by itself (it closes its
 descriptors one after another) is not known. The fix is platform-neutral.
 
 `-cwal-own` can also outlive its process: a set opened under another main
-path then gets `MemberOwned`. The open repeats that check within the busy
-timeout.
+path then gets `MemberOwned`. On Windows that check is repeated for at most
+one second.
 
 ### 4.5 Mandatory locks
 
@@ -500,17 +506,19 @@ So #304's reason ("NTFS metadata journaling") supports atomicity, not
 durability. An acknowledged step whose rename is lost in a power cut would
 be reported as done and then be undone.
 
-**Proposal:** one OS-layer call, `replaceDurably(new, final)`:
+**Rule.** `os_windows.rename` does steps 2 and 3 in one call, on the handle
+it renames through, so every rename of the engine follows it and callers stay
+the same on every platform:
 
 1. write and `FlushFileBuffers` on `new`, close it;
 2. rename (POSIX semantics where the target can be open);
-3. open `final`, `FlushFileBuffers`, close.
+3. `FlushFileBuffers` on the renamed file, close.
 
 Step 3 follows the documented rule that metadata is stored by flushing *the
 file*. That this covers the file's new directory entry is [V]: a power cut
 cannot be tested on hosted CI, so the proof belongs to #305's NTFS
-power-loss work. `syncDir` additionally tries `FlushFileBuffers` on a
-directory handle if the CI probe shows that call succeeds. For WAL and
+power-loss work. `syncDir` additionally calls `FlushFileBuffers` on a
+directory handle, which the CI probe showed to succeed. For WAL and
 database files SQLite's `winSync` does the flush; it never syncs a directory
 on Windows, and plain WAL on Windows already relies on that.
 
@@ -638,8 +646,8 @@ So #304 moves **117** tests.
 - The crash suites (#305) keep `fork`, and so do three helpers that only they
   call: `checkExportKill`, `checkOpenSetRecovery` and `checkOpenSetPowerLoss`.
 - Still POSIX only after the move, for PRs 5 and 6: the tests that stop a
-  child with SIGSTOP, and the Unix sockets of
-  `replicated_prepare_process_tests.zig`.
+  child with SIGSTOP (it now stops itself in a read of its stdin), and the
+  Unix sockets of `replicated_prepare_process_tests.zig`.
 
 ## 9. Effort
 
