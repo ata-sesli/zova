@@ -287,7 +287,11 @@ fn migrate_selects_the_destination_commit_protocol() {
     let fixture = fixture_path("format-9.zova");
     let source = temp_path("migrate-protocol-source");
     std::fs::copy(&fixture, &source).unwrap();
-    let cwal_supported = cfg!(any(target_os = "linux", target_os = "macos"));
+    let cwal_supported = cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ));
 
     for (protocol, expected) in [
         (
