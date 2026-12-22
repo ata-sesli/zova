@@ -24,7 +24,7 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
     with zova.Database.create(path) as db:
         db.set_busy_timeout(5000)
         db.exec("create table t(x)")
-        # A build without CWAL (Windows) creates a plain WAL set and
+        # A build without CWAL creates a plain WAL set and
         # refuses to switch it.
         try:
             db.set_commit_protocol("cwal")

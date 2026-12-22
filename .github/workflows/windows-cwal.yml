@@ -44,9 +44,7 @@ jobs:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
       - run: zig build test-cwal --summary all --test-timeout 5m
-      # Zova's own allowlist still refuses CWAL on Windows; this build option
-      # does not (build.zig).
-      - run: zig build test-core -Dwindows-cwal --summary all --test-timeout 5m
+      - run: zig build test-core --summary all --test-timeout 5m
         if: ${{ !cancelled() }}
-      - run: zig build test-replication -Dcrash-suites=false -Dwindows-cwal --summary all --test-timeout 5m
+      - run: zig build test-replication -Dcrash-suites=false --summary all --test-timeout 5m
         if: ${{ !cancelled() }}

@@ -103,8 +103,8 @@ jobs:
       - run: zig build test -Dcrash-suites=false -Doptimize=ReleaseSafe --summary all
         if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      # CWAL is qualified only on Linux and macOS (x86_64, aarch64); a build
-      # for any other target except Windows must fail to compile.
+      # CWAL is qualified only on Linux and macOS (x86_64, aarch64) and on
+      # Windows x86_64; a build for any other target must fail to compile.
       - name: Reject a target outside the CWAL allowlist
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -115,8 +115,7 @@ jobs:
           grep -F "CWAL is not qualified on x86_64-freebsd" "$RUNNER_TEMP/freebsd.log"
 
   # The process-kill suites that the zig job leaves out of its test passes, on
-  # the same systems except Windows: they need CWAL, which a Windows build does
-  # not have, so build.zig does not define their steps there. Three jobs per
+  # the same systems except Windows, which waits for #305. Three jobs per
   # system: the replication suite alone takes about 90 minutes of a Debug
   # step on an ARM64 runner, against a 60-minute limit, so each job runs a
   # third of it (build.zig's `replication_crash_pinned`). The second job
@@ -289,8 +288,8 @@ jobs:
       matrix:
         os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
     env:
-      # CWAL tests must not skip where CWAL is built (not Windows until #304).
-      ZOVA_REQUIRE_CWAL: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
+      # CWAL tests must not skip: every native build has CWAL.
+      ZOVA_REQUIRE_CWAL: "1"
     defaults:
       run:
         shell: bash
@@ -341,8 +340,8 @@ jobs:
           - os: ubuntu-latest
             python-version: "3.13"
     env:
-      # CWAL tests must not skip where CWAL is built (not Windows until #304).
-      ZOVA_REQUIRE_CWAL: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
+      # CWAL tests must not skip: every native build has CWAL.
+      ZOVA_REQUIRE_CWAL: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -381,8 +380,8 @@ jobs:
           - node-version: "22"
             target: linux-x86_64
     env:
-      # CWAL tests must not skip where CWAL is built (not Windows until #304).
-      ZOVA_REQUIRE_CWAL: ${{ matrix.target != 'windows-x86_64' && '1' || '0' }}
+      # CWAL tests must not skip: every native build has CWAL.
+      ZOVA_REQUIRE_CWAL: "1"
     steps:
       - uses: actions/checkout@v4
       # The tests' temporary databases on the runner's work drive: on the

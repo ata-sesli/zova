@@ -23,8 +23,7 @@ type CreateOptions struct {
 	// PageSize is the SQLite page size in bytes. Zero keeps the default.
 	PageSize uint32
 	// CommitProtocol of the new database; zero means CommitProtocolCWAL, a
-	// one-member CWAL set. A native library without CWAL (Windows) creates
-	// plain WAL either way.
+	// one-member CWAL set.
 	CommitProtocol CommitProtocol
 }
 

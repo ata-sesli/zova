@@ -2106,7 +2106,6 @@ test "cli inspects a CWAL set as a reader beside its writer" {
 }
 
 test "cli status commands of a CWAL set need no free writer slot" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -2457,8 +2456,6 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
 }
 
 test "cli reports the prepared transactions of a file-level copy, which refuses read-write opens and changes no file (#407)" {
-    // CWAL (and `cp -a`) are POSIX-only; on Windows the CWAL handle is opaque.
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var orig_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -2488,7 +2485,12 @@ test "cli reports the prepared transactions of a file-level copy, which refuses 
         try conn.exec("insert into main.t values (2)");
         try conn.prepare(xid);
     }
-    var copied = try runProcessForTest(&.{ "cp", "-a", orig_dir, copy_dir }, null, null);
+    // xcopy takes a `/` for the start of an option.
+    if (builtin.os.tag == .windows) for ([_][]u8{ orig_dir, copy_dir }) |dir| std.mem.replaceScalar(u8, dir, '/', '\\');
+    var copied = try runProcessForTest(if (builtin.os.tag == .windows)
+        &.{ "xcopy", "/E", "/I", "/K", orig_dir, copy_dir }
+    else
+        &.{ "cp", "-a", orig_dir, copy_dir }, null, null);
     defer copied.deinit();
     try std.testing.expectEqual(@as(u8, 0), copied.code);
 
@@ -3750,7 +3752,6 @@ test "cli read-only commands run beside a write transaction and show the last co
 }
 
 test "cli read-write commands run beside an idle writer and report Busy only when blocked (#299)" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_]zova.Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| {
@@ -3839,7 +3840,6 @@ test "cli read-write commands run beside an idle writer and report Busy only whe
 }
 
 test "cli read-write command reports Busy when every writer slot of a CWAL set is taken (#299)" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -3901,7 +3901,6 @@ fn prepareInsert(db: *zova.Database, xid: zova.PreparedXid) !void {
 }
 
 test "cli replication set, status, produce and remint (#366)" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3951,7 +3950,7 @@ test "cli replication set, status, produce and remint (#366)" {
                 try db.exec("insert into t values (2)");
                 cut = (try db.historyPosition()).k > 0;
             }
-            if (!cut) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+            if (!cut) try std.Io.sleep(defaultIo(), .fromMilliseconds(10), .awake);
         }
         // A prepared transaction is open in the history from its cut on.
         const xid: zova.PreparedXid = @splat(0x61);
@@ -3963,12 +3962,12 @@ test "cli replication set, status, produce and remint (#366)" {
             };
             attempt = 0;
             while (prepare_err == null and open != 1 and attempt < 500) : (attempt += 1) {
-                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+                try std.Io.sleep(defaultIo(), .fromMilliseconds(10), .awake);
                 open = (try db.replicationStatus(std.testing.allocator)).open_prepared_records;
             }
         }
         // The first cut means `run` started, after the handler was installed.
-        try std.posix.raise(.INT);
+        try StopSignal.raise();
         thread.join();
         try std.testing.expect(cut);
         if (prepare_err) |err| return err;

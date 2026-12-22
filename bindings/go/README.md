@@ -188,8 +188,8 @@ and translates them into cgo flags:
 ZOVA_INCLUDE_DIR=/path/to/include ZOVA_LIB_DIR=/path/to/lib sh test.sh
 ```
 
-The CWAL tests skip, or return early, on a library without CWAL (Windows).
-CI sets `ZOVA_REQUIRE_CWAL=1` on Linux and macOS so that they fail instead.
+The CWAL tests skip, or return early, on a library without CWAL. CI sets
+`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
 
 You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
@@ -419,8 +419,7 @@ if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
 
 A new file database is a one-member CWAL set;
 `CreateWithOptions(path, zova.CreateOptions{CommitProtocol: zova.CommitProtocolPlainWAL})`
-creates a plain WAL database instead. Libraries without CWAL (Windows) create
-plain WAL either way. Opening a database from Zova 1.x fails with
+creates a plain WAL database instead. Opening a database from Zova 1.x fails with
 `StatusMigrationRequired` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
 its files unchanged.
 
@@ -430,9 +429,7 @@ its files unchanged.
 and the set to the cross-file commit protocol (CWAL), so a transaction that
 writes several members commits atomically across them, and
 `CommitProtocolPlainWAL` switches back and leaves every member in WAL mode.
-Switching reopens the handle, and only libraries for Linux and macOS
-support it; others (Windows) fail with
-`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
+Switching reopens the handle. The handle must be on a file and the only one
 on the set, outside a
 transaction, with no open child handles or registered SQL functions; register
 SQL functions after switching. A CWAL set allows up to 64 read-write handles and

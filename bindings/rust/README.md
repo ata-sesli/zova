@@ -116,8 +116,8 @@ Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
 selects an explicit Zig source tree and requires Zig 0.17.0. `ZOVA_INCLUDE_DIR`
 overrides header metadata. See [zova-sys build requirements](zova-sys/README.md#native-build).
 
-The CWAL tests return early, and pass, on a library without CWAL (Windows).
-CI sets `ZOVA_REQUIRE_CWAL=1` on Linux and macOS so that they fail instead.
+The CWAL tests return early, and pass, on a library without CWAL. CI sets
+`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
 
 Maintainers generate all four source packages with
 `python3 scripts/generate-rust-platforms.py`. Each package records target and
@@ -440,8 +440,7 @@ let info = db.bound_store(StoreRole::Object)?.expect("bound");
 
 A new file database is a one-member CWAL set; `create_with_options` with
 `CreateOptions { commit_protocol: CommitProtocol::PlainWal, ..CreateOptions::default() }`
-creates a plain WAL database instead. Libraries without CWAL (Windows) create
-plain WAL either way. Opening a database from Zova 1.x fails with
+creates a plain WAL database instead. Opening a database from Zova 1.x fails with
 `ZOVA_MIGRATION_REQUIRED` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
 its files unchanged.
 
@@ -451,9 +450,7 @@ or `CommitProtocol::PlainWal`.
 and the set to the cross-file commit protocol (CWAL), so a transaction that
 writes several members commits atomically across them, and
 `CommitProtocol::PlainWal` switches back and leaves every member in WAL mode.
-`SharedDatabase` has the same calls. Switching reopens the handle, and only
-libraries for Linux and macOS support it; others (Windows) fail with
-`ZOVA_UNSUPPORTED_ZOVA_VERSION`. The handle must be on a file and the only one
+`SharedDatabase` has the same calls. Switching reopens the handle. The handle must be on a file and the only one
 on the set, outside a transaction, with no open
 child handles or registered SQL functions; register SQL functions after
 switching. A CWAL set allows up to 64 read-write handles and any number of read-only

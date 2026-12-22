@@ -43,7 +43,7 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
   try {
     db.setBusyTimeout(5000);
     db.exec("create table t(x)");
-    // A build without CWAL (Windows) creates a plain WAL set and refuses to
+    // A build without CWAL creates a plain WAL set and refuses to
     // switch it.
     try {
       db.setCommitProtocol("cwal");
@@ -156,7 +156,7 @@ test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", a
   const db = Database.create(path);
   try {
     db.exec("create table t(x)");
-    // A build without CWAL (Windows) creates a plain WAL set and refuses to
+    // A build without CWAL creates a plain WAL set and refuses to
     // switch it.
     try {
       db.setCommitProtocol("cwal");
@@ -230,7 +230,7 @@ test("an unknown token state is an error after the call completed, never a no vo
   const second = new Uint8Array(16).fill(0x62);
   const db = Database.create(path);
   try {
-    // A build without CWAL (Windows) creates a plain WAL set and refuses to
+    // A build without CWAL creates a plain WAL set and refuses to
     // switch it.
     try {
       db.setCommitProtocol("cwal");

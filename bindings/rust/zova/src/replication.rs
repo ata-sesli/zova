@@ -2,11 +2,6 @@
 //! configuring and reading the history on a source, a [`Producer`] that cuts
 //! commits into envelopes, and a [`Standby`] that receives and applies them. Zova provides local primitives only; shipping envelopes
 //! between processes or hosts is the caller's.
-//!
-//! Only native libraries for Linux and macOS support replication; others
-//! fail with [`crate::Status::UnsupportedZovaVersion`], except that
-//! [`crate::Database::replication_status`] reports `enabled` false and the
-//! position of a token can still be read.
 
 use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};

@@ -154,8 +154,7 @@ reconcile finishes it (docs/replication-format.md). An open fails with
 format 16 and needs no migration.
 
 A new native database is format 16 and a one-member `cwal-2` set, unless its
-create options ask for plain WAL; a build without CWAL (Windows) and an
-in-memory database create plain WAL. The browser package has no CWAL: it
+create options ask for plain WAL; an in-memory database is plain WAL. The browser package has no CWAL: it
 creates format-16 databases without the key and refuses formats 9 through 15
 with `MigrationRequired`.
 
@@ -304,7 +303,8 @@ for a plain-WAL destination with:
 | Go | `MigrateOptions{CommitProtocol: zova.CommitProtocolPlainWAL}`; the zero value means CWAL |
 | JavaScript | a trailing `commitProtocol` argument of `"plain_wal"` on `migrateDatabase` and `AsyncDatabase.migrateDatabase` |
 
-A build without CWAL (Windows) writes plain WAL whatever the option says. The
+On Windows a CWAL destination needs NTFS and a path within the limits of
+[CWAL on Windows](concurrency.md#cwal-on-windows). The
 browser package keeps its own journal mode and has no option. Verification runs
 on the staged set before CWAL is enabled, and enabling it creates no lock
 files: the first open of the destination creates them. In a CWAL destination
@@ -646,11 +646,11 @@ A plain open of a CWAL set could checkpoint a partly written cross-file commit
 into a member's database file. Zova therefore reads main's `application_id`
 from the raw file header before SQLite opens it, and again through SQLite
 after opening, because a just-committed value can still be only in the WAL.
-Builds without CWAL (Windows, and every 1.x package) have no CWAL open path,
-so open, logical inspection and migration refuse a file with the CWAL
+Builds without CWAL (the browser package, and every 1.x package) have no CWAL
+open path, so open, logical inspection and migration refuse a file with the CWAL
 `application_id` with `UnsupportedZovaVersion` (`ZOVA_UNSUPPORTED_ZOVA_VERSION`,
-`32`), and the refused connection does not checkpoint. Native builds for Linux
-and macOS open such a set through the protocol. Releases that predate format 15 classify a CWAL set as
+`32`), and the refused connection does not checkpoint. Native builds
+open such a set through the protocol. Releases that predate format 15 classify a CWAL set as
 `unsupported_future` and refuse it as well.
 
 The 14 → 15 step changes only `_zova_meta.format_version`. A migrated set
