@@ -6,11 +6,11 @@ distribution. Please report security issues privately.
 
 ## Supported Versions
 
-Zova is pre-1.0. Security fixes are expected to target the latest released
-version and the current `main` branch.
+Security fixes are expected to target the latest stable release and the current
+`main` branch, which also carries the 2.0 pre-releases.
 
-Older pre-1.0 releases may not receive backported fixes unless the issue is
-severe and the fix is low risk.
+Older releases may not receive backported fixes unless the issue is severe and
+the fix is low risk.
 
 ## Reporting A Vulnerability
 

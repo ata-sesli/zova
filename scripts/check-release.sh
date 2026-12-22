@@ -123,6 +123,7 @@ CARGO_TARGET_DIR="$CARGO_TARGET_REPO" python3 scripts/check-extension-release.py
 sh scripts/build-release-artifacts.sh "$MANIFEST_VERSION" "release-smoke" "$TMP/native-artifacts"
 ZOVA_TEST_PLUGIN_PACKAGES="$TMP/extensions/packages" \
     sh scripts/check-native-c-abi.sh "$TMP/native-artifacts/zova-v$MANIFEST_VERSION-release-smoke-c-abi.tar.gz" --go
+ZOVA_PACKAGE_RELEASE_DRY_RUN=1 sh scripts/package-release.sh "$MANIFEST_VERSION" "$TMP/source-release"
 rm -rf bindings/javascript/target bindings/javascript/dist bindings/javascript/npm
 find bindings/javascript -maxdepth 1 -name '*.node' -delete
 
