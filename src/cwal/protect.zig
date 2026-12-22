@@ -81,7 +81,7 @@ const DbFile = struct {
     mem: []u8,
 
     fn open(path: []const u8, writable: bool) Error!?DbFile {
-        const vfs = c.sqlite3_vfs_find("unix") orelse return error.Io;
+        const vfs = c.sqlite3_vfs_find(os.vfs_name) orelse return error.Io;
         const size: usize = @intCast(vfs.*.szOsFile);
         const name_at = std.mem.alignForward(usize, size, 8);
         const name_cap: usize = @intCast(vfs.*.mxPathname + 1);
@@ -335,7 +335,7 @@ fn sizeOf(path: [:0]const u8) Error!?i64 {
 /// Sync the directory that holds `path`.
 pub fn syncParent(path: []const u8) Error!void {
     var buf: [max_path]u8 = undefined;
-    const dir: [:0]const u8 = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash|
+    const dir: [:0]const u8 = if (os.lastSeparator(path)) |slash|
         (std.fmt.bufPrintSentinel(&buf, "{s}", .{if (slash == 0) "/" else path[0..slash]}, 0) catch return error.Io)
     else
         ".";

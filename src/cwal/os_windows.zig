@@ -256,6 +256,19 @@ pub fn pread(fd: c_int, buf: *anyopaque, len: usize, offset: anytype) isize {
     return n;
 }
 
+/// Read the start of a file whose bytes other processes may lock and map:
+/// false if it is shorter or the read fails. Through a view, which locks do
+/// not apply to and which shows what other views wrote.
+pub fn readLocked(fd: c_int, buf: []u8) bool {
+    if ((fileSize(fd) orelse return false) < buf.len) return false;
+    const section = k32.CreateFileMappingW(handle(fd), null, 0x2, 0, 0, null) orelse return false; // PAGE_READONLY
+    defer _ = k32.CloseHandle(section);
+    const view = k32.MapViewOfFile(section, 0x4, 0, 0, buf.len) orelse return false; // FILE_MAP_READ
+    defer _ = k32.UnmapViewOfFile(view);
+    @memcpy(buf, @as([*]const volatile u8, @ptrCast(view)));
+    return true;
+}
+
 /// Write at `offset`: the number of bytes, or -1.
 pub fn pwrite(fd: c_int, buf: *const anyopaque, len: usize, offset: anytype) isize {
     var at: Overlapped = .at(@intCast(offset));
@@ -286,6 +299,17 @@ pub fn fileSize(fd: c_int) ?i64 {
     var size: i64 = undefined;
     return if (k32.GetFileSizeEx(handle(fd), &size) == 0) null else size;
 }
+
+/// SQLite's VFS for this system.
+pub const vfs_name = "win32";
+
+/// The last separator of a path, `\\` or `/`.
+pub fn lastSeparator(path: []const u8) ?usize {
+    return std.mem.lastIndexOfAny(u8, path, "\\/");
+}
+
+/// FlushFileBuffers reaches the disk, so SQLite needs no setting for it.
+pub const full_fsync = false;
 
 pub const SyncKind = enum {
     /// The bytes, and the size if a read needs it.

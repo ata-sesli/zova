@@ -1171,7 +1171,7 @@ pub fn build(b: *std.Build) void {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", true);
         powerloss.add(cwal_options);
-        const module = createZigTestModule(b, "src/test_cwal_os_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
+        const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
         module.addOptions("cwal_options", cwal_options);
         cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-os", .root_module = module })).step);
     }

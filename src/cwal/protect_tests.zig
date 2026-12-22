@@ -2,10 +2,10 @@
 //! the CWAL VFS's WAL name mapping and the page-1 transform.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const test_child = @import("../test_child.zig");
 const protect = cwal.protect;
 const c = @import("sqlite_c");
-const sys = @import("cwal_sys");
 
 var registered = false;
 
@@ -31,22 +31,22 @@ const Files = struct {
 };
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 fn size(path: [:0]const u8) i64 {
-    const fd = std.c.open(path.ptr, .{}, @as(c_uint, 0));
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return -1;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     return cwal.fileSize(fd) orelse -1;
 }
 
 fn rawVersions(path: [:0]const u8) ![2]u8 {
-    const fd = std.c.open(path.ptr, .{}, @as(c_uint, 0));
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var bytes: [2]u8 = undefined;
-    if (std.c.pread(fd, &bytes, 2, 18) != 2) return error.Read;
+    if (os.pread(fd, &bytes, 2, 18) != 2) return error.Read;
     return bytes;
 }
 
@@ -124,18 +124,18 @@ test "a protected file refuses a plain SQLite opener without a change and opens 
         try std.testing.expect(!exists(files.wal));
         try std.testing.expect(size(files.hidden) > 32);
         // The WAL's page-1 frame keeps the true version bytes.
-        const fd = std.c.open(files.hidden.ptr, .{}, @as(c_uint, 0));
-        defer _ = std.c.close(fd);
+        const fd = os.open(files.hidden.ptr, .{}) catch -1;
+        defer os.close(fd);
         var frame_header: [24]u8 = undefined;
         var page_bytes: [2]u8 = undefined;
         var at: i64 = 32;
         var page_size_bytes: [4]u8 = undefined;
-        try std.testing.expectEqual(@as(isize, 4), std.c.pread(fd, &page_size_bytes, 4, 8));
+        try std.testing.expectEqual(@as(isize, 4), os.pread(fd, &page_size_bytes, 4, 8));
         const page_size: i64 = std.mem.readInt(u32, &page_size_bytes, .big);
         var found = false;
-        while (std.c.pread(fd, &frame_header, 24, at) == 24) : (at += 24 + page_size) {
+        while (os.pread(fd, &frame_header, 24, at) == 24) : (at += 24 + page_size) {
             if (std.mem.readInt(u32, frame_header[0..4], .big) != 1) continue;
-            try std.testing.expectEqual(@as(isize, 2), std.c.pread(fd, &page_bytes, 2, at + 24 + 18));
+            try std.testing.expectEqual(@as(isize, 2), os.pread(fd, &page_bytes, 2, at + 24 + 18));
             try std.testing.expectEqual([2]u8{ 2, 2 }, page_bytes);
             found = true;
         }
@@ -184,8 +184,8 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
     // A plain header names `-wal` as the WAL in use: protect renames it
     // over a stale hidden WAL.
     for ([_][:0]const u8{ files.wal, files.hidden }) |path| {
-        const fd = std.c.open(path.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
-        _ = std.c.close(fd);
+        const fd = os.open(path.ptr, .{ .access = .write, .create = true }) catch -1;
+        os.close(fd);
     }
     try protect.protect(files.db, null);
     try std.testing.expect(!exists(files.wal));
@@ -194,8 +194,8 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
     // A protected header names the hidden WAL: unprotect renames it over a
     // stale `-wal`.
     {
-        const fd = std.c.open(files.wal.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
-        _ = std.c.close(fd);
+        const fd = os.open(files.wal.ptr, .{ .access = .write, .create = true }) catch -1;
+        os.close(fd);
     }
     try protect.unprotect(files.db, null);
     try std.testing.expect(exists(files.wal));
@@ -203,8 +203,8 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
 
     // A plain header beside both: the hidden one is stale and goes.
     {
-        const fd = std.c.open(files.hidden.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
-        _ = std.c.close(fd);
+        const fd = os.open(files.hidden.ptr, .{ .access = .write, .create = true }) catch -1;
+        os.close(fd);
     }
     try protect.unprotect(files.db, null);
     try std.testing.expect(exists(files.wal));
@@ -212,37 +212,29 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
 
     // A WAL that holds frames refuses either transition.
     {
-        const fd = std.c.open(files.wal.ptr, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
-        defer _ = std.c.close(fd);
+        const fd = os.open(files.wal.ptr, .{ .access = .write }) catch -1;
+        defer os.close(fd);
         const junk: [64]u8 = @splat(1);
-        try std.testing.expectEqual(@as(isize, 64), std.c.pwrite(fd, &junk, junk.len, 0));
+        try std.testing.expectEqual(@as(isize, 64), os.pwrite(fd, &junk, junk.len, 0));
     }
     try std.testing.expectError(error.ProtocolViolation, protect.protect(files.db, null));
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(files.db));
 }
 
-/// SQLite's SHARED lock: a read lock on its shared byte range, 510 bytes
-/// from 2 past the pending byte at 1 GiB (sqlite3.c `SHARED_FIRST`).
+/// SQLite's SHARED lock: a read lock on its shared byte range, which starts
+/// 2 past the pending byte at 1 GiB (sqlite3.c `SHARED_FIRST`).
 const shared_first = 0x40000000 + 2;
-const shared_size = 510;
 
 /// Run in a child process: exits with 1 if another process holds a lock on
-/// SQLite's shared range of `path`, 0 if none does. F_GETLK reports only
-/// other processes' locks.
+/// SQLite's shared range of `path`, 0 if none does.
 fn sharedLockSeen(path: [:0]const u8) void {
     test_child.exit(lockSeen(path));
 }
 
 fn lockSeen(path: [:0]const u8) u8 {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return 2;
-    var fl = std.mem.zeroes(sys.struct_flock);
-    fl.l_type = @intCast(sys.F_WRLCK);
-    fl.l_whence = sys.SEEK_SET;
-    fl.l_start = shared_first;
-    fl.l_len = shared_size;
-    if (sys.fcntl(fd, sys.F_GETLK, &fl) != 0) return 2;
-    return @intFromBool(fl.l_type != sys.F_UNLCK);
+    return @intFromBool(!os.tryProcessLock(fd, shared_first));
 }
 
 /// Whether this process holds a SHARED lock on `path`, as another process

@@ -818,7 +818,7 @@ const overlay = struct {
     }
 
     fn dirName(path: []const u8) []const u8 {
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+        const slash = os.lastSeparator(path) orelse return ".";
         return path[0..slash];
     }
 
@@ -1427,7 +1427,7 @@ pub const raw_file = struct {
     /// resolve.
     fn modelPath(path: [:0]const u8, buf: *PathBuf) [:0]const u8 {
         if (!fault.powerLoss()) return path;
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const slash = os.lastSeparator(path);
         var dir_buf: PathBuf = undefined;
         const dir = bufPrintZ(&dir_buf, "{s}", .{if (slash) |i| (if (i == 0) "/" else path[0..i]) else "."}) catch return path;
         var real: PathBuf = undefined;
@@ -2246,7 +2246,7 @@ pub fn reloadHooks() void {
 /// before the first `Conn.open`.
 pub fn register() void {
     if (hooks) registerHooks();
-    unix_vfs = c.sqlite3_vfs_find("unix");
+    unix_vfs = c.sqlite3_vfs_find(os.vfs_name);
     std.debug.assert(unix_vfs != null);
     cwal_vfs = unix_vfs.*;
     cwal_vfs.iVersion = 2;
@@ -2964,7 +2964,7 @@ const Marker = struct { txn: u64 = 0, mask: u32 = 0, root: u32 = 0 };
 /// puts a database's -wal and -shm next to this name, so recovery and the
 /// set's lock files must use it too.
 fn fullPath(p: []const u8) Error![:0]u8 {
-    const vfs = c.sqlite3_vfs_find("unix") orelse return error.Io;
+    const vfs = c.sqlite3_vfs_find(os.vfs_name) orelse return error.Io;
     var in: [1100]u8 = undefined;
     const z = bufPrintZ(&in, "{s}", .{p}) catch return error.Io;
     var out: [1024]u8 = @splat(0);
@@ -3021,7 +3021,7 @@ fn readShmHead(path: [:0]const u8) ?ShmHead {
     const fd = os.open(shm_path, .{}) catch return null;
     defer os.close(fd);
     var shm: ShmHead = undefined;
-    if (os.pread(fd, &shm, shm.len, 0) != shm.len) return null;
+    if (!os.readLocked(fd, &shm)) return null;
     return shm;
 }
 

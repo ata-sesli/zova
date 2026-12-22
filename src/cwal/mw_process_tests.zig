@@ -15,6 +15,7 @@
 //! member). Every scenario starts after transaction 1000 wrote every member.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const cwal_child = @import("child.zig");
 const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
@@ -29,9 +30,7 @@ var last_now: u64 = 0;
 /// stamped before a begin to compare lower, and a clock that ticks in
 /// microseconds can give both the same value.
 fn now() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    const t: u64 = @intCast(ts.sec * std.time.ns_per_s + ts.nsec);
+    const t = os.monotonicNs();
     var prev = @atomicLoad(u64, &last_now, .seq_cst);
     while (true) {
         const v = @max(t, prev + 1);
@@ -40,7 +39,7 @@ fn now() u64 {
 }
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepNs(ms * std.time.ns_per_ms);
 }
 
 fn schema(buf: []u8, m: usize) []const u8 {
@@ -155,7 +154,7 @@ const Child = struct {
             const retry = strat == .occ and more and
                 (std.mem.indexOf(u8, reply, " Busy") != null or std.mem.indexOf(u8, reply, " Conflict") != null);
             if (retry) {
-                sleepMs(1 + (@as(u64, @intCast(std.c.getpid())) +% attempt *% 7) % 10);
+                sleepMs(1 + (@as(u64, @intCast(os.processId())) +% attempt *% 7) % 10);
                 continue;
             }
             if (ch.persist) return ch.out("{s} a={d}", .{ reply, attempt });
@@ -431,35 +430,43 @@ const Outside = struct {
     var at: At = .none;
     var left: u64 = 0;
 
-    fn signal(sig: std.c.SIG) void {
+    fn die() void {
         at = .none;
-        _ = std.c.kill(std.c.getpid(), sig);
+        os.crash();
+    }
+
+    /// Tell the parent, and wait until it says to go on (`Proc.proceed`).
+    fn stop() void {
+        at = .none;
+        var line: [8]u8 = undefined;
+        test_child.parent.send("stopped\n") catch os.exit(1);
+        _ = test_child.parent.read(&line) catch os.exit(1);
     }
 
     fn write(file: [*c]c.sqlite3_file, data: ?*const anyopaque, n: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
-        if (at == .stop) signal(.STOP);
-        if (at == .kill and left == 0) signal(.KILL);
+        if (at == .stop) stop();
+        if (at == .kill and left == 0) die();
         if (at == .kill_half) {
             _ = real.xWrite.?(file, data, 4096, offset);
-            signal(.KILL);
+            die();
         }
         const rc = real.xWrite.?(file, data, n, offset);
         if (at == .kill) {
             left -= 1;
-            if (left == 0) signal(.KILL);
+            if (left == 0) die();
         }
         return rc;
     }
 
     fn truncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
         const rc = real.xTruncate.?(file, size);
-        if (at == .kill_cut) signal(.KILL);
+        if (at == .kill_cut) die();
         return rc;
     }
 
     fn shmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) callconv(.c) c_int {
         // WAL_READ_LOCK(0)
-        if (at == .stop_scanned and offset == 3 and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) signal(.STOP);
+        if (at == .stop_scanned and offset == 3 and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) stop();
         return real.xShmLock.?(file, offset, n, flags);
     }
 };
@@ -548,6 +555,11 @@ const Proc = struct {
         var b: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch unreachable;
         p.child.send(s) catch {};
+    }
+
+    /// Let an outside checkpoint that stopped (`stopCheckpoint`) go on.
+    fn proceed(p: *Proc) void {
+        p.send("go", .{});
     }
 
     /// Fill `buf` until it holds a line or `timeout_ms` passes.
@@ -729,9 +741,9 @@ const Proc = struct {
         const path = p.pointPath(&buf, point, "reached");
         const deadline = now() + 15 * std.time.ns_per_s;
         while (true) {
-            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+            const fd = os.open(path.ptr, .{}) catch -1;
             if (fd >= 0) {
-                _ = std.c.close(fd);
+                os.close(fd);
                 return true;
             }
             if (now() > deadline or !p.child.running()) return false;
@@ -741,8 +753,8 @@ const Proc = struct {
 
     fn go(p: *Proc, point: []const u8) void {
         var buf: [400]u8 = undefined;
-        const fd = std.c.open(p.pointPath(&buf, point, "go").ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
-        if (fd >= 0) _ = std.c.close(fd);
+        const fd = os.open(p.pointPath(&buf, point, "go").ptr, .{ .access = .write, .create = true }) catch -1;
+        if (fd >= 0) os.close(fd);
     }
 
     fn kill(p: *Proc) void {
@@ -850,7 +862,7 @@ const Scenario = struct {
         sc.notes.deinit(gpa);
         for (sc.violations.items) |v| gpa.free(v);
         sc.violations.deinit(gpa);
-        if (std.c.getenv("MW_KEEP") != null) std.debug.print("kept {s}\n", .{sc.dir}) else sc.tmp.cleanup();
+        if (os.getenv("MW_KEEP") != null) std.debug.print("kept {s}\n", .{sc.dir}) else sc.tmp.cleanup();
         gpa.destroy(sc);
     }
 
@@ -1280,10 +1292,10 @@ fn c2(s: *Scenario) !void {
 fn walSize(s: *Scenario, m: usize) i64 {
     var buf: [300]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-wal", .{ s.dir, m }, 0) catch return -1;
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return -1;
-    defer _ = std.c.close(fd);
-    return std.c.lseek(fd, 0, std.c.SEEK.END);
+    defer os.close(fd);
+    return os.fileSize(fd) orelse -1;
 }
 
 /// t1 r[0] w[1] fails its sync; t2 r[1] w[0] commits; process crash. The
@@ -1556,23 +1568,49 @@ fn c11DeadCommitUnmapped(s: *Scenario) !void {
     if (!isOk(view)) s.violation("REC b could not read: {?s}", .{view});
 }
 
+/// SQLite maps a -shm in parts of this size.
+const shm_region = 32768;
+
+/// The first `len` bytes of member `m`'s -shm, mapped as SQLite maps it:
+/// Windows refuses a plain read or write of a byte another process locks.
+const Shm = struct {
+    map: os.Mapping,
+    len: usize,
+
+    fn open(s: *Scenario, m: usize, len: usize) !Shm {
+        var buf: [300]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
+        const fd = os.open(path, .{ .access = .read_write }) catch return error.OpenFailed;
+        defer os.close(fd);
+        if ((os.fileSize(fd) orelse 0) < len) return error.ReadFailed;
+        return .{ .map = os.mapShared(fd, len) orelse return error.OpenFailed, .len = len };
+    }
+
+    fn close(shm: Shm) void {
+        os.unmap(shm.map, shm.len);
+    }
+
+    fn bytes(shm: Shm) []volatile u8 {
+        return @as([*]volatile u8, @ptrCast(shm.map))[0..shm.len];
+    }
+
+    fn read(s: *Scenario, m: usize, comptime len: usize) ![len]u8 {
+        const shm: Shm = try .open(s, m, len);
+        defer shm.close();
+        var out: [len]u8 = undefined;
+        @memcpy(&out, shm.bytes());
+        return out;
+    }
+};
+
 fn shmHeader(s: *Scenario, m: usize, out: *[96]u8) !void {
-    var buf: [300]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-    if (fd < 0) return error.OpenFailed;
-    defer _ = std.c.close(fd);
-    if (std.c.pread(fd, out, 96, 0) != 96) return error.ReadFailed;
+    out.* = try Shm.read(s, m, 96);
 }
 
 fn zeroHeader(s: *Scenario, m: usize) !void {
-    var buf: [300]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db-shm", .{ s.dir, m }, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-    if (fd < 0) return error.OpenFailed;
-    defer _ = std.c.close(fd);
-    const zero: [96]u8 = @splat(0);
-    if (std.c.pwrite(fd, &zero, 96, 0) != 96) return error.WriteFailed;
+    const shm: Shm = try .open(s, m, 96);
+    defer shm.close();
+    @memset(shm.bytes(), 0);
 }
 
 /// N3: declared r={m1} w={m0}: begin, read m1, write m0, commit.
@@ -1750,13 +1788,7 @@ const WalIndex = struct {
     attempted: u32,
 
     fn of(s: *Scenario, comptime when: []const u8) !WalIndex {
-        var buf: [300]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-        if (fd < 0) return error.OpenFailed;
-        defer _ = std.c.close(fd);
-        var h: [132]u8 = undefined;
-        if (std.c.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
+        const h = try Shm.read(s, 1, 132);
         const native = @import("builtin").cpu.arch.endian();
         const w: WalIndex = .{
             .mx = std.mem.readInt(u32, h[16..20], native),
@@ -2042,12 +2074,12 @@ fn healOutsideCheckpoint(s: *Scenario) !void {
     const rebuilt = try WalIndex.of(s, "rebuilt");
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
-    const file = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    const file = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (file < 0) return error.OpenFailed;
-    defer _ = std.c.close(file);
+    defer os.close(file);
     const image = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(image);
-    const size = std.c.pread(file, image.ptr, image.len, 0);
+    const size = os.pread(file, image.ptr, image.len, 0);
     if (size <= 0 or size == image.len) return error.ReadFailed;
     {
         var db: ?*c.sqlite3 = null;
@@ -2064,15 +2096,15 @@ fn healOutsideCheckpoint(s: *Scenario) !void {
     if (done.backfill != rebuilt.mx) s.violation("HARNESS the outside checkpoint did not finish", .{});
     expectBusy(s, q, "after the finished checkpoint");
     expectBusy(s, d, "after the finished checkpoint");
-    const shm_path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
-    const shm = std.c.open(shm_path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-    if (shm < 0) return error.OpenFailed;
-    defer _ = std.c.close(shm);
-    const zero: [4]u8 = @splat(0);
-    if (std.c.pwrite(shm, &zero, 4, 96) != 4) return error.WriteFailed;
+    {
+        const shm: Shm = try .open(s, 1, 100);
+        defer shm.close();
+        @memset(shm.bytes()[96..100], 0);
+    }
     expectBusy(s, q, "after the killed checkpoint");
     expectBusy(s, d, "after the killed checkpoint");
-    if (std.c.pwrite(file, image.ptr, @intCast(size), 0) != size or std.c.ftruncate(file, size) != 0) return error.WriteFailed;
+    if (os.pwrite(file, image.ptr, @intCast(size), 0) != size) return error.WriteFailed;
+    os.truncate(file, @intCast(size)) catch return error.WriteFailed;
     expectView(s, q, "without the copies", &before);
     expectView(s, d, "without the copies", &before);
 }
@@ -2090,9 +2122,7 @@ fn killCheckpoint(s: *Scenario, at: Outside.At, pages: u64) !void {
 fn stopCheckpoint(s: *Scenario, at: Outside.At) !*Proc {
     const o = try s.proc("o", .{ .outside = 1 });
     o.send("ckpt {s} 0", .{@tagName(at)});
-    const limit = now() + 15 * std.time.ns_per_s;
-    while (!o.child.stopped() and now() < limit) sleepMs(1);
-    if (now() >= limit) s.violation("HARNESS the outside checkpoint did not stop", .{});
+    if (!eq(o.reply(15_000), "stopped")) s.violation("HARNESS the outside checkpoint did not stop", .{});
     s.note("outside checkpoint: {s}", .{@tagName(at)});
     return o;
 }
@@ -2139,12 +2169,13 @@ fn m1Files(s: *Scenario) !u64 {
     inline for (.{ "", "-wal" }) |suffix| {
         var buf: [300]u8 = undefined;
         const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db" ++ suffix, .{s.dir}, 0);
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        const fd = os.open(path.ptr, .{}) catch -1;
         if (fd < 0) return error.OpenFailed;
-        defer _ = std.c.close(fd);
+        defer os.close(fd);
         var block: [4096]u8 = undefined;
-        while (true) {
-            const n = std.c.read(fd, &block, block.len);
+        var at: usize = 0;
+        while (true) : (at += block.len) {
+            const n = os.pread(fd, &block, block.len, at);
             if (n < 0) return error.ReadFailed;
             if (n == 0) break;
             h.update(block[0..@intCast(n)]);
@@ -2202,13 +2233,11 @@ fn remadeIndex(s: *Scenario) !void {
     const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300 });
     const before = try deadCommit(s, d, .torn);
     try killCheckpoint(s, .kill, 1);
-    var buf: [300]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-    if (fd < 0) return error.OpenFailed;
-    const zeros: [4096]u8 = @splat(0);
-    for (0..8) |i| if (std.c.pwrite(fd, &zeros, zeros.len, @intCast(i * zeros.len)) != zeros.len) return error.WriteFailed;
-    _ = std.c.close(fd);
+    {
+        const shm: Shm = try .open(s, 1, shm_region);
+        defer shm.close();
+        @memset(shm.bytes(), 0);
+    }
     const got = r.read();
     s.note("r reads: {?s}", .{got});
     if (!eq(got, "err Busy")) s.violation("KILL r reads {?s}, want Busy", .{got});
@@ -2235,18 +2264,14 @@ const Unfinished = enum {
 /// before it set nBackfillAttempted. SQLite calls nothing in between, so
 /// this writes the state over a finished rebuild. `end`: the saved end.
 fn leaveUnfinished(s: *Scenario, state: Unfinished, end: u32) !void {
-    var buf: [300]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-shm", .{s.dir}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-    if (fd < 0) return error.OpenFailed;
-    defer _ = std.c.close(fd);
-    const zeros: [4096]u8 = @splat(0);
-    for (0..8) |i| if (std.c.pwrite(fd, &zeros, zeros.len, @intCast(i * zeros.len)) != zeros.len) return error.WriteFailed;
+    const shm: Shm = try .open(s, 1, shm_region);
+    defer shm.close();
+    @memset(shm.bytes(), 0);
     const o = try s.proc("o", .{ .role = .reader, .wait_ms = 300, .env = unhealed });
     s.note("o reads: {?s}", .{o.read()});
     o.kill();
     var head: [136]u8 = undefined;
-    if (std.c.pread(fd, &head, head.len, 0) != head.len) return error.ReadFailed;
+    @memcpy(&head, shm.bytes()[0..head.len]);
     const native = @import("builtin").cpu.arch.endian();
     if (!std.mem.eql(u8, head[0..48], head[48..96]) or std.mem.readInt(u32, head[8..12], native) != 0) s.violation("HARNESS not a rebuilt header", .{});
     @memset(head[96..120], 0);
@@ -2261,7 +2286,7 @@ fn leaveUnfinished(s: *Scenario, state: Unfinished, end: u32) !void {
         std.mem.writeInt(u32, head[96..100], end, native);
         std.mem.writeInt(u32, head[128..132], end, native);
     }
-    if (std.c.pwrite(fd, &head, head.len, 0) != head.len) return error.WriteFailed;
+    @memcpy(shm.bytes()[0..head.len], &head);
     s.note("a rebuild died: {s}", .{@tagName(state)});
 }
 
@@ -2359,7 +2384,7 @@ fn liveCheckpoint(s: *Scenario) !void {
     s.note("d begin during the checkpoint: {?s}", .{res});
     d.abort();
     if (!eq(res, "err Busy")) s.violation("KILL recovery ran beside a checkpoint: {?s}", .{res});
-    o.child.proceed();
+    o.proceed();
     s.note("outside checkpoint: {?s}", .{o.reply(15_000)});
     try expectRecovery(s, d, .refuses, &before, null);
 }
@@ -2510,21 +2535,21 @@ fn rewriteSame(p: *Proc, comptime table: enum { kv, log }) void {
 /// database file's. Null without a frame past `base`.
 fn unchanged(s: *Scenario, page: u32, base: u32, last: u32) !?bool {
     var buf: [2][300]u8 = undefined;
-    const db = std.c.open((try std.fmt.bufPrintSentinel(&buf[0], "{s}/m1.db", .{s.dir}, 0)).ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-    defer _ = std.c.close(db);
-    const wal = std.c.open((try std.fmt.bufPrintSentinel(&buf[1], "{s}/m1.db-wal", .{s.dir}, 0)).ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-    defer _ = std.c.close(wal);
+    const db = os.open((try std.fmt.bufPrintSentinel(&buf[0], "{s}/m1.db", .{s.dir}, 0)).ptr, .{}) catch -1;
+    defer os.close(db);
+    const wal = os.open((try std.fmt.bufPrintSentinel(&buf[1], "{s}/m1.db-wal", .{s.dir}, 0)).ptr, .{}) catch -1;
+    defer os.close(wal);
     const size = 4096;
     var old: [size]u8 = undefined;
     var new: [size]u8 = undefined;
-    if (std.c.pread(db, &old, size, (page - 1) * size) != size) return error.ReadFailed;
+    if (os.pread(db, &old, size, (page - 1) * size) != size) return error.ReadFailed;
     var found = false;
     for (0..last) |i| {
         const at: i64 = 32 + @as(i64, @intCast(i)) * (24 + size);
         var fh: [24]u8 = undefined;
-        if (std.c.pread(wal, &fh, 24, at) != 24) return error.ReadFailed;
+        if (os.pread(wal, &fh, 24, at) != 24) return error.ReadFailed;
         if (std.mem.readInt(u32, fh[0..4], .big) != page) continue;
-        if (std.c.pread(wal, if (i < base) &old else &new, size, at + 24) != size) return error.ReadFailed;
+        if (os.pread(wal, if (i < base) &old else &new, size, at + 24) != size) return error.ReadFailed;
         if (i >= base) found = true;
     }
     return if (found) std.mem.eql(u8, &old, &new) else null;
@@ -2636,7 +2661,7 @@ fn killedAlone(comptime torn: bool, comptime rewrite: Rewrite, comptime between:
 // ---------------------------------------------------------------------------
 
 fn continueCheckpoint(s: *Scenario, o: *Proc) void {
-    o.child.proceed();
+    o.proceed();
     const res = o.reply(15_000);
     s.note("outside checkpoint: {?s}", .{res});
     if (res == null or !std.mem.startsWith(u8, res.?, "ok 0 ")) s.violation("HARNESS the outside checkpoint failed: {?s}", .{res});
@@ -3308,11 +3333,11 @@ fn discardDied(s: *Scenario) !void {
 fn walStart(s: *Scenario) ![32]u8 {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db-wal", .{s.dir}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return error.OpenFailed;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var h: [32]u8 = undefined;
-    if (std.c.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
+    if (os.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
     return h;
 }
 
@@ -3356,16 +3381,12 @@ fn cutByHand(comptime m: usize, comptime keep: enum { header, one_frame }) fn (*
         fn openFile(s: *Scenario, comptime suffix: []const u8) !c_int {
             var buf: [300]u8 = undefined;
             const path = try std.fmt.bufPrintSentinel(&buf, "{s}/" ++ name ++ ".db" ++ suffix, .{s.dir}, 0);
-            const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+            const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
             return if (fd < 0) error.OpenFailed else fd;
         }
 
         fn index(s: *Scenario) ![136]u8 {
-            const fd = try openFile(s, "-shm");
-            defer _ = std.c.close(fd);
-            var h: [136]u8 = undefined;
-            if (std.c.pread(fd, &h, h.len, 0) != h.len) return error.ReadFailed;
-            return h;
+            return Shm.read(s, m, 136);
         }
 
         fn run(s: *Scenario) anyerror!void {
@@ -3381,21 +3402,21 @@ fn cutByHand(comptime m: usize, comptime keep: enum { header, one_frame }) fn (*
             s.note("t1 commit: {?s}", .{a.commit(3000)});
             a.kill();
             const wal = try openFile(s, "-wal");
-            defer _ = std.c.close(wal);
+            defer os.close(wal);
             const whole = try gpa.alloc(u8, @intCast(walSize(s, m)));
             defer gpa.free(whole);
-            if (std.c.pread(wal, whole.ptr, whole.len, 0) != whole.len) return error.ReadFailed;
+            if (os.pread(wal, whole.ptr, whole.len, 0) != whole.len) return error.ReadFailed;
             // Page size: bytes 8-11 of the WAL header.
-            const size: c_long = if (keep == .header) 32 else 32 + 24 + @as(c_long, std.mem.readInt(u32, whole[8..12], .big));
+            const size: i64 = if (keep == .header) 32 else 32 + 24 + @as(i64, std.mem.readInt(u32, whole[8..12], .big));
             s.note(name ++ "'s WAL: {d} bytes, cut to {d}", .{ whole.len, size });
-            if (std.c.ftruncate(wal, size) != 0) return error.WriteFailed;
+            os.truncate(wal, @intCast(size)) catch return error.WriteFailed;
             const old = try index(s);
             const res = d.begin(5, 0, 1 << m, 'd');
             s.note("d begin on " ++ name ++ ": {?s}", .{res});
             if (!eq(res, "err Protocol")) s.violation("EMPTY recovery did not refuse: {?s}", .{res});
             d.abort();
             if (walSize(s, m) != size or !std.mem.eql(u8, &old, &try index(s))) s.violation("EMPTY the refusal changed " ++ name, .{});
-            if (std.c.pwrite(wal, whole.ptr, whole.len, 0) != whole.len) return error.WriteFailed;
+            if (os.pwrite(wal, whole.ptr, whole.len, 0) != whole.len) return error.WriteFailed;
             try recoveredAll(s, d, &before);
         }
     }.run;
@@ -3498,7 +3519,7 @@ fn x6(s: *Scenario) !void {
     }
     const mean = @as(f64, @floatFromInt(failed_attempts)) / 40.0;
     s.note("X6 {d} ms: occ failed attempts {d} for 40 commits (mean {d:.2}, worst {d}), refused {d}", .{ (now() - start) / std.time.ns_per_ms, failed_attempts, mean, worst, refused });
-    if (std.c.getenv("MW_X6") != null) std.debug.print("\nX6 [{s}]: occ failed attempts {d} for 40 commits (mean {d:.2}, worst {d}), refused {d}, {d} ms\n", .{ s.mutate, failed_attempts, mean, worst, refused, (now() - start) / std.time.ns_per_ms });
+    if (os.getenv("MW_X6") != null) std.debug.print("\nX6 [{s}]: occ failed attempts {d} for 40 commits (mean {d:.2}, worst {d}), refused {d}, {d} ms\n", .{ s.mutate, failed_attempts, mean, worst, refused, (now() - start) / std.time.ns_per_ms });
     if (refused > 0) s.violation("X6 {d} transactions did not commit within the busy timeout", .{refused});
     if (mean > x6_mean_failed_bound) s.violation("X6 occ needed {d:.2} failed attempts per commit, bound {d:.2}", .{ mean, x6_mean_failed_bound });
     if (worst > x6_worst_failed_bound) s.violation("X6 an occ commit needed {d} failed attempts, bound {d}", .{ worst, x6_worst_failed_bound });
@@ -3788,7 +3809,7 @@ fn directed(comptime title: []const u8, members: usize, body: fn (*Scenario) any
     // Debugging aids: MW_ONLY=<title substring> runs only matching
     // scenarios; MW_KEEP=1 keeps each run's directory; MW_VERBOSE=1 prints
     // every run's events.
-    if (std.c.getenv("MW_ONLY")) |only| {
+    if (os.getenv("MW_ONLY")) |only| {
         if (std.mem.indexOf(u8, title, std.mem.span(only)) == null) return error.SkipZigTest;
     }
     var failed: usize = 0;
@@ -3811,7 +3832,7 @@ fn directed(comptime title: []const u8, members: usize, body: fn (*Scenario) any
         var harness = false;
         for (s.violations.items) |v| harness = harness or std.mem.startsWith(u8, v, "HARNESS");
         const pass = !harness and (if (mutated) s.violations.items.len > 0 else s.violations.items.len == 0);
-        if (pass and std.c.getenv("MW_VERBOSE") != null) std.debug.print("\n{s} [{s} {s}]: ok, {d} violations\n{s}", .{ title, @tagName(run.mode), if (mutated) run.mutate else "none", s.violations.items.len, s.notes.items });
+        if (pass and os.getenv("MW_VERBOSE") != null) std.debug.print("\n{s} [{s} {s}]: ok, {d} violations\n{s}", .{ title, @tagName(run.mode), if (mutated) run.mutate else "none", s.violations.items.len, s.notes.items });
         if (pass) continue;
         failed += 1;
         std.debug.print("\n{s} [{s} {s}]: {s}\n", .{ title, @tagName(run.mode), if (mutated) run.mutate else "none", if (mutated) "mutation not caught" else "violations" });
@@ -4113,7 +4134,7 @@ test "mw K5 recovery of ordinary kills that rewrite pages unchanged (#416)" {
     // MW_K5=<mutations, or none>: every process runs with them, and the
     // test prints how many kills recovery refused instead of checking each
     // (notes/cwal-fence-recovery-416-qualification.md).
-    const measured = std.c.getenv("MW_K5");
+    const measured = os.getenv("MW_K5");
     var refused: std.EnumArray(Before, u32) = .initFill(0);
     inline for (.{ false, true }) |torn| inline for (std.enums.values(Rewrite)) |w| inline for (std.enums.values(Before)) |b| inline for (.{ false, true }) |e| {
         const title = "K5 " ++ (if (torn) "torn " else "intact ") ++ @tagName(w) ++ ", " ++ @tagName(b) ++ (if (e) ", earlier frames" else "");

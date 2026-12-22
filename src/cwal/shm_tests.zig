@@ -7,9 +7,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
-const sys = @import("cwal_sys");
 
 var registered = false;
 
@@ -36,7 +36,7 @@ const Set = struct {
             set.list[i] = set.paths[i];
             var db: ?*c.sqlite3 = null;
             defer _ = c.sqlite3_close(db);
-            if (c.sqlite3_open_v2(set.paths[i].ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, "unix") != c.SQLITE_OK) return error.Sqlite;
+            if (c.sqlite3_open_v2(set.paths[i].ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, os.vfs_name) != c.SQLITE_OK) return error.Sqlite;
             if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v text)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
         }
         set.shm = try std.fmt.bufPrintSentinel(&set.shm_buf, "{s}-shm", .{set.paths[1]}, 0);
@@ -61,7 +61,7 @@ const writer: cwal.Options = .{ .mode = .cwal, .role = .writer, .busy_timeout_ms
 fn openPlain(path: [:0]const u8) !*c.sqlite3 {
     var db: ?*c.sqlite3 = null;
     errdefer _ = c.sqlite3_close(db);
-    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, "unix") != c.SQLITE_OK) return error.Sqlite;
+    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, os.vfs_name) != c.SQLITE_OK) return error.Sqlite;
     if (c.sqlite3_exec(db, "select count(*) from t", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     return db.?;
 }
@@ -74,17 +74,15 @@ fn rowCount(db: ?*c.sqlite3, comptime sql: [:0]const u8) !i64 {
     return c.sqlite3_column_int64(stmt, 0);
 }
 
-/// The -shm's inode, or null if it does not exist. statx on Linux: Zig's
-/// libc bindings give struct stat only elsewhere (as `cwal.fileId`).
+/// The -shm's inode, or null if it does not exist.
 fn inode(path: [:0]const u8) ?u64 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .INO = true }, &stx) != 0) return null;
-        return stx.ino;
-    }
-    var st: std.c.Stat = undefined;
-    if (std.c.stat(path, &st) != 0) return null;
-    return @intCast(st.ino);
+    return (cwal.fileId(path) orelse return null).ino;
+}
+
+fn setReadOnly(path: []const u8, on: bool) !void {
+    // Windows: FILE_ATTRIBUTE_READONLY or _NORMAL.
+    const mode: u16 = if (builtin.os.tag == .windows) (if (on) 0x1 else 0x80) else if (on) 0o444 else 0o644;
+    try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, @fromBackingInt(mode), .{});
 }
 
 /// Open the set alone and expect Busy; close it if it opened.
@@ -128,16 +126,10 @@ const Child = struct {
 /// 1 if another process holds a lock on the -shm's dead-man-switch byte
 /// (as every connection that maps it does), 0 if none does.
 fn dmsHeldElsewhere(_: [:0]const u8, shm: [:0]const u8) u8 {
-    const fd = std.c.open(shm.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    const fd = os.open(shm.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return 2;
-    defer _ = std.c.close(fd);
-    var fl = std.mem.zeroes(sys.struct_flock);
-    fl.l_type = @intCast(sys.F_WRLCK);
-    fl.l_whence = sys.SEEK_SET;
-    fl.l_start = 128;
-    fl.l_len = 1;
-    if (sys.fcntl(fd, sys.F_GETLK, &fl) != 0) return 2;
-    return @intFromBool(fl.l_type != sys.F_UNLCK);
+    defer os.close(fd);
+    return @intFromBool(!os.tryProcessLock(fd, 128));
 }
 
 /// Open the member, read it, write a row, and keep the connection open.
@@ -150,12 +142,17 @@ fn holdPlain(path: [:0]const u8, _: [:0]const u8) u8 {
 /// As `holdPlain`, then lose the database-file locks without closing the
 /// connection: close(2) of any descriptor of a file drops every POSIX lock
 /// the process holds on it. The connection keeps the -shm mapped and its
-/// dead-man-switch lock.
+/// dead-man-switch lock. On Windows no lock is lost like that, so there this
+/// holds what the opener meets: the lock of a connection that maps the -shm.
 fn holdPlainBroken(path: [:0]const u8, shm: [:0]const u8) u8 {
+    if (builtin.os.tag == .windows) {
+        const fd = os.open(shm, .{ .access = .read_write, .create = true }) catch return 0;
+        return @intFromBool(os.ofd.tryLock(fd, 128, .shared));
+    }
     if (holdPlain(path, shm) != 1) return 0;
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return 0;
-    _ = std.c.close(fd);
+    os.close(fd);
     return 1;
 }
 
@@ -239,12 +236,12 @@ test "shm: an alone open leaves the -shm of a member this process cannot write a
     defer set.deinit();
     const plain = try openPlain(set.paths[1]);
     defer _ = c.sqlite3_close(plain);
-    if (std.c.chmod(set.paths[1].ptr, 0o444) != 0) return error.ChmodFailed;
-    defer _ = std.c.chmod(set.paths[1].ptr, 0o644);
+    try setReadOnly(set.paths[1], true);
+    defer setReadOnly(set.paths[1], false) catch {};
     // Permissions are no barrier to root.
-    const probe = std.c.open(set.paths[1].ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    const probe = os.open(set.paths[1].ptr, .{ .access = .read_write }) catch -1;
     if (probe >= 0) {
-        _ = std.c.close(probe);
+        os.close(probe);
         return error.SkipZigTest;
     }
     const before = inode(set.shm) orelse return error.NoShm;
@@ -274,9 +271,9 @@ fn resetInPlace(set: *Set) anyerror!void {
     // unlinked and freed, the file SQLite creates next could be given the
     // same inode number, and a replacement would look like a reset in
     // place. Declared before `w`, so it closes after `w`.
-    const keep = std.c.open(set.shm.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const keep = os.open(set.shm.ptr, .{}) catch -1;
     if (keep < 0) return error.NoShm;
-    defer _ = std.c.close(keep);
+    defer os.close(keep);
     const w = try cwal.Conn.open(set.slice(), writer);
     defer w.close();
     if (inode(set.shm) != before) return error.ShmReplaced;
@@ -304,6 +301,8 @@ fn mutated(comptime mutation: []const u8, comptime body: fn (*Set) anyerror!void
 }
 
 test "shm: reading the heads before owning the members drops the holder's lock (mutation)" {
+    // Closing a file drops no lock of another handle there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     try mutated("heads-before-ownership", sameProcessHolder, error.DmsLockLost);
 }
 

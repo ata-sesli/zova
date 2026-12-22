@@ -3,6 +3,7 @@
 //! suite until it is ported (phase 7).
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const cwal_child = @import("child.zig");
 const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
@@ -155,7 +156,7 @@ test "register adds the cwal VFS without changing the default" {
     registerOnce();
     try std.testing.expect(c.sqlite3_vfs_find("cwal") != null);
     try std.testing.expectEqual(before, c.sqlite3_vfs_find(null));
-    try std.testing.expectEqualStrings("unix", std.mem.span(c.sqlite3_vfs_find(null).*.zName));
+    try std.testing.expectEqualStrings(os.vfs_name, std.mem.span(c.sqlite3_vfs_find(null).*.zName));
 }
 
 test "a cross-file commit writes both members and their markers" {
@@ -371,11 +372,11 @@ test "a single-member commit in a set of two updates the page (#294)" {
 fn clearCleanFlag(main_path: []const u8) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     const zero = [_]u8{ 0, 0, 0, 0 };
-    if (std.c.pwrite(fd, &zero, zero.len, 48) != zero.len) return error.Write;
+    if (os.pwrite(fd, &zero, zero.len, 48) != zero.len) return error.Write;
 }
 
 test "a lone open reads the markers unless the last handle closed cleanly and no member changed since (#303)" {
@@ -456,10 +457,10 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
 fn snapPage0(main_path: []const u8, page: *[4096]u8, comptime write: bool) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
-    const n = if (write) std.c.pwrite(fd, page, page.len, 0) else std.c.pread(fd, page, page.len, 0);
+    defer os.close(fd);
+    const n = if (write) os.pwrite(fd, page, page.len, 0) else os.pread(fd, page, page.len, 0);
     if (n != page.len) return error.Io;
 }
 
@@ -1224,11 +1225,11 @@ test "a member listed twice in one set is a protocol violation" {
 }
 
 fn hardLink(existing: [:0]const u8, alias: [:0]const u8) !void {
-    if (std.c.link(existing.ptr, alias.ptr) != 0) return error.Link;
+    try os.link(existing, alias);
 }
 
 fn unlinkPath(path: [:0]const u8) !void {
-    if (std.c.unlink(path.ptr) != 0) return error.Unlink;
+    try os.unlink(path);
 }
 
 test "two names for one member in one set are a protocol violation" {
@@ -1288,7 +1289,7 @@ test "a file in two sets through a hard link is refused while the first set has 
     // Nothing reached the WAL of the alias name.
     var buf: [300]u8 = undefined;
     const alias_wal = try std.fmt.bufPrintSentinel(&buf, "{s}-wal", .{alias}, 0);
-    try std.testing.expect(std.c.access(alias_wal.ptr, std.c.F_OK) != 0);
+    try std.testing.expect(!os.exists(alias_wal));
     try unlinkPath(alias);
     const same = try cwal.Conn.open(a.slice(), reader);
     defer same.close();
@@ -1353,23 +1354,23 @@ fn gapCommit(conn: *cwal.Conn, k: i64) !void {
 fn snapWord(main_path: []const u8, comptime T: type, offset: u64) !T {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
+    const fd = os.open(path.ptr, .{}) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var bytes: [@sizeOf(T)]u8 = undefined;
-    if (std.c.pread(fd, &bytes, bytes.len, @intCast(offset)) != bytes.len) return error.Read;
+    if (os.pread(fd, &bytes, bytes.len, offset) != bytes.len) return error.Read;
     return std.mem.readInt(T, &bytes, @import("builtin").cpu.arch.endian());
 }
 
 fn writeSnapLayout(main_path: []const u8, layout: u32) !void {
     var buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{main_path}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR });
+    const fd = os.open(path.ptr, .{ .access = .read_write }) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, layout, @import("builtin").cpu.arch.endian());
-    if (std.c.pwrite(fd, &bytes, bytes.len, 44) != bytes.len) return error.Write;
+    if (os.pwrite(fd, &bytes, bytes.len, 44) != bytes.len) return error.Write;
 }
 
 test "slots with gaps index the markers, and the shared page records them" {

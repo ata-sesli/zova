@@ -663,7 +663,7 @@ pub fn syncDir(path: [:0]const u8) Error!void {
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
 pub fn parentOf(path: [:0]u8) [:0]const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+    const slash = os.lastSeparator(path) orelse return ".";
     if (slash == 0) return "/";
     path[slash] = 0;
     return path[0..slash :0];
