@@ -4208,7 +4208,10 @@ test "mw P3 outside work on a closed set with a torn commit (#416)" {
 }
 
 test "mw R6 an outside checkpoint during recovery's truncation is kept out (#528)" {
-    try directed("R6 outside checkpoint at recover-truncate", 3, outsideDuringRecovery, &.{.declared}, &.{.{ .mode = .declared, .mutate = "raw-db-file" }});
+    // On Windows the mutation drops no lock: closing a file leaves those of
+    // other handles.
+    const mutations: []const Run = if (@import("builtin").os.tag == .windows) &.{} else &.{.{ .mode = .declared, .mutate = "raw-db-file" }};
+    try directed("R6 outside checkpoint at recover-truncate", 3, outsideDuringRecovery, &.{.declared}, mutations);
 }
 
 test "mw P4 a transaction makes no call on SQLite's write lock (#416)" {
