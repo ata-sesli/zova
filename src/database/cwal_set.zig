@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("zova_build_options");
 const sqlite = @import("../sqlite.zig");
 
 const bound_stores = @import("bound_stores.zig");
@@ -33,6 +34,8 @@ const qualified = switch (builtin.os.tag) {
         .x86_64, .aarch64 => true,
         else => false,
     },
+    // Test builds of the port (#304), with -Dwindows-cwal.
+    .windows => builtin.cpu.arch == .x86_64 and @hasDecl(build_options, "windows_cwal") and build_options.windows_cwal,
     else => false,
 };
 

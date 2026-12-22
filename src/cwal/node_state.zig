@@ -21,6 +21,7 @@
 //! `NodeStateCorrupt`, never treated as missing.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const cwal = @import("cwal.zig");
 const os = cwal.os;
@@ -118,9 +119,11 @@ pub const Override = struct {
 /// A path an override may hold: relative, without a NUL, no `..` component.
 pub fn validPath(p: []const u8) bool {
     if (p.len == 0 or p.len > max_path_len) return false;
-    if (p[0] == '/') return false;
+    if (std.mem.indexOfScalar(u8, os.separators, p[0]) != null) return false;
     if (std.mem.indexOfScalar(u8, p, 0) != null) return false;
-    var it = std.mem.splitScalar(u8, p, '/');
+    // A drive, or a stream of a file.
+    if (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, p, ':') != null) return false;
+    var it = std.mem.splitAny(u8, p, os.separators);
     while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
     return true;
 }

@@ -317,9 +317,10 @@ pub fn validateCwalBoundStore(db: *sqlite.Database, row: *const BoundStoreRow) E
 
     const path_z = try std.heap.c_allocator.dupeSentinel(u8, row.path, 0);
     defer std.heap.c_allocator.free(path_z);
-    var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
-    const resolved = std.c.realpath(path_z.ptr, &resolved_buffer) orelse return error.BoundStoreInvalid;
-    if (!std.mem.eql(u8, std.mem.span(resolved), attached_path)) return error.BoundStoreInvalid;
+    const os = @import("../cwal/cwal.zig").os;
+    var resolved_buffer: os.PathBuf = undefined;
+    const resolved = os.realPath(path_z.ptr, &resolved_buffer) orelse return error.BoundStoreInvalid;
+    if (!std.mem.eql(u8, resolved, attached_path)) return error.BoundStoreInvalid;
 
     try validateAttachedIdentity(db, row, schema.sqliteName());
     // Epochs are not compared: under CWAL the store's counter is the epoch

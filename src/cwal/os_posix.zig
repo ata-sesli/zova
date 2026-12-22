@@ -143,9 +143,12 @@ pub const SyncKind = enum {
 /// SQLite's VFS for this system.
 pub const vfs_name = "unix";
 
+/// What separates the components of a path.
+pub const separators = "/";
+
 /// The last separator of a path.
 pub fn lastSeparator(path: []const u8) ?usize {
-    return std.mem.lastIndexOfScalar(u8, path, '/');
+    return std.mem.lastIndexOfAny(u8, path, separators);
 }
 
 /// Darwin's fsync neither flushes the drive's write cache nor orders writes;

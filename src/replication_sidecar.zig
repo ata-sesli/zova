@@ -503,7 +503,7 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
     crashPoint("promote-prep-written");
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
-    (if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else os.rename(tmp, path)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else os.rename(tmp, path)) catch |err| return cwal.ioOrBusy(err);
     crashPoint("promote-prep-renamed");
     try cellSyncDir("prep", dir);
     // `<main>-prep` itself may be new, also when an attempt that failed
@@ -1167,12 +1167,12 @@ fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) Error!void {
 }
 
 pub fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) Error!void {
-    (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else os.unlink(path)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else os.unlink(path)) catch |err| return cwal.ioOrBusy(err);
 }
 
 /// `rename(2)` within one directory.
 pub fn cellRename(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) Error!void {
-    (if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else os.rename(from, to)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else os.rename(from, to)) catch |err| return cwal.ioOrBusy(err);
 }
 
 pub fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) os.Error!void {
@@ -1192,7 +1192,7 @@ pub const SyncKind = os.SyncKind;
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
 pub fn parentOf(path: [:0]u8) [:0]const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+    const slash = os.lastSeparator(path) orelse return ".";
     if (slash == 0) return "/";
     path[slash] = 0;
     return path[0..slash :0];
