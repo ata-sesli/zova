@@ -149,6 +149,16 @@ pub const Child = struct {
             child.forget();
             return result;
         }
+        if (builtin.os.tag == .windows) {
+            // `process.wait` keeps only the low byte of the exit code.
+            const id = child.process.id orelse return error.ChildDied;
+            var code: u32 = 0;
+            _ = WaitForSingleObject(id, std.math.maxInt(u32));
+            if (GetExitCodeProcess(id, &code) != 0 and code == crash_code) {
+                child.forget();
+                return .killed;
+            }
+        }
         return switch (try child.process.wait(testing.io)) {
             .exited => |code| .{ .exited = code },
             else => .killed,
@@ -182,6 +192,10 @@ pub const Child = struct {
     }
 };
 
+/// `crash_code` of src/cwal/os_windows.zig.
+const crash_code = 0xC0DE;
+
+extern "kernel32" fn GetExitCodeProcess(process: std.os.windows.HANDLE, code: *u32) callconv(.winapi) c_int;
 extern "kernel32" fn PeekNamedPipe(pipe: std.os.windows.HANDLE, buffer: ?*anyopaque, size: u32, read: ?*u32, ready: ?*u32, left: ?*u32) callconv(.winapi) c_int;
 extern "kernel32" fn Sleep(milliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, milliseconds: u32) callconv(.winapi) u32;

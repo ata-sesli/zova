@@ -635,13 +635,16 @@ pub const ofd = struct {
 
 /// The bytes each handle holds through `ofd`.
 const held_locks = struct {
-    const Held = struct { fd: c_int, bits: u128 };
+    /// Bytes 0 to 255: the last one in use is 128, the dead-man switch of a
+    /// `-shm`.
+    const Bits = u256;
+    const Held = struct { fd: c_int, bits: Bits };
     const gpa = std.heap.c_allocator;
     var entries: std.ArrayList(Held) = .empty;
     var srw: ?*anyopaque = null;
 
-    fn bit(byte: i64) u128 {
-        return @as(u128, 1) << @intCast(byte);
+    fn bit(byte: i64) Bits {
+        return @as(Bits, 1) << @intCast(byte);
     }
 
     fn find(fd: c_int) ?*Held {
@@ -787,8 +790,12 @@ pub fn exit(code: u8) noreturn {
     unreachable;
 }
 
+/// The exit code of a process that ended in `crash`. Windows has no signals,
+/// so the code says it.
+pub const crash_code = 0xC0DE;
+
 /// End the process as a kill from outside does.
 pub fn crash() noreturn {
-    _ = k32.TerminateProcess(k32.GetCurrentProcess(), 0xC0DE);
+    _ = k32.TerminateProcess(k32.GetCurrentProcess(), crash_code);
     unreachable;
 }
