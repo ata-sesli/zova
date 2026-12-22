@@ -11,7 +11,8 @@
 const std = @import("std");
 const cwal = @import("cwal.zig");
 const test_child = @import("../test_child.zig");
-const ofd = cwal.ofd;
+const os = cwal.os;
+const ofd = os.ofd;
 
 const File = struct {
     tmp: std.testing.TmpDir,
@@ -34,9 +35,7 @@ const File = struct {
 };
 
 fn openPath(path: [*:0]const u8) !c_int {
-    const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(c_uint, 0o644));
-    if (fd < 0) return error.OpenFailed;
-    return fd;
+    return os.open(path, .{ .access = .read_write, .create = true });
 }
 
 /// A child process that runs `body(fd)` on its own open of the lock file,
@@ -92,9 +91,9 @@ test "lock (a): a lock belongs to the open file description, not the process" {
     var f = try File.init();
     defer f.deinit();
     const a = try f.open();
-    defer _ = std.c.close(a);
+    defer os.close(a);
     const b = try f.open();
-    defer _ = std.c.close(b);
+    defer os.close(b);
     // Two descriptions in one process exclude each other (classic POSIX
     // locks would not: they belong to the process).
     try std.testing.expect(ofd.tryLock(a, 1, .exclusive));
@@ -108,7 +107,7 @@ test "lock (a): a lock belongs to the open file description, not the process" {
     // Closing another description of the same file releases nothing
     // (classic POSIX locks would all be dropped).
     const other = try f.open();
-    _ = std.c.close(other);
+    os.close(other);
     try std.testing.expect(!ofd.tryLock(b, 1, .shared));
     // A duplicated descriptor shares the description and its lock.
     const dup = std.c.dup(a);
@@ -122,11 +121,11 @@ test "lock (b): shared and exclusive modes" {
     var f = try File.init();
     defer f.deinit();
     const a = try f.open();
-    defer _ = std.c.close(a);
+    defer os.close(a);
     const b = try f.open();
-    defer _ = std.c.close(b);
+    defer os.close(b);
     const x = try f.open();
-    defer _ = std.c.close(x);
+    defer os.close(x);
     try std.testing.expect(ofd.tryLock(a, 1, .shared));
     try std.testing.expect(ofd.tryLock(b, 1, .shared));
     try std.testing.expect(!ofd.tryLock(x, 1, .exclusive));
@@ -139,10 +138,30 @@ test "lock (b): shared and exclusive modes" {
     child.release();
     try std.testing.expect(ofd.tryLock(x, 1, .exclusive));
     try std.testing.expect(!ofd.tryLock(a, 1, .shared));
-    // The holder converts its own lock: exclusive to shared lets readers in.
+    // The holder gives up its exclusive lock for a shared one: readers get
+    // in, and a writer does not.
+    ofd.unlock(x, 1);
     try std.testing.expect(ofd.tryLock(x, 1, .shared));
     try std.testing.expect(ofd.tryLock(a, 1, .shared));
-    try std.testing.expect(!ofd.tryLock(x, 1, .exclusive));
+    try std.testing.expect(!ofd.tryLock(b, 1, .exclusive));
+}
+
+fn convertShared(fd: c_int) u8 {
+    if (!ofd.tryLock(fd, 1, .shared)) return 2;
+    // The panic's report is expected: keep it out of the test output.
+    _ = std.c.close(2);
+    return @intFromBool(ofd.tryLock(fd, 1, .exclusive));
+}
+
+// A conversion works here but not on Windows (#304), so no caller may rely
+// on one.
+test "lock: test builds panic when a descriptor locks a byte it holds" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    var f = try File.init();
+    defer f.deinit();
+    var child = try Child.spawn(&f, convertShared);
+    defer child.release();
+    try std.testing.expectError(error.ChildDied, child.report());
 }
 
 fn waitExclusive(fd: c_int) u8 {
@@ -154,9 +173,9 @@ test "lock (c): a try returns at once; a wait blocks until the holder releases" 
     var f = try File.init();
     defer f.deinit();
     const a = try f.open();
-    defer _ = std.c.close(a);
+    defer os.close(a);
     const b = try f.open();
-    defer _ = std.c.close(b);
+    defer os.close(b);
     try std.testing.expect(ofd.tryLock(a, 1, .exclusive));
     var start: std.c.timespec = undefined;
     var end: std.c.timespec = undefined;
@@ -186,7 +205,7 @@ test "lock (d): a holder's presence is visible without disturbing it" {
     var f = try File.init();
     defer f.deinit();
     const a = try f.open();
-    defer _ = std.c.close(a);
+    defer os.close(a);
     try std.testing.expect(!ofd.heldElsewhere(a, 64));
     var child = try Child.spawn(&f, holdSlot);
     try std.testing.expectEqual(@as(u8, 1), try child.report());
@@ -209,7 +228,7 @@ test "lock (e): a holder's death and a close release its locks" {
     var f = try File.init();
     defer f.deinit();
     const a = try f.open();
-    defer _ = std.c.close(a);
+    defer os.close(a);
     // Death of an exclusive holder (SIGKILL: no cleanup runs).
     var child = try Child.spawn(&f, holdExclusive);
     try std.testing.expectEqual(@as(u8, 1), try child.report());
@@ -228,6 +247,6 @@ test "lock (e): a holder's death and a close release its locks" {
     const b = try f.open();
     try std.testing.expect(ofd.tryLock(b, 1, .exclusive));
     try std.testing.expect(!ofd.tryLock(a, 1, .shared));
-    _ = std.c.close(b);
+    os.close(b);
     try std.testing.expect(ofd.tryLock(a, 1, .exclusive));
 }

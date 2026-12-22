@@ -38,7 +38,7 @@
 const std = @import("std");
 const c = @import("sqlite_c");
 const cwal = @import("cwal/cwal.zig");
-const sys = @import("cwal_sys");
+const os = cwal.os;
 const format = @import("replication_format.zig");
 const sidecar_module = @import("replication_sidecar.zig");
 const cwal_set = @import("database/cwal_set.zig");
@@ -77,7 +77,7 @@ pub const fence_name = "promote";
 pub fn promoting(main_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = fencePath(&buffer, main_path) catch return false;
-    return sys.access(path.ptr, sys.F_OK) == 0;
+    return os.exists(path);
 }
 
 fn fencePath(buffer: []u8, main_path: []const u8) Error![:0]u8 {
@@ -123,7 +123,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
         // Test mutation: sidecars of an older set at this path are kept.
         if (std.mem.eql(u8, suffix, cwal.Conn.sidecar_dir_suffix) and cwal.fault.mutated("create-prep-leftover-ok")) continue;
-        if (sys.access(name.ptr, sys.F_OK) == 0) return error.DestinationExists;
+        if (os.exists(name)) return error.DestinationExists;
     }
     try Sidecar.createDir(main_path);
 
@@ -132,7 +132,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     if (record.cut.len > 1) {
         var members_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const members_dir = std.fmt.bufPrintSentinel(&members_buffer, "{s}/" ++ members_name, .{sidecar_dir}, 0) catch return error.Io;
-        if (sidecar_module.cellMkdir("standby", members_dir) != 0) return error.Io;
+        sidecar_module.cellMkdir("standby", members_dir) catch return error.Io;
         for (record.cut.slice()[1..]) |member| {
             var to_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try copyBootstrapMember(bootstrap_dir, member, try memberPath(&to_buffer, main_path, member.slot, member.incarnation));
@@ -202,15 +202,14 @@ const BootstrapPrepared = struct {
     fn read(bootstrap_dir: []const u8, record: *const Record) Error!BootstrapPrepared {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{bootstrap_dir}, 0) catch return error.Io;
-        const fd = sidecar_module.libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-        if (fd < 0) {
-            if (std.c._errno().* != sys.ENOENT) return error.Io;
+        const fd = os.open(path, .{}) catch |err| {
+            if (err != error.NotFound) return error.Io;
             // Test mutation: a missing file read as an empty open set.
             if (cwal.fault.mutated("bootprep-absent-ok")) return .{};
             filesystem.setDetail(error.ReplicationNeedsBootstrap, "{s} has no {s} file: export the bootstrap again", .{ bootstrap_dir, sidecar_module.bootstrap_prepared_name });
             return error.ReplicationNeedsBootstrap;
-        }
-        defer _ = sys.close(fd);
+        };
+        defer os.close(fd);
         const size = sidecar_module.fileSize(fd) orelse return error.Io;
         const bytes = std.heap.c_allocator.alloc(u8, std.math.cast(usize, size) orelse return error.NoMemory) catch return error.NoMemory;
         var out: BootstrapPrepared = .{ .bytes = bytes };
@@ -282,9 +281,8 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) ?[32]u8 {
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {
-    const fd = sidecar_module.libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.ReplicationNeedsBootstrap;
-    defer _ = sys.close(fd);
+    const fd = os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
+    defer os.close(fd);
     if (sidecar_module.fileSize(fd) != sidecar_module.record_slot_len) return error.ReplicationNeedsBootstrap;
     var bytes: [sidecar_module.record_slot_len]u8 = undefined;
     try sidecar_module.readExact(fd, &bytes, 0);
@@ -296,9 +294,8 @@ fn readBootstrapPosition(path: [:0]const u8) Error!Record {
 fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const from = std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ bootstrap_dir, member.slot }, 0) catch return error.Io;
-    const in = sidecar_module.libc.open(from.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (in < 0) return error.ReplicationNeedsBootstrap;
-    defer _ = sys.close(in);
+    const in = os.open(from, .{}) catch return error.ReplicationNeedsBootstrap;
+    defer os.close(in);
     const len = @as(u64, member.db_pages) * member.page_size;
     if (sidecar_module.fileSize(in) != len) return error.ReplicationFormatCorrupt;
     var header: [100]u8 = undefined;
@@ -306,8 +303,8 @@ fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const 
     const stored = std.mem.readInt(u16, header[16..18], .big);
     if ((if (stored == 1) 65536 else @as(u32, stored)) != member.page_size) return error.ReplicationFormatCorrupt;
 
-    const out = sidecar_module.cellCreate("standby", to) catch |e| return if (std.c._errno().* == sys.EEXIST) error.DestinationExists else e;
-    defer _ = sys.close(out);
+    const out = sidecar_module.cellCreateNew("standby", to) catch |err| return if (err == error.Exists) error.DestinationExists else error.Io;
+    defer os.close(out);
     var chunk: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (offset < len) {
@@ -471,7 +468,7 @@ pub const Applier = struct {
 
         var stores_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const stores_dir = try promotedDir(&stores_buffer, self.main_path);
-        if (sys.access(stores_dir.ptr, sys.F_OK) == 0) return error.DestinationExists;
+        if (os.exists(stores_dir)) return error.DestinationExists;
         var node = try self.promotedNode(promoted, try newestMarker(conn));
         try self.checkPrepares(&node);
         if (!self.promoting) {
@@ -659,13 +656,11 @@ pub const Applier = struct {
         const path = try fencePath(&buffer, self.main_path);
         // A fence left by an earlier attempt is kept (`open` finds it and
         // does not come here): only a new one is a create step.
-        const fd = sidecar_module.cellCreate("fence", path) catch |e| fd: {
-            if (std.c._errno().* != sys.EEXIST) return e;
-            const existing = sidecar_module.libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-            if (existing < 0) return error.Io;
-            break :fd existing;
+        const fd = sidecar_module.cellCreateNew("fence", path) catch |err| fd: {
+            if (err != error.Exists) return error.Io;
+            break :fd os.open(path, .{ .access = .read_write }) catch return error.Io;
         };
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         try sidecar_module.cellSync("fence", fd, .full);
         if (!(cwal.hooks and cwal.fault.mutated("fence-dir-unsynced"))) try sidecar_module.cellSyncDir("fence", sidecar_module.parentOf(path));
     }
@@ -910,10 +905,10 @@ pub const Applier = struct {
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return error.Io;
-            if (sys.access(name.ptr, sys.F_OK) == 0) try sidecar_module.cellUnlink("member", name);
+            if (os.exists(name)) try sidecar_module.cellUnlink("member", name);
         }
         const fd = try sidecar_module.cellCreate("member", path);
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         var pages = entry.pages();
         while (pages.next()) |page| {
             try sidecar_module.cellWrite("member", fd, page.image, @as(u64, page.pgno - 1) * entry.page_size);
@@ -1110,10 +1105,10 @@ fn promotedDir(buffer: []u8, main_path: []const u8) Error![:0]u8 {
     const copy = std.fmt.bufPrintSentinel(&copy_buffer, "{s}", .{main_path}, 0) catch return error.Io;
     const base = std.fs.path.basename(main_path);
     const parent = sidecar_module.parentOf(copy);
-    var resolved: [std.c.PATH_MAX]u8 = undefined;
-    const dir = std.c.realpath(parent.ptr, &resolved) orelse return error.Io;
-    const sep: []const u8 = if (std.mem.endsWith(u8, std.mem.span(dir), "/")) "" else "/";
-    return std.fmt.bufPrintSentinel(buffer, "{s}{s}{s}" ++ promoted_dir_suffix, .{ std.mem.span(dir), sep, base }, 0) catch error.Io;
+    var resolved: os.PathBuf = undefined;
+    const dir = os.realPath(parent, &resolved) orelse return error.Io;
+    const sep: []const u8 = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+    return std.fmt.bufPrintSentinel(buffer, "{s}{s}{s}" ++ promoted_dir_suffix, .{ dir, sep, base }, 0) catch error.Io;
 }
 
 /// The member files of `before` that `after` does not have (#594): a store
@@ -1149,7 +1144,7 @@ fn removeMemberFiles(path: [:0]const u8) void {
     for ([_][]const u8{ "-wal", "-shm", "" } ++ member_lock_suffixes) |suffix| {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch continue;
-        if (sys.access(name.ptr, sys.F_OK) == 0) sidecar_module.cellUnlink("member", name) catch {};
+        if (os.exists(name)) sidecar_module.cellUnlink("member", name) catch {};
     }
 }
 
@@ -1203,7 +1198,7 @@ fn removeSidecarFiles(stores_dir: [:0]const u8) void {
     for ([_][]const u8{ sidecar_module.record_name, fence_name, members_name ++ "/" ++ map_module.file_name }) |name| {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ stores_dir, name }, 0) catch continue;
-        _ = sys.unlink(path.ptr);
+        os.unlink(path) catch {};
     }
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const envelopes = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.envelopes_name, .{stores_dir}, 0) catch return;
@@ -1223,9 +1218,9 @@ fn removeFlatDir(dir: [:0]const u8) void {
     while (iterator.next(io) catch return) |entry| {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, entry.name }, 0) catch continue;
-        _ = sys.unlink(path.ptr);
+        os.unlink(path) catch {};
     }
-    _ = sys.rmdir(dir.ptr);
+    os.rmdir(dir) catch {};
 }
 
 /// The applier's schema name for `slot`: CWAL's default (`main`, `m<slot>`).
