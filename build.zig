@@ -1038,12 +1038,13 @@ pub fn build(b: *std.Build) void {
 
     // CWAL tests run once without and once with the test hooks compiled in.
     const cwal_test_step = b.step("test-cwal", "Run CWAL tests");
+    // The same tests in parts, which CI runs in Windows jobs of their own.
+    const cwal_part_steps = [_]*std.Build.Step{
+        b.step("test-cwal-1", "Run part 1 of 3 of test-cwal, without the live-membership tests"),
+        b.step("test-cwal-2", "Run part 2 of 3 of test-cwal, without the live-membership tests"),
+        b.step("test-cwal-3", "Run part 3 of 3 of test-cwal, without the live-membership tests"),
+    };
     if (cwal_modules) |cwal| {
-        const cwal_part_steps = [_]*std.Build.Step{
-            b.step("test-cwal-1", "Run part 1 of 3 of test-cwal, without the live-membership tests"),
-            b.step("test-cwal-2", "Run part 2 of 3 of test-cwal, without the live-membership tests"),
-            b.step("test-cwal-3", "Run part 3 of 3 of test-cwal, without the live-membership tests"),
-        };
         for ([_]bool{ false, true }) |test_hooks| {
             const cwal_options = b.addOptions();
             cwal_options.addOption(bool, "test_hooks", test_hooks);
@@ -1053,7 +1054,6 @@ pub fn build(b: *std.Build) void {
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = addSpawningTest(b, .{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
-            // The same tests in parts, which CI runs in Windows jobs of their own.
             for (cwal_part_steps, 0..) |part_step, part| {
                 const part_tests = addSpawningTest(b, .{
                     .name = b.fmt("{s}-{d}", .{ cwal_tests.name, part + 1 }),

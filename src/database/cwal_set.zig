@@ -2528,7 +2528,8 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     enableProtected(conn, db, &node, &initial) catch |err| {
         // Windows only (#304): another program keeps a file of the set open
         // in a way that refuses its rename. Undo, so `Busy` means nothing
-        // changed.
+        // changed; if the undo is refused too, the handle turns read-only
+        // and the next read-write open undoes it (`transitionUnfinished`).
         if (err == error.Busy) rollBackReplication(conn, db) catch {};
         return err;
     };
@@ -2545,7 +2546,7 @@ fn enableProtected(conn: *Conn, db: *sqlite.Database, node: *node_state.State, i
     try stopAfter(db, .repl_enable_protect_main);
 
     initial.history_id = node.current.?;
-    repl_state.File.create(conn.paths[0], initial) catch return error.CantOpen;
+    repl_state.File.create(conn.paths[0], initial) catch |err| return if (err == error.Busy) error.Busy else error.CantOpen;
     try stopAfter(db, .repl_enable_state);
 
     node.role = .enabled;

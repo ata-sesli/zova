@@ -135,17 +135,18 @@ fn holdOpen(path: []const u8) !void {
     test_child.parent.receive(&byte) catch {};
 }
 
-const Holder = struct {
+/// A process that has a file open (`holdOpen`).
+pub const Holder = struct {
     child: test_child.Child,
 
-    fn start(path: []const u8) !Holder {
+    pub fn start(path: []const u8) !Holder {
         var child = try test_child.spawn(holdOpen, .{path}, .{});
         var byte: [1]u8 = undefined;
         try child.receive(&byte);
         return .{ .child = child };
     }
 
-    fn end(holder: *Holder) !void {
+    pub fn end(holder: *Holder) !void {
         try holder.child.send("e");
         _ = try holder.child.wait();
     }
@@ -191,6 +192,34 @@ test "a file another process does not share makes an enable and a disable of rep
     try testing.expect(!db.replicationEnabled());
     try testing.expectEqual(@as(i64, 4), try count(&db, "select count(*) from t"));
     try db.exec("insert into t values (5)");
+}
+
+test "a prepare file another process does not share fails a resolution after its record, never with Busy (Windows)" {
+    if (comptime !windows) return error.SkipZigTest;
+    if (!cwal_available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    // Without replication the file is deleted, with it retired.
+    for ([_]bool{ false, true }, 1..) |replicated, n| {
+        if (replicated) try db.enableReplication(.{});
+        const xid: zova.PreparedXid = @splat(@intCast(n));
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec("insert into t values (1)");
+        _ = try db.prepareTransaction(xid);
+        var buffer: PathBuffer = undefined;
+        var holder = try Holder.start(try std.fmt.bufPrint(&buffer, "{s}-prep/{x}.zprep", .{ set.main, &xid }));
+        // `Busy` would say that nothing was recorded.
+        try testing.expectError(error.CantOpen, db.resolvePrepared(xid, .commit));
+        try testing.expectEqual(@as(i64, @intCast(n)), try count(&db, "select count(*) from t"));
+        try holder.end();
+        const again = try db.resolvePrepared(xid, .commit);
+        try testing.expectEqual(zova.PreparedOutcome.committed, again.outcome);
+        try testing.expect(!again.recorded);
+    }
 }
 
 /// Commit to main and the store together, over and over, until killed.

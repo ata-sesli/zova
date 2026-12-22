@@ -10648,8 +10648,10 @@ pub const Conn = struct {
         test_delay.hit("resolve-before-unlink");
         // The sidecar goes first: a hold without one is resolved, while a
         // sidecar without its hold would come back as a hold after a
-        // restart. Both go only once the outcome is durable.
-        try conn.dropSidecar(&xid);
+        // restart. Both go only once the outcome is durable. So a file that
+        // another program keeps open (Windows) is not `Busy`, which says
+        // that this call recorded nothing (include/zova.h).
+        conn.dropSidecar(&xid) catch |err| return if (err == error.Busy) error.Io else err;
         test_delay.hit("resolve-before-release");
         try conn.releaseHold(idx, &xid);
         if (recorded) conn.stats.resolved += 1;

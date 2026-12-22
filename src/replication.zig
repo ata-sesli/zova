@@ -218,7 +218,8 @@ pub const Standby = struct {
     /// (the history, `k` and the cut) and `<slot>.zova` for each member at
     /// that cut, main's being `0.zova`. `path`, its `-wal` and `-shm`, and
     /// `<path>-standby` must not exist (`DestinationExists`). A crash during
-    /// the creation leaves a standby that `open` refuses with
+    /// the creation, or an error after it began (`Busy` too, on Windows),
+    /// leaves a standby that `open` refuses with
     /// `ReplicationNeedsBootstrap`; delete `path` and `<path>-standby`, then
     /// create it again.
     pub fn create(path: []const u8, bootstrap_dir: []const u8) Error!void {
@@ -315,7 +316,9 @@ pub const Standby = struct {
     /// standby's history, and promotion mints none. To replicate again,
     /// call `Database.enableReplication` on it, which mints a new history.
     ///
-    /// `Busy` while a reader has the standby open; nothing changes then.
+    /// `Busy` while a reader has the standby open; nothing changes then. On
+    /// Windows also when another program keeps one of its files open, maybe
+    /// after the fence: go on as after a crash.
     /// `DestinationExists` if `<path>-stores` exists. A transaction prepared
     /// on the source and unresolved at the promoted cut is prepared on the
     /// promoted set too (#416), under the same id: resolve it there as its

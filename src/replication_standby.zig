@@ -110,7 +110,8 @@ pub const memberPath = map_module.memberPath;
 /// Neither `main_path` (nor its `-wal`, `-shm` or prepared sidecars,
 /// `-prep`) nor `<main>-standby` may exist (`DestinationExists`). The files
 /// are copied and synced first, the apply record is written last (#302): a
-/// crash before it leaves a standby that needs a bootstrap, which the
+/// crash or an error before it (`Busy` too, on Windows, from a file another
+/// program keeps open) leaves a standby that needs a bootstrap, which the
 /// caller deletes and creates again.
 pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     var buffer: [max_path_bytes]u8 = undefined;
@@ -157,7 +158,12 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
 pub fn writeStandbyNode(main_path: [:0]const u8, history_id: [16]u8) Error!void {
     const id = cwal.fileId(main_path.ptr) orelse return error.Io;
     var node: node_state.State = .{ .node_id = node_state.newNodeId(), .install_dev = id.dev, .install_ino = id.ino, .install_btime = id.btime, .role = .standby, .current = history_id };
-    node_state.write(main_path, &node) catch return error.Io;
+    try writeNode(main_path, &node);
+}
+
+/// `Busy` when another program keeps the node state open (Windows only).
+fn writeNode(main_path: []const u8, node: *const node_state.State) Error!void {
+    node_state.write(main_path, node) catch |err| return if (err == error.Busy) error.Busy else error.Io;
 }
 
 /// A standby opens only on the node that created it (#402, r3-decisions
@@ -493,7 +499,7 @@ pub const Applier = struct {
         const late = cwal.fault.mutated("promote-prep-late");
         if (!late) try self.writePrepares(&node);
         sidecar_module.crashPoint("promote-prepares");
-        node_state.write(self.main_path, &node) catch return error.Io;
+        try writeNode(self.main_path, &node);
         if (cwal.fault.mutated("promote-writes-main")) try writeMainAsBefore(conn);
         sidecar_module.crashPoint("promote-state");
         if (late) try self.writePrepares(&node);
@@ -1057,7 +1063,7 @@ pub fn finishPromotion(main_path: []const u8) Error!void {
     var node = (node_state.read(main_path) catch return error.Io) orelse return error.Io;
     if (node.role != .promoting) return;
     node.role = .promoted;
-    node_state.write(main_path, &node) catch return error.Io;
+    try writeNode(main_path, &node);
 }
 
 /// Step 6 of `promote`, with no file of the standby open here. `Busy` when
