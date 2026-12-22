@@ -1,22 +1,12 @@
 name: Windows CWAL
 
-# A quick Windows run for the CWAL port (#304), on drafts too: only the CWAL
-# tests that Windows has so far. The Windows job of ci.yml runs them as well,
-# with everything else.
+# The suites that use CWAL, on both Windows Server versions and on drafts too
+# (#304). The Windows job of ci.yml runs them as well, with everything else.
 on:
   pull_request:
     paths:
-      - src/cwal/**
-      - src/replication*.zig
-      - src/replicated_prepare*.zig
-      - src/database/**
-      - src/database_*.zig
-      - src/zova.zig
-      - src/test_child.zig
-      - src/test_child_runner.zig
-      - src/test_cwal_root.zig
-      - src/test_replication_root.zig
-      - src/test_replicated_prepare_root.zig
+      - src/**
+      - tests/**
       - build.zig
       - .github/workflows/windows-cwal.yml
   workflow_dispatch:
@@ -30,21 +20,22 @@ concurrency:
 
 jobs:
   test:
-    name: Windows CWAL tests (${{ matrix.os }})
+    name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        suite:
+          - { name: engine, steps: test-cwal }
+          - { name: core, steps: test-core test-c-api test-migration test-online-index }
+          - { name: replication, steps: test-replication }
+          - { name: tools, steps: c-abi-test check-storage-compat e2e test-cli }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
-      - run: zig build test-cwal --summary all --test-timeout 5m
-      - run: zig build test-core --summary all --test-timeout 5m
-        if: ${{ !cancelled() }}
-      - run: zig build test-replication -Dcrash-suites=false --summary all --test-timeout 5m
-        if: ${{ !cancelled() }}
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout 5m
