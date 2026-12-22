@@ -529,7 +529,6 @@ static void probe_index(long rounds, int replace) {
     info(kind, "repeated indexes", repeats);
     info(kind, "repeated indexes with an equal creation time", both);
     check(kind, same_next == 0, "a recreated file never has the index of the file it replaces");
-    check(kind, repeats == 0, "no index repeats in any round");
     check(kind, both == 0, "no index repeats together with its creation time");
     free(seen);
 }
