@@ -34,11 +34,13 @@ const Paths = struct {
 };
 
 /// Creates a WAL-mode database with table `t(k integer primary key, v)`.
+/// Not flushed: no test loses power while its members are created, and the
+/// flushes were most of a crash sweep's time on Windows (#304).
 fn createMember(path: [:0]const u8) !void {
     var db: ?*c.sqlite3 = null;
     defer _ = c.sqlite3_close(db);
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
-    if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v text)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    if (c.sqlite3_exec(db, "pragma synchronous=off; pragma journal_mode=wal; create table t(k integer primary key, v text)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
 }
 
 fn count(conn: *cwal.Conn, comptime sql: [:0]const u8) !i64 {
@@ -1004,27 +1006,41 @@ fn copyMember(source: []const u8, dest: []const u8) !void {
     try copyFile(try std.fmt.bufPrint(&buf[0], "{s}-wal", .{source}), try std.fmt.bufPrint(&buf[1], "{s}-wal", .{dest}));
 }
 
-/// The set (main, s1, s2) before T is undone, with k 1 on main and m1.
-/// Returns the holder for `fence` and `discard`.
-fn undoSetup(path: Undo, tmp: *std.testing.TmpDir, paths: *Paths) !?test_child.Child {
-    const names = [_][]const u8{ "main.db", "s1.db", "s2.db" };
-    var members: [names.len][:0]const u8 = undefined;
-    for (&members, names) |*m, name| m.* = try paths.add(&tmp.sub_path, name);
-    if (path == .recover) {
-        // As "recovery rolls back a cross-file commit that reached only
-        // one member": main after T, s1 and s2 before it.
+const undo_names = [_][]const u8{ "main.db", "s1.db", "s2.db" };
+
+/// The members that a sweep's recoveries start from, made once per sweep.
+/// As "recovery rolls back a cross-file commit that reached only one
+/// member": main after T, s1 and s2 before it.
+const UndoSource = struct {
+    tmp: std.testing.TmpDir,
+    paths: Paths = .{},
+
+    fn init(source: *UndoSource) !void {
+        source.* = .{ .tmp = std.testing.tmpDir(.{}) };
+        errdefer source.tmp.cleanup();
+        for (undo_names) |name| _ = try source.paths.add(&source.tmp.sub_path, name);
         var src: Paths = .{};
-        for (names) |name| {
+        for (undo_names) |name| {
             var buf: [32]u8 = undefined;
-            try createMember(try src.add(&tmp.sub_path, try std.fmt.bufPrint(&buf, "src-{s}", .{name})));
+            try createMember(try src.add(&source.tmp.sub_path, try std.fmt.bufPrint(&buf, "src-{s}", .{name})));
         }
         const conn = try cwal.Conn.open(src.slice(), writer);
         defer conn.close();
         try crossCommit(conn, 1);
-        try copyMember(src.list[1], members[1]);
-        try copyMember(src.list[2], members[2]);
+        try copyMember(src.list[1], source.paths.list[1]);
+        try copyMember(src.list[2], source.paths.list[2]);
         try crossCommit(conn, 2);
-        try copyMember(src.list[0], members[0]);
+        try copyMember(src.list[0], source.paths.list[0]);
+    }
+};
+
+/// The set (main, s1, s2) before T is undone, with k 1 on main and m1.
+/// Returns the holder for `fence` and `discard`.
+fn undoSetup(path: Undo, source: *const UndoSource, tmp: *std.testing.TmpDir, paths: *Paths) !?test_child.Child {
+    var members: [undo_names.len][:0]const u8 = undefined;
+    for (&members, undo_names) |*m, name| m.* = try paths.add(&tmp.sub_path, name);
+    if (path == .recover) {
+        for (source.paths.slice(), members) |from, to| try copyMember(from, to);
         return null;
     }
     for (members) |m| try createMember(m);
@@ -1055,11 +1071,11 @@ const UndoFault = union(enum) {
 
 /// One run of `path` with fault `f`. Returns whether the truncating
 /// process was killed.
-fn undoRun(path: Undo, f: UndoFault, sweep: *UndoSweep) !bool {
+fn undoRun(path: Undo, source: *const UndoSource, f: UndoFault, sweep: *UndoSweep) !bool {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
-    var holder = try undoSetup(path, &tmp, &paths);
+    var holder = try undoSetup(path, source, &tmp, &paths);
     defer if (holder) |*child| child.kill();
 
     var env: [8][2][]const u8 = undefined;
@@ -1132,6 +1148,9 @@ fn undoCheck(path: Undo, paths: []const []const u8, sweep: *UndoSweep) !void {
 /// each with `power_loss`), once per power-loss round when unmutated.
 fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
     registerOnce();
+    var source: UndoSource = undefined;
+    try source.init();
+    defer source.tmp.cleanup();
     var sweep: UndoSweep = .{};
     var rounds: cwal.PowerLossRounds = .init(power_loss, cwal.fault.mutate);
     const seeds: u64 = if (power_loss) undo_seeds else 1;
@@ -1145,7 +1164,7 @@ fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
                 var outcomes: cwal.PowerLossOutcomes = .init(at);
                 if (s > 0) outcomes.active = false;
                 while (outcomes.next()) {
-                    if (try undoRun(path, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
+                    if (try undoRun(path, &source, .{ .crash = .{ .at = at, .seed = at * seeds + s, .power_loss = power_loss } }, &sweep)) crashed = true;
                 }
             }
             if (!crashed) break;
@@ -1158,10 +1177,13 @@ fn undoSweep(path: Undo, power_loss: bool) !UndoSweep {
 /// ENOSPC and EIO at the truncation and at its sync, each once.
 fn undoFailures(comptime path: Undo) !UndoSweep {
     registerOnce();
+    var source: UndoSource = undefined;
+    try source.init();
+    defer source.tmp.cleanup();
     var sweep: UndoSweep = .{};
     inline for (.{ "-truncate", "-fsync" }) |step| {
         for ([_]bool{ false, true }) |full| {
-            _ = try undoRun(path, .{ .fail = .{ .tag = @tagName(path) ++ step, .full = full } }, &sweep);
+            _ = try undoRun(path, &source, .{ .fail = .{ .tag = @tagName(path) ++ step, .full = full } }, &sweep);
         }
     }
     return sweep;
