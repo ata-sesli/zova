@@ -117,24 +117,30 @@ pub fn canAccess(path: []const u8, options: std.Io.Dir.AccessOptions) bool {
 /// The `file:` URI that opens `path` with `immutable=1`: no lock, no
 /// `-wal` or `-shm` read or created. Free it with `allocator`.
 pub fn immutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
-    // An `else` branch keeps `realpath`, which Windows lacks, out of the build.
-    return if (comptime opens_immutable) posixImmutableUri(allocator, path) else error.CantOpen;
+    // An `else` branch keeps `realpath` out of the browser build.
+    return if (comptime opens_immutable) nativeImmutableUri(allocator, path) else error.CantOpen;
 }
 
-/// Whether this target can classify a read-only filesystem and so open a
-/// database immutable. Windows and the browser classify everything as
-/// local and writable.
-pub const opens_immutable = !(wasm_opfs or builtin.os.tag == .windows);
+/// Whether this target can open a database immutable. The browser cannot.
+pub const opens_immutable = !wasm_opfs;
 
-fn posixImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
-    var path_buffer: [std.c.PATH_MAX]u8 = undefined;
-    const path_z = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return error.CantOpen;
-    var resolved_buffer: [std.c.PATH_MAX]u8 = undefined;
-    const resolved = std.c.realpath(path_z.ptr, &resolved_buffer) orelse return error.CantOpen;
+fn nativeImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
+    const windows = builtin.os.tag == .windows;
+    var resolved_buffer: [if (windows) std.Io.Dir.max_path_bytes else std.c.PATH_MAX]u8 = undefined;
+    const resolved: []const u8 = if (windows) resolved: {
+        const len = std.Io.Dir.cwd().realPathFile(@import("paths.zig").defaultIo(), path, &resolved_buffer) catch return error.CantOpen;
+        break :resolved resolved_buffer[0..len];
+    } else resolved: {
+        var path_buffer: [std.c.PATH_MAX]u8 = undefined;
+        const path_z = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return error.CantOpen;
+        break :resolved std.mem.span(std.c.realpath(path_z.ptr, &resolved_buffer) orelse return error.CantOpen);
+    };
     var uri: std.ArrayList(u8) = .empty;
     errdefer uri.deinit(allocator);
-    try uri.appendSlice(allocator, "file:");
-    for (std.mem.span(resolved)) |byte| switch (byte) {
+    // `file:///C:/dir/name`: SQLite takes the drive from after the slash.
+    try uri.appendSlice(allocator, if (windows) "file:///" else "file:");
+    for (resolved) |byte| switch (byte) {
+        '\\' => try uri.append(allocator, if (windows) '/' else byte),
         '%', '?', '#' => try uri.print(allocator, "%{X:0>2}", .{byte}),
         else => try uri.append(allocator, byte),
     };
