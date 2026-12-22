@@ -196,10 +196,11 @@ pub fn inspect(path: []const u8) Error!State {
 /// a crash stopped can be repeated. `ProtocolViolation` if a WAL holds
 /// frames: the caller checkpoints (TRUNCATE) first.
 ///
-/// A connection may keep the WAL open across the rename: the WAL in use is
-/// the one the header's layout names (`-wal` for a plain header), so that
-/// one is renamed over a stale other name, never the reverse.
-pub fn protect(path: []const u8) Error!void {
+/// `open` is the WAL as the caller's connection has it open, if it does
+/// (`cwal.OpenWal`). The WAL in use is the one the header's layout names
+/// (`-wal` for a plain header), so that one is renamed over a stale other
+/// name, never the reverse.
+pub fn protect(path: []const u8, open: ?cwal.OpenWal) Error!void {
     const state = try inspect(path);
     try requireNoFrames(state);
     var wal_buf: [max_path]u8 = undefined;
@@ -210,7 +211,7 @@ pub fn protect(path: []const u8) Error!void {
         try syncWals(state, wal, hidden);
         if (state.protected and state.hidden_size != null) {
             unlink(wal) catch return error.Io;
-        } else rename(wal, hidden) catch return error.Io;
+        } else try renameWal(wal, hidden, open, true);
         try syncParent(path);
     }
     if (!state.protected) try writeVersions(path, protected_version);
@@ -231,7 +232,7 @@ pub fn protect(path: []const u8) Error!void {
 /// so nothing would checkpoint them again, and the next `unprotect`
 /// refuses them. With a protected header they are the WAL in use, which
 /// the next checkpoint empties.
-pub fn unprotect(path: []const u8) Error!void {
+pub fn unprotect(path: []const u8, open: ?cwal.OpenWal) Error!void {
     const state = try inspect(path);
     try requireNoFrames(state);
     var wal_buf: [max_path]u8 = undefined;
@@ -245,10 +246,21 @@ pub fn unprotect(path: []const u8) Error!void {
     if (state.protected and !header_first) try writeVersions(path, wal_version);
     if (state.hidden_size != null) {
         if (state.protected or state.wal_size == null) {
-            rename(hidden, wal) catch return error.Io;
+            try renameWal(hidden, wal, open, false);
         } else unlink(hidden) catch return error.Io;
         try syncParent(path);
     }
+}
+
+/// Rename a WAL with no frame, `protected` saying which layout `to` is of.
+/// The connection's own file is closed meanwhile, and opened again by the
+/// name the WAL then has.
+fn renameWal(from: [:0]const u8, to: [:0]const u8, open: ?cwal.OpenWal, protected: bool) Error!void {
+    if (open) |w| w.close();
+    cwal.test_delay.hit("protect-wal-closed");
+    const renamed = rename(from, to);
+    if (open) |w| try w.reopen(if (renamed) |_| protected else |_| !protected);
+    renamed catch return error.Io;
 }
 
 /// Sync each WAL of `state` before its rename or unlink: a TRUNCATE

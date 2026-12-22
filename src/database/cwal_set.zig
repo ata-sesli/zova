@@ -1760,7 +1760,7 @@ pub fn finishPendingUnbind(conn: *Conn) Error!void {
         defer unowned.release();
         try checkpointDeparted(path);
         hit("unbind-departed-checkpointed");
-        protect.unprotect(path) catch |err| {
+        protect.unprotect(path, null) catch |err| {
             if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
             return mapProtectError(err);
         };
@@ -1797,7 +1797,7 @@ fn checkpointDeparted(path: [:0]const u8) Error!void {
 pub fn protectCandidate(path: [:0]const u8) Error!void {
     if (!available) unreachable;
     if (mutated("bind-no-protect")) return;
-    protect.protect(path) catch |err| return mapProtectError(err);
+    protect.protect(path, null) catch |err| return mapProtectError(err);
 }
 
 /// The undo of `protectCandidate`, for a bind that never activated: a
@@ -1808,7 +1808,7 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     if (conn.has(slot)) {
         if (!(conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch false)) return false;
     }
-    protect.unprotect(path) catch |err| {
+    protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return false;
     };
@@ -2448,7 +2448,8 @@ fn mapProtectError(err: anyerror) Error {
 
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
-    if (on) protect.protect(path) catch |err| return mapProtectError(err) else protect.unprotect(path) catch |err| {
+    const wal = cwal.OpenWal.of(conn, slot);
+    if (on) protect.protect(path, wal) catch |err| return mapProtectError(err) else protect.unprotect(path, wal) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return mapProtectError(err);
     };

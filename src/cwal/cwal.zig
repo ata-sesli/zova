@@ -307,7 +307,7 @@ pub const fault = struct {
     /// Whether this operation must fail (see `fail_tag`). Tags: write-wal,
     /// write-db, write-other, sync-wal, sync-db, sync-other, truncate,
     /// read-wal, read-db, compare-read (recovery reads the database file to
-    /// look for copies, #416), open-wal, open-db, recover-truncate, recover-fsync,
+    /// look for copies, #416), open-wal, reopen-wal (`OpenWal.reopen`), open-db, recover-truncate, recover-fsync,
     /// discard-truncate, discard-fsync, rollback-truncate, rollback-fsync,
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
@@ -1763,6 +1763,9 @@ const File = extern struct {
     /// A protected file's WAL: the hidden name SQLite's unix VFS opened, kept
     /// for as long as the file is open.
     wal_name: [wal_name_len]u8,
+    /// The name SQLite opened the file by: a WAL's plain name, whatever its
+    /// database file's layout. SQLite keeps it as long as the file.
+    given: [*c]const u8,
 };
 
 /// SQLite's unix VFS limits paths to 512 bytes (MAX_PATHNAME); room for the
@@ -1855,6 +1858,114 @@ fn memberWalPath(buf: []u8, path: []const u8) Error![:0]u8 {
 pub fn setFileProtection(conn: *Conn, slot: usize, on: bool) void {
     const f = conn.member_db[slot] orelse return;
     if (on) addProtected(f) else removeProtected(f);
+}
+
+/// A member's WAL as a connection has it open, for the rename of a
+/// protection change (protect.zig). SQLite's pager holds the shim's file, so
+/// the file under it can be closed and opened again by its new name; Windows
+/// renames no file that SQLite has open (#304). Only while the caller holds
+/// the set alone and the WAL holds no frame: nobody uses the WAL then, and
+/// SQLite takes no lock on it.
+pub const OpenWal = struct {
+    file: *File,
+
+    /// Member `slot`'s WAL; null if `conn` does not have it open.
+    pub fn of(conn: *Conn, slot: usize) ?OpenWal {
+        return .{ .file = conn.member_wal[slot] orelse return null };
+    }
+
+    /// Until `reopen`, every call on the file fails with an I/O error.
+    pub fn close(w: OpenWal) void {
+        _ = realMethods(w.file).xClose.?(w.file.real);
+        w.file.base.pMethods = &closed_methods;
+    }
+
+    /// Open the WAL, which exists, by the name of the layout given by
+    /// `protected`. If that fails the file stays closed: the transition
+    /// fails, and the next open of the set repairs it.
+    pub fn reopen(w: OpenWal, protected: bool) error{Io}!void {
+        const f = w.file;
+        f.path = f.given;
+        if (protected) {
+            const plain = std.mem.span(f.given);
+            @memset(&f.wal_name, 0);
+            _ = std.fmt.bufPrint(f.wal_name[0 .. f.wal_name.len - 2], "{s}" ++ protect.hidden_wal_suffix, .{plain[0 .. plain.len - "-wal".len]}) catch return error.Io;
+            f.path = @ptrCast(&f.wal_name);
+        }
+        if (fault.shouldFail("reopen-wal")) return error.Io;
+        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_WAL;
+        var out_flags: c_int = 0;
+        if (unix_vfs.*.xOpen.?(unix_vfs, f.path, f.real, flags, &out_flags) != c.SQLITE_OK) {
+            if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);
+            return error.Io;
+        }
+        f.base.pMethods = &io_methods;
+        // The rename's caller syncs the directory.
+        f.dir_sync_pending = false;
+    }
+};
+
+/// The methods of a WAL that `OpenWal.close` closed.
+const closed_methods = c.sqlite3_io_methods{
+    .iVersion = 1,
+    .xClose = &closedClose,
+    .xRead = &closedRead,
+    .xWrite = &closedWrite,
+    .xTruncate = &closedTruncate,
+    .xSync = &closedSync,
+    .xFileSize = &closedFileSize,
+    .xLock = &closedSync,
+    .xUnlock = &closedSync,
+    .xCheckReservedLock = &closedCheckReservedLock,
+    .xFileControl = &closedFileControl,
+    .xSectorSize = &closedSectorSize,
+    .xDeviceCharacteristics = &closedDeviceCharacteristics,
+};
+
+fn closedClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
+    forgetWal(asFile(file));
+    return c.SQLITE_OK;
+}
+
+fn closedRead(_: [*c]c.sqlite3_file, _: ?*anyopaque, _: c_int, _: c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_READ;
+}
+
+fn closedWrite(_: [*c]c.sqlite3_file, _: ?*const anyopaque, _: c_int, _: c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_WRITE;
+}
+
+fn closedTruncate(_: [*c]c.sqlite3_file, _: c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_TRUNCATE;
+}
+
+fn closedSync(_: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
+    return c.SQLITE_IOERR_FSYNC;
+}
+
+fn closedFileSize(_: [*c]c.sqlite3_file, _: [*c]c.sqlite3_int64) callconv(.c) c_int {
+    return c.SQLITE_IOERR_FSTAT;
+}
+
+fn closedCheckReservedLock(_: [*c]c.sqlite3_file, _: [*c]c_int) callconv(.c) c_int {
+    return c.SQLITE_IOERR_CHECKRESERVEDLOCK;
+}
+
+fn closedFileControl(_: [*c]c.sqlite3_file, _: c_int, _: ?*anyopaque) callconv(.c) c_int {
+    return c.SQLITE_NOTFOUND;
+}
+
+fn closedSectorSize(_: [*c]c.sqlite3_file) callconv(.c) c_int {
+    return 4096;
+}
+
+fn closedDeviceCharacteristics(_: [*c]c.sqlite3_file) callconv(.c) c_int {
+    return 0;
+}
+
+fn forgetWal(f: *File) void {
+    const conn = connFor(f) orelse return;
+    if (conn.member_wal[f.member] == f) conn.member_wal[f.member] = null;
 }
 
 /// Whether member `slot`'s database file open on `conn` is protected.
@@ -2166,6 +2277,7 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.base.pMethods = null;
     f.real = @ptrCast(@alignCast(@as([*]u8, @ptrCast(f)) + @sizeOf(File)));
     f.path = name;
+    f.given = name;
     f.kind = if (flags & c.SQLITE_OPEN_MAIN_DB != 0) .main_db else if (flags & c.SQLITE_OPEN_WAL != 0) .wal else .other;
     f.member = 0;
     f.conn_id = 0;
@@ -2206,6 +2318,8 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
         if (rawVersions(f)) |bytes| {
             if (protect.versionsProtected(&bytes)) addProtected(f);
         }
+    } else if (f.kind == .wal) {
+        if (connFor(f)) |conn| conn.member_wal[f.member] = f;
     }
     return rc;
 }
@@ -2261,7 +2375,7 @@ fn ioClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
         if (connFor(f)) |conn| {
             if (conn.member_db[f.member] == f) conn.member_db[f.member] = null;
         }
-    }
+    } else if (f.kind == .wal) forgetWal(f);
     return realMethods(f).xClose.?(f.real);
 }
 
@@ -3892,6 +4006,8 @@ pub const Conn = struct {
     /// Each member's schema name on `db` (`Options.schemas`), owned.
     schemas: [max_members][:0]const u8 = schema_names,
     member_db: [max_members]?*File = @splat(null),
+    /// The same for the members' WAL files (`OpenWal`).
+    member_wal: [max_members]?*File = @splat(null),
     /// Each member's `pinMembers` and `writeMarkers` statements, prepared
     /// at first use and kept (`stepCached`).
     pin_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
