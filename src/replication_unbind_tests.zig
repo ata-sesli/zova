@@ -10,6 +10,7 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const replication = @import("replication.zig");
 const standby_module = @import("replication_standby.zig");
 const export_tests = @import("replication_export_tests.zig");
@@ -57,7 +58,7 @@ pub fn pendingUnbind(db: *Database) !bool {
 }
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 /// No file in `dir` whose name starts with `prefix` (a departed store's

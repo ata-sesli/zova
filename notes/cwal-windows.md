@@ -228,7 +228,7 @@ the file open for a moment.
 | `deleteRetired`, `removeRetired`, `sweepRetired` | nobody under the history lock | best effort already |
 | `takeBackSidecar` | nobody | must succeed; busy retry, then the existing "not rolled back" path (fence) |
 | `node_state.remove` | called only by tests today | POSIX delete |
-| `removeDeparted`: files of a store that left the standby | **readers that still have the store attached through SQLite handles** | the delete fails, the files stay until `removeUnmapped` at the next applier open. Already best effort; the cost is disk space. This is the one visible difference from Linux |
+| `removeDeparted`: files of a store that left the standby | **readers that still have the store attached through SQLite handles** | the delete fails, the files stay until `removeUnmapped` at the next applier open. Already best effort; the cost is disk space, and one second for the apply: the first refused file ends the attempt. This is the one visible difference from Linux |
 | `writeMemberFile`: leftovers of an interrupted bootstrap | nobody expected | `Io` becomes `Busy` on a sharing violation |
 | `deletePrepared`, `prune`, `sweepPrepared`, `removeUnlistedPrepares`, `removeSidecarFiles`, export `removeFiles` | nobody, or the own process | close own handles first; busy retry |
 | SQLite's own WAL and `-shm` delete at the last close | SQLite closes its handle first | `winDelete` retries by itself [S, line 54377] |
@@ -645,9 +645,11 @@ So #304 moves **117** tests.
   mounts a tmpfs in a namespace of its own (`unshare`), which only Linux has.
 - The crash suites (#305) keep `fork`, and so do three helpers that only they
   call: `checkExportKill`, `checkOpenSetRecovery` and `checkOpenSetPowerLoss`.
-- Still POSIX only after the move, for PRs 5 and 6: the tests that stop a
-  child with SIGSTOP (it now stops itself in a read of its stdin), and the
-  Unix sockets of `replicated_prepare_process_tests.zig`.
+- Eight tests of `test-replicated-prepare` (kills, power loss and mutations
+  of an enable and a re-mint) use the crash suite's forked jobs. They are not
+  among the 117 or the 105. They are skipped on Windows and belong to #305.
+- `replicated_prepare_process_tests.zig` keeps its Unix sockets: Windows has
+  them too, through `ws2_32`.
 
 ## 9. Effort
 

@@ -70,12 +70,14 @@ pub fn build(b: *std.Build) void {
     // production options (no test hooks); see addZovaBuildOptions. Windows
     // builds without CWAL until #304; src/database/cwal_set.zig rejects every
     // other target at compile time.
-    if (cwalQualified(target.result)) {
+    const windows_cwal = b.option(bool, "windows-cwal", "Compile CWAL into Windows x86_64 builds, to test the port (#304)") orelse false;
+    if (windows_cwal) zova_build_options.addOption(bool, "windows_cwal", true);
+    if (cwalQualified(target.result) or windows_cwal) {
         const cwal_options = b.addOptions();
         cwal_options.addOption(bool, "test_hooks", false);
         PowerLossSweep.default.add(cwal_options);
         cwal_modules = .{
-            .sys = b.addTranslateC(.{
+            .sys = if (target.result.os.tag == .windows) null else b.addTranslateC(.{
                 .root_source_file = b.path("src/cwal/sys.h"),
                 .target = target,
                 .optimize = optimize,
@@ -1051,7 +1053,7 @@ pub fn build(b: *std.Build) void {
             cwal_options.addOption(bool, "test_hooks", test_hooks);
             powerloss.add(cwal_options);
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
-            module.addImport("cwal_sys", cwal.sys);
+            if (cwal.sys) |sys| module.addImport("cwal_sys", sys);
             module.addOptions("cwal_options", cwal_options);
             const cwal_tests = addSpawningTest(b, .{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
             cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
@@ -1076,7 +1078,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         membership_module.addOptions("zova_build_options", zova_build_options);
-        membership_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| membership_module.addImport("cwal_sys", sys);
         membership_module.addOptions("cwal_options", hooked_options);
         membership_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(membership_module, b, sqlite_lib);
@@ -1098,7 +1100,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         repl_crash_module.addOptions("zova_build_options", zova_build_options);
-        repl_crash_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| repl_crash_module.addImport("cwal_sys", sys);
         repl_crash_module.addOptions("cwal_options", hooked_options);
         repl_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(repl_crash_module, b, sqlite_lib);
@@ -1131,7 +1133,7 @@ pub fn build(b: *std.Build) void {
             .error_tracing = true,
         });
         replicated_prepare_module.addOptions("zova_build_options", zova_build_options);
-        replicated_prepare_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| replicated_prepare_module.addImport("cwal_sys", sys);
         replicated_prepare_module.addOptions("cwal_options", hooked_options);
         replicated_prepare_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(replicated_prepare_module, b, sqlite_lib);
@@ -1161,7 +1163,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         oi_crash_module.addOptions("zova_build_options", zova_build_options);
-        oi_crash_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| oi_crash_module.addImport("cwal_sys", sys);
         oi_crash_module.addOptions("cwal_options", hooked_options);
         oi_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(oi_crash_module, b, sqlite_lib);
@@ -1182,7 +1184,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         driver_module.addOptions("zova_build_options", zova_build_options);
-        driver_module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| driver_module.addImport("cwal_sys", sys);
         driver_module.addOptions("cwal_options", hooked_options);
         driver_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(driver_module, b, sqlite_lib);
@@ -1439,9 +1441,9 @@ fn addSpawningTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Ste
     return b.addTest(spawning);
 }
 
-/// CWAL's POSIX bindings and production options, set when the target is
-/// qualified for CWAL.
-const CwalModules = struct { sys: *std.Build.Module, options: *std.Build.Step.Options };
+/// CWAL's POSIX bindings (none on Windows) and production options, set when
+/// CWAL is compiled in.
+const CwalModules = struct { sys: ?*std.Build.Module, options: *std.Build.Step.Options };
 var cwal_modules: ?CwalModules = null;
 
 /// The targets CWAL is qualified on. Keep in step with `qualified` in
@@ -1461,7 +1463,7 @@ fn cwalQualified(target: std.Target) bool {
 fn addZovaBuildOptions(module: *std.Build.Module, zova_build_options: *std.Build.Step.Options) void {
     module.addOptions("zova_build_options", zova_build_options);
     if (cwal_modules) |cwal| {
-        module.addImport("cwal_sys", cwal.sys);
+        if (cwal.sys) |sys| module.addImport("cwal_sys", sys);
         module.addOptions("cwal_options", cwal.options);
     }
 }

@@ -38,6 +38,7 @@
 const std = @import("std");
 const c = @import("sqlite_c");
 const cwal = @import("cwal/cwal.zig");
+const max_path_bytes = @import("cwal/path_limit.zig").max_path_bytes;
 const os = cwal.os;
 const format = @import("replication_format.zig");
 const sidecar_module = @import("replication_sidecar.zig");
@@ -75,7 +76,7 @@ pub const fence_name = "promote";
 
 /// Whether the standby whose main file is `main_path` is being promoted.
 pub fn promoting(main_path: []const u8) bool {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const path = fencePath(&buffer, main_path) catch return false;
     return os.exists(path);
 }
@@ -112,7 +113,7 @@ pub const memberPath = map_module.memberPath;
 /// crash before it leaves a standby that needs a bootstrap, which the
 /// caller deletes and creates again.
 pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const position_path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_position_name, .{bootstrap_dir}, 0) catch return error.Io;
     var record = try readBootstrapPosition(position_path);
     var prepared = try BootstrapPrepared.read(bootstrap_dir, &record);
@@ -127,14 +128,14 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     }
     try Sidecar.createDir(main_path);
 
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, main_path);
     if (record.cut.len > 1) {
-        var members_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var members_buffer: [max_path_bytes]u8 = undefined;
         const members_dir = std.fmt.bufPrintSentinel(&members_buffer, "{s}/" ++ members_name, .{sidecar_dir}, 0) catch return error.Io;
         sidecar_module.cellMkdir("standby", members_dir) catch return error.Io;
         for (record.cut.slice()[1..]) |member| {
-            var to_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var to_buffer: [max_path_bytes]u8 = undefined;
             try copyBootstrapMember(bootstrap_dir, member, try memberPath(&to_buffer, main_path, member.slot, member.incarnation));
             sidecar_module.crashPoint("create-member");
         }
@@ -142,7 +143,7 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
     }
     try sidecar_module.cellSyncDir("standby", sidecar_dir);
     try sidecar_module.writePrepared(sidecar_dir, record.history_id, record.k, prepared.records[0..prepared.len]);
-    var main_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var main_buffer: [max_path_bytes]u8 = undefined;
     try copyBootstrapMember(bootstrap_dir, record.cut.members[0], try memberPath(&main_buffer, main_path, 0, record.cut.members[0].incarnation));
     sidecar_module.crashPoint("create-main");
     try sidecar_module.cellSyncDir("standby", sidecar_module.parentOf(sidecar_dir));
@@ -175,7 +176,7 @@ pub fn checkNode(main_path: []const u8) Error!void {
     };
     const node = read orelse return refuseCopy(main_path, "it has no node state");
     if (node.role != .standby and node.role != .promoting) return refuseCopy(main_path, "its node state is not a standby's");
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const main_z = std.fmt.bufPrintSentinel(&buffer, "{s}", .{main_path}, 0) catch return error.Io;
     const id = cwal.fileId(main_z.ptr) orelse return error.Io;
     if (!node_state.sameInstallation(&node, id)) return refuseCopy(main_path, "it was copied, restored or moved from where it was created");
@@ -200,7 +201,7 @@ const BootstrapPrepared = struct {
     open: sidecar_module.OpenSet = .{},
 
     fn read(bootstrap_dir: []const u8, record: *const Record) Error!BootstrapPrepared {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.bootstrap_prepared_name, .{bootstrap_dir}, 0) catch return error.Io;
         const fd = os.open(path, .{}) catch |err| {
             if (err != error.NotFound) return error.Io;
@@ -230,7 +231,7 @@ const BootstrapPrepared = struct {
             out.len += 1;
             var members = r.prepared.members();
             while (members.next()) |m| {
-                var member_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                var member_buffer: [max_path_bytes]u8 = undefined;
                 const member_path = std.fmt.bufPrintSentinel(&member_buffer, "{s}/{d}.zova", .{ bootstrap_dir, m.slot }, 0) catch return error.Io;
                 try checkStore(m, record.cut.find(m.slot).?.incarnation, if (m.slot == 0) null else fileStoreId(member_path));
             }
@@ -292,7 +293,7 @@ fn readBootstrapPosition(path: [:0]const u8) Error!Record {
 /// Copy `<bootstrap_dir>/<slot>.zova` to the new file `to`, checking its
 /// size and page size against the cut, and sync it.
 fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const u8) Error!void {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const from = std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ bootstrap_dir, member.slot }, 0) catch return error.Io;
     const in = os.open(from, .{}) catch return error.ReplicationNeedsBootstrap;
     defer os.close(in);
@@ -478,7 +479,7 @@ pub const Applier = struct {
         var alone = true;
         defer if (alone) conn.releaseAlone() catch {};
 
-        var stores_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var stores_buffer: [max_path_bytes]u8 = undefined;
         const stores_dir = try promotedDir(&stores_buffer, self.main_path);
         if (os.exists(stores_dir)) return error.DestinationExists;
         var node = try self.promotedNode(promoted, try newestMarker(conn));
@@ -505,7 +506,7 @@ pub const Applier = struct {
         self.releaseFiles();
         sidecar_module.crashPoint("promote-released");
 
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, self.main_path);
         try renameStandby(self.main_path, sidecar_dir, stores_dir, promoted, wait_ms);
         try sidecar_module.cellSyncDir("promote", sidecar_module.parentOf(sidecar_dir));
@@ -658,7 +659,7 @@ pub const Applier = struct {
             var bound_set_id: [32]u8 = undefined;
             _ = std.fmt.hexToBytes(&store_id, columnText(statement, 3)) catch return error.ProtocolViolation;
             _ = std.fmt.hexToBytes(&bound_set_id, columnText(statement, 4)) catch return error.ProtocolViolation;
-            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var path_buffer: [max_path_bytes]u8 = undefined;
             const relative = std.fmt.bufPrint(&path_buffer, "{s}" ++ promoted_dir_suffix ++ "/" ++ members_name ++ "/{d}-{d}.zova", .{ base, slot, member.incarnation }) catch return error.Io;
             const o = node_state.Override.init(slot, kind, columnText(statement, 2), store_id, bound_set_id, member.incarnation, relative) catch return error.ProtocolViolation;
             node.putOverride(o);
@@ -667,7 +668,7 @@ pub const Applier = struct {
     }
 
     fn writeFence(self: *Applier) Error!void {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = try fencePath(&buffer, self.main_path);
         // A fence left by an earlier attempt is kept (`open` finds it and
         // does not come here): only a new one is a create step.
@@ -832,7 +833,7 @@ pub const Applier = struct {
                 const incarnation = cut.find(m.slot).?.incarnation;
                 const bit = @as(u32, 1) << @intCast(m.slot);
                 const store_id: ?[32]u8 = if (m.slot == 0) null else if (written & bit != 0) from_file: {
-                    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                    var buffer: [max_path_bytes]u8 = undefined;
                     break :from_file fileStoreId(try memberPath(&buffer, self.main_path, m.slot, incarnation));
                 } else if (self.applied.cut.find(m.slot)) |have| attached: {
                     // A file the map lists already for this envelope: an
@@ -913,12 +914,12 @@ pub const Applier = struct {
     /// incarnation, replacing what an earlier, interrupted attempt left.
     fn writeMemberFile(self: *Applier, entry: format.EntryView) Error!void {
         if (entry.slot == 0) return error.ReplicationNeedsBootstrap;
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         const dir = try map_module.membersDir(&dir_buffer, self.main_path);
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = try memberPath(&path_buffer, self.main_path, entry.slot, entry.incarnation);
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
-            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var buffer: [max_path_bytes]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return error.Io;
             if (os.exists(name)) try sidecar_module.cellUnlink("member", name);
         }
@@ -939,7 +940,7 @@ pub const Applier = struct {
     fn openConn(self: *Applier) Error!void {
         cwal_set.ensureRegistered();
         const cut = &self.applied.cut;
-        var path_buffers: [sidecar_module.max_members][std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffers: [sidecar_module.max_members][max_path_bytes]u8 = undefined;
         var paths: [sidecar_module.max_members][]const u8 = undefined;
         var slots: [sidecar_module.max_members]u8 = undefined;
         for (cut.slice(), 0..) |member, i| {
@@ -974,7 +975,7 @@ fn applierResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
     const state = records.stateAt(conn.replica_k);
     for (1..sidecar_module.max_members) |slot| {
         const incarnation = state[slot] orelse continue;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = memberPath(&path_buffer, conn.paths[0], @intCast(slot), incarnation) catch return error.Io;
         var schema_buffer: [16]u8 = undefined;
         try out.set(slot, path, schemaName(&schema_buffer, @intCast(slot)));
@@ -1014,7 +1015,7 @@ pub fn readerResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
         const incarnation = state[@intCast(slot)] orelse continue;
         var schema_buffer: [96]u8 = undefined;
         const schema = cwal_set.memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = memberPath(&path_buffer, main_path, @intCast(slot), incarnation) catch return error.Io;
         try out.set(@intCast(slot), path, schema);
     }
@@ -1141,7 +1142,7 @@ fn raiseMarkerCounter(conn: *cwal.Conn, floor: u64) void {
 /// `<main>-stores` for `main_path`, absolute, so that the bound-store rows
 /// that name its files do not depend on the working directory.
 fn promotedDir(buffer: []u8, main_path: []const u8) Error![:0]u8 {
-    var copy_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var copy_buffer: [max_path_bytes]u8 = undefined;
     const copy = std.fmt.bufPrintSentinel(&copy_buffer, "{s}", .{main_path}, 0) catch return error.Io;
     const base = std.fs.path.basename(main_path);
     const parent = sidecar_module.parentOf(copy);
@@ -1162,13 +1163,13 @@ fn removeDeparted(main_path: []const u8, before: *const sidecar_module.Cut, afte
     for (before.slice()) |member| {
         if (member.slot == 0) continue;
         if (after.find(member.slot)) |now| if (now.incarnation == member.incarnation) continue;
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = memberPath(&buffer, main_path, member.slot, member.incarnation) catch continue;
         removeMemberFiles(path);
         removed = true;
     }
     if (!removed) return;
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const dir = map_module.membersDir(&dir_buffer, main_path) catch return;
     sidecar_module.cellSyncDir("member", dir) catch {};
 }
@@ -1182,9 +1183,11 @@ const member_lock_suffixes = [_][]const u8{ "-cwal-own", "-cwal-mgate" };
 /// name), so a handle that still holds a removed lock excludes nobody.
 fn removeMemberFiles(path: [:0]const u8) void {
     for ([_][]const u8{ "-wal", "-shm", "" } ++ member_lock_suffixes) |suffix| {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch continue;
-        if (os.exists(name)) sidecar_module.cellUnlink("member", name) catch {};
+        // Windows deletes no file that SQLite has open, and each refusal
+        // takes a second: leave the rest to `removeUnmapped`.
+        if (os.exists(name)) sidecar_module.cellUnlink("member", name) catch |err| if (err == error.Busy) return;
     }
 }
 
@@ -1194,7 +1197,7 @@ fn removeMemberFiles(path: [:0]const u8) void {
 /// map records (its redo writes it again).
 fn removeUnmapped(main_path: []const u8, map: *const map_module.Writer) void {
     if (cwal.hooks and cwal.fault.mutated("standby-keeps-departed")) return;
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const dir = map_module.membersDir(&dir_buffer, main_path) catch return;
     const io = std.Io.Threaded.global_single_threaded.io();
     var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
@@ -1207,7 +1210,7 @@ fn removeUnmapped(main_path: []const u8, map: *const map_module.Writer) void {
             if (r.present and r.slot == member.slot and r.incarnation == member.incarnation) break true;
         } else false;
         if (mapped) continue;
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, entry.name }, 0) catch continue;
         sidecar_module.cellUnlink("member", path) catch continue;
         removed = true;
@@ -1236,11 +1239,11 @@ fn parseMemberName(name: []const u8) ?struct { slot: u32, incarnation: u64 } {
 /// Best effort: nothing reads these files any more.
 fn removeSidecarFiles(stores_dir: [:0]const u8) void {
     for ([_][]const u8{ sidecar_module.record_name, fence_name, members_name ++ "/" ++ map_module.file_name }) |name| {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ stores_dir, name }, 0) catch continue;
         os.unlink(path) catch {};
     }
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const envelopes = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ sidecar_module.envelopes_name, .{stores_dir}, 0) catch return;
     removeFlatDir(envelopes);
     // The open prepares are in `<main>-prep` now.
@@ -1256,7 +1259,7 @@ fn removeFlatDir(dir: [:0]const u8) void {
     defer handle.close(io);
     var iterator = handle.iterate();
     while (iterator.next(io) catch return) |entry| {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, entry.name }, 0) catch continue;
         os.unlink(path) catch {};
     }

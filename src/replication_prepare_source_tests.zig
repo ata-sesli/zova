@@ -17,6 +17,7 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const os = cwal.os;
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const test_child = @import("test_child.zig");
 const format = @import("replication_format.zig");
@@ -35,13 +36,11 @@ pub fn xidOf(n: u8) Xid {
 }
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepUs(ms * 1000);
 }
 
 fn monotonicMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+    return os.monotonicNs() / std.time.ns_per_ms;
 }
 
 const Member = enum { main, vec };
@@ -175,7 +174,7 @@ fn expectStateOpenSet(db: *Database, want: []const Xid) !void {
 }
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 fn retiredExists(main: [:0]const u8, xid: Xid) !bool {
@@ -950,9 +949,9 @@ test "kills: between release and cut, between retire and release, and between th
 }
 
 fn touch(path: [:0]const u8) !void {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
+    const fd = os.open(path, .{ .access = .write, .create = true }) catch -1;
     if (fd < 0) return error.Io;
-    _ = std.c.close(fd);
+    os.close(fd);
 }
 
 test "retired count: ids with a temp leftover or a retired sidecar, each once; never a live sidecar" {

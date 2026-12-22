@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const format = @import("replication_format.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -104,30 +105,32 @@ const TestDir = struct {
 };
 
 fn fileExists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, 0) == 0;
+    return os.exists(path);
 }
 
 fn fileLen(path: [:0]const u8) !u64 {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    const fd = os.open(path, .{}) catch -1;
     try testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    defer os.close(fd);
+    const end = os.fileSize(fd) orelse -1;
     try testing.expect(end >= 0);
     return @intCast(end);
 }
 
 fn truncateTo(path: [:0]const u8, len: u64) !void {
-    try testing.expectEqual(@as(c_int, 0), @import("cwal_sys").truncate(path.ptr, @intCast(len)));
+    const fd = try os.open(path, .{ .access = .read_write });
+    defer os.close(fd);
+    try os.truncate(fd, len);
 }
 
 fn flipByte(path: [:0]const u8, offset: u64) !void {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    const fd = os.open(path, .{ .access = .read_write }) catch -1;
     try testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var byte: [1]u8 = undefined;
-    try testing.expectEqual(@as(isize, 1), std.c.pread(fd, &byte, 1, @intCast(offset)));
+    try testing.expectEqual(@as(isize, 1), os.pread(fd, &byte, 1, offset));
     byte[0] ^= 0xff;
-    try testing.expectEqual(@as(isize, 1), std.c.pwrite(fd, &byte, 1, @intCast(offset)));
+    try testing.expectEqual(@as(isize, 1), os.pwrite(fd, &byte, 1, offset));
 }
 
 var events: [32]sidecar_module.Sidecar.Event = undefined;
@@ -433,7 +436,7 @@ test "damage other than a torn tail, or a gap after the record, needs bootstrap"
             // Envelope 2's segment is not the last: not a torn append.
             .middle_envelope => try flipByte(try dir.segment(&buffer, 2), format.segment_header_len + 60),
             .segment_header => try flipByte(try dir.segment(&buffer, 2), 30),
-            .gap => try testing.expectEqual(@as(c_int, 0), std.c.unlink((try dir.segment(&buffer, 2)).ptr)),
+            .gap => try os.unlink(try dir.segment(&buffer, 2)),
             .record => {
                 const path = try dir.path(&buffer, "apply", .{});
                 try flipByte(path, 20);

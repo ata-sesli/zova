@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const replication = @import("replication.zig");
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const test_child = @import("test_child.zig");
@@ -35,13 +36,11 @@ fn createSet(buf: []u8, tmp: *std.testing.TmpDir) ![:0]const u8 {
 }
 
 fn monotonicNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return os.monotonicNs();
 }
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepUs(ms * 1000);
 }
 
 /// Wait until the history's last cut reaches `k`, 5 s at most.
@@ -188,8 +187,10 @@ test "commit wake-up: a commit on another handle wakes a waiter of the commit se
     const Wait = struct {
         fn main(conn: *cwal_set.Conn, seen: u64, elapsed: *u64) void {
             const start = monotonicNs();
-            // Without a wake-up this sleeps 10 s.
-            cwal_set.waitCommit(conn, seen, 10 * std.time.ns_per_s, 10 * std.time.ns_per_s);
+            // Without a wake-up this sleeps 10 s; Windows has none across
+            // processes and polls.
+            const poll_ns: u64 = if (os.has_wait_primitive) 10 * std.time.ns_per_s else 10 * std.time.ns_per_ms;
+            cwal_set.waitCommit(conn, seen, 10 * std.time.ns_per_s, poll_ns);
             elapsed.* = monotonicNs() - start;
         }
     };

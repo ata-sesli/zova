@@ -50,6 +50,7 @@
 
 const std = @import("std");
 const cwal = @import("cwal/cwal.zig");
+const max_path_bytes = @import("cwal/path_limit.zig").max_path_bytes;
 const os = cwal.os;
 const format = @import("replication_format.zig");
 const defaultIo = @import("database/paths.zig").defaultIo;
@@ -459,11 +460,11 @@ pub fn preparedPath(buffer: []u8, dir: []const u8, xid: *const format.Xid) Error
 /// their ids yet: what an earlier, interrupted attempt left is replaced.
 pub fn writePrepared(dir: [:0]const u8, history_id: HistoryId, k: u64, records: []const format.PreparedView) Error!void {
     if (records.len == 0) return;
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const prepared_dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}/" ++ prepared_name, .{dir}, 0) catch return error.Io;
     cellMkdir("prepared", prepared_dir) catch |err| if (err != error.Exists) return error.Io;
     for (records) |record| {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = try preparedPath(&buffer, dir, &record.xid);
         if (os.exists(path)) try cellUnlink("prepared", path);
         const fd = try cellCreate("prepared", path);
@@ -486,11 +487,11 @@ pub fn writePrepared(dir: [:0]const u8, history_id: HistoryId, k: u64, records: 
 /// Make `bytes` the prepare file of `xid` in `<main>-prep` (#416), durable
 /// on return. One an interrupted promotion left is replaced.
 pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []const u8) Error!void {
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const dir = cwal.Conn.sidecarDir(&dir_buffer, main_path) catch return error.Io;
     cellMkdir("prep", dir) catch |err| if (err != error.Exists) return error.Io;
     if (cwal.hooks and cwal.fault.mutated("remint-tmp-in-place")) return writePrepareFileInPlace(main_path, dir, xid, bytes);
-    var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var tmp_buffer: [max_path_bytes]u8 = undefined;
     const tmp = cwal.Conn.sidecarPath(&tmp_buffer, main_path, xid, true) catch return error.Io;
     if (os.exists(tmp)) try cellUnlink("prep", tmp);
     {
@@ -501,9 +502,9 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
         if (!(cwal.hooks and cwal.fault.mutated("promote-prep-unsynced"))) try cellSync("prep", fd, .full);
     }
     crashPoint("promote-prep-written");
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
-    (if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else os.rename(tmp, path)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell("prep").rename(tmp, path) else os.rename(tmp, path)) catch |err| return cwal.ioOrBusy(err);
     crashPoint("promote-prep-renamed");
     try cellSyncDir("prep", dir);
     // `<main>-prep` itself may be new, also when an attempt that failed
@@ -513,7 +514,7 @@ pub fn writePrepareFile(main_path: []const u8, xid: *const format.Xid, bytes: []
 
 /// Test mutation (#489): the file replaced in place, unsynced.
 fn writePrepareFileInPlace(main_path: []const u8, dir: [:0]const u8, xid: *const format.Xid, bytes: []const u8) Error!void {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const path = cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io;
     if (os.exists(path)) try cellUnlink("prep", path);
     const fd = try cellCreate("prep", path);
@@ -533,7 +534,7 @@ pub fn removeUnlistedPrepares(main_path: []const u8, open: *const OpenSet) Error
         var progress = false;
         for (ids[0..@min(n, ids.len)]) |*xid| {
             if (open.find(xid) != null) continue;
-            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var buffer: [max_path_bytes]u8 = undefined;
             try cellUnlink("prep", cwal.Conn.sidecarPath(&buffer, main_path, xid, false) catch return error.Io);
             progress = true;
         }
@@ -541,7 +542,7 @@ pub fn removeUnlistedPrepares(main_path: []const u8, open: *const OpenSet) Error
         if (!progress or n <= ids.len) break;
     }
     if (!removed) return;
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     try cellSyncDir("prep", cwal.Conn.sidecarDir(&dir_buffer, main_path) catch return error.Io);
 }
 
@@ -553,14 +554,14 @@ pub fn dirPath(buffer: []u8, main_path: []const u8) Error![:0]u8 {
 
 /// Whether `main_path` has a sidecar directory, valid or not.
 pub fn exists(main_path: []const u8) bool {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const dir = dirPath(&buffer, main_path) catch return false;
     return os.exists(dir);
 }
 
 /// Read the current apply record without taking the standby's lock.
 pub fn readRecord(main_path: []const u8) Error!Record {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ dir_suffix ++ "/" ++ record_name, .{main_path}, 0) catch return error.Io;
     const fd = os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
     defer os.close(fd);
@@ -581,7 +582,7 @@ pub const Positions = struct { received: Position, applied: Position };
 pub fn readPositions(allocator: std.mem.Allocator, main_path: []const u8) Error!Positions {
     const record = try readRecord(main_path);
     var received_k = record.k;
-    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var dir_buffer: [max_path_bytes]u8 = undefined;
     const envelopes = std.fmt.bufPrintSentinel(&dir_buffer, "{s}" ++ dir_suffix ++ "/" ++ envelopes_name, .{main_path}, 0) catch return error.Io;
     var names: std.ArrayList(u64) = .empty;
     defer names.deinit(allocator);
@@ -599,7 +600,7 @@ pub fn readPositions(allocator: std.mem.Allocator, main_path: []const u8) Error!
     }
     std.mem.sort(u64, names.items, {}, std.sort.asc(u64));
     scan: for (names.items) |first_k| {
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{d:0>20}" ++ segment_extension, .{ envelopes, first_k }, 0) catch return error.Io;
         // Deleted under the scan: the record covers it now.
         const fd = os.open(path, .{}) catch continue;
@@ -687,7 +688,7 @@ pub const Sidecar = struct {
     /// exist yet (`DestinationExists`). Until `createRecord` the standby
     /// needs a bootstrap, so a caller can put files in it first.
     pub fn createDir(main_path: []const u8) Error!void {
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         const dir = try dirPath(&dir_buffer, main_path);
         cellMkdir("record", dir) catch |err| return if (err == error.Exists) error.DestinationExists else error.Io;
     }
@@ -695,12 +696,12 @@ pub const Sidecar = struct {
     /// The second half of `create`: `envelopes/` and the apply record, then
     /// the directories down to the parent's.
     pub fn createRecord(main_path: []const u8, initial: *const Record) Error!void {
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         const dir = try dirPath(&dir_buffer, main_path);
-        var envelopes_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var envelopes_buffer: [max_path_bytes]u8 = undefined;
         const envelopes_dir = std.fmt.bufPrintSentinel(&envelopes_buffer, "{s}/" ++ envelopes_name, .{dir}, 0) catch return error.Io;
         cellMkdir("record", envelopes_dir) catch return error.Io;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
         const fd = try cellCreate("record", path);
         defer os.close(fd);
@@ -720,10 +721,10 @@ pub const Sidecar = struct {
     /// delete segments the record covers. What it relies on is durable
     /// first (see the module comment).
     pub fn open(allocator: std.mem.Allocator, main_path: []const u8) Error!Sidecar {
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         const dir = allocator.dupeSentinel(u8, try dirPath(&dir_buffer, main_path), 0) catch return error.NoMemory;
         errdefer allocator.free(dir);
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ record_name, .{dir}, 0) catch return error.Io;
         const fd = os.open(path, .{ .access = .read_write }) catch return error.ReplicationNeedsBootstrap;
         errdefer os.close(fd);
@@ -766,7 +767,7 @@ pub const Sidecar = struct {
         if (!(cwal.hooks and cwal.fault.mutated("open-record-unsynced"))) try cellSync("record", self.record_fd, .full);
         if (!first or (cwal.hooks and cwal.fault.mutated("open-dirs-unsynced"))) return;
         try cellSyncDir("record", self.dir);
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         try cellSyncDir("record", parentOf(std.fmt.bufPrintSentinel(&buffer, "{s}", .{self.dir}, 0) catch return error.Io));
     }
 
@@ -842,7 +843,7 @@ pub const Sidecar = struct {
     /// Delete `xid`'s record file; a missing one is fine. Its id is in no
     /// durable apply record an open could take.
     fn deletePrepared(self: *Sidecar, xid: *const format.Xid) Error!void {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = try preparedPath(&buffer, self.dir, xid);
         if (!os.exists(path)) return;
         try cellUnlink("prepared", path);
@@ -864,7 +865,7 @@ pub const Sidecar = struct {
     /// The record file of the open `xid`; the caller frees it. A missing
     /// one is `ReplicationNeedsBootstrap`.
     pub fn readPrepared(self: *const Sidecar, xid: *const format.Xid) Error![]u8 {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const fd = os.open(try preparedPath(&buffer, self.dir, xid), .{}) catch |err| return if (err == error.NotFound) error.ReplicationNeedsBootstrap else error.Io;
         defer os.close(fd);
         const size = fileSize(fd) orelse return error.Io;
@@ -879,7 +880,7 @@ pub const Sidecar = struct {
     /// and not deleted yet. Neither is a prepared vote.
     fn sweepPrepared(self: *Sidecar) Error!void {
         const io = defaultIo();
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buffer, "{s}/" ++ prepared_name, .{self.dir}, 0) catch return error.Io;
         // Created with the first record.
         if (!os.exists(path) or cwal.fault.mutated("prep-sweep-skipped")) return;
@@ -967,7 +968,7 @@ pub const Sidecar = struct {
     }
 
     fn openSegment(self: *const Sidecar, first_k: u64, flags: os.OpenFlags) Error!c_int {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         return os.open(try self.segmentPath(&buffer, first_k), flags) catch error.Io;
     }
 
@@ -977,7 +978,7 @@ pub const Sidecar = struct {
         self.segments.ensureUnusedCapacity(self.allocator, 1) catch return error.NoMemory;
         if (self.tail_fd >= 0) os.close(self.tail_fd);
         self.tail_fd = -1;
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = try self.segmentPath(&buffer, first_k);
         const fd = try cellCreate("store", path);
         self.tail_fd = fd;
@@ -986,7 +987,7 @@ pub const Sidecar = struct {
         try cellWrite("store", fd, &header, 0);
         try cellSync("store", fd, .full);
         try self.reached(.segment_created);
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         try cellSyncDir("store", try self.envelopesDir(&dir_buffer));
         try self.reached(.segment_dir_synced);
         self.segments.appendAssumeCapacity(.{ .first_k = first_k, .last_k = first_k - 1, .len = format.segment_header_len });
@@ -999,7 +1000,7 @@ pub const Sidecar = struct {
         for (self.segments.items, 0..) |segment, i| {
             if (segment.last_k > self.record.k) break;
             if (i == self.segments.items.len - 1) break;
-            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var buffer: [max_path_bytes]u8 = undefined;
             try cellUnlink("store", try self.segmentPath(&buffer, segment.first_k));
             try self.reached(.segment_deleted);
             removed += 1;
@@ -1042,7 +1043,7 @@ pub const Sidecar = struct {
                     // A segment whose creation a crash cut short holds no
                     // envelope: its header is synced before any append.
                     if (last and size <= format.segment_header_len) {
-                        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                        var buffer: [max_path_bytes]u8 = undefined;
                         try cellUnlink("store", try self.segmentPath(&buffer, first_k));
                         continue;
                     }
@@ -1087,7 +1088,7 @@ pub const Sidecar = struct {
             // An empty last segment (a crash right after its creation) is
             // deleted: the next receive starts the segment it needs.
             if (last and segment.last_k < segment.first_k) {
-                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                var buffer: [max_path_bytes]u8 = undefined;
                 try cellUnlink("store", try self.segmentPath(&buffer, first_k));
                 continue;
             }
@@ -1109,7 +1110,7 @@ pub const Sidecar = struct {
 
     fn listSegments(self: *Sidecar, names: *std.ArrayList(u64)) Error!void {
         const io = defaultIo();
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buffer: [max_path_bytes]u8 = undefined;
         const path = try self.envelopesDir(&buffer);
         var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.ReplicationNeedsBootstrap;
         defer dir.close(io);
@@ -1167,12 +1168,12 @@ fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) Error!void {
 }
 
 pub fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) Error!void {
-    (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else os.unlink(path)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else os.unlink(path)) catch |err| return cwal.ioOrBusy(err);
 }
 
 /// `rename(2)` within one directory.
 pub fn cellRename(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) Error!void {
-    (if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else os.rename(from, to)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else os.rename(from, to)) catch |err| return cwal.ioOrBusy(err);
 }
 
 pub fn cellMkdir(comptime cell: []const u8, path: [:0]const u8) os.Error!void {
@@ -1192,7 +1193,7 @@ pub const SyncKind = os.SyncKind;
 /// `path`'s parent directory, NUL-terminated in place of the last separator,
 /// or "." for a bare name.
 pub fn parentOf(path: [:0]u8) [:0]const u8 {
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
+    const slash = os.lastSeparator(path) orelse return ".";
     if (slash == 0) return "/";
     path[slash] = 0;
     return path[0..slash :0];

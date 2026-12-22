@@ -7,6 +7,7 @@
 //! (`Win32 handles are the same size on 32-bit and 64-bit Windows`), so the
 //! integer is the handle itself.
 const std = @import("std");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const w = std.os.windows;
 const cwal = @import("cwal.zig");
 const FileId = cwal.FileId;
@@ -15,7 +16,7 @@ const FileStamp = cwal.FileStamp;
 /// The failures that callers tell apart; `Io` is every other one.
 pub const Error = error{ NotFound, Exists, Busy, NotEmpty, Io };
 
-pub const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+pub const PathBuf = [max_path_bytes]u8;
 
 const k32 = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, w.DWORD, w.DWORD, ?*w.SECURITY_ATTRIBUTES, w.DWORD, w.DWORD, ?w.HANDLE) callconv(.winapi) w.HANDLE;
@@ -240,12 +241,16 @@ pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
 /// needs write access.
 pub fn openDir(path: [*:0]const u8) Error!c_int {
     const fd = try openWith(path, generic_read | generic_write, 3, flag_backup_semantics);
-    var info: ByHandle = undefined;
-    if (k32.GetFileInformationByHandle(handle(fd), &info) == 0 or info.attributes & attribute_directory == 0) {
+    if (!isDirectory(fd)) {
         close(fd);
         return error.Io;
     }
     return fd;
+}
+
+fn isDirectory(fd: c_int) bool {
+    var info: ByHandle = undefined;
+    return k32.GetFileInformationByHandle(handle(fd), &info) != 0 and info.attributes & attribute_directory != 0;
 }
 
 fn openWith(path: [*:0]const u8, wanted: u32, disposition: u32, flags: u32) Error!c_int {
@@ -318,9 +323,12 @@ pub fn fileSize(fd: c_int) ?i64 {
 /// SQLite's VFS for this system.
 pub const vfs_name = "win32";
 
-/// The last separator of a path, `\\` or `/`.
+/// What separates the components of a path.
+pub const separators = "\\/";
+
+/// The last separator of a path.
 pub fn lastSeparator(path: []const u8) ?usize {
-    return std.mem.lastIndexOfAny(u8, path, "\\/");
+    return std.mem.lastIndexOfAny(u8, path, separators);
 }
 
 /// FlushFileBuffers reaches the disk, so SQLite needs no setting for it.
@@ -402,7 +410,13 @@ fn renameOnce(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     const fd = try openEntry(from, generic_write, flag_backup_semantics);
     defer close(fd);
     const len = @offsetOf(Info, "name") + (name.len + 1) * 2;
-    try check(k32.SetFileInformationByHandle(handle(fd), file_rename_info_ex, &info, @intCast(@max(len, 24))));
+    if (k32.SetFileInformationByHandle(handle(fd), file_rename_info_ex, &info, @intCast(@max(len, 24))) == 0) {
+        const err = failed();
+        // A directory with an open file in it: ACCESS_DENIED, although this
+        // handle may rename it.
+        const denied = @backingInt(w.GetLastError()) == 5;
+        return if (denied and isDirectory(fd)) error.Busy else err;
+    }
     // Not `Busy`: the file has its new name.
     if (k32.FlushFileBuffers(handle(fd)) == 0) return error.Io;
 }

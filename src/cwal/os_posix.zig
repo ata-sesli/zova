@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("cwal_sys");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const FileId = cwal.FileId;
 const FileStamp = cwal.FileStamp;
 
@@ -19,7 +20,7 @@ pub const Error = error{ NotFound, Exists, Busy, NotEmpty, Io };
 /// process that has ended holds nothing.
 pub const remnant_ms: u64 = 0;
 
-pub const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+pub const PathBuf = [max_path_bytes]u8;
 
 fn failed() Error {
     return switch (std.c._errno().*) {
@@ -143,9 +144,12 @@ pub const SyncKind = enum {
 /// SQLite's VFS for this system.
 pub const vfs_name = "unix";
 
+/// What separates the components of a path.
+pub const separators = "/";
+
 /// The last separator of a path.
 pub fn lastSeparator(path: []const u8) ?usize {
-    return std.mem.lastIndexOfScalar(u8, path, '/');
+    return std.mem.lastIndexOfAny(u8, path, separators);
 }
 
 /// Darwin's fsync neither flushes the drive's write cache nor orders writes;

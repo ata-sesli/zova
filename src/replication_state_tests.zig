@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -172,9 +173,9 @@ test "create, load and store: the archive is synced before the state that permit
 
     var archive_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const archive_path = try testingDbPath(&archive_buffer, tmp.sub_path[0..], "segment");
-    const archive = std.c.open(archive_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(c_uint, 0o644));
+    const archive = os.open(archive_path, .{ .access = .read_write, .create = true }) catch -1;
     try testing.expect(archive >= 0);
-    defer _ = std.c.close(archive);
+    defer os.close(archive);
 
     file.trace = record;
     event_count = 0;
@@ -226,7 +227,11 @@ test "opening a missing or short state file fails closed" {
     try repl_state.File.create(main, &initial);
     var state_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const state_path = try std.fmt.bufPrintSentinel(&state_buffer, "{s}-repl/state", .{main}, 0);
-    try testing.expectEqual(@as(c_int, 0), @import("cwal_sys").truncate(state_path.ptr, repl_state.slot_len));
+    {
+        const fd = try os.open(state_path, .{ .access = .read_write });
+        defer os.close(fd);
+        try os.truncate(fd, repl_state.slot_len);
+    }
     var file = try repl_state.File.open(main);
     defer file.close();
     try testing.expectError(error.ReplicationStateCorrupt, file.load());
@@ -327,14 +332,14 @@ pub fn checkLoadAfterChange() !void {
     // Any other change: a corrupt newest slot falls back to the older one.
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}-repl/state", .{main}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
+    const fd = os.open(path, .{ .access = .read_write }) catch -1;
     try testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var byte: [1]u8 = undefined;
     const offset = repl_state.slot_len + repl_state.header_len;
-    try testing.expectEqual(@as(isize, 1), std.c.pread(fd, &byte, 1, offset));
+    try testing.expectEqual(@as(isize, 1), os.pread(fd, &byte, 1, offset));
     byte[0] ^= 0xff;
-    try testing.expectEqual(@as(isize, 1), std.c.pwrite(fd, &byte, 1, offset));
+    try testing.expectEqual(@as(isize, 1), os.pwrite(fd, &byte, 1, offset));
     try testing.expect(try a.lock(true));
     state = try a.load();
     try testing.expectEqual(@as(u64, 0), state.durable_k);

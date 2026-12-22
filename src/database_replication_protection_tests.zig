@@ -10,6 +10,7 @@ const cwal_set = @import("database/cwal_set.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const os = cwal.os;
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
@@ -57,23 +58,23 @@ fn createEnabledSet(paths: *const Paths) !void {
 }
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 fn rawVersions(path: [:0]const u8) ![2]u8 {
-    const fd = std.c.open(path.ptr, .{}, @as(c_uint, 0));
+    const fd = os.open(path, .{}) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer os.close(fd);
     var bytes: [2]u8 = undefined;
-    if (std.c.pread(fd, &bytes, 2, 18) != 2) return error.Read;
+    if (os.pread(fd, &bytes, 2, 18) != 2) return error.Read;
     return bytes;
 }
 
 fn fileSize(path: [:0]const u8) !i64 {
-    const fd = std.c.open(path.ptr, .{}, @as(c_uint, 0));
+    const fd = os.open(path, .{}) catch -1;
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    defer os.close(fd);
+    const end = os.fileSize(fd) orelse -1;
     if (end < 0) return error.Seek;
     return end;
 }
@@ -248,14 +249,14 @@ test "enable removes a leftover replication state directory" {
     try paths.init(&tmp);
     try createCwalSet(&paths);
     // A state directory with a state that names another history.
-    try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(paths.state_dir.ptr, 0o755));
+    try os.mkdir(paths.state_dir.ptr);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const state = try std.fmt.bufPrintSentinel(&buffer, "{s}/state", .{paths.state_dir}, 0);
     {
-        const fd = std.c.open(state.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
+        const fd = os.open(state, .{ .access = .write, .create = true }) catch -1;
         try std.testing.expect(fd >= 0);
-        _ = std.c.write(fd, "stale", 5);
-        _ = std.c.close(fd);
+        _ = os.pwrite(fd, "stale", 5, 0);
+        os.close(fd);
     }
     // Without node state it is no leftover of this node: a copy, fail
     // closed (#402).

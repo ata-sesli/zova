@@ -8,6 +8,7 @@ const std = @import("std");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const filesystem = @import("database/filesystem.zig");
 const replication = @import("replication.zig");
 const replication_export = if (cwal_set.available) @import("replication_export.zig") else struct {};
@@ -27,13 +28,11 @@ pub fn cut(db: *Database) !u64 {
 }
 
 fn monotonicNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return os.monotonicNs();
 }
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepUs(ms * 1000);
 }
 
 /// A replication-enabled source (main with table `t`, vector store `vec`
@@ -115,7 +114,7 @@ pub fn expectSame(source: *Database, standby_path: [:0]const u8, rounds: usize) 
 }
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 test "export: a standby created from an exported bootstrap starts at its cut and follows the source" {
@@ -496,10 +495,10 @@ fn expectFullWidth(node: *const node_state.State) !void {
 pub fn expectStoreUnder(db: *Database, main: [:0]const u8) !void {
     var info = (try db.namedStoreInfo(testing.allocator, .vector, "vec")).?;
     defer info.deinit(testing.allocator);
-    var real: [std.c.PATH_MAX]u8 = undefined;
+    var real: os.PathBuf = undefined;
     var prefix: [std.fs.max_path_bytes]u8 = undefined;
-    const want = try std.fmt.bufPrint(&prefix, "{s}-stores/members/", .{std.mem.span(std.c.realpath(main.ptr, &real).?)});
-    try testing.expect(std.mem.startsWith(u8, info.path, want));
+    const want = try std.fmt.bufPrint(&prefix, "{s}-stores/members/", .{os.realPath(main, &real).?});
+    try testing.expect(@import("zova_test_support.zig").testingPathStartsWith(info.path, want));
 }
 
 test "promotion A to B to C: each promotion ends its history in the node state, and each node routes its own files" {

@@ -20,6 +20,7 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const replication = @import("replication.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -39,10 +40,10 @@ fn open(path: [:0]const u8) !Database {
 fn fileSize(path: []const u8) u64 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return 0;
-    const fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
+    const fd = os.open(z, .{}) catch -1;
     if (fd < 0) return 0;
-    defer _ = std.c.close(fd);
-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    defer os.close(fd);
+    const end = os.fileSize(fd) orelse -1;
     return if (end < 0) 0 else @intCast(end);
 }
 
@@ -182,7 +183,7 @@ const ReaderThread = struct {
                 return err;
             };
             stmt.deinit();
-            if (self.hold_ms != 0) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = @intCast(self.hold_ms * std.time.ns_per_ms) }, null);
+            if (self.hold_ms != 0) os.sleepUs(self.hold_ms * std.time.us_per_ms);
             try db.commit();
             self.reads += 1;
             self.longest = @max(self.longest, monotonicMs() - start);
@@ -269,7 +270,5 @@ test "#590: a read that stays open makes the writer wait only a few times" {
 }
 
 fn monotonicMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @intCast(ts.sec * std.time.ms_per_s + @divTrunc(ts.nsec, std.time.ns_per_ms));
+    return os.monotonicNs() / std.time.ns_per_ms;
 }

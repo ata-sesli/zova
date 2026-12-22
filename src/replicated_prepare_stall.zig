@@ -10,6 +10,7 @@ const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const test_child = @import("test_child.zig");
 
 const c = std.c;
+const os = cwal.os;
 const print = std.debug.print;
 
 /// When a retry is first reported.
@@ -46,7 +47,7 @@ pub const Retry = struct {
     }
 
     fn report(r: *const Retry, now: u64, err: anyerror, trace: ?*const std.builtin.StackTrace) void {
-        print("stall: process {d}, {s}: {t} after {d} ms, attempts so far: Busy {d}, Conflict {d}\n", .{ c.getpid(), std.mem.sliceTo(&r.op, 0), err, now - r.start, r.busy, r.conflict });
+        print("stall: process {d}, {s}: {t} after {d} ms, attempts so far: Busy {d}, Conflict {d}\n", .{ os.processId(), std.mem.sliceTo(&r.op, 0), err, now - r.start, r.busy, r.conflict });
         if (trace) |t| {
             print("stall: the last attempt's error came from\n", .{});
             std.debug.dumpErrorReturnTrace(t);
@@ -73,7 +74,7 @@ fn state(main: [:0]const u8) void {
 fn openBeside(main: []const u8, comptime suffix: []const u8, writable: bool) c_int {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buf, "{s}" ++ suffix, .{main}, 0) catch return -1;
-    return c.open(path.ptr, .{ .ACCMODE = if (writable) .RDWR else .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
+    return os.open(path, .{ .access = if (writable) .read_write else .read }) catch -1;
 }
 
 fn entry(comptime what: []const u8, i: usize, e: *const cwal.Entry) void {
@@ -88,9 +89,9 @@ fn sharedPage(main: []const u8) void {
     var page: cwal.SnapPage = undefined;
     var tries: usize = 0;
     while (true) : (tries += 1) {
-        if (c.pread(fd, std.mem.asBytes(&page), @sizeOf(cwal.SnapPage), 0) != @sizeOf(cwal.SnapPage)) return print("  short shared page\n", .{});
+        if (os.pread(fd, std.mem.asBytes(&page), @sizeOf(cwal.SnapPage), 0) != @sizeOf(cwal.SnapPage)) return print("  short shared page\n", .{});
         var seq: u64 = 0;
-        _ = c.pread(fd, std.mem.asBytes(&seq), 8, 0);
+        _ = os.pread(fd, std.mem.asBytes(&seq), 8, 0);
         if ((seq == page.seq and seq % 2 == 0) or tries == 1000) break;
     }
     const d = &page.data[page.cur & 1];
@@ -203,22 +204,22 @@ fn nameOf(e: *const c.dirent) []const u8 {
 
 /// Every file of the test with its size, and the wal-index of each member.
 fn files(main: []const u8) void {
+    const io = std.testing.io;
     const dir_path = std.fs.path.dirname(main) orelse return;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = c.opendir((std.fmt.bufPrintSentinel(&buf, "{s}", .{dir_path}, 0) catch return).ptr) orelse return;
-    while (c.readdir(dir)) |e| {
-        const name = nameOf(e);
-        const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir_path, name }, 0) catch continue;
-        const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
-        if (fd < 0) continue;
-        const size = c.lseek(fd, 0, c.SEEK.END);
-        if (std.mem.endsWith(u8, name, "-shm")) walIndex(name, fd) else print("  {s}: {d} bytes\n", .{ name, size });
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return) |e| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir_path, e.name }, 0) catch continue;
+        const fd = os.open(path, .{}) catch continue;
+        if (std.mem.endsWith(u8, e.name, "-shm")) walIndex(e.name, fd) else print("  {s}: {d} bytes\n", .{ e.name, os.fileSize(fd) orelse -1 });
     }
 }
 
 fn walIndex(name: []const u8, fd: c_int) void {
     var head: [136]u8 align(8) = undefined;
-    if (c.pread(fd, &head, head.len, 0) != head.len) return print("  {s}: short\n", .{name});
+    if (!os.readLocked(fd, &head)) return print("  {s}: short\n", .{name});
     const words: *const [34]u32 = @ptrCast(&head);
     print("  {s}: header copies {s}, change {d}, mxFrame {d}, salts {x}, nBackfill {d}, nBackfillAttempted {d}, read marks {any}\n", .{ name, if (std.mem.eql(u8, head[0..48], head[48..96])) "equal" else "DIFFER", words[2], words[4], head[32..40], words[24], words[32], words[25..30].* });
 }
