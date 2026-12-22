@@ -61,7 +61,7 @@ Statements about Zova itself come from reading the code at `e4198b2a`.
 | `mmap` of `-cwal-snap` | `CreateFileMappingW`, `MapViewOfFile` | Views of one file are coherent between processes [[D]][CreateFileMappingW]; new bytes of a grown file are not guaranteed to be zero [[D]][CreateFileMappingW] | Atomics on the view work as on POSIX. Growth writes explicit zeros, under the gate |
 | `msync`/`fsync` of the page | `FlushViewOfFile`, then `FlushFileBuffers` | `FlushViewOfFile` alone does not wait for the disk [[D]][FlushViewOfFile] | Same order: page on disk before the step that relies on it |
 | `stat` dev, ino, nlink, btime | `GetFileInformationByHandle`; creation time | Section 5 | Section 5 |
-| `realpath`, path compare | `GetFinalPathNameByHandleW`, case-insensitive compare | Resolves junctions and links [[D]][GetFinalPathNameByHandleW] | Aliases still end at one identity; identity, not the name, decides |
+| `realpath`, path compare | `GetFinalPathNameByHandleW`, case-insensitive compare | Resolves junctions and links [[D]][GetFinalPathNameByHandleW] | Aliases still end at one identity; identity, not the name, decides. As built, SQLite on Windows resolves nothing, so the engine gives it the resolved name: a junction, a symbolic link, a short name or another letter case leads to the same set and the same side files |
 | `fsync`, `F_FULLFSYNC` | `FlushFileBuffers` | Needs `GENERIC_WRITE` [[D]][FlushFileBuffers] | Same place in every sequence. The open mode of each handle that syncs gets write access |
 | directory `fsync` | none documented | Section 5.3 | Section 5.3 |
 | `rename`, `unlink`, `rmdir`, `ftruncate` | section 3 | Open handles block them | Section 3 |
@@ -217,6 +217,11 @@ another handle refuses for at most one second, and then return `Busy`, which
 the engine passes on instead of `Io`. The time does not depend on the busy
 timeout, since a connection without one must not fail because a scanner had
 the file open for a moment.
+
+An enable of replication that ends this way after its first step undoes what
+it did, so `Busy` still means that nothing changed. A disable cannot: its
+history is already gone. It returns `Busy`, its handle stays read-only, and
+the next read-write open finishes it, as after a crash.
 
 ### 3.6 Every delete
 
@@ -580,6 +585,15 @@ meet it, for microseconds.
   that is too long must fail when the set is created or the feature is
   enabled, not halfway. Decision 10.
 
+As built (`filesystem.requireCwal`): the longest name is
+`<main>-standby/members/<slot>-<incarnation>.zova-cwal-mgate`, 56 characters,
+so the full path of a CWAL set's main file can have at most 203 characters,
+and that of a store 248 (it adds only `-cwal-mgate`). The same limit holds for
+every CWAL set, replicated or not, so enabling replication later cannot fail
+on it. A longer path is `CantOpen` with a detail that names the limit, at
+create, migration to CWAL, a switch to CWAL, bind, split, open, and creating
+or opening a standby. Plain WAL sets are not checked.
+
 ### 6.4 `src/database/filesystem.zig`
 
 On Windows every path is reported as local and writable. CWAL needs:
@@ -590,6 +604,21 @@ On Windows every path is reported as local and writable. CWAL needs:
   `UnsupportedFilesystem` on anything but NTFS, because file ids on FAT,
   exFAT and ReFS cannot carry alias safety (5.1). Plain WAL stays available
   there. Decision 9.
+
+As built, each question goes to a handle of the directory, so a junction, a
+mapped drive or a `subst` drive counts as what it leads to:
+
+- network: the final path of the handle starts with `\\?\UNC\`. Not
+  `GetDriveTypeW`, which only sees the drive letter it is given;
+- read-only volume: `FILE_READ_ONLY_VOLUME`;
+- a directory or file this process may not write: an open that asks for the
+  right to add a file (or write data) is denied. The read-only attribute of a
+  directory means nothing on Windows;
+- the file system name: `GetVolumeInformationByHandleW`. `requireCwal`
+  refuses at the same places as the path limit.
+
+The network, read-only volume and read-only directory rules hold for plain WAL
+too, as on Linux and macOS.
 
 ## 7. The split into PRs
 

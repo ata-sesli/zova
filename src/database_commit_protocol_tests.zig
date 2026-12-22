@@ -281,9 +281,11 @@ test "a CWAL flag still only in the WAL is refused without a checkpoint" {
 /// Whether another process sees a lock of this process on SQLite's shared
 /// byte range of `path` (its SHARED lock: 510 bytes from 2 past the pending
 /// byte at 1 GiB). A child process asks with F_GETLK, which reports only
-/// other processes' locks. POSIX locks: the CWAL platforms only.
+/// other processes' locks. Windows has no such question: the child tries
+/// the lock.
 const lock_probe = if (cwal_available) struct {
-    const sys = @import("cwal_sys");
+    const windows = @import("builtin").os.tag == .windows;
+    const sys = if (windows) struct {} else @import("cwal_sys");
 
     /// The child's body: its exit code is the answer, or 2.
     fn seen(path: [:0]const u8) void {
@@ -291,6 +293,12 @@ const lock_probe = if (cwal_available) struct {
     }
 
     fn look(path: [:0]const u8) u8 {
+        if (comptime windows) {
+            const os = @import("cwal/cwal.zig").os;
+            const handle = os.open(path.ptr, .{ .access = .read_write }) catch return 2;
+            defer os.close(handle);
+            return @intFromBool(!os.tryProcessLock(handle, 0x40000000 + 2));
+        }
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
         if (fd < 0) return 2;
         var fl = std.mem.zeroes(sys.struct_flock);
@@ -321,7 +329,8 @@ const lock_probe = if (cwal_available) struct {
 // SHARED lock that another handle of this process holds as a WAL
 // connection: another process could then take the file EXCLUSIVE and, as
 // SQLite's last connection, checkpoint and delete the WAL that handle uses.
-// Control: a raw open and close does drop it.
+// Control: a raw open and close does drop it. A Windows lock belongs to its
+// handle, so there it does not.
 test "a second open in this process keeps the first handle's database-file lock (#528)" {
     if (!cwal_available) return error.SkipZigTest;
     for ([_]Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| {
@@ -346,9 +355,8 @@ test "a second open in this process keeps the first handle's database-file lock 
         defer second.deinit();
         try std.testing.expect(try lock_probe.held(path));
 
-        const fd = std.c.open(path.ptr, .{ .CLOEXEC = true });
-        try std.testing.expect(fd >= 0);
-        _ = std.c.close(fd);
-        try std.testing.expect(!try lock_probe.held(path));
+        var raw = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+        raw.close(std.testing.io);
+        try std.testing.expectEqual(lock_probe.windows, try lock_probe.held(path));
     }
 }

@@ -5,6 +5,7 @@
 //! rows, and the same bytes except page 1 bytes 24-27 and 92-99 (P-R7).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
 const format = @import("replication_format.zig");
@@ -18,6 +19,7 @@ const c = @import("sqlite_c");
 const sqlite = @import("sqlite.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const node_state = @import("cwal/node_state.zig");
+const windows_tests = @import("database_windows_tests.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const os = cwal.os;
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
@@ -1383,4 +1385,60 @@ test "promotion: a promotion stopped after the rename refuses a reader until a w
     try node_state.write(fixture.main, &node);
     try checkPromotingRepair(fixture.main);
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+}
+
+test "a node state another process does not share makes a standby's create and promotion Busy, and both can be done again (Windows)" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    var node_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const node_path = try std.fmt.bufPrint(&node_buffer, "{s}-node", .{fixture.main});
+
+    // Before the rename of the standby: it stays one, fenced, and is
+    // promoted when asked again.
+    var holder = try windows_tests.Holder.start(node_path);
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        try testing.expectError(error.Busy, handle.promote());
+    }
+    try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
+    try holder.end();
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        _ = try handle.promote();
+    }
+
+    // After it, with only the role `promoted` missing: the next read-write
+    // open writes that.
+    var node = (try node_state.read(fixture.main)).?;
+    node.role = .promoting;
+    try node_state.write(fixture.main, &node);
+    holder = try windows_tests.Holder.start(node_path);
+    try testing.expectError(error.Busy, standby.finishPromotion(fixture.main));
+    try testing.expectError(error.Busy, Database.open(fixture.main));
+    try holder.end();
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
+    try testing.expectEqual(node_state.Role.promoted, (try node_state.read(fixture.main)).?.role);
+
+    // A create that finds an older node state in use leaves its files, as a
+    // crash does: they are deleted before the next try.
+    var bootstrap_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bootstrap = try std.fmt.bufPrint(&bootstrap_buffer, "{s}/bootstrap", .{fixture.dir});
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrintSentinel(&other_buffer, "{s}/other.zova", .{fixture.dir}, 0);
+    var other_node_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other_node = try std.fmt.bufPrint(&other_node_buffer, "{s}-node", .{other});
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = other_node, .data = "old" });
+    holder = try windows_tests.Holder.start(other_node);
+    try testing.expectError(error.Busy, replication.Standby.create(other, bootstrap));
+    try testing.expectError(error.DestinationExists, replication.Standby.create(other, bootstrap));
+    try holder.end();
+    var other_dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.Io.Dir.cwd().deleteFile(io(), other);
+    try std.Io.Dir.cwd().deleteTree(io(), try std.fmt.bufPrint(&other_dir_buffer, "{s}-standby", .{other}));
+    try replication.Standby.create(other, bootstrap);
+    var handle = try replication.Standby.open(testing.allocator, other);
+    handle.close();
 }

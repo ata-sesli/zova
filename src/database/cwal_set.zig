@@ -713,6 +713,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
         for (0..members.len) |index| {
             member_paths[index] = members.paths[index];
             member_schemas[index] = members.schemas[index];
+            try filesystem.requireCwal(members.paths[index], if (index == 0) .main else .store);
         }
         var cwal_options: cwal.Options = .{
             .mode = .cwal,
@@ -2525,6 +2526,18 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     };
     try stopAfter(db, .repl_enable_checkpoints);
 
+    enableProtected(conn, db, &node, &initial) catch |err| {
+        // Windows only (#304): another program keeps a file of the set open
+        // in a way that refuses its rename. Undo, so `Busy` means nothing
+        // changed; if the undo is refused too, the handle turns read-only
+        // and the next read-write open undoes it (`transitionUnfinished`).
+        if (err == error.Busy) rollBackReplication(conn, db) catch {};
+        return err;
+    };
+}
+
+/// Steps 4 to 6 of `enableReplication`.
+fn enableProtected(conn: *Conn, db: *sqlite.Database, node: *node_state.State, initial: *repl_state.State) Error!void {
     for (1..cwal.max_members) |slot| {
         if (!conn.has(slot)) continue;
         try setProtection(conn, db, slot, true);
@@ -2534,11 +2547,11 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     try stopAfter(db, .repl_enable_protect_main);
 
     initial.history_id = node.current.?;
-    repl_state.File.create(main_path, &initial) catch return error.CantOpen;
+    repl_state.File.create(conn.paths[0], initial) catch |err| return if (err == error.Busy) error.Busy else error.CantOpen;
     try stopAfter(db, .repl_enable_state);
 
     node.role = .enabled;
-    try writeNode(conn, &node);
+    try writeNode(conn, node);
 }
 
 /// The preflight of an enable over outstanding prepares (#416), with the
@@ -3349,6 +3362,13 @@ pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     try rollBackReplication(conn, db);
     // No history is left to need them (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
+}
+
+/// Whether an enable or a disable that failed left the set between the two
+/// layouts. The handle must not write to it then; the next read-write open
+/// rolls it back (`finishReplicationTransition`).
+pub fn transitionUnfinished(conn: *Conn, db: *sqlite.Database) bool {
+    return (replicationLayout(conn, db) catch return true) == .interrupted;
 }
 
 /// Roll back the interrupted enable or disable an open found

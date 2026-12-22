@@ -1201,7 +1201,7 @@ const fuzz_corpus = @import("fuzz_corpus.zig");
 fn expectCanonicalNode(bytes: []const u8) !void {
     const state = node_state.decode(bytes) catch |err| switch (err) {
         error.NodeStateCorrupt, error.UnsupportedZovaVersion => return,
-        error.Io => return err,
+        error.Io, error.Busy => return err,
     };
     const again = try encodeAlloc(&state);
     defer testing.allocator.free(again);

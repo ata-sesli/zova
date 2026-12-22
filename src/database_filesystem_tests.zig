@@ -9,10 +9,30 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
 
-fn chmod(path: []const u8, mode: std.c.mode_t) !void {
+/// Allow or deny this process to write `path`: the file's bytes, or new
+/// files in the directory.
+fn chmod(path: []const u8, mode: u16) !void {
+    if (comptime builtin.os.tag == .windows) return denyWrites(path, mode & 0o200 == 0);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{path}, 0);
     if (std.c.chmod(path_z.ptr, mode) != 0) return error.Unexpected;
+}
+
+/// Windows has no mode bits: deny everyone, administrators too, the right to
+/// write data (a directory: to add a file) and to append, on `path` alone.
+fn denyWrites(path: []const u8, deny: bool) !void {
+    const everyone = "*S-1-1-0";
+    const argv: []const []const u8 = if (deny)
+        &.{ "icacls", path, "/deny", everyone ++ ":(WD,AD)" }
+    else
+        &.{ "icacls", path, "/remove:d", everyone };
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    if (!std.meta.eql(result.term, .{ .exited = 0 })) {
+        std.debug.print("icacls {s}: {any}: {s}{s}\n", .{ path, result.term, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
 }
 
 fn rowCount(db: *Database) !i64 {
@@ -31,8 +51,10 @@ fn exists(path: []const u8, suffix: []const u8) bool {
 /// The protocols a database can be created with on this build.
 const protocols: []const Database.CommitProtocol = if (cwal_available) &.{ .cwal, .plain_wal } else &.{.plain_wal};
 
-/// Chmod is no barrier to root.
+/// Chmod is no barrier to root. What `denyWrites` does is one to every
+/// Windows account.
 fn skipIfRoot() !void {
+    if (comptime builtin.os.tag == .windows) return;
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     if (std.c.getuid() == 0) return error.SkipZigTest;
 }
@@ -250,6 +272,129 @@ test "creating a database on read-only media returns ReadOnly" {
     filesystem.test_override = .read_only_filesystem;
     try std.testing.expectError(error.ReadOnly, Database.create(path));
     try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.ReadOnly).?, "read-only filesystem") != null);
+    try std.testing.expect(!exists(path, ""));
+}
+
+test "CWAL needs NTFS and room for its names on Windows; plain WAL does not" {
+    if (!cwal_available) return error.SkipZigTest;
+    defer filesystem.test_cwal_place = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const plain_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "plain.zova");
+    const cwal_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "cwal.zova");
+    const store_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "objects.zova");
+    const new_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "new.zova");
+    const source = try testingDbPath(&buffers[4], tmp.sub_path[0..], "old.zova");
+    const io = std.testing.io;
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/format-15.zova", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(fixture);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source, .data = fixture });
+    try createWithRow(cwal_path, .cwal);
+    try zova.createObjectStore(store_path);
+
+    const Refusal = struct { place: filesystem.CwalPlace, err: anyerror, detail: []const u8 };
+    for ([_]Refusal{
+        .{ .place = .{ .file_system = "exFAT", .path_len = 20 }, .err = error.UnsupportedFilesystem, .detail = "is on exFAT; a CWAL set on Windows needs NTFS" },
+        .{ .place = .{ .file_system = "NTFS", .path_len = 249 }, .err = error.CantOpen, .detail = "has 249 characters; on Windows a CWAL set's" },
+    }) |refusal| {
+        filesystem.test_cwal_place = null;
+        var live = try Database.open(cwal_path);
+        defer live.deinit();
+        filesystem.test_cwal_place = refusal.place;
+
+        try std.testing.expectError(refusal.err, Database.create(new_path));
+        const detail = filesystem.takeDetail(refusal.err).?;
+        try std.testing.expect(std.mem.indexOf(u8, detail, refusal.detail) != null);
+        try std.testing.expectError(refusal.err, Database.open(cwal_path));
+        try std.testing.expectError(refusal.err, live.bindNamedStore(.object, "default", store_path));
+        try std.testing.expectError(refusal.err, live.splitNamedStore(.graph, "default", new_path));
+        try std.testing.expectError(refusal.err, zova.migrateDatabase(source, new_path, .{ .commit_protocol = .cwal }));
+        try std.testing.expectError(refusal.err, @import("replication.zig").Standby.create(new_path, "none"));
+        try std.testing.expectError(refusal.err, @import("replication.zig").Standby.open(std.testing.allocator, new_path));
+        try std.testing.expect(!exists(new_path, ""));
+
+        // The refused switch leaves the plain set as it was.
+        try createWithRow(plain_path, .plain_wal);
+        defer std.Io.Dir.cwd().deleteFile(io, plain_path) catch {};
+        var db = try Database.open(plain_path);
+        defer db.deinit();
+        try std.testing.expectError(refusal.err, db.setCommitProtocol(.cwal));
+        try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
+        try db.exec("insert into t values (2)");
+        try std.testing.expectEqual(@as(i64, 2), try rowCount(&db));
+    }
+
+    // The longest main path is shorter than the longest store path.
+    filesystem.test_cwal_place = .{ .file_system = "NTFS", .path_len = filesystem.cwalPathMax(.main) };
+    try filesystem.requireCwal("a.zova", .main);
+    filesystem.test_cwal_place = .{ .file_system = "ntfs", .path_len = filesystem.cwalPathMax(.main) + 1 };
+    try std.testing.expectError(error.CantOpen, filesystem.requireCwal("a.zova", .main));
+    try filesystem.requireCwal("a.zova", .store);
+}
+
+test "every name CWAL and replication add to main's fits a Windows path" {
+    const slot_and_incarnation = "31-18446744073709551615.zova";
+    const id = "0123456789abcdef0123456789abcdef";
+    const number = "18446744073709551615";
+    const main_max = filesystem.cwalPathMax(.main);
+    for ([_][]const u8{
+        "-cwal-alive",
+        "-node.new",
+        "-prep/" ++ id ++ ".zprep-retired",
+        "-prep/" ++ id ++ ".zprep.tmp",
+        "-repl/segment-" ++ number,
+        "-repl/archive-" ++ number ++ ".new",
+        "-standby/envelopes/" ++ number ++ ".seg",
+        "-standby/prepared/" ++ id,
+        "-standby/members/map.new",
+        "-standby/members/" ++ slot_and_incarnation ++ "-cwal-mgate",
+        "-stores/members/" ++ slot_and_incarnation ++ "-cwal-mgate",
+    }) |suffix| try std.testing.expect(main_max + suffix.len <= 259);
+    // A standby's stores, and a promoted one's, are members themselves.
+    try std.testing.expect(main_max + ("-standby/members/" ++ slot_and_incarnation).len <= filesystem.cwalPathMax(.store));
+}
+
+test "Windows refuses a CWAL path that is too long before it makes a file" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (!cwal_available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var full_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = full_buffer[0..try tmp.dir.realPath(std.testing.io, &full_buffer)];
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    // One character over the limit, then exactly at it.
+    for ([_]usize{ 1, 0 }) |over| {
+        const name_len = filesystem.cwalPathMax(.main) + over - dir.len - 1 - ".zova".len;
+        @memset(buffer[0..name_len], 'n');
+        const name = try std.testing.allocator.dupe(u8, buffer[0..name_len]);
+        defer std.testing.allocator.free(name);
+        const path = try std.fmt.bufPrintSentinel(&buffer, "{s}\\{s}.zova", .{ dir, name }, 0);
+        if (over == 0) {
+            try createWithRow(path, .cwal);
+            continue;
+        }
+        try std.testing.expectError(error.CantOpen, Database.create(path));
+        try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.CantOpen).?, "characters; on Windows") != null);
+        try std.testing.expect(!exists(path, ""));
+        try createWithRow(path, .plain_wal);
+    }
+}
+
+test "Windows refuses a database on a network share" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var full_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = full_buffer[0..try tmp.dir.realPath(std.testing.io, &full_buffer)];
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    // The administrators' share of the drive the test runs on.
+    const share = try std.fmt.bufPrint(&buffer, "\\\\localhost\\{c}$\\{s}", .{ dir[0], dir[3..] });
+    if (!filesystem.canAccess(share, .{})) return error.SkipZigTest;
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}\\new.zova", .{share}, 0);
+    try std.testing.expectError(error.UnsupportedFilesystem, Database.create(path));
+    try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.UnsupportedFilesystem).?, "is on a network share") != null);
     try std.testing.expect(!exists(path, ""));
 }
 

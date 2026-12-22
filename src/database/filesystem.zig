@@ -2,7 +2,8 @@
 //! read-only on read-only media or in a read-only directory, and never on a
 //! network filesystem, whose locks and shared mappings are not coherent
 //! across hosts. CWAL and plain WAL follow the same rules, and neither falls
-//! back to a rollback journal.
+//! back to a rollback journal. On Windows CWAL needs more of its place
+//! (`requireCwal`, #304).
 //!
 //! `classify` runs on main's directory at create and open, on a store's
 //! directory at bind, store creation and split, and on the destination's
@@ -38,9 +39,9 @@ pub fn classify(dir_path: []const u8) Error!Location {
     if (builtin.is_test) {
         if (test_override) |location| return location;
     }
-    // The browser build has no host filesystem; Windows checks come with
-    // #304.
-    if (wasm_opfs or builtin.os.tag == .windows) return .local_writable;
+    // The browser build has no host filesystem.
+    if (wasm_opfs) return .local_writable;
+    if (comptime builtin.os.tag == .windows) return windows.location(if (dir_path.len == 0) "." else dir_path);
     var buffer: [std.c.PATH_MAX]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&buffer, "{s}", .{if (dir_path.len == 0) "." else dir_path}, 0) catch return error.CantOpen;
     const info = try statDirectory(dir);
@@ -74,6 +75,70 @@ pub fn requireWritableLocal(path: []const u8) Error!void {
     }
 }
 
+pub const CwalRole = enum {
+    main,
+    store,
+
+    /// Room for the longest name CWAL adds to the member's own: for main,
+    /// the member gate of a store in a standby's sidecar directory.
+    fn longestSuffix(role: CwalRole) usize {
+        return switch (role) {
+            .main => "-standby/members/31-18446744073709551615.zova-cwal-mgate".len,
+            .store => "-cwal-mgate".len,
+        };
+    }
+};
+
+/// The longest path Windows takes without the `\\?\` prefix, which Zova
+/// does not use (#304): `MAX_PATH` less the terminating zero.
+const windows_path_max = 259;
+
+/// The longest full path, in UTF-16 units, of a CWAL member on Windows.
+pub fn cwalPathMax(role: CwalRole) usize {
+    return windows_path_max - role.longestSuffix();
+}
+
+/// What `requireCwal` looks at.
+pub const CwalPlace = struct {
+    /// The file system's name, as Windows gives it.
+    file_system: []const u8,
+    /// The length of the member's full path in UTF-16 units.
+    path_len: usize,
+};
+
+/// Test builds only: the place `requireCwal` checks instead of looking, on
+/// every platform.
+pub var test_cwal_place: if (builtin.is_test) ?CwalPlace else void = if (builtin.is_test) null else {};
+
+/// Refuse a CWAL set member at `path` (the file need not exist) where
+/// Windows cannot hold one (#304), each with a detail naming why:
+///
+/// - `UnsupportedFilesystem` on anything but NTFS, whose file ids tell a
+///   member from its aliases;
+/// - `CantOpen` if a name that CWAL or replication later puts beside the
+///   file would be too long for Windows. So it fails here, not halfway
+///   through a commit or an enable.
+///
+/// Plain WAL has neither limit. Nothing to check on other platforms.
+pub fn requireCwal(path: []const u8, role: CwalRole) Error!void {
+    var name: [64]u8 = undefined;
+    const place: CwalPlace = place: {
+        if (builtin.is_test) {
+            if (test_cwal_place) |place| break :place place;
+        }
+        if (comptime builtin.os.tag != .windows) return;
+        break :place try windows.cwalPlace(path, &name);
+    };
+    if (!std.ascii.eqlIgnoreCase(place.file_system, "NTFS")) {
+        setDetail(error.UnsupportedFilesystem, "{s} is on {s}; a CWAL set on Windows needs NTFS (plain WAL does not)", .{ path, place.file_system });
+        return error.UnsupportedFilesystem;
+    }
+    if (place.path_len > cwalPathMax(role)) {
+        setDetail(error.CantOpen, "the full path of {s} has {d} characters; on Windows a CWAL set's {s} file can have at most {d}", .{ path, place.path_len, @tagName(role), cwalPathMax(role) });
+        return error.CantOpen;
+    }
+}
+
 /// `UnsupportedFilesystem`, with a detail naming `dir` and its filesystem
 /// type.
 pub fn networkError(dir: []const u8, name: []const u8) Error {
@@ -104,7 +169,8 @@ pub fn takeDetail(err: anyerror) ?[]const u8 {
 
 /// This process can write `path`.
 pub fn isWritable(path: []const u8) bool {
-    if (wasm_opfs or builtin.os.tag == .windows) return true;
+    if (wasm_opfs) return true;
+    if (comptime builtin.os.tag == .windows) return windows.writable(path);
     return canAccess(path, .{ .write = true });
 }
 
@@ -125,9 +191,9 @@ pub fn immutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8
 pub const opens_immutable = !wasm_opfs;
 
 fn nativeImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
-    const windows = builtin.os.tag == .windows;
-    var resolved_buffer: [if (windows) std.Io.Dir.max_path_bytes else std.c.PATH_MAX]u8 = undefined;
-    const resolved: []const u8 = if (windows) resolved: {
+    const on_windows = builtin.os.tag == .windows;
+    var resolved_buffer: [if (on_windows) std.Io.Dir.max_path_bytes else std.c.PATH_MAX]u8 = undefined;
+    const resolved: []const u8 = if (on_windows) resolved: {
         const len = std.Io.Dir.cwd().realPathFile(@import("paths.zig").defaultIo(), path, &resolved_buffer) catch return error.CantOpen;
         break :resolved resolved_buffer[0..len];
     } else resolved: {
@@ -138,9 +204,9 @@ fn nativeImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]
     var uri: std.ArrayList(u8) = .empty;
     errdefer uri.deinit(allocator);
     // `file:///C:/dir/name`: SQLite takes the drive from after the slash.
-    try uri.appendSlice(allocator, if (windows) "file:///" else "file:");
+    try uri.appendSlice(allocator, if (on_windows) "file:///" else "file:");
     for (resolved) |byte| switch (byte) {
-        '\\' => try uri.append(allocator, if (windows) '/' else byte),
+        '\\' => try uri.append(allocator, if (on_windows) '/' else byte),
         '%', '?', '#' => try uri.print(allocator, "%{X:0>2}", .{byte}),
         else => try uri.append(allocator, byte),
     };
@@ -260,6 +326,94 @@ pub fn darwinNetworkName(name: []const u8) ?[]const u8 {
     }
     return null;
 }
+
+/// The questions Windows answers through a handle, so a junction, a
+/// symbolic link, a mapped or substituted drive counts as what it leads to.
+const windows = struct {
+    const w = std.os.windows;
+
+    extern "kernel32" fn CreateFileW([*:0]const u16, w.DWORD, w.DWORD, ?*w.SECURITY_ATTRIBUTES, w.DWORD, w.DWORD, ?w.HANDLE) callconv(.winapi) w.HANDLE;
+    extern "kernel32" fn CloseHandle(w.HANDLE) callconv(.winapi) c_int;
+    extern "kernel32" fn GetFinalPathNameByHandleW(w.HANDLE, [*]u16, w.DWORD, w.DWORD) callconv(.winapi) w.DWORD;
+    extern "kernel32" fn GetFullPathNameW([*:0]const u16, w.DWORD, [*]u16, ?*?[*:0]u16) callconv(.winapi) w.DWORD;
+    extern "kernel32" fn GetVolumeInformationByHandleW(w.HANDLE, ?[*]u16, w.DWORD, ?*w.DWORD, ?*w.DWORD, ?*w.DWORD, ?[*]u16, w.DWORD) callconv(.winapi) c_int;
+
+    /// `FILE_WRITE_DATA` of a file, `FILE_ADD_FILE` of a directory.
+    const write_data = 0x2;
+    const read_attributes = 0x80;
+    /// `FILE_READ_ONLY_VOLUME`.
+    const read_only_volume = 0x80000;
+
+    const WideBuf = [w.PATH_MAX_WIDE:0]u16;
+
+    fn widen(path: []const u8, buf: *WideBuf) Error![:0]const u16 {
+        // No path has more UTF-16 units than bytes.
+        if (path.len > buf.len) return error.CantOpen;
+        const len = std.unicode.wtf8ToWtf16Le(buf, path) catch return error.CantOpen;
+        buf[len] = 0;
+        return buf[0..len :0];
+    }
+
+    /// Open the file or directory `path` with `wanted` access, sharing
+    /// everything, or say why not.
+    fn open(path: []const u8, wanted: w.DWORD) error{ CantOpen, AccessDenied }!w.HANDLE {
+        var buf: WideBuf = undefined;
+        const wide = widen(path, &buf) catch return error.CantOpen;
+        // Share read, write and delete; OPEN_EXISTING; BACKUP_SEMANTICS,
+        // which a directory needs.
+        const h = CreateFileW(wide.ptr, wanted, 0x7, null, 3, 0x02000000, null);
+        if (h != w.INVALID_HANDLE_VALUE) return h;
+        return if (w.GetLastError() == .ACCESS_DENIED) error.AccessDenied else error.CantOpen;
+    }
+
+    fn location(dir: []const u8) Error!Location {
+        const h = open(dir, read_attributes) catch return error.CantOpen;
+        defer _ = CloseHandle(h);
+        var buf: WideBuf = undefined;
+        if (finalPath(h, &buf)) |path| {
+            if (std.mem.startsWith(u16, path, std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\UNC\\"))) return .{ .network = "a network share" };
+        }
+        var flags: w.DWORD = 0;
+        if (GetVolumeInformationByHandleW(h, null, 0, null, null, &flags, null, 0) != 0 and flags & read_only_volume != 0) return .read_only_filesystem;
+        return if (writable(dir)) .local_writable else .read_only_directory;
+    }
+
+    /// False only if the system denies it: a file that another process does
+    /// not share stays writable, and the open that follows reports it.
+    fn writable(path: []const u8) bool {
+        const h = open(path, write_data) catch |err| return err != error.AccessDenied;
+        _ = CloseHandle(h);
+        return true;
+    }
+
+    /// The path a handle leads to, with the `\\?\` before it; null on a file
+    /// system that does not tell.
+    fn finalPath(h: w.HANDLE, buf: *WideBuf) ?[]const u16 {
+        const len = GetFinalPathNameByHandleW(h, buf, buf.len, 0);
+        return if (len == 0 or len >= buf.len) null else buf[0..len];
+    }
+
+    fn cwalPlace(path: []const u8, name_buffer: *[64]u8) Error!CwalPlace {
+        const h = open(std.fs.path.dirname(path) orelse ".", read_attributes) catch return error.CantOpen;
+        defer _ = CloseHandle(h);
+        var name: [16:0]u16 = undefined;
+        if (GetVolumeInformationByHandleW(h, null, 0, null, null, null, &name, name.len) == 0) return error.CantOpen;
+        const name_len = std.unicode.wtf16LeToWtf8(name_buffer, std.mem.sliceTo(&name, 0));
+
+        // CWAL and SQLite use the path as given, and CWAL also the one with
+        // the directory's links resolved.
+        var given_buf: WideBuf = undefined;
+        var buf: WideBuf = undefined;
+        const given = GetFullPathNameW((try widen(path, &given_buf)).ptr, buf.len, &buf, null);
+        if (given == 0 or given >= buf.len) return error.CantOpen;
+        var len: usize = given;
+        if (finalPath(h, &buf)) |dir| {
+            const base = try widen(std.fs.path.basename(path), &given_buf);
+            len = @max(len, dir.len - "\\\\?\\".len + 1 + base.len);
+        }
+        return .{ .file_system = name_buffer[0..name_len], .path_len = len };
+    }
+};
 
 test "classify names every network filesystem it refuses" {
     const linux_table = [_]struct { u64, ?[]const u8 }{

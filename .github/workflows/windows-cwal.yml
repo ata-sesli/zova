@@ -10,6 +10,8 @@ on:
       - src/replication*.zig
       - src/replicated_prepare*.zig
       - src/database/**
+      - src/database_*.zig
+      - src/zova.zig
       - src/test_child.zig
       - src/test_child_runner.zig
       - src/test_cwal_root.zig
@@ -35,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        step: [test-cwal-1, test-cwal-2, test-cwal-3, test-replication]
+        step: [test-cwal-1, test-cwal-2, test-cwal-3, test-replication, test-core]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
