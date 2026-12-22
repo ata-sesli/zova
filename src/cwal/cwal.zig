@@ -1165,12 +1165,12 @@ const overlay = struct {
             undone_dir_ops += 1;
             if (op.handed) handed_lost += 1;
             switch (op.kind) {
-                .create => os.unlink(op.path) catch {},
+                .create => must(os.unlink(op.path), op.path),
                 .rename => {
-                    os.rename(op.path, op.from.?) catch {};
-                    if (op.saved) |s| os.rename(s, op.path) catch {};
+                    must(os.rename(op.path, op.from.?), op.path);
+                    if (op.saved) |s| must(os.rename(s, op.path), op.path);
                 },
-                .unlink => os.rename(op.saved.?, op.path) catch {},
+                .unlink => must(os.rename(op.saved.?, op.path), op.path),
                 .mkdir => removeTree(op.path),
                 .rmdir => os.mkdir(op.path) catch {},
             }
@@ -1194,20 +1194,29 @@ const overlay = struct {
         }
     }
 
+    /// A step of a crash that must happen: skipped, the sweep would count a
+    /// loss that it did not make. An entry that is already gone is fine.
+    fn must(result: os.Error!void, path: []const u8) void {
+        result catch |err| if (err != error.NotFound) {
+            std.debug.print("power-loss model: {s}: {t}\n", .{ path, err });
+            os.exit(70);
+        };
+    }
+
     fn powerLoss() void {
         for (slots.items) |*slot| {
             if (slot.deleted) |saved| {
                 if (fault.random() % 2 == 0) {
                     // The deletion (and any re-creation) is lost.
-                    os.rename(saved, slot.path) catch {};
+                    must(os.rename(saved, slot.path), slot.path);
                     revived += 1;
                     if (slot.handed) handed_lost += 1;
                     continue;
                 }
-                os.unlink(saved) catch {};
+                must(os.unlink(saved), saved);
             }
             if (slot.created and fault.random() % 3 == 0) {
-                os.unlink(slot.path) catch {};
+                must(os.unlink(slot.path), slot.path);
                 lost_entries += 1;
                 if (slot.handed) handed_lost += 1;
                 continue;
@@ -1259,6 +1268,27 @@ const overlay = struct {
                 os.close(fd);
             } else |_| {}
         }
+    }
+};
+
+/// Test builds only (#304): the power-loss model renames and deletes files
+/// that this process has open. Windows refuses that for a file that SQLite
+/// opened, without FILE_SHARE_DELETE, so SQLite's opens get it while the
+/// model is on.
+const share_delete = struct {
+    const w = std.os.windows;
+    const CreateFile = fn ([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?w.HANDLE) callconv(.winapi) w.HANDLE;
+    var create_file: ?*const CreateFile = null;
+
+    fn install() void {
+        if (builtin.os.tag != .windows or create_file != null) return;
+        create_file = @ptrCast(unix_vfs.*.xGetSystemCall.?(unix_vfs, "CreateFileW"));
+        std.debug.assert(unix_vfs.*.xSetSystemCall.?(unix_vfs, "CreateFileW", @ptrCast(&open)) == c.SQLITE_OK);
+    }
+
+    fn open(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?w.HANDLE) callconv(.winapi) w.HANDLE {
+        const share_delete_flag = 0x4;
+        return create_file.?(path, access, if (fault.powerLoss()) share | share_delete_flag else share, security, disposition, flags, template);
     }
 };
 
@@ -2249,6 +2279,7 @@ pub fn register() void {
     if (hooks) registerHooks();
     unix_vfs = c.sqlite3_vfs_find(os.vfs_name);
     std.debug.assert(unix_vfs != null);
+    if (hooks) share_delete.install();
     cwal_vfs = unix_vfs.*;
     cwal_vfs.iVersion = 2;
     cwal_vfs.pNext = null;
