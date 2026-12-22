@@ -4188,6 +4188,9 @@ pub const Conn = struct {
     /// The wal-index before the rebuild that runs now: its first header copy
     /// and nBackfillAttempted.
     rebuild_start: ?struct { hdr: [48]u8, attempted: u32 } = null,
+    /// This handle's SQLite found main's wal-index empty and rebuilt it: no
+    /// handle had it mapped (`aloneAfterMapping`).
+    main_index_new: bool = false,
     /// Per member: this handle holds an exclusive lock on the checkpoint
     /// byte that the counter includes.
     ckpt_ex: [max_members]bool = @splat(false),
@@ -4333,10 +4336,7 @@ pub const Conn = struct {
             // Recover as the first handle would have. Close without a
             // checkpoint: the rebuilt state may be torn.
             conn.log("alone after mapping", .{});
-            _ = c.sqlite3_db_config(conn.db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
-            conn.finalizeCached();
-            _ = c.sqlite3_close_v2(conn.db);
-            conn.db = null;
+            conn.closeUnchecked();
             if (fault.mutated("no-early-heads")) conn.readShmHeads();
             try conn.recoverAlone();
             try conn.openSqlite(options);
@@ -4429,13 +4429,40 @@ pub const Conn = struct {
 
     /// After openSqlite, while the gate is held: whether no other handle has
     /// the set open any more although one had at the `-alive` check.
+    ///
+    /// Every live handle has main's wal-index mapped (`openCoordination`). So
+    /// if SQLite made that index anew just now, whoever still holds `-alive`
+    /// is a dead process whose locks the system has not all released: Windows
+    /// does that some time after the death, in no documented order (#304).
+    /// Wait for it, within the busy timeout, instead of trusting an index
+    /// rebuilt without recovery; `Busy` if the lock stays. A store's index
+    /// says nothing: a live handle can have the store not attached yet, and
+    /// `pinMapped` looks at what happened to a store meanwhile.
     fn aloneAfterMapping(conn: *Conn) Error!bool {
         if (conn.opened_alone or fault.mutated("no-late-alone")) return false;
-        if (lock(conn.alive_fd, .exclusive, .no_wait)) return true;
-        // A failed conversion drops the shared lock (flock(2)). Take it back:
-        // only openers holding the gate take `-alive` exclusively.
-        if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
-        return false;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (true) {
+            if (lock(conn.alive_fd, .exclusive, .no_wait)) return true;
+            // A failed conversion drops the shared lock (flock(2)). Take it
+            // back: only openers holding the gate take `-alive` exclusively.
+            if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+            if (!conn.main_index_new or fault.mutated("no-lingering-alive")) return false;
+            if (monotonicNs() >= deadline) {
+                conn.log("main's wal-index was gone, but -alive is still held", .{});
+                conn.closeUnchecked();
+                return error.Busy;
+            }
+            os.sleepUs(1000);
+        }
+    }
+
+    /// Close SQLite without a checkpoint: the wal-indexes it just rebuilt may
+    /// count a torn commit.
+    fn closeUnchecked(conn: *Conn) void {
+        _ = c.sqlite3_db_config(conn.db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        conn.finalizeCached();
+        _ = c.sqlite3_close_v2(conn.db);
+        conn.db = null;
     }
 
     /// Open SQLite on every member and, in CWAL mode, map its wal-index.
@@ -8231,6 +8258,7 @@ pub const Conn = struct {
         const shm = shmOf(conn.member_db[m].?) orelse return;
         var hdr: [48]u8 = undefined;
         for (&hdr, 0..) |*byte, i| byte.* = shm[i];
+        if (m == 0 and std.mem.allEqual(u8, &hdr, 0)) conn.main_index_new = true;
         conn.rebuild_start = .{ .hdr = hdr, .attempted = @atomicLoad(u32, attempted, .seq_cst) };
     }
 

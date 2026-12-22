@@ -342,16 +342,26 @@ a live holder. Two places draw a conclusion from *one* lock being free while
    from the WAL, including frames that were never published, while `-alive`
    says a holder is still there. Recovery is then skipped. **This invariant
    does not hold on Windows as the code is written.** **Fix:** the shim
-   already sees a rebuild (`rebuildStarts`, `rebuilt`). An opener that is not
-   alone but saw its own open rebuild a wal-index closes SQLite, waits, and
-   starts again within the busy timeout. It then either finds `-alive` free
-   and recovers, or finds the index still mapped by a real holder. Closing
-   is safe: the shim lets SQLite checkpoint at close only while the handle
-   holds the set alone, so no unpublished frame reaches a database file.
+   already sees a rebuild (`rebuildStarts`). Every live handle has main's
+   wal-index mapped, so if an open that is not alone found that index empty,
+   the holder of `-alive` is a dead process. The open waits within the busy
+   timeout until it can take `-alive` exclusively, closes SQLite and
+   recovers, as the late-alone path already did; `Busy` if the lock stays.
+   Closing is safe: it runs no checkpoint, so no unpublished frame reaches a
+   database file.
 
-Point 2 may exist on POSIX with a far smaller window, since a dying process
-closes its descriptors one after another. This is a suspicion from reading,
-not reproduced. The fix is platform-neutral.
+   Only main's index decides. The first version of this note said "a
+   wal-index", but a live handle can have a *store* not attached yet (a bind
+   in another handle), and an open would then wait for a handle that is
+   alive. `pinMapped` already checks what happened to a store while no live
+   handle had it mapped (#416); it leaves out main because of this
+   invariant.
+
+Point 2 was reproduced on Linux with a lock that a test keeps: a handle died
+in a commit, another program then committed to main, and the next open ran no
+recovery, so its first commit failed with `ProtocolViolation`. Whether a
+dying process can leave that state on POSIX by itself (it closes its
+descriptors one after another) is not known. The fix is platform-neutral.
 
 `-cwal-own` can also outlive its process: a set opened under another main
 path then gets `MemberOwned`. The open repeats that check within the busy
@@ -670,7 +680,7 @@ noted.
 | 2 | POSIX rename replaces a target open with `FILE_SHARE_DELETE` | Yes, also when another process has it open. The old handle keeps the old file. A target open without that share mode is refused with a sharing violation (32) |
 | 3 | A recreated file never has the index of the file it replaced, and no index repeats together with its creation time | Yes. The index alone does repeat, after 65,535 reuses; that limit is accepted (5.2) |
 | 4 | The five lock properties | Yes, and the shared death probe of 4.3 works. `lock_tests.zig` itself runs with `os_windows.zig` |
-| 5 | How long, and in which order, locks survive `TerminateProcess` | At most 1.2 ms in 800 kills, median of the last one 0.23 to 0.36 ms. They often went at different times, but never `R[m]` before the writer slot or the `-shm` lock before `-alive`. Nothing documents that order, so both retries of 4.4 stay, with 1 s |
+| 5 | How long, and in which order, locks survive `TerminateProcess` | At most 1.2 ms in 800 kills, median of the last one 0.23 to 0.36 ms. They often went at different times, but never `R[m]` before the writer slot or the `-shm` lock before `-alive`. Nothing documents that order, so both retries of 4.4 stay: 1 s for the death check, the busy timeout for the open |
 | 6 | `FlushFileBuffers` on a directory handle succeeds | Yes, on a handle opened for writing; access denied (5) on a read-only one |
 | 7 | SQLite's first-opener truncate fails while a dying process has a view, and a retry succeeds | Yes: refused (1224) in all 800 kills right after the `-shm` lock went, and it succeeded once the process had ended |
 | 8 | The change time moves when another program writes a member | Yes, but not within one clock tick (5.2) |
