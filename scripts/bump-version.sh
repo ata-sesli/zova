@@ -62,6 +62,7 @@ for file in \
     "$ROOT/README.md" \
     "$ROOT/API_STABILITY.md" \
     "$ROOT/docs/extensions.md" \
+    "$ROOT/docs/extension-authoring.md" \
     "$ROOT/docs/storage-compatibility.md" \
     "$ROOT/include/zova.h" \
     "$ROOT/examples/zig_bridge/bridge.zig" \
@@ -71,6 +72,7 @@ for file in \
     "$ROOT/bindings/rust/Cargo.toml" \
     "$ROOT/bindings/rust/Cargo.lock" \
     "$ROOT/bindings/rust/README.md" \
+    "$ROOT/bindings/rust/zova/README.md" \
     "$ROOT/bindings/rust/zova/Cargo.toml" \
     "$ROOT/bindings/rust/zova-sys/Cargo.toml" \
     "$ROOT/bindings/rust/zova-sys/README.md" \
@@ -105,6 +107,8 @@ for file in \
     "$ROOT/bindings/javascript/tests/runtime-smoke.cjs" \
     "$ROOT/bindings/wasm/package.json" \
     "$ROOT/bindings/wasm/bun.lock" \
+    "$ROOT/bindings/wasm/src/index.ts" \
+    "$ROOT/bindings/wasm/api/index.d.ts" \
     "$ROOT/bindings/wasm/README.md"
 do
     replace_all "$file"

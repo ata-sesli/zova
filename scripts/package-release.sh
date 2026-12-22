@@ -165,9 +165,12 @@ rm -f "$TMP/$PKG/bindings/javascript/index.js"
 rm -f "$TMP/$PKG/bindings/javascript/index.d.ts"
 find "$TMP/$PKG/bindings/javascript" -maxdepth 1 -name '*.node' -delete
 
-if find "$TMP/$PKG" -name '*.md' ! -path "$TMP/$PKG/bench/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/bench/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/examples/*.md" ! -path "$TMP/$PKG/README.md" ! -path "$TMP/$PKG/API_STABILITY.md" ! -path "$TMP/$PKG/docs/sqlite-to-zova.md" ! -path "$TMP/$PKG/docs/concurrency.md" ! -path "$TMP/$PKG/docs/extensions.md" ! -path "$TMP/$PKG/docs/extension-authoring.md" ! -path "$TMP/$PKG/examples/*.md" ! -path "$TMP/$PKG/docs/storage-compatibility.md" ! -path "$TMP/$PKG/bindings/rust/README.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/README.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys-*/README.md" ! -path "$TMP/$PKG/bindings/rust/zova/README.md" ! -path "$TMP/$PKG/bindings/go/README.md" ! -path "$TMP/$PKG/bindings/python/README.md" ! -path "$TMP/$PKG/bindings/javascript/README.md" ! -path "$TMP/$PKG/bindings/wasm/README.md" ! -path "$TMP/$PKG/bindings/wasm/tests/OPFS.md" ! -path "$TMP/$PKG/bindings/wasm/tests/DURABILITY.md" | grep -q .; then
+# docs/ holds only maintained user documentation. The inventory and the models'
+# README belong to the checks and tests packaged with them.
+UNEXPECTED_MARKDOWN="$(find "$TMP/$PKG" -name '*.md' ! -path "$TMP/$PKG/bench/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/bench/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/examples/*.md" ! -path "$TMP/$PKG/README.md" ! -path "$TMP/$PKG/API_STABILITY.md" ! -path "$TMP/$PKG/examples/*.md" ! -path "$TMP/$PKG/bindings/rust/README.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/README.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys-*/README.md" ! -path "$TMP/$PKG/bindings/rust/zova/README.md" ! -path "$TMP/$PKG/bindings/go/README.md" ! -path "$TMP/$PKG/bindings/python/README.md" ! -path "$TMP/$PKG/bindings/javascript/README.md" ! -path "$TMP/$PKG/bindings/wasm/README.md" ! -path "$TMP/$PKG/bindings/wasm/tests/OPFS.md" ! -path "$TMP/$PKG/bindings/wasm/tests/DURABILITY.md" ! -path "$TMP/$PKG/docs/*.md" ! -path "$TMP/$PKG/src/zova_sqlite_inventory.md" ! -path "$TMP/$PKG/tests/models/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/src/zova_sqlite_inventory.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/tests/models/*.md")"
+if [ -n "$UNEXPECTED_MARKDOWN" ]; then
     echo "release package contains unexpected markdown files" >&2
-    find "$TMP/$PKG" -name '*.md' ! -path "$TMP/$PKG/bench/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/bench/*.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/native/examples/*.md" ! -path "$TMP/$PKG/README.md" ! -path "$TMP/$PKG/API_STABILITY.md" ! -path "$TMP/$PKG/docs/sqlite-to-zova.md" ! -path "$TMP/$PKG/docs/concurrency.md" ! -path "$TMP/$PKG/docs/extensions.md" ! -path "$TMP/$PKG/docs/extension-authoring.md" ! -path "$TMP/$PKG/examples/*.md" ! -path "$TMP/$PKG/docs/storage-compatibility.md" ! -path "$TMP/$PKG/bindings/rust/README.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys/README.md" ! -path "$TMP/$PKG/bindings/rust/zova-sys-*/README.md" ! -path "$TMP/$PKG/bindings/rust/zova/README.md" ! -path "$TMP/$PKG/bindings/go/README.md" ! -path "$TMP/$PKG/bindings/python/README.md" ! -path "$TMP/$PKG/bindings/javascript/README.md" ! -path "$TMP/$PKG/bindings/wasm/README.md" ! -path "$TMP/$PKG/bindings/wasm/tests/OPFS.md" ! -path "$TMP/$PKG/bindings/wasm/tests/DURABILITY.md" >&2
+    echo "$UNEXPECTED_MARKDOWN" >&2
     exit 1
 fi
 
@@ -200,6 +203,13 @@ if [ ! -f "$TMP/$PKG/docs/extensions.md" ]; then
     echo "release package is missing docs/extensions.md" >&2
     exit 1
 fi
+
+for doc in change-tracking online-index replication replication-format; do
+    if [ ! -f "$TMP/$PKG/docs/$doc.md" ]; then
+        echo "release package is missing docs/$doc.md" >&2
+        exit 1
+    fi
+done
 
 if [ ! -f "$TMP/$PKG/docs/extension-authoring.md" ] || [ ! -f "$TMP/$PKG/examples/plugin_query.c" ] || [ ! -f "$TMP/$PKG/examples/plugin_query.zig" ]; then
     echo "release package is missing extension authoring material" >&2
@@ -541,7 +551,11 @@ if [ -z "$REMOTE_TAG_COMMIT" ]; then
 else
     echo "reusing origin tag: $TAG"
 fi
-run gh release create "$TAG" "$ARCHIVE" --title "Zova $TAG" --notes-file "$RELEASE_NOTES" --verify-tag
+# As in the Publish Release workflow: a pre-release never becomes "Latest".
+case "$VERSION" in
+    *-*) run gh release create "$TAG" "$ARCHIVE" --title "Zova $TAG" --notes-file "$RELEASE_NOTES" --verify-tag --prerelease --latest=false ;;
+    *) run gh release create "$TAG" "$ARCHIVE" --title "Zova $TAG" --notes-file "$RELEASE_NOTES" --verify-tag ;;
+esac
 
 TAG_CREATED=0
 echo "release source archive: $ARCHIVE"
