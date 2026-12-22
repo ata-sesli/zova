@@ -21,7 +21,7 @@ concurrency:
 #   one Zig test pass (Debug), packaging checks on Linux and Windows only, and
 #   fewer Node and Python versions.
 # - Pushes to main and release/** run everything, including the ReleaseSafe
-#   Zig pass and macOS, as does the Release Artifacts workflow.
+#   Zig pass (Windows: on ready pull requests too) and macOS, as does the Release Artifacts workflow.
 jobs:
   changes:
     name: Changed areas
@@ -100,8 +100,9 @@ jobs:
       - run: zig build bench-notifications-c
       - run: zig build cli-test
       # The same suite again under ReleaseSafe; pull requests run it once.
+      # Windows runs it in the jobs of zig-windows-release.
       - run: zig build test -Dcrash-suites=false -Doptimize=ReleaseSafe --summary all
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && runner.os != 'Windows'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       # CWAL is qualified only on Linux and macOS (x86_64, aarch64) and on
       # Windows x86_64; a build for any other target must fail to compile.
@@ -141,6 +142,35 @@ jobs:
       - run: zig build ${{ matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || format('test-replication-crash-{0}', matrix.part) }} -Doptimize=ReleaseSafe --summary all
         if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
+
+  # The ReleaseSafe pass of `zig build test` on Windows, in parts: with CWAL
+  # it takes over an hour in one step there. Together the parts hold every
+  # suite of the test step. Ready pull requests run them too, so an optimized
+  # Windows failure shows before the merge.
+  zig-windows-release:
+    name: Zig Windows ReleaseSafe ${{ matrix.suite.name }}
+    needs: changes
+    if: needs.changes.outputs.native == 'true' && !github.event.pull_request.draft
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - { name: engine 1, steps: test-cwal-1 }
+          - { name: engine 2, steps: test-cwal-2 }
+          - { name: engine 3, steps: test-cwal-3 }
+          - { name: replication, steps: test-replication }
+          - { name: core, steps: test-core test-c-api test-migration test-online-index test-change-capture }
+          - { name: data, steps: test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions }
+          - { name: tools, steps: cli-test }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      # A test that hangs is named instead of the job being cancelled.
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false -Doptimize=ReleaseSafe --summary all --test-timeout 10m
 
   windows-extensions:
     name: Windows dynamic extensions
