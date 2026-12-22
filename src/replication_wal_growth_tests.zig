@@ -164,12 +164,14 @@ const ReaderThread = struct {
     }
 
     /// Back-to-back read transactions, as a standby's readers run them.
+    /// Short ones on any machine, however large the table is: the engine's
+    /// TRUNCATE waits `auto_truncate_wait_ms` for readers, not longer.
     fn loop(self: *ReaderThread) !void {
         var db = try Database.openWithOptions(self.path, .{ .read_only = true, .busy_timeout_ms = 5000 });
         defer db.deinit();
         while (!self.stop.load(.seq_cst)) {
             try db.begin();
-            var stmt = try db.sqlite_db.prepare("select count(*) from t");
+            var stmt = try db.sqlite_db.prepare("select count(*) from (select 1 from t limit 1000)");
             _ = stmt.step() catch |err| {
                 stmt.deinit();
                 db.rollback() catch {};
