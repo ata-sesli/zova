@@ -240,8 +240,13 @@ test "os: whole-file locks belong to the open file and convert" {
     const b = try os.open(f, .{ .access = .read_write });
     try os.lockFile(a, .shared, .no_wait);
     try os.lockFile(b, .shared, .no_wait);
-    // A failed conversion leaves none.
+    // A failed conversion leaves none, except on Darwin: the shared lock
+    // stays there.
     try testing.expectError(error.Busy, os.lockFile(a, .exclusive, .no_wait));
+    if (builtin.os.tag.isDarwin()) {
+        try testing.expectError(error.Busy, os.lockFile(b, .exclusive, .no_wait));
+        os.unlockFile(a);
+    }
     try os.lockFile(b, .exclusive, .no_wait);
     try testing.expectError(error.Busy, os.lockFile(a, .shared, .no_wait));
     // The lock keeps nobody from the content.
