@@ -49,9 +49,12 @@ const Set = struct {
             if (c.sqlite3_open_v2(set.paths[i].ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) return error.Sqlite;
             if (vacuum and c.sqlite3_exec(db, "pragma auto_vacuum = full", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             if (c.sqlite3_exec(db, "pragma journal_mode=wal; create table t(k integer primary key, v blob)", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+            // One transaction: a sync per row costs Windows minutes (#304).
+            if (c.sqlite3_exec(db, "begin", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             for (0..base) |_| {
                 if (c.sqlite3_exec(db, "insert into t(v) values (randomblob(300))", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             }
+            if (c.sqlite3_exec(db, "commit", null, null, null) != c.SQLITE_OK) return error.Sqlite;
         }
     }
 
