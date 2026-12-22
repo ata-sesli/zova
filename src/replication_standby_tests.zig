@@ -747,10 +747,11 @@ fn memberFiles(db: *Database, main: []const u8) !i64 {
     while (try stmt.step() == .row) {
         const file = stmt.columnText(1);
         if (std.mem.eql(u8, stmt.columnText(0), "main")) {
-            try testing.expect(std.mem.endsWith(u8, file, main[std.mem.lastIndexOfScalar(u8, main, '/').? + 1 ..]));
+            try testing.expect(std.mem.endsWith(u8, file, std.fs.path.basename(main)));
             continue;
         }
-        try testing.expect(std.mem.indexOf(u8, file, sidecar_module.dir_suffix ++ "/" ++ standby.members_name ++ "/") != null);
+        const sep = std.fs.path.sep_str;
+        try testing.expect(std.mem.indexOf(u8, file, sidecar_module.dir_suffix ++ sep ++ standby.members_name ++ sep) != null);
         count += 1;
     }
     return count;
