@@ -1,0 +1,55 @@
+name: Windows CWAL probe
+
+# Asks real Windows systems the questions the CWAL port depends on (#304;
+# notes/cwal-windows.md, section 10). It uses no Zova code, so it runs only
+# when the probe itself changes, or by hand. A failed check means that an
+# assumption of the design is wrong.
+on:
+  pull_request:
+    paths:
+      - tests/windows_cwal_probe.c
+      - .github/workflows/windows-cwal-probe.yml
+  workflow_dispatch:
+    inputs:
+      index_rounds:
+        description: Rounds of the file index checks
+        type: number
+        default: 200000
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-cwal-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Windows CWAL probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    env:
+      INDEX_ROUNDS: ${{ inputs.index_rounds || 200000 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record the system
+        run: cmd //c ver
+      - name: Build the probe
+        run: zig cc -target x86_64-windows-gnu -municode -O1 -Wall -Wextra -Werror -o probe.exe tests/windows_cwal_probe.c
+      - name: Run the probe
+        run: ./probe.exe "$(cygpath -w "$RUNNER_TEMP")\\cwal-probe" "$INDEX_ROUNDS" 2>&1 | tee probe.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-cwal-probe-${{ matrix.os }}
+          path: probe.log
