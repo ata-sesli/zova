@@ -1167,32 +1167,63 @@ fn undoFailures(comptime path: Undo) !UndoSweep {
     return sweep;
 }
 
-test "#370: power loss, a kill, ENOSPC or EIO at a WAL truncation that undoes a commit leaves it on every member or none, never beside a later commit" {
+/// One test per path: all four in one take over five minutes on a slow
+/// Windows runner (#304).
+fn checkUndo(comptime path: Undo) !void {
     if (!cwal.hooks) return;
-    inline for (.{ Undo.recover, .fence, .discard, .rollback }) |path| {
-        for ([_]bool{ false, true }) |power_loss| {
-            const sweep = try undoSweep(path, power_loss);
-            std.debug.print("#370 undo {s}, {s}: {d} runs, {d} killed, {d} broken\n", .{ @tagName(path), if (power_loss) "power loss" else "kill", sweep.runs, sweep.killed, sweep.broken });
-            try std.testing.expect(sweep.finished and sweep.killed > 0);
-            try std.testing.expectEqual(@as(usize, 0), sweep.broken);
-        }
-        const failures = try undoFailures(path);
-        std.debug.print("#370 undo {s}: {d} failed operations (ENOSPC and EIO), {d} broken\n", .{ @tagName(path), failures.failed, failures.broken });
-        try std.testing.expectEqual(@as(usize, 4), failures.failed);
-        try std.testing.expectEqual(@as(usize, 0), failures.broken);
+    for ([_]bool{ false, true }) |power_loss| {
+        const sweep = try undoSweep(path, power_loss);
+        std.debug.print("#370 undo {s}, {s}: {d} runs, {d} killed, {d} broken\n", .{ @tagName(path), if (power_loss) "power loss" else "kill", sweep.runs, sweep.killed, sweep.broken });
+        try std.testing.expect(sweep.finished and sweep.killed > 0);
+        try std.testing.expectEqual(@as(usize, 0), sweep.broken);
     }
+    const failures = try undoFailures(path);
+    std.debug.print("#370 undo {s}: {d} failed operations (ENOSPC and EIO), {d} broken\n", .{ @tagName(path), failures.failed, failures.broken });
+    try std.testing.expectEqual(@as(usize, 4), failures.failed);
+    try std.testing.expectEqual(@as(usize, 0), failures.broken);
 }
 
-test "#370 mutations <path>-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+/// The power-loss sweep finds the undone commit again.
+fn checkUndoMutation(comptime path: Undo) !void {
     if (!cwal.hooks) return;
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
-    inline for (.{ Undo.recover, .fence, .discard, .rollback }) |path| {
-        cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced";
-        const sweep = try undoSweep(path, true);
-        std.debug.print("#370 undo {s}, mutation {s}: {d} runs, {d} broken\n", .{ @tagName(path), cwal.fault.mutate, sweep.runs, sweep.broken });
-        try std.testing.expect(sweep.broken > 0);
-    }
+    cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced";
+    const sweep = try undoSweep(path, true);
+    std.debug.print("#370 undo {s}, mutation {s}: {d} runs, {d} broken\n", .{ @tagName(path), cwal.fault.mutate, sweep.runs, sweep.broken });
+    try std.testing.expect(sweep.broken > 0);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at recovery's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.recover);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a fence's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.fence);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a discard's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.discard);
+}
+
+test "#370: power loss, a kill, ENOSPC or EIO at a rollback's WAL truncation leaves the undone commit on every member or none, never beside a later commit" {
+    try checkUndo(.rollback);
+}
+
+test "#370 mutation recover-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.recover);
+}
+
+test "#370 mutation fence-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.fence);
+}
+
+test "#370 mutation discard-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.discard);
+}
+
+test "#370 mutation rollback-truncate-unsynced: the power-loss sweep finds the undone commit again" {
+    try checkUndoMutation(.rollback);
 }
 
 test "a member open in one set is refused to another set" {
