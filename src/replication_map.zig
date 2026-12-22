@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const cwal = @import("cwal/cwal.zig");
+const max_path_bytes = @import("cwal/path_limit.zig").max_path_bytes;
 const os = cwal.os;
 const sidecar_module = @import("replication_sidecar.zig");
 
@@ -171,7 +172,7 @@ pub fn load(allocator: std.mem.Allocator, main_path: []const u8) Error!Records {
 }
 
 fn loadDecoded(allocator: std.mem.Allocator, main_path: []const u8) Error!?Decoded {
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buffer: [max_path_bytes]u8 = undefined;
     const path = try mapPath(&buffer, main_path, "");
     const fd = os.open(path, .{}) catch |err| return if (err == error.NotFound) null else error.Io;
     defer os.close(fd);
@@ -202,12 +203,12 @@ pub const Writer = struct {
     /// `applied.cut`'s (a standby created before it had a map), records of
     /// `applied.k` are added.
     pub fn open(allocator: std.mem.Allocator, main_path: []const u8, applied: *const sidecar_module.Record) Error!Writer {
-        var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buffer: [max_path_bytes]u8 = undefined;
         const dir = try membersDir(&dir_buffer, main_path);
         if (sidecar_module.cellMkdir("map", dir)) |_| {
             // #302: a new directory reaches the disk with its parent.
             try sidecar_module.cellSyncDir("map", dir);
-            var parent_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var parent_buffer: [max_path_bytes]u8 = undefined;
             try sidecar_module.cellSyncDir("map", try sidecar_module.dirPath(&parent_buffer, main_path));
         } else |err| if (err != error.Exists) return error.Io;
 
@@ -239,7 +240,7 @@ pub const Writer = struct {
 
         const same = found != null and !found.?.torn and sameRecords(kept.items.items, old.items.items);
         if (!same) try rewrite(main_path, dir, kept.items.items);
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const fd = os.open(try mapPath(&path_buffer, main_path, ""), .{ .access = .read_write }) catch return error.Io;
         return .{ .allocator = allocator, .records = kept, .fd = fd, .len = record_len * (1 + kept.items.items.len) };
     }
@@ -276,7 +277,7 @@ fn sameRecords(a: []const Record, b: []const Record) bool {
 /// Write `records` as a new map next to the old one, sync it, rename it
 /// over the old one and sync the directory (#302).
 fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Error!void {
-    var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var tmp_buffer: [max_path_bytes]u8 = undefined;
     const tmp = try mapPath(&tmp_buffer, main_path, ".new");
     // What an interrupted rewrite left.
     if (os.exists(tmp)) try sidecar_module.cellUnlink("map", tmp);
@@ -295,7 +296,7 @@ fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Er
         if (!(cwal.hooks and cwal.fault.mutated("map-unsynced-rewrite"))) try sidecar_module.cellSync("map", fd, .full);
     }
     sidecar_module.crashPoint("map-rewritten");
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var path_buffer: [max_path_bytes]u8 = undefined;
     try sidecar_module.cellRename("map", tmp, try mapPath(&path_buffer, main_path, ""));
     sidecar_module.crashPoint("map-renamed");
     try sidecar_module.cellSyncDir("map", dir);

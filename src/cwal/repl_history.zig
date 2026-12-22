@@ -32,6 +32,7 @@ const format = @import("../replication_format.zig");
 const repl_source = @import("repl_source.zig");
 const repl_state = @import("repl_state.zig");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const os = cwal.os;
 
 const Source = repl_source.Source;
@@ -567,7 +568,7 @@ fn loadCache(src: *Source) Error!void {
         // Past `durable_k`: a torn append. Before `first_k`: reclaimed by
         // retention, which a crash kept from removing it.
         if (first_k > k or first_k < src.state.first_k) {
-            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var buf: [max_path_bytes]u8 = undefined;
             const path = try segmentPath(src, first_k, &buf);
             if (!repl_source.cellUnlink("segment", path)) return error.Io;
             removed = true;
@@ -577,7 +578,7 @@ fn loadCache(src: *Source) Error!void {
     var next: Cache = .{ .valid = true, .k = k, .history_id = src.state.history_id };
     if (k != 0) {
         const first_k = holder orelse return error.ReplicationStateCorrupt;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = try segmentPath(src, first_k, &buf);
         const fd = os.open(path, .{ .access = .read_write }) catch return error.ReplicationStateCorrupt;
         errdefer os.close(fd);
@@ -637,7 +638,7 @@ fn lastCut(src: *Source, prev: *[max_members]?Prev) Error!void {
         if (first_k <= k) holder = first_k;
     }
     const first_k = holder orelse return error.ReplicationStateCorrupt;
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buf: [max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
     const fd = os.open(path, .{}) catch return error.ReplicationStateCorrupt;
     defer os.close(fd);
@@ -648,7 +649,7 @@ fn lastCut(src: *Source, prev: *[max_members]?Prev) Error!void {
 /// envelope (`cut`).
 fn openSegment(src: *Source, first_k: u64) Error!void {
     const cache = &src.history;
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buf: [max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
     const fd = try repl_source.cellCreate("segment", path);
     errdefer os.close(fd);
@@ -712,7 +713,7 @@ fn planRetention(src: *Source) Error!void {
     defer sizes.deinit(a);
     for (all) |first_k| {
         if (first_k < state.first_k or first_k > state.durable_k) continue;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = try segmentPath(src, first_k, &buf);
         const fd = os.open(path, .{}) catch return error.Io;
         defer os.close(fd);
@@ -763,7 +764,7 @@ fn removeReclaimed(src: *Source) void {
     var removed = false;
     for (firsts) |first_k| {
         if (first_k >= src.state.first_k) break;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = segmentPath(src, first_k, &buf) catch return;
         if (!repl_source.cellUnlink("segment", path)) break;
         removed = true;
@@ -866,7 +867,7 @@ pub fn readEnvelope(src: *Source, allocator: std.mem.Allocator, history_id: [16]
         if (first_k <= k) holder = first_k;
     }
     const first_k = holder orelse return error.ReplicationStateCorrupt;
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buf: [max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
     const fd = os.open(path, .{}) catch return error.ReplicationStateCorrupt;
     defer os.close(fd);
