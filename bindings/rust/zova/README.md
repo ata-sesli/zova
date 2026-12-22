@@ -10,7 +10,7 @@ Rust ownership, error handling, and safe containers.
 
 ```toml
 [dependencies]
-zova = "0.20.0"
+zova = "2.0.0-alpha.1"
 ```
 
 The crate builds Zova's native C ABI through `zova-sys`, so users need Rust,
@@ -27,13 +27,12 @@ target; a caller-provided native library can be selected with `ZOVA_LIB_DIR`.
 - vector collections, CRUD, exact search, candidate search, thresholds, and
   SQL-native vector search
 - same-process transaction-aware app events with `listen` / `notify`
-- transparent use of v0.20 bound object/vector stores after open
+- bound object, vector and graph stores: `create_store`, `bind_store`,
+  `split_store`, `unbind_store` and `bound_store`; the object, vector and graph
+  APIs use a bound store transparently after open
 - `SharedDatabase` for a cloneable, serialized Rust handle
 - `Pool` for writers (one on plain WAL, up to 64 on CWAL) and N read-only
   readers that run in parallel
-
-Store create/bind/unbind/split management is CLI/native-Zig-only in v0.20; this
-crate keeps the existing object and vector APIs source-compatible.
 
 `transaction`, `transaction_immediate`, and `with_savepoint` roll their scope
 back when the closure returns an error and also when it panics. The panic then
@@ -58,10 +57,9 @@ assert_eq!(insert.step()?, Step::Done);
 
 See the workspace README and examples for object and vector workflows.
 
-## Trusted native plugins (development)
+## Trusted native plugins
 
-The 1.2.0 development sources add explicit bundle selection to native and
-generated-C builds. Published 1.1.0 packages do not include this support.
+Since 1.2.0, explicit bundle selection works in native and generated-C builds.
 
 ```rust
 let extensions = zova::ExtensionOptions {
