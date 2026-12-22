@@ -187,8 +187,10 @@ test "commit wake-up: a commit on another handle wakes a waiter of the commit se
     const Wait = struct {
         fn main(conn: *cwal_set.Conn, seen: u64, elapsed: *u64) void {
             const start = monotonicNs();
-            // Without a wake-up this sleeps 10 s.
-            cwal_set.waitCommit(conn, seen, 10 * std.time.ns_per_s, 10 * std.time.ns_per_s);
+            // Without a wake-up this sleeps 10 s; Windows has none across
+            // processes and polls.
+            const poll_ns: u64 = if (os.has_wait_primitive) 10 * std.time.ns_per_s else 10 * std.time.ns_per_ms;
+            cwal_set.waitCommit(conn, seen, 10 * std.time.ns_per_s, poll_ns);
             elapsed.* = monotonicNs() - start;
         }
     };
