@@ -2046,6 +2046,9 @@ pub const test_delay = struct {
     /// widens the window in which another handle sees a live writer's
     /// header as torn (#565).
     pub var hdr_delay_us: u32 = 0;
+    /// Sleep in each sync of a member's database file, as a slow drive or
+    /// F_FULLFSYNC does.
+    pub var db_sync_delay_us: u32 = 0;
     /// `CWAL_DELAY_POINTS=name=us[,name=us...]`: sleep at named points
     /// around the checkpoint counter (see `point`).
     var points: [8]struct { name: []const u8, us: u32 } = undefined;
@@ -2537,6 +2540,7 @@ fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
     }
     if (fault.powerLoss()) overlay.flush(pathSlice(f));
     _ = @atomicRmw(u64, &fault.syncs, .Add, 1, .seq_cst);
+    if ((hooks or builtin.is_test) and f.kind == .main_db and test_delay.db_sync_delay_us != 0) os.sleepUs(test_delay.db_sync_delay_us);
     const rc = realMethods(f).xSync.?(f.real, flags);
     if (rc == c.SQLITE_OK and fault.powerLoss()) {
         overlay.synced(pathSlice(f), f.dir_sync_pending);
@@ -7326,7 +7330,7 @@ pub const Conn = struct {
                 conn.auto_truncate_wal[m] = wal;
                 conn.auto_checkpoint_wal[m] = wal;
                 const t0 = monotonicNs();
-                const done = conn.checkpointMemberWait(m, c.SQLITE_CHECKPOINT_TRUNCATE, conn.auto_truncate_wait[m] * std.time.ns_per_ms) catch Checkpointed{};
+                const done = conn.checkpointMemberWait(m, c.SQLITE_CHECKPOINT_TRUNCATE, conn.auto_truncate_wait[m] * std.time.ns_per_ms, auto_truncate_copies) catch Checkpointed{};
                 conn.stats.auto_checkpoint_ns += monotonicNs() - t0;
                 conn.stats.auto_truncates += 1;
                 if (done.ran) {
@@ -7369,6 +7373,11 @@ pub const Conn = struct {
     /// writer's begin waits no longer than this per member (plus the
     /// checkpoint's own I/O), so a reader that stays open cannot stop it.
     pub const auto_truncate_max_wait_ms = 250;
+    /// How many of a try's copies the wait leaves out: the first, and one
+    /// each time the oldest of read marks 1..4 is released and the next
+    /// attempt can copy further. More can only come from other writers'
+    /// commits; those count, so that they cannot prolong the wait.
+    pub const auto_truncate_copies = 5;
     /// How long it leaves a member alone after a longest wait that readers
     /// refused: a transaction that stays open for minutes refuses every
     /// try, and this keeps the waits under 5% of the writer's time.
@@ -7410,23 +7419,35 @@ pub const Conn = struct {
     /// wait for a member it cannot reserve at first.
     /// Any SQLite failure other than `SQLITE_BUSY` is `Io`.
     pub fn checkpointMemberMode(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
-        return conn.checkpointMemberWait(m, mode, conn.wait_ms * std.time.ns_per_ms);
+        return conn.checkpointMemberWait(m, mode, conn.wait_ms * std.time.ns_per_ms, 0);
     }
 
-    /// `checkpointMemberMode` waiting for readers up to `wait_ns`.
-    fn checkpointMemberWait(conn: *Conn, m: usize, mode: c_int, wait_ns: u64) Error!Checkpointed {
+    /// `checkpointMemberMode` waiting for readers up to `wait_ns`. The time
+    /// of the first `copies` attempts that copied frames is not counted as
+    /// waiting: on a slow drive one sync can outlast the whole wait.
+    fn checkpointMemberWait(conn: *Conn, m: usize, mode: c_int, wait_ns: u64, copies: u32) Error!Checkpointed {
         if (mode == c.SQLITE_CHECKPOINT_PASSIVE or fault.mutated("ckpt-wait-held")) return conn.checkpointAttempt(m, mode);
-        const deadline = monotonicNs() + wait_ns;
+        var deadline = monotonicNs() + wait_ns;
         _ = c.sqlite3_busy_timeout(conn.db, 0);
         defer _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
         var out = try conn.checkpointAttempt(m, mode);
         if (out.wait != .readers) return out;
+        var left = copies;
+        if (left != 0) {
+            deadline = monotonicNs() + wait_ns;
+            left -= 1;
+        }
         while (monotonicNs() <= deadline) {
             test_delay.hit("ckpt-wait");
             os.sleepUs(500 + conn.nextRandom() % 1000);
+            const t0 = monotonicNs();
             const again = try conn.checkpointAttempt(m, mode);
             // An attempt that did not get R[m] has no frame counts.
             if (again.wait == .reservation) continue;
+            if (left != 0 and again.checkpointed_frames > out.checkpointed_frames) {
+                deadline += monotonicNs() - t0;
+                left -= 1;
+            }
             out = again;
             if (out.wait == .none) return out;
         }

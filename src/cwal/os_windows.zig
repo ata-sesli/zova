@@ -547,7 +547,7 @@ const whole_file_byte = 0x40000000;
 /// Lock the whole file. The lock belongs to the handle, not to the process.
 /// `Busy` with `no_wait` when another one holds a conflicting lock. A lock
 /// this file already holds is converted by unlocking first: a failed
-/// conversion leaves none.
+/// conversion leaves none, as on Linux (see os_posix.lockFile).
 pub fn lockFile(fd: c_int, kind: Access, wait: Wait) Error!void {
     unlockFile(fd);
     return lockByte(fd, whole_file_byte, kind, wait);

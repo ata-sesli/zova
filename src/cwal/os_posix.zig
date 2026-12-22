@@ -287,8 +287,9 @@ pub const Wait = enum { wait, no_wait };
 
 /// Lock the whole file (flock(2)). The lock belongs to the open file, not
 /// to the process. `Busy` with `no_wait` when another one holds a
-/// conflicting lock. A lock this file already holds is converted by
-/// unlocking first: a failed conversion leaves none.
+/// conflicting lock. A lock this file already holds is converted. After a
+/// failed conversion it may hold none (Linux) or still the old one (Darwin):
+/// a caller that needs a lock takes it again.
 pub fn lockFile(fd: c_int, kind: Access, wait: Wait) Error!void {
     const op = (if (kind == .exclusive) sys.LOCK_EX else sys.LOCK_SH) | (if (wait == .no_wait) sys.LOCK_NB else 0);
     while (sys.flock(fd, op) != 0) {
