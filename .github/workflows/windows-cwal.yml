@@ -1,0 +1,37 @@
+name: Windows CWAL
+
+# A quick Windows run for the CWAL port (#304), on drafts too: only the CWAL
+# tests that Windows has so far. The Windows job of ci.yml runs them as well,
+# with everything else.
+on:
+  pull_request:
+    paths:
+      - src/cwal/**
+      - src/test_child.zig
+      - src/test_child_runner.zig
+      - src/test_cwal_os_root.zig
+      - .github/workflows/windows-cwal.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-cwal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Windows CWAL tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test-cwal --summary all
