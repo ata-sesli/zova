@@ -61,6 +61,7 @@ pub fn nodeStateError(main_path: []const u8, err: anyerror) Error {
             break :blk error.CommitSetNeedsRepair;
         },
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.Busy => error.Busy,
         else => error.CantOpen,
     };
 }

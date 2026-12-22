@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 const format = @import("replication_format.zig");
 const Error = @import("zova_error.zig").Error;
 const zova = @import("zova.zig");
@@ -222,6 +223,7 @@ pub const Standby = struct {
     /// create it again.
     pub fn create(path: []const u8, bootstrap_dir: []const u8) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        try filesystem.requireCwal(path, .main);
         standby.create(path, bootstrap_dir) catch |err| return mapError(err);
     }
 
@@ -231,6 +233,7 @@ pub const Standby = struct {
     /// `ReplicationNeedsBootstrap`.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) Error!Standby {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        try filesystem.requireCwal(path, .main);
         const applier = standby.Applier.open(allocator, path, .{}) catch |err| return mapError(err);
         return .{ .applier = applier, .waits = .{ .positions = positionsOf(&applier) } };
     }

@@ -10,6 +10,8 @@ on:
       - src/replication*.zig
       - src/replicated_prepare*.zig
       - src/database/**
+      - src/database_*.zig
+      - src/zova.zig
       - src/test_child.zig
       - src/test_child_runner.zig
       - src/test_cwal_root.zig
@@ -44,5 +46,7 @@ jobs:
       - run: zig build test-cwal --summary all --test-timeout 5m
       # Zova's own allowlist still refuses CWAL on Windows; this build option
       # does not (build.zig).
+      - run: zig build test-core -Dwindows-cwal --summary all --test-timeout 5m
+        if: ${{ !cancelled() }}
       - run: zig build test-replication -Dcrash-suites=false -Dwindows-cwal --summary all --test-timeout 5m
         if: ${{ !cancelled() }}

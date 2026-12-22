@@ -27,7 +27,9 @@ const cwal = @import("cwal.zig");
 const os = cwal.os;
 const repl_state = @import("repl_state.zig");
 
-pub const Error = error{ Io, UnsupportedZovaVersion, NodeStateCorrupt };
+/// `Busy`: another handle refuses the replacement of the file, which only
+/// Windows does; the old state stands.
+pub const Error = error{ Io, Busy, UnsupportedZovaVersion, NodeStateCorrupt };
 
 pub const magic = "ZOVANODE";
 pub const format_version: u32 = 1;
@@ -398,7 +400,7 @@ pub fn write(main_path: []const u8, state: *const State) Error!void {
         if (cwal.hooks) cwal.raw_file.synced(new);
     }
     crashPoint("node-state-written");
-    (if (cwal.hooks) cwal.raw_file.rename(new, final) else os.rename(new, final)) catch return error.Io;
+    (if (cwal.hooks) cwal.raw_file.rename(new, final) else os.rename(new, final)) catch |err| return cwal.ioOrBusy(err);
     crashPoint("node-state-renamed");
     repl_state.syncDir(repl_state.parentOf(final)) catch return error.Io;
 }
