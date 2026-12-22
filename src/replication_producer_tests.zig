@@ -7,6 +7,8 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const replication = @import("replication.zig");
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 const Database = zova.Database;
@@ -201,6 +203,13 @@ test "commit wake-up: a commit on another handle wakes a waiter of the commit se
     try testing.expect(cwal_set.commitSeq(waiter.cwal_conn.?) != seen);
 }
 
+/// A child's body: it says when it has the lease, and cuts until killed.
+fn produce(path: [:0]const u8) !void {
+    var p = try Producer.open(path, .{ .min_cut_interval_ms = 10 });
+    try test_child.parent.send("r");
+    try p.run();
+}
+
 test "producer in another process: commits wake it; its lease is taken over after it is killed" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -208,28 +217,10 @@ test "producer in another process: commits wake it; its lease is taken over afte
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try createSet(&buf, &tmp);
 
-    var up: [2]c_int = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&up));
-    // No SQLite connection is open across the fork.
-    const pid = std.c.fork();
-    try testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = std.c.close(up[0]);
-        var p = Producer.open(path, .{ .min_cut_interval_ms = 10 }) catch std.c._exit(1);
-        _ = std.c.write(up[1], "r", 1);
-        p.run() catch std.c._exit(2);
-        std.c._exit(0);
-    }
-    _ = std.c.close(up[1]);
-    defer _ = std.c.close(up[0]);
-    var killed = false;
-    defer if (!killed) {
-        _ = std.c.kill(pid, std.c.SIG.KILL);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
+    var child = try cwal_child.spawn(produce, .{path}, .{});
+    defer child.kill();
     var byte: [1]u8 = undefined;
-    try testing.expectEqual(@as(isize, 1), std.c.read(up[0], &byte, 1));
+    try child.receive(&byte);
 
     var db = try open(path);
     defer db.deinit();
@@ -241,10 +232,7 @@ test "producer in another process: commits wake it; its lease is taken over afte
         try waitForK(&db, i + 1);
     }
 
-    _ = std.c.kill(pid, std.c.SIG.KILL);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    killed = true;
+    child.kill();
     try testing.expect(!(try db.replicationStatus(testing.allocator)).producer_running);
     var p = try Producer.open(path, .{});
     p.close();

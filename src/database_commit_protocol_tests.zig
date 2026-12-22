@@ -4,6 +4,7 @@ const std = @import("std");
 const zova = @import("zova.zig");
 const commit_protocol = @import("database/commit_protocol.zig");
 const sqlite = @import("sqlite.zig");
+const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
@@ -279,14 +280,18 @@ test "a CWAL flag still only in the WAL is refused without a checkpoint" {
 
 /// Whether another process sees a lock of this process on SQLite's shared
 /// byte range of `path` (its SHARED lock: 510 bytes from 2 past the pending
-/// byte at 1 GiB). A forked child asks with F_GETLK, which reports only
+/// byte at 1 GiB). A child process asks with F_GETLK, which reports only
 /// other processes' locks. POSIX locks: the CWAL platforms only.
 const lock_probe = if (cwal_available) struct {
     const sys = @import("cwal_sys");
-    var probe_path: [:0]const u8 = undefined;
 
-    fn seen() u8 {
-        const fd = std.c.open(probe_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    /// The child's body: its exit code is the answer, or 2.
+    fn seen(path: [:0]const u8) void {
+        test_child.exit(look(path));
+    }
+
+    fn look(path: [:0]const u8) u8 {
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
         if (fd < 0) return 2;
         var fl = std.mem.zeroes(sys.struct_flock);
         fl.l_type = @intCast(sys.F_WRLCK);
@@ -298,16 +303,14 @@ const lock_probe = if (cwal_available) struct {
     }
 
     fn held(path: [:0]const u8) !bool {
-        probe_path = path;
-        const pid = std.c.fork();
-        if (pid == 0) std.c._exit(seen());
-        if (pid < 0) return error.ForkFailed;
-        var status: c_int = 0;
-        if (std.c.waitpid(pid, &status, 0) != pid) return error.WaitFailed;
-        return switch ((status >> 8) & 0xff) {
-            0 => false,
-            1 => true,
-            else => error.ChildFailed,
+        var child = try test_child.spawn(seen, .{path}, .{});
+        return switch (try child.wait()) {
+            .exited => |code| switch (code) {
+                0 => false,
+                1 => true,
+                else => error.ChildFailed,
+            },
+            .killed => error.ChildFailed,
         };
     }
 } else struct {};

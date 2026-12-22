@@ -197,14 +197,17 @@ test "retry: another handle's retry, with either decision, has a token that cove
     try checkRetry();
 }
 
-var child_commit = false;
 const child_xid = xidOf(33);
 
-fn childResolve(main: [:0]const u8) anyerror!void {
-    var db = try fx.open(main);
-    _ = try prepare(&db, child_xid, 702);
-    _ = try cut(&db);
-    _ = try db.resolvePrepared(child_xid, if (child_commit) .commit else .abort);
+fn childResolve(comptime decision: @TypeOf(decisions[0])) fn (main: [:0]const u8) anyerror!void {
+    return struct {
+        fn run(main: [:0]const u8) anyerror!void {
+            var db = try fx.open(main);
+            _ = try prepare(&db, child_xid, 702);
+            _ = try cut(&db);
+            _ = try db.resolvePrepared(child_xid, decision);
+        }
+    }.run;
 }
 
 test "retry: after the resolving process died, also between its commit and its release, the token is the cut still owed" {
@@ -215,8 +218,9 @@ test "retry: after the resolving process died, also between its commit and its r
             var db = try f.init();
             defer f.deinit();
             db.deinit();
-            child_commit = decision == .commit;
-            try src_fx.inChild(f.set.main, at, childResolve);
+            switch (decision) {
+                inline else => |d| try src_fx.inChild(f.set.main, at, childResolve(d)),
+            }
             db = try fx.open(f.set.main);
             defer db.deinit();
             const retry = try db.resolvePrepared(child_xid, decision);
@@ -234,15 +238,19 @@ const lost_xid = xidOf(49);
 
 /// The outcome is in main's database file, and frames the history has are
 /// only in the WAL.
-fn childResolveThenWrite(main: [:0]const u8) anyerror!void {
-    var db = try fx.open(main);
-    _ = try prepare(&db, lost_xid, 715);
-    _ = try cut(&db);
-    _ = try db.resolvePrepared(lost_xid, if (child_commit) .commit else .abort);
-    _ = try cut(&db);
-    _ = try db.checkpoint(.truncate);
-    try db.exec("insert into t values (716, 'w')");
-    _ = try cut(&db);
+fn childResolveThenWrite(comptime decision: @TypeOf(decisions[0])) fn (main: [:0]const u8) anyerror!void {
+    return struct {
+        fn run(main: [:0]const u8) anyerror!void {
+            var db = try fx.open(main);
+            _ = try prepare(&db, lost_xid, 715);
+            _ = try cut(&db);
+            _ = try db.resolvePrepared(lost_xid, decision);
+            _ = try cut(&db);
+            _ = try db.checkpoint(.truncate);
+            try db.exec("insert into t values (716, 'w')");
+            _ = try cut(&db);
+        }
+    }.run;
 }
 
 test "retry: after a restart whose WAL does not continue the history, the outcome without a token" {
@@ -252,8 +260,9 @@ test "retry: after a restart whose WAL does not continue the history, the outcom
         var db = try f.init();
         defer f.deinit();
         db.deinit();
-        child_commit = decision == .commit;
-        try src_fx.inChild(f.set.main, "", childResolveThenWrite);
+        switch (decision) {
+            inline else => |d| try src_fx.inChild(f.set.main, "", childResolveThenWrite(d)),
+        }
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         try std.Io.Dir.cwd().deleteFile(testing.io, try std.fmt.bufPrint(&buffer, "{s}" ++ protect.hidden_wal_suffix, .{f.set.main}));
         db = try fx.open(f.set.main);

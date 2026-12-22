@@ -597,18 +597,28 @@ helper (counted by script over the test sources):
 
 So #304 moves **117** tests.
 
-- One helper executable, built from the test sources, takes a role name and
-  its arguments, sets the same fault points and mutations, and runs the body
-  the forked child runs today.
-- Parent and child synchronise over the child's stdin and stdout. Shared
-  counters that are `MAP_SHARED | MAP_ANONYMOUS` today become a small mapped
-  file.
+- The child is the test program itself, started again (`src/test_child.zig`),
+  not a helper executable: a test runner of our own
+  (`src/test_child_runner.zig`) sees the child's arguments and runs the named
+  body before it looks at any test. So a body stays next to its test and is
+  built with the same options, and nothing keeps a second list of roles.
+- A child shares no memory with its parent. Its arguments travel as JSON;
+  fault points and mutations travel as environment variables
+  (`src/cwal/child.zig` passes on those the parent has set).
+- Parent and child synchronise over the child's stdin and stdout. The
+  power-loss outcome counters, `MAP_SHARED | MAP_ANONYMOUS` before, are a
+  small file.
 - A kill is `TerminateProcess` and then a wait for the process handle.
 - It replaces `fork` on every platform. Then Linux runs what Windows runs,
   and a difference points at the engine, not the harness.
-- Test names and assertions stay the same. A test that depends on inheriting
-  an open handle or memory keeps `fork` on POSIX and is listed in #304 with
-  the reason. I expect a few, but have not gone through all 117.
+- Test names and assertions stay the same.
+- One of the 117 keeps `fork`: the test in `database_filesystem_tests.zig`
+  mounts a tmpfs in a namespace of its own (`unshare`), which only Linux has.
+- The crash suites (#305) keep `fork`, and so do three helpers that only they
+  call: `checkExportKill`, `checkOpenSetRecovery` and `checkOpenSetPowerLoss`.
+- Still POSIX only after the move, for PRs 5 and 6: the tests that stop a
+  child with SIGSTOP, and the Unix sockets of
+  `replicated_prepare_process_tests.zig`.
 
 ## 9. Effort
 

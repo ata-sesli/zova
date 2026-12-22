@@ -14,6 +14,8 @@ const replication = @import("replication.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -618,6 +620,18 @@ test "a writer's open during another handle's commit window does not raise seen 
     try expectOpenInWindow(false);
 }
 
+/// A child's body: it copies frames at a cut, commits more, and waits to be
+/// killed.
+fn commitPastCut(main: [:0]const u8) !void {
+    var db = try open(main);
+    try db.exec("insert into t values (1, 2)");
+    _ = try cut(&db);
+    try db.exec("insert into t values (3, 4)");
+    try test_child.parent.send("r");
+    var byte: [1]u8 = undefined;
+    test_child.parent.receive(&byte) catch test_child.exit(1);
+}
+
 test "a member WAL removed while no handle had the set open is a discontinuity at the next open" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -628,28 +642,12 @@ test "a member WAL removed while no handle had the set open is a discontinuity a
     // A writer in another process copies frames at a cut, commits more,
     // and is killed: its WAL keeps frames past the last copy, unsealed (a
     // clean last close would copy and seal them).
-    var up: [2]c_int = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&up));
-    // No SQLite connection is open across the fork.
-    const pid = std.c.fork();
-    try testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = std.c.close(up[0]);
-        var db = open(set.main) catch std.c._exit(1);
-        db.exec("insert into t values (1, 2)") catch std.c._exit(2);
-        _ = cut(&db) catch std.c._exit(3);
-        db.exec("insert into t values (3, 4)") catch std.c._exit(4);
-        _ = std.c.write(up[1], "r", 1);
-        while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+    {
+        var child = try cwal_child.spawn(commitPastCut, .{set.main}, .{});
+        defer child.kill();
+        var byte: [1]u8 = undefined;
+        try child.receive(&byte);
     }
-    _ = std.c.close(up[1]);
-    defer _ = std.c.close(up[0]);
-    var byte: [1]u8 = undefined;
-    const got = std.c.read(up[0], &byte, 1);
-    _ = std.c.kill(pid, std.c.SIG.KILL);
-    var wait_status: c_int = 0;
-    _ = std.c.waitpid(pid, &wait_status, 0);
-    try testing.expectEqual(@as(isize, 1), got);
 
     // A foreign change while no handle has the set open.
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -673,6 +671,14 @@ fn killAtPhase2(name: []const u8) void {
     if (std.mem.eql(u8, name, "phase2")) cwal.test_delay.exitAt(name);
 }
 
+/// A child's body: exit code 0 at its point, before its window closes.
+fn commitAndDie(main: [:0]const u8) !void {
+    var db = try open(main);
+    cwal.test_delay.point_hook = killAtPhase2;
+    try db.exec("insert into t values (1, randomblob(3000))");
+    return error.PointNotReached;
+}
+
 /// #416: a cut contains a durable commit on main alone whose writer died
 /// before it closed its window. `unsettled`: under the mutation
 /// "solo-cut-unsettled" (test hooks only), which leaves it out.
@@ -687,30 +693,12 @@ pub fn expectCutOfDeadSolo(unsettled: bool) !void {
     var images: Images = .{};
     defer images.deinit();
 
-    var go: [2]c_int = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&go));
-    // No SQLite connection is open across the fork.
-    const pid = std.c.fork();
-    try testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = std.c.close(go[1]);
-        var byte: [1]u8 = undefined;
-        if (std.c.read(go[0], &byte, 1) != 1) std.c._exit(1);
-        var db = open(set.main) catch std.c._exit(2);
-        cwal.test_delay.point_hook = killAtPhase2;
-        db.exec("insert into t values (1, randomblob(3000))") catch std.c._exit(3);
-        std.c._exit(4);
-    }
-    _ = std.c.close(go[0]);
     var db = try open(set.main);
     defer db.deinit();
     const history = (try db.historyPosition()).history_id;
     const first = try cut(&db);
-    _ = std.c.write(go[1], "g", 1);
-    _ = std.c.close(go[1]);
-    var wait_status: c_int = 0;
-    _ = std.c.waitpid(pid, &wait_status, 0);
-    try testing.expectEqual(@as(c_int, 0), wait_status);
+    var child = try cwal_child.spawn(commitAndDie, .{set.main}, .{});
+    try child.finish();
 
     const saved_mutate = cwal.fault.mutate;
     defer cwal.fault.mutate = saved_mutate;
@@ -918,7 +906,7 @@ fn extraName(buf: *[16]u8, i: usize) []const u8 {
 /// microseconds while the holder's commit, checkpoint or copy can take tens
 /// of milliseconds (F_FULLFSYNC on macOS): the retries are bounded by time,
 /// with a short sleep, not by count.
-fn a3Writer(path: [:0]const u8, w: usize) noreturn {
+fn a3Writer(path: [:0]const u8, w: usize) void {
     const deadline = monotonicMs() + a3_retry_ms;
     var db = while (true) {
         break open(path) catch |err| {
@@ -927,7 +915,7 @@ fn a3Writer(path: [:0]const u8, w: usize) noreturn {
                 continue;
             }
             std.debug.print("A3 writer {d}: open: {s}\n", .{ w, @errorName(err) });
-            std.c._exit(10);
+            test_child.exit(10);
         };
     };
     for (0..a3_txns) |n| {
@@ -936,22 +924,21 @@ fn a3Writer(path: [:0]const u8, w: usize) noreturn {
                 error.Busy, error.Conflict => {
                     if (monotonicMs() > deadline) {
                         std.debug.print("A3 writer {d}, transaction {d}: still {s} after {d} ms\n", .{ w, n, @errorName(err), a3_retry_ms });
-                        std.c._exit(11);
+                        test_child.exit(11);
                     }
                     sleepMs(1);
                     continue;
                 },
                 else => {
                     std.debug.print("A3 writer {d}, transaction {d}: {s}\n", .{ w, n, @errorName(err) });
-                    std.c._exit(12);
+                    test_child.exit(12);
                 },
             };
             break;
         }
-        if (n % 10 == 9) _ = db.checkpoint(.truncate) catch |err| if (err != error.Busy) std.c._exit(13);
+        if (n % 10 == 9) _ = db.checkpoint(.truncate) catch |err| if (err != error.Busy) test_child.exit(13);
     }
     db.deinit();
-    std.c._exit(0);
 }
 
 /// The cut's images, written out and opened with SQLite: each member
@@ -1001,6 +988,11 @@ fn a3Int(db: *sqlite.Database, sql: [:0]const u8) !u64 {
     return @intCast(stmt.columnInt64(0));
 }
 
+fn a3Producer(path: [:0]const u8) !void {
+    var p = try replication.Producer.open(path, .{ .min_cut_interval_ms = 5 });
+    try p.run();
+}
+
 test "A3: writer processes and a producer process: every cut is an atomic state of both members; the history replays to the files" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1008,30 +1000,14 @@ test "A3: writer processes and a producer process: every cut is an atomic state 
     var set: Set = .{};
     try set.create(&tmp, true);
 
-    // No SQLite connection is open across the forks.
-    var pids: [a3_writers + 1]std.c.pid_t = undefined;
+    // The producer, then the writers.
+    var children: [a3_writers + 1]test_child.Child = undefined;
     var started: usize = 0;
-    defer for (pids[0..started]) |pid| {
-        _ = std.c.kill(pid, std.c.SIG.KILL);
-        var st: c_int = 0;
-        _ = std.c.waitpid(pid, &st, 0);
-    };
-    {
-        const pid = std.c.fork();
-        try testing.expect(pid >= 0);
-        if (pid == 0) {
-            var p = replication.Producer.open(set.main, .{ .min_cut_interval_ms = 5 }) catch std.c._exit(20);
-            p.run() catch std.c._exit(21);
-            std.c._exit(0);
-        }
-        pids[0] = pid;
-        started = 1;
-    }
+    defer for (children[0..started]) |*child| child.kill();
+    children[0] = try cwal_child.spawn(a3Producer, .{set.main}, .{});
+    started = 1;
     for (0..a3_writers) |w| {
-        const pid = std.c.fork();
-        try testing.expect(pid >= 0);
-        if (pid == 0) a3Writer(set.main, w);
-        pids[1 + w] = pid;
+        children[1 + w] = try cwal_child.spawn(a3Writer, .{ set.main, w }, .{});
         started += 1;
     }
 
@@ -1061,12 +1037,8 @@ test "A3: writer processes and a producer process: every cut is an atomic state 
         }
         if (running == 0) break;
         for (0..a3_writers) |w| {
-            if (exited[w]) continue;
-            var st: c_int = 0;
-            if (std.c.waitpid(pids[1 + w], &st, std.c.W.NOHANG) != pids[1 + w]) continue;
-            const status: u32 = @bitCast(st);
-            try testing.expect(std.c.W.IFEXITED(status));
-            try testing.expectEqual(@as(u8, 0), std.c.W.EXITSTATUS(status));
+            if (exited[w] or children[1 + w].running()) continue;
+            try children[1 + w].finish();
             exited[w] = true;
             running -= 1;
         }
@@ -1076,10 +1048,7 @@ test "A3: writer processes and a producer process: every cut is an atomic state 
 
     // Stop the producer anywhere (a torn envelope past durable_k is
     // recovered), then one cut takes every committed transaction.
-    _ = std.c.kill(pids[0], std.c.SIG.KILL);
-    var st: c_int = 0;
-    _ = std.c.waitpid(pids[0], &st, 0);
-    started = 0;
+    children[0].kill();
     const last = try cut(&db);
     while (applied < last) {
         applied += 1;

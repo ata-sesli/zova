@@ -15,6 +15,8 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 const format = @import("replication_format.zig");
 const replication = @import("replication.zig");
 const sidecar_module = @import("replication_sidecar.zig");
@@ -299,19 +301,22 @@ test "export: two exports at once hold two pins; the second one's release keeps 
 
 // -- Exporter death ---------------------------------------------------------
 
-fn readByte(fd: c_int) !void {
-    var byte: [1]u8 = undefined;
-    if (std.c.read(fd, &byte, 1) != 1) return error.PipeClosed;
-}
-
-fn writeByte(fd: c_int) void {
-    _ = std.c.write(fd, "x", 1);
-}
-
 var exit_at: []const u8 = "";
 
 fn exitAt(name: []const u8) void {
     if (std.mem.eql(u8, name, exit_at)) cwal.test_delay.exitAt(name);
+}
+
+/// The dying child: it says that it has the set open, waits, and exports.
+fn exportAndDie(main: [:0]const u8, bootstrap: [:0]const u8) !void {
+    var db = try fx.open(main);
+    try test_child.parent.send("o");
+    var byte: [1]u8 = undefined;
+    try test_child.parent.receive(&byte);
+    exit_at = "export-before-images";
+    cwal.test_delay.point_hook = exitAt;
+    _ = try db.exportBootstrap(bootstrap, null);
+    return error.PointNotReached;
 }
 
 /// An export that dies at `export-before-images` leaves its pin's floor
@@ -324,33 +329,17 @@ pub fn checkExporterDeath() !void {
     defer tmp.cleanup();
     var set: fx.Set = .{};
     try set.create(tmp.sub_path[0..]);
-    var opened: [2]c_int = undefined;
-    var go: [2]c_int = undefined;
-    if (std.c.pipe(&opened) != 0 or std.c.pipe(&go) != 0) return error.Pipe;
-    defer for ([_]c_int{ opened[0], opened[1], go[0], go[1] }) |fd| {
-        _ = std.c.close(fd);
-    };
-    // The child opens before the parent, so it inherits no handle.
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        var db = fx.open(set.main) catch std.c._exit(3);
-        writeByte(opened[1]);
-        readByte(go[0]) catch std.c._exit(3);
-        exit_at = "export-before-images";
-        cwal.test_delay.point_hook = exitAt;
-        _ = db.exportBootstrap(set.bootstrap, null) catch std.c._exit(3);
-        std.c._exit(4);
-    }
-    try readByte(opened[0]);
+    var child = try cwal_child.spawn(exportAndDie, .{ set.main, set.bootstrap }, .{});
+    defer child.kill();
+    var byte: [1]u8 = undefined;
+    try child.receive(&byte);
     var other = try fx.open(set.main);
     defer other.deinit();
     const xid = xidOf(3);
     try src_fx.prepare(&other, .main, xid, 502);
-    writeByte(go[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    try testing.expectEqual(@as(c_int, 0), status);
+    try child.send("g");
+    // Exit 0: it died at its point.
+    try child.finish();
 
     // Its floor is still in the page, with nobody holding its byte.
     var floors: usize = 0;
