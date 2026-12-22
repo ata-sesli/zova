@@ -20,9 +20,10 @@
 //! wal-index header (walformat.html) while the writer holds the WAL write
 //! lock, and repairs WAL files only when no connection has the set open.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("sqlite_c");
 /// The operating system calls (#304).
-pub const os = @import("os_posix.zig");
+pub const os = if (builtin.os.tag == .windows) @import("os_windows.zig") else @import("os_posix.zig");
 /// The source history of a replication-enabled set (#360).
 pub const repl_source = @import("repl_source.zig");
 pub const repl_history = @import("repl_history.zig");
@@ -72,7 +73,7 @@ const shm_dms = 128;
 // SQLite WAL constants (sqlite3.c: WAL_WRITE_LOCK, WAL_CKPT_LOCK, WAL_HDRSIZE,
 // WAL_FRAME_HDRSIZE).
 const wal_write_lock = 0;
-const native_endian = @import("builtin").cpu.arch.endian();
+const native_endian = builtin.cpu.arch.endian();
 const wal_ckpt_lock = 1;
 /// WAL_READ_LOCK(0): a checkpointer takes it after choosing how far to
 /// copy and before recording that choice (nBackfillAttempted).

@@ -1037,7 +1037,7 @@ pub fn build(b: *std.Build) void {
     }) |suite_step| test_step.dependOn(suite_step);
 
     // CWAL tests run once without and once with the test hooks compiled in.
-    // A target without CWAL (Windows) has nothing to run.
+    // A target without CWAL (Windows) runs only those of its OS layer.
     const cwal_test_step = b.step("test-cwal", "Run CWAL tests");
     if (cwal_modules) |cwal| {
         for ([_]bool{ false, true }) |test_hooks| {
@@ -1166,6 +1166,14 @@ pub fn build(b: *std.Build) void {
         const driver = b.addExecutable(.{ .name = "zova-cwal-membership", .root_module = driver_module });
         const driver_step = b.step("cwal-membership-driver", "Build the CWAL membership torture driver (#295) with test hooks");
         driver_step.dependOn(&b.addInstallArtifact(driver, .{}).step);
+    } else {
+        // The OS layer the port rests on (#304).
+        const cwal_options = b.addOptions();
+        cwal_options.addOption(bool, "test_hooks", true);
+        powerloss.add(cwal_options);
+        const module = createZigTestModule(b, "src/test_cwal_os_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
+        module.addOptions("cwal_options", cwal_options);
+        cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = "test-cwal-os", .root_module = module })).step);
     }
     test_step.dependOn(cwal_test_step);
 
