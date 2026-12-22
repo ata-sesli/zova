@@ -25,7 +25,8 @@ class ExtensionReleaseGateTests(unittest.TestCase):
     def test_source_package_includes_authoring_material(self):
         script = (ROOT / "scripts/package-release.sh").read_text()
         self.assertIn('cp -R examples "$TMP/$PKG/"', script)
-        self.assertIn('! -path "$TMP/$PKG/docs/extension-authoring.md"', script)
+        self.assertIn('! -path "$TMP/$PKG/docs/*.md"', script)
+        self.assertIn('[ ! -f "$TMP/$PKG/docs/extension-authoring.md" ]', script)
         self.assertIn('! -path "$TMP/$PKG/examples/*.md"', script)
 
     def test_release_smoke_runs_both_reference_consumers(self):
