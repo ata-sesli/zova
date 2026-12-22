@@ -179,7 +179,7 @@ const ReaderThread = struct {
                 return err;
             };
             stmt.deinit();
-            if (self.hold_ms != 0) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = @intCast(self.hold_ms * std.time.ns_per_ms) }, null);
+            if (self.hold_ms != 0) os.sleepUs(self.hold_ms * std.time.us_per_ms);
             try db.commit();
             self.reads += 1;
         }
@@ -252,7 +252,5 @@ test "#590: a read that stays open makes the writer wait only a few times" {
 }
 
 fn monotonicMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @intCast(ts.sec * std.time.ms_per_s + @divTrunc(ts.nsec, std.time.ns_per_ms));
+    return os.monotonicNs() / std.time.ns_per_ms;
 }
