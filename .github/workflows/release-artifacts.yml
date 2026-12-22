@@ -130,6 +130,9 @@ jobs:
       - name: Verify stable-ABI wheel tag
         shell: bash
         run: find zig-out/python-artifacts -name 'zova-*-cp313-abi3-*.whl' | grep -q .
+      - name: Verify the macOS wheel's minimum macOS version
+        if: runner.os == 'macOS'
+        run: python3 scripts/check-macos-minimum.py 14.0 zig-out/python-artifacts/zova-*-cp313-abi3-macosx_*.whl
       - name: Verify Windows wheel tag
         if: runner.os == 'Windows'
         run: python -c "from pathlib import Path; assert list(Path('zig-out/python-artifacts').glob('zova-*-cp313-abi3-win_amd64.whl'))"
@@ -230,6 +233,9 @@ jobs:
       - run: python scripts/generate-rust-platforms.py --host
       - run: bun run build:native
         working-directory: bindings/javascript
+      - name: Verify the macOS addon's minimum macOS version
+        if: runner.os == 'macOS'
+        run: python3 scripts/check-macos-minimum.py 14.0 bindings/javascript/*.node
       - run: bun run build:typescript
         working-directory: bindings/javascript
       - run: bun run test
