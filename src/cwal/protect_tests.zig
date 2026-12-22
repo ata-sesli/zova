@@ -275,6 +275,15 @@ test "header reads and writes keep this process's SQLite locks on the file (#528
     try std.testing.expect(try holdsSharedLock(files.db));
     try std.testing.expectEqual(protect.Read.short, try protect.readDatabaseFile(files.db, &header, 1 << 20));
     try std.testing.expect(try holdsSharedLock(files.db));
+    if (@import("builtin").os.tag == .windows) {
+        // A WAL that a connection has open cannot be renamed there, so the
+        // transition is refused, and closing a handle drops no lock of
+        // another one.
+        try std.testing.expectError(error.Busy, protect.protect(files.db, null));
+        try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(files.db));
+        try std.testing.expect(try holdsSharedLock(files.db));
+        return;
+    }
     // The transitions write bytes 18/19 and sync them.
     try protect.protect(files.db, null);
     try std.testing.expectEqual([2]u8{ 3, 3 }, try rawVersionsKeepingLocks(files.db));
