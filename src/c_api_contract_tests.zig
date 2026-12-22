@@ -443,7 +443,12 @@ test "a damaged or missing prepare file is named, with no advice to salvage" {
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     const Named = struct {
-        fn expect(message: []const u8, path: []const u8, problem: []const u8) !void {
+        fn expect(text: []const u8, path: []const u8, problem: []const u8) !void {
+            var buffer: [4096]u8 = undefined;
+            const message = buffer[0..text.len];
+            // The full path has Windows separators there; `path` has `/`.
+            @memcpy(message, text);
+            if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, message, '\\', '/');
             errdefer std.debug.print("{s}\n", .{message});
             for ([_][]const u8{ path, problem, "restore the file", "do not salvage" }) |part|
                 try testing.expect(std.mem.indexOf(u8, message, part) != null);

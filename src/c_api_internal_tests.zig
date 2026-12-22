@@ -3927,7 +3927,8 @@ fn expectCwalStatuses() !void {
 
     // A member with a second hard link is refused while the link exists.
     const link_io = std.Io.Threaded.global_single_threaded.io();
-    try std.Io.Dir.cwd().hardLink(db_path, std.Io.Dir.cwd(), alias_path, link_io, .{});
+    // Zig's `hardLink` has no Windows implementation.
+    try @import("cwal/cwal.zig").os.link(db_path, alias_path);
     try expectOpenStatus(db_path, .MEMBER_OWNED, "hard link");
     try std.Io.Dir.cwd().deleteFile(link_io, alias_path);
 

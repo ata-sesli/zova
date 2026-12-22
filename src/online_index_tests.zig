@@ -3552,7 +3552,7 @@ test "online index: a table outside main is refused on an attached database, wri
     var m = try Conn.file(path);
     defer m.deinit();
     try m.db.exec(ddl(.ipk));
-    try m.execf("ATTACH '.zig-cache/tmp/{s}/aux.db' AS aux", .{tmp.sub_path[0..]});
+    try m.execf("ATTACH '.zig-cache/tmp/{s}/other.db' AS aux", .{tmp.sub_path[0..]});
     try nonMainSetup(&m, "aux");
     expecting_failure = true;
     defer expecting_failure = false;
@@ -3590,7 +3590,7 @@ fn nonMainCancelRefused(mutation: online.Mutation) !bool {
     var m = try Conn.file(path);
     defer m.deinit();
     try m.db.exec(ddl(.ipk));
-    try m.execf("ATTACH '.zig-cache/tmp/{s}/aux.db' AS aux", .{tmp.sub_path[0..]});
+    try m.execf("ATTACH '.zig-cache/tmp/{s}/other.db' AS aux", .{tmp.sub_path[0..]});
     try nonMainSetup(&m, "aux");
     var options = fixed_25;
     options.mutation = mutation;
