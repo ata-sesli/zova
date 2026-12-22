@@ -82,14 +82,18 @@ fn readHeader(path: [:0]const u8, header: *[100]u8) Error!bool {
     const vfs = c.sqlite3_vfs_find(null) orelse return error.CantOpen;
     const size: usize = @intCast(vfs.*.szOsFile);
     const name_at = std.mem.alignForward(usize, size, 8);
-    const mem = std.heap.c_allocator.alignedAlloc(u8, .@"8", name_at + path.len + 2) catch return error.OutOfMemory;
+    const name_cap: usize = @intCast(vfs.*.mxPathname + 1);
+    // The name, then a second terminating zero: xOpen expects the URI
+    // parameter list (empty here) after it.
+    const mem = std.heap.c_allocator.alignedAlloc(u8, .@"8", name_at + name_cap + 1) catch return error.OutOfMemory;
     defer std.heap.c_allocator.free(mem);
-    @memset(mem[0..name_at], 0);
-    // xOpen expects a name with a second terminating zero (the URI
-    // parameter list, empty here).
-    @memcpy(mem[name_at..][0..path.len], path);
-    mem[name_at + path.len] = 0;
-    mem[name_at + path.len + 1] = 0;
+    @memset(mem, 0);
+    // xOpen takes the name xFullPathname gives, as the pager passes it
+    // (sqlite3PagerOpen): unixOpen asserts an absolute main-database name.
+    // SQLITE_OK_SYMLINK means a symlink was followed, which the pager
+    // accepts without SQLITE_OPEN_NOFOLLOW.
+    const full_rc = vfs.*.xFullPathname.?(vfs, path.ptr, @intCast(name_cap), @ptrCast(mem[name_at..].ptr));
+    if (full_rc != c.SQLITE_OK and full_rc != c.SQLITE_OK_SYMLINK) return error.CantOpen;
     const file: *c.sqlite3_file = @ptrCast(@alignCast(mem.ptr));
     const name: [*:0]const u8 = @ptrCast(mem[name_at..].ptr);
     var out_flags: c_int = 0;

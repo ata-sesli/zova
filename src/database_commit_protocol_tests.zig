@@ -258,7 +258,9 @@ const lock_probe = struct {
 // its own drops, at its close, the SHARED lock that another handle of this
 // process holds as a WAL connection: another process could then take the
 // file EXCLUSIVE and, as SQLite's last connection, checkpoint and delete the
-// WAL that handle uses. Control: a raw open and close does drop it.
+// WAL that handle uses. Control: a raw open and close does drop it. The
+// path is relative, as testingDbPath gives it: under -Dsqlite-invariants
+// the header read must pass xOpen the full name, as the pager does.
 test "a second open in this process keeps the first handle's database-file lock (#535)" {
     const os = @import("builtin").os.tag;
     if (os != .linux and !os.isDarwin()) return error.SkipZigTest;
