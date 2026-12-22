@@ -155,9 +155,9 @@ zova replication standby create /srv/replica/main.zova /srv/bootstrap/replica-1
 ```
 
 The standby path, its `-wal` and `-shm`, and `<path>-standby` must not exist.
-If an export or create is interrupted by a crash, delete what it left and run
-it again: `create` refuses an incomplete bootstrap with
-`ZOVA_REPLICATION_NEEDS_BOOTSTRAP`.
+If an export or create is interrupted by a crash, or fails after it began,
+delete what it left and run it again: `create` refuses an incomplete
+bootstrap with `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`.
 
 ## Shipping and applying envelopes
 
@@ -295,10 +295,12 @@ replicate: enable replication on it to start a new history, then create its
 standbys from new bootstraps. Promotion writes none of the set's database
 files; the first read-write open records the stores' new paths in main.
 Promotion returns `ZOVA_BUSY`, changing nothing, while a reader has the
-standby open. After a crash, open the standby and promote again; if opening
-returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is already promoted. If a
-read-only open returns `ZOVA_COMMIT_SET_NEEDS_REPAIR`, open the set read-write
-once, with no other handle open, to finish the promotion.
+standby open. After a crash or another error (on Windows also `ZOVA_BUSY`
+because another program has one of the standby's files open), open the standby
+and promote again; if opening returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the
+set is already promoted. If a read-only open returns
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, open the set read-write once, with no other
+handle open, to finish the promotion.
 
 A transaction prepared on the source and unresolved at the promoted position
 is prepared on the promoted set too, under the same id. It holds its members

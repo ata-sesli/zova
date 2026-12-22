@@ -1434,7 +1434,8 @@ typedef struct zova_database_set_commit_protocol_request {
  * that position. path, its -wal and -shm, and <path>-standby must not exist
  * (ZOVA_DESTINATION_EXISTS). A missing or invalid bootstrap returns
  * ZOVA_REPLICATION_NEEDS_BOOTSTRAP or ZOVA_REPLICATION_ENVELOPE_CORRUPT. A
- * crash during create leaves a standby that open refuses; delete path and
+ * crash during create, or an error after it began (ZOVA_BUSY too, on
+ * Windows), leaves a standby that open refuses; delete path and
  * <path>-standby, then create it again.
  *
  * zova_standby_open recovers the standby (replica recovery, then the redo of
@@ -1504,7 +1505,9 @@ typedef struct zova_database_set_commit_protocol_request {
  * old history. The promoted set does not replicate: call
  * zova_database_enable_replication on it to mint a new history. The call
  * closes and frees the handle whatever its result; do not close it again.
- * ZOVA_BUSY while a reader has the standby open (nothing changes);
+ * ZOVA_BUSY while a reader has the standby open (nothing changes), and on
+ * Windows while another program keeps one of its files open (go on as after
+ * a crash);
  * ZOVA_DESTINATION_EXISTS if <path>-stores exists. After a crash or another
  * error, open the standby and promote again; if open returns
  * ZOVA_REPLICATION_NEEDS_BOOTSTRAP, the set is already promoted.

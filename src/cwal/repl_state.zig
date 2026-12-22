@@ -440,8 +440,9 @@ pub const File = struct {
     /// directory and its parent are synced. `state` is the commit point of
     /// an enable (cwal_set.zig `replicationLayout`), so it never exists
     /// without its whole first state (#369 A2); a `-repl` without it is an
-    /// interrupted enable.
-    pub fn create(main_path: []const u8, initial: *const State) Error!void {
+    /// interrupted enable. `Busy` when another program keeps the new file
+    /// open (Windows only).
+    pub fn create(main_path: []const u8, initial: *const State) (Error || error{Busy})!void {
         var dir_buf: [max_path_bytes]u8 = undefined;
         const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}" ++ dir_suffix, .{main_path}, 0) catch return error.Io;
         // Test builds: each step is a fault event with an injectable
@@ -483,7 +484,7 @@ pub const File = struct {
         // A new file: fsync, not fdatasync, so its size reaches the disk.
         os.sync(fd, .full) catch return error.Io;
         if (cwal.hooks) cwal.raw_file.synced(path);
-        if (!in_place) (if (cwal.hooks) cwal.raw_file.rename(path, final) else os.rename(path, final)) catch return error.Io;
+        if (!in_place) (if (cwal.hooks) cwal.raw_file.rename(path, final) else os.rename(path, final)) catch |err| return cwal.ioOrBusy(err);
         try syncDir(dir);
         try syncDir(parentOf(dir));
     }

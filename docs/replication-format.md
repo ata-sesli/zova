@@ -948,8 +948,8 @@ bootstrap's, with `ReplicationNeedsBootstrap`, before it creates anything.
 5. write the apply record as `Sidecar.create` does, with the bootstrap's
    cut, `k` and `cut_generation`, and the ids in `O_k`.
 
-The apply record is the commit point. A crash before it leaves a standby
-that `Standby.open` refuses with `ReplicationNeedsBootstrap`, and that
+The apply record is the commit point. A crash or an error before it leaves a
+standby that `Standby.open` refuses with `ReplicationNeedsBootstrap`, and that
 `create` refuses with `DestinationExists`: delete `path` and
 `<path>-standby`, then create it again.
 
@@ -1115,6 +1115,9 @@ Each step is durable before the next:
 
 `promote` returns the promoted cut: the standby's applied position, in the
 history it followed, after the final apply.
+
+On Windows a file another program keeps open makes a step fail with `Busy`;
+what is left is what a crash there leaves.
 
 A crash before step 6 leaves a standby: `Standby.open` followed by `promote`
 finishes the promotion, and writes the same prepare files and node state. Before the fence, the
