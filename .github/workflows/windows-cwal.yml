@@ -34,4 +34,5 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: zig build test-cwal --summary all
+      # A test that hangs is named instead of the job being cancelled.
+      - run: zig build test-cwal --summary all --test-timeout 5m
