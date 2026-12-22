@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const os = cwal.os;
 
 /// A crash point of the source's process-kill tests (Gate A row A1,
@@ -441,7 +442,7 @@ pub const File = struct {
     /// without its whole first state (#369 A2); a `-repl` without it is an
     /// interrupted enable.
     pub fn create(main_path: []const u8, initial: *const State) Error!void {
-        var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var dir_buf: [max_path_bytes]u8 = undefined;
         const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}" ++ dir_suffix, .{main_path}, 0) catch return error.Io;
         // Test builds: each step is a fault event with an injectable
         // failure, and the power-loss model holds the write until the
@@ -449,11 +450,11 @@ pub const File = struct {
         // (cwal.zig `raw_file`, #369 A2).
         (if (cwal.hooks) cwal.raw_file.mkdir(dir) else os.mkdir(dir)) catch return error.Io;
         crashPoint("repl-state-dir-created");
-        var final_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var final_buf: [max_path_bytes]u8 = undefined;
         const final = std.fmt.bufPrintSentinel(&final_buf, "{s}/" ++ file_name, .{dir}, 0) catch return error.Io;
         // Test mutation: create the file in place, as before #369 A2.
         const in_place = cwal.hooks and cwal.fault.mutated("repl-state-in-place-create");
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [max_path_bytes]u8 = undefined;
         const path = if (in_place) final else std.fmt.bufPrintSentinel(&path_buf, "{s}/" ++ new_file_name, .{dir}, 0) catch return error.Io;
         if (cwal.hooks and cwal.raw_file.failStep("raw-file-create")) return error.Io;
         const fd = os.open(path, .{ .access = .read_write, .create = true, .exclusive = true }) catch return error.Io;
@@ -493,7 +494,7 @@ pub const File = struct {
 
     /// As `open`; null when there is no state file.
     pub fn openIfExists(main_path: []const u8) Error!?File {
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&path_buf, "{s}" ++ dir_suffix ++ "/" ++ file_name, .{main_path}, 0) catch return error.Io;
         const fd = os.open(path, .{ .access = .read_write }) catch |err| return if (err == error.NotFound) null else error.Io;
         var file: File = .{ .fd = fd };

@@ -12,7 +12,8 @@
 //! - on any CWAL set, a standby included, a reader whose snapshot is open at
 //!   that moment holds a read slot.
 //! So the writer escalates to a TRUNCATE checkpoint once a WAL holds four
-//! autocheckpoint sizes since its last restart (`Conn.autoCheckpoint`).
+//! autocheckpoint sizes since its last restart (`Conn.autoCheckpoint`), and
+//! waits longer for readers after each try that they refused.
 
 const std = @import("std");
 const testing = std.testing;
@@ -152,6 +153,8 @@ test "#590: a source's WAL stays bounded while the producer runs" {
 
 const ReaderThread = struct {
     path: [:0]const u8,
+    /// How long each transaction stays open after its read.
+    hold_ms: u64,
     stop: std.atomic.Value(bool) = .init(false),
     reads: usize = 0,
     result: ?anyerror = null,
@@ -176,14 +179,14 @@ const ReaderThread = struct {
                 return err;
             };
             stmt.deinit();
+            if (self.hold_ms != 0) os.sleepUs(self.hold_ms * std.time.us_per_ms);
             try db.commit();
             self.reads += 1;
         }
     }
 };
 
-test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
-    if (!cwal_set.available) return error.SkipZigTest;
+fn expectBoundedUnderReader(what: []const u8, hold_ms: u64) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -191,7 +194,7 @@ test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
     var wal_buf: [std.fs.max_path_bytes]u8 = undefined;
     const wal = try walPath(&wal_buf, path, false);
 
-    var r: ReaderThread = .{ .path = path };
+    var r: ReaderThread = .{ .path = path, .hold_ms = hold_ms };
     r.thread = try std.Thread.spawn(.{}, ReaderThread.main, .{&r});
     var db = try open(path);
     defer db.deinit();
@@ -200,5 +203,54 @@ test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
     r.thread.join();
     if (r.result) |err| return err;
     try testing.expect(r.reads > 0);
-    try expectBounded("continuous reader", try peak);
+    try expectBounded(what, try peak);
+}
+
+test "#590: a CWAL set's WAL stays bounded under a continuous reader" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectBoundedUnderReader("continuous reader", 0);
+}
+
+// Each read outlasts the first wait of an escalation
+// (`auto_truncate_wait_ms`).
+test "#590: a CWAL set's WAL stays bounded under a continuous reader with 30 ms transactions" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try expectBoundedUnderReader("continuous 30 ms reader", 30);
+}
+
+// Nothing can restart the WAL while this read is open. The writer may wait
+// for it once per wait length up to the longest, then once per pause.
+test "#590: a read that stays open makes the writer wait only a few times" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createSet(&buf, &tmp, false);
+    var wal_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, false);
+
+    var db = try open(path);
+    defer db.deinit();
+    try db.exec("insert into t values (1)");
+    var reader = try Database.openWithOptions(path, .{ .read_only = true, .busy_timeout_ms = 5000 });
+    defer reader.deinit();
+    try reader.begin();
+    var stmt = try reader.sqlite_db.prepare("select count(*) from t");
+    _ = try stmt.step();
+    stmt.deinit();
+
+    const Conn = @TypeOf(db.cwal_conn.?.*);
+    const start = monotonicMs();
+    _ = try write(&db, wal, {}, noop);
+    const pauses = (monotonicMs() - start) / Conn.auto_truncate_pause_ms;
+    try reader.commit();
+    const st = db.cwal_conn.?.stats;
+    try testing.expectEqual(st.auto_truncates, st.auto_truncate_busy);
+    // 10, 20, 40, 80, 160 and 250 ms.
+    try testing.expect(st.auto_truncates >= 6);
+    try testing.expect(st.auto_truncates <= 6 + pauses);
+}
+
+fn monotonicMs() u64 {
+    return os.monotonicNs() / std.time.ns_per_ms;
 }

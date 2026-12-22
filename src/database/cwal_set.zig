@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("../sqlite.zig");
+const max_path_bytes = @import("../cwal/path_limit.zig").max_path_bytes;
 
 const bound_stores = @import("bound_stores.zig");
 const commit_protocol = @import("commit_protocol.zig");
@@ -257,7 +258,7 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
         if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = try store_routing.resolve(routing, .{
             .slot = @intCast(slot),
             .role = stmt.columnText(0),
@@ -329,7 +330,7 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
     defer if (db) |*file| file.deinit();
     const rows = if (db) |*file| tableExists(file, "_zova_bound_stores") catch false else false;
     for (record.cut.slice()[1..]) |member| {
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const path = standby.memberPath(&path_buffer, main_path, member.slot, member.incarnation) catch |err| return standbyError(err);
         var schema_buffer: [96]u8 = undefined;
         const schema = (if (rows) fileSchemaName(&db.?, &schema_buffer, member.slot) else null) orelse
@@ -414,7 +415,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
                 if (slot < 1 or slot > max_bound_store_slot) return error.ProtocolViolation;
                 var schema_buffer: [96]u8 = undefined;
                 const schema = memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
-                var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                var path_buffer: [max_path_bytes]u8 = undefined;
                 const path = store_routing.resolve(routing, .{
                     .slot = @intCast(slot),
                     .role = columnText(statement, 1),
@@ -2733,7 +2734,7 @@ fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: 
         .path = columnText(statement, 4),
     };
     if (!store_routing.keyMatches(o, row)) return .none;
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var path_buffer: [max_path_bytes]u8 = undefined;
     const routed = try store_routing.overridePath(routing, o, &path_buffer);
     return if (std.mem.eql(u8, routed, row.path)) .its_path else .other_path;
 }
@@ -2952,9 +2953,9 @@ pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
         if (!conn.has(o.slot)) continue;
         if (try overrideRow(conn.db.?, routing, o) != .other_path and !mutated("path-adopt-any-row")) continue;
         if (!mutated("path-adopt-no-identity")) {
-            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var path_buffer: [max_path_bytes]u8 = undefined;
             const routed = try store_routing.overridePath(routing, o, &path_buffer);
-            var z_buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+            var z_buffer: [max_path_bytes + 1]u8 = undefined;
             const routed_z = std.fmt.bufPrintSentinel(&z_buffer, "{s}", .{routed}, 0) catch return error.CantOpen;
             const file = cwal.fileId(routed_z.ptr) orelse continue;
             const attached = conn.memberId(o.slot) orelse continue;
@@ -3009,7 +3010,7 @@ fn pathCommit(db: *sqlite.Database, routing: *const store_routing.Routing, node:
     defer stmt.deinit();
     for (node.overrideSlice()) |*o| {
         if (adopt & (@as(u32, 1) << @intCast(o.slot)) == 0) continue;
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buffer: [max_path_bytes]u8 = undefined;
         const routed = try store_routing.overridePath(routing, o, &path_buffer);
         const store_hex = std.fmt.bytesToHex(o.store_id, .lower);
         const set_hex = std.fmt.bytesToHex(o.bound_set_id, .lower);
