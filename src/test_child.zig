@@ -108,6 +108,18 @@ pub const Child = struct {
     pub fn poll(child: *Child, buffer: []u8, timeout_ms: u64) !?[]u8 {
         const stdout = child.process.stdout orelse return error.ChildDied;
         const io = testing.io;
+        if (builtin.os.tag == .windows) {
+            // Zig 0.17's `Batch.cancel` waits for the read to end before it
+            // cancels it, so ask the pipe instead.
+            const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(@intCast(timeout_ms)));
+            while (true) {
+                var ready: u32 = 0;
+                if (PeekNamedPipe(stdout.handle, null, 0, null, &ready, null) == 0) return error.ChildDied;
+                if (ready > 0) return buffer[0 .. stdout.readStreaming(io, &.{buffer}) catch return error.ChildDied];
+                if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return null;
+                Sleep(1);
+            }
+        }
         var storage: [1]std.Io.Operation.Storage = undefined;
         var batch: std.Io.Batch = .init(&storage);
         batch.addAt(0, .{ .file_read_streaming = .{ .file = stdout, .data = &.{buffer} } });
@@ -185,6 +197,8 @@ pub const Child = struct {
     }
 };
 
+extern "kernel32" fn PeekNamedPipe(pipe: std.os.windows.HANDLE, buffer: ?*anyopaque, size: u32, read: ?*u32, ready: ?*u32, left: ?*u32) callconv(.winapi) c_int;
+extern "kernel32" fn Sleep(milliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, milliseconds: u32) callconv(.winapi) u32;
 
 /// The other end of `Child`, in the child.
