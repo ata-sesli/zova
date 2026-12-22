@@ -6572,7 +6572,7 @@ pub const Conn = struct {
                 return error.ProtocolViolation;
             }
             conn.pageUnlock();
-            _ = sys.usleep(100);
+            os.sleepUs(100);
             conn.pageLock();
         }
         for (dead[0..ndead]) |w| {
