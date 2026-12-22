@@ -58,7 +58,7 @@ flowchart LR
 
 ## Install
 
-After the Go module tag is pushed, applications can add the binding with:
+Add the binding with (`2.0.0-alpha.1` is a prerelease, so name the version):
 
 ```sh
 go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1
@@ -683,11 +683,20 @@ lower-is-better.
 
 ## Bound Stores
 
-In v0.25, a `.zova` file may be bound to one object store, one vector store,
-and one graph store through the native Zig API or CLI. The Go object, vector,
-and graph methods above transparently use those stores after `Open`. Store
-create/bind/unbind/split
-management is not exposed as a Go API yet.
+A database can bind up to 30 object, vector and graph stores, each under a name.
+The object, vector, and graph methods above transparently use the stores named
+`default` after `Open`.
+
+`CreateStore(role, path)` creates an empty store file. `BindStore`, `SplitStore`
+(which moves existing rows), `UnbindStore` and `BoundStore` act on the store named
+`default`; `BindNamedStore`, `SplitNamedStore`, `UnbindNamedStore` and
+`NamedStore` take a name, and `ListStores` lists every store.
+`StoreView(kind, name)` returns a view with that store's own object, vector or
+graph methods.
+
+`BindStore` fails with `StatusBoundStoreExists` when the kind and name are already
+bound. To move a store file, unbind it first; see
+[Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).
 
 Zova also registers SQL-native exact vector search on `.zova` connections. Use
 `EncodeVectorBlob` to bind little-endian `f32` query blobs through prepared

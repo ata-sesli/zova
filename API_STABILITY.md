@@ -1,9 +1,32 @@
-# Zova 1.x API stability
+# Zova API stability
 
-This document defines the stable public contract for Zova 1.x. The
-`1.0.0` release establishes the compatibility commitments below, following
-the release-candidate validation period. The current `2.0.0-alpha.1` release extends
-the implementation without weakening those commitments.
+This document defines Zova's public contract. The `1.0.0` release established
+the compatibility commitments below for 1.x, following the release-candidate
+validation period.
+
+The current `2.0.0-alpha.1` release is a preview of a new major version. Its API,
+ABI and storage format may still change before 2.0.0. It keeps the commitments
+below except where it breaks 1.x on purpose:
+
+- The storage format is 16. A 1.x database must be migrated first.
+- A new native file database is a CWAL set, on which `begin` is optimistic and a
+  transaction can fail with `ZOVA_CONFLICT`. The plain-WAL option of create gives
+  the locking of 1.x's WAL mode.
+- The journal-mode API is gone, and a native database with a file outside WAL
+  mode is refused.
+- The C ABI is 2.0.0: request and result structs changed, so C code, extensions
+  and plugins must be rebuilt.
+- Binding a store under a kind and name that are already bound fails with
+  `ZOVA_BOUND_STORE_EXISTS`; 1.x replaced the binding.
+- On a CWAL set, a write made while a query on the same handle is active outside a
+  transaction fails with `ZOVA_MISUSE`.
+- Databases on network filesystems are refused.
+- Intel macOS is not supported.
+- The Go module path ends in `/v2`.
+
+The [2.0.0-alpha.1 release notes](.github/release-notes/v2.0.0-alpha.1.md) list
+every change. Replication, prepared transactions, change tracking and online
+index builds are alpha surfaces, described below.
 
 The separate `zova-wasm` browser package was experimental from rc.3 through
 1.4.0 and excluded from this commitment. From 1.5.0 it is a stable 1.x surface
@@ -251,8 +274,10 @@ thread pool.
 
 ## Transactions and notifications
 
-SQLite remains the transaction and locking engine. Zova helpers preserve normal
-SQLite commit, rollback, savepoint, busy, and locking behavior.
+SQLite remains the transaction engine. On a plain-WAL database, Zova helpers
+preserve normal SQLite commit, rollback, savepoint, busy, and locking behavior. A
+CWAL set adds locks and statuses of its own; see
+[Cross-file commit protocol](docs/concurrency.md#cross-file-commit-protocol).
 
 Synchronous object mutations are operation-atomic and join a caller-owned
 transaction. `putObject`, `putObjectWithOptions`, chunk writes, object
@@ -367,7 +392,7 @@ normal `open`/`openWithOptions`:
 | --- | --- |
 | `openForExtensionInspection` / `openForExtensionInspectionWithExtensions` | Read-only inspection of core schema and installed extension metadata; installed extension code/checks/SQL hooks are not automatically required or run. Do not assume ordinary extension initialization occurred. |
 | `openForExtensionUpgradeWithExtensions` / C `zova_database_open_for_extension_upgrade` and `zova_database_open_for_extension_upgrade_with_plugins` | Explicit extension maintenance without normal installed-hook initialization. Upgrade, close, and reopen normally before application use; no implicit upgrade occurs. |
-| `openForObjectStoreManagement` / `openForObjectStoreManagementWithExtensions` | Repair or replace bound-store metadata by opening only the main file. Object/vector/graph operations do not access the configured external stores through this handle. Close and reopen normally after maintenance. |
+| `openForObjectStoreManagement` / `openForObjectStoreManagementWithExtensions` | Repair or replace bound-store metadata by opening only the main file. Object/vector/graph operations do not access the configured external stores through this handle. Close and reopen normally after maintenance. Plain-WAL databases only: a CWAL set fails with `UnsupportedZovaVersion`. |
 | `unknownExtensionStorage` | Diagnose extension-private storage without a registered installed owner; not an application-data enumeration API. |
 | `registerExtensionSqlForDiagnostics` | Explicitly register the SQL facilities needed for extension diagnostics. This does not turn an inspection handle into a normally initialized application connection. |
 
@@ -471,4 +496,4 @@ output or library APIs where available.
 
 API stability does not mean every release opens every file directly. The
 separate [storage compatibility contract](docs/storage-compatibility.md) governs
-format probing and explicit migration. Zova 1.x never migrates silently.
+format probing and explicit migration. Zova never migrates silently.

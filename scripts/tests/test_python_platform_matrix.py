@@ -74,7 +74,7 @@ class PythonPlatformMatrixTests(unittest.TestCase):
         self.assertIn("Operating System :: POSIX :: Linux", classifiers)
 
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("Linux/macOS", readme)
+        self.assertIn("Linux x86_64/arm64,\nmacOS arm64 and Windows x86_64", readme)
         self.assertIn("Windows x86_64", readme)
         self.assertNotIn(
             "Python wheels outside the current Linux/macOS x86_64/arm64 CPython",
