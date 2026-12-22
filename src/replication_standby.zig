@@ -1184,7 +1184,9 @@ fn removeMemberFiles(path: [:0]const u8) void {
     for ([_][]const u8{ "-wal", "-shm", "" } ++ member_lock_suffixes) |suffix| {
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch continue;
-        if (os.exists(name)) sidecar_module.cellUnlink("member", name) catch {};
+        // Windows deletes no file that SQLite has open, and each refusal
+        // takes a second: leave the rest to `removeUnmapped`.
+        if (os.exists(name)) sidecar_module.cellUnlink("member", name) catch |err| if (err == error.Busy) return;
     }
 }
 

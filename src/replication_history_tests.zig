@@ -14,6 +14,7 @@ const replication = @import("replication.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const os = cwal.os;
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const test_child = @import("test_child.zig");
 const sqlite = @import("sqlite.zig");
@@ -383,13 +384,11 @@ test "disable after cuts removes the segments with the history; a new enable sta
 // ---------------------------------------------------------------------
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepUs(ms * 1000);
 }
 
 fn monotonicMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+    return os.monotonicNs() / std.time.ns_per_ms;
 }
 
 fn mainHistoryId(db: *Database) !replication.HistoryId {

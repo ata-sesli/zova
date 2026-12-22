@@ -18,6 +18,16 @@ pub fn testingDbPath(buffer: []u8, sub_path: []const u8, filename: []const u8) !
     return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ sub_path, filename }, 0);
 }
 
+/// Whether `path` starts with `prefix`; Windows writes a separator either way.
+pub fn testingPathStartsWith(path: []const u8, prefix: []const u8) bool {
+    if (path.len < prefix.len) return false;
+    for (path[0..prefix.len], prefix) |a, b| {
+        const same = a == b or (@import("builtin").os.tag == .windows and std.fs.path.isSep(a) and std.fs.path.isSep(b));
+        if (!same) return false;
+    }
+    return true;
+}
+
 pub fn testingWriteMetadata(db: *sqlite.Database, magic: []const u8, version_value: []const u8) !void {
     try db.exec(
         \\create table _zova_meta (

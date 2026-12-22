@@ -23,6 +23,7 @@
 //! CWAL's test hooks (build.zig: test-replication-crash).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
@@ -67,6 +68,10 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 // ---------------------------------------------------------------------------
 // Forked jobs
 // ---------------------------------------------------------------------------
+
+/// Windows has no `fork`: this suite, and the tests elsewhere that use
+/// `runChild`, wait for #305 there.
+pub const unported = builtin.os.tag == .windows;
 
 pub const Outcome = enum { finished, failed, killed };
 

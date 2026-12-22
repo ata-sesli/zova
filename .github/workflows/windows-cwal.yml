@@ -7,9 +7,14 @@ on:
   pull_request:
     paths:
       - src/cwal/**
+      - src/replication*.zig
+      - src/replicated_prepare*.zig
+      - src/database/**
       - src/test_child.zig
       - src/test_child_runner.zig
       - src/test_cwal_root.zig
+      - src/test_replication_root.zig
+      - src/test_replicated_prepare_root.zig
       - build.zig
       - .github/workflows/windows-cwal.yml
   workflow_dispatch:
@@ -37,3 +42,7 @@ jobs:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
       - run: zig build test-cwal --summary all --test-timeout 5m
+      # Zova's own allowlist still refuses CWAL on Windows; this build option
+      # does not (build.zig).
+      - run: zig build test-replication -Dcrash-suites=false -Dwindows-cwal --summary all --test-timeout 5m
+        if: ${{ !cancelled() }}

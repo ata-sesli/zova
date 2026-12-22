@@ -15,6 +15,7 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const os = cwal.os;
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const test_child = @import("test_child.zig");
 const format = @import("replication_format.zig");
@@ -36,7 +37,7 @@ fn xidOf(n: u8) Xid {
 }
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 fn retiredExists(main: [:0]const u8, xid: Xid) !bool {
@@ -524,7 +525,7 @@ pub fn checkImport() !void {
     defer testing.allocator.free(good);
 
     // Missing.
-    try testing.expectEqual(@as(c_int, 0), std.c.unlink(prepared_path.ptr));
+    try os.unlink(prepared_path.ptr);
     try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(try testingDbPath(&buffer, tmp.sub_path[0..], "s-missing.zova"), set.bootstrap));
     // Damaged.
     const damaged = try testing.allocator.dupe(u8, good);

@@ -10,6 +10,7 @@
 //! resolve there, and replication is enabled over the rest, twice.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
@@ -24,6 +25,7 @@ const stall = @import("replicated_prepare_stall.zig");
 const Database = zova.Database;
 const Xid = zova.PreparedXid;
 const c = std.c;
+const os = cwal.os;
 const a = testing.allocator;
 
 const standby_name = "standby";
@@ -32,49 +34,137 @@ const standby_name = "standby";
 const limit_ms = 60_000;
 
 fn nowMs() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+    return os.monotonicNs() / std.time.ns_per_ms;
 }
 
 fn sleepMs(ms: u64) void {
-    _ = c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast(ms % 1000 * std.time.ns_per_ms) }, null);
+    os.sleepUs(ms * std.time.us_per_ms);
 }
 
 // -- Sockets -------------------------------------------------------------------
 
+/// Sockets named by a file, which Windows has too, through its own library.
+const Socket = if (builtin.os.tag == .windows) struct {
+    handle: usize,
+
+    const none = std.math.maxInt(usize);
+
+    /// Must run once in each process that uses a socket.
+    fn startup() !void {
+        var data: [512]u8 align(8) = undefined;
+        if (ws2.WSAStartup(0x0202, &data) != 0) return error.Socket;
+    }
+
+    fn open() !Socket {
+        const handle = ws2.socket(1, 1, 0);
+        return if (handle == none) error.Socket else .{ .handle = handle };
+    }
+
+    fn close(s: Socket) void {
+        _ = ws2.closesocket(s.handle);
+    }
+
+    fn connect(s: Socket, address: *const Address) bool {
+        return ws2.connect(s.handle, address, @sizeOf(Address)) == 0;
+    }
+
+    fn listen(s: Socket, address: *const Address) bool {
+        return ws2.bind(s.handle, address, @sizeOf(Address)) == 0 and ws2.listen(s.handle, 8) == 0;
+    }
+
+    fn accept(s: Socket) !Socket {
+        const handle = ws2.accept(s.handle, null, null);
+        return if (handle == none) error.Accept else .{ .handle = handle };
+    }
+
+    fn write(s: Socket, bytes: []const u8) isize {
+        return ws2.send(s.handle, bytes.ptr, @intCast(@min(bytes.len, 1 << 20)), 0);
+    }
+
+    fn read(s: Socket, bytes: []u8) isize {
+        return ws2.recv(s.handle, bytes.ptr, @intCast(@min(bytes.len, 1 << 20)), 0);
+    }
+} else struct {
+    handle: c_int,
+
+    /// A write to a peer that died fails instead of ending the process.
+    fn startup() !void {
+        const action: c.Sigaction = .{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
+        _ = c.sigaction(.PIPE, &action, null);
+    }
+
+    fn open() !Socket {
+        const handle = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+        return if (handle < 0) error.Socket else .{ .handle = handle };
+    }
+
+    fn close(s: Socket) void {
+        _ = c.close(s.handle);
+    }
+
+    fn connect(s: Socket, address: *const Address) bool {
+        return c.connect(s.handle, @ptrCast(address), @sizeOf(Address)) == 0;
+    }
+
+    fn listen(s: Socket, address: *const Address) bool {
+        return c.bind(s.handle, @ptrCast(address), @sizeOf(Address)) == 0 and c.listen(s.handle, 8) == 0;
+    }
+
+    fn accept(s: Socket) !Socket {
+        const handle = c.accept(s.handle, null, null);
+        return if (handle < 0) error.Accept else .{ .handle = handle };
+    }
+
+    fn write(s: Socket, bytes: []const u8) isize {
+        return c.write(s.handle, bytes.ptr, bytes.len);
+    }
+
+    fn read(s: Socket, bytes: []u8) isize {
+        return c.read(s.handle, bytes.ptr, bytes.len);
+    }
+};
+
+const Address = if (builtin.os.tag == .windows) extern struct { family: u16, path: [108]u8 } else c.sockaddr.un;
+
+const ws2 = struct {
+    extern "ws2_32" fn WSAStartup(version: u16, data: *anyopaque) callconv(.winapi) c_int;
+    extern "ws2_32" fn socket(family: c_int, kind: c_int, protocol: c_int) callconv(.winapi) usize;
+    extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
+    extern "ws2_32" fn connect(s: usize, address: *const Address, len: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn bind(s: usize, address: *const Address, len: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn listen(s: usize, backlog: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn accept(s: usize, address: ?*Address, len: ?*c_int) callconv(.winapi) usize;
+    extern "ws2_32" fn send(s: usize, bytes: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn recv(s: usize, bytes: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+};
+
 /// False at the peer's end (it closed or died).
-fn writeAll(fd: c_int, bytes: []const u8) bool {
+fn writeAll(peer: Socket, bytes: []const u8) bool {
     var rest = bytes;
     while (rest.len != 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
+        const n = peer.write(rest);
         if (n <= 0) return false;
         rest = rest[@intCast(n)..];
     }
     return true;
 }
 
-fn readAll(fd: c_int, bytes: []u8) bool {
+fn readAll(peer: Socket, bytes: []u8) bool {
     var rest = bytes;
     while (rest.len != 0) {
-        const n = c.read(fd, rest.ptr, rest.len);
+        const n = peer.read(rest);
         if (n <= 0) return false;
         rest = rest[@intCast(n)..];
     }
     return true;
 }
 
-fn send(fd: c_int, value: anytype) bool {
-    return writeAll(fd, std.mem.asBytes(value));
+fn send(peer: Socket, value: anytype) bool {
+    return writeAll(peer, std.mem.asBytes(value));
 }
 
-fn receive(fd: c_int, value: anytype) bool {
-    return readAll(fd, std.mem.asBytes(value));
-}
-
-fn ignoreSigpipe() void {
-    const action: c.Sigaction = .{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
-    _ = c.sigaction(.PIPE, &action, null);
+fn receive(peer: Socket, value: anytype) bool {
+    return readAll(peer, std.mem.asBytes(value));
 }
 
 // -- The transactions ------------------------------------------------------------
@@ -245,9 +335,9 @@ fn ackOf(standby: *const replication.Standby) Ack {
     return .{ .history = p.received.history_id, .received = p.received.k, .applied = p.applied.k };
 }
 
-fn addressOf(socket_path: []const u8) !c.sockaddr.un {
-    var address: c.sockaddr.un = std.mem.zeroes(c.sockaddr.un);
-    address.family = c.AF.UNIX;
+fn addressOf(socket_path: []const u8) !Address {
+    var address = std.mem.zeroes(Address);
+    address.family = 1; // AF_UNIX
     if (socket_path.len >= address.path.len) return error.NameTooLong;
     @memcpy(address.path[0..socket_path.len], socket_path);
     return address;
@@ -256,20 +346,19 @@ fn addressOf(socket_path: []const u8) !c.sockaddr.un {
 /// Send the history's envelopes to `socket_path` from where the applier is,
 /// and record its acknowledgements at the source.
 fn ship(path: [:0]const u8, socket_path: []const u8) !void {
-    ignoreSigpipe();
+    try Socket.startup();
     const address = try addressOf(socket_path);
     var db = try openRetry(path);
     defer db.deinit();
     while (true) {
-        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-        if (fd < 0) return error.Socket;
-        defer _ = c.close(fd);
-        if (c.connect(fd, @ptrCast(&address), @sizeOf(c.sockaddr.un)) != 0) {
+        const peer: Socket = try .open();
+        defer peer.close();
+        if (!peer.connect(&address)) {
             sleepMs(1);
             continue;
         }
         var ack: Ack = undefined;
-        while (receive(fd, &ack)) {
+        while (receive(peer, &ack)) {
             // The applier acknowledges what it received, then what it
             // applied: ship after the second.
             const at: replication.Position = .{ .history_id = ack.history, .k = ack.received };
@@ -284,36 +373,34 @@ fn ship(path: [:0]const u8, socket_path: []const u8) !void {
             const bytes = try db.readEnvelope(std.heap.c_allocator, position.history_id, ack.received + 1);
             defer std.heap.c_allocator.free(bytes);
             const len: u64 = bytes.len;
-            if (!send(fd, &len) or !writeAll(fd, bytes)) break;
+            if (!send(peer, &len) or !writeAll(peer, bytes)) break;
         }
     }
 }
 
 /// Each applier binds `socket_path` anew: the last one may have been killed.
 fn applyFrom(path: [:0]const u8, socket_path: [:0]const u8) !void {
-    ignoreSigpipe();
-    _ = c.unlink(socket_path.ptr);
+    try Socket.startup();
+    os.unlink(socket_path) catch |err| if (err != error.NotFound) return err;
     const address = try addressOf(socket_path);
-    const listener = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-    if (listener < 0) return error.Socket;
-    if (c.bind(listener, @ptrCast(&address), @sizeOf(c.sockaddr.un)) != 0 or c.listen(listener, 8) != 0) return error.Socket;
+    const listener: Socket = try .open();
+    if (!listener.listen(&address)) return error.Socket;
     var standby = try replication.Standby.open(std.heap.c_allocator, path);
     defer standby.close();
     while (true) {
-        const fd = c.accept(listener, null, null);
-        if (fd < 0) return error.Accept;
-        defer _ = c.close(fd);
+        const peer = try listener.accept();
+        defer peer.close();
         _ = try standby.apply(0);
-        if (!send(fd, &ackOf(&standby))) continue;
+        if (!send(peer, &ackOf(&standby))) continue;
         var len: u64 = undefined;
-        while (receive(fd, &len)) {
+        while (receive(peer, &len)) {
             const bytes = try std.heap.c_allocator.alloc(u8, @intCast(len));
             defer std.heap.c_allocator.free(bytes);
-            if (!readAll(fd, bytes)) break;
+            if (!readAll(peer, bytes)) break;
             try standby.receive(bytes);
-            if (!send(fd, &ackOf(&standby))) break;
+            if (!send(peer, &ackOf(&standby))) break;
             _ = try standby.apply(0);
-            if (!send(fd, &ackOf(&standby))) break;
+            if (!send(peer, &ackOf(&standby))) break;
         }
     }
 }

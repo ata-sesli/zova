@@ -18,6 +18,7 @@ const std = @import("std");
 const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const os = @import("cwal/cwal.zig").os;
 const replication = @import("replication.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -37,10 +38,10 @@ fn open(path: [:0]const u8) !Database {
 fn fileSize(path: []const u8) u64 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return 0;
-    const fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
+    const fd = os.open(z, .{}) catch -1;
     if (fd < 0) return 0;
-    defer _ = std.c.close(fd);
-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    defer os.close(fd);
+    const end = os.fileSize(fd) orelse -1;
     return if (end < 0) 0 else @intCast(end);
 }
 
