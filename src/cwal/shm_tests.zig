@@ -79,9 +79,17 @@ fn inode(path: [:0]const u8) ?u64 {
     return (cwal.fileId(path) orelse return null).ino;
 }
 
+extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) c_int;
+
 fn setReadOnly(path: []const u8, on: bool) !void {
-    // Windows: FILE_ATTRIBUTE_READONLY or _NORMAL.
-    const mode: u16 = if (builtin.os.tag == .windows) (if (on) 0x1 else 0x80) else if (on) 0o444 else 0o644;
+    if (builtin.os.tag == .windows) {
+        // std.Io of Zig 0.17 cannot. FILE_ATTRIBUTE_READONLY or _NORMAL.
+        var wide: [std.os.windows.PATH_MAX_WIDE:0]u16 = undefined;
+        wide[try std.unicode.wtf8ToWtf16Le(&wide, path)] = 0;
+        if (SetFileAttributesW(&wide, if (on) 0x1 else 0x80) == 0) return error.Unexpected;
+        return;
+    }
+    const mode: u16 = if (on) 0o444 else 0o644;
     try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, @fromBackingInt(mode), .{});
 }
 
