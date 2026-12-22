@@ -17,6 +17,7 @@
 //! checkpoint a torn commit. CWAL builds open it through the protocol.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("../sqlite.zig");
 
 const Error = @import("types.zig").Error;
@@ -45,21 +46,68 @@ const application_id_offset = 68;
 
 /// Whether main's raw database header holds the CWAL `application_id`.
 ///
-/// Reads the first 100 bytes without SQLite, so it sees only checkpointed
-/// content. A file shorter than a SQLite header, or one without SQLite's
-/// magic, is not a CWAL set; SQLite reports what it is.
+/// Reads the first 100 bytes without SQLite's pager, so it sees only
+/// checkpointed content. A file shorter than a SQLite header, or one without
+/// SQLite's magic, is not a CWAL set; SQLite reports what it is. Another
+/// handle of this process may have the file open: the read keeps its locks
+/// (`readHeader`, #535).
 pub fn rawFlagSet(path: [:0]const u8) Error!bool {
     if (wasm_opfs) return false;
-    const io = @import("paths.zig").defaultIo();
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return error.CantOpen,
-    };
-    defer file.close(io);
     var header: [100]u8 = undefined;
-    const read = file.readPositional(io, &.{&header}, 0) catch return error.CantOpen;
-    if (read < header.len) return false;
+    if (!try readHeader(path, &header)) return false;
     return headerHasFlag(&header);
+}
+
+/// Read the first `header.len` bytes of the database file `path`; false if
+/// the file is missing or shorter. A POSIX record lock belongs to the process
+/// and the file, so closing a descriptor of our own would drop every lock
+/// this process's SQLite connections hold on the file, such as a WAL
+/// connection's SHARED lock (#535). The read goes through SQLite's default
+/// VFS, opened as a main database file: the unix VFS counts the locks per
+/// file across its connections and keeps a descriptor open while the file
+/// has any, so this close drops none. On Windows a lock belongs to its
+/// handle, so a plain open is enough there.
+fn readHeader(path: [:0]const u8, header: *[100]u8) Error!bool {
+    const io = @import("paths.zig").defaultIo();
+    if (builtin.os.tag == .windows) {
+        var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return error.CantOpen,
+        };
+        defer file.close(io);
+        const read = file.readPositional(io, &.{header}, 0) catch return error.CantOpen;
+        return read == header.len;
+    }
+    const c = sqlite.c;
+    const vfs = c.sqlite3_vfs_find(null) orelse return error.CantOpen;
+    const size: usize = @intCast(vfs.*.szOsFile);
+    const name_at = std.mem.alignForward(usize, size, 8);
+    const mem = std.heap.c_allocator.alignedAlloc(u8, .@"8", name_at + path.len + 2) catch return error.OutOfMemory;
+    defer std.heap.c_allocator.free(mem);
+    @memset(mem[0..name_at], 0);
+    // xOpen expects a name with a second terminating zero (the URI
+    // parameter list, empty here).
+    @memcpy(mem[name_at..][0..path.len], path);
+    mem[name_at + path.len] = 0;
+    mem[name_at + path.len + 1] = 0;
+    const file: *c.sqlite3_file = @ptrCast(@alignCast(mem.ptr));
+    const name: [*:0]const u8 = @ptrCast(mem[name_at..].ptr);
+    var out_flags: c_int = 0;
+    if (vfs.*.xOpen.?(vfs, name, file, c.SQLITE_OPEN_MAIN_DB | c.SQLITE_OPEN_READONLY, &out_flags) != c.SQLITE_OK) {
+        // A failed xOpen may leave methods that still need xClose.
+        if (file.pMethods != null) _ = file.pMethods.*.xClose.?(file);
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return error.CantOpen,
+        };
+        return error.CantOpen;
+    }
+    defer _ = file.pMethods.*.xClose.?(file);
+    return switch (file.pMethods.*.xRead.?(file, header, header.len, 0)) {
+        c.SQLITE_OK => true,
+        c.SQLITE_IOERR_SHORT_READ => false,
+        else => error.CantOpen,
+    };
 }
 
 pub fn headerHasFlag(header: *const [100]u8) bool {
