@@ -10,6 +10,7 @@
 //! checks them on Linux and macOS (notes/cwal-multiwriter-engine.md).
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const test_child = @import("../test_child.zig");
 const os = cwal.os;
 const ofd = os.ofd;
 
@@ -25,7 +26,7 @@ const File = struct {
 
     /// A new open file description of the lock file.
     fn open(f: *File) !c_int {
-        return os.open(&f.path, .{ .access = .read_write, .create = true });
+        return openPath(&f.path);
     }
 
     fn deinit(f: *File) void {
@@ -33,58 +34,48 @@ const File = struct {
     }
 };
 
-/// A forked child that runs `body(fd, report)` on its own open of the lock
-/// file, reports one byte, then waits for the parent before exiting (or is
+fn openPath(path: [*:0]const u8) !c_int {
+    return os.open(path, .{ .access = .read_write, .create = true });
+}
+
+/// A child process that runs `body(fd)` on its own open of the lock file,
+/// reports its byte, then waits for the parent before exiting (or is
 /// killed).
 const Child = struct {
-    pid: std.c.pid_t,
-    from_child: c_int,
-    to_child: c_int,
+    process: test_child.Child,
 
     fn spawn(f: *File, comptime body: fn (c_int) u8) !Child {
-        var up: [2]c_int = undefined;
-        var down: [2]c_int = undefined;
-        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.PipeFailed;
-        const pid = std.c.fork();
-        if (pid == 0) {
-            _ = std.c.close(up[0]);
-            _ = std.c.close(down[1]);
-            const fd = f.open() catch std.c._exit(2);
-            const result = body(fd);
-            _ = std.c.write(up[1], @ptrCast(&result), 1);
-            var go: u8 = 0;
-            _ = std.c.read(down[0], @ptrCast(&go), 1);
-            std.c._exit(0);
-        }
-        if (pid < 0) return error.ForkFailed;
-        _ = std.c.close(up[1]);
-        _ = std.c.close(down[0]);
-        return .{ .pid = pid, .from_child = up[0], .to_child = down[1] };
+        const run = struct {
+            fn run(path: [:0]const u8) !void {
+                const result = body(try openPath(path));
+                try test_child.parent.send(&.{result});
+                var go: [1]u8 = undefined;
+                test_child.parent.receive(&go) catch {};
+            }
+        }.run;
+        return .{ .process = try test_child.spawn(run, .{std.mem.sliceTo(&f.path, 0)}, .{}) };
     }
 
     /// The byte the child reported.
     fn report(child: *Child) !u8 {
-        var b: u8 = 0;
-        if (std.c.read(child.from_child, @ptrCast(&b), 1) != 1) return error.ChildDied;
-        return b;
+        var b: [1]u8 = undefined;
+        try child.process.receive(&b);
+        return b[0];
+    }
+
+    /// Whether the child reported within `ms`.
+    fn reported(child: *Child, ms: u64) !bool {
+        var b: [1]u8 = undefined;
+        return try child.process.poll(&b, ms) != null;
     }
 
     fn kill(child: *Child) void {
-        _ = std.c.kill(child.pid, std.c.SIG.KILL);
-        child.wait();
+        child.process.kill();
     }
 
     fn release(child: *Child) void {
-        const go: u8 = 1;
-        _ = std.c.write(child.to_child, @ptrCast(&go), 1);
-        child.wait();
-    }
-
-    fn wait(child: *Child) void {
-        var status: c_int = 0;
-        _ = std.c.waitpid(child.pid, &status, 0);
-        _ = std.c.close(child.from_child);
-        _ = std.c.close(child.to_child);
+        child.process.endInput();
+        _ = child.process.wait() catch {};
     }
 };
 
@@ -169,11 +160,12 @@ test "lock: test builds panic when a descriptor locks a byte it holds" {
     var f = try File.init();
     defer f.deinit();
     var child = try Child.spawn(&f, convertShared);
-    defer child.wait();
+    defer child.release();
     try std.testing.expectError(error.ChildDied, child.report());
 }
 
 fn waitExclusive(fd: c_int) u8 {
+    test_child.parent.send("w") catch return 0;
     return @intFromBool(ofd.lockWait(fd, 1, .exclusive));
 }
 
@@ -193,12 +185,11 @@ test "lock (c): a try returns at once; a wait blocks until the holder releases" 
     const ns = (end.sec - start.sec) * std.time.ns_per_s + (end.nsec - start.nsec);
     try std.testing.expect(ns < 100 * std.time.ns_per_ms);
 
-    // A waiting child is still blocked after 100 ms, and gets the lock once
-    // the parent releases it.
+    // A waiting child is still blocked 100 ms after it has started, and gets
+    // the lock once the parent releases it.
     var child = try Child.spawn(&f, waitExclusive);
-    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100 * std.time.ns_per_ms }, null);
-    var poll = [_]std.c.pollfd{.{ .fd = child.from_child, .events = std.c.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&poll, 1, 0));
+    try std.testing.expectEqual(@as(u8, 'w'), try child.report());
+    try std.testing.expect(!try child.reported(100));
     ofd.unlock(a, 1);
     try std.testing.expectEqual(@as(u8, 1), try child.report());
     try std.testing.expect(!ofd.tryLock(a, 1, .shared));

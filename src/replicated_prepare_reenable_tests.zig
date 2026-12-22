@@ -12,11 +12,13 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
 const replication = @import("replication.zig");
 const sqlite = @import("sqlite.zig");
 const crash = @import("replication_crash_tests.zig");
+const test_child = @import("test_child.zig");
 const store_fx = @import("replication_record_store_tests.zig");
 const standby_fx = @import("replication_standby_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
@@ -447,22 +449,10 @@ fn checkOutcomeFirst() !void {
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const ready = try set.path(&buffer, "ready");
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        crash.waitForFile(ready) catch std.c._exit(2);
-        resolveAndDie(set.main) catch std.c._exit(3);
-        std.c._exit(4);
-    }
     {
         var db = try set.open();
         defer db.deinit();
-        crash.touch(ready);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-        try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+        try killResolver(set.main);
         try testing.expectEqual(@as(u32, 2), holds(&db, &on_one));
         try db.enableReplication(.{});
         try testing.expectEqual(zova.PreparedOutcome.committed, try db.preparedOutcome(on_one));
@@ -484,11 +474,14 @@ pub fn holds(db: *Database, xid: *const Xid) u32 {
     return 0;
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+/// A child process resolves `on_one` and dies before it deletes the prepare's
+/// file.
+pub fn killResolver(main: [:0]const u8) !void {
+    var child = try cwal_child.spawn(resolveOne, .{main}, .{ .env = &.{.{ "CWAL_KILL", "resolve-before-unlink" }} });
+    try testing.expectEqual(test_child.Result.killed, try child.wait());
+}
 
-pub fn resolveAndDie(main: [:0]const u8) !void {
-    _ = setenv("CWAL_KILL", "resolve-before-unlink", 1);
-    cwal.reloadHooks();
+fn resolveOne(main: [:0]const u8) !void {
     var db = try fx.open(main);
     _ = try db.resolvePrepared(on_one, .commit);
 }

@@ -2,6 +2,7 @@
 //! the CWAL VFS's WAL name mapping and the page-1 transform.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const test_child = @import("../test_child.zig");
 const protect = cwal.protect;
 const c = @import("sqlite_c");
 const sys = @import("cwal_sys");
@@ -225,14 +226,15 @@ test "the layout transitions keep the WAL in use and drop a stale one" {
 const shared_first = 0x40000000 + 2;
 const shared_size = 510;
 
-/// The file a child checks (a child body takes no arguments).
-var lock_path: [:0]const u8 = undefined;
+/// Run in a child process: exits with 1 if another process holds a lock on
+/// SQLite's shared range of `path`, 0 if none does. F_GETLK reports only
+/// other processes' locks.
+fn sharedLockSeen(path: [:0]const u8) void {
+    test_child.exit(lockSeen(path));
+}
 
-/// Run in a child process: 1 if another process holds a lock on SQLite's
-/// shared range of `lock_path`, 0 if none does. F_GETLK reports only other
-/// processes' locks.
-fn sharedLockSeen() u8 {
-    const fd = std.c.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+fn lockSeen(path: [:0]const u8) u8 {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
     if (fd < 0) return 2;
     var fl = std.mem.zeroes(sys.struct_flock);
     fl.l_type = @intCast(sys.F_WRLCK);
@@ -246,13 +248,10 @@ fn sharedLockSeen() u8 {
 /// Whether this process holds a SHARED lock on `path`, as another process
 /// sees it.
 fn holdsSharedLock(path: [:0]const u8) !bool {
-    lock_path = path;
-    const pid = std.c.fork();
-    if (pid == 0) std.c._exit(sharedLockSeen());
-    if (pid < 0) return error.ForkFailed;
-    var status: c_int = 0;
-    if (std.c.waitpid(pid, &status, 0) != pid) return error.WaitFailed;
-    return switch ((status >> 8) & 0xff) {
+    var child = try test_child.spawn(sharedLockSeen, .{path}, .{});
+    const result = try child.wait();
+    if (result != .exited) return error.ChildFailed;
+    return switch (result.exited) {
         0 => false,
         1 => true,
         else => error.ChildFailed,

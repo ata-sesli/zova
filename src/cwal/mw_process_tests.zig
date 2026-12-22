@@ -5,7 +5,7 @@
 //! no violation, and with each mutation that removes the defense it targets,
 //! where it must show one. Port of
 //! prototypes/cwal-multiwriter/mwtest.py (DIRECTED): every handle is a
-//! forked process driven over pipes; hit points pause or kill it
+//! child process driven over pipes; hit points pause or kill it
 //! (`cwal.test_delay.hit`); afterwards a fresh handle recovers the set and a
 //! checker looks for atomicity (ATOM), durability (DUR) and serializability
 //! (SER) violations in the transactions' log. Test builds with hooks only.
@@ -15,9 +15,9 @@
 //! member). Every scenario starts after transaction 1000 wrote every member.
 const std = @import("std");
 const cwal = @import("cwal.zig");
+const cwal_child = @import("child.zig");
+const test_child = @import("../test_child.zig");
 const c = @import("sqlite_c");
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 const gpa = std.testing.allocator;
 const max_procs = 80;
@@ -65,7 +65,7 @@ const Spec = struct {
     wait_ms: c_int = 3000,
     /// Extra environment: hit points (`CWAL_PAUSE`, `CWAL_KILL`) and I/O
     /// failures (`CWAL_FAIL_*`).
-    env: []const [2][:0]const u8 = &.{},
+    env: []const [2][]const u8 = &.{},
     wait_ready: bool = true,
     /// `txn` retries an optimistic transaction until `wait_ms` has passed,
     /// not 20 times, and its reply ends with " a=<failed attempts>" (X6).
@@ -84,7 +84,6 @@ fn errName(err: anyerror) []const u8 {
 
 const Child = struct {
     conn: *cwal.Conn,
-    up: c_int,
     members: usize,
     mode: Strategy,
     tid: u64 = 0,
@@ -92,10 +91,10 @@ const Child = struct {
     wait_ms: u64 = 0,
     persist: bool = false,
 
-    fn out(ch: *Child, comptime fmt: []const u8, args: anytype) void {
+    fn out(_: *Child, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
-        _ = std.c.write(ch.up, line.ptr, line.len);
+        test_child.parent.send(line) catch {};
     }
 
     fn fail(ch: *Child, err: anyerror) void {
@@ -334,50 +333,37 @@ const Child = struct {
         } else if (std.mem.eql(u8, cmd, "close")) {
             ch.conn.close();
             ch.out("ok", .{});
-            std.c._exit(0);
+            test_child.exit(0);
         } else {
             ch.out("err unknown", .{});
         }
     }
 };
 
-fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, down: c_int) noreturn {
-    var buf: [400]u8 = undefined;
-    const err_path = std.fmt.bufPrintSentinel(&buf, "{s}/stderr-{s}.txt", .{ sc.dir, label }, 0) catch std.c._exit(3);
-    const fd = std.c.open(err_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
-    if (fd >= 0) _ = std.c.dup2(fd, 2);
-    // The test runner's stdin and stdout are its build-runner protocol
-    // pipes (`--listen=-`), and other children's pipe ends are inherited
-    // too: keep only stderr and this child's two pipes.
-    const null_fd = std.c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-    if (null_fd >= 0) {
-        _ = std.c.dup2(null_fd, 0);
-        _ = std.c.dup2(null_fd, 1);
-    }
-    var other: c_int = 3;
-    while (other < 1024) : (other += 1) {
-        if (other != up and other != down) _ = std.c.close(other);
-    }
-    _ = setenv("CWAL_LABEL", label.ptr, 1);
-    _ = setenv("CWAL_PAUSE_DIR", sc.dirZ().ptr, 1);
-    if (sc.mutate.len > 0) _ = setenv("CWAL_MUTATE", sc.mutateZ().ptr, 1);
-    for (spec.env) |kv| _ = setenv(kv[0].ptr, kv[1].ptr, 1);
-    if (spec.outside) |m| outsideMain(sc, m, up, down);
-    cwal.reloadHooks();
+/// What a child needs of its scenario and `Spec`.
+const Start = struct {
+    dir: []const u8,
+    members: usize,
+    mode: Strategy,
+    role: cwal.Role,
+    wait_ms: c_int,
+    persist: bool,
+};
+
+fn childMain(start: Start) !void {
     var paths: Paths = .{};
-    paths.fill(sc);
+    paths.fill(start.dir, start.members);
     Paths.child = paths.slice();
     var ch: Child = .{
         .conn = undefined,
-        .up = up,
-        .members = sc.members,
-        .mode = spec.mode orelse sc.mode,
-        .wait_ms = @intCast(spec.wait_ms),
-        .persist = spec.persist,
+        .members = start.members,
+        .mode = start.mode,
+        .wait_ms = @intCast(start.wait_ms),
+        .persist = start.persist,
     };
-    ch.conn = cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = spec.role, .busy_timeout_ms = spec.wait_ms }) catch |err| {
+    ch.conn = cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = start.role, .busy_timeout_ms = start.wait_ms }) catch |err| {
         ch.out("open-err {s}", .{errName(err)});
-        std.c._exit(2);
+        test_child.exit(2);
     };
     ch.out("ready", .{});
     var line: [1024]u8 = undefined;
@@ -389,12 +375,10 @@ fn childMain(sc: *const Scenario, label: [:0]const u8, spec: Spec, up: c_int, do
             len -= nl + 1;
             continue;
         }
-        const got = std.c.read(down, line[len..].ptr, line.len - len);
-        if (got <= 0) break;
-        len += @intCast(got);
+        const got = test_child.parent.read(line[len..]) catch break;
+        len += got.len;
     }
     ch.conn.close();
-    std.c._exit(0);
 }
 
 /// Counts this process's calls of the unix VFS's xShmLock.
@@ -480,39 +464,37 @@ const Outside = struct {
     }
 };
 
-fn outsideMain(sc: *const Scenario, m: usize, up: c_int, down: c_int) noreturn {
+fn outsideMain(dir: []const u8, m: usize) !void {
     var buf: [300]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db", .{ sc.dir, m }, 0) catch std.c._exit(3);
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m{d}.db", .{ dir, m }, 0);
     var db: ?*c.sqlite3 = null;
     var file: ?*c.sqlite3_file = null;
     // SQLite checkpoints only a database it has read.
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
         c.sqlite3_exec(db, "select count(*) from kv", null, null, null) != c.SQLITE_OK or
-        c.sqlite3_file_control(db, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)) != c.SQLITE_OK) std.c._exit(2);
+        c.sqlite3_file_control(db, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)) != c.SQLITE_OK) return error.Sqlite;
     Outside.real = file.?.pMethods;
     Outside.methods = Outside.real.*;
     Outside.methods.xWrite = Outside.write;
     Outside.methods.xTruncate = Outside.truncate;
     Outside.methods.xShmLock = Outside.shmLock;
     file.?.pMethods = &Outside.methods;
-    _ = std.c.write(up, "ready\n", 6);
+    try test_child.parent.send("ready\n");
     var line: [64]u8 = undefined;
     while (true) {
-        const got = std.c.read(down, &line, line.len);
-        if (got <= 0) break;
-        var it = std.mem.tokenizeAny(u8, line[0..@intCast(got)], " \n");
+        // As a killed program at the end: no close, so no checkpoint on
+        // close.
+        const got = test_child.parent.read(&line) catch return;
+        var it = std.mem.tokenizeAny(u8, got, " \n");
         _ = it.next();
-        Outside.at = std.meta.stringToEnum(Outside.At, it.next() orelse "") orelse std.c._exit(3);
-        Outside.left = std.fmt.parseInt(u64, it.next() orelse "", 10) catch std.c._exit(3);
+        Outside.at = std.meta.stringToEnum(Outside.At, it.next() orelse "") orelse return error.Command;
+        Outside.left = try std.fmt.parseInt(u64, it.next() orelse "", 10);
         var frames: c_int = -1;
         var copied: c_int = -1;
         const rc = c.sqlite3_wal_checkpoint_v2(db, "main", c.SQLITE_CHECKPOINT_PASSIVE, &frames, &copied);
         Outside.at = .none;
-        const reply = std.fmt.bufPrint(&buf, "ok {d} {d} {d}\n", .{ rc, copied, frames }) catch unreachable;
-        _ = std.c.write(up, reply.ptr, reply.len);
+        try test_child.parent.send(std.fmt.bufPrint(&buf, "ok {d} {d} {d}\n", .{ rc, copied, frames }) catch unreachable);
     }
-    // As a killed program: no close, so no checkpoint on close.
-    std.c._exit(0);
 }
 
 const Paths = struct {
@@ -520,18 +502,18 @@ const Paths = struct {
     list: [max_members][]const u8 = undefined,
     len: usize = 0,
 
-    fn fill(p: *Paths, sc: *const Scenario) void {
-        for (0..sc.members) |m| {
-            p.list[m] = std.fmt.bufPrint(&p.buf[m], "{s}/m{d}.db", .{ sc.dir, m }) catch unreachable;
+    fn fill(p: *Paths, dir: []const u8, members: usize) void {
+        for (0..members) |m| {
+            p.list[m] = std.fmt.bufPrint(&p.buf[m], "{s}/m{d}.db", .{ dir, m }) catch unreachable;
         }
-        p.len = sc.members;
+        p.len = members;
     }
 
     fn slice(p: *const Paths) []const []const u8 {
         return p.list[0..p.len];
     }
 
-    /// In a forked handle: its set's members.
+    /// In a child process: its set's members.
     var child: []const []const u8 = &.{};
 
     /// Lists them all, for `away` (`cwal.Options.resolver`).
@@ -550,9 +532,7 @@ const Paths = struct {
 const Proc = struct {
     sc: *Scenario,
     label: []const u8,
-    pid: std.c.pid_t,
-    to: c_int,
-    from: c_int,
+    child: test_child.Child,
     buf: [4096]u8 = undefined,
     len: usize = 0,
     line: [4096]u8 = undefined,
@@ -560,7 +540,6 @@ const Proc = struct {
     active: bool = false,
     committing: bool = false,
     pending_tb: u64 = 0,
-    exited: bool = false,
     saved: [256]u8 = undefined,
     txn_r: u32 = 0,
     txn_w: u32 = 0,
@@ -568,21 +547,17 @@ const Proc = struct {
     fn send(p: *Proc, comptime fmt: []const u8, args: anytype) void {
         var b: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&b, fmt ++ "\n", args) catch unreachable;
-        _ = std.c.write(p.to, s.ptr, s.len);
+        p.child.send(s) catch {};
     }
 
     /// Fill `buf` until it holds a line or `timeout_ms` passes.
     fn fill(p: *Proc, timeout_ms: u64) bool {
         const deadline = now() + timeout_ms * std.time.ns_per_ms;
         while (std.mem.indexOfScalar(u8, p.buf[0..p.len], '\n') == null) {
-            const t = now();
-            if (t >= deadline or p.len == p.buf.len) return false;
-            var fds = [_]std.c.pollfd{.{ .fd = p.from, .events = std.c.POLL.IN, .revents = 0 }};
-            const left: c_int = @intCast((deadline - t) / std.time.ns_per_ms + 1);
-            if (std.c.poll(&fds, 1, left) <= 0) return false;
-            const got = std.c.read(p.from, p.buf[p.len..].ptr, p.buf.len - p.len);
-            if (got <= 0) return false;
-            p.len += @intCast(got);
+            if (p.len == p.buf.len) return false;
+            const left = (deadline -| now()) / std.time.ns_per_ms;
+            const got = (p.child.poll(p.buf[p.len..], left) catch return false) orelse return false;
+            p.len += got.len;
         }
         return true;
     }
@@ -759,11 +734,7 @@ const Proc = struct {
                 _ = std.c.close(fd);
                 return true;
             }
-            var status: c_int = 0;
-            if (now() > deadline or std.c.waitpid(p.pid, &status, std.c.W.NOHANG) == p.pid) {
-                p.exited = true;
-                return false;
-            }
+            if (now() > deadline or !p.child.running()) return false;
             if (p.fill(2)) return false;
         }
     }
@@ -775,16 +746,7 @@ const Proc = struct {
     }
 
     fn kill(p: *Proc) void {
-        if (!p.exited) {
-            _ = std.c.kill(p.pid, std.c.SIG.KILL);
-            var status: c_int = 0;
-            _ = std.c.waitpid(p.pid, &status, 0);
-            p.exited = true;
-        }
-        if (p.to >= 0) _ = std.c.close(p.to);
-        if (p.from >= 0) _ = std.c.close(p.from);
-        p.to = -1;
-        p.from = -1;
+        p.child.kill();
     }
 };
 
@@ -860,14 +822,6 @@ const Scenario = struct {
     /// Recovery must refuse the set (`checkRefused`).
     refused: bool = false,
 
-    fn dirZ(sc: *const Scenario) [:0]const u8 {
-        return sc.dir;
-    }
-
-    fn mutateZ(sc: *const Scenario) [:0]const u8 {
-        return sc.mutate;
-    }
-
     fn create(members: usize, mode: Strategy, mutate: []const u8) !*Scenario {
         registerOnce();
         const sc = try gpa.create(Scenario);
@@ -915,20 +869,27 @@ const Scenario = struct {
 
     fn proc(sc: *Scenario, label: [:0]const u8, spec: Spec) !*Proc {
         if (sc.nprocs == max_procs) return error.TooManyProcs;
-        var up: [2]c_int = undefined;
-        var down: [2]c_int = undefined;
-        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.PipeFailed;
-        const pid = std.c.fork();
-        if (pid < 0) return error.ForkFailed;
-        if (pid == 0) {
-            _ = std.c.close(up[0]);
-            _ = std.c.close(down[1]);
-            childMain(sc, label, spec, up[1], down[0]);
-        }
-        _ = std.c.close(up[1]);
-        _ = std.c.close(down[0]);
+        const io = std.testing.io;
+        var buf: [300]u8 = undefined;
+        const stderr = try std.Io.Dir.cwd().createFile(io, try std.fmt.bufPrint(&buf, "{s}/stderr-{d}.txt", .{ sc.dir, sc.nprocs }), .{});
+        defer stderr.close(io);
+        const child = if (spec.outside) |m| try test_child.spawn(outsideMain, .{ sc.dir, m }, .{ .stderr = .{ .file = stderr } }) else child: {
+            var env: std.ArrayList([2][]const u8) = .empty;
+            defer env.deinit(gpa);
+            try env.appendSlice(gpa, &.{ .{ "CWAL_LABEL", label }, .{ "CWAL_PAUSE_DIR", sc.dir } });
+            if (sc.mutate.len > 0) try env.append(gpa, .{ "CWAL_MUTATE", sc.mutate });
+            try env.appendSlice(gpa, spec.env);
+            break :child try cwal_child.spawn(childMain, .{.{
+                .dir = sc.dir,
+                .members = sc.members,
+                .mode = spec.mode orelse sc.mode,
+                .role = spec.role,
+                .wait_ms = spec.wait_ms,
+                .persist = spec.persist,
+            }}, .{ .env = env.items, .stderr = .{ .file = stderr } });
+        };
         const p = &sc.procs[sc.nprocs];
-        p.* = .{ .sc = sc, .label = label, .pid = pid, .to = down[1], .from = up[0] };
+        p.* = .{ .sc = sc, .label = label, .child = child };
         sc.nprocs += 1;
         if (spec.wait_ready) {
             const first = p.reply(30_000);
@@ -995,7 +956,7 @@ const Scenario = struct {
         for (sc.procs[0..sc.nprocs]) |*p| p.kill();
         // The engine reports a live writer that named a member without its
         // reservation on stderr ("LIVE"): a protocol violation.
-        for (sc.procs[0..sc.nprocs]) |*p| sc.scanStderr(p.label);
+        for (sc.procs[0..sc.nprocs], 0..) |*p, i| sc.scanStderr(i, p.label);
         if (sc.refused) return sc.checkRefused();
         var logs: [max_members]std.ArrayList(u64) = @splat(.empty);
         defer for (&logs) |*l| l.deinit(gpa);
@@ -1007,7 +968,7 @@ const Scenario = struct {
     /// every transaction that was acknowledged.
     fn checkRefused(sc: *Scenario) !void {
         var paths: Paths = .{};
-        paths.fill(sc);
+        paths.fill(sc.dir, sc.members);
         if (cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = .reader })) |conn| {
             conn.close();
             sc.violation("REC a refused set opened", .{});
@@ -1030,16 +991,12 @@ const Scenario = struct {
         }
     }
 
-    fn scanStderr(sc: *Scenario, label: []const u8) void {
+    fn scanStderr(sc: *Scenario, i: usize, label: []const u8) void {
         var buf: [300]u8 = undefined;
-        const path = std.fmt.bufPrintSentinel(&buf, "{s}/stderr-{s}.txt", .{ sc.dir, label }, 0) catch return;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-        if (fd < 0) return;
-        defer _ = std.c.close(fd);
+        const path = std.fmt.bufPrint(&buf, "{s}/stderr-{d}.txt", .{ sc.dir, i }) catch return;
         var text: [16384]u8 = undefined;
-        const got = std.c.read(fd, &text, text.len);
-        if (got <= 0) return;
-        var it = std.mem.tokenizeScalar(u8, text[0..@intCast(got)], '\n');
+        const got = std.Io.Dir.cwd().readFile(std.testing.io, path, &text) catch return;
+        var it = std.mem.tokenizeScalar(u8, got, '\n');
         while (it.next()) |line| {
             if (std.mem.indexOf(u8, line, "LIVE") != null) sc.violation("LIVE {s}: {s}", .{ label, line });
         }
@@ -1050,7 +1007,7 @@ const Scenario = struct {
         cwal.fault.mutate = sc.mutate;
         defer cwal.fault.mutate = saved;
         var paths: Paths = .{};
-        paths.fill(sc);
+        paths.fill(sc.dir, sc.members);
         const conn = cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = .reader }) catch |err| {
             sc.violation("REC open-err {s}", .{@errorName(err)});
             return;
@@ -1813,7 +1770,7 @@ const WalIndex = struct {
 
 /// A handle that leaves a rebuilt nBackfillAttempted as it is, as every
 /// build before the fix did.
-const unhealed: []const [2][:0]const u8 = &.{.{ "CWAL_MUTATE", "no-attempted-heal,rebuild-forgets" }};
+const unhealed: []const [2][]const u8 = &.{.{ "CWAL_MUTATE", "no-attempted-heal,rebuild-forgets" }};
 
 /// t1, declared on `w`, dies between m1's two header copies. Before it, if
 /// `earlier`, m1's WAL holds a commit of its own; otherwise it is empty.
@@ -2133,10 +2090,9 @@ fn killCheckpoint(s: *Scenario, at: Outside.At, pages: u64) !void {
 fn stopCheckpoint(s: *Scenario, at: Outside.At) !*Proc {
     const o = try s.proc("o", .{ .outside = 1 });
     o.send("ckpt {s} 0", .{@tagName(at)});
-    var status: c_int = 0;
     const limit = now() + 15 * std.time.ns_per_s;
-    while (std.c.waitpid(o.pid, &status, std.c.W.UNTRACED | std.c.W.NOHANG) == 0 and now() < limit) sleepMs(1);
-    if (!std.c.W.IFSTOPPED(@bitCast(status))) s.violation("HARNESS the outside checkpoint did not stop", .{});
+    while (!o.child.stopped() and now() < limit) sleepMs(1);
+    if (now() >= limit) s.violation("HARNESS the outside checkpoint did not stop", .{});
     s.note("outside checkpoint: {s}", .{@tagName(at)});
     return o;
 }
@@ -2403,7 +2359,7 @@ fn liveCheckpoint(s: *Scenario) !void {
     s.note("d begin during the checkpoint: {?s}", .{res});
     d.abort();
     if (!eq(res, "err Busy")) s.violation("KILL recovery ran beside a checkpoint: {?s}", .{res});
-    _ = std.c.kill(o.pid, std.c.SIG.CONT);
+    o.child.proceed();
     s.note("outside checkpoint: {?s}", .{o.reply(15_000)});
     try expectRecovery(s, d, .refuses, &before, null);
 }
@@ -2680,7 +2636,7 @@ fn killedAlone(comptime torn: bool, comptime rewrite: Rewrite, comptime between:
 // ---------------------------------------------------------------------------
 
 fn continueCheckpoint(s: *Scenario, o: *Proc) void {
-    _ = std.c.kill(o.pid, std.c.SIG.CONT);
+    o.child.proceed();
     const res = o.reply(15_000);
     s.note("outside checkpoint: {?s}", .{res});
     if (res == null or !std.mem.startsWith(u8, res.?, "ok 0 ")) s.violation("HARNESS the outside checkpoint failed: {?s}", .{res});
@@ -3518,14 +3474,14 @@ fn x6(s: *Scenario) !void {
     var worst: u64 = 0;
     var refused: u64 = 0;
     const start = now();
+    var last = start;
     for (procs, 0..) |p, i| x6Next(p, i, 0);
     var active: usize = procs.len;
     while (active > 0) {
-        var fds: [4]std.c.pollfd = undefined;
-        for (&fds, procs) |*f, p| f.* = .{ .fd = p.from, .events = std.c.POLL.IN, .revents = 0 };
-        if (std.c.poll(&fds, fds.len, 30_000) <= 0) return s.violation("X6 no reply within 30 s", .{});
-        for (fds, procs, 0..) |f, p, i| {
-            if (f.revents == 0 or done[i] == total[i]) continue;
+        if (now() - last > 30 * std.time.ns_per_s) return s.violation("X6 no reply within 30 s", .{});
+        for (procs, 0..) |p, i| {
+            if (done[i] == total[i] or !p.fill(1)) continue;
+            last = now();
             const res = p.txnDone(15_000) orelse return s.violation("X6 {s} gave no reply", .{p.label});
             const attempts = if (std.mem.indexOf(u8, res, " a=")) |at| std.fmt.parseInt(u64, res[at + 3 ..], 10) catch 0 else 0;
             if (!isOk(res)) {

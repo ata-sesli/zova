@@ -14,6 +14,8 @@ const testing = std.testing;
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 const replication = @import("replication.zig");
 const fx = @import("replication_export_tests.zig");
 const set_fx = @import("replicated_prepare_reenable_tests.zig");
@@ -39,7 +41,7 @@ fn sleepMs(ms: u64) void {
     _ = c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast(ms % 1000 * std.time.ns_per_ms) }, null);
 }
 
-// -- Pipes ---------------------------------------------------------------------
+// -- Sockets -------------------------------------------------------------------
 
 /// False at the peer's end (it closed or died).
 fn writeAll(fd: c_int, bytes: []const u8) bool {
@@ -210,18 +212,19 @@ fn openRetry(path: [:0]const u8) !Database {
     };
 }
 
-fn writer(path: [:0]const u8, control: c_int) !void {
+/// Commands come from the coordinator, its parent, and replies go to it.
+fn writer(path: [:0]const u8) !void {
     var db = try openRetry(path);
     defer db.deinit();
     var command: Command = undefined;
-    while (receive(control, &command)) {
+    while (test_child.parent.receive(std.mem.asBytes(&command))) |_| {
         var r: stall.Retry = .init(path, nowMs(), limit_ms, "{t} {t} {d}", .{ command.op, command.kind, command.seq });
         const reply = while (true) break run(&db, &command) catch |err| {
             try retry(&r, err, @errorReturnTrace());
             continue;
         };
-        if (!send(control, &reply)) return;
-    }
+        test_child.parent.send(std.mem.asBytes(&reply)) catch return;
+    } else |_| {}
 }
 
 // -- Producer, shipper and applier -----------------------------------------------
@@ -242,17 +245,26 @@ fn ackOf(standby: *const replication.Standby) Ack {
     return .{ .history = p.received.history_id, .received = p.received.k, .applied = p.applied.k };
 }
 
-/// Send the history's envelopes over `address` from where the applier is,
+fn addressOf(socket_path: []const u8) !c.sockaddr.un {
+    var address: c.sockaddr.un = std.mem.zeroes(c.sockaddr.un);
+    address.family = c.AF.UNIX;
+    if (socket_path.len >= address.path.len) return error.NameTooLong;
+    @memcpy(address.path[0..socket_path.len], socket_path);
+    return address;
+}
+
+/// Send the history's envelopes to `socket_path` from where the applier is,
 /// and record its acknowledgements at the source.
-fn ship(path: [:0]const u8, address: *const c.sockaddr.un) !void {
+fn ship(path: [:0]const u8, socket_path: []const u8) !void {
     ignoreSigpipe();
+    const address = try addressOf(socket_path);
     var db = try openRetry(path);
     defer db.deinit();
     while (true) {
         const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
         if (fd < 0) return error.Socket;
         defer _ = c.close(fd);
-        if (c.connect(fd, @ptrCast(address), @sizeOf(c.sockaddr.un)) != 0) {
+        if (c.connect(fd, @ptrCast(&address), @sizeOf(c.sockaddr.un)) != 0) {
             sleepMs(1);
             continue;
         }
@@ -277,8 +289,14 @@ fn ship(path: [:0]const u8, address: *const c.sockaddr.un) !void {
     }
 }
 
-fn applyFrom(path: [:0]const u8, listener: c_int) !void {
+/// Each applier binds `socket_path` anew: the last one may have been killed.
+fn applyFrom(path: [:0]const u8, socket_path: [:0]const u8) !void {
     ignoreSigpipe();
+    _ = c.unlink(socket_path.ptr);
+    const address = try addressOf(socket_path);
+    const listener = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (listener < 0) return error.Socket;
+    if (c.bind(listener, @ptrCast(&address), @sizeOf(c.sockaddr.un)) != 0 or c.listen(listener, 8) != 0) return error.Socket;
     var standby = try replication.Standby.open(std.heap.c_allocator, path);
     defer standby.close();
     while (true) {
@@ -319,53 +337,20 @@ const Role = enum { writer, producer, shipper, applier };
 const Link = struct {
     source: [:0]const u8,
     standby: [:0]const u8,
-    address: c.sockaddr.un,
-    listener: c_int,
-    control: c_int = -1,
-    pids: std.EnumArray(Role, c.pid_t) = .initFill(0),
-
-    fn init(source: [:0]const u8, standby: [:0]const u8, socket_path: []const u8) !Link {
-        var address: c.sockaddr.un = std.mem.zeroes(c.sockaddr.un);
-        address.family = c.AF.UNIX;
-        if (socket_path.len >= address.path.len) return error.NameTooLong;
-        @memcpy(address.path[0..socket_path.len], socket_path);
-        const listener = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-        if (listener < 0) return error.Socket;
-        errdefer _ = c.close(listener);
-        if (c.bind(listener, @ptrCast(&address), @sizeOf(c.sockaddr.un)) != 0 or c.listen(listener, 8) != 0) return error.Socket;
-        return .{ .source = source, .standby = standby, .address = address, .listener = listener };
-    }
+    socket: [:0]const u8,
+    children: std.EnumArray(Role, ?test_child.Child) = .initFill(null),
 
     fn deinit(link: *Link) void {
         for (std.enums.values(Role)) |role| link.kill(role);
-        _ = c.close(link.listener);
     }
 
     fn start(link: *Link, role: Role) !void {
-        var pair: [2]c_int = undefined;
-        if (role == .writer and c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.Socket;
-        const pid = c.fork();
-        if (pid < 0) return error.Fork;
-        if (pid == 0) {
-            if (role == .writer) _ = c.close(pair[0]);
-            if (role != .writer and link.control >= 0) _ = c.close(link.control);
-            const result = switch (role) {
-                .writer => writer(link.source, pair[1]),
-                .producer => produce(link.source),
-                .shipper => ship(link.source, &link.address),
-                .applier => applyFrom(link.standby, link.listener),
-            };
-            result catch |err| {
-                std.debug.print("{t}: {s}\n", .{ role, @errorName(err) });
-                c._exit(1);
-            };
-            c._exit(0);
-        }
-        if (role == .writer) {
-            _ = c.close(pair[1]);
-            link.control = pair[0];
-        }
-        link.pids.set(role, pid);
+        link.children.set(role, try switch (role) {
+            .writer => cwal_child.spawn(writer, .{link.source}, .{}),
+            .producer => cwal_child.spawn(produce, .{link.source}, .{}),
+            .shipper => cwal_child.spawn(ship, .{ link.source, link.socket }, .{}),
+            .applier => cwal_child.spawn(applyFrom, .{ link.standby, link.socket }, .{}),
+        });
     }
 
     fn startAll(link: *Link) !void {
@@ -373,36 +358,41 @@ const Link = struct {
     }
 
     fn kill(link: *Link, role: Role) void {
-        const pid = link.pids.get(role);
-        if (pid == 0) return;
-        _ = c.kill(pid, .KILL);
-        var status: c_int = 0;
-        _ = c.waitpid(pid, &status, 0);
-        link.pids.set(role, 0);
-        if (role == .writer) {
-            _ = c.close(link.control);
-            link.control = -1;
-        }
+        if (link.children.getPtr(role).*) |*child| child.kill();
+        link.children.set(role, null);
     }
 
     /// No process ends by itself.
     fn expectRunning(link: *Link) !void {
         for (std.enums.values(Role)) |role| {
-            const pid = link.pids.get(role);
-            if (pid == 0) continue;
-            var status: c_int = 0;
-            if (c.waitpid(pid, &status, c.W.NOHANG) == 0) continue;
-            link.pids.set(role, 0);
-            std.debug.print("{t} ended by itself, status {x}\n", .{ role, status });
+            const child = if (link.children.getPtr(role).*) |*child| child else continue;
+            if (child.running()) continue;
+            const result = try child.wait();
+            link.children.set(role, null);
+            std.debug.print("{t} ended by itself: {any}\n", .{ role, result });
             return error.ProcessEnded;
         }
     }
 
-    /// Run `command` at the writer.
-    fn call(link: *Link, command: *const Command) !Reply {
+    /// Whether the writer took `command`.
+    fn command(link: *Link, what: *const Command) bool {
+        const child = if (link.children.getPtr(.writer).*) |*child| child else return false;
+        child.send(std.mem.asBytes(what)) catch return false;
+        return true;
+    }
+
+    /// Its reply; null if it ended first.
+    fn answer(link: *Link) ?Reply {
+        const child = if (link.children.getPtr(.writer).*) |*child| child else return null;
         var reply: Reply = undefined;
-        if (send(link.control, command) and receive(link.control, &reply)) return reply;
-        std.debug.print("the writer ended in {t} {t} {d}\n", .{ command.op, command.kind, command.seq });
+        child.receive(std.mem.asBytes(&reply)) catch return null;
+        return reply;
+    }
+
+    /// Run `what` at the writer.
+    fn call(link: *Link, what: *const Command) !Reply {
+        if (link.command(what)) if (link.answer()) |reply| return reply;
+        std.debug.print("the writer ended in {t} {t} {d}\n", .{ what.op, what.kind, what.seq });
         try link.expectRunning();
         return error.WriterGone;
     }
@@ -459,7 +449,7 @@ const Coordinator = struct {
     /// it was killed (it runs again, on the source as the dead one left it).
     fn call(co: *Coordinator, link: *Link, command: *const Command) !?Reply {
         if (!co.chance(4)) return try link.call(command);
-        if (!send(link.control, command)) return error.WriterGone;
+        if (!link.command(command)) return error.WriterGone;
         sleepMs(co.prng.random().uintLessThan(u64, 12));
         link.kill(.writer);
         try link.start(.writer);
@@ -595,23 +585,29 @@ const Coordinator = struct {
     }
 };
 
+/// `Coordinator.check` in a process of its own: what the coordinator knows
+/// comes as arguments.
+fn check(path: [:0]const u8, log: []Transaction, open: [kinds.len]?usize, local: u32, local_ends: [3]u32) !void {
+    var co: Coordinator = .{ .log = .fromOwnedSlice(log), .open = .{ .values = open }, .local = local, .local_ends = local_ends };
+    try co.check(path);
+}
+
 const vote_lost = 2;
 
 /// Run `work` in a process of its own.
-fn inProcess(comptime work: anytype, args: anytype) !void {
-    const pid = c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        @call(.auto, work, args) catch |err| {
-            std.debug.print("{s}\n", .{@errorName(err)});
-            c._exit(if (err == error.VoteLost) vote_lost else 1);
-        };
-        c._exit(0);
-    }
-    var status: c_int = 0;
-    _ = c.waitpid(pid, &status, 0);
-    if (status == @as(c_int, vote_lost) << 8) return error.VoteLost;
-    if (status != 0) return error.ChildFailed;
+fn inProcess(comptime work: anytype, args: std.meta.ArgsTuple(@TypeOf(work))) !void {
+    const body = struct {
+        fn body(work_args: std.meta.ArgsTuple(@TypeOf(work))) !void {
+            @call(.auto, work, work_args) catch |err| {
+                if (err == error.VoteLost) test_child.exit(vote_lost);
+                return err;
+            };
+        }
+    }.body;
+    var child = try cwal_child.spawn(body, .{args}, .{});
+    const result = try child.wait();
+    if (std.meta.eql(result, .{ .exited = vote_lost })) return error.VoteLost;
+    if (!std.meta.eql(result, .{ .exited = 0 })) return error.ChildFailed;
 }
 
 fn enableAndExport(source: [:0]const u8, bootstrap: [:0]const u8) !void {
@@ -647,7 +643,7 @@ fn chain(rounds_each: usize, count_early: bool) !void {
         // The enable goes over every prepare still open.
         try inProcess(enableAndExport, .{ nodes[n], bootstrap });
         try inProcess(replication.Standby.create, .{ nodes[n + 1], bootstrap });
-        var link = try Link.init(nodes[n], nodes[n + 1], socket);
+        var link: Link = .{ .source = nodes[n], .standby = nodes[n + 1], .socket = socket };
         defer link.deinit();
         try link.startAll();
         try co.rounds(&link, rounds_each);
@@ -661,15 +657,16 @@ fn chain(rounds_each: usize, count_early: bool) !void {
         for (std.enums.values(Role)) |role| link.kill(role);
         co.local_ends[n] = co.local;
         try inProcess(promote, .{nodes[n + 1]});
-        try inProcess(Coordinator.check, .{ &co, nodes[n + 1] });
+        try inProcess(check, .{ nodes[n + 1], co.log.items, co.open.values, co.local, co.local_ends });
         // One resolves on the promoted set before it replicates again.
-        var alone = try Link.init(nodes[n + 1], nodes[n + 1], if (n == 0) try set.path(&buffers[4], "ab") else try set.path(&buffers[5], "ac"));
+        // Only its writer runs.
+        var alone: Link = .{ .source = nodes[n + 1], .standby = nodes[n + 1], .socket = socket };
         defer alone.deinit();
         try alone.start(.writer);
         try co.resolve(&alone, .one, false);
         if (n == 1) for (kinds) |kind| try co.resolve(&alone, kind, false);
         alone.kill(.writer);
-        try inProcess(Coordinator.check, .{ &co, nodes[n + 1] });
+        try inProcess(check, .{ nodes[n + 1], co.log.items, co.open.values, co.local, co.local_ends });
     }
     std.debug.print("prepares {d}, resolutions {d} ({d} repeated after a death), forgotten {d}; kills: writer {d}, producer, shipper or applier {d}\n", .{ co.counts.prepared, co.counts.resolved, co.counts.recovered, co.counts.forgotten, co.counts.writer_kills, co.counts.other_kills });
     try testing.expect(co.counts.writer_kills > 0 and co.counts.other_kills > 0 and co.counts.recovered > 0);

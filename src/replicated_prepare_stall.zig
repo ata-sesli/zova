@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const test_child = @import("test_child.zig");
 
 const c = std.c;
 const print = std.debug.print;
@@ -52,14 +53,11 @@ pub const Retry = struct {
         }
         // The files are read in a process of its own: closing a `-shm` here
         // would drop every lock this process has on it (POSIX).
-        const pid = c.fork();
-        if (pid == 0) {
-            state(r.path);
-            c._exit(0);
-        }
-        var status: c_int = 0;
-        if (pid > 0) _ = c.waitpid(pid, &status, 0);
-        print("stall: end of report, status {x}\n", .{status});
+        const ended = if (test_child.spawn(state, .{r.path}, .{})) |started| ended: {
+            var child = started;
+            break :ended child.wait();
+        } else |e| e;
+        print("stall: end of report, {any}\n", .{ended});
     }
 };
 
