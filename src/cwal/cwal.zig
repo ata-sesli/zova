@@ -3944,6 +3944,11 @@ pub const Conn = struct {
     /// Each member's WAL when `autoCheckpoint` last escalated it to a
     /// TRUNCATE checkpoint that did not restart it; null after a restart.
     auto_truncate_wal: [max_members]?WalFrames = @splat(null),
+    /// How long each member's next escalation waits for readers.
+    auto_truncate_wait: [max_members]u64 = @splat(auto_truncate_wait_ms),
+    /// When readers refused the longest wait: the time before which
+    /// `autoCheckpoint` does not escalate the member again.
+    auto_truncate_after_ns: [max_members]u64 = @splat(0),
 
     // Reservations held, EX and SH. Of the EX ones: taken by the gate for
     // SQLite's own wal-index rebuild (`temp_r`), and for a write outside a
@@ -7096,7 +7101,10 @@ pub const Conn = struct {
     /// (`replBeforeRestart`), it waits for readers up to
     /// `auto_truncate_wait_ms`, and it empties the WAL. One that did not
     /// restart the WAL is tried again after `auto_truncate_retry_frames`
-    /// more frames, not the autocheckpoint size.
+    /// more frames, not the autocheckpoint size, and waits twice as long,
+    /// up to `auto_truncate_max_wait_ms`, if readers were the reason.
+    /// After a longest wait that failed, the next try also waits for
+    /// `auto_truncate_pause_ms` to pass.
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
@@ -7104,16 +7112,29 @@ pub const Conn = struct {
             if (!conn.has(m)) continue;
             const wal = walFrames(conn.member_db[m]);
             if (conn.autoTruncateDue(m, wal)) {
+                const restarted = if (conn.auto_truncate_wal[m]) |last| wal.salt != last.salt else true;
+                if (restarted) {
+                    conn.auto_truncate_wait[m] = auto_truncate_wait_ms;
+                    conn.auto_truncate_after_ns[m] = 0;
+                }
                 conn.auto_truncate_wal[m] = wal;
                 conn.auto_checkpoint_wal[m] = wal;
                 const t0 = monotonicNs();
-                const done = conn.checkpointMemberWait(m, c.SQLITE_CHECKPOINT_TRUNCATE, auto_truncate_wait_ms * std.time.ns_per_ms) catch Checkpointed{};
+                const done = conn.checkpointMemberWait(m, c.SQLITE_CHECKPOINT_TRUNCATE, conn.auto_truncate_wait[m] * std.time.ns_per_ms) catch Checkpointed{};
                 conn.stats.auto_checkpoint_ns += monotonicNs() - t0;
                 conn.stats.auto_truncates += 1;
                 if (done.ran) {
                     conn.auto_truncate_wal[m] = null;
                     conn.stats.auto_checkpoints += 1;
-                } else conn.stats.auto_truncate_busy += 1;
+                } else {
+                    conn.stats.auto_truncate_busy += 1;
+                    if (done.wait == .readers) {
+                        if (conn.auto_truncate_wait[m] == auto_truncate_max_wait_ms) {
+                            conn.auto_truncate_after_ns[m] = monotonicNs() + auto_truncate_pause_ms * std.time.ns_per_ms;
+                        }
+                        conn.auto_truncate_wait[m] = @min(conn.auto_truncate_wait[m] * 2, auto_truncate_max_wait_ms);
+                    }
+                }
                 continue;
             }
             if (wal.uncopied < conn.autocheckpoint) continue;
@@ -7130,13 +7151,22 @@ pub const Conn = struct {
     /// since its last restart (4000 frames, 16 MiB of 4 KiB pages, at
     /// SQLite's default 1000).
     pub const auto_truncate_factor = 4;
-    /// How long its TRUNCATE waits for readers before it gives up until
-    /// the next try. A reader that began after the checkpoint copied the
-    /// WAL reads at mark 0 and does not hold the restart up, so the wait
-    /// is for transactions already open: short read transactions end
-    /// within it, and a longer one makes the writer's begin wait no longer
-    /// than this (plus the checkpoint's own I/O) before it goes on.
+    /// How long its first TRUNCATE since a restart waits for readers before
+    /// it gives up until the next try. A reader that began after the
+    /// checkpoint copied the WAL reads at mark 0 and does not hold the
+    /// restart up, so the wait is for transactions already open: short read
+    /// transactions end within it.
     pub const auto_truncate_wait_ms = 10;
+    /// The longest it waits, after tries that readers refused. With reads
+    /// that follow each other and last longer than the wait, one is open at
+    /// the end of nearly every try, and the WAL would never restart. The
+    /// writer's begin waits no longer than this per member (plus the
+    /// checkpoint's own I/O), so a reader that stays open cannot stop it.
+    pub const auto_truncate_max_wait_ms = 250;
+    /// How long it leaves a member alone after a longest wait that readers
+    /// refused: a transaction that stays open for minutes refuses every
+    /// try, and this keeps the waits under 5% of the writer's time.
+    pub const auto_truncate_pause_ms = 20 * auto_truncate_max_wait_ms;
     /// Frames after a TRUNCATE that did not restart the WAL before the
     /// next try.
     pub const auto_truncate_retry_frames = 256;
@@ -7145,7 +7175,8 @@ pub const Conn = struct {
         if (fault.mutated("no-auto-truncate")) return false;
         if (wal.frames < auto_truncate_factor * conn.autocheckpoint) return false;
         const last = conn.auto_truncate_wal[m] orelse return true;
-        return wal.salt != last.salt or wal.frames -| last.frames >= auto_truncate_retry_frames;
+        if (wal.salt != last.salt) return true;
+        return wal.frames -| last.frames >= auto_truncate_retry_frames and monotonicNs() >= conn.auto_truncate_after_ns[m];
     }
 
     /// PASSIVE checkpoint of member m by an idle handle, under a
