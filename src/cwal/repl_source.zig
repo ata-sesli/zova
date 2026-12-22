@@ -36,10 +36,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sys = @import("cwal_sys");
 const c = @import("sqlite_c");
 const repl_state = @import("repl_state.zig");
 const cwal = @import("cwal.zig");
+const os = cwal.os;
 const repl_history = @import("repl_history.zig");
 
 pub const max_members = repl_state.max_members;
@@ -215,7 +215,7 @@ pub fn notifyCommit(shared: *Shared) void {
     _ = @atomicRmw(u64, &shared.commit_seq, .Add, 1, .seq_cst);
     if (@atomicLoad(u32, &shared.waiters, .seq_cst) == 0) return;
     if (@atomicRmw(u32, &shared.waiters, .Xchg, 0, .seq_cst) == 0) return;
-    wakeWord(seqWord(shared));
+    os.wakeWord(seqWord(shared));
 }
 
 pub fn commitSeq(shared: *const Shared) u64 {
@@ -229,63 +229,16 @@ pub fn commitSeq(shared: *const Shared) u64 {
 pub fn waitCommit(shared: *Shared, seen: u64, timeout_ns: u64, poll_ns: u64) void {
     @atomicStore(u32, &shared.waiters, 1, .seq_cst);
     if (commitSeq(shared) != seen) return;
-    if (has_wait_primitive) {
-        waitWord(seqWord(shared), @truncate(seen), timeout_ns);
-    } else sleepNs(@min(timeout_ns, poll_ns));
+    if (os.has_wait_primitive) {
+        os.waitWord(seqWord(shared), @truncate(seen), timeout_ns);
+    } else os.sleepNs(@min(timeout_ns, poll_ns));
 }
 
 /// Wake every waiter of `commit_seq` without a commit: a producer's stop.
 /// Bumps the sequence first, so a waiter that has not slept yet does not.
 pub fn wakeCommitWaiters(shared: *Shared) void {
     _ = @atomicRmw(u64, &shared.commit_seq, .Add, 1, .seq_cst);
-    wakeWord(seqWord(shared));
-}
-
-/// A wait on a shared-memory word that a wake from another process ends:
-/// a futex on Linux, a shared ulock on macOS.
-const has_wait_primitive = builtin.os.tag == .linux or builtin.os.tag == .macos;
-
-/// Darwin's shared compare-and-wait, as `std.Io.Threaded` uses the private
-/// variant for its futex. `__ulock_wait2` (64-bit ns timeout) exists from
-/// macOS 11.
-const darwin_shared_ulock: std.c.UL = .{ .op = .COMPARE_AND_WAIT_SHARED, .NO_ERRNO = true };
-
-/// Wake every waiter on `word`, in any process (Linux futex, macOS shared
-/// ulock; nothing elsewhere, where waits poll).
-pub fn wakeWord(word: *u32) void {
-    switch (builtin.os.tag) {
-        .linux => _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32)),
-        .macos => {
-            var flags = darwin_shared_ulock;
-            flags.WAKE_ALL = true;
-            // NO_ERRNO: a negative errno. ENOENT means nobody waited;
-            // EINTR is a spurious failure, so retry it.
-            while (std.c.__ulock_wake(flags, word, 0) == -@as(c_int, @backingInt(std.c.E.INTR))) {}
-        },
-        else => {},
-    }
-}
-
-/// Sleep while `word` holds `expected`, `timeout_ns` at most (Linux futex,
-/// macOS shared ulock; a plain sleep elsewhere). Spurious returns are
-/// possible.
-pub fn waitWord(word: *u32, expected: u32, timeout_ns: u64) void {
-    switch (builtin.os.tag) {
-        .linux => {
-            const ts: std.os.linux.timespec = .{ .sec = @intCast(timeout_ns / std.time.ns_per_s), .nsec = @intCast(timeout_ns % std.time.ns_per_s) };
-            _ = std.os.linux.futex_4arg(word, .{ .cmd = .WAIT, .private = false }, expected, &ts);
-        },
-        // A zero timeout means forever to the kernel: wait 1 ns instead.
-        .macos => _ = std.c.__ulock_wait2(darwin_shared_ulock, word, expected, @max(timeout_ns, 1), 0),
-        else => sleepNs(timeout_ns),
-    }
-}
-
-fn sleepNs(ns: u64) void {
-    var ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
-    while (std.c.nanosleep(&ts, &ts) != 0) {
-        if (std.c._errno().* != @backingInt(std.c.E.INTR)) return;
-    }
+    os.wakeWord(seqWord(shared));
 }
 
 /// A member's live WAL, from its wal-index header.
@@ -367,21 +320,19 @@ pub const Source = struct {
         const a = std.heap.c_allocator;
         const dir = std.fmt.allocPrintSentinel(a, "{s}" ++ repl_state.dir_suffix, .{main_path}, 0) catch return error.Io;
         errdefer a.free(dir);
-        const probe = libc.open(dir.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-        if (probe < 0) {
-            if (std.c._errno().* != @backingInt(std.c.E.NOENT)) return error.Io;
+        const probe = os.openDir(dir) catch |err| {
+            if (err != error.NotFound) return error.Io;
             a.free(dir);
             return null;
-        }
-        _ = sys.close(probe);
+        };
+        os.close(probe);
         // A directory without the state file is an enable interrupted
         // before its commit point (`repl_state.File.create`): no source.
         // The set's layout is interrupted, so a reader is refused and a
         // writer rolls the transition back (cwal_set.zig, #369 A2).
-        var file = repl_state.File.open(main_path) catch |err| {
-            if (std.c._errno().* != @backingInt(std.c.E.NOENT)) return err;
+        var file = try repl_state.File.openIfExists(main_path) orelse {
             // Test mutation: fail the open, as before #369 A2.
-            if (cwal.hooks and cwal.fault.mutated("repl-source-needs-state")) return err;
+            if (cwal.hooks and cwal.fault.mutated("repl-source-needs-state")) return error.Io;
             a.free(dir);
             return null;
         };
@@ -455,7 +406,7 @@ pub const Source = struct {
 
     fn closeArchives(src: *Source) void {
         for (&src.archives) |*fd| if (fd.* >= 0) {
-            _ = sys.close(fd.*);
+            os.close(fd.*);
             fd.* = -1;
         };
     }
@@ -594,7 +545,7 @@ pub const Source = struct {
             .reason = .copy_lag,
             .slot = @intCast(s),
             .k = src.state.durable_k,
-            .time = unixSeconds(),
+            .time = os.unixSeconds(),
         };
         repl_state.crashPoint("repl-invalidate");
         src.store(null) catch {
@@ -631,7 +582,7 @@ pub const Source = struct {
             .reason = reason,
             .slot = @intCast(s),
             .k = src.state.durable_k,
-            .time = unixSeconds(),
+            .time = os.unixSeconds(),
         };
         const saved = src.file.fail_after;
         defer src.file.fail_after = saved;
@@ -771,7 +722,7 @@ pub const Source = struct {
     /// left).
     pub fn endArchive(src: *Source, s: usize) void {
         std.debug.assert(src.depth > 0);
-        if (src.archives[s] >= 0) _ = sys.close(src.archives[s]);
+        if (src.archives[s] >= 0) os.close(src.archives[s]);
         src.archives[s] = -1;
         @atomicStore(u64, &src.shared.seen[s], 0, .seq_cst);
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -789,7 +740,7 @@ pub const Source = struct {
             if (m.status != .absent) continue;
             var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = src.archivePath(s, &buf) catch continue;
-            if (sys.access(path.ptr, sys.F_OK) != 0) continue;
+            if (!os.exists(path)) continue;
             removed = cellUnlink("archive", path) or removed;
         }
         if (removed) cellSyncDir("archive", src.dir) catch {};
@@ -1077,10 +1028,10 @@ pub const Source = struct {
         const path = try src.archivePath(s, &path_buf);
         var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.new", .{path}, 0) catch return error.Io;
-        if (src.archives[s] >= 0) _ = sys.close(src.archives[s]);
+        if (src.archives[s] >= 0) os.close(src.archives[s]);
         src.archives[s] = -1;
-        const fd = try cellCreate("archive", tmp, sys.O_TRUNC);
-        errdefer _ = sys.close(fd);
+        const fd = try cellCreate("archive", tmp);
+        errdefer os.close(fd);
         var h: [archive_header_len]u8 = @splat(0);
         @memcpy(h[0..8], archive_magic);
         std.mem.writeInt(u32, h[8..12], archive_version, .little);
@@ -1103,8 +1054,7 @@ pub const Source = struct {
         if (src.archives[s] >= 0) return src.archives[s];
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try src.archivePath(s, &path_buf);
-        const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
+        const fd = os.open(path, .{ .access = .read_write }) catch return error.Io;
         src.archives[s] = fd;
         return fd;
     }
@@ -1149,32 +1099,19 @@ fn bigToLittle(b: [4]u8) [4]u8 {
     return out;
 }
 
-/// Darwin's fsync does not flush the drive cache; F_FULLFSYNC does, with
-/// fsync as the fallback (as `cwal.zig` and `repl_state.zig`).
-const full_fsync = builtin.os.tag.isDarwin();
-
-pub fn syncDurably(fd: c_int) c_int {
-    if (full_fsync) {
-        if (sys.fcntl(fd, sys.F_FULLFSYNC, @as(c_int, 0)) == 0) return 0;
-    }
-    return sys.fsync(fd);
-}
-
 pub fn syncDir(path: [:0]const u8) Error!void {
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
-    if (syncDurably(fd) != 0) return error.Io;
+    const fd = os.openDir(path) catch return error.Io;
+    defer os.close(fd);
+    os.sync(fd, .full) catch return error.Io;
 }
 
 /// The steps of one of replication's raw durable files (`cell`: archive,
 /// segment), with CWAL's test hooks for it (cwal.zig `raw_file.Cell`, #369
 /// A2) in test builds: a fault event and an injectable failure at each, and
 /// the power-loss model.
-pub fn cellCreate(comptime cell: []const u8, path: [:0]const u8, flags: c_int) error{Io}!c_int {
+pub fn cellCreate(comptime cell: []const u8, path: [:0]const u8) error{Io}!c_int {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).creating()) return error.Io;
-    const fd = libc.open(path.ptr, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC | flags, 0o644);
-    if (fd < 0) return error.Io;
+    const fd = os.open(path, .{ .access = .read_write, .create = true, .truncate = true }) catch return error.Io;
     if (cwal.hooks) cwal.raw_file.Cell(cell).created(fd);
     return fd;
 }
@@ -1190,42 +1127,37 @@ pub fn cellWrite(comptime cell: []const u8, fd: c_int, bytes: []const u8, offset
 
 pub fn cellSync(comptime cell: []const u8, fd: c_int) error{Io}!void {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).syncing(fd)) return error.Io;
-    if (syncDurably(fd) != 0) return error.Io;
+    os.sync(fd, .full) catch return error.Io;
     if (cwal.hooks) cwal.raw_file.Cell(cell).synced(fd);
 }
 
 pub fn cellTruncate(comptime cell: []const u8, fd: c_int, size: u64) error{Io}!void {
     if (cwal.hooks and !cwal.raw_file.Cell(cell).truncating(fd, size)) return error.Io;
-    if (sys.ftruncate(fd, @intCast(size)) != 0) return error.Io;
+    os.truncate(fd, size) catch return error.Io;
 }
 
 pub fn cellRename(comptime cell: []const u8, from: [:0]const u8, to: [:0]const u8) error{Io}!void {
-    const rc = if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else sys.rename(from.ptr, to.ptr);
-    if (rc != 0) return error.Io;
+    (if (cwal.hooks) cwal.raw_file.Cell(cell).rename(from, to) else os.rename(from, to)) catch return error.Io;
 }
 
-/// `unlink(2)`; false when it fails.
+/// False when the file cannot be removed.
 pub fn cellUnlink(comptime cell: []const u8, path: [:0]const u8) bool {
-    return (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else std.c.unlink(path.ptr)) == 0;
+    return if (if (cwal.hooks) cwal.raw_file.Cell(cell).unlink(path) else os.unlink(path)) |_| true else |_| false;
 }
 
 pub fn cellSyncDir(comptime cell: []const u8, path: [:0]const u8) error{Io}!void {
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return error.Io;
-    defer _ = sys.close(fd);
+    const fd = os.openDir(path) catch return error.Io;
+    defer os.close(fd);
     if (cwal.hooks and !cwal.raw_file.Cell(cell).dirSyncing()) return error.Io;
-    if (syncDurably(fd) != 0) return error.Io;
+    os.sync(fd, .full) catch return error.Io;
     if (cwal.hooks) cwal.raw_file.Cell(cell).dirSynced(path);
 }
 
 pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = libc.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pwrite(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) return error.Io;
         if (n == 0) return error.Io;
         done += @intCast(n);
     }
@@ -1234,38 +1166,9 @@ pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
 pub fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = libc.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
-        if (n < 0) {
-            if (std.c._errno().* == sys.EINTR) continue;
-            return error.Io;
-        }
+        const n = os.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+        if (n < 0) return error.Io;
         if (n == 0) return error.ReplicationStateCorrupt;
         done += @intCast(n);
     }
-}
-
-pub fn openFile(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
-    return libc.open(path, flags, mode);
-}
-
-/// The libc functions that Zig's std declares as well go through `std.c`
-/// (generated C must not declare one function twice).
-const libc = struct {
-    fn open(path: [*:0]const u8, flags: c_int, mode: c_uint) c_int {
-        return std.c.open(path, @bitCast(@as(@Int(.unsigned, @bitSizeOf(std.c.O)), @intCast(flags))), mode);
-    }
-
-    fn pread(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
-        return std.c.pread(fd, buf, len, @intCast(offset));
-    }
-
-    fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: u64) isize {
-        return std.c.pwrite(fd, buf, len, @intCast(offset));
-    }
-};
-
-pub fn unixSeconds() i64 {
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
-    return @intCast(ts.sec);
 }

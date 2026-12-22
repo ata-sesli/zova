@@ -25,13 +25,12 @@
 //! never sees a partial rewrite.
 
 const std = @import("std");
-const sys = @import("cwal_sys");
 const cwal = @import("cwal/cwal.zig");
+const os = cwal.os;
 const sidecar_module = @import("replication_sidecar.zig");
 
 const Error = sidecar_module.Error;
 const Cut = sidecar_module.Cut;
-const libc = sidecar_module.libc;
 const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const members_name = "members";
@@ -174,9 +173,8 @@ pub fn load(allocator: std.mem.Allocator, main_path: []const u8) Error!Records {
 fn loadDecoded(allocator: std.mem.Allocator, main_path: []const u8) Error!?Decoded {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try mapPath(&buffer, main_path, "");
-    const fd = libc.open(path.ptr, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    if (fd < 0) return if (std.c._errno().* == sys.ENOENT) null else error.Io;
-    defer _ = sys.close(fd);
+    const fd = os.open(path, .{}) catch |err| return if (err == error.NotFound) null else error.Io;
+    defer os.close(fd);
     const disk = sidecar_module.fileSize(fd) orelse return error.Io;
     // In a test build, with this process's unsynced writes (`view`).
     const len = if (cwal.hooks) cwal.raw_file.seenSize(path, disk) else disk;
@@ -206,12 +204,12 @@ pub const Writer = struct {
     pub fn open(allocator: std.mem.Allocator, main_path: []const u8, applied: *const sidecar_module.Record) Error!Writer {
         var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = try membersDir(&dir_buffer, main_path);
-        if (sidecar_module.cellMkdir("map", dir) == 0) {
+        if (sidecar_module.cellMkdir("map", dir)) |_| {
             // #302: a new directory reaches the disk with its parent.
             try sidecar_module.cellSyncDir("map", dir);
             var parent_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try sidecar_module.cellSyncDir("map", try sidecar_module.dirPath(&parent_buffer, main_path));
-        } else if (std.c._errno().* != sys.EEXIST) return error.Io;
+        } else |err| if (err != error.Exists) return error.Io;
 
         const found = try loadDecoded(allocator, main_path);
         var old: Records = if (found) |f| f.records else .{};
@@ -242,13 +240,12 @@ pub const Writer = struct {
         const same = found != null and !found.?.torn and sameRecords(kept.items.items, old.items.items);
         if (!same) try rewrite(main_path, dir, kept.items.items);
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const fd = libc.open((try mapPath(&path_buffer, main_path, "")).ptr, sys.O_RDWR | sys.O_CLOEXEC, 0);
-        if (fd < 0) return error.Io;
+        const fd = os.open(try mapPath(&path_buffer, main_path, ""), .{ .access = .read_write }) catch return error.Io;
         return .{ .allocator = allocator, .records = kept, .fd = fd, .len = record_len * (1 + kept.items.items.len) };
     }
 
     pub fn close(writer: *Writer) void {
-        _ = sys.close(writer.fd);
+        os.close(writer.fd);
         writer.records.deinit(writer.allocator);
         writer.* = undefined;
     }
@@ -282,10 +279,10 @@ fn rewrite(main_path: []const u8, dir: [:0]const u8, records: []const Record) Er
     var tmp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp = try mapPath(&tmp_buffer, main_path, ".new");
     // What an interrupted rewrite left.
-    if (sys.access(tmp.ptr, sys.F_OK) == 0) try sidecar_module.cellUnlink("map", tmp);
+    if (os.exists(tmp)) try sidecar_module.cellUnlink("map", tmp);
     const fd = try sidecar_module.cellCreate("map", tmp);
     {
-        defer _ = sys.close(fd);
+        defer os.close(fd);
         var header: [record_len]u8 = undefined;
         encodeHeader(&header);
         try sidecar_module.cellWrite("map", fd, &header, 0);
