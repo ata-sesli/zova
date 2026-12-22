@@ -1,7 +1,9 @@
 # CWAL on Windows: design note (#304)
 
-Status: design only, for the maintainer's review. No engine code exists for
-it. Written against main at `e4198b2a`; target Windows x86_64 on NTFS.
+Status: the decisions of section 12 are approved, and the port has started.
+Written against main at `e4198b2a`; target Windows x86_64 on NTFS. Sections
+4.4, 5.2, 10 and 13 were corrected after the first probe runs. One decision
+is open: whether the planned file identity is enough (5.2).
 
 ## 1. Summary
 
@@ -37,8 +39,8 @@ The three points to settle first:
 
 ### How claims are marked
 
-There is no Windows machine for this work, so nothing here was run on
-Windows.
+There is no Windows machine for this work. Section 10 has what a probe
+program found on Windows CI; nothing else here was run on Windows.
 
 - **[D]**: documented by Microsoft; the source is linked.
 - **[S]**: read in SQLite's vendored source, `vendor/sqlite3.53.4/sqlite3.c`.
@@ -326,7 +328,10 @@ a live holder. Two places draw a conclusion from *one* lock being free while
    the writer named there to be free, and otherwise reports
    `ProtocolViolation` for a "live writer without its reservation". If a dead
    writer's `R[m]` is released first, that report is false. **Fix:** repeat
-   the probe for a bounded time before reporting (proposal: 1 s).
+   the probe for a bounded time (1 s) before reporting. The checker must
+   release the page lock between two tries, then take it again and read the
+   entries anew: the byte can also be held by an open that waits for that
+   lock (section 13), and it cannot give the byte back before it has it.
 2. **`-alive` and the wal-index.** `openCoordination` relies on: if another
    handle still holds `-alive` after our SQLite has mapped every member, that
    handle had the wal-indexes mapped all along, so our open did not rebuild
@@ -397,16 +402,52 @@ creation time** back [[D]][Tunneling], [[D]][MS-FSA tunnel cache].
 | Content copied over the existing file | same | same | no. Same as `cp` over a file on POSIX |
 | Volume cloned as a whole | same | same | no. Same as on POSIX |
 
-So the index has to differ for a recreated file. The upper 16 bits of an NTFS
-index are commonly described as a sequence number that changes when the
-record is reused, which would guarantee it in practice. Microsoft's page only
-says that ids "are not guaranteed to be unique over time"
-[[D]][BY_HANDLE_FILE_INFORMATION]. A CI probe that deletes and recreates one
-name many times must show that no index repeats [V]. A mismatch always fails
-closed: the prepare is refused, not applied to a wrong file.
+So within those 15 seconds the index has to differ for a recreated file.
+Microsoft's page only says that ids "are not guaranteed to be unique over
+time" [[D]][BY_HANDLE_FILE_INFORMATION], and the probe shows that they are
+not. A mismatch always fails closed: the prepare is refused, not applied to
+a wrong file.
 
-If the probe finds a repeat, stop and report: a further discriminator would
-need a new stored field, which is a stored-format change.
+**Measured** (Windows Server 2022 and 2025; two runs of 200,000 rounds each,
+for a file deleted and recreated, and for one replaced by a rename):
+
+- The upper 16 bits of the index count the reuses of a file record, and they
+  wrap. In three of the four delete-and-recreate series the first file's
+  index came back after exactly 65,535 rounds. Every series had repeats.
+- No file had the index of the file it directly replaced.
+- No index repeated *together with* its creation time, in the four series of
+  the second run; the first run's count could miss some. The second run had
+  31,296 to 68,930 repeated indexes per series.
+- Tunneling did not keep one creation time for that long. The fastest series
+  took 7.6 s for 200,000 rounds, half of the documented 15 s, and the
+  creation time still changed in 511 of them. Every time an index came back
+  in it, the creation time had changed in between.
+
+**Not measured:** why tunneling loses the old time that early, so an
+unbroken chain of 65,535 rounds is unlikely but not excluded; other volumes
+and other Windows versions; and a tool that sets the creation time itself,
+for which only the index tells the files apart.
+
+**What a repeat of both could do.** The identity is main's only.
+
+- *Prepared transactions.* A sidecar would be taken for one of this
+  installation. Before a commit resolution applies anything, it also checks
+  every write member (`checkStores`, `checkBase`): the store identity, which
+  is zero for main and so says nothing about it, and the base identity
+  (#405), main included: page count, header fields and a hash of the pages
+  the images rest on. A wrong file has to match those too. The base identity
+  is documented as no detector of every write. An abort applies no images
+  and checks only the store identity of its lowest write member.
+- *Node state.* `sameInstallation` has no second check of that kind. On a
+  replication-enabled set, a writer's open also compares main's history id
+  with the node's (`checkHistoryIdentity`), which catches a different
+  database but not an older copy with the same history. A standby's open
+  (`checkNode`) relies on the identity alone.
+
+**Open decision.** Keep these three fields and document the limit, or add a
+stored field, which is a stored-format change. Until it is decided, the
+probe's check "no index repeats in any round" stays failing, and no Windows
+code that depends on the identity is written.
 
 **Clean-close stamps** also hold size, modification and change time. Windows
 updates the last write time fully only when all writing handles are closed
@@ -414,7 +455,12 @@ updates the last write time fully only when all writing handles are closed
 every member, so that holds. The change time comes from
 `FILE_BASIC_INFO.ChangeTime`. A wrong stamp in the safe direction costs one
 marker read at the next open; a stamp that misses a later write would be
-wrong, so CI checks that a write by another program changes it [V].
+wrong. In the probe, a same-size write by another program moved both times
+in 100 of 100 rounds on both systems when it came 50 ms after the stamp. The
+system clock ticks every 15.6 ms there. Without the pause, 75 of 100 such
+writes left both times unchanged on Server 2022, and none did on Server
+2025. That is the limit `FileStamp` documents, "a same-size write within one
+tick goes unseen", with a coarser tick than Linux has.
 
 ### 5.3 Atomic replace and the missing directory sync
 
@@ -590,26 +636,35 @@ This estimate is for the coding agent doing the work, not a person.
 The largest risk is not size but section 10: a probe that fails there changes
 the design.
 
-## 10. To verify on Windows CI
+## 10. Verified on Windows CI
 
-| # | Question | If the answer is no |
+`tests/windows_cwal_probe.c` asks these questions on Windows Server 2022
+(10.0.20348) and 2025 (10.0.26100), both on NTFS. The answers below are from
+its first two runs, on 2026-12-22, and are the same on both systems unless
+noted.
+
+| # | Question | Answer |
 | --- | --- | --- |
-| 1 | `FileRenameInfoEx` and `FileDispositionInfoEx` work through `SetFileInformationByHandle` | call `NtSetInformationFile` |
-| 2 | POSIX rename replaces a target open with `FILE_SHARE_DELETE` | archive fallback (3.4) |
-| 3 | A recreated file never repeats its file index in many rounds | **stop**: may need a stored field (5.2) |
-| 4 | The five lock properties with `lock_tests.zig` | stop and report |
-| 5 | How long, and in which order, locks survive `TerminateProcess` | sets the bounds in 4.4 |
-| 6 | `FlushFileBuffers` on a directory handle succeeds | leave it out |
-| 7 | SQLite's first-opener truncate fails while a dying process has a view, and a retry succeeds | extend the retry |
-| 8 | The change time moves when another program writes a member | clean-close shortcut off on Windows |
+| 1 | `FileRenameInfoEx` and `FileDispositionInfoEx` work through `SetFileInformationByHandle` | Yes |
+| 2 | POSIX rename replaces a target open with `FILE_SHARE_DELETE` | Yes, also when another process has it open. The old handle keeps the old file. A target open without that share mode is refused with a sharing violation (32) |
+| 3 | A recreated file never repeats its file index in many rounds | **No**: it repeats after 65,535 reuses. Decision open (5.2) |
+| 4 | The five lock properties | Yes, and the shared death probe of 4.3 works. `lock_tests.zig` itself runs with `os_windows.zig` |
+| 5 | How long, and in which order, locks survive `TerminateProcess` | At most 1.2 ms in 800 kills, median of the last one 0.23 to 0.36 ms. They often went at different times, but never `R[m]` before the writer slot or the `-shm` lock before `-alive`. Nothing documents that order, so both retries of 4.4 stay, with 1 s |
+| 6 | `FlushFileBuffers` on a directory handle succeeds | Yes, on a handle opened for writing; access denied (5) on a read-only one |
+| 7 | SQLite's first-opener truncate fails while a dying process has a view, and a retry succeeds | Yes: refused (1224) in all 800 kills right after the `-shm` lock went, and it succeeded once the process had ended |
+| 8 | The change time moves when another program writes a member | Yes, but not within one clock tick (5.2) |
+
+Also seen: renaming a directory with an open file inside is refused (access
+denied, 5), as 3.3 assumes. A 50 µs wait on a high-resolution timer takes
+about 550 µs, which bounds how finely a retry loop can poll.
 
 Hosted CI cannot test power loss. Durability of renames and deletes (5.3)
 stays open until #305.
 
 ## 11. What changes the scope of alpha.1
 
-- Nothing found forces a stored-format change. One open question could:
-  whether NTFS ever repeats a file index (question 3 above).
+- One finding could force a stored-format change: NTFS repeats a file index
+  after 65,535 reuses (5.2). The decision is open.
 - The port is larger than the mapping in #304 suggests: three rename cases
   need engine changes, two recovery checks need a retry, and 117 tests move
   off `fork`.
@@ -636,7 +691,8 @@ stays open until #305.
 
 ## 13. Found on the way
 
-Suspected from reading, not reproduced, and not part of this port:
+Suspected from reading, then reproduced on Linux by the test "mw D1" and
+fixed before the port:
 
 - **Component:** CWAL engine, `claimWriterSlot` and `deathCheck`, all
   platforms.
@@ -648,7 +704,10 @@ Suspected from reading, not reproduced, and not part of this port:
   takes the dead writer for a live one.
 - **Impact:** a spurious error for one operation when a writer opens just as
   another handle finds a dead commit.
-- **Fix:** the bounded retry of 4.4 point 1 would cover it.
+- **Fix:** the bounded retry of 4.4 point 1. A retry that kept the page lock
+  could not succeed: the open holds the slot byte *while it waits for the
+  page lock*, which the checker holds. So `deathCheck` releases the page
+  lock between two tries and reads the entries again.
 
 [LockFileEx]: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex
 [UnlockFileEx]: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfileex
