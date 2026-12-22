@@ -7,6 +7,7 @@
 //! (`Win32 handles are the same size on 32-bit and 64-bit Windows`), so the
 //! integer is the handle itself.
 const std = @import("std");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const w = std.os.windows;
 const cwal = @import("cwal.zig");
 const FileId = cwal.FileId;
@@ -15,7 +16,7 @@ const FileStamp = cwal.FileStamp;
 /// The failures that callers tell apart; `Io` is every other one.
 pub const Error = error{ NotFound, Exists, Busy, NotEmpty, Io };
 
-pub const PathBuf = [std.Io.Dir.max_path_bytes]u8;
+pub const PathBuf = [max_path_bytes]u8;
 
 const k32 = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, w.DWORD, w.DWORD, ?*w.SECURITY_ATTRIBUTES, w.DWORD, w.DWORD, ?w.HANDLE) callconv(.winapi) w.HANDLE;

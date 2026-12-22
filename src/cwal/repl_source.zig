@@ -39,6 +39,7 @@ const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const repl_state = @import("repl_state.zig");
 const cwal = @import("cwal.zig");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const os = cwal.os;
 const repl_history = @import("repl_history.zig");
 
@@ -725,7 +726,7 @@ pub const Source = struct {
         if (src.archives[s] >= 0) os.close(src.archives[s]);
         src.archives[s] = -1;
         @atomicStore(u64, &src.shared.seen[s], 0, .seq_cst);
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = src.archivePath(s, &buf) catch return;
         if (cellUnlink("archive", path)) cellSyncDir("archive", src.dir) catch {};
     }
@@ -738,7 +739,7 @@ pub const Source = struct {
         var removed = false;
         for (src.state.members, 0..) |m, s| {
             if (m.status != .absent) continue;
-            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var buf: [max_path_bytes]u8 = undefined;
             const path = src.archivePath(s, &buf) catch continue;
             if (!os.exists(path)) continue;
             removed = cellUnlink("archive", path) or removed;
@@ -1024,9 +1025,9 @@ pub const Source = struct {
     /// Create slot s's archive, replacing any old one: written and synced
     /// under a temporary name, renamed, and the directory synced (#302).
     pub fn createArchive(src: *Source, s: usize, incarnation: u64, page_size: u32, base: u64) Error!c_int {
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [max_path_bytes]u8 = undefined;
         const path = try src.archivePath(s, &path_buf);
-        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var tmp_buf: [max_path_bytes]u8 = undefined;
         const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.new", .{path}, 0) catch return error.Io;
         if (src.archives[s] >= 0) os.close(src.archives[s]);
         src.archives[s] = -1;
@@ -1055,7 +1056,7 @@ pub const Source = struct {
 
     pub fn archiveFd(src: *Source, s: usize) Error!c_int {
         if (src.archives[s] >= 0) return src.archives[s];
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [max_path_bytes]u8 = undefined;
         const path = try src.archivePath(s, &path_buf);
         const fd = os.open(path, .{ .access = .read_write }) catch return error.Io;
         src.archives[s] = fd;

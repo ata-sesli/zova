@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("sqlite_c");
+const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 /// The operating system calls (#304).
 pub const os = if (builtin.os.tag == .windows) @import("os_windows.zig") else @import("os_posix.zig");
 /// The source history of a replication-enabled set (#360).
@@ -5318,7 +5319,7 @@ pub const Conn = struct {
     fn pinExport(conn: *Conn, r: *repl_source.Source, floor: u64) ReplError!ExportPin {
         _ = conn;
         std.debug.assert(r.depth > 0 and floor != 0);
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const fd = os.open(try leasePath(&buf, r), .{ .access = .read_write, .create = true }) catch return error.Io;
         for (0..repl_source.max_export_pins) |i| {
             // Test mutation: take slot 0 without its lock.
@@ -5370,7 +5371,7 @@ pub const Conn = struct {
     fn exportPinned(conn: *Conn, r: *repl_source.Source) bool {
         _ = conn;
         std.debug.assert(r.depth > 0);
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         var fd: c_int = -1;
         defer if (fd >= 0) {
             os.close(fd);
@@ -5525,7 +5526,7 @@ pub const Conn = struct {
     /// descriptor that holds it; `Busy` while another producer holds it.
     pub fn replTakeLease(conn: *Conn) ReplError!c_int {
         const r = conn.repl orelse return error.ProtocolViolation;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return error.Io;
         const fd = os.open(path, .{ .access = .read_write, .create = true }) catch return error.Io;
         if (!ofd.tryLock(fd, 0, .exclusive)) {
@@ -5539,7 +5540,7 @@ pub const Conn = struct {
     /// takes nothing).
     pub fn replProducerRunning(conn: *Conn) bool {
         const r = conn.repl orelse return false;
-        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var buf: [max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ repl_source.producer_lease_name, .{r.dir}, 0) catch return false;
         const fd = os.open(path, .{}) catch return false;
         defer os.close(fd);
