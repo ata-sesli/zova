@@ -51,6 +51,18 @@ pub fn testingChmod(path: []const u8, mode: u16) !void {
     if (std.c.chmod(path_z.ptr, mode) != 0) return error.Unexpected;
 }
 
+/// Set or clear Windows' read-only attribute of the file `path`, or its
+/// write permission elsewhere.
+pub fn testingSetReadOnly(path: []const u8, on: bool) !void {
+    if (comptime @import("builtin").os.tag != .windows) return testingChmod(path, if (on) 0o444 else 0o644);
+    // std.Io of Zig 0.17 cannot. FILE_ATTRIBUTE_READONLY or _NORMAL.
+    var wide: [std.os.windows.PATH_MAX_WIDE:0]u16 = undefined;
+    wide[try std.unicode.wtf8ToWtf16Le(&wide, path)] = 0;
+    if (SetFileAttributesW(&wide, if (on) 0x1 else 0x80) == 0) return error.Unexpected;
+}
+
+extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) c_int;
+
 /// Windows has no mode bits: deny everyone, administrators too, the right to
 /// write data (a directory: to add a file) and to append, on `path` alone.
 fn denyWrites(path: []const u8, deny: bool) !void {
