@@ -6205,7 +6205,8 @@ pub const Conn = struct {
         // A promoted node's floor (#406): numbers its members' copied
         // source markers took, which a clean open does not read.
         const ctr_floor = if (fault.mutated("marker-floor-ignored")) prep_floor else @max(prep_floor, conn.ctr_floor);
-        @atomicStore(u64, &p.ctr, @max(@atomicLoad(u64, &p.ctr, .seq_cst), ctr_floor), .seq_cst);
+        const taken = if (fault.mutated("recovery-lowers-counter")) 0 else @atomicLoad(u64, &p.ctr, .seq_cst);
+        @atomicStore(u64, &p.ctr, @max(taken, ctr_floor), .seq_cst);
         // Membership, from the member list this handle read at open.
         @atomicStore(u32, &p.present, conn.present, .seq_cst);
         conn.pending &= conn.present;
@@ -8821,7 +8822,7 @@ pub const Conn = struct {
         // A prepare's markers go to one member too (#401): resolution
         // commits its images under its own marker number.
         if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
-        const n = @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
+        const n = if (fault.mutated("marker-number-race")) conn.racedNumber() else @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
             conn.internal = true;
             defer conn.internal = false;
@@ -8834,6 +8835,14 @@ pub const Conn = struct {
         }
         conn.marker_num = n;
         conn.marker_mask = mask;
+    }
+
+    /// The mutation "marker-number-race": two writers can take one number.
+    fn racedNumber(conn: *Conn) u64 {
+        const n = @atomicLoad(u64, &conn.snap.?.ctr, .seq_cst) + 1;
+        for (0..20000) |_| std.atomic.spinLoopHint();
+        @atomicStore(u64, &conn.snap.?.ctr, n, .seq_cst);
+        return n;
     }
 
     /// The second half of `commit`: a later commit needs markers of its own,
