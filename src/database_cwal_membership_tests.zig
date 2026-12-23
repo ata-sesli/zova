@@ -1929,3 +1929,197 @@ test "#598: the survivor's fence recovery and retry under power loss leave a hea
     if (!cwal_set.available) return error.SkipZigTest;
     try std.testing.expectEqual(@as(usize, 0), try sweepDeadRestart(11, 1));
 }
+
+// ---------------------------------------------------------------------------
+// #305: a process dies while it rolls a dead commit back
+// ---------------------------------------------------------------------------
+
+/// Each step of main's rollback: before its header goes back, between the
+/// two copies, back, and with its WAL cut.
+const rollback_points = [_][]const u8{ "fence-publish-m0", "fence-header-m0", "fence-published-m0", "fence-truncated-m0" };
+
+/// What died: a commit over main and the store that published main alone,
+/// then the writer that rolled it back; or a prepare, which rolls its own
+/// commit back.
+const Died = enum { commit, prepare };
+
+/// Which handle comes next. A writer has had the set open since before the
+/// death.
+const Next = enum {
+    /// New handles.
+    new,
+    /// That writer.
+    open,
+    /// New handles, after that writer closed.
+    closed,
+};
+
+const RollbackCase = struct {
+    died: Died,
+    point: []const u8,
+    next: Next,
+    /// The dead commit restarted main's WAL: it is rolled back to an empty
+    /// one.
+    restarted: bool = false,
+    /// Main's wal-index is rebuilt after the death, from the WAL as it is.
+    /// (A death between the two header copies makes that happen too.)
+    rebuilt: bool = false,
+
+    const xid: zova.PreparedXid = @splat(0x35);
+    /// It grows main, so it writes page 1, which every open reads.
+    const dead_row = "insert into t values (2, zeroblob(100000))";
+
+    fn dieInCommit(main: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.begin();
+        try db.exec(dead_row);
+        try db.putVector("v", "dead", .{ .f32 = &.{ 9, 9 } });
+        cwal_child.setHooks(&.{.{ "CWAL_KILL", "write-m1" }});
+        try db.commit();
+    }
+
+    fn dieInRecovery(main: [:0]const u8) !void {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        try db.exec("insert into t values (4, 'recoverer')");
+    }
+
+    fn dieInPrepare(main: [:0]const u8) !void {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec(dead_row);
+        _ = try db.prepareTransaction(xid);
+    }
+
+    /// Make main's two header copies differ, so the next read rebuilds the
+    /// wal-index. In a child process, as `MainWal.read`.
+    fn tearMainHeader(main: [:0]const u8) !void {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const fd = try os.open(try std.fmt.bufPrintSentinel(&buffer, "{s}-shm", .{main}, 0), .{ .access = .read_write });
+        defer os.close(fd);
+        const map = os.mapShared(fd, 96) orelse return error.OpenFailed;
+        defer os.unmap(map, 96);
+        @as([*]volatile u8, @ptrCast(map))[8] +%= 1;
+    }
+
+    fn expectKilled(child: test_child.Child) !void {
+        var c = child;
+        if (try cwal_child.outcome(&c) != .killed) return error.PointNotReached;
+    }
+
+    /// Null, or the first check that failed.
+    fn run(case: RollbackCase, mutation: []const u8) !?anyerror {
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try createSet(main, try d.path("store.zova"));
+        var w = try openWaiting(main);
+        var w_open = true;
+        defer if (w_open) w.deinit();
+        try prepareRestart(&w);
+        // Unless this commit restarts it, the dead one does.
+        if (!case.restarted) try w.exec("update t set v = 'again'");
+        if (case.died == .commit) try expectKilled(try cwal_child.spawn(dieInCommit, .{main}, .{}));
+        const env: []const [2][]const u8 = &.{ .{ "CWAL_KILL", case.point }, .{ "CWAL_MUTATE", mutation } };
+        try expectKilled(switch (case.died) {
+            .commit => try cwal_child.spawn(dieInRecovery, .{main}, .{ .env = env }),
+            .prepare => try cwal_child.spawn(dieInPrepare, .{main}, .{ .env = env }),
+        });
+        if (case.rebuilt) {
+            var child = try cwal_child.spawn(tearMainHeader, .{main}, .{});
+            try child.finish();
+        }
+        if (case.next == .closed) {
+            w.deinit();
+            w_open = false;
+        }
+        case.check(main, if (case.next == .open) &w else null) catch |err| return @as(?anyerror, err);
+        if (w_open) after(&w) catch |err| return @as(?anyerror, err);
+        return null;
+    }
+
+    fn check(case: RollbackCase, main: [:0]const u8, open: ?*Database) !void {
+        if (open) |w| {
+            try expectRows(w, false);
+            try case.settle(w);
+        } else {
+            // Read-only first: nothing has written since the death.
+            var r = try Database.openWithOptions(main, .{ .read_only = true, .busy_timeout_ms = 5000 });
+            defer r.deinit();
+            try expectRows(&r, false);
+            try std.testing.expectEqual(@as(usize, 1), try storeCount(&r));
+            var db = try openWaiting(main);
+            defer db.deinit();
+            try expectRows(&db, false);
+            try case.settle(&db);
+            try after(&r);
+        }
+        var last = try openWaiting(main);
+        defer last.deinit();
+        try after(&last);
+    }
+
+    /// The prepare is prepared, since its sidecar was durable: abort it.
+    /// Then write.
+    fn settle(case: RollbackCase, db: *Database) !void {
+        if (case.died == .prepare) {
+            try std.testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(xid));
+            try std.testing.expectEqual(zova.PreparedOutcome.aborted, (try db.resolvePrepared(xid, .abort)).outcome);
+        }
+        try db.exec("insert into t values (3, 'survivor')");
+    }
+
+    fn after(db: *Database) !void {
+        try expectRows(db, true);
+        try std.testing.expect(!try db.hasVector("v", "dead"));
+        try expectHealthy(db);
+    }
+
+    fn expectNone(case: RollbackCase) !void {
+        errdefer std.debug.print("#305 {any}\n", .{case});
+        const err = try case.run("") orelse return;
+        return err;
+    }
+};
+
+fn rollbackDeaths(died: Died) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (rollback_points) |point| {
+        for ([_]bool{ false, true }) |restarted| {
+            for ([_]Next{ .new, .open, .closed }) |next| {
+                try (RollbackCase{ .died = died, .point = point, .next = next, .restarted = restarted }).expectNone();
+            }
+        }
+    }
+}
+
+test "#305: a process that dies at any step of a commit's rollback leaves a set that opens, reads and writes" {
+    try rollbackDeaths(.commit);
+}
+
+test "#305: a process that dies at any step of a prepare's own rollback leaves a set that opens, reads and writes" {
+    try rollbackDeaths(.prepare);
+}
+
+test "#305: a wal-index rebuilt between a rollback's header and its WAL cut starts the rollback again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Died{ .commit, .prepare }) |died| {
+        for ([_]bool{ false, true }) |restarted| {
+            for ([_]Next{ .new, .open }) |next| {
+                try (RollbackCase{ .died = died, .point = "fence-published-m0", .next = next, .restarted = restarted, .rebuilt = true }).expectNone();
+            }
+        }
+    }
+}
+
+test "#305 mutation rollback-cut-first: a new handle cannot open the set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Died{ .commit, .prepare }) |died| {
+        const case: RollbackCase = .{ .died = died, .point = "fence-truncated-m0", .next = .new };
+        const err = try case.run("rollback-cut-first");
+        std.debug.print("rollback-cut-first, {s}: {s}\n", .{ @tagName(died), if (err) |e| @errorName(e) else "not caught" });
+        try std.testing.expect(err != null);
+    }
+}
