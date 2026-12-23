@@ -14,6 +14,7 @@ export {
   Database,
   migrateDatabase,
   probeFormat,
+  relocateStores,
   restoreBackup,
 } from "./database.js";
 export { AsyncDatabase } from "./async-database.js";
@@ -157,6 +158,7 @@ export type {
   SplitStoreCounts,
   StoreEntry,
   StoreKind,
+  StoreMove,
   StoreRole,
 } from "./types.js";
 export type {

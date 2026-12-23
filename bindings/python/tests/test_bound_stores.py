@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 import zova
@@ -233,3 +235,27 @@ def test_store_files_keeps_an_application_table_in_an_all_default_set(tmp_path):
             with copy.prepare("select sum(request) from vector_store.ledger") as stmt:
                 assert stmt.step() == zova.Step.ROW
                 assert stmt.column_int(0) == 11
+
+
+def test_relocate_stores_opens_a_set_whose_store_file_was_moved(tmp_path):
+    main = str(tmp_path / "main.zova")
+    old = str(tmp_path / "images.zova")
+    new = str(tmp_path / "moved.zova")
+    zova.create_store("object", old)
+    with zova.Database.create(main) as db:
+        db.bind_store("object", old, name="images")
+    os.rename(old, new)
+    assert _status(lambda: zova.Database.open(main)) == "ZOVA_NOT_ZOVA_DATABASE"
+
+    assert _status(lambda: zova.relocate_stores(main, [("object", "other", new)])) == "ZOVA_BOUND_STORE_NOT_FOUND"
+    assert _status(lambda: zova.relocate_stores(main, [])) == "ZOVA_INVALID_ARGUMENT"
+    with pytest.raises(ValueError):
+        zova.relocate_stores(main, [("table", "images", new)])
+    assert zova.relocate_stores(main, [("object", "images", new)]) == []
+    with zova.Database.open(main) as db:
+        assert db.bound_store("object", name="images").path == new
+
+    # Another modification time than the last close recorded.
+    os.utime(new, (1, 1))
+    os.rename(new, old)
+    assert zova.relocate_stores(main, [("object", "images", old)], busy_timeout_ms=10) == [0]

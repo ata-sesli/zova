@@ -1088,6 +1088,24 @@ pub struct zova_database_unbind_store_request {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct zova_store_move {
+    pub member: u32,
+    pub name: *const c_char,
+    pub path: *const c_char,
+}
+
+#[repr(C)]
+pub struct zova_database_relocate_stores_request {
+    pub path: *const c_char,
+    pub moves: *const zova_store_move,
+    pub moves_len: usize,
+    pub busy_timeout_ms: u32,
+    pub out_unproven: *mut u32,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct zova_bound_store_info {
     pub path: *mut c_char,
     pub path_len: usize,
@@ -2964,6 +2982,9 @@ extern "C" {
     ) -> zova_status;
     pub fn zova_database_unbind_store(
         request: *const zova_database_unbind_store_request,
+    ) -> zova_status;
+    pub fn zova_database_relocate_stores(
+        request: *const zova_database_relocate_stores_request,
     ) -> zova_status;
     pub fn zova_database_list_stores(
         request: *const zova_database_list_stores_request,
