@@ -232,7 +232,7 @@ pub fn waitCommit(shared: *Shared, seen: u64, timeout_ns: u64, poll_ns: u64) voi
     if (commitSeq(shared) != seen) return;
     if (os.has_wait_primitive) {
         os.waitWord(seqWord(shared), @truncate(seen), timeout_ns);
-    } else os.sleepNs(@min(timeout_ns, poll_ns));
+    } else os.sleepNs(@min(timeout_ns, if (cwal.hooks) cwal.test_delay.commit_poll_ns orelse poll_ns else poll_ns));
 }
 
 /// Wake every waiter of `commit_seq` without a commit: a producer's stop.

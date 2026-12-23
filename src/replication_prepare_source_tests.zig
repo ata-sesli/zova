@@ -556,7 +556,11 @@ fn holdIdleProducer() anyerror!void {
 /// resolution's commit (`release-no-wake`: it sleeps out its idle second). The producer is held
 /// at its idle point, with the commit sequence it will wait on already
 /// read, while each change is made; the 500 ms bound starts once it waits.
+/// Windows wakes no wait: there the change shows in the commit sequence,
+/// so that the wait does not start, and the idle second is the poll's.
 pub fn checkWake() !void {
+    cwal.test_delay.commit_poll_ns = std.time.ns_per_s;
+    defer cwal.test_delay.commit_poll_ns = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var set: fx.Set = .{};
@@ -687,8 +691,10 @@ fn releaseByOpenThenIdle() anyerror!void {
 }
 
 /// The token of a resolution whose hold was released first wakes an idle
-/// producer too (`release-no-wake`).
+/// producer too (`release-no-wake`; on Windows as in `checkWake`).
 pub fn checkReleasedByOpenWake() !void {
+    cwal.test_delay.commit_poll_ns = std.time.ns_per_s;
+    defer cwal.test_delay.commit_poll_ns = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var set: fx.Set = .{};
