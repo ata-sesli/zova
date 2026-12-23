@@ -411,6 +411,20 @@ pub const OpenOptions = struct {
     busy_timeout_ms: u32 = 0,
 };
 
+/// Options for `Database.relocateStores`.
+pub const RelocateOptions = struct {
+    /// As `OpenOptions.busy_timeout_ms`.
+    busy_timeout_ms: u32 = 0,
+};
+
+/// Result of `Database.relocateStores`.
+pub const RelocateResult = struct {
+    /// Bit `i`: nothing shows that the file of `moves[i]` is the newest copy
+    /// of the store. Its size or modification time is not what the last
+    /// close of the set recorded, or the set was not closed cleanly.
+    unproven: u32 = 0,
+};
+
 pub const ExtensionOpenMode = enum {
     enforce,
     inspect,
