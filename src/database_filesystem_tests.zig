@@ -5,35 +5,10 @@ const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const filesystem = @import("database/filesystem.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const chmod = @import("zova_test_support.zig").testingChmod;
 
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
-
-/// Allow or deny this process to write `path`: the file's bytes, or new
-/// files in the directory.
-fn chmod(path: []const u8, mode: u16) !void {
-    if (comptime builtin.os.tag == .windows) return denyWrites(path, mode & 0o200 == 0);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{path}, 0);
-    if (std.c.chmod(path_z.ptr, mode) != 0) return error.Unexpected;
-}
-
-/// Windows has no mode bits: deny everyone, administrators too, the right to
-/// write data (a directory: to add a file) and to append, on `path` alone.
-fn denyWrites(path: []const u8, deny: bool) !void {
-    const everyone = "*S-1-1-0";
-    const argv: []const []const u8 = if (deny)
-        &.{ "icacls", path, "/deny", everyone ++ ":(WD,AD)" }
-    else
-        &.{ "icacls", path, "/remove:d", everyone };
-    const result = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-    if (!std.meta.eql(result.term, .{ .exited = 0 })) {
-        std.debug.print("icacls {s}: {any}: {s}{s}\n", .{ path, result.term, result.stdout, result.stderr });
-        return error.Unexpected;
-    }
-}
 
 fn rowCount(db: *Database) !i64 {
     var stmt = try db.sqlite_db.prepare("select count(*) from t");

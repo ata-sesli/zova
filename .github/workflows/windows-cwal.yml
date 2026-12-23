@@ -1,7 +1,7 @@
 name: Windows CWAL
 
 # The suites that use CWAL, on both Windows Server versions and on drafts too
-# (#304). The Windows job of ci.yml runs them as well, with everything else.
+# (#304), with the process-kill suites that run on Windows (#305). The Windows job of ci.yml runs them as well, with everything else.
 on:
   pull_request:
     paths:
@@ -22,7 +22,7 @@ jobs:
   test:
     name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.suite.minutes || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -34,10 +34,13 @@ jobs:
           - { name: core, steps: test-core test-c-api test-migration test-online-index }
           - { name: replication, steps: test-replication }
           - { name: tools, steps: c-abi-test check-storage-compat e2e test-cli }
+          # One test of these sweeps every crash point in turn.
+          - { name: membership crash, steps: test-cwal-membership, minutes: 60, test_timeout: 30m }
+          - { name: online index crash, steps: test-online-index-crash, minutes: 60, test_timeout: 30m }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
-      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout 5m
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout ${{ matrix.suite.test_timeout || '5m' }}

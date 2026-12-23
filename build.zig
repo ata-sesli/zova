@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         if (sqlite_invariants) &.{"-DSQLITE_DEBUG"} else &.{},
     }) catch @panic("out of memory");
     // CI runs these suites in a job of their own (.github/workflows/ci.yml).
-    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true, but false on Windows, where they do not run yet: #305)") orelse (target.result.os.tag != .windows);
+    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true, but false on Windows, where test-replication-crash does not run yet: #305)") orelse (target.result.os.tag != .windows);
     const package_version = packageVersion(b);
     // Gate S S1 (#370): every power-loss sweep of the hooked suites runs
     // once per seed round; this build runs the rounds of one shard.
@@ -1064,7 +1064,7 @@ pub fn build(b: *std.Build) void {
             }
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
-        // compiled in, so a forked handle can be killed at a membership step
+        // compiled in, so a child process can be killed at a membership step
         // (CWAL_KILL) or run a mutation (CWAL_MUTATE).
         const hooked_options = b.addOptions();
         hooked_options.addOption(bool, "test_hooks", true);
@@ -1153,7 +1153,7 @@ pub fn build(b: *std.Build) void {
         replication_test_step.dependOn(replicated_prepare_step);
 
         // Online index process kills (#417): the same hooked sources, so a
-        // forked build is killed at a named point (CWAL_KILL=oi-<name>).
+        // child process is killed at a named point (CWAL_KILL=oi-<name>).
         const oi_crash_module = b.createModule(.{
             .root_source_file = b.path("src/test_online_index_crash_root.zig"),
             .target = target,
