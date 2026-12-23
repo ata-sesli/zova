@@ -120,8 +120,8 @@ jobs:
   # (#305). Three jobs per system: the replication suite alone
   # takes about 90 minutes of a Debug step on an ARM64 runner, against a
   # 60-minute limit, so each job runs a third of it (build.zig's
-  # `replication_crash_pinned`). The second job also runs the other two
-  # suites, at the same time as its third.
+  # `replication_crash_pinned`; the third job runs parts 3 and 4). The second
+  # job also runs the other two suites, at the same time as its third.
   zig-crash:
     name: Zig crash suites ${{ matrix.part }} (${{ matrix.os }})
     needs: changes
@@ -138,9 +138,9 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: zig build ${{ matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || format('test-replication-crash-{0}', matrix.part) }} --summary all
+      - run: zig build ${{ matrix.part == 1 && 'test-replication-crash-1' || matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      - run: zig build ${{ matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || format('test-replication-crash-{0}', matrix.part) }} -Doptimize=ReleaseSafe --summary all
+      - run: zig build ${{ matrix.part == 1 && 'test-replication-crash-1' || matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} -Doptimize=ReleaseSafe --summary all
         if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
 
