@@ -1,5 +1,6 @@
 //! `test_child.spawn` for a body that uses CWAL.
 const std = @import("std");
+const builtin = @import("builtin");
 const cwal = @import("cwal.zig");
 const test_child = @import("../test_child.zig");
 
@@ -27,3 +28,26 @@ pub fn spawn(comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body)), op
     try env.appendSlice(gpa, options.env);
     return test_child.spawn(run, .{args}, .{ .env = env.items, .stderr = options.stderr });
 }
+
+/// How a child whose hooks may kill it ended.
+pub const Outcome = enum { finished, failed, killed };
+
+pub fn outcome(child: *test_child.Child) !Outcome {
+    return switch (try child.wait()) {
+        .exited => |code| if (code == 0) .finished else .failed,
+        .killed => .killed,
+    };
+}
+
+/// Add `env` to this process's environment and read the hook settings again
+/// (`cwal.reloadHooks`), for a child that sets them partway.
+pub fn setHooks(env: []const [2][:0]const u8) void {
+    for (env) |kv| {
+        const failed = if (builtin.os.tag == .windows) _putenv_s(kv[0], kv[1]) else setenv(kv[0], kv[1], 1);
+        if (failed != 0) @panic("setenv");
+    }
+    cwal.reloadHooks();
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;

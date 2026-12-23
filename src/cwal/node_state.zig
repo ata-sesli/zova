@@ -359,6 +359,13 @@ pub fn read(main_path: []const u8) Error!?State {
         if (n == 0) break;
         len += @intCast(n);
     }
+    if (cwal.hooks) {
+        // Under the power-loss model: this process's unsynced writes too.
+        const seen: usize = @intCast(@min(cwal.raw_file.seenSize(p, len), bytes.len));
+        @memset(bytes[len..seen], 0);
+        len = seen;
+        cwal.raw_file.view(p, 0, bytes[0..len]);
+    }
     return try decode(bytes[0..len]);
 }
 

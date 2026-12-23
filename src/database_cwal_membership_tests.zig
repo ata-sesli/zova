@@ -1,31 +1,28 @@
 //! Live membership on a CWAL set (#295, notes/cwal-live-membership.md):
 //! bind, unbind and split while other handles keep the set open, their
 //! failed preconditions, the three defects of section 3, crashes at each
-//! membership step (forked handles killed through CWAL_KILL and
-//! CWAL_CRASH_AT), and the mutations that must be caught. Built with CWAL's
+//! membership step (handles of child processes killed through CWAL_KILL
+//! and CWAL_CRASH_AT), and the mutations that must be caught. Built with CWAL's
 //! test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
+const cwal_child = @import("cwal/child.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
+const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const chmod = @import("zova_test_support.zig").testingChmod;
 
+const os = cwal.os;
 const Database = zova.Database;
 const gpa = std.testing.allocator;
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepNs(ms * std.time.ns_per_ms);
 }
-
-fn chmod(path: []const u8, mode: std.c.mode_t) !void {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{path}, 0);
-    if (std.c.chmod(path_z.ptr, mode) != 0) return error.Unexpected;
-}
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 const Dir = struct {
     tmp: std.testing.TmpDir,
@@ -352,53 +349,10 @@ test "a split moves main's graph into a new store while a reader keeps the set o
 }
 
 // ---------------------------------------------------------------------------
-// Forked handles: crashes at each membership step, partial and whole
+// Child processes: crashes at each membership step, partial and whole
 // ---------------------------------------------------------------------------
 
-const Outcome = enum { finished, failed, killed };
-
-/// A forked handle. It waits for `start`, so the parent can open its own
-/// handles after the fork (SQLite connections must not cross a fork), then
-/// sets its environment, reloads CWAL's hooks and runs `op`.
-const Child = struct {
-    pid: std.c.pid_t,
-    ready: c_int,
-
-    fn spawn(env: []const [2][:0]const u8, case: *const Case, comptime op: fn (*const Case) anyerror!void) !Child {
-        var fds: [2]c_int = undefined;
-        if (std.c.pipe(&fds) != 0) return error.Unexpected;
-        const pid = std.c.fork();
-        if (pid < 0) return error.Unexpected;
-        if (pid == 0) {
-            _ = std.c.close(fds[1]);
-            var byte: [1]u8 = undefined;
-            _ = std.c.read(fds[0], &byte, 1);
-            for (env) |kv| _ = setenv(kv[0], kv[1], 1);
-            cwal.reloadHooks();
-            op(case) catch |err| {
-                std.debug.print("child: {s}\n", .{@errorName(err)});
-                std.c._exit(1);
-            };
-            std.c._exit(0);
-        }
-        _ = std.c.close(fds[0]);
-        return .{ .pid = pid, .ready = fds[1] };
-    }
-
-    fn start(ch: *Child) void {
-        _ = std.c.write(ch.ready, "g", 1);
-        _ = std.c.close(ch.ready);
-        ch.ready = -1;
-    }
-
-    fn wait(ch: *Child) Outcome {
-        if (ch.ready >= 0) ch.start();
-        var status: c_int = 0;
-        _ = std.c.waitpid(ch.pid, &status, 0);
-        if (status & 0x7f != 0) return .killed;
-        return if ((status >> 8) & 0xff == 0) .finished else .failed;
-    }
-};
+const Outcome = cwal_child.Outcome;
 
 const Op = enum { bind, unbind, split };
 
@@ -462,12 +416,17 @@ const Case = struct {
         if (case.op == .bind) case.set_id_before = try boundSetId(case.extra);
     }
 
-    fn run(case: *const Case) anyerror!void {
-        var db = try Database.open(case.main);
+    /// Start a child process that runs the operation with `env` set.
+    fn spawn(case: *const Case, env: []const [2][]const u8) !test_child.Child {
+        return cwal_child.spawn(run, .{ case.op, case.main, case.extra }, .{ .env = env });
+    }
+
+    fn run(op: Op, main: [:0]const u8, extra: [:0]const u8) !void {
+        var db = try Database.open(main);
         defer db.deinit();
-        switch (case.op) {
-            .bind => try db.bindNamedStore(.vector, "extra", case.extra),
-            .split => _ = try db.splitNamedStore(.graph, "default", case.extra),
+        switch (op) {
+            .bind => try db.bindNamedStore(.vector, "extra", extra),
+            .split => _ = try db.splitNamedStore(.graph, "default", extra),
             .unbind => try db.unbindNamedStore(.vector, "extra"),
         }
     }
@@ -615,31 +574,34 @@ const unbind_points = [_]struct { []const u8, Expect }{
     .{ "unbind-checkpointed", .new },
 };
 
+/// Run the case's operation in a child process, to its end.
+fn runCase(case: *const Case, env: []const [2][]const u8) !Outcome {
+    var child = try case.spawn(env);
+    return cwal_child.outcome(&child);
+}
+
 /// Kill the handle running `op` at `point`. `partial`: another writer has
 /// the set open throughout, keeps writing after the death (#314's death
 /// check and fence recovery) and must see the same membership state.
-fn crashAt(op: Op, point: []const u8, expect: Expect, partial: bool, env_extra: []const [2][:0]const u8, stale: bool) !?[]const u8 {
+fn crashAt(op: Op, point: []const u8, expect: Expect, partial: bool, env_extra: []const [2][]const u8, stale: bool) !?[]const u8 {
     var d = Dir.init();
     defer d.deinit();
     var case = try Case.init(&d, op);
     try case.setup(stale);
-    var kill_buf: [64]u8 = undefined;
-    var env: [8][2][:0]const u8 = undefined;
-    env[0] = .{ "CWAL_KILL", try std.fmt.bufPrintSentinel(&kill_buf, "{s}", .{point}, 0) };
+    var env: [8][2][]const u8 = undefined;
+    env[0] = .{ "CWAL_KILL", point };
     for (env_extra, 1..) |kv, i| env[i] = kv;
-    var child = try Child.spawn(env[0 .. env_extra.len + 1], &case, Case.run);
     var outcome: Outcome = undefined;
     if (partial) {
         var w = try Database.openWithOptions(case.main, .{ .busy_timeout_ms = 10_000 });
         defer w.deinit();
-        child.start();
-        outcome = child.wait();
+        outcome = try runCase(&case, env[0 .. env_extra.len + 1]);
         w.putVector("v", "w", .{ .f32 = &.{ 1, 1 } }) catch |err| return fail("survivor write: {s}", .{@errorName(err)});
         const changed = try case.changed(&w);
         if (expect == .old and changed) return fail("survivor sees the new set", .{});
         if (expect == .new and !changed) return fail("survivor sees the old set", .{});
         expectHealthy(&w) catch |err| return fail("survivor unhealthy: {s}", .{@errorName(err)});
-    } else outcome = child.wait();
+    } else outcome = try runCase(&case, env[0 .. env_extra.len + 1]);
     if (outcome != .killed) return fail("{s} not reached ({s})", .{ point, @tagName(outcome) });
     return verify(&case, expect);
 }
@@ -671,7 +633,7 @@ test "section 3.2: a store that was in another set before binds, and a crash aft
 
 test "mutation no-prepare-truncate: a stale store marker is caught after a crash" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const env = [_][2][:0]const u8{.{ "CWAL_MUTATE", "no-prepare-truncate" }};
+    const env = [_][2][]const u8{.{ "CWAL_MUTATE", "no-prepare-truncate" }};
     var caught: usize = 0;
     for ([_][]const u8{ "bind-attached", "bind-window" }) |point| {
         if (try crashAt(.bind, point, .old, false, &env, true)) |text| {
@@ -686,7 +648,7 @@ test "mutation no-prepare-truncate: a stale store marker is caught after a crash
 /// or without power loss, until it finishes. Returns the violations. With
 /// power loss and no mutation, once per power-loss round
 /// (`cwal.PowerLossRounds`).
-fn sweep(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, stride: u64, max_runs: usize) !usize {
+fn sweep(op: Op, env_extra: []const [2][]const u8, powerloss_seed: ?u64, stride: u64, max_runs: usize) !usize {
     var mutation: []const u8 = cwal.fault.mutate;
     for (env_extra) |kv| {
         if (std.mem.eql(u8, kv[0], "CWAL_MUTATE") and kv[1].len != 0) mutation = kv[1];
@@ -697,7 +659,7 @@ fn sweep(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, strid
     return violations;
 }
 
-fn sweepFrom(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, first: u64, stride: u64, max_runs: usize) !usize {
+fn sweepFrom(op: Op, env_extra: []const [2][]const u8, powerloss_seed: ?u64, first: u64, stride: u64, max_runs: usize) !usize {
     var violations: usize = 0;
     var at: u64 = first;
     var runs: usize = 0;
@@ -714,7 +676,7 @@ fn sweepFrom(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, f
             try case.setup(false);
             var at_buf: [24]u8 = undefined;
             var seed_buf: [24]u8 = undefined;
-            var env: [8][2][:0]const u8 = undefined;
+            var env: [8][2][]const u8 = undefined;
             var n: usize = 0;
             env[n] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) };
             n += 1;
@@ -727,8 +689,7 @@ fn sweepFrom(op: Op, env_extra: []const [2][:0]const u8, powerloss_seed: ?u64, f
                 env[n] = kv;
                 n += 1;
             }
-            var child = try Child.spawn(env[0..n], &case, Case.run);
-            const outcome = child.wait();
+            const outcome = try runCase(&case, env[0..n]);
             if (outcome == .failed) {
                 violations += 1;
                 std.debug.print("{s} crash at {d}: the operation failed\n", .{ @tagName(op), at });
@@ -773,7 +734,7 @@ test "mutation no-wal-listing: a crashed bind is caught" {
     try std.testing.expect(caught > 0);
 }
 
-/// A bind's caller (a forked process) killed inside its activation commit,
+/// A bind's caller (a child process) killed inside its activation commit,
 /// at main's WAL sync (probe commit-sync-first): main's frames are written
 /// but not published, so main lists the new store only by the pending key.
 /// Handle `b` keeps the set open throughout and never attached the store.
@@ -788,9 +749,7 @@ fn liveFenceAfterBindKill(mutation: [:0]const u8) !?anyerror {
     var b = try Database.open(case.main);
     defer b.deinit();
     try b.exec("create table z(x)");
-    var child = try Child.spawn(&.{ .{ "CWAL_CRASH_TAG", "commit-sync-first" }, .{ "CWAL_CRASH_AT", "1" } }, &case, Case.run);
-    child.start();
-    if (child.wait() != .killed) return error.TestUnexpectedResult;
+    if (try runCase(&case, &.{ .{ "CWAL_CRASH_TAG", "commit-sync-first" }, .{ "CWAL_CRASH_AT", "1" } }) != .killed) return error.TestUnexpectedResult;
     // The mutation applies to b, the handle that recovers the fence.
     setMutation(mutation);
     defer setMutation("");
@@ -827,8 +786,7 @@ test "a live handle recovers a bind killed inside its activation window; mutatio
 // ---------------------------------------------------------------------------
 
 fn setMutation(value: [:0]const u8) void {
-    _ = setenv("CWAL_MUTATE", value, 1);
-    cwal.reloadHooks();
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", value }});
 }
 
 /// Bind `path` into `other` as `extra`: true if refused with MemberOwned.
@@ -1003,8 +961,7 @@ fn openAfterClaim(op: Op, point: [:0]const u8) !?anyerror {
     defer d.deinit();
     var case = try Case.init(&d, op);
     try case.setup(false);
-    var child = try Child.spawn(&.{.{ "CWAL_KILL", point }}, &case, Case.run);
-    if (child.wait() != .killed) return error.TestUnexpectedResult;
+    if (try runCase(&case, &.{.{ "CWAL_KILL", point }}) != .killed) return error.TestUnexpectedResult;
     const other_main = try d.path("other.zova");
     try createSet(other_main, try d.path("other-store.zova"));
     var other = try Database.open(other_main);
@@ -1057,7 +1014,7 @@ test "mutations undo-release-early and own-release-early are caught" {
 // I2 at the window's close, and the generation-outside-window mutation
 // ---------------------------------------------------------------------------
 
-/// Pause the binder (a forked handle) right after its activation's
+/// Pause the binder (a child process) right after its activation's
 /// window closed: at `op-late` under the mutation, else after the second
 /// commit's close. A reader that looks then must see the row and the
 /// store together, or neither. Null, or what was violated.
@@ -1070,25 +1027,21 @@ fn windowCloseView(mutate: bool) !?[]const u8 {
     const dir = try std.fmt.bufPrintSentinel(&dir_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path[0..]}, 0);
     const point: [:0]const u8 = if (mutate) "op-late" else "closed:2";
     const name = if (mutate) "op-late" else "closed";
-    var env = [_][2][:0]const u8{
+    var env = [_][2][]const u8{
         .{ "CWAL_PAUSE", point },
         .{ "CWAL_PAUSE_DIR", dir },
         .{ "CWAL_LABEL", "b" },
         .{ "CWAL_MUTATE", if (mutate) "generation-outside-window" else "" },
     };
-    var child = try Child.spawn(&env, &case, Case.run);
     var r = try Database.openWithOptions(case.main, .{ .read_only = true });
     defer r.deinit();
-    child.start();
+    var child = try case.spawn(&env);
+    defer child.kill();
     var path_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     const reached = try std.fmt.bufPrintSentinel(&path_buf, "{s}/b.{s}.reached", .{ dir, name }, 0);
     var waited: usize = 0;
-    while (std.c.access(reached.ptr, 0) != 0) : (waited += 1) {
-        if (waited > 15_000) {
-            _ = std.c.kill(child.pid, std.c.SIG.KILL);
-            _ = child.wait();
-            return error.Timeout;
-        }
+    while (!os.exists(reached)) : (waited += 1) {
+        if (waited > 15_000) return error.Timeout;
         sleepMs(1);
     }
     const rows = try rowCount(&r);
@@ -1099,9 +1052,8 @@ fn windowCloseView(mutate: bool) !?[]const u8 {
     var violation: ?[]const u8 = null;
     if ((rows == 2) != listed) violation = try std.fmt.bufPrint(&violation_buf, "I2: {d} rows, store {s}", .{ rows, if (listed) "routed" else "not routed" });
     const go = try std.fmt.bufPrintSentinel(&path_buf, "{s}/b.{s}.go", .{ dir, name }, 0);
-    const fd = std.c.open(go.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
-    if (fd >= 0) _ = std.c.close(fd);
-    if (child.wait() != .finished) return error.TestUnexpectedResult;
+    os.close(try os.open(go, .{ .access = .write, .create = true }));
+    if (try cwal_child.outcome(&child) != .finished) return error.TestUnexpectedResult;
     return violation;
 }
 
@@ -1205,8 +1157,7 @@ test "an unbind's checkpoint does not stall an optimistic writer whose read pred
 
 fn releaseAfter(go: [:0]const u8) void {
     sleepMs(300);
-    const fd = std.c.open(go.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c_uint, 0o644));
-    if (fd >= 0) _ = std.c.close(fd);
+    if (os.open(go, .{ .access = .write, .create = true })) |fd| os.close(fd) else |_| {}
 }
 
 test "a declared write waits for an unbind's removal commit, then routes by the new membership" {
@@ -1217,21 +1168,21 @@ test "a declared write waits for an unbind's removal commit, then routes by the 
     try case.setup(false);
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try std.fmt.bufPrintSentinel(&dir_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path[0..]}, 0);
-    var env = [_][2][:0]const u8{
+    var env = [_][2][]const u8{
         .{ "CWAL_PAUSE", "unbind-window" },
         .{ "CWAL_PAUSE_DIR", dir },
         .{ "CWAL_LABEL", "u" },
     };
-    var child = try Child.spawn(&env, &case, Case.run);
     var w = try Database.openWithOptions(case.main, .{ .busy_timeout_ms = 10_000 });
     defer w.deinit();
     const ws = try vectorsOf(&w, "extra");
     const wt = try vectorsOf(&w, "t");
-    child.start();
+    var child = try case.spawn(&env);
+    defer child.kill();
     var path_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     const reached = try std.fmt.bufPrintSentinel(&path_buf, "{s}/u.unbind-window.reached", .{dir}, 0);
     var waited: usize = 0;
-    while (std.c.access(reached.ptr, 0) != 0) : (waited += 1) {
+    while (!os.exists(reached)) : (waited += 1) {
         if (waited > 15_000) return error.Timeout;
         sleepMs(1);
     }
@@ -1243,7 +1194,7 @@ test "a declared write waits for an unbind's removal commit, then routes by the 
     const elapsed_ms = @divTrunc(@as(i128, cwal.monotonicNs()) - started, std.time.ns_per_ms);
     thread.join();
     try std.testing.expect(elapsed_ms >= 250);
-    try std.testing.expectEqual(Outcome.finished, child.wait());
+    try std.testing.expectEqual(Outcome.finished, try cwal_child.outcome(&child));
     try std.testing.expectError(error.BoundStoreNotFound, ws.putVector("c", "late", .{ .f32 = &.{ 5, 5 } }));
     try std.testing.expectEqual(@as(usize, 2), try storeCount(&w));
     try expectHealthy(&w);
@@ -1353,6 +1304,9 @@ test "#356: a bind after a partial checkpoint of main left its database file tor
 
 test "#356: a bind and an open while main's database file still lists an unbound store whose file is gone" {
     if (!cwal_set.available) return error.SkipZigTest;
+    // r has the store's file open, and Windows deletes no such file. The
+    // next test gets there without r.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var d = Dir.init();
     defer d.deinit();
     const main = try d.path("main.zova");
@@ -1374,7 +1328,7 @@ test "#356: a bind and an open while main's database file still lists an unbound
     try r.exec("begin");
     try std.testing.expectEqual(@as(i64, 2), try rowCount(&r));
     try a.unbindNamedStore(.vector, "extra");
-    try std.testing.expect(std.c.unlink(extra.ptr) == 0);
+    try os.unlink(extra);
 
     try a.bindNamedStore(.vector, "other", other);
     try std.testing.expectEqual(@as(usize, 2), try storeCount(&a));
@@ -1386,6 +1340,33 @@ test "#356: a bind and an open while main's database file still lists an unbound
     try expectHealthy(&a);
 }
 
+test "#356: an open and a bind after an unbind killed before its checkpoint, whose store's file is gone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    var case = try Case.init(&d, .unbind);
+    try case.setup(false);
+    const other = try d.path("other.zova");
+    try zova.createVectorStore(other);
+    if (try runCase(&case, &.{.{ "CWAL_KILL", "unbind-committed" }}) != .killed) return error.PointNotReached;
+    {
+        // Main's file alone still lists the three stores.
+        var file = try cwal_set.openImmutable(case.main);
+        defer file.deinit();
+        var stmt = try file.prepare("select count(*) from _zova_bound_stores");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectEqual(@as(i64, 3), stmt.columnInt64(0));
+    }
+    try os.unlink(case.extra);
+    var a = try Database.open(case.main);
+    defer a.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try storeCount(&a));
+    try a.bindNamedStore(.vector, "other", other);
+    try std.testing.expectEqual(@as(usize, 3), try storeCount(&a));
+    try expectHealthy(&a);
+}
+
 test "#356: an open still refuses a set whose bound store's file is missing" {
     if (!cwal_set.available) return error.SkipZigTest;
     var d = Dir.init();
@@ -1393,7 +1374,7 @@ test "#356: an open still refuses a set whose bound store's file is missing" {
     const main = try d.path("main.zova");
     const store = try d.path("store.zova");
     try createSet(main, store);
-    try std.testing.expect(std.c.unlink(store.ptr) == 0);
+    try os.unlink(store);
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main));
     try std.testing.expectError(error.NotZovaDatabase, Database.openWithOptions(main, .{ .read_only = true }));
 }
@@ -1455,9 +1436,7 @@ test "a prepare records each bound store's identity from its store id, and refus
 // ---------------------------------------------------------------------------
 
 fn setFault(tag: [:0]const u8, at: [:0]const u8) void {
-    _ = setenv("CWAL_FAIL_TAG", tag, 1);
-    _ = setenv("CWAL_FAIL_AT", at, 1);
-    cwal.reloadHooks();
+    cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", tag }, .{ "CWAL_FAIL_AT", at } });
 }
 
 fn clearHooks() void {
@@ -1475,12 +1454,6 @@ fn preparePublic(db: *Database, xid: zova.PreparedXid, value: i64) !void {
     var buf: [64]u8 = undefined;
     try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into t values ({d})", .{value}, 0));
     _ = try db.prepareTransaction(xid);
-}
-
-fn nowNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 fn inTransaction(db: *Database) bool {
@@ -1598,9 +1571,9 @@ test "public prepared transactions: the five Busy points, a read-hold no vote, a
 
     // 1: a write to the held member is Busy at once, whatever the timeout.
     try other.begin();
-    const started = nowNs();
+    const started = cwal.monotonicNs();
     try std.testing.expectError(error.Busy, other.exec("insert into t values (9)"));
-    try std.testing.expect(nowNs() - started < 2 * std.time.ns_per_s);
+    try std.testing.expect(cwal.monotonicNs() - started < 2 * std.time.ns_per_s);
     // 2: the transaction stays open and may use other members.
     try std.testing.expect(inTransaction(&other));
     var read = try other.getVector(gpa, "v", "a");
@@ -1728,27 +1701,33 @@ test "public prepared transactions: refused on read-only handles and plain WAL; 
 // header
 // ---------------------------------------------------------------------------
 
-/// Bytes `at..at+n` of `<main><suffix>`.
-fn readSide(main: [:0]const u8, comptime suffix: []const u8, comptime n: usize, at: i64) ![n]u8 {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ suffix, .{main}, 0);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-    if (fd < 0) return error.OpenFailed;
-    defer _ = std.c.close(fd);
-    var out: [n]u8 = undefined;
-    if (std.c.pread(fd, &out, n, at) != n) return error.ReadFailed;
-    return out;
-}
+/// Main's WAL header salts, on disk, and mxFrame of its wal-index header.
+const MainWal = struct {
+    salts: [8]u8,
+    mx_frame: u32,
 
-/// Main's WAL header salts, on disk.
-fn walSalts(main: [:0]const u8) ![8]u8 {
-    return readSide(main, "-wal", 8, 16);
-}
+    /// Read by a child process: on POSIX a process that closes a file loses
+    /// its locks on it, and this one may have the set open.
+    fn read(main: [:0]const u8) !MainWal {
+        var child = try cwal_child.spawn(send, .{main}, .{});
+        defer child.kill();
+        var bytes: [12]u8 = undefined;
+        try child.receive(&bytes);
+        try child.finish();
+        return .{ .salts = bytes[0..8].*, .mx_frame = std.mem.readInt(u32, bytes[8..12], .native) };
+    }
 
-/// mxFrame of main's wal-index header.
-fn indexMxFrame(main: [:0]const u8) !u32 {
-    return std.mem.readInt(u32, &try readSide(main, "-shm", 4, 16), .native);
-}
+    fn send(main: [:0]const u8) !void {
+        var bytes: [12]u8 = undefined;
+        inline for (.{ "-wal", "-shm" }, .{ bytes[0..8], bytes[8..12] }) |suffix, out| {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const fd = try os.open(try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ suffix, .{main}, 0), .{});
+            defer os.close(fd);
+            if (os.pread(fd, out, out.len, 16) != out.len) return error.ReadFailed;
+        }
+        try test_child.parent.send(&bytes);
+    }
+};
 
 /// A table in main, one row, and main's WAL checkpointed whole but not
 /// restarted: the next commit to main restarts it.
@@ -1760,28 +1739,28 @@ fn prepareRestart(db: *Database) !void {
     try std.testing.expect(main.slot == 0 and !main.busy and main.wal_frames > 0 and main.checkpointed_frames == main.wal_frames);
 }
 
-/// A forked handle (after `start`): opens the set, then with
+/// A child process: opens the set, then with
 /// CWAL_KILL=write-m0 commits one row to main alone. Main's WAL was
 /// checkpointed whole, so SQLite restarts it in the wal-index, and the
 /// handle dies at the write of the new WAL header: a single-member commit
 /// that a death check can neither finish nor discard (#598).
-fn restartAndDie(case: *const Case) anyerror!void {
-    var db = try Database.open(case.main);
+fn restartAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
     defer db.deinit();
-    _ = setenv("CWAL_KILL", "write-m0", 1);
-    cwal.reloadHooks();
+    cwal_child.setHooks(&.{.{ "CWAL_KILL", "write-m0" }});
     try db.exec("insert into t values (2, 'dead')");
 }
 
 /// Kill `restartAndDie`'s handle and check the state it leaves: main
 /// restarted in the wal-index, its old WAL header on disk.
 fn killInRestart(case: *const Case) !void {
-    const salts = try walSalts(case.main);
-    try std.testing.expect(try indexMxFrame(case.main) != 0);
-    var child = try Child.spawn(&.{}, case, restartAndDie);
-    if (child.wait() != .killed) return error.PointNotReached;
-    if (try indexMxFrame(case.main) != 0) return error.PointNotReached;
-    if (!std.mem.eql(u8, &salts, &try walSalts(case.main))) return error.PointNotReached;
+    const before: MainWal = try .read(case.main);
+    try std.testing.expect(before.mx_frame != 0);
+    var child = try cwal_child.spawn(restartAndDie, .{case.main}, .{});
+    if (try cwal_child.outcome(&child) != .killed) return error.PointNotReached;
+    const after: MainWal = try .read(case.main);
+    if (after.mx_frame != 0) return error.PointNotReached;
+    if (!std.mem.eql(u8, &before.salts, &after.salts)) return error.PointNotReached;
 }
 
 /// Rows 1 and, if `survivor`, 3; never the dead commit's row 2.
@@ -1808,9 +1787,9 @@ fn writeAfterDeadRestart() !struct { err: ?anyerror, ms: u64 } {
     defer w.deinit();
     try prepareRestart(&w);
     try killInRestart(&case);
-    const t0 = nowNs();
+    const t0 = cwal.monotonicNs();
     const result = w.exec("insert into t values (3, 'survivor')");
-    const ms = (nowNs() - t0) / std.time.ns_per_ms;
+    const ms = (cwal.monotonicNs() - t0) / std.time.ns_per_ms;
     if (result) |_| {} else |err| return .{ .err = err, .ms = ms };
     try expectRows(&w, true);
     try expectHealthy(&w);
@@ -1843,60 +1822,36 @@ test "#598 mutation no-statement-fence-recovery: the survivor's write returns Bu
     try std.testing.expectEqual(@as(?anyerror, error.Busy), outcome.err);
 }
 
-/// A forked survivor: it opens the set and prepares main's restart, says
+/// A surviving process: it opens the set and prepares main's restart, says
 /// so, waits for `go` (the peer's death), then writes main with its hooks
 /// reloaded from `env`: the write's fence recovery and retry run under
 /// CWAL_CRASH_AT, with or without power loss.
 const Survivor = struct {
-    pid: std.c.pid_t,
-    ready: c_int,
-    go: c_int,
+    child: test_child.Child,
 
     fn spawn(main: [:0]const u8, env: []const [2][:0]const u8) !Survivor {
-        var up: [2]c_int = undefined;
-        var down: [2]c_int = undefined;
-        if (std.c.pipe(&up) != 0 or std.c.pipe(&down) != 0) return error.Unexpected;
-        const pid = std.c.fork();
-        if (pid < 0) return error.Unexpected;
-        if (pid == 0) {
-            _ = std.c.close(up[0]);
-            _ = std.c.close(down[1]);
-            run(main, env, up[1], down[0]) catch |err| {
-                std.debug.print("survivor: {s}\n", .{@errorName(err)});
-                std.c._exit(1);
-            };
-            std.c._exit(0);
-        }
-        _ = std.c.close(up[1]);
-        _ = std.c.close(down[0]);
-        return .{ .pid = pid, .ready = up[0], .go = down[1] };
+        return .{ .child = try cwal_child.spawn(run, .{ main, env }, .{}) };
     }
 
-    fn run(main: [:0]const u8, env: []const [2][:0]const u8, ready: c_int, go: c_int) !void {
+    fn run(main: [:0]const u8, env: []const [2][:0]const u8) !void {
         var w = try Database.openWithOptions(main, .{ .busy_timeout_ms = 10_000 });
         defer w.deinit();
         try prepareRestart(&w);
-        _ = std.c.write(ready, "r", 1);
+        try test_child.parent.send("r");
         var byte: [1]u8 = undefined;
-        if (std.c.read(go, &byte, 1) != 1) return error.NoGo;
-        for (env) |kv| _ = setenv(kv[0], kv[1], 1);
-        cwal.reloadHooks();
+        try test_child.parent.receive(&byte);
+        cwal_child.setHooks(env);
         try w.exec("insert into t values (3, 'survivor')");
     }
 
     fn awaitReady(s: *Survivor) !void {
         var byte: [1]u8 = undefined;
-        if (std.c.read(s.ready, &byte, 1) != 1) return error.SurvivorFailed;
+        try s.child.receive(&byte);
     }
 
-    fn wait(s: *Survivor) Outcome {
-        _ = std.c.write(s.go, "g", 1);
-        _ = std.c.close(s.go);
-        _ = std.c.close(s.ready);
-        var status: c_int = 0;
-        _ = std.c.waitpid(s.pid, &status, 0);
-        if (status & 0x7f != 0) return .killed;
-        return if ((status >> 8) & 0xff == 0) .finished else .failed;
+    fn wait(s: *Survivor) !Outcome {
+        try s.child.send("g");
+        return cwal_child.outcome(&s.child);
     }
 };
 
@@ -1930,9 +1885,10 @@ fn sweepDeadRestart(powerloss_seed: ?u64, stride: u64) !usize {
                 n += 2;
             }
             var survivor = try Survivor.spawn(case.main, env[0..n]);
+            defer survivor.child.kill();
             try survivor.awaitReady();
             try killInRestart(&case);
-            const outcome = survivor.wait();
+            const outcome = try survivor.wait();
             const label = if (powerloss_seed != null) " (power loss)" else "";
             if (outcome == .failed) {
                 violations += 1;
