@@ -161,11 +161,16 @@ fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize, pause_ms: u
     }
     var k: usize = 0;
     var failures: usize = 0;
+    // A set that starts with bound stores has no collection in main.
+    var had_stores = false;
     while (k < count) {
         boundNames(&db, &names) catch |err| {
             if (!retriable(err)) return err;
             continue;
         };
+        // Two churners can unbind the last two stores at the same time: wait
+        // until one is bound again.
+        if (names.items.len != 0) had_stores = true else if (had_stores) continue;
         var key_buf: [64]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buf, "{s}-{d}", .{ tag, k });
         const store: []const u8 = if (names.items.len == 0) "" else names.items[random.uintLessThan(usize, names.items.len)];
