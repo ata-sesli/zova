@@ -138,7 +138,14 @@ def run(args, env=None, timeout=60, input=None):
         e.pop(k, None)
     if env:
         e.update({k: str(v) for k, v in env.items()})
-    return subprocess.run([BIN] + [str(a) for a in args], env=e, capture_output=True, text=True, timeout=timeout, input=input)
+    try:
+        return subprocess.run([BIN] + [str(a) for a in args], env=e, capture_output=True, text=True, timeout=timeout, input=input)
+    except subprocess.TimeoutExpired as err:
+        # How far it came tells a slow process from a stuck one.
+        text = lambda b: b.decode(errors="replace") if isinstance(b, bytes) else b or ""
+        lines = text(err.stdout).splitlines()
+        print(f"TIMEOUT {timeout}s {' '.join(map(str, args))}: {len(lines)} lines, last {lines[-3:]}, stderr {text(err.stderr)[-1500:]!r}", flush=True)
+        raise
 
 
 def acks(stdout):
@@ -1571,11 +1578,19 @@ def enforce_live(work):
                 time.sleep(0.002)
         t = threading.Thread(target=loop)
         t.start()
-        w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200])
-        stop.set()
-        t.join()
+        t0 = time.time()
+        try:
+            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200])
+        except subprocess.TimeoutExpired:
+            print(f"live plain {case}: plain={dict(outs)}", flush=True)
+            raise
+        finally:
+            # A thread left running would keep this process alive.
+            stop.set()
+            t.join()
+        took = time.time() - t0
         outcome, detail = enforce_reopen(d, acked + nacks(w.stdout)) if w.returncode == 0 else ("refused", w.stdout[-80:])
-        out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.returncode} plain={dict(outs)}", outcome, detail))
+        out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.returncode} {took:.1f} s plain={dict(outs)}", outcome, detail))
         rmset(d, ignore_errors=True)
     return out
 

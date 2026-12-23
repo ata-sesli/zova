@@ -26,6 +26,7 @@
     "zova_database_bind_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_split_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_unbind_store": "a named browser database is one file, and bound stores are separate files attached by path",
+    "zova_database_relocate_stores": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_bound_store_info": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_bound_store_info_free": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_list_stores": "a named browser database is one file, and bound stores are separate files attached by path",

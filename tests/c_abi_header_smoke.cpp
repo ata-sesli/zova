@@ -242,6 +242,13 @@ static_assert(sizeof(zova_database_split_store_request) == 40 && offsetof(zova_d
 static_assert(sizeof(zova_database_unbind_store_request) == 24 && offsetof(zova_database_unbind_store_request, member) == 8 &&
                   offsetof(zova_database_unbind_store_request, name) == 16,
               "unbind store request layout is stable");
+static_assert(sizeof(zova_store_move) == 24 && offsetof(zova_store_move, name) == 8 && offsetof(zova_store_move, path) == 16,
+              "store move layout is stable");
+static_assert(sizeof(zova_database_relocate_stores_request) == 48 && offsetof(zova_database_relocate_stores_request, moves_len) == 16 &&
+                  offsetof(zova_database_relocate_stores_request, busy_timeout_ms) == 24 &&
+                  offsetof(zova_database_relocate_stores_request, out_unproven) == 32 &&
+                  offsetof(zova_database_relocate_stores_request, out_error_message) == 40,
+              "relocate stores request layout is stable");
 static_assert(sizeof(zova_bound_store_info) == 56 && offsetof(zova_bound_store_info, bound_set_id_len) == 40 &&
                   offsetof(zova_bound_store_info, epoch) == 48,
               "bound store info layout is stable");
@@ -385,6 +392,7 @@ int main() {
         zova_database_bind_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_split_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_unbind_store(nullptr) != ZOVA_INVALID_ARGUMENT ||
+        zova_database_relocate_stores(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_bound_store_info(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_extension_upgrade(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_extension_rebuild(nullptr) != ZOVA_INVALID_ARGUMENT) return 1;

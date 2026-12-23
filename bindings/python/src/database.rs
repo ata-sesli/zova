@@ -2418,6 +2418,36 @@ pub(crate) fn create_store(role: &str, path: &str) -> PyResult<()> {
     zova_rust::create_store(parse_store_role(role)?, path).map_err(zova_error)
 }
 
+/// Save the new paths of bound stores whose files were moved or renamed, so
+/// that the CWAL set whose main file is `path` opens again. `moves` has a
+/// `(role, name, path)` tuple for every store that is missing, and no other
+/// handle may have the set open (`ZOVA_BUSY` after `busy_timeout_ms`). No file
+/// is moved, copied or deleted; a store's `-wal` file, if it has one, must be
+/// beside its new file. A second call with the same moves changes nothing.
+///
+/// Returns the indexes of the moves whose file nothing shows to be the newest
+/// copy of its store. An older copy that only commits of that store alone
+/// followed is not refused, and those commits are then missing.
+#[pyfunction]
+#[pyo3(signature = (path, moves, *, busy_timeout_ms = 0))]
+pub(crate) fn relocate_stores(
+    path: &str,
+    moves: Vec<(String, String, String)>,
+    busy_timeout_ms: u32,
+) -> PyResult<Vec<usize>> {
+    let moves = moves
+        .iter()
+        .map(|(role, name, path)| {
+            Ok(zova_rust::StoreMove {
+                role: parse_store_role(role)?,
+                name,
+                path: path.as_ref(),
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    zova_rust::relocate_stores(path, &moves, busy_timeout_ms).map_err(zova_error)
+}
+
 pub(crate) fn parse_store_role(role: &str) -> PyResult<zova_rust::StoreRole> {
     match role {
         "object" | "objects" => Ok(zova_rust::StoreRole::Object),

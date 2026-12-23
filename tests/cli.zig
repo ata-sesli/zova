@@ -1486,6 +1486,150 @@ test "cli bind rejects non-empty main storage and split usage errors are bounded
     }
 }
 
+test "cli errors keep the detail on one line of text and escape it as JSON" {
+    // Windows file names hold none of these characters.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // macOS refuses a file name that is not UTF-8.
+    const bad_utf8 = if (builtin.os.tag == .linux) "\xff" else "";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const name = "a\"b\\c\nd\x08" ++ bad_utf8 ++ ".zova";
+    const store = try testingDbPath(&buffers[1], tmp.sub_path[0..], name);
+    {
+        try zova.createObjectStore(store);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(store);
+    }
+    try tmp.dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), name);
+
+    var text = try runCli(&.{ "zova", "check", main_path });
+    defer text.deinit();
+    try expectContains(text.stderr, "a\"b\\c\\x0ad\\x08" ++ bad_utf8 ++ ".zova; if the file was moved");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text.stderr, "\n"));
+
+    var result = try runCli(&.{ "zova", "check", "--json", main_path });
+    defer result.deinit();
+    try std.testing.expectEqual(text.code, result.code);
+    var json = try parseJson(result.stderr);
+    defer json.deinit();
+    try expectJsonString(json.value.object, "error", "NotZovaDatabase");
+    try expectContains(json.value.object.get("message").?.string, "a\"b\\c\nd\x08" ++ (if (bad_utf8.len > 0) "\u{fffd}" else "") ++ ".zova; if the file was moved");
+}
+
+test "cli relocate-stores opens a set again whose store files were moved" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+    const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+    // The name of a file may contain "=".
+    const new_objects = try testingDbPath(&buffers[3], tmp.sub_path[0..], "new=objects.zova");
+    const new_images = try testingDbPath(&buffers[4], tmp.sub_path[0..], "new-images.zova");
+    {
+        try zova.createObjectStore(objects);
+        try zova.createVectorStore(images);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(objects);
+        try db.bindNamedStore(.vector, "images", images);
+    }
+    try tmp.dir.rename("objects.zova", tmp.dir, "new=objects.zova", io);
+    // A copy has another modification time than the last close recorded.
+    try tmp.dir.copyFile("images.zova", tmp.dir, "new-images.zova", io, .{});
+    try tmp.dir.deleteFile(io, "images.zova");
+    {
+        const file = try tmp.dir.openFile(io, "new-images.zova", .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
+    }
+
+    const a = std.testing.allocator;
+    const move_objects = try std.fmt.allocPrint(a, "object-store:default={s}", .{new_objects});
+    defer a.free(move_objects);
+    const move_images = try std.fmt.allocPrint(a, "vector-store:images={s}", .{new_images});
+    defer a.free(move_images);
+
+    const usage_cases = [_][]const []const u8{
+        &.{ "zova", "relocate-stores" },
+        &.{ "zova", "relocate-stores", main_path },
+        &.{ "zova", "relocate-stores", "--wat", main_path, move_objects },
+        &.{ "zova", "relocate-stores", main_path, new_objects },
+        &.{ "zova", "relocate-stores", main_path, "object-store:default=" },
+        &.{ "zova", "relocate-stores", main_path, "object-store=x.zova" },
+        &.{ "zova", "relocate-stores", main_path, "file-store:default=x.zova" },
+        &.{ "zova", "relocate-stores", main_path, "object-store:Bad-Name=x.zova" },
+    };
+    for (usage_cases) |case| {
+        var result = try runCli(case);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u8, 2), result.code);
+    }
+
+    // The error names the missing store and the path main has recorded.
+    var check = try runCli(&.{ "zova", "check", main_path });
+    defer check.deinit();
+    try std.testing.expectEqual(@as(u8, 3), check.code);
+    try expectContains(check.stderr, "check open failed: NotZovaDatabase: the ");
+    try expectContains(check.stderr, "is not at its recorded path ");
+    try expectContains(check.stderr, "`zova relocate-stores`\n");
+    // An error that recorded no detail prints its name alone, not the detail
+    // that a call on this thread left unread before.
+    try std.testing.expectError(error.NotZovaDatabase, zova.Database.open(main_path));
+    var no_file = try runCli(&.{ "zova", "check", "missing.zova" });
+    defer no_file.deinit();
+    try std.testing.expectEqualStrings("check open failed: NotZovaDatabase\n", no_file.stderr);
+    var no_file_json = try runCli(&.{ "zova", "check", "--json", "missing.zova" });
+    defer no_file_json.deinit();
+    try expectContains(no_file_json.stderr, "\"NotZovaDatabase\"");
+    try std.testing.expect(std.mem.indexOf(u8, no_file_json.stderr, "message") == null);
+    // Reading a detail clears it, also for another error.
+    try std.testing.expectError(error.NotZovaDatabase, zova.Database.open(main_path));
+    try std.testing.expect(zova.takeErrorDetail(error.Busy) == null);
+    try std.testing.expect(zova.takeErrorDetail(error.NotZovaDatabase) == null);
+
+    // One of the two missing stores is not enough.
+    var refused = try runCli(&.{ "zova", "relocate-stores", main_path, move_objects });
+    defer refused.deinit();
+    try std.testing.expectEqual(@as(u8, 3), refused.code);
+    try expectContains(refused.stderr, "relocate-stores: failed: NotZovaDatabase");
+
+    var moved = try runCli(&.{ "zova", "relocate-stores", main_path, move_objects, "--json", move_images });
+    defer moved.deinit();
+    try std.testing.expectEqual(@as(u8, 0), moved.code);
+    var json = try parseJson(moved.stdout);
+    defer json.deinit();
+    try expectJsonString(json.value.object, "command", "relocate-stores");
+    try expectJsonString(json.value.object, "main_path", main_path);
+    const stores = json.value.object.get("stores").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), stores.len);
+    try expectJsonString(stores[0].object, "kind", "object");
+    try expectJsonString(stores[0].object, "name", "default");
+    try expectJsonString(stores[0].object, "path", new_objects);
+    try expectJsonBool(stores[0].object, "proven", true);
+    try std.testing.expect(stores[0].object.get("warning") == null);
+    try expectJsonString(stores[1].object, "kind", "vector");
+    try expectJsonString(stores[1].object, "name", "images");
+    try expectJsonBool(stores[1].object, "proven", false);
+    try std.testing.expect(stores[1].object.get("warning") != null);
+
+    var info = try runCli(&.{ "zova", "info", main_path });
+    defer info.deinit();
+    try std.testing.expectEqual(@as(u8, 0), info.code);
+    try expectContains(info.stdout, new_objects);
+    try expectContains(info.stdout, new_images);
+
+    var again = try runCli(&.{ "zova", "relocate-stores", main_path, move_objects, move_images });
+    defer again.deinit();
+    try std.testing.expectEqual(@as(u8, 0), again.code);
+    try expectContains(again.stdout, "relocate-stores: ok");
+    try expectContains(again.stdout, "store: kind=object name=default path=");
+}
+
 test "cli graph-store commands create bind inspect repair and unbind" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

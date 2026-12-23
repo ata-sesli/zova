@@ -517,7 +517,7 @@ fn storeErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputF
     if (err != error.BoundStoreNotFound) return inspectErrorFormat(stderr, command, format, err);
     switch (format) {
         .text => try stderr.print("{s}: not found: no {s} store named {s} is bound\n", .{ command, @tagName(kind), name orelse "default" }),
-        .json => try writeJsonErrorWithKind(stderr, command, "not found", @errorName(err)),
+        .json => try writeJsonErrorWithKind(stderr, command, "not found", err),
     }
     return ExitCode.check_failed;
 }

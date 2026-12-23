@@ -101,7 +101,9 @@ The synchronous `Database` facade exposes:
   `role` one of `"object"`, `"vector"` or `"graph"`; `bindStore`, `splitStore`
   (which moves existing rows and returns `SplitStoreCounts`), `unbindStore` and
   `boundStore` (a `BoundStoreInfo`, or `null` when unbound) run on `Database`
-  only, not `AsyncDatabase`
+  only, not `AsyncDatabase`; `relocateStores(path, moves)` saves the new paths of
+  stores whose files were moved, so that a CWAL set opens again, and returns the
+  indexes of the files that it could not show to be the newest copy
 - a new file database is a one-member CWAL set;
   `Database.createWithOptions(path, { commitProtocol: "plain_wal" })` creates
   a plain WAL database instead. Opening a database from Zova 1.x fails with

@@ -329,6 +329,11 @@ checks are unchanged. Switching the set to plain WAL first writes each store's
 epoch into main's binding record. Replacing or restoring one file of a set
 outside Zova's APIs is unsupported, and on a CWAL set nothing detects it.
 
+A CWAL set whose store files were moved or renamed does not open until `zova
+relocate-stores` (`Database.relocateStores`, `zova_database_relocate_stores`)
+has saved their new paths; see
+[Optional Bound Stores](../README.md#optional-bound-object-vector-and-graph-stores).
+
 ### Cross-file commit protocol
 
 Native libraries commit with the cross-file commit

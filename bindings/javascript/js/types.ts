@@ -138,6 +138,15 @@ export interface StoreEntry {
   readonly path: string;
 }
 
+/** The new file of a bound store, for `relocateStores`. */
+export interface StoreMove {
+  readonly role: StoreRole;
+  /** Default: `default`. */
+  readonly name?: string;
+  /** Recorded as given. */
+  readonly path: string;
+}
+
 /** The store bound for one role, from `boundStore`. */
 export interface BoundStoreInfo {
   /** The path as recorded at bind time. */

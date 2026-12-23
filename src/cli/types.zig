@@ -97,6 +97,14 @@ pub const SplitCommandArgs = struct {
     name: []const u8 = "default",
 };
 
+pub const RelocateStoresArgs = struct {
+    format: OutputFormat,
+    main_path: []const u8,
+    /// The moves as given, `<kind>-store:<name>=<path>` each. They follow the
+    /// main path in the arguments, with `--json` anywhere between them.
+    moves: []const []const u8,
+};
+
 pub const ObjectStoreAction = enum {
     create,
     bind,
@@ -234,6 +242,13 @@ pub const SplitCommandParseError = error{
     DuplicateStoreName,
     MissingStoreName,
     InvalidStoreName,
+};
+
+pub const RelocateStoresParseError = error{
+    DuplicateJson,
+    UnknownFlag,
+    MissingMainPath,
+    MissingMove,
 };
 
 pub const ReplicationSummary = union(enum) {

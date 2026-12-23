@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, restore_backup, restore_backup_to_memory, BackupOptions, CommitProtocol,
-    CompactOptions, CreateOptions, Database, OpenOptions, RestoreOptions, SharedDatabase,
-    SplitStoreCounts, Status, Step, StoreEntry, StoreKind, StoreRole, VectorCollectionOptions,
-    VectorElementType, VectorMetric, VectorValues,
+    create_store, relocate_stores, restore_backup, restore_backup_to_memory, BackupOptions,
+    CommitProtocol, CompactOptions, CreateOptions, Database, OpenOptions, RestoreOptions,
+    SharedDatabase, SplitStoreCounts, Status, Step, StoreEntry, StoreKind, StoreMove, StoreRole,
+    VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues,
 };
 
 /// Store management needs a plain WAL database until #295 adds it to CWAL.
@@ -92,6 +92,53 @@ fn create_bind_unbind_and_report_an_object_store() {
     assert_eq!(err.status(), Some(Status::ReadOnly));
     drop(reader);
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn relocate_stores_opens_a_set_whose_store_file_was_moved() {
+    let dir = temp_dir("relocate");
+    let main = dir.join("main.zova");
+    let old = dir.join("images.zova");
+    let new = dir.join("moved.zova");
+    create_store(StoreRole::Object, &old).unwrap();
+    let mut db = Database::create(&main).unwrap();
+    db.bind_named_store(StoreRole::Object, "images", &old)
+        .unwrap();
+    drop(db);
+    std::fs::rename(&old, &new).unwrap();
+    let err = Database::open(&main).err().unwrap();
+    assert_eq!(err.status(), Some(Status::NotZovaDatabase));
+
+    let moved = StoreMove {
+        role: StoreRole::Object,
+        name: "images",
+        path: &new,
+    };
+    let wrong = StoreMove {
+        name: "other",
+        ..moved
+    };
+    let err = relocate_stores(&main, &[wrong], 0).unwrap_err();
+    assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
+    let err = relocate_stores(&main, &[], 0).unwrap_err();
+    assert_eq!(err.status(), Some(Status::InvalidArgument));
+    assert_eq!(relocate_stores(&main, &[moved], 0).unwrap(), [0usize; 0]);
+
+    let mut db = Database::open(&main).unwrap();
+    let info = db.named_store(StoreRole::Object, "images").unwrap();
+    assert_eq!(info.unwrap().path, new);
+    drop(db);
+    // Another modification time than the last close recorded.
+    let file = std::fs::File::options().write(true).open(&new).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    drop(file);
+    std::fs::rename(&new, &old).unwrap();
+    let back = StoreMove {
+        path: &old,
+        ..moved
+    };
+    assert_eq!(relocate_stores(&main, &[back], 0).unwrap(), [0]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
