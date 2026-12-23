@@ -236,6 +236,86 @@ test "#590: a CWAL set's WAL stays bounded under a continuous reader when a sync
     try expectBoundedUnderReader("continuous 30 ms reader, 300 ms syncs", 30);
 }
 
+/// Two reads, one right after the other.
+const TwoReads = struct {
+    path: [:0]const u8,
+    hold_ms: u64,
+    open: std.atomic.Value(bool) = .init(false),
+    result: ?anyerror = null,
+
+    fn main(self: *TwoReads) void {
+        self.loop() catch |err| {
+            self.result = err;
+        };
+        self.open.store(true, .seq_cst);
+    }
+
+    fn loop(self: *TwoReads) !void {
+        var db = try Database.openWithOptions(self.path, .{ .read_only = true, .busy_timeout_ms = 5000 });
+        defer db.deinit();
+        for (0..2) |_| {
+            try db.begin();
+            var stmt = try db.sqlite_db.prepare("select count(*) from t");
+            defer stmt.deinit();
+            _ = try stmt.step();
+            stmt.reset() catch {};
+            self.open.store(true, .seq_cst);
+            os.sleepUs(self.hold_ms * std.time.us_per_ms);
+            try db.commit();
+        }
+    }
+};
+
+// The first read keeps the newest frames from being copied, so the second
+// holds a read mark too. Each is shorter than the try's wait, both together
+// are longer. Long times, so that a slow machine keeps that order.
+test "#590: a try outlasts the read open at its start and the one after it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createSet(&buf, &tmp, false);
+    var wal_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const wal = try walPath(&wal_buf, path, false);
+
+    var db = try open(path);
+    defer db.deinit();
+    const conn = db.cwal_conn.?;
+    {
+        // An open read keeps the WAL from restarting meanwhile.
+        var pin = try Database.openWithOptions(path, .{ .read_only = true, .busy_timeout_ms = 5000 });
+        defer pin.deinit();
+        try pin.begin();
+        var stmt = try pin.sqlite_db.prepare("select count(*) from t");
+        _ = try stmt.step();
+        stmt.deinit();
+        for (0..1500) |_| try db.exec("insert into t values (randomblob(1000))");
+        try pin.commit();
+    }
+    // No checkpoint until the reads run.
+    conn.autocheckpoint = 0;
+
+    var reads: TwoReads = .{ .path = path, .hold_ms = 1400 };
+    const thread = try std.Thread.spawn(.{}, TwoReads.main, .{&reads});
+    while (!reads.open.load(.seq_cst)) os.sleepUs(std.time.us_per_ms);
+    // Past the first read's snapshot.
+    const committed = db.exec("insert into t values (1)");
+    // The next write escalates, as after tries that readers refused.
+    conn.auto_truncate_wal[0] = .{ .salt = conn.auto_checkpoint_wal[0].salt };
+    conn.auto_truncate_wait[0] = 2000;
+    conn.autocheckpoint = 100;
+    const st = conn.stats;
+    const written = db.exec("insert into t values (2)");
+    const size = fileSize(wal);
+    thread.join();
+    if (reads.result) |err| return err;
+    try committed;
+    try written;
+    try testing.expectEqual(st.auto_truncates + 1, conn.stats.auto_truncates);
+    try testing.expectEqual(st.auto_truncate_busy, conn.stats.auto_truncate_busy);
+    try testing.expect(size < 100 * (4096 + 24));
+}
+
 // Nothing can restart the WAL while this read is open. The writer may wait
 // for it once per wait length up to the longest, then once per pause.
 test "#590: a read that stays open makes the writer wait only a few times" {

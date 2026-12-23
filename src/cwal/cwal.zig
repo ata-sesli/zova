@@ -7314,12 +7314,13 @@ pub const Conn = struct {
     /// autocheckpoint size since its last restart, the checkpoint escalates
     /// to TRUNCATE (#590): on a source it copies first under the state lock
     /// (`replBeforeRestart`), it waits for readers up to
-    /// `auto_truncate_wait_ms`, and it empties the WAL. One that did not
-    /// restart the WAL is tried again after `auto_truncate_retry_frames`
-    /// more frames, not the autocheckpoint size, and waits twice as long,
-    /// up to `auto_truncate_max_wait_ms`, if readers were the reason.
-    /// After a longest wait that failed, the next try also waits for
-    /// `auto_truncate_pause_ms` to pass.
+    /// `auto_truncate_wait_ms`, twice if they kept it from copying every
+    /// frame at first (`checkpointMemberWait`), and it empties the WAL. One
+    /// that did not restart the WAL is tried again after
+    /// `auto_truncate_retry_frames` more frames, not the autocheckpoint size,
+    /// and waits twice as long, up to `auto_truncate_max_wait_ms`, if readers
+    /// were the reason. After a longest wait that failed, the next try also
+    /// waits for `auto_truncate_pause_ms` to pass.
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
@@ -7374,9 +7375,12 @@ pub const Conn = struct {
     pub const auto_truncate_wait_ms = 10;
     /// The longest it waits, after tries that readers refused. With reads
     /// that follow each other and last longer than the wait, one is open at
-    /// the end of nearly every try, and the WAL would never restart. The
-    /// writer's begin waits no longer than this per member (plus the
-    /// checkpoint's own I/O), so a reader that stays open cannot stop it.
+    /// the end of nearly every try, and the WAL would never restart. A try
+    /// waits this long for the reads open when it starts and, once every
+    /// frame is copied, this long again for those that began before that.
+    /// So reads up to this long let the WAL restart, and the writer's begin
+    /// waits no longer than twice this per member (plus the checkpoint's
+    /// own I/O): a reader that stays open cannot stop it.
     pub const auto_truncate_max_wait_ms = 250;
     /// How many of a try's copies the wait leaves out: the first, and one
     /// each time the oldest of read marks 1..4 is released and the next
@@ -7385,7 +7389,7 @@ pub const Conn = struct {
     pub const auto_truncate_copies = 5;
     /// How long it leaves a member alone after a longest wait that readers
     /// refused: a transaction that stays open for minutes refuses every
-    /// try, and this keeps the waits under 5% of the writer's time.
+    /// try, and this keeps the waits under 10% of the writer's time.
     pub const auto_truncate_pause_ms = 20 * auto_truncate_max_wait_ms;
     /// Frames after a TRUNCATE that did not restart the WAL before the
     /// next try.
@@ -7427,9 +7431,15 @@ pub const Conn = struct {
         return conn.checkpointMemberWait(m, mode, conn.wait_ms * std.time.ns_per_ms, 0);
     }
 
-    /// `checkpointMemberMode` waiting for readers up to `wait_ns`. The time
-    /// of the first `copies` attempts that copied frames is not counted as
-    /// waiting: on a slow drive one sync can outlast the whole wait.
+    /// `checkpointMemberMode` waiting for readers up to `wait_ns`. With
+    /// `copies` (`autoCheckpoint`) that differs in two ways:
+    /// - The time of the first `copies` attempts that copied frames is not
+    ///   counted as waiting: on a slow drive one sync can outlast the whole
+    ///   wait.
+    /// - A read that was open at the start can keep the newest frames from
+    ///   being copied, and the next read then takes a read mark too, not
+    ///   mark 0. So once every frame is copied, the wait starts again, once.
+    ///   Without that, reads longer than half of it could refuse every try.
     fn checkpointMemberWait(conn: *Conn, m: usize, mode: c_int, wait_ns: u64, copies: u32) Error!Checkpointed {
         if (mode == c.SQLITE_CHECKPOINT_PASSIVE or fault.mutated("ckpt-wait-held")) return conn.checkpointAttempt(m, mode);
         var deadline = monotonicNs() + wait_ns;
@@ -7438,6 +7448,7 @@ pub const Conn = struct {
         var out = try conn.checkpointAttempt(m, mode);
         if (out.wait != .readers) return out;
         var left = copies;
+        var restarted = copies == 0;
         if (left != 0) {
             deadline = monotonicNs() + wait_ns;
             left -= 1;
@@ -7453,8 +7464,13 @@ pub const Conn = struct {
                 deadline += monotonicNs() - t0;
                 left -= 1;
             }
+            const all_copied = out.checkpointed_frames < out.log_frames and again.checkpointed_frames == again.log_frames;
             out = again;
             if (out.wait == .none) return out;
+            if (all_copied and !restarted) {
+                deadline = monotonicNs() + wait_ns;
+                restarted = true;
+            }
         }
         return out;
     }

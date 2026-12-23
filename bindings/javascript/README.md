@@ -11,7 +11,7 @@ and native library names remain unchanged.
 
 - Node.js 22 and 24
 - Bun, after the same installed native package passes the blocking Bun suite
-- macOS arm64 and x86_64
+- macOS arm64
 - Linux arm64 and x86_64 with glibc
 - Windows x86_64 with MSVC
 
@@ -40,12 +40,13 @@ node tests/runtime-smoke.mjs
 bun tests/runtime-smoke.mjs
 ```
 
-Install the published package with:
+Install the published package with (`2.0.0-alpha.1` is a prerelease under the
+`next` tag; without the tag, npm installs 1.6.1):
 
 ```sh
-bun add zova-js
+bun add zova-js@next
 # or
-npm install zova-js
+npm install zova-js@next
 ```
 
 ## SQL and transactions
