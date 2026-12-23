@@ -7,3 +7,7 @@ test "database_cwal_membership_tests suite" {
 test "database_relocate_crash_tests suite" {
     _ = @import("database_relocate_crash_tests.zig");
 }
+
+test "database_cwal_dead_commit_tests suite" {
+    _ = @import("database_cwal_dead_commit_tests.zig");
+}

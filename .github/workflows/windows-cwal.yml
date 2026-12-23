@@ -36,7 +36,8 @@ jobs:
           - { name: replication, steps: test-replication }
           - { name: tools, steps: c-abi-test check-storage-compat e2e test-cli }
           # One test of these sweeps every crash point in turn.
-          - { name: membership crash, steps: test-cwal-membership, minutes: 60, test_timeout: 30m }
+          - { name: membership crash 1, steps: test-cwal-membership-1, minutes: 60, test_timeout: 30m }
+          - { name: membership crash 2, steps: test-cwal-membership-2, minutes: 60, test_timeout: 30m }
           - { name: online index crash, steps: test-online-index-crash, minutes: 60, test_timeout: 30m }
           - { name: replication crash 1, steps: test-replication-crash-1, minutes: 60, test_timeout: 30m }
           - { name: replication crash 2, steps: test-replication-crash-2, minutes: 60, test_timeout: 30m }

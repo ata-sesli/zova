@@ -24,20 +24,20 @@ fn sleepMs(ms: u64) void {
     os.sleepNs(ms * std.time.ns_per_ms);
 }
 
-const Dir = struct {
+pub const Dir = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
 
-    fn init() Dir {
+    pub fn init() Dir {
         return .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa) };
     }
 
-    fn deinit(d: *Dir) void {
+    pub fn deinit(d: *Dir) void {
         d.arena.deinit();
         d.tmp.cleanup();
     }
 
-    fn path(d: *Dir, name: []const u8) ![:0]const u8 {
+    pub fn path(d: *Dir, name: []const u8) ![:0]const u8 {
         const buf = try d.arena.allocator().alloc(u8, std.fs.max_path_bytes);
         return testingDbPath(buf, d.tmp.sub_path[0..], name);
     }
@@ -56,13 +56,13 @@ fn rowCount(db: *Database) !i64 {
     return stmt.columnInt64(0);
 }
 
-fn vectorsOf(db: *Database, name: []const u8) !zova.VectorStoreView {
+pub fn vectorsOf(db: *Database, name: []const u8) !zova.VectorStoreView {
     return (try db.storeView(.vector, name)).vectors();
 }
 
 /// A CWAL set: main bound to a vector store `default` holding collection
 /// `v`, closed.
-fn createSet(main: [:0]const u8, store: [:0]const u8) !void {
+pub fn createSet(main: [:0]const u8, store: [:0]const u8) !void {
     try zova.createVectorStore(store);
     var db = try Database.create(main);
     defer db.deinit();
@@ -74,10 +74,14 @@ fn createSet(main: [:0]const u8, store: [:0]const u8) !void {
 
 /// SQLite's quick_check on every member, and a set that is neither broken
 /// nor torn.
-fn expectHealthy(db: *Database) !void {
+pub fn expectHealthy(db: *Database) !void {
     const state = (try db.cwalState()).?;
     try std.testing.expect(!state.broken);
     try std.testing.expect(!state.torn);
+    try expectIntact(db);
+}
+
+pub fn expectIntact(db: *Database) !void {
     var list = try db.listStores(gpa);
     defer list.deinit(gpa);
     var buf: [256]u8 = undefined;
@@ -147,7 +151,7 @@ test "a bind and an unbind run while another writer and a reader keep the set op
 
 var hook_reader: ?*Database = null;
 var hook_rows: ?i64 = null;
-var hook_failed: ?anyerror = null;
+pub var hook_failed: ?anyerror = null;
 
 fn beginReaderAtPending(name: []const u8) void {
     if (!std.mem.eql(u8, name, "bind-pending")) return;
@@ -483,7 +487,7 @@ fn boundSetId(path: [:0]const u8) !?[64]u8 {
 /// either (inside the window, where recovery decides).
 const Expect = enum { old, new, either };
 
-var violation_buf: [512]u8 = undefined;
+pub var violation_buf: [512]u8 = undefined;
 
 /// I3 and the checks after a crash, from a fresh handle once every
 /// handle of the crashed run is gone: the set opens, is healthy, holds the
@@ -499,7 +503,7 @@ fn verify(case: *const Case, expect: Expect) ?[]const u8 {
     return null;
 }
 
-fn fail(comptime fmt: []const u8, args: anytype) error{Violation} {
+pub fn fail(comptime fmt: []const u8, args: anytype) error{Violation} {
     _ = std.fmt.bufPrintSentinel(&violation_buf, fmt, args, 0) catch {};
     return error.Violation;
 }
@@ -785,7 +789,7 @@ test "a live handle recovers a bind killed inside its activation window; mutatio
 // Retention (sections 3.3, 4.7) and the two release-early mutations
 // ---------------------------------------------------------------------------
 
-fn setMutation(value: [:0]const u8) void {
+pub fn setMutation(value: [:0]const u8) void {
     cwal_child.setHooks(&.{.{ "CWAL_MUTATE", value }});
 }
 
@@ -1435,7 +1439,7 @@ test "a prepare records each bound store's identity from its store id, and refus
 // Prepared transactions through the public API (#410)
 // ---------------------------------------------------------------------------
 
-fn setFault(tag: [:0]const u8, at: [:0]const u8) void {
+pub fn setFault(tag: [:0]const u8, at: [:0]const u8) void {
     cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", tag }, .{ "CWAL_FAIL_AT", at } });
 }
 
@@ -1444,7 +1448,7 @@ fn clearHooks() void {
     setMutation("");
 }
 
-fn openWaiting(path: [:0]const u8) !Database {
+pub fn openWaiting(path: [:0]const u8) !Database {
     return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
 }
 

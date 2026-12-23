@@ -1,0 +1,661 @@
+//! A commit that died or failed half-way, and the handles that open the set or
+//! refresh their stores before it is rolled back (#644,
+//! notes/cwal-live-membership.md 4.9): no later write is lost or reaches
+//! another table, and the mutations that must be caught. Built with CWAL's
+//! test hooks (build.zig: test-cwal-membership-2).
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const cwal = @import("cwal/cwal.zig");
+const cwal_child = @import("cwal/child.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const membership = @import("database_cwal_membership_tests.zig");
+const sqlite = @import("sqlite.zig");
+const test_child = @import("test_child.zig");
+
+const Database = zova.Database;
+const gpa = std.testing.allocator;
+const Dir = membership.Dir;
+const createSet = membership.createSet;
+const expectHealthy = membership.expectHealthy;
+const expectIntact = membership.expectIntact;
+const fail = membership.fail;
+const openWaiting = membership.openWaiting;
+const setFault = membership.setFault;
+const setMutation = membership.setMutation;
+const vectorsOf = membership.vectorsOf;
+
+/// A membership change that dies, or fails, while handle `w` has the set
+/// open; then perhaps an open, then writes through `w` to the stores of the
+/// kind the change touches. Every write that succeeded is there after
+/// everything closed and opened again, and every open succeeds.
+const DeadChange = struct {
+    change: Change,
+    /// What opens the set between the death and `w`'s writes.
+    opener: Opener,
+    hooks: Hooks,
+
+    /// `bind` and `unbind`: a vector store. `split`: main's graphs into the
+    /// first graph store. `unbind_graph`: the only graph store.
+    const Change = enum { bind, split, unbind, unbind_graph };
+    const Opener = enum { none, reader, writer };
+    const Hooks = struct {
+        /// `CWAL_CRASH_AT`, or, with `tag`, `CWAL_FAIL_AT`.
+        at: u64,
+        tag: ?[:0]const u8 = null,
+        mutate: [:0]const u8 = "",
+    };
+    const all_openers = [_]Opener{ .none, .reader, .writer };
+
+    fn child(change: Change, main: [:0]const u8, extra: [:0]const u8, tag: ?[:0]const u8, at: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        if (tag) |t|
+            cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", t }, .{ "CWAL_FAIL_AT", at }, .{ "CWAL_FAIL_STICKY", "1" } })
+        else
+            cwal_child.setHooks(&.{.{ "CWAL_CRASH_AT", at }});
+        switch (change) {
+            .bind => try db.bindNamedStore(.vector, "extra", extra),
+            .unbind => try db.unbindNamedStore(.vector, "extra"),
+            .split => _ = try db.splitNamedStore(.graph, "default", extra),
+            .unbind_graph => try db.unbindNamedStore(.graph, "default"),
+        }
+    }
+
+    fn setup(change: Change, main: [:0]const u8, store: [:0]const u8, extra: [:0]const u8) !void {
+        try createSet(main, store);
+        switch (change) {
+            .bind, .unbind => try zova.createVectorStore(extra),
+            .unbind_graph => try zova.createGraphStore(extra),
+            .split => {},
+        }
+        var db = try Database.open(main);
+        defer db.deinit();
+        switch (change) {
+            .bind => {},
+            .unbind => {
+                try db.bindNamedStore(.vector, "extra", extra);
+                const s = try vectorsOf(&db, "extra");
+                try db.begin();
+                try s.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+                try s.putVector("c", "before", .{ .f32 = &.{ 1, 1 } });
+                try db.putVector("v", "before", .{ .f32 = &.{ 1, 1 } });
+                try db.commit();
+            },
+            .split, .unbind_graph => {
+                if (change == .unbind_graph) try db.bindNamedStore(.graph, "default", extra);
+                try db.begin();
+                try db.createGraph("g");
+                try db.putGraphNode(.{ .graph_name = "g", .node_id = "before", .kind = "k" });
+                try db.putVector("v", "before", .{ .f32 = &.{ 1, 1 } });
+                try db.commit();
+            },
+        }
+    }
+
+    /// The change's store is listed.
+    fn bound(change: Change, db: *Database) !bool {
+        const kind: zova.StoreKind = if (change == .bind or change == .unbind) .vector else .graph;
+        const name = if (kind == .vector) "extra" else "default";
+        _ = db.storeView(kind, name) catch |err| return if (err == error.BoundStoreNotFound) false else err;
+        return true;
+    }
+
+    fn openCheck(case: DeadChange, main: [:0]const u8, opener: Opener, settled: bool) !void {
+        if (opener == .none) return;
+        var db = Database.openWithOptions(main, .{ .read_only = opener == .reader, .busy_timeout_ms = 5000 }) catch |err|
+            return fail("{s} open: {s}", .{ @tagName(opener), @errorName(err) });
+        defer db.deinit();
+        try case.checkBefore(&db);
+        // A reader leaves a dead commit for the next writer to settle.
+        const health = if (settled or opener == .writer) expectHealthy(&db) else expectIntact(&db);
+        health catch |err| return fail("{s} unhealthy: {s}", .{ @tagName(opener), @errorName(err) });
+    }
+
+    /// What the set held before the change.
+    fn checkBefore(case: DeadChange, db: *Database) !void {
+        const there = switch (case.change) {
+            .bind => true,
+            .unbind => !try bound(.unbind, db) or try (try vectorsOf(db, "extra")).hasVector("c", "before"),
+            .split => try db.hasGraphNode("g", "before"),
+            .unbind_graph => !try bound(.unbind_graph, db) or try db.hasGraphNode("g", "before"),
+        };
+        if (!there) return fail("lost what was there before", .{});
+    }
+
+    /// Null: the change finished, there was nothing left to crash.
+    fn run(case: DeadChange, files: *const Files) !?bool {
+        membership.violation_buf[0] = 0;
+        try files.restore();
+        const main = files.paths[0];
+        const extra = files.paths[2];
+        var wrote_extra = false;
+        var wrote_graph = false;
+        {
+            var w = try openWaiting(main);
+            defer w.deinit();
+            var at_buf: [24]u8 = undefined;
+            const at = try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{case.hooks.at}, 0);
+            var dead = try cwal_child.spawn(child, .{ case.change, main, extra, case.hooks.tag, at }, .{
+                .env = &.{.{ "CWAL_MUTATE", case.hooks.mutate }},
+                .stderr = if (case.hooks.tag != null) .ignore else .inherit,
+            });
+            switch (try cwal_child.outcome(&dead)) {
+                .finished => return null,
+                .failed => if (case.hooks.tag == null) return fail("the change failed", .{}),
+                .killed => {},
+            }
+            setMutation(case.hooks.mutate);
+            defer setMutation("");
+            try case.openCheck(main, case.opener, false);
+            // The first thing `w` does is write to the affected kind.
+            if (case.change == .bind or case.change == .unbind) {
+                if (vectorsOf(&w, "extra")) |s| {
+                    if (case.change == .bind) try s.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+                    // The call's begin settles a dead unbind: the store of
+                    // the view is then gone, and nothing is written.
+                    if (s.putVector("c", "w", .{ .f32 = &.{ 3, 3 } })) {
+                        wrote_extra = true;
+                    } else |err| if (case.change != .unbind or err != error.BoundStoreNotFound) return err;
+                } else |err| if (err != error.BoundStoreNotFound) return fail("w: {s}", .{@errorName(err)});
+            } else {
+                // The split's store is resolved, the call's begin rolls the
+                // split back, and the call finds the store gone: it wrote
+                // nothing.
+                w.createGraph("new") catch |err| {
+                    if (err != error.BoundStoreNotFound) return err;
+                    try w.createGraph("new");
+                };
+                try w.putGraphNode(.{ .graph_name = "new", .node_id = "w", .kind = "k" });
+                wrote_graph = true;
+            }
+            try w.putVector("v", "w", .{ .f32 = &.{ 3, 3 } });
+            try case.checkBefore(&w);
+            expectHealthy(&w) catch |err| return fail("w unhealthy: {s}", .{@errorName(err)});
+            try case.openCheck(main, if (case.opener == .writer) .reader else .writer, true);
+        }
+        var z = try openWaiting(main);
+        defer z.deinit();
+        if (!try z.hasVector("v", "w")) return fail("lost a write to the default store", .{});
+        if (wrote_extra and (!try bound(case.change, &z) or !try (try vectorsOf(&z, "extra")).hasVector("c", "w")))
+            return fail("lost a write to extra", .{});
+        if (wrote_graph and !try z.hasGraphNode("new", "w")) return fail("lost a graph write", .{});
+        return true;
+    }
+
+    /// The set before the change, closed: every run starts from a copy.
+    const Files = struct {
+        d: *Dir,
+        /// main, the default store and `extra`, null while it has no file.
+        paths: [3][:0]const u8,
+        bytes: [3]?[]u8 = @splat(null),
+
+        fn init(d: *Dir, change: Change) !Files {
+            var files: Files = .{ .d = d, .paths = .{ try d.path("main.zova"), try d.path("store.zova"), try d.path("extra.zova") } };
+            errdefer files.deinit();
+            try setup(change, files.paths[0], files.paths[1], files.paths[2]);
+            for (files.paths, &files.bytes) |path, *bytes| {
+                bytes.* = d.tmp.dir.readFileAlloc(std.testing.io, std.fs.path.basename(path), gpa, .unlimited) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => return err,
+                };
+            }
+            return files;
+        }
+
+        fn deinit(files: *Files) void {
+            for (files.bytes) |bytes| if (bytes) |b| gpa.free(b);
+        }
+
+        fn restore(files: *const Files) !void {
+            const io = std.testing.io;
+            var it = files.d.tmp.dir.iterate();
+            while (try it.next(io)) |entry| try files.d.tmp.dir.deleteFile(io, entry.name);
+            for (files.paths, files.bytes) |path, bytes| {
+                if (bytes) |b| try files.d.tmp.dir.writeFile(io, .{ .sub_path = std.fs.path.basename(path), .data = b });
+            }
+        }
+    };
+
+    /// The violations over every `at`.
+    fn sweepAll(change: Change, openers: []const Opener, tag: ?[:0]const u8, mutate: [:0]const u8, quiet: bool) !usize {
+        var violations: usize = 0;
+        var d: Dir = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .arena = .init(gpa) };
+        defer d.deinit();
+        var files = try Files.init(&d, change);
+        defer files.deinit();
+        for (openers) |opener| {
+            var at: u64 = 1;
+            while (at < 2000) : (at += 1) {
+                const case: DeadChange = .{ .change = change, .opener = opener, .hooks = .{ .at = at, .tag = tag, .mutate = mutate } };
+                const more = case.run(&files) catch |err| {
+                    violations += 1;
+                    if (!quiet) std.debug.print("#644 {s}, {s} opens, at {d}{s}: {s} {s}\n", .{ @tagName(change), @tagName(opener), at, tag orelse "", @errorName(err), std.mem.sliceTo(&membership.violation_buf, 0) });
+                    if (quiet) return violations;
+                    continue;
+                };
+                if (more == null) break;
+            }
+            if (at < 2) return error.PointNotReached;
+            if (!quiet) std.debug.print("#644 {s}, {s} opens{s}{s}: {d} points\n", .{ @tagName(change), @tagName(opener), if (tag != null) ", failed " else "", tag orelse "", at - 1 });
+        }
+        return violations;
+    }
+};
+
+test "#644: a bind killed at every CWAL event loses no later write of an open handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), try DeadChange.sweepAll(.bind, &DeadChange.all_openers, null, "", false));
+}
+
+test "#644: a split killed at every CWAL event loses no later write of an open handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), try DeadChange.sweepAll(.split, &DeadChange.all_openers, null, "", false));
+}
+
+test "#644: an unbind killed at every CWAL event loses no later write of an open handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]DeadChange.Change{ .unbind, .unbind_graph }) |change| {
+        try std.testing.expectEqual(@as(usize, 0), try DeadChange.sweepAll(change, &DeadChange.all_openers, null, "", false));
+    }
+}
+
+test "#644: a membership change whose commit fails loses no later write of an open handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]DeadChange.Change{ .bind, .split, .unbind, .unbind_graph }) |change| {
+        for ([_][:0]const u8{ "write-wal", "sync-wal" }) |tag| {
+            try std.testing.expectEqual(@as(usize, 0), try DeadChange.sweepAll(change, &DeadChange.all_openers, tag, "", false));
+        }
+    }
+}
+
+/// A cookie that names two schemas: a commit that creates tables `x` then `y`
+/// dies half-way, a handle reads it outside a cut, and once it is rolled
+/// back another writer creates `y` then `x`. The handle then writes to `x`.
+const ReusedCookie = struct {
+    how: How,
+    where: Where = .main,
+    mutate: [:0]const u8 = "",
+
+    /// When the handle reads the dead commit: as it opens, or as an open
+    /// one attaches a store bound since.
+    const How = enum { open, refresh };
+    /// The file the tables are in. The commit writes it and the next one, or
+    /// a store alone. A commit publishes its files in slot order, and one
+    /// that published them all is kept, so only the first is ever read with
+    /// a schema that is rolled back.
+    const Where = enum { main, store, store_alone };
+
+    fn pause(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "refresh-resolved")) return;
+        cwal.test_delay.point_hook = null;
+        sync();
+    }
+
+    fn sync() void {
+        test_child.parent.send("r") catch @panic("send");
+        var byte: [1]u8 = undefined;
+        test_child.parent.receive(&byte) catch @panic("receive");
+    }
+
+    fn create(db: *Database, comptime order: [2][]const u8, where: Where) !void {
+        try db.begin();
+        errdefer db.rollback() catch {};
+        var buffer: [256]u8 = undefined;
+        const schema = if (where != .main) cwal_set.memberSchema(db.cwal_conn.?, 2) else "main";
+        inline for (order) |t| try db.exec(try std.fmt.bufPrintSentinel(&buffer, "create table {s}.{s}(v)", .{ schema, t }, 0));
+        switch (where) {
+            .main => try db.putVector("v", "ddl", .{ .f32 = &.{ 1, 1 } }),
+            .store => try db.exec(try std.fmt.bufPrintSentinel(&buffer, "create table {s}.z(v)", .{cwal_set.memberSchema(db.cwal_conn.?, 3)}, 0)),
+            .store_alone => {},
+        }
+        try db.commit();
+    }
+
+    fn die(main: [:0]const u8, where: Where, at: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        cwal_child.setHooks(&.{.{ "CWAL_CRASH_AT", at }});
+        try create(&db, .{ "x", "y" }, where);
+    }
+
+    fn handle(main: [:0]const u8, how: How) !void {
+        if (how == .open) cwal.test_delay.point_hook = pause;
+        var db = try openWaiting(main);
+        defer db.deinit();
+        if (how == .refresh) {
+            sync();
+            cwal.test_delay.point_hook = pause;
+            // The begin of this read refreshes the handle. The insert could
+            // not start it: `x` is in a store that is not attached yet.
+            var stmt = try db.sqlite_db.prepare("select count(*) from sqlite_schema");
+            defer stmt.deinit();
+            _ = try stmt.step();
+        }
+        if (cwal.test_delay.point_hook != null) return error.PointNotReached;
+        try db.exec("insert into x values ('for-x')");
+    }
+
+    /// Null: the commit finished.
+    fn run(case: ReusedCookie, at: u64) !?bool {
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        const stores = [_][:0]const u8{ try d.path("extra.zova"), try d.path("last.zova") };
+        try createSet(main, try d.path("store.zova"));
+        for (stores) |path| try zova.createVectorStore(path);
+        var w = try openWaiting(main);
+        defer w.deinit();
+        const env: []const [2][]const u8 = &.{.{ "CWAL_MUTATE", case.mutate }};
+        var byte: [1]u8 = undefined;
+        var h: ?test_child.Child = null;
+        defer if (h) |*c| c.kill();
+        if (case.how == .refresh) {
+            h = try cwal_child.spawn(handle, .{ main, case.how }, .{ .env = env });
+            try h.?.receive(&byte);
+        }
+        for (stores, [_][]const u8{ "extra", "last" }) |path, name| try w.bindNamedStore(.vector, name, path);
+        var at_buf: [24]u8 = undefined;
+        var dead = try cwal_child.spawn(die, .{ main, case.where, try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) }, .{});
+        switch (try cwal_child.outcome(&dead)) {
+            .finished => return null,
+            .failed => return error.DdlFailed,
+            .killed => {},
+        }
+        if (case.how == .open) h = try cwal_child.spawn(handle, .{ main, case.how }, .{ .env = env }) else try h.?.send("g");
+        try h.?.receive(&byte);
+        // Unless recovery kept the dead commit. A transaction that first
+        // meets the dead commit is refused: its write rolls that commit back
+        // (`Conflict`), or the next begin does (`Busy`).
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            create(&w, .{ "y", "x" }, case.where) catch |err| {
+                if (tries < 2 and (err == error.Conflict or err == error.Busy)) continue;
+                if (try countOf(&w, case.where, "x", "for-x") != 0) return err;
+            };
+            break;
+        }
+        try h.?.send("g");
+        const ended = try cwal_child.outcome(&h.?);
+        h = null;
+        if (ended != .finished) return error.HandleFailed;
+        if (try countOf(&w, case.where, "x", "for-x") != 1 or try countOf(&w, case.where, "y", "for-x") != 0) return error.WrongTable;
+        var stmt = try w.sqlite_db.prepare("pragma integrity_check");
+        defer stmt.deinit();
+        if (try stmt.step() != .row or !std.mem.eql(u8, stmt.columnText(0), "ok")) return error.Corrupt;
+        return true;
+    }
+
+    fn countOf(db: *Database, where: Where, table: []const u8, value: []const u8) !i64 {
+        var buffer: [256]u8 = undefined;
+        const schema = if (where != .main) cwal_set.memberSchema(db.cwal_conn.?, 2) else "main";
+        var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select count(*) from {s}.{s} where v = '{s}'", .{ schema, table, value }, 0));
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return error.TestUnexpectedResult;
+        return stmt.columnInt64(0);
+    }
+
+    fn sweepAll(case: ReusedCookie, quiet: bool) !usize {
+        var violations: usize = 0;
+        var at: u64 = 1;
+        while (at < 1000) : (at += 1) {
+            const more = case.run(at) catch |err| {
+                violations += 1;
+                if (quiet) return violations;
+                std.debug.print("#644 reused cookie {any}, at {d}: {s}\n", .{ case, at, @errorName(err) });
+                continue;
+            };
+            if (more == null) break;
+        }
+        if (at < 2) return error.PointNotReached;
+        if (!quiet) std.debug.print("#644 reused cookie, {s}{s}: {d} points\n", .{ @tagName(case.how), switch (case.where) {
+            .main => "",
+            .store => ", store",
+            .store_alone => ", store alone",
+        }, at - 1 });
+        return violations;
+    }
+};
+
+test "#644: a handle that opens or attaches a store beside a dead schema change writes to the right table" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]ReusedCookie.How{ .open, .refresh }) |how| {
+        for ([_]ReusedCookie.Where{ .main, .store, .store_alone }) |where| {
+            try std.testing.expectEqual(@as(usize, 0), try (ReusedCookie{ .how = how, .where = where }).sweepAll(false));
+        }
+    }
+}
+
+test "#644: a long write transaction on main does not make a writer's open wait" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try createSet(main, try d.path("store.zova"));
+    var a = try openWaiting(main);
+    defer a.deinit();
+    try a.exec("create table t(v)");
+    try a.beginImmediate();
+    try a.exec("insert into t values (1)");
+    var b = try Database.openWithOptions(main, .{ .busy_timeout_ms = 100 });
+    b.deinit();
+    try a.commit();
+}
+
+var settled_writer: ?*Database = null;
+
+fn changeSchemaAtSettled(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "schemas-settled")) return;
+    cwal.test_delay.point_hook = null;
+    settled_writer.?.exec("drop table x; create table y(v); create table x(v)") catch |err| {
+        membership.hook_failed = err;
+    };
+}
+
+test "#644: a schema change between the schemas' discard and the next begin is seen" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try createSet(main, try d.path("store.zova"));
+    var w = try openWaiting(main);
+    defer w.deinit();
+    try w.exec("create table x(v)");
+    var h = try openWaiting(main);
+    defer h.deinit();
+    // As a statement of its own, and in a transaction.
+    for ([_][:0]const u8{ "insert into x values ('for-x')", "begin; insert into x values ('for-x'); commit" }) |sql| {
+        try h.exec("select count(*) from x");
+        h.cwal_conn.?.schemas_raw = true;
+        settled_writer = &w;
+        membership.hook_failed = null;
+        cwal.test_delay.point_hook = changeSchemaAtSettled;
+        defer cwal.test_delay.point_hook = null;
+        try h.exec(sql);
+        if (membership.hook_failed) |err| return err;
+        try std.testing.expect(cwal.test_delay.point_hook == null);
+        try std.testing.expectEqual(@as(i64, 1), try ReusedCookie.countOf(&w, .main, "x", "for-x"));
+        try std.testing.expectEqual(@as(i64, 0), try ReusedCookie.countOf(&w, .main, "y", "for-x"));
+        try w.exec("drop table y");
+    }
+}
+
+/// The page's state for slot `bit` is changed, as an earlier version's open
+/// left it after it read a list outside a cut.
+fn changeSlot(db: *Database, change: cwal.Conn.MemberChange) !void {
+    const conn = db.cwal_conn.?;
+    try cwal_set.lockGate(conn);
+    defer cwal_set.unlockGate(conn);
+    conn.changeMembers(change);
+}
+
+test "#644: a listed store whose slot is still pending, or missing, is not lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "", "route-by-page", "reader-reconciles", "row-no-slot-ok", "reconcile-no-slot-repair" }) |mutation| {
+        const err: ?anyerror = if (slotStates(mutation)) |_| null else |e| e;
+        setMutation("");
+        if (mutation.len == 0) {
+            if (err) |e| return e;
+        } else {
+            std.debug.print("#644 mutation {s}: {s}\n", .{ mutation, if (err) |e| @errorName(e) else "not caught" });
+            try std.testing.expect(err != null);
+        }
+    }
+}
+
+fn slotStates(mutation: [:0]const u8) !void {
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const extra = try d.path("extra.zova");
+    try createSet(main, try d.path("store.zova"));
+    try zova.createGraphStore(extra);
+    var w = try openWaiting(main);
+    defer w.deinit();
+    try w.bindNamedStore(.graph, "default", extra);
+    try w.createGraph("g");
+    const slot: u32 = @as(u32, 1) << @intCast((try w.storeView(.graph, "default")).slot);
+    setMutation(mutation);
+
+    // Row, slot pending: a new reader, an open reader and an open writer
+    // use the store; the readers leave the slot as it is.
+    try changeSlot(&w, .{ .remove = slot });
+    try changeSlot(&w, .{ .grow = slot });
+    {
+        const page = w.cwal_conn.?.pageMembers();
+        try std.testing.expect(page.pending & slot != 0);
+        var r = try Database.openWithOptions(main, .{ .read_only = true });
+        defer r.deinit();
+        try std.testing.expect(try r.hasGraph("g"));
+        try std.testing.expectEqual(page, w.cwal_conn.?.pageMembers());
+        try w.putGraphNode(.{ .graph_name = "g", .node_id = "pending", .kind = "k" });
+        try std.testing.expect(try r.hasGraphNode("g", "pending"));
+        try std.testing.expectEqual(page, w.cwal_conn.?.pageMembers());
+    }
+    // A writer's open activates it.
+    {
+        var other = try openWaiting(main);
+        defer other.deinit();
+        try std.testing.expect(other.cwal_conn.?.pageMembers().pending & slot == 0);
+        try std.testing.expect(try other.hasGraphNode("g", "pending"));
+    }
+
+    // Row, no slot: an open handle must not take main's own tables for the
+    // store's. A writer's open adds the slot again.
+    try changeSlot(&w, .{ .remove = slot });
+    if (w.createGraph("main")) |_| return error.FellBackToMain else |_| {}
+    if (w.createGraph("main")) |_| return error.FellBackToMain else |_| {}
+    {
+        var other = try openWaiting(main);
+        defer other.deinit();
+        try std.testing.expect(try other.hasGraphNode("g", "pending"));
+        try expectHealthy(&other);
+    }
+    try std.testing.expect(try w.hasGraphNode("g", "pending"));
+    try w.putGraphNode(.{ .graph_name = "g", .node_id = "after", .kind = "k" });
+    try expectHealthy(&w);
+}
+
+test "#644: discarding schemas keeps the caller's writable_schema and its virtual tables, and happens once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try createSet(main, try d.path("store.zova"));
+    var db = try openWaiting(main);
+    defer db.deinit();
+    try db.exec("create virtual table f using fts5(body)");
+    try db.exec("insert into f values ('one')");
+    const conn = db.cwal_conn.?;
+    const handle = db.sqlite_db.handle;
+    const c = sqlite.c;
+    const settles = conn.stats.schema_settles;
+    for (0..5) |_| try db.exec("insert into f values ('steady')");
+    try std.testing.expectEqual(settles, conn.stats.schema_settles);
+    for ([_]c_int{ 1, 0 }) |want| {
+        _ = c.sqlite3_db_config(handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, want, @as(?*c_int, null));
+        var stmt = try db.sqlite_db.prepare("select count(*) from f where f match 'one'");
+        defer stmt.deinit();
+        conn.schemas_raw = true;
+        const before = conn.stats.schema_settles;
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(0));
+        try std.testing.expectEqual(before + 1, conn.stats.schema_settles);
+        try std.testing.expect(!conn.schemas_raw);
+        var now: c_int = -1;
+        _ = c.sqlite3_db_config(handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, -1), &now);
+        try std.testing.expectEqual(want, now);
+    }
+    // Zova's vector tables, while another statement has begun and not ended.
+    conn.schemas_raw = true;
+    try db.begin();
+    try db.putVector("v", "k", .{ .f32 = &.{ 1, 1 } });
+    try db.exec("insert into f values ('two')");
+    try db.commit();
+    try std.testing.expect(try db.hasVector("v", "k"));
+    try expectHealthy(&db);
+}
+
+test "#644 mutations: each part of the fix is needed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The list read outside a cut: a store bound by a dead commit is used.
+    var caught = try DeadChange.sweepAll(.bind, &.{.none}, null, "list-raw", true);
+    std.debug.print("#644 mutation list-raw: {d}\n", .{caught});
+    try std.testing.expect(caught != 0);
+    // A writer's open reads the list while a dead bind is unresolved: one
+    // that is kept has only its pending key in it, and its slot is removed.
+    caught = try DeadChange.sweepAll(.bind, &.{.writer}, null, "reconcile-unresolved", true);
+    std.debug.print("#644 mutation reconcile-unresolved: {d}\n", .{caught});
+    try std.testing.expect(caught != 0);
+    caught = try (ReusedCookie{ .how = .open, .mutate = "schema-no-discard" }).sweepAll(true);
+    std.debug.print("#644 mutation schema-no-discard: {d}\n", .{caught});
+    try std.testing.expect(caught != 0);
+    caught = try (ReusedCookie{ .how = .refresh, .mutate = "attach-no-discard" }).sweepAll(true);
+    std.debug.print("#644 mutation attach-no-discard: {d}\n", .{caught});
+    try std.testing.expect(caught != 0);
+}
+
+/// An open beside `w` whose read or open of a WAL or database file fails
+/// once, at the `at`th: how it ended, and how many reads it tried again.
+/// Null: it made fewer.
+fn openFailingOnce(main: [:0]const u8, tag: [:0]const u8, at: usize) !?struct { ok: bool, retries: u64 } {
+    var buffer: [24]u8 = undefined;
+    cwal.fault.fail_seen = 0;
+    setFault(tag, try std.fmt.bufPrintSentinel(&buffer, "{d}", .{at}, 0));
+    defer setFault("", "");
+    var db = Database.openWithOptions(main, .{ .read_only = true, .busy_timeout_ms = 1000 }) catch {
+        return .{ .ok = false, .retries = 0 };
+    };
+    defer db.deinit();
+    if (cwal.fault.fail_seen < at) return null;
+    return .{ .ok = true, .retries = db.cwal_conn.?.stats.raw_retries };
+}
+
+test "#644: a read outside a cut that fails once is tried again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try createSet(main, try d.path("store.zova"));
+    var w = try openWaiting(main);
+    defer w.deinit();
+    try w.putVector("v", "k", .{ .f32 = &.{ 1, 1 } });
+    try w.exec("create table t(v)");
+    var failed: [2]usize = @splat(0);
+    for ([_][:0]const u8{ "", "raw-no-retry" }, &failed) |mutation, *n| {
+        setMutation(mutation);
+        defer setMutation("");
+        var retried: usize = 0;
+        for ([_][:0]const u8{ "read-wal", "read-db" }) |tag| {
+            var at: usize = 1;
+            while (try openFailingOnce(main, tag, at)) |end| : (at += 1) {
+                if (!end.ok) n.* += 1;
+                if (end.retries != 0) retried += 1;
+            }
+            std.debug.print("#644 {s} {s}: {d} reads, {d} opens failed, {d} retried\n", .{ mutation, tag, at - 1, n.*, retried });
+        }
+        try std.testing.expectEqual(mutation.len == 0, retried != 0);
+    }
+    try std.testing.expect(failed[0] < failed[1]);
+    try expectHealthy(&w);
+}
