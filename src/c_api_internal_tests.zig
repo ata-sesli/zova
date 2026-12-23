@@ -1110,6 +1110,30 @@ test "c abi maps incompatible storage formats to unsupported zova version" {
     try std.testing.expect(fixture_db == null);
 }
 
+test "c abi open names a bound store whose file is missing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try std.fmt.bufPrintSentinel(&main_buffer, ".zig-cache/tmp/{s}/main.zova", .{tmp.sub_path[0..]}, 0);
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try std.fmt.bufPrintSentinel(&store_buffer, ".zig-cache/tmp/{s}/vectors.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        try zova.createVectorStore(store_path);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindVectorStore(store_path);
+    }
+    try tmp.dir.rename("vectors.zova", tmp.dir, "moved.zova", std.testing.io);
+
+    var db: ?*zova_database = null;
+    var message: zova_message = .{ .data = null, .len = 0 };
+    defer zova_message_free(&message);
+    try std.testing.expectEqual(zova_status.NOT_ZOVA_DATABASE, zova_database_open(&.{ .path = main_path, .out_db = &db, .out_error_message = &message }));
+    const text = message.data.?[0..message.len];
+    try std.testing.expect(std.mem.indexOf(u8, text, "vector_store \"default\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, store_path) != null);
+}
+
 test "c abi open options validate flags and support read-only handles" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

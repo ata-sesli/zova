@@ -611,6 +611,36 @@ fn foreignPreparesDetail(path: []const u8) bool {
     return true;
 }
 
+/// The detail of an open refused because a commit marker names a store in
+/// `absent` slots, which the open did not have: the first of them that
+/// main's database file lists at a path with no file (#629). False, and no
+/// detail, when it lists none, as when only main's WAL holds the store's row.
+fn absentStoreDetail(path: [:0]const u8, routing: *const store_routing.Routing, absent: u32) bool {
+    if (absent == 0) return false;
+    var db = openImmutable(path) catch return false;
+    defer db.deinit();
+    var stmt = db.prepare("select slot, role, name, path, store_id, bound_set_id from _zova_bound_stores order by slot") catch return false;
+    defer stmt.deinit();
+    while ((stmt.step() catch return false) == .row) {
+        const slot = std.math.cast(u5, stmt.columnInt64(0)) orelse return false;
+        if (absent & (@as(u32, 1) << slot) == 0) continue;
+        var path_buffer: [max_path_bytes]u8 = undefined;
+        const store = store_routing.resolve(routing, .{
+            .slot = slot,
+            .role = stmt.columnText(1),
+            .name = stmt.columnText(2),
+            .store_id = stmt.columnText(4),
+            .bound_set_id = stmt.columnText(5),
+            .path = stmt.columnText(3),
+        }, &path_buffer) catch return false;
+        paths.ensurePathExists(store) catch {
+            bound_stores.missingStoreDetail(error.CommitSetNeedsRepair, stmt.columnText(1), stmt.columnText(2), store);
+            return true;
+        };
+    }
+    return false;
+}
+
 /// The detail of an open refused because a prepare file is damaged (#416).
 /// Names the first one.
 fn damagedPreparesDetail(path: []const u8) void {
@@ -737,7 +767,10 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             // (#594): list them again.
             if (is_standby and attempts < max_standby_open_attempts and standbyListMoved(path, members.cut_generation)) continue;
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
-            if (err == error.ProtocolViolation and (options.read_only or !foreignPreparesDetail(path))) damagedPreparesDetail(path);
+            if (err == error.ProtocolViolation) {
+                const named = if (routing) |r| absentStoreDetail(path, r, cwal.recovery_absent) else false;
+                if (!named and (options.read_only or !foreignPreparesDetail(path))) damagedPreparesDetail(path);
+            }
             return mapError(err);
         };
         if (!is_standby) {

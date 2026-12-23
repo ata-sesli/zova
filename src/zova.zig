@@ -1673,7 +1673,10 @@ pub const Database = struct {
             // The open skips a store whose file is gone, since main's
             // database file can still list one it unbound (#356); a store
             // the rows list must exist.
-            if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) try ensurePathExists(row.path);
+            if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) {
+                // A standby's row names the source's file, not its own.
+                if (cwal_set.isStandby(conn)) try ensurePathExists(row.path) else try ensureStoreExists(row.kind.role(), row.name, row.path);
+            }
         }
         if (@popCount(active & ~@as(u32, 1)) != rows.items.len) return error.BoundStoreInvalid;
         for (rows.items) |*row| {
@@ -6017,6 +6020,7 @@ const validateBoundStoreTable = @import("database/validation.zig").validateBound
 const ensureMainDatabaseRole = @import("database/validation.zig").ensureMainDatabaseRole;
 
 const attachStore = @import("database/bound_stores.zig").attachStore;
+const ensureStoreExists = @import("database/bound_stores.zig").ensureStoreExists;
 
 /// Kind of a bound store: object, vector or graph.
 pub const StoreKind = @import("database/bound_stores.zig").StoreKind;
@@ -6453,6 +6457,7 @@ comptime {
         _ = @import("database_filesystem_tests.zig");
         _ = @import("database_windows_tests.zig");
         _ = @import("database_journal_mode_tests.zig");
+        _ = @import("database_moved_store_tests.zig");
         _ = @import("database/filesystem.zig");
     }
 }
