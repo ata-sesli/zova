@@ -9,6 +9,7 @@ on:
       - src/**
       - tests/**
       - build.zig
+      - prototypes/cwal/**
       - .github/workflows/windows-cwal.yml
   workflow_dispatch:
 
@@ -49,3 +50,82 @@ jobs:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
       - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout ${{ matrix.suite.test_timeout || '5m' }}
+
+  # The programs of the crash and power-loss harness (prototypes/cwal, #305):
+  # that each kind of command works on Windows. The qualification runs
+  # themselves are too long for a pull request.
+  harness:
+    name: Windows CWAL harness (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build
+        run: |
+          (cd prototypes/cwal && zig build -Dimpl=integrated -Dtest-hooks=true)
+          zig build cwal-membership-driver
+      - name: Commands of the set driver
+        run: |
+          set -x
+          cwal=prototypes/cwal/zig-out/bin/cwal.exe
+          d=$RUNNER_TEMP/set; mkdir "$d"
+          "$cwal" nseed "$d" --files 3
+          "$cwal" nwriter "$d" --files 3 --rounds 50
+          "$cwal" nreader "$d" --files 3 --duration-ms 500
+          "$cwal" state "$d"
+          "$cwal" ncheck "$d" --files 3
+          # A crash with an open transaction ends as a kill from outside
+          # does, not with one of the driver's own codes (0 to 4).
+          rc=0; printf 'begin\ninsert into main.t values (1000000,0,0,0,x%s)\n!crash\n' "''" | "$cwal" nexec "$d" --files 3 || rc=$?
+          echo "exit code $rc"; test "$rc" -gt 4
+          "$cwal" ncheck "$d" --files 3
+          for mode in plain cwal; do
+            m=$RUNNER_TEMP/sem-$mode; mkdir "$m"
+            "$cwal" nseed "$m" --files 3
+            "$cwal" nsem "$m" --files 3 --mode $mode --rounds 64 --seed 1
+            "$cwal" ncheck "$m" --files 3 --mode $mode
+          done
+      - name: Power loss in a commit
+        run: |
+          set -x
+          cwal=prototypes/cwal/zig-out/bin/cwal.exe
+          for at in 60 200 400; do
+            d=$RUNNER_TEMP/loss-$at; mkdir "$d"
+            "$cwal" nseed "$d" --files 3
+            rc=0; CWAL_POWERLOSS=1 CWAL_CRASH_SEED=1 CWAL_CRASH_AT=$at "$cwal" nwriter "$d" --files 3 --rounds 50 || rc=$?
+            echo "exit code $rc"; test "$rc" -gt 4
+            "$cwal" ncheck "$d" --files 3
+          done
+      - name: Workload and its counters
+        run: |
+          set -x
+          cwal=prototypes/cwal/zig-out/bin/cwal.exe
+          d=$RUNNER_TEMP/work; mkdir "$d"
+          "$cwal" wseed "$d" --docs 200 --big 1 --big-mib 1
+          "$cwal" wrun "$d" --mode cwal --scenario mixed --duration-s 3 --readers 2 | tee "$RUNNER_TEMP/wrun.txt"
+          "$cwal" wcheck "$d" --mode cwal
+          # Handles, working set, CPU time and bytes written are counted.
+          grep '^resources ' "$RUNNER_TEMP/wrun.txt" | grep -vE ' (cpu_s|writer_cpu_s|max_rss_mb|peak_rss_mb|wchar_mb)=0\.0+ | peak_fds=0 '
+      - name: Commands of the membership driver
+        run: |
+          set -x
+          memb=zig-out/bin/zova-cwal-membership.exe
+          d=$RUNNER_TEMP/memb; mkdir "$d"
+          "$memb" create "$d" 3 2
+          "$memb" writer "$d" 1 1 30 > "$RUNNER_TEMP/out.txt"
+          sed -n 's/\r$//; s/^ack //p' "$RUNNER_TEMP/out.txt" > "$RUNNER_TEMP/acks.txt"
+          test "$(wc -l < "$RUNNER_TEMP/acks.txt")" -eq 30
+          "$memb" bind "$d" 3
+          "$memb" unbind "$d" 1
+          "$memb" reader "$d" 500
+          "$memb" check "$d" "$RUNNER_TEMP/acks.txt"
