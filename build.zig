@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         if (sqlite_invariants) &.{"-DSQLITE_DEBUG"} else &.{},
     }) catch @panic("out of memory");
     // CI runs these suites in a job of their own (.github/workflows/ci.yml).
-    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true, but false on Windows, where test-replication-crash does not run yet: #305)") orelse (target.result.os.tag != .windows);
+    const crash_suites = b.option(bool, "crash-suites", "Include test-cwal-membership, test-replication-crash and test-online-index-crash in test and the other steps that run them (default true)") orelse true;
     const package_version = packageVersion(b);
     // Gate S S1 (#370): every power-loss sweep of the hooked suites runs
     // once per seed round; this build runs the rounds of one shard.
@@ -1142,8 +1142,7 @@ pub fn build(b: *std.Build) void {
                 "replicated_prepare_reenable_tests",
                 "replicated_prepare_process_tests",
                 "replicated_prepare_remint_tests",
-                // One standby test that needs the hooks. It is here because
-                // test-replication-crash does not run on Windows (#305).
+                // One standby test that needs the hooks.
                 "replication_standby_tests promotion suite",
                 "promotion: another handle finishes it",
             },

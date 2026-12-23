@@ -565,6 +565,15 @@ test "standby create: refuses a bootstrap without its prepared file, with a dama
 /// synced, after it, and before and after `position`.
 pub const export_kill_points = [_][]const u8{ "export-member", "export-prepared", "export-copied", "export-position" };
 
+/// A fresh handle: the parent's stays as it is.
+fn exportKilled(main: [:0]const u8, bootstrap: [:0]const u8, at: []const u8) !void {
+    var db = try fx.open(main);
+    exit_at = at;
+    cwal.test_delay.point_hook = exitAt;
+    _ = try db.exportBootstrap(bootstrap, null);
+    return error.PointNotReached;
+}
+
 /// An export killed at `at`, with a prepare open: before `position` the
 /// bootstrap is refused; at `export-position` (written) it is complete,
 /// and a standby imports its open prepare (#416). Needs CWAL's test hooks:
@@ -578,19 +587,8 @@ pub fn checkExportKill(at: []const u8) !void {
     defer other.deinit();
     const xid = xidOf(30);
     try src_fx.prepare(&other, .main, xid, 800);
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        // A fresh handle: the parent's stays as it is.
-        var db = fx.open(set.main) catch std.c._exit(3);
-        exit_at = at;
-        cwal.test_delay.point_hook = exitAt;
-        _ = db.exportBootstrap(set.bootstrap, null) catch std.c._exit(3);
-        std.c._exit(4);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    try testing.expectEqual(@as(c_int, 0), status);
+    var child = try cwal_child.spawn(exportKilled, .{ set.main, set.bootstrap, at }, .{});
+    try child.finish();
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const complete = std.mem.eql(u8, at, "export-position");
     try testing.expectEqual(complete, exists(try pathIn(&buffer, set.bootstrap, sidecar_module.bootstrap_position_name)));
