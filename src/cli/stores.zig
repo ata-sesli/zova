@@ -8,6 +8,7 @@ const ExitCode = @import("common.zig").ExitCode;
 const ObjectStoreAction = @import("types.zig").ObjectStoreAction;
 const ObjectStoreCommandArgs = @import("types.zig").ObjectStoreCommandArgs;
 const OutputFormat = @import("types.zig").OutputFormat;
+const RelocateStoresArgs = @import("types.zig").RelocateStoresArgs;
 const SplitCommandArgs = @import("types.zig").SplitCommandArgs;
 const SplitRole = @import("types.zig").SplitRole;
 const argsContain = @import("parse.zig").argsContain;
@@ -17,11 +18,16 @@ const objectStoreUsageMessage = @import("parse.zig").objectStoreUsageMessage;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const openManagementDatabase = @import("common.zig").openManagementDatabase;
 const parseObjectStoreCommandArgs = @import("parse.zig").parseObjectStoreCommandArgs;
+const parseRelocateStoresArgs = @import("parse.zig").parseRelocateStoresArgs;
 const parseSplitCommandArgs = @import("parse.zig").parseSplitCommandArgs;
+const parseStoreMove = @import("parse.zig").parseStoreMove;
+const invalid_store_move_message = @import("parse.zig").invalid_store_move_message;
+const relocateStoresUsageMessage = @import("parse.zig").relocateStoresUsageMessage;
 const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const splitUsageMessage = @import("parse.zig").splitUsageMessage;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const vectorStoreUsageMessage = @import("parse.zig").vectorStoreUsageMessage;
+const writeErrorLine = @import("render.zig").writeErrorLine;
 const writeJsonErrorWithKind = @import("render.zig").writeJsonErrorWithKind;
 const writeJsonErrorWithKindAndMessage = @import("render.zig").writeJsonErrorWithKindAndMessage;
 const writeJsonString = @import("render.zig").writeJsonString;
@@ -67,10 +73,71 @@ pub fn splitCommand(
     return ExitCode.ok;
 }
 
+/// `relocate-stores`: save the new paths of stores whose files were moved, so
+/// that a CWAL set opens again. It opens the set itself: no command can open
+/// a set with a missing store.
+pub fn relocateStoresCommand(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const command = "relocate-stores";
+    const parsed = parseRelocateStoresArgs(args) catch |err| {
+        const format: OutputFormat = if (argsContain(args, "--json")) .json else .text;
+        return usageErrorFormat(stderr, command, format, relocateStoresUsageMessage(err));
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var moves: std.ArrayList(zova.StoreMove) = .empty;
+    for (parsed.moves) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) continue;
+        const move = parseStoreMove(arg) orelse return usageErrorFormat(stderr, command, parsed.format, invalid_store_move_message);
+        try moves.append(arena.allocator(), .{ .kind = move.kind, .name = move.name, .path = try arena.allocator().dupeSentinel(u8, move.path, 0) });
+    }
+
+    const main_z = try arena.allocator().dupeSentinel(u8, parsed.main_path, 0);
+    const result = zova.Database.relocateStores(main_z, moves.items, .{}) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.main_path, err, splitErrorFormat);
+    try writeRelocateStoresSuccess(stdout, parsed, moves.items, result);
+    return ExitCode.ok;
+}
+
+const unproven_message = "nothing shows that this file is the newest copy of the store; if an older copy exists elsewhere, compare them before writing";
+
+fn writeRelocateStoresSuccess(stdout: *std.Io.Writer, parsed: RelocateStoresArgs, moves: []const zova.StoreMove, result: zova.RelocateResult) !void {
+    switch (parsed.format) {
+        .text => {
+            try stdout.print("relocate-stores: ok\nmain_path: {s}\n", .{parsed.main_path});
+            for (moves, 0..) |move, index| {
+                const unproven = result.unproven >> @intCast(index) & 1 != 0;
+                try stdout.print("store: kind={s} name={s} path={s} proven={}\n", .{ @tagName(move.kind), move.name, move.path, !unproven });
+                if (unproven) try stdout.print("warning: {s}: " ++ unproven_message ++ "\n", .{move.path});
+            }
+        },
+        .json => {
+            try stdout.print("{{\n  \"cli_json_version\": {d},\n  \"status\": \"ok\",\n  \"command\": \"relocate-stores\",\n  \"main_path\": ", .{cli_json_version});
+            try writeJsonString(stdout, parsed.main_path);
+            try stdout.writeAll(",\n  \"stores\": [");
+            for (moves, 0..) |move, index| {
+                const unproven = result.unproven >> @intCast(index) & 1 != 0;
+                try stdout.print("{s}\n    {{\"kind\": \"{s}\", \"name\": ", .{ if (index == 0) "" else ",", @tagName(move.kind) });
+                try writeJsonString(stdout, move.name);
+                try stdout.writeAll(", \"path\": ");
+                try writeJsonString(stdout, move.path);
+                try stdout.print(", \"proven\": {}", .{!unproven});
+                if (unproven) try stdout.writeAll(", \"warning\": \"" ++ unproven_message ++ "\"");
+                try stdout.writeAll("}");
+            }
+            try stdout.writeAll("\n  ]\n}\n");
+        },
+    }
+}
+
 fn splitErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     switch (format) {
-        .text => try stderr.print("{s}: failed: {s}\n", .{ command, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, "operation failed", @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}: failed", .{command}, err),
+        .json => try writeJsonErrorWithKind(stderr, command, "operation failed", err),
     }
     return ExitCode.open;
 }
@@ -307,13 +374,13 @@ fn graphStoreCommandName(action: ObjectStoreAction) []const u8 {
 fn objectStoreErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     switch (format) {
         .text => {
-            try stderr.print("{s}: failed: {s}\n", .{ command, @errorName(err) });
+            try writeErrorLine(stderr, "{s}: failed", .{command}, err);
             if (err == error.BoundStoreLimit) try stderr.writeAll(bound_store_limit_message ++ "\n");
         },
         .json => if (err == error.BoundStoreLimit)
             try writeJsonErrorWithKindAndMessage(stderr, command, "operation failed", @errorName(err), bound_store_limit_message)
         else
-            try writeJsonErrorWithKind(stderr, command, "operation failed", @errorName(err)),
+            try writeJsonErrorWithKind(stderr, command, "operation failed", err),
     }
     return ExitCode.open;
 }

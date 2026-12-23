@@ -1,7 +1,8 @@
 # Opening and repairing a CWAL set after a store file moved
 
-Status: **approved 2026-12-23, not implemented yet.** The maintainer approved
-all seven decisions in section 1 as recommended. The repair is #629.
+Status: **approved 2026-12-23, being implemented in #629** in the four parts of
+section 8.4. The maintainer approved all seven decisions in section 1 as
+recommended, and later that day one more Zig function, `takeErrorDetail` (D2).
 
 Code references are to `666fa919` (main after 2.0.0-alpha.1). Results marked
 "reproduced" were run on Linux (btrfs) with small databases, through the CLI of
@@ -33,7 +34,7 @@ Decisions, all approved on 2026-12-23:
 | # | Decision | Approved |
 |---|---|---|
 | D1 | The way to repair (section 3) | Option C: a new call without a handle |
-| D2 | New public surface: one Zig function, one C function with two structs, one CLI command, one function per binding (section 8) | Yes, and nothing public beyond it; numeric ABI stays 2.0.0 because 2.0.0 is not final |
+| D2 | New public surface: one Zig function, one C function with two structs, one CLI command, one function per binding (section 8) | Yes, and nothing public beyond it; numeric ABI stays 2.0.0 because 2.0.0 is not final. Added on 2026-12-23: the Zig function `takeErrorDetail`, with which the CLI prints the detail of an error. The C ABI and the bindings already give it |
 | D3 | An older copy of the right store cannot always be recognized (section 4.3) | Accept it with a warning in the result; do not refuse |
 | D4 | Keep a missing store's file stamp in `-cwal-snap` when an open fails, so that the warning in D3 can be avoided in the usual case (section 4.3) | Yes; same layout, but it changes what the file holds |
 | D5 | Refuse the repair when recovery would roll back a commit (section 5) | Refuse |
@@ -190,9 +191,9 @@ path, through the existing `filesystem.setDetail`. The same applies to
 binding row into a path for every reader of the store list, and already applies
 an override for stores of a promoted standby. The repair adds an override that
 exists only in memory, is found by kind and name, and may hold an absolute path.
-`refuseCwalMemberOutOfWal` (`src/zova.zig:1478`) reads `row.path` directly and
-must use the same resolver. Otherwise a foreign file at the old path stops the
-repair.
+`refuseCwalMemberOutOfWal` (`src/zova.zig:1478`) reads the paths through that
+resolver already, on a connection of its own that needs the override too.
+Otherwise a foreign file at the old path stops the repair.
 
 Then one commit to main sets the path, with the full-key `UPDATE` of
 `pathCommit` (`src/database/cwal_set.zig:3003`), and main is checkpointed.
@@ -226,8 +227,9 @@ In this order. Checks 1 to 5 run before recovery changes anything.
   untouched and gets no `-wal`, `-shm` or `-cwal-*` files.
 - Check 4 may have to read through the WAL: after a crash soon after `bind`, the
   `bound_set_id` can be in the store's WAL only, and the binding row in main's
-  WAL only. That read can create a `-shm`. **This is the part with the most
-  uncertainty and should be prototyped first.**
+  WAL only. The prototype showed that this works: the check runs inside
+  recovery, on the connections that own the members, before recovery changes a
+  file.
 - Check 5 compares files, not names. If the old path is a symbolic link to the
   new file, it is the same file and the repair goes on.
 - Check 6 is needed because a process that still has the renamed file open locks
@@ -255,6 +257,13 @@ Approved (D3, D4):
 
 - Keep the old stamp for a slot whose store is missing. The layout stays the
   same. A wrong stamp can only cause the markers to be read, which is safe.
+- Keep no stamp for a member whose WAL still has frames after the close (a
+  checkpoint that failed or was not allowed, for example for a store that a
+  prepared transaction holds, frames a replication source has not copied, or a
+  reader outside Zova). The file alone lacks the commits in that WAL; with a
+  stamp, a file moved without its WAL was reported as proven although it had
+  lost them (reproduced, then fixed). A store moved together with such a WAL is
+  therefore reported as not proven.
 - The result says for each store whether size and mtime match the stamp.
 - If they do not, the repair still succeeds, and the result and the CLI say
   that the file could not be shown to be the newest copy.
@@ -355,9 +364,9 @@ writes nothing to the set.
 | `-cwal-snap` | Same layout; a missing store's stamp is kept, not erased | D4 |
 | Error codes | **None new** | not needed |
 | Error messages | Name the missing store and its path | not needed |
-| Zig API | New `relocateStores` and its types | D2 |
+| Zig API | New `relocateStores` and its types; new `takeErrorDetail` | D2 |
 | C ABI | New `zova_database_relocate_stores`, a request struct and a move struct. No existing struct or function changes | D2 |
-| CLI | New `relocate-stores` | D2 |
+| CLI | New `relocate-stores`; text errors end with the detail, if there is one | D2 |
 | Rust, Python, Go, JavaScript | One new function each. Not in `zova-wasm`, which has no bound stores | D2 |
 
 The C request holds the main path, the array of moves (member, name, path) with

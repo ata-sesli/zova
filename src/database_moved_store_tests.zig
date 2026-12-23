@@ -13,14 +13,14 @@ const testing = std.testing;
 
 /// A set in its own directory: main, an object store `default` in the same
 /// directory, and a vector store `images` in `stores/`.
-const Set = struct {
+pub const Set = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     main: [:0]const u8,
     objects: [:0]const u8,
     images: [:0]const u8,
 
-    fn init(protocol: CommitProtocol) !Set {
+    pub fn init(protocol: CommitProtocol) !Set {
         var set: Set = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .main = undefined, .objects = undefined, .images = undefined };
         errdefer set.deinit();
         set.main = try set.path("main.zova");
@@ -45,17 +45,17 @@ const Set = struct {
         return set;
     }
 
-    fn deinit(set: *Set) void {
+    pub fn deinit(set: *Set) void {
         set.arena.deinit();
         set.tmp.cleanup();
     }
 
-    fn path(set: *Set, name: []const u8) ![:0]const u8 {
+    pub fn path(set: *Set, name: []const u8) ![:0]const u8 {
         const buffer = try set.arena.allocator().alloc(u8, std.fs.max_path_bytes);
         return testingDbPath(buffer, set.tmp.sub_path[0..], name);
     }
 
-    fn rename(set: *Set, from: []const u8, to: []const u8) !void {
+    pub fn rename(set: *Set, from: []const u8, to: []const u8) !void {
         try set.tmp.dir.rename(from, set.tmp.dir, to, testing.io);
     }
 
@@ -69,7 +69,7 @@ const Set = struct {
     }
 
     /// Both opens fail with `err`, whose detail names `store` and `file`.
-    fn expectMissing(set: *Set, err: zova.Error, store: []const u8, file: []const u8) !void {
+    pub fn expectMissing(set: *Set, err: zova.Error, store: []const u8, file: []const u8) !void {
         for ([_]bool{ false, true }) |read_only| {
             try testing.expectError(err, Database.openWithOptions(set.main, .{ .read_only = read_only }));
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
@@ -78,7 +78,7 @@ const Set = struct {
         }
     }
 
-    fn expectOpens(set: *Set) !void {
+    pub fn expectOpens(set: *Set) !void {
         var db = try Database.open(set.main);
         defer db.deinit();
         var stores = try db.listStores(testing.allocator);

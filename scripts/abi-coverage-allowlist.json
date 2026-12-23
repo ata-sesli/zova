@@ -1,7 +1,11 @@
 {
   "go": {
     "zova_object_id_from_bytes": "ObjectIDFor computes the same SHA-256 identity in Go with crypto/sha256, without a cgo call",
-    "zova_object_chunk_id_from_bytes": "ObjectChunkIDFor computes the same SHA-256 identity in Go with crypto/sha256, without a cgo call"
+    "zova_object_chunk_id_from_bytes": "ObjectChunkIDFor computes the same SHA-256 identity in Go with crypto/sha256, without a cgo call",
+    "zova_database_relocate_stores": "wrapped by the bindings change of #629, which removes this entry"
+  },
+  "rust": {
+    "zova_database_relocate_stores": "wrapped by the bindings change of #629, which removes this entry"
   },
   "wasm": {
     "zova_database_backup": "browsers use zova_database_backup_with_progress, which reports progress and can be cancelled",
@@ -26,6 +30,7 @@
     "zova_database_bind_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_split_store": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_unbind_store": "a named browser database is one file, and bound stores are separate files attached by path",
+    "zova_database_relocate_stores": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_bound_store_info": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_bound_store_info_free": "a named browser database is one file, and bound stores are separate files attached by path",
     "zova_database_list_stores": "a named browser database is one file, and bound stores are separate files attached by path",

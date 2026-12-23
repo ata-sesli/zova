@@ -3,3 +3,7 @@
 test "database_cwal_membership_tests suite" {
     _ = @import("database_cwal_membership_tests.zig");
 }
+
+test "database_relocate_crash_tests suite" {
+    _ = @import("database_relocate_crash_tests.zig");
+}

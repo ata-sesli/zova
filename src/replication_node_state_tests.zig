@@ -823,6 +823,32 @@ pub fn checkMismatchedOverride() !void {
     try expectEveryPathAt(&set, &tmp, set.store);
 }
 
+test "routing: a relocation wins over the override of a promoted set and drops it, also when a crash left it behind" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: RoutedSet = .{};
+    try set.init(&tmp, "set");
+    try set.forgeOverride(true);
+    try set.moveStore();
+    try expectEveryPathAt(&set, &tmp, set.moved);
+    // The file the override names moves; main's row still has `set.store`.
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const again = try std.fmt.bufPrintSentinel(&buffer, "{s}/again.zova", .{set.dir}, 0);
+    const cwd = std.Io.Dir.cwd();
+    try std.Io.Dir.rename(cwd, set.moved, cwd, again, io());
+    const moves = [_]zova.StoreMove{.{ .kind = .vector, .name = "images", .path = again }};
+    for ([_]bool{ false, true }) |left_behind| {
+        // As after a kill between the commit and the drop: main's row has
+        // the new path, the override the old one.
+        if (left_behind) try set.forgeOverride(true);
+        _ = try Database.relocateStores(set.main, &moves, .{});
+        const node = (try node_state.read(set.main)).?;
+        for (node.overrides[0..node.override_count]) |*o| try testing.expect(!std.mem.eql(u8, o.name(), "images"));
+        try expectEveryPathAt(&set, &tmp, again);
+    }
+}
+
 test "routing: a mismatched override is inert on every path; main's row names the file" {
     if (!cwal_set.available) return error.SkipZigTest;
     try checkMismatchedOverride();

@@ -37,8 +37,8 @@ mod vector;
 mod wal;
 
 pub use bound_store::{
-    create_store, BoundStoreInfo, SplitStoreCounts, StoreEntry, StoreKind, StoreRole,
-    DEFAULT_STORE_NAME,
+    create_store, relocate_stores, BoundStoreInfo, SplitStoreCounts, StoreEntry, StoreKind,
+    StoreMove, StoreRole, DEFAULT_STORE_NAME,
 };
 pub use database::{
     abi_version, abi_version_string, migrate_database, migrate_database_with_extensions,

@@ -27,6 +27,7 @@ const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const reclaimUsageMessage = @import("parse.zig").reclaimUsageMessage;
 const progress_output = @import("progress.zig");
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
+const writeErrorLine = @import("render.zig").writeErrorLine;
 const writeJsonErrorWithKind = @import("render.zig").writeJsonErrorWithKind;
 const writeJsonString = @import("render.zig").writeJsonString;
 
@@ -76,7 +77,7 @@ fn migrateErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, err: anyerro
         .text => if (refusal) |message| {
             try stderr.print("{s}: {s}: {s}: {s}\n", .{ command, label, @errorName(err), message });
         } else {
-            try stderr.print("{s}: {s}: {s}\n", .{ command, label, @errorName(err) });
+            try writeErrorLine(stderr, "{s}: {s}", .{ command, label }, err);
         },
         .json => if (refusal) |message| {
             try stderr.writeAll("{\n");
@@ -91,7 +92,7 @@ fn migrateErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, err: anyerro
             try writeJsonString(stderr, message);
             try stderr.writeAll("\n}\n");
         } else {
-            try writeJsonErrorWithKind(stderr, command, label, @errorName(err));
+            try writeJsonErrorWithKind(stderr, command, label, err);
         },
     }
     return exit_code;

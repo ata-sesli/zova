@@ -1,0 +1,265 @@
+//! Repair the recorded paths of bound stores whose files were moved or
+//! renamed (#629; notes/cwal-moved-store-file.md). `relocateStores` opens a
+//! CWAL set with the new paths held in memory (`store_routing.Routing.moves`),
+//! lets the normal recovery and identity checks run, saves the paths in one
+//! commit to main, and closes.
+//!
+//! Before recovery changes a file, `verify` checks each file through its WAL
+//! against main's binding row: a bind's `bound_set_id` can be in the WAL
+//! only. Recovery then refuses to roll back a commit, since an older copy of
+//! a store looks like a commit the crash interrupted.
+
+const std = @import("std");
+const sqlite = @import("../sqlite.zig");
+const bound_stores = @import("bound_stores.zig");
+const cwal_set = @import("cwal_set.zig");
+const filesystem = @import("filesystem.zig");
+const metadata = @import("metadata.zig");
+const paths = @import("paths.zig");
+const store_routing = @import("store_routing.zig");
+const wal_mode = @import("wal.zig");
+const max_path_bytes = @import("../cwal/path_limit.zig").max_path_bytes;
+
+const Error = @import("types.zig").Error;
+const StoreMove = bound_stores.StoreMove;
+const max_moves = @import("types.zig").max_bound_store_slot;
+const available = cwal_set.available;
+const mutated = cwal_set.mutated;
+const cwal = if (available) @import("../cwal/cwal.zig") else struct {};
+const allocator = std.heap.c_allocator;
+
+/// The relocation an open runs for (`cwal_set.open`).
+pub const Relocation = struct {
+    engine: if (available) cwal.Relocation else void = undefined,
+    moves: []const StoreMove,
+    /// The set's routing, with the moves, while the open runs.
+    routing: *const store_routing.Routing = undefined,
+    /// The slot of each move, once `verify` found it.
+    slots: [max_moves]u8 = @splat(0),
+    /// Why `verify` refused the open.
+    refusal: ?Error = null,
+
+    pub fn init(moves: []const StoreMove) Relocation {
+        return .{ .engine = .{ .verify = verify }, .moves = moves };
+    }
+
+    pub fn of(engine: *cwal.Relocation) *Relocation {
+        return @fieldParentPtr("engine", engine);
+    }
+
+    /// The error of an open that recovery stopped for this relocation, with
+    /// its detail; null if another check failed the open.
+    pub fn refusedError(self: *const Relocation, main_path: []const u8) ?Error {
+        if (!self.engine.refused) return null;
+        if (!self.engine.torn) if (self.refusal) |err| return err;
+        filesystem.setDetail(error.CommitSetNeedsRepair, "a crash interrupted a commit of {s}, or a store file is an older copy of the one that was moved; nothing was changed. If the files are the newest, put them, or symbolic links to them, back at their recorded paths, open the set read-write once, then relocate the stores", .{main_path});
+        return error.CommitSetNeedsRepair;
+    }
+
+    /// Bit i: nothing shows that the file of `moves[i]` is the newest copy.
+    pub fn unproven(self: *const Relocation) u32 {
+        var bits: u32 = 0;
+        for (self.moves, 0..) |_, i| {
+            if (self.engine.unchanged & (@as(u32, 1) << @intCast(self.slots[i])) == 0) bits |= @as(u32, 1) << @intCast(i);
+        }
+        return bits;
+    }
+};
+
+/// The checks that need no lock and write nothing: a file that is not a
+/// store of this set is refused as it was, with no file made beside it.
+pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (moves.len == 0 or moves.len > max_moves) return error.InvalidArgument;
+    for (moves, 0..) |move, i| {
+        if (!bound_stores.isValidStoreName(move.name)) return error.InvalidArgument;
+        for (moves[0..i]) |other| {
+            if (other.kind == move.kind and std.mem.eql(u8, other.name, move.name)) return error.InvalidArgument;
+        }
+        if (!paths.isZovaPath(move.path)) return error.NotZovaPath;
+        try paths.ensurePathExists(move.path);
+        try filesystem.requireWritableLocal(move.path);
+        if (!filesystem.isWritable(move.path)) {
+            filesystem.setDetail(error.ReadOnly, "{s} is not writable", .{move.path});
+            return error.ReadOnly;
+        }
+        const file = cwal.fileId(move.path) orelse return error.CantOpen;
+        if (file.links > 1) {
+            filesystem.setDetail(error.MemberOwned, "{s} has more than one hard link", .{move.path});
+            return error.MemberOwned;
+        }
+        for (moves[0..i]) |other| {
+            if (cwal.fileId(other.path)) |o| if (o.same(file)) return error.InvalidArgument;
+        }
+        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseMemberOutOfWal(move.path, "rollback");
+    }
+    // Main's database file, without its WAL, can lack the row of a new bind;
+    // `verify` reads through the WAL. Either file can also be torn by an
+    // interrupted checkpoint, which recovery repairs.
+    var db = cwal_set.openImmutable(main_path) catch return;
+    defer db.deinit();
+    var rows = bound_stores.loadBoundStoreRows(allocator, &db) catch return;
+    defer rows.deinit(allocator);
+    for (moves) |move| for (rows.items) |*row| {
+        if (row.kind != move.kind or !std.mem.eql(u8, row.name, move.name)) continue;
+        const id = fileStoreId(move.path) catch |err| switch (err) {
+            error.Corrupt => continue,
+            error.NoMemory => return err,
+            else => return notTheStore(move),
+        };
+        defer allocator.free(id);
+        if (!std.mem.eql(u8, id, row.store_id)) return notTheStore(move);
+    };
+}
+
+/// A set in plain WAL mode: its stores are bound again instead.
+pub fn refusePlain() Error {
+    filesystem.setDetail(error.Misuse, "the set is in plain WAL mode, where a moved store file is bound again at its new path instead", .{});
+    return error.Misuse;
+}
+
+fn notTheStore(move: StoreMove) Error {
+    filesystem.setDetail(error.BoundStoreInvalid, "{s} is not the file of the {s} \"{s}\" that this set has bound", .{ move.path, move.kind.role(), move.name });
+    return error.BoundStoreInvalid;
+}
+
+/// The store id in the database file at `path`, without its WAL.
+fn fileStoreId(path: [:0]const u8) Error![]u8 {
+    var db = try cwal_set.openImmutable(path);
+    defer db.deinit();
+    return metadata.objectStoreIdAlloc(allocator, &db);
+}
+
+/// `cwal.Relocation.verify`: recovery owns every member through `owners`
+/// and has changed nothing yet.
+pub fn verify(engine: *cwal.Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sqlite3) cwal.Error!void {
+    const self = Relocation.of(engine);
+    verifyAll(self, conn, owners) catch |err| {
+        self.refusal = err;
+        if (!engine.unbound) return error.ProtocolViolation;
+    };
+}
+
+fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sqlite3) Error!void {
+    var main: sqlite.Database = .{ .handle = owners[0] orelse return error.ReadOnly };
+    // The rows as recorded, through main's WAL and any override: this
+    // connection's own routing has no moves.
+    var rows = try bound_stores.loadBoundStoreRows(allocator, &main);
+    defer rows.deinit(allocator);
+    for (self.moves, 0..) |move, i| {
+        const row = findRow(rows.items, move) orelse {
+            filesystem.setDetail(error.BoundStoreNotFound, "the set has no {s} \"{s}\"", .{ move.kind.role(), move.name });
+            return error.BoundStoreNotFound;
+        };
+        try verifyMove(self, conn, owners, move, row);
+        self.slots[i] = row.slot;
+        const bit = @as(u32, 1) << @intCast(row.slot);
+        if (self.engine.unchanged & bit == 0) conn.unsaved |= bit;
+    }
+    // A store that is missing and not moved would fail the open later,
+    // after recovery changed the set.
+    for (rows.items) |*row| {
+        for (self.moves) |move| {
+            if (row.kind == move.kind and std.mem.eql(u8, row.name, move.name)) break;
+        } else try bound_stores.ensureStoreExists(row.kind.role(), row.name, row.path);
+    }
+}
+
+fn findRow(rows: []const bound_stores.BoundStoreRow, move: StoreMove) ?*const bound_stores.BoundStoreRow {
+    for (rows) |*row| if (row.kind == move.kind and std.mem.eql(u8, row.name, move.name)) return row;
+    return null;
+}
+
+/// Check one move against its `row`, whose path is the recorded one.
+fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sqlite3, move: StoreMove, row: *const bound_stores.BoundStoreRow) Error!void {
+    const slot = row.slot;
+    if (!conn.has(slot)) return if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) != 0) error.MemberOwned else error.CantOpen;
+    var store: sqlite.Database = .{ .handle = owners[slot] orelse return error.ReadOnly };
+    const store_id = move.kind.validateStandaloneAlloc(allocator, &store) catch |err| return switch (err) {
+        error.NoMemory, error.Busy => err,
+        else => notTheStore(move),
+    };
+    defer allocator.free(store_id);
+    if (!std.mem.eql(u8, store_id, row.store_id)) return notTheStore(move);
+    const set_id = try metadata.metadataValueAlloc(allocator, &store, "bound_set_id");
+    defer if (set_id) |id| allocator.free(id);
+    if (set_id == null) self.engine.unbound = true;
+    if ((set_id == null or !std.mem.eql(u8, set_id.?, row.bound_set_id)) and !mutated("relocate-any-bind")) {
+        filesystem.setDetail(error.BoundStoreInvalid, "{s} is a copy of the {s} \"{s}\" from before it was last bound", .{ move.path, move.kind.role(), move.name });
+        return error.BoundStoreInvalid;
+    }
+    try checkOldPath(move, row.path, store_id);
+}
+
+/// The recorded path `old` must not hold what the new file may lack: another
+/// copy of the store, or a WAL that was left behind.
+fn checkOldPath(move: StoreMove, old: []const u8, store_id: []const u8) Error!void {
+    var old_buffer: [max_path_bytes + 1]u8 = undefined;
+    const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
+    if (cwal.fileId(old_z)) |file| {
+        // A symbolic link at the old path is the same file.
+        if (file.same(cwal.fileId(move.path) orelse return error.CantOpen)) return;
+        const old_id: ?[]u8 = fileStoreId(old_z) catch |err| switch (err) {
+            error.NoMemory => return err,
+            else => null,
+        };
+        defer if (old_id) |id| allocator.free(id);
+        if (old_id != null and std.mem.eql(u8, old_id.?, store_id)) {
+            filesystem.setDetail(error.BoundStoreExists, "the recorded path {s} also holds a copy of the {s} \"{s}\"; keep the newer file and remove the other", .{ old, move.kind.role(), move.name });
+            return error.BoundStoreExists;
+        }
+    }
+    if (mutated("relocate-ignores-old-wal")) return;
+    for ([_][]const u8{ "-wal", cwal_set.hidden_wal_suffix }) |suffix| {
+        var wal_buffer: [max_path_bytes + 8]u8 = undefined;
+        const wal = std.fmt.bufPrintSentinel(&wal_buffer, "{s}{s}", .{ old, suffix }, 0) catch return error.CantOpen;
+        const stamp = cwal.os.fileStamp(wal.ptr) orelse continue;
+        if (stamp.size <= cwal.wal_header_size) continue;
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} holds commits that may be missing from the {s} \"{s}\"; move it to {s}{s}, or elsewhere if it is another database's", .{ wal, move.kind.role(), move.name, move.path, suffix });
+        return error.CommitSetNeedsRepair;
+    }
+}
+
+/// The path column of every moved store, in one commit to main; then main's
+/// database file takes it, and a promoted set's overrides of the moved
+/// stores, which would win over the column, are dropped (#406). `Busy` while
+/// another handle has the set open or a prepared transaction holds main.
+pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Relocation) Error!void {
+    if (!available) return error.UnsupportedZovaVersion;
+    if (!(conn.holdAloneOverPrepares() catch |err| return cwal_set.mapError(err))) return error.Busy;
+    defer conn.releaseAlone() catch {};
+    saveRows(db, relocation.moves) catch |err| {
+        if (err == error.Busy) for (conn.holdsNow()) |hold| if (hold.state != 0 and (hold.wmask | hold.rmask) & 1 != 0) {
+            filesystem.setDetail(error.Busy, "a prepared transaction holds main, so the new paths cannot be saved; put a symbolic link to each moved file at its recorded path, open the set, resolve the transaction, then relocate the stores", .{});
+            break;
+        };
+        return err;
+    };
+    cwal_set.hit("relocate-committed");
+    _ = conn.checkpointMember(0) catch false;
+    cwal_set.hit("relocate-checkpointed");
+    try cwal_set.dropMovedOverrides(conn, relocation.slots[0..relocation.moves.len]);
+    conn.unsaved = 0;
+}
+
+fn saveRows(db: *sqlite.Database, moves: []const StoreMove) Error!void {
+    // Main alone: a prepared transaction may hold a store.
+    try db.beginDeclared(.main);
+    errdefer db.rollback() catch {};
+    var stmt = try db.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3 and path <> ?1");
+    defer stmt.deinit();
+    for (moves, 0..) |move, i| {
+        try stmt.reset();
+        try stmt.clearBindings();
+        try stmt.bindText(1, move.path);
+        try stmt.bindText(2, move.kind.role());
+        try stmt.bindText(3, move.name);
+        try stmt.expectDone();
+        if (mutated("relocate-one-by-one") and i + 1 < moves.len) {
+            try db.commit();
+            cwal_set.hit("relocate-committed");
+            try db.beginDeclared(.main);
+        }
+    }
+    try db.commit();
+}

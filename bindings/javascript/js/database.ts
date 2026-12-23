@@ -73,7 +73,7 @@ import {
 } from "./types.js";
 import type {
   BoundStoreInfo, CheckpointedMember, CheckpointModeName, CommitProtocolName, SplitStoreCounts,
-  StoreEntry, StoreKind, StoreRole,
+  StoreEntry, StoreKind, StoreMove, StoreRole,
   CreateOptions, ExtensionInfo, ExtensionOptions, FormatInfo, KvEntry, KvScanOptions, KvScanPage, OpenOptions, ReclaimedMember,
   ReclaimOptions,
 } from "./types.js";
@@ -1402,6 +1402,32 @@ export class Database {
  */
 export function createStore(role: StoreRole, path: string): void {
   callNative(() => native.createStore(role, path));
+}
+
+/**
+ * Save the new paths of bound stores whose files were moved or renamed, so
+ * that the CWAL set whose main file is `path` opens again. `moves` must have
+ * every store that is missing, and no other handle may have the set open
+ * (`ZOVA_BUSY` after `busyTimeoutMs`). No file is moved, copied or deleted; a
+ * store's `-wal` file, if it has one, must be beside its new file. A second
+ * call with the same moves changes nothing.
+ *
+ * Returns the indexes of the moves whose file nothing shows to be the newest
+ * copy of its store. An older copy that only commits of that store alone
+ * followed is not refused, and those commits are then missing.
+ */
+export function relocateStores(
+  path: string,
+  moves: readonly StoreMove[],
+  options: Pick<OpenOptions, "busyTimeoutMs"> = {},
+): number[] {
+  return callNative(() =>
+    native.relocateStores(
+      path,
+      moves.map(({ role, name = "default", path }) => ({ role, name, path })),
+      options.busyTimeoutMs ?? 0,
+    ),
+  ) as number[];
 }
 
 /** `storeFiles` works as in `Database.backupTo`. */

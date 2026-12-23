@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, renameSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  AsyncDatabase, createStore, Database, GraphStoreView, ObjectStoreView, restoreBackup,
+  AsyncDatabase, createStore, Database, GraphStoreView, ObjectStoreView, relocateStores,
+  restoreBackup,
   VectorStoreView, ZovaError,
 } from "../js/index.js";
 
@@ -39,6 +40,33 @@ function expectCode(run: () => unknown, code: string): void {
 const encoder = new TextEncoder();
 
 describe("bound stores", () => {
+  test("relocateStores opens a set whose store file was moved", () => {
+    const main = path("main.zova");
+    const from = join(main, "..", "images.zova");
+    const to = join(main, "..", "moved.zova");
+    createStore("object", from);
+    const created = Database.create(main);
+    created.bindStore("object", from, "images");
+    created.close();
+    renameSync(from, to);
+    expectCode(() => Database.open(main), "ZOVA_NOT_ZOVA_DATABASE");
+
+    expectCode(() => relocateStores(main, [{ role: "object", path: to }]), "ZOVA_BOUND_STORE_NOT_FOUND");
+    expectCode(() => relocateStores(main, []), "ZOVA_INVALID_ARGUMENT");
+    expect(relocateStores(main, [{ role: "object", name: "images", path: to }])).toEqual([]);
+    const db = Database.open(main);
+    try {
+      expect(db.boundStore("object", "images")?.path).toBe(to);
+    } finally {
+      db.close();
+    }
+
+    // Another modification time than the last close recorded.
+    utimesSync(to, 1, 1);
+    renameSync(to, from);
+    expect(relocateStores(main, [{ role: "object", name: "images", path: from }], { busyTimeoutMs: 10 })).toEqual([0]);
+  });
+
   test("create, bind, unbind and report an object store", () => {
     const main = path("main.zova");
     const store = join(main, "..", "objects.zova");

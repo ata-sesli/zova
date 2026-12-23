@@ -116,6 +116,14 @@ pub const StoreKind = enum {
     }
 };
 
+/// The new file of a bound store (`Database.relocateStores`).
+pub const StoreMove = struct {
+    kind: StoreKind,
+    name: []const u8 = default_store_name,
+    /// Recorded in main as given, as `bind` does.
+    path: [:0]const u8,
+};
+
 /// One binding row.
 pub const BoundStoreRow = struct {
     kind: StoreKind,
@@ -242,7 +250,7 @@ pub fn ensureStoreExists(role: []const u8, name: []const u8, path: []const u8) E
 /// The detail of `err`, an open refused because the store `name` of `role`
 /// has no file at `path`.
 pub fn missingStoreDetail(err: Error, role: []const u8, name: []const u8, path: []const u8) void {
-    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, together with its -wal file if it has one", .{ role, name, path });
+    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, together with its -wal file if it has one, or, on a CWAL set, save its new path with `zova relocate-stores`", .{ role, name, path });
 }
 
 /// Attach every bound store of main without validating any, and return their
