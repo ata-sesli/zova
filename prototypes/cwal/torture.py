@@ -1806,10 +1806,22 @@ def dp_late_alone_solo(work, n):
     return ok, f"paused={reached} reader_exit={o.returncode} reads={reads} mixed={mixed} broken={broken} death_check_rebuild={rebuilt} check={cerr or 'ok'} recovery={rec}"
 
 
+def lose_snap_page(d):
+    """The seqlock page of the open set d is lost: the next opener finds an
+    empty one. Windows refuses to delete a file that a process has mapped, so
+    there only its bytes can go."""
+    path = os.path.join(d, "main.db-cwal-snap")
+    if not WINDOWS:
+        os.remove(path)
+        return
+    with open(path, "r+b") as f:
+        f.write(bytes(os.path.getsize(path)))
+
+
 def dp_r3(work, same_process):
     """R3. A dead writer's cross-file commit is published on main (window
     open) and an ordinary connection checkpoints it into main.db. The
-    seqlock page is then lost (deleted), so an opener is not refused by the
+    seqlock page is then lost (`lose_snap_page`), so an opener is not refused by the
     open window. The opener reads the wal-index heads, then the last other
     handle dies before SQLite maps them, so SQLite rebuilds main's wal-index
     and forgets the checkpoint. Recovery must still see it (from the heads
@@ -1834,7 +1846,7 @@ def dp_r3(work, same_process):
             "os._exit(0)\n")
     ck = subprocess.run([sys.executable, "-c", code, os.path.join(d, "main.db")], capture_output=True, text=True).stdout.split()
     st = snap_state(d)
-    os.remove(os.path.join(d, "main.db-cwal-snap"))
+    lose_snap_page(d)
     before = wal_sizes(d)
     args = ["nexec", d, "--files", 3, "--role", "reader", "--ready", 1] + (["--hold", other, "--hold-files", 2] if same_process else [])
     o, pf, reached = paused(args, d, extra_env={"CWAL_DEBUG": 1})
