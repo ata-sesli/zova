@@ -2032,10 +2032,10 @@ def ownership_one(work, da):
     return rows
 
 
-def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000):
+def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000, hold_us=500):
     """procs processes of `threads` threads open and close set 1 or set 2
     at random. Returns (overlapping intervals, opened, refused, errors)."""
-    ps = [subprocess.Popen([BIN, "nown", d1, "--files", str(n1), "--dir-b", d2, "--files-b", str(n2), "--threads", str(threads), "--duration-ms", str(ms), "--hold-us", "500", "--gap-us", "2000"],
+    ps = [subprocess.Popen([BIN, "nown", d1, "--files", str(n1), "--dir-b", d2, "--files-b", str(n2), "--threads", str(threads), "--duration-ms", str(ms), "--hold-us", str(hold_us), "--gap-us", "2000"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env()) for _ in range(procs)]
     intervals, totals, samples = [], Counter(), []
     for p in ps:
@@ -2070,7 +2070,9 @@ def ownership_tests(work):
     rows = ownership_static(work, da, db, dc)
     for label, (d1, n1, d2, n2), joins in (("race: A vs B (shared member via symlink)", (da, 3, db, 2), False),
                                            ("race: A vs A's main with 2 members (one set)", (da, 3, da, 2), True)):
-        overlaps, t, samples = ownership_race(work, d1, n1, d2, n2)
+        # Opens of one set take turns and last over 1 ms: handles that must
+        # overlap are held longer than that.
+        overlaps, t, samples = ownership_race(work, d1, n1, d2, n2, hold_us=20000 if joins else 500)
         if joins:
             ok = overlaps > 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] == 0
         else:
