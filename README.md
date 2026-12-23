@@ -529,6 +529,18 @@ database no longer opens until it has their new paths:
   it prints `proven=false` and a warning for that file, as it does for any file
   whose size or modification time differs from the last clean close, or whose
   WAL file still held commits after it.
+
+  While a prepared transaction holds the main database, the command fails with
+  `Busy` and changes nothing. Then put a symbolic link to each moved file at its
+  recorded path, open the database, resolve the transaction, close the database,
+  remove the links, and run `relocate-stores`:
+
+  ```sh
+  ln -s /new/objects.zova /old/objects.zova
+  ```
+
+  On Windows, creating a symbolic link needs developer mode or an administrator;
+  moving the files back to their recorded paths works as well.
 - On a plain-WAL database, `unbind` and then `bind` with the new path work
   while the file is missing.
 

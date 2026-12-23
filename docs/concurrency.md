@@ -333,6 +333,9 @@ A CWAL set whose store files were moved or renamed does not open until `zova
 relocate-stores` (`Database.relocateStores`, `zova_database_relocate_stores`)
 has saved their new paths; see
 [Optional Bound Stores](../README.md#optional-bound-object-vector-and-graph-stores).
+While a prepared transaction holds main, it fails with `Busy`; that section says
+how to resolve the transaction first, through symbolic links at the recorded
+paths.
 
 ### Cross-file commit protocol
 

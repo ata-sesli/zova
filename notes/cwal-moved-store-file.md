@@ -1,8 +1,9 @@
 # Opening and repairing a CWAL set after a store file moved
 
-Status: **approved 2026-12-23, being implemented in #629** in the four parts of
-section 8.4. The maintainer approved all seven decisions in section 1 as
-recommended, and later that day one more Zig function, `takeErrorDetail` (D2).
+Status: **approved and implemented 2026-12-23 (#629)** in the four parts of
+section 8.4: #633, #634, #636 and #637. The maintainer approved all seven
+decisions in section 1 as recommended, and later that day one more Zig function,
+`takeErrorDetail` (D2).
 
 Code references are to `666fa919` (main after 2.0.0-alpha.1). Results marked
 "reproduced" were run on Linux (btrfs) with small databases, through the CLI of
@@ -284,7 +285,7 @@ a changed path row in place of the repair.
 | Prepared transaction that wrote only stores | Allowed. Prepare files name members by slot and identity, not by path | Reproduced: listed, then committed |
 | Prepared transaction that holds main | **Refused with `Busy`** (D6) | Reproduced: a write to main returns `Busy`; the symbolic-link route works |
 | Prepares of another installation (a copied set) | Refused, as every read-write open is today | Reproduced |
-| Replication source | Allowed. The path change is an ordinary commit of main and is sent to standbys, which ignore the path. `ReplicationBackpressure` can refuse it | Symbolic link reproduced, with status and export |
+| Replication source | Allowed. The path change is an ordinary commit of main and is sent to standbys, which ignore the path. Backpressure does not refuse it: the paths are saved while the set is held alone, where the write gate does not check the limit. Accepted 2026-12-23: the commit is small, and a set that does not open could not acknowledge or forget a standby | Symbolic link reproduced, with status and export |
 | Standby | Refused with `ReplicationStandby` | See below |
 | Interrupted enable, disable or promotion | The open finishes it first, as today; if it cannot, the repair stops with that error | By reading |
 | Promoted set with paths not adopted yet | Allowed. The row gets the new path, and the slot's override in `-node` is dropped after the checkpoint | By reading |
@@ -416,5 +417,5 @@ PR 1 is useful alone. PR 2 carries the risk. It may run at the same time as
 #305, which changes tests, `build.zig` and the test hooks in `cwal.zig`, not the
 engine's behavior. The power-loss tests of PR 2 need the seed fix of #628.
 
-After PR 3, the known limit in `README.md` can be replaced by the new command.
+PR 3 replaced the known limit in `README.md` by the new command.
 The published alpha.1 notes stay as they are.
