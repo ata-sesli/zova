@@ -255,6 +255,13 @@ Approved (D3, D4):
 
 - Keep the old stamp for a slot whose store is missing. The layout stays the
   same. A wrong stamp can only cause the markers to be read, which is safe.
+- Keep no stamp for a member whose WAL still has frames after the close (a
+  checkpoint that failed or was not allowed, for example for a store that a
+  prepared transaction holds, frames a replication source has not copied, or a
+  reader outside Zova). The file alone lacks the commits in that WAL; with a
+  stamp, a file moved without its WAL was reported as proven although it had
+  lost them (reproduced, then fixed). A store moved together with such a WAL is
+  therefore reported as not proven.
 - The result says for each store whether size and mtime match the stamp.
 - If they do not, the repair still succeeds, and the result and the CLI say
   that the file could not be shown to be the newest copy.

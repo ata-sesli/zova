@@ -20,6 +20,7 @@ const c = sqlite.c;
 
 const Error = @import("types.zig").Error;
 const filesystem = @import("filesystem.zig");
+const StoreMove = @import("bound_stores.zig").StoreMove;
 const available = @import("cwal_set.zig").available;
 const mutated = @import("cwal_set.zig").mutated;
 pub const node_state = if (available) @import("../cwal/node_state.zig") else struct {
@@ -38,6 +39,9 @@ pub const Routing = struct {
     /// main's row (#406): the CWAL handles compare member paths as strings.
     main_dir: []u8,
     node: ?*node_state.State = null,
+    /// New files of moved stores, which take the place of the recorded ones
+    /// (`relocate.zig`). The caller's memory: it outlives the connection.
+    moves: []const StoreMove = &.{},
 
     pub fn deinit(self: *Routing) void {
         if (available) if (self.node) |n| std.heap.c_allocator.destroy(n);
@@ -103,6 +107,14 @@ fn canonicalDir(main_path: []const u8) Error![]u8 {
     return allocator.dupe(u8, dir) catch error.NoMemory;
 }
 
+/// Give `db`, a connection to the main file `main_path`, that set's routing
+/// with `moves`.
+pub fn attachMoves(db: *sqlite.Database, main_path: []const u8, moves: []const StoreMove) Error!void {
+    const routing = try load(main_path);
+    routing.moves = moves;
+    try attach(db.handle, routing);
+}
+
 fn destroyRouting(value: ?*anyopaque) callconv(.c) void {
     const self: *Routing = @ptrCast(@alignCast(value orelse return));
     self.deinit();
@@ -143,9 +155,13 @@ pub const Row = struct {
     path: []const u8,
 };
 
-/// The file of the store `row` names: an override's path, joined to main's
-/// directory, where one matches the row in every field; else the row's.
+/// The file of the store `row` names: its move's; else an override's path,
+/// joined to main's directory, where one matches the row in every field;
+/// else the row's.
 pub fn resolve(routing: *const Routing, row: Row, buffer: []u8) Error![]const u8 {
+    for (routing.moves) |move| {
+        if (std.mem.eql(u8, move.kind.role(), row.role) and std.mem.eql(u8, move.name, row.name)) return move.path;
+    }
     if (!available) return row.path;
     if (mutated("route-no-override")) return row.path;
     const o = matching(routing, row) orelse return row.path;

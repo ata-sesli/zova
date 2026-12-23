@@ -116,6 +116,14 @@ pub const StoreKind = enum {
     }
 };
 
+/// The new file of a bound store (`Database.relocateStores`).
+pub const StoreMove = struct {
+    kind: StoreKind,
+    name: []const u8 = default_store_name,
+    /// Recorded in main as given, as `bind` does.
+    path: [:0]const u8,
+};
+
 /// One binding row.
 pub const BoundStoreRow = struct {
     kind: StoreKind,
