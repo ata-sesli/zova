@@ -229,6 +229,22 @@ pub fn loadBoundStoreRow(allocator: std.mem.Allocator, db: *sqlite.Database, kin
     };
 }
 
+/// `ensurePathExists` for a store main lists. The error's detail names the
+/// store and `path`, its recorded file: the error alone reads as if main
+/// were damaged (#629).
+pub fn ensureStoreExists(role: []const u8, name: []const u8, path: []const u8) Error!void {
+    ensurePathExists(path) catch |err| {
+        missingStoreDetail(err, role, name, path);
+        return err;
+    };
+}
+
+/// The detail of `err`, an open refused because the store `name` of `role`
+/// has no file at `path`.
+pub fn missingStoreDetail(err: Error, role: []const u8, name: []const u8, path: []const u8) void {
+    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, together with its -wal file if it has one", .{ role, name, path });
+}
+
 /// Attach every bound store of main without validating any, and return their
 /// rows. Open attaches every store before validating any, so validation sees
 /// the whole set. On failure every store this call attached is detached.
@@ -245,9 +261,9 @@ pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Dat
     };
     for (rows.items) |*row| {
         const schema = row.schema();
+        if (!isZovaPath(row.path)) return error.NotZovaPath;
+        try ensureStoreExists(row.kind.role(), row.name, row.path);
         if (immutable_check) |check| {
-            if (!isZovaPath(row.path)) return error.NotZovaPath;
-            try ensurePathExists(row.path);
             try check(row.path);
             const uri = try filesystem.immutableUri(allocator, row.path);
             defer allocator.free(uri);

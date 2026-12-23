@@ -4314,6 +4314,7 @@ pub const Conn = struct {
     /// other handle has open runs recovery, and a writer takes one of
     /// `max_writers` writer slots (`WriterBusy` when none is free).
     pub fn open(paths: []const []const u8, options: Options) Error!*Conn {
+        recovery_absent = 0;
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
         if (paths.len == 0 or paths.len > max_members) return error.ProtocolViolation;
@@ -6318,7 +6319,10 @@ pub const Conn = struct {
                 conn.log("marker {d} names a store another set owns", .{n});
                 return error.MemberOwned;
             }
-            if (mask & holders != holders or mask & ~conn.present != 0) return conn.refuseRecovery("marker outside its member set", n);
+            if (mask & holders != holders or mask & ~conn.present != 0) {
+                recovery_absent = mask & ~conn.present;
+                return conn.refuseRecovery("marker outside its member set", n);
+            }
             var torn = false;
             for (0..max_members) |i| {
                 if (mask & slotBit(i) == 0) continue;
@@ -11329,6 +11333,11 @@ pub var last_recovery: []const u8 = "none";
 /// false when the last handle had closed cleanly and no member had a WAL
 /// frame (`recover`).
 pub var last_recovery_read_markers: bool = false;
+
+/// The slots that a commit marker names and the open had no member for,
+/// when that made this thread's last recovery refuse; else 0. An open passes
+/// over a store whose file is missing (#356), so its slot is among them.
+pub threadlocal var recovery_absent: u32 = 0;
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

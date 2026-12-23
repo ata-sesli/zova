@@ -18,8 +18,12 @@ test "replicated_prepare_remint_tests suite" {
     _ = @import("replicated_prepare_remint_tests.zig");
 }
 
-// Only the test that build.zig's filters name: the others run without the
-// hooks, in test-replication.
+// Of these two files only the tests that build.zig's filters name: the others
+// run without the hooks, in test-replication.
 test "replication_standby_tests promotion suite" {
     _ = @import("replication_standby_tests.zig");
+}
+
+test "replication_prepare_source_tests kills suite" {
+    _ = @import("replication_prepare_source_tests.zig");
 }

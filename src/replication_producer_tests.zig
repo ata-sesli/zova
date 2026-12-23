@@ -52,6 +52,17 @@ fn waitForK(db: *Database, k: u64) !void {
     }
 }
 
+/// Wait until every commit is cut, 5 s at most.
+fn waitForAllCut(db: *Database) !Database.ReplicationStatus {
+    const start = monotonicNs();
+    while (true) {
+        const status = try db.replicationStatus(testing.allocator);
+        if (status.copy_lag_bytes == 0 and status.retained_bytes == 0) return status;
+        if (monotonicNs() - start > 5 * std.time.ns_per_s) return error.Timeout;
+        sleepMs(5);
+    }
+}
+
 const Runner = struct {
     producer: *Producer,
     result: ?anyerror = null,
@@ -123,19 +134,23 @@ test "producer: a commit wakes it; commits within the interval share one envelop
 
     // The first commit is cut at once (no earlier cut of this producer to
     // wait for).
+    const before_cut = monotonicNs();
     try db.exec("insert into t values (1)");
     try waitForK(&db, 2);
-    // Five commits within the interval after that cut share envelope 3.
+    // Five commits within the interval after that cut share envelope 3. Where
+    // slow flushes make them take longer, each interval that passed meanwhile
+    // allows one more envelope.
     var sql: [64]u8 = undefined;
     for (0..5) |i| try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d})", .{i + 2}, 0));
-    try waitForK(&db, 3);
-    const status = try db.replicationStatus(testing.allocator);
-    try testing.expectEqual(@as(u64, 0), status.copy_lag_bytes);
-    try testing.expectEqual(@as(u64, 0), status.retained_bytes);
+    const intervals = (monotonicNs() - before_cut) / std.time.ns_per_s;
+    const status = try waitForAllCut(&db);
+    const last = (try db.historyPosition()).k;
+    try testing.expect(last >= 3);
+    try testing.expect(last <= 3 + intervals);
     // Idle past the interval: no further envelope.
     sleepMs(1200);
-    try testing.expectEqual(@as(u64, 3), (try db.historyPosition()).k);
-    const envelope = try db.readEnvelope(testing.allocator, status.history_id, 3);
+    try testing.expectEqual(last, (try db.historyPosition()).k);
+    const envelope = try db.readEnvelope(testing.allocator, status.history_id, last);
     testing.allocator.free(envelope);
 
     // Stop wakes the idle wait well before its one-second check.
