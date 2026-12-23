@@ -792,6 +792,28 @@ test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep mi
     try std.testing.expectEqual(@as(usize, 0), sweep.reused);
 }
 
+fn sendDraw() !void {
+    // As a child that opens a `Database` does: the VFS is registered again.
+    cwal.register();
+    try test_child.parent.send(std.mem.asBytes(&cwal.fault.random()));
+}
+
+fn childDraw(seed: []const u8) !u64 {
+    var child = try cwal_child.spawn(sendDraw, .{}, .{ .env = &.{.{ "CWAL_SEED", seed }} });
+    defer child.kill();
+    var draw: u64 = undefined;
+    try child.receive(std.mem.asBytes(&draw));
+    try child.finish();
+    return draw;
+}
+
+test "#305: CWAL_SEED picks the random choices of a child that registers the VFS twice" {
+    if (!cwal.hooks) return;
+    const draw = try childDraw("1");
+    try std.testing.expectEqual(draw, try childDraw("1"));
+    try std.testing.expect(draw != try childDraw("2"));
+}
+
 // S1 step 7 (#370): every outcome of a small power loss.
 
 fn outcomePowerLoss(path: [:0]const u8) !void {

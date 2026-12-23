@@ -103,7 +103,8 @@ pub const fault = struct {
     var crash_tag: ?[]const u8 = null;
     var tagged: u64 = 0;
     var trace: bool = false;
-    var rng: u64 = 0x9e3779b97f4a7c15;
+    const rng_start: u64 = 0x9e3779b97f4a7c15;
+    var rng: u64 = rng_start;
     pub var powerloss: bool = false;
     /// The power-loss model is on (never outside test builds).
     pub inline fn powerLoss() bool {
@@ -296,7 +297,9 @@ pub const fault = struct {
         // Round r of a power-loss sweep (`PowerLossRounds`) adds r << 32,
         // so round 0 is the sweep's own seed.
         const seed = (envU64("CWAL_SEED") orelse 1) +% (PowerLossRounds.round << 32);
-        rng ^= seed *% 0x2545f4914f6cdd1d;
+        // Set, not mixed into the current value: a process may come here more
+        // than once, and a second mix of the same seed would undo the first.
+        rng = rng_start ^ (seed *% 0x2545f4914f6cdd1d);
         snap_model.seed(seed);
         if (os.getenv("CWAL_FAIL_TAG")) |tag| fail_tag = std.mem.span(tag);
         if (os.getenv("CWAL_FAIL_ALSO")) |tag| fail_also = std.mem.span(tag);
