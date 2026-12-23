@@ -8,6 +8,8 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const sqlite = @import("sqlite.zig");
+const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
+const history_fx = @import("replication_history_tests.zig");
 pub const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -286,13 +288,25 @@ test "relocateStores refuses a plain WAL set, a standby, an open set and a prepa
     const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = new }};
     // The close of a handle whose file was renamed records no stamps.
     const unproven: u32 = if (builtin.os.tag == .windows) 0 else 1;
-    if (builtin.os.tag != .windows) {
-        // This handle still has the renamed file open.
-        var db = try Database.open(set.main);
+    {
+        // Compared while no handle is open: a handle that wrote nothing
+        // changes no file at its close either.
+        var before = try Snapshot.take(&set);
+        defer before.deinit();
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try testing.expectError(error.Busy, relocate(&set, &.{.{ .kind = .object, .path = set.objects }}));
+            if (builtin.os.tag != .windows) {
+                // This handle still has the renamed file open.
+                try set.rename("stores/images.zova", "images.zova");
+                try testing.expectError(error.Busy, relocate(&set, &moves));
+            }
+        }
+        if (builtin.os.tag != .windows) try set.rename("images.zova", "stores/images.zova");
+        try before.expectSame(&set);
         try set.rename("stores/images.zova", "images.zova");
-        try testing.expectError(error.Busy, relocate(&set, &moves));
-        db.deinit();
-    } else try set.rename("stores/images.zova", "images.zova");
+    }
     try set.tmp.dir.createDir(testing.io, "main.zova-standby", .default_dir);
     try expectRefused(&set, error.ReplicationStandby, "standby", &moves);
     try set.tmp.dir.deleteDir(testing.io, "main.zova-standby");
@@ -427,6 +441,241 @@ test "a store file moved without the WAL that held its last commit is reported a
         try set.rename("images.zova", "again.zova");
         try testing.expectEqual(@as(u32, 0), try relocate(&set, &.{.{ .kind = .vector, .name = "images", .path = try set.path("again.zova") }}));
     };
+}
+
+test "relocateStores refuses a store file that is not in WAL mode" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try set.rename("stores/images.zova", "images.zova");
+    const new = try set.path("images.zova");
+    const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = new }};
+    for ([_][:0]const u8{ "pragma journal_mode = delete", "pragma journal_mode = wal" }, [_]bool{ true, false }) |sql, refused| {
+        {
+            var file = try sqlite.Database.open(new);
+            defer file.deinit();
+            try file.exec(sql);
+        }
+        if (refused) try expectRefused(&set, error.BoundStoreInvalid, "not WAL", &moves) else _ = try relocate(&set, &moves);
+    }
+    try expectSet(&set, set.objects, new, 1);
+}
+
+test "relocateStores refuses a replication source whose hidden WAL was left at the old path" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try moveWithKeptWal(&set, .replication_source, true) }};
+    const new_wal = "images.zova" ++ cwal_set.hidden_wal_suffix;
+    const old_wal = "stores/images.zova" ++ cwal_set.hidden_wal_suffix;
+    try set.rename(new_wal, old_wal);
+    try expectRefused(&set, error.CommitSetNeedsRepair, old_wal, &moves);
+    // The way out the message gives keeps the commit in that WAL.
+    try set.rename(old_wal, new_wal);
+    _ = try relocate(&set, &moves);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try testing.expect(try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("w"));
+}
+
+test "relocateStores refuses a copied set with prepared transactions of the original" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    const xid: zova.PreparedXid = @splat(0x47);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "images" } }} });
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("prepared", .{ .dimensions = 2, .metric = .l2 });
+        _ = try db.prepareTransaction(xid);
+    }
+    try set.rename("stores/images.zova", "images.zova");
+    const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try set.path("images.zova") }};
+    // Main's copy is another file, so another installation.
+    try set.rename("main.zova", "original.zova");
+    try copy(&set, "original.zova", "main.zova");
+    try expectRefused(&set, error.CommitSetNeedsRepair, "another installation", &moves);
+    // The original installation is repaired and resolves it.
+    try delete(&set, "main.zova");
+    try set.rename("original.zova", "main.zova");
+    _ = try relocate(&set, &moves);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(xid, .commit)).outcome);
+}
+
+// `save` holds the set alone, and such a write does not ask the backpressure
+// gate (`cwal.Conn.aloneWrite`), so `relocateStores` never fails with
+// `ReplicationBackpressure`. A set that does not open could not acknowledge
+// or forget a standby either.
+test "relocateStores repairs a replication source whose history is at its limit under backpressure" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+    }
+    {
+        var db = try history_fx.open(set.main);
+        defer db.deinit();
+        const id = (try db.historyPosition()).history_id;
+        db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        for (1..4) |k| {
+            try db.exec("insert into t values (randomblob(4000))");
+            try testing.expectEqual(@as(u64, k), try history_fx.cut(&db));
+            if (k == 1) try db.acknowledge("standby", .{ .history_id = id, .k = 1 }, .{ .history_id = id, .k = 1 });
+        }
+        try db.setReplicationOptions(.{ .policy = .backpressure, .retention_limit_bytes = 1 });
+        try testing.expectError(error.ReplicationBackpressure, db.exec("insert into t values (2)"));
+    }
+    try set.rename("stores/images.zova", "images.zova");
+    const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try set.path("images.zova") }};
+    try testing.expectEqual(@as(u32, 0), try relocate(&set, &moves));
+    try expectSet(&set, set.objects, moves[0].path, 4);
+    var db = try history_fx.open(set.main);
+    defer db.deinit();
+    // The limit still holds for every other write.
+    try testing.expectError(error.ReplicationBackpressure, db.exec("insert into t values (2)"));
+    try testing.expect(!(try db.replicationStatus(a)).invalidated);
+    try db.forgetStandby("standby");
+    // The next envelope has the commit of the new path.
+    try testing.expectEqual(@as(u64, 4), try history_fx.cut(&db));
+    const envelope = try db.readEnvelope(a, (try db.historyPosition()).history_id, 4);
+    defer a.free(envelope);
+    try testing.expect(std.mem.indexOf(u8, envelope, moves[0].path) != null);
+    try testing.expect(!(try db.replicationStatus(a)).invalidated);
+}
+
+fn setRole(set: *Set, role: node_state.Role) !void {
+    var node = (try node_state.read(set.main)) orelse return error.TestUnexpectedResult;
+    node.role = role;
+    try node_state.write(set.main, &node);
+}
+
+fn expectRole(set: *Set, role: node_state.Role) !void {
+    try testing.expectEqual(role, (try node_state.read(set.main)).?.role);
+}
+
+test "relocateStores finishes an interrupted enable, disable or promotion, and stops where it cannot" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]node_state.Role{ .enabling, .disabling, .promoting }) |role| {
+        errdefer std.debug.print("role {t}\n", .{role});
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try db.enableReplication(.{});
+            // A promoted standby has replication off.
+            if (role == .promoting) try db.disableReplication();
+        }
+        try setRole(&set, role);
+        try set.rename("stores/images.zova", "images.zova");
+        const path = try set.path("images.zova");
+        const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = path }};
+        if (role == .promoting) {
+            // The new node state cannot be written: a directory has its
+            // temporary name.
+            try set.tmp.dir.createDirPath(testing.io, "main.zova-node.new/kept");
+            try expectRefused(&set, error.CantOpen, null, &moves);
+            try expectRole(&set, .promoting);
+            try set.tmp.dir.deleteTree(testing.io, "main.zova-node.new");
+        }
+        _ = try relocate(&set, &moves);
+        try expectRole(&set, if (role == .promoting) .promoted else .disabled);
+        try expectSet(&set, set.objects, path, 1);
+    }
+    // A disable that a power loss interrupted in a pre-release build: the
+    // moved store has a plain header beside a hidden WAL with frames.
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    const new = try moveWithKeptWal(&set, .replication_source, true);
+    const wal = "images.zova" ++ cwal_set.hidden_wal_suffix;
+    try set.rename(wal, "kept");
+    try set.rename("images.zova", "stores/images.zova");
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        cwal_set.test_stop = .repl_disable_unprotect_main;
+        try testing.expectError(error.Interrupt, db.disableReplication());
+    }
+    try set.rename("stores/images.zova", "images.zova");
+    try set.rename("kept", wal);
+    const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = new }};
+    try expectRefused(&set, error.CommitSetNeedsRepair, "plain header", &moves);
+    try expectRole(&set, .disabling);
+    try delete(&set, wal);
+    _ = try relocate(&set, &moves);
+    try expectRole(&set, .disabled);
+    try expectSet(&set, set.objects, new, 1);
+}
+
+test "relocateStores keeps an online index build, which resumes to its end" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.exec("create table indexed(id integer primary key, v integer); with recursive s(i) as (select 1 union all select i + 1 from s where i < 10000) insert into indexed select i, i % 97 from s");
+        const build = (try db.startIndexBuild(a, "create index ix on indexed(v)", .{}, null)).?;
+        defer build.deinit();
+        try testing.expect(!try build.step());
+    }
+    try set.rename("stores/images.zova", "images.zova");
+    const path = try set.path("images.zova");
+    try testing.expectEqual(@as(u32, 0), try relocate(&set, &.{.{ .kind = .vector, .name = "images", .path = path }}));
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        var status = (try db.indexBuildStatus(a, "ix")) orelse return error.TestUnexpectedResult;
+        defer status.deinit(a);
+        try testing.expectEqual(Database.IndexBuildState.incomplete, status.state);
+        const build = try db.resumeIndexBuild(a, "ix", .{});
+        defer build.deinit();
+        try build.run();
+        try testing.expect(try db.indexBuildStatus(a, "ix") == null);
+        var stmt = try db.sqlite_db.prepare("select count(*) from indexed indexed by ix where v >= 0");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        try testing.expectEqual(@as(i64, 10000), stmt.columnInt64(0));
+    }
+    try expectSet(&set, set.objects, path, 1);
+}
+
+test "relocateStores repairs a cleanly closed set that was moved as a whole, main included" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    // Every file is moved, those beside main too, first one by one and then
+    // by a rename of their directory, which changes no file's times.
+    try set.tmp.dir.createDir(testing.io, "one", .default_dir);
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try set.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+        defer dir.close(testing.io);
+        var it = dir.iterate();
+        while (try it.next(testing.io)) |entry| {
+            if (!std.mem.eql(u8, entry.name, "one")) try names.append(set.arena.allocator(), try set.arena.allocator().dupe(u8, entry.name));
+        }
+    }
+    for (names.items) |name| try set.rename(name, try std.fmt.allocPrint(set.arena.allocator(), "one/{s}", .{name}));
+    for ([_][]const u8{ "one", "two" }) |dir| {
+        const old_objects = set.objects;
+        if (std.mem.eql(u8, dir, "two")) try set.rename("one", dir);
+        set.main = try set.path(try std.fmt.allocPrint(set.arena.allocator(), "{s}/main.zova", .{dir}));
+        set.objects = try set.path(try std.fmt.allocPrint(set.arena.allocator(), "{s}/objects.zova", .{dir}));
+        set.images = try set.path(try std.fmt.allocPrint(set.arena.allocator(), "{s}/stores/images.zova", .{dir}));
+        if (std.mem.eql(u8, dir, "two")) try set.expectMissing(error.CantOpen, "object_store \"default\"", old_objects);
+        try testing.expectEqual(@as(u32, 0), try relocate(&set, &.{
+            .{ .kind = .object, .path = set.objects },
+            .{ .kind = .vector, .name = "images", .path = set.images },
+        }));
+        try expectSet(&set, set.objects, set.images, 1);
+    }
 }
 
 test "a relocation that recovery failed leaves the files proven" {
