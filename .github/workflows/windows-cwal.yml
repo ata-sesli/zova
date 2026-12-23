@@ -41,6 +41,7 @@ jobs:
           - { name: replication crash 1, steps: test-replication-crash-1, minutes: 60, test_timeout: 30m }
           - { name: replication crash 2, steps: test-replication-crash-2, minutes: 60, test_timeout: 30m }
           - { name: replication crash 3, steps: test-replication-crash-3, minutes: 60, test_timeout: 30m }
+          - { name: replication crash 4, steps: test-replication-crash-4, minutes: 60, test_timeout: 30m }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

@@ -1109,7 +1109,7 @@ pub fn build(b: *std.Build) void {
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
         repl_crash_step.dependOn(&addHookedRun(b, repl_crash_tests).step);
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
-        // The same tests in three parts, which CI runs in three jobs.
+        // The same tests in parts, which CI spreads over its jobs.
         for (0..replication_crash_parts) |part| {
             const part_tests = addSpawningTest(b, .{
                 .name = b.fmt("test-replication-crash-{d}", .{part + 1}),
@@ -1569,14 +1569,15 @@ fn cwalTestPart(b: *std.Build, part: usize) []const []const u8 {
 
 /// The parts of test-replication-crash, one per CI job: the whole suite
 /// takes about 90 minutes of a Debug run on an ARM64 runner, against the
-/// step's 60-minute limit (#370).
-const replication_crash_parts = 3;
+/// step's 60-minute limit (#370). The last part is one pinned test, which
+/// has a job of its own on Windows (#305); elsewhere it runs beside part 3.
+const replication_crash_parts = 4;
 
 /// Tests of test-replication-crash that run in a given part (1 to
 /// `replication_crash_parts`) whatever their place: the heaviest, so that
 /// the parts take about the same time. "a recovery killed at every event…"
-/// alone takes about a fifth of the suite, so it runs with no other pinned
-/// test. The others are placed so that each part stays near a third with
+/// alone takes about a fifth of the suite, so it is the whole last part. The
+/// others are placed so that parts 1, 2 and 3 with 4 stay near a third with
 /// or without #590's tests (local Debug times per test, scaled to the
 /// ARM64 runs of the halves at 3b307452, 55 and 34 minutes).
 const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
@@ -1584,13 +1585,13 @@ const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
     .{ .name = "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again", .part = 1 },
     .{ .name = "#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store", .part = 1 },
     .{ .name = "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on", .part = 2 },
-    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 3 },
+    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 4 },
 };
 
 /// The filters of part `part` (from 0) of test-replication-crash: the tests
 /// in `replication_crash_pinned` in their part, and every other test by its
-/// place in the source file, every third one in each part, so that a new
-/// test needs no entry anywhere. Each test is in exactly one part: a filter
+/// place in the source file, in turn in each part but the last, so that a
+/// new test needs no entry anywhere. Each test is in exactly one part: a filter
 /// matches every test whose name contains it, so the build fails if one
 /// test's filter is part of another test's name, or if a pinned test is
 /// gone, listed twice or given no part.
@@ -1625,7 +1626,7 @@ fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
         const pinned: ?usize = for (replication_crash_pinned) |pin| {
             if (std.mem.eql(u8, name, pin.name)) break pin.part - 1;
         } else null;
-        const in_part = if (pinned) |pinned_part| pinned_part == part else index % replication_crash_parts == part;
+        const in_part = if (pinned) |pinned_part| pinned_part == part else index % (replication_crash_parts - 1) == part;
         if (in_part) filters.append(b.allocator, b.fmt("replication_crash_tests.test.{s}", .{name})) catch @panic("OOM");
     }
     return filters.items;
