@@ -929,7 +929,8 @@ test "kills: between release and cut, between retire and release, and between th
     if (!cwal_set.available) return error.SkipZigTest;
     const Case = struct { at: []const u8, cuts: bool = false };
     for ([_]Case{ .{ .at = "" }, .{ .at = "resolve-before-release" }, .{ .at = "", .cuts = true } }) |case| {
-        // `repl-cut-before-retired` is a crash point of hook builds only.
+        // `repl-cut-before-retired` is a crash point of hook builds only:
+        // test-replicated-prepare runs this test in one.
         if (case.cuts and !cwal.hooks) continue;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -942,7 +943,7 @@ test "kills: between release and cut, between retire and release, and between th
             try testing.expect(try retiredExists(set.main, kill_xid));
         } else try inChild(set.main, case.at, childResolve);
         expectResolvedAfterKill(set.main) catch |err| {
-            std.debug.print("kill at '{s}'\n", .{case.at});
+            std.debug.print("kill at '{s}', cuts: {}\n", .{ case.at, case.cuts });
             return err;
         };
     }
