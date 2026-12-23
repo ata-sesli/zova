@@ -25,6 +25,7 @@ const parseExtensionCommandArgs = @import("parse.zig").parseExtensionCommandArgs
 const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
 const startsWithZovaPrefix = @import("common.zig").startsWithZovaPrefix;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
+const writeErrorLine = @import("render.zig").writeErrorLine;
 const writeExtensionSuggestedActionsText = @import("render.zig").writeExtensionSuggestedActionsText;
 const writeJsonErrorWithKind = @import("render.zig").writeJsonErrorWithKind;
 const writeJsonErrorWithKindAndActions = @import("render.zig").writeJsonErrorWithKindAndActions;
@@ -751,16 +752,16 @@ fn isValidExtensionScaffoldName(name: []const u8) bool {
 fn extensionOpenErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, err: anyerror) !u8 {
     const is_extension_health = isExtensionHealthError(err);
     switch (format) {
-        .text => try stderr.print("extension: {s}: {s}\n", .{ if (is_extension_health) "failed" else "open failed", @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, "extension", if (is_extension_health) "extension failed" else "open failed", @errorName(err)),
+        .text => try writeErrorLine(stderr, "extension: {s}", .{if (is_extension_health) "failed" else "open failed"}, err),
+        .json => try writeJsonErrorWithKind(stderr, "extension", if (is_extension_health) "extension failed" else "open failed", err),
     }
     return if (is_extension_health) ExitCode.check_failed else ExitCode.open;
 }
 
 fn extensionErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     switch (format) {
-        .text => try stderr.print("{s}: failed: {s}\n", .{ command, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, "extension failed", @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}: failed", .{command}, err),
+        .json => try writeJsonErrorWithKind(stderr, command, "extension failed", err),
     }
     return ExitCode.check_failed;
 }
@@ -768,12 +769,12 @@ fn extensionErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Out
 pub fn dynamicExtensionLoadErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, err: anyerror) !u8 {
     switch (format) {
         .text => {
-            try stderr.print("extension-load: failed: {s}\n", .{@errorName(err)});
+            try writeErrorLine(stderr, "extension-load: failed", .{}, err);
             try stderr.writeAll("suggested_actions:\n");
             try writeExtensionSuggestedActionsText(stderr, "");
         },
         .json => {
-            try writeJsonErrorWithKindAndActions(stderr, "extension-load", "extension load failed", @errorName(err), .{ .extension = 1 });
+            try writeJsonErrorWithKindAndActions(stderr, "extension-load", "extension load failed", err, .{ .extension = 1 });
         },
     }
     return ExitCode.check_failed;

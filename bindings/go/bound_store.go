@@ -84,6 +84,83 @@ func CreateStore(role StoreRole, path string) error {
 	return statusWithMessage(status, takeMessage(message))
 }
 
+// StoreMove is the new file of a bound store, for RelocateStores.
+type StoreMove struct {
+	Role StoreRole
+	// Name is the store's name. Empty means DefaultStoreName.
+	Name string
+	// Path is recorded as given.
+	Path string
+}
+
+// RelocateStores saves the new paths of bound stores whose files were moved or
+// renamed, so that the CWAL set whose main file is path opens again. moves must
+// have every store that is missing, and no other handle may have the set open
+// (StatusBusy after busyTimeoutMS). No file is moved, copied or deleted; a
+// store's -wal file, if it has one, must be beside its new file. A second call
+// with the same moves changes nothing.
+//
+// It returns the indexes of the moves whose file nothing shows to be the newest
+// copy of its store. An older copy that only commits of that store alone
+// followed is not refused, and those commits are then missing.
+//
+// It fails with StatusBoundStoreInvalid when a file is not the store the set
+// has bound, StatusBoundStoreExists when another copy is at the recorded path,
+// StatusCommitSetNeedsRepair when commits were left behind there, a crash
+// interrupted a commit or a file is an older copy, StatusReplicationStandby for
+// a standby, and StatusMisuse for a set in plain WAL mode, whose stores are
+// bound again instead.
+func RelocateStores(path string, moves []StoreMove, busyTimeoutMS uint32) ([]int, error) {
+	cPath, err := cString("database path", path)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCString(cPath)
+
+	// The array holds pointers to C strings, so it is in C memory as well.
+	size := C.size_t(max(len(moves), 1)) * C.sizeof_zova_store_move
+	cMoves := (*C.zova_store_move)(C.calloc(1, size))
+	defer C.free(unsafe.Pointer(cMoves))
+	for i := range moves {
+		target := &unsafe.Slice(cMoves, len(moves))[i]
+		target.member = C.uint32_t(moves[i].Role)
+		if moves[i].Name != "" {
+			if target.name, err = cString("store name", moves[i].Name); err != nil {
+				return nil, err
+			}
+			defer freeCString(target.name)
+		}
+		if target.path, err = cString("store path", moves[i].Path); err != nil {
+			return nil, err
+		}
+		defer freeCString(target.path)
+	}
+
+	message := newCMessage()
+	defer freeCMessage(message)
+	unproven := (*C.uint32_t)(C.calloc(1, C.sizeof_uint32_t))
+	defer C.free(unsafe.Pointer(unproven))
+	request := C.zova_database_relocate_stores_request{
+		path:              cPath,
+		moves:             cMoves,
+		moves_len:         C.size_t(len(moves)),
+		busy_timeout_ms:   C.uint32_t(busyTimeoutMS),
+		out_unproven:      unproven,
+		out_error_message: message,
+	}
+	status := C.zova_database_relocate_stores(&request)
+	if err := statusWithMessage(status, takeMessage(message)); err != nil {
+		return nil, err
+	}
+	var indexes []int
+	for i := range moves {
+		if uint32(*unproven)>>i&1 != 0 {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes, nil
+}
+
 // BindStore binds the store file at path as the default store of role. The
 // path is recorded as given. It fails with StatusBoundStoreExists when that
 // store, or that file, is already bound, and, for the first store of a role,

@@ -635,5 +635,8 @@ store. `store_view(kind, name)` returns a view with that store's own object,
 vector or graph methods.
 
 `bind_store` fails with `ZOVA_BOUND_STORE_EXISTS` when the kind and name are
-already bound. To move a store file, unbind it first; see
+already bound. To move a store file, unbind it first. After store files were
+moved, `relocate_stores(path, moves, busy_timeout_ms)` saves their new paths, so
+that a CWAL set opens again; it returns the indexes of the files that it could not
+show to be the newest copy of their store. See
 [Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).

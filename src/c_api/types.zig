@@ -1296,6 +1296,21 @@ pub const zova_database_unbind_store_request = extern struct {
     name: ?[*:0]const u8 = null,
 };
 
+pub const zova_store_move = extern struct {
+    member: u32 = 0,
+    name: ?[*:0]const u8 = null,
+    path: ?[*:0]const u8 = null,
+};
+
+pub const zova_database_relocate_stores_request = extern struct {
+    path: ?[*:0]const u8 = null,
+    moves: ?[*]const zova_store_move = null,
+    moves_len: usize = 0,
+    busy_timeout_ms: u32 = 0,
+    out_unproven: ?*u32 = null,
+    out_error_message: ?*zova_message = null,
+};
+
 pub const zova_bound_store_info = extern struct {
     path: ?[*]u8 = null,
     path_len: usize = 0,

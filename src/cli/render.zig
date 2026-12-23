@@ -74,6 +74,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova graph-store bind [--json] [--name <name>] <main.zova> <graphs.zova>
         \\  zova graph-store info [--json] [--name <name>] <main.zova>
         \\  zova graph-store unbind [--json] [--name <name>] <main.zova>
+        \\  zova relocate-stores [--json] <main.zova> <kind>-store:<name>=<path>...
         \\  zova format [--json] <database.zova>
         \\  zova migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>
         \\  zova extension list [--json] <file.zova>
@@ -119,6 +120,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  object-store manage bound object stores
         \\  vector-store manage bound vector stores
         \\  graph-store manage bound graph stores
+        \\  relocate-stores save the new paths of store files that were moved, so that the set opens again
         \\
         \\bound stores:
         \\  a database binds at most 30 stores, each named 1 to 32 characters of a-z, 0-9 and _
@@ -149,9 +151,31 @@ pub fn usageError(stderr: *std.Io.Writer, message: []const u8) !u8 {
 pub fn usageErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, message: []const u8) !u8 {
     switch (format) {
         .text => return usageError(stderr, message),
-        .json => try writeJsonError(stderr, command, message),
+        .json => {
+            try writeJsonErrorHead(stderr, command, "error", message);
+            try stderr.writeAll("\n}\n");
+        },
     }
     return ExitCode.usage;
+}
+
+/// One line of text output: `format`, the name of `err`, and the engine's
+/// detail of `err` if it recorded one.
+pub fn writeErrorLine(stderr: *std.Io.Writer, comptime format: []const u8, args: anytype, err: anyerror) !void {
+    try stderr.print(format ++ ": {s}", args ++ .{@errorName(err)});
+    if (errorDetail(err)) |detail| {
+        try stderr.writeAll(": ");
+        // A path in the detail may hold a newline.
+        for (detail) |byte| {
+            if (std.ascii.isControl(byte)) try stderr.print("\\x{x:0>2}", .{byte}) else try stderr.writeByte(byte);
+        }
+    }
+    try stderr.writeByte('\n');
+}
+
+fn errorDetail(err: anyerror) ?[]const u8 {
+    const detail = zova.takeErrorDetail(err) orelse return null;
+    return std.mem.cutPrefix(u8, detail, "zova: ") orelse detail;
 }
 
 fn operationalErrorExitCode(err: anyerror) u8 {
@@ -172,8 +196,8 @@ pub fn operationalErrorFormat(stderr: *std.Io.Writer, command: []const u8, forma
     const exit_code = operationalErrorExitCode(err);
     const label = if (exit_code == ExitCode.check_failed) "verification failed" else "operation failed";
     switch (format) {
-        .text => try stderr.print("{s}: {s}: {s}\n", .{ command, label, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, label, @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}: {s}", .{ command, label }, err),
+        .json => try writeJsonErrorWithKind(stderr, command, label, err),
     }
     return exit_code;
 }
@@ -216,8 +240,8 @@ pub fn readWriteErrorFormat(
 pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror) !u8 {
     if (isExtensionHealthError(err)) {
         switch (format) {
-            .text => try stderr.print("{s}: extension failed: {s}\n", .{ command, @errorName(err) }),
-            .json => try writeJsonErrorWithKind(stderr, command, "extension failed", @errorName(err)),
+            .text => try writeErrorLine(stderr, "{s}: extension failed", .{command}, err),
+            .json => try writeJsonErrorWithKind(stderr, command, "extension failed", err),
         }
         return ExitCode.check_failed;
     }
@@ -226,19 +250,19 @@ pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Outp
         .text => if (err == error.MigrationRequired)
             try stderr.print("{s} open failed: {s}: {s}\n", .{ command, @errorName(err), zova.migration_required_message })
         else
-            try stderr.print("{s} open failed: {s}\n", .{ command, @errorName(err) }),
+            try writeErrorLine(stderr, "{s} open failed", .{command}, err),
         .json => if (err == error.MigrationRequired)
             try writeJsonErrorWithKindAndMessage(stderr, command, "error", @errorName(err), zova.migration_required_message)
         else
-            try writeJsonError(stderr, command, @errorName(err)),
+            try writeJsonErrorWithKind(stderr, command, "error", err),
     }
     return ExitCode.open;
 }
 
 pub fn checkErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, message: []const u8, err: anyerror) !u8 {
     switch (format) {
-        .text => try stderr.print("{s}: {s}\n", .{ message, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, message, @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}", .{message}, err),
+        .json => try writeJsonErrorWithKind(stderr, command, message, err),
     }
     return ExitCode.check_failed;
 }
@@ -247,7 +271,7 @@ pub fn doctorCheckErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, sour
     switch (format) {
         .text => {
             try stderr.print("Zova doctor: {s}\n", .{source_path});
-            try stderr.print("status: needs_attention\nerror: {s}: {s}\n", .{ message, @errorName(err) });
+            try writeErrorLine(stderr, "status: needs_attention\nerror: {s}", .{message}, err);
             try stderr.writeAll("suggested_actions:\n");
             try writeSuggestedActionsText(stderr, source_path, true);
         },
@@ -262,6 +286,7 @@ pub fn doctorCheckErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, sour
             try writeJsonString(stderr, message);
             try stderr.writeAll(",\n  \"kind\": ");
             try writeJsonString(stderr, @errorName(err));
+            try writeJsonErrorDetail(stderr, err);
             try stderr.writeAll(",\n  \"suggested_actions\": ");
             try writeSuggestedActionsJson(stderr, source_path, true);
             try stderr.writeAll("\n}\n");
@@ -283,8 +308,8 @@ pub fn deepCheckErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, err: a
         else => "deep check failed",
     };
     switch (format) {
-        .text => try stderr.print("{s}: {s}\n", .{ label, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, "check", label, @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}", .{label}, err),
+        .json => try writeJsonErrorWithKind(stderr, "check", label, err),
     }
     return ExitCode.check_failed;
 }
@@ -298,8 +323,8 @@ pub fn inspectErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: O
         else => "inspection failed",
     };
     switch (format) {
-        .text => try stderr.print("{s}: {s}: {s}\n", .{ command, label, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, label, @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}: {s}", .{ command, label }, err),
+        .json => try writeJsonErrorWithKind(stderr, command, label, err),
     }
     return ExitCode.check_failed;
 }
@@ -311,8 +336,8 @@ pub fn vectorInspectErrorFormat(stderr: *std.Io.Writer, command: []const u8, for
         else => "inspection failed",
     };
     switch (format) {
-        .text => try stderr.print("{s}: {s}: {s}\n", .{ command, label, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, label, @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}: {s}", .{ command, label }, err),
+        .json => try writeJsonErrorWithKind(stderr, command, label, err),
     }
     return ExitCode.check_failed;
 }
@@ -327,8 +352,8 @@ pub fn graphInspectErrorFormat(stderr: *std.Io.Writer, command: []const u8, form
         else => "inspection failed",
     };
     switch (format) {
-        .text => try stderr.print("{s}: {s}: {s}\n", .{ command, label, @errorName(err) }),
-        .json => try writeJsonErrorWithKind(stderr, command, label, @errorName(err)),
+        .text => try writeErrorLine(stderr, "{s}: {s}", .{ command, label }, err),
+        .json => try writeJsonErrorWithKind(stderr, command, label, err),
     }
     return ExitCode.check_failed;
 }
@@ -499,11 +524,8 @@ pub fn reportHasIssue(report: DiagnosticReport, area: DiagnosticIssueArea, kind:
     return false;
 }
 
-fn writeJsonError(stderr: *std.Io.Writer, command: []const u8, err: []const u8) !void {
-    try writeJsonErrorWithKind(stderr, command, "error", err);
-}
-
-pub fn writeJsonErrorWithKind(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: []const u8) !void {
+/// The fields every JSON error starts with. The caller ends the object.
+fn writeJsonErrorHead(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: []const u8) !void {
     try stderr.writeAll("{\n");
     try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
     try stderr.writeAll("  \"status\": \"error\",\n");
@@ -513,35 +535,33 @@ pub fn writeJsonErrorWithKind(stderr: *std.Io.Writer, command: []const u8, kind:
     try writeJsonString(stderr, kind);
     try stderr.writeAll(",\n  \"error\": ");
     try writeJsonString(stderr, err);
+}
+
+/// The `message` field: the engine's detail of `err`, if it recorded one.
+/// A path in it may hold bytes that are not UTF-8, which JSON cannot.
+pub fn writeJsonErrorDetail(stderr: *std.Io.Writer, err: anyerror) !void {
+    const detail = errorDetail(err) orelse return;
+    try stderr.writeAll(",\n  \"message\": ");
+    try writeJsonStringFormat(stderr, "{f}", .{std.unicode.fmtUtf8(detail)});
+}
+
+pub fn writeJsonErrorWithKind(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: anyerror) !void {
+    try writeJsonErrorHead(stderr, command, kind, @errorName(err));
+    try writeJsonErrorDetail(stderr, err);
     try stderr.writeAll("\n}\n");
 }
 
 /// `writeJsonErrorWithKind` with a `message` that says what to do.
 pub fn writeJsonErrorWithKindAndMessage(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: []const u8, message: []const u8) !void {
-    try stderr.writeAll("{\n");
-    try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
-    try stderr.writeAll("  \"status\": \"error\",\n");
-    try stderr.writeAll("  \"command\": ");
-    try writeJsonString(stderr, command);
-    try stderr.writeAll(",\n  \"kind\": ");
-    try writeJsonString(stderr, kind);
-    try stderr.writeAll(",\n  \"error\": ");
-    try writeJsonString(stderr, err);
+    try writeJsonErrorHead(stderr, command, kind, err);
     try stderr.writeAll(",\n  \"message\": ");
     try writeJsonString(stderr, message);
     try stderr.writeAll("\n}\n");
 }
 
-pub fn writeJsonErrorWithKindAndActions(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: []const u8, issue_counts: DiagnosticIssueCounts) !void {
-    try stderr.writeAll("{\n");
-    try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
-    try stderr.writeAll("  \"status\": \"error\",\n");
-    try stderr.writeAll("  \"command\": ");
-    try writeJsonString(stderr, command);
-    try stderr.writeAll(",\n  \"kind\": ");
-    try writeJsonString(stderr, kind);
-    try stderr.writeAll(",\n  \"error\": ");
-    try writeJsonString(stderr, err);
+pub fn writeJsonErrorWithKindAndActions(stderr: *std.Io.Writer, command: []const u8, kind: []const u8, err: anyerror, issue_counts: DiagnosticIssueCounts) !void {
+    try writeJsonErrorHead(stderr, command, kind, @errorName(err));
+    try writeJsonErrorDetail(stderr, err);
     try stderr.writeAll(",\n  \"suggested_actions\": ");
     try writeSuggestedActionsJsonForIssues(stderr, "", true, issue_counts);
     try stderr.writeAll("\n}\n");
@@ -562,7 +582,7 @@ pub fn writeJsonString(writer: *std.Io.Writer, value: []const u8) !void {
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
-            0x00...0x07, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{byte}),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{byte}),
             else => try writer.writeByte(byte),
         }
     }

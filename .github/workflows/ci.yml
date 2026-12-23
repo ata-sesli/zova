@@ -77,19 +77,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      # Formatting and the benchmark-runner script do not depend on the
-      # platform; a Windows checkout's CRLF line endings would fail zig fmt.
       - run: zig fmt --check build.zig build.zig.zon src tests
-        if: runner.os != 'Windows'
       - run: zig test bench/graph_index_ddl_95.zig
       - run: python3 -m unittest scripts/tests/test_graph_index_95_runner.py
-        if: runner.os != 'Windows'
       # Without the process-kill suites, which the zig-crash job runs.
       - run: zig build test -Dcrash-suites=false --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
@@ -100,9 +96,8 @@ jobs:
       - run: zig build bench-notifications-c
       - run: zig build cli-test
       # The same suite again under ReleaseSafe; pull requests run it once.
-      # Windows runs it in the jobs of zig-windows-release.
       - run: zig build test -Dcrash-suites=false -Doptimize=ReleaseSafe --summary all
-        if: github.event_name != 'pull_request' && runner.os != 'Windows'
+        if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       # CWAL is qualified only on Linux and macOS (x86_64, aarch64) and on
       # Windows x86_64; a build for any other target must fail to compile.
@@ -114,6 +109,44 @@ jobs:
             exit 1
           fi
           grep -F "CWAL is not qualified on x86_64-freebsd" "$RUNNER_TEMP/freebsd.log"
+
+  # The zig job on Windows, in two parts: as one step, `zig build test` took
+  # between 18 and more than 60 minutes there, against a 60-minute limit.
+  # Together the parts hold every suite of the test step. Formatting and the
+  # benchmark-runner script do not depend on the platform (a Windows
+  # checkout's CRLF line endings would fail zig fmt), so the zig job alone
+  # checks them.
+  zig-windows:
+    name: Zig Windows ${{ matrix.suite.name }}
+    needs: changes
+    if: needs.changes.outputs.native == 'true' && !github.event.pull_request.draft
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - { name: engine and replication, steps: test-cwal test-replication }
+          - { name: other suites, steps: test-core test-c-api test-migration test-online-index test-change-capture test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions cli-test, tools: true }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig test bench/graph_index_ddl_95.zig
+        if: matrix.suite.tools
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all
+        timeout-minutes: 60
+      - run: zig build check-storage-compat
+        if: matrix.suite.tools
+      - run: zig build e2e
+        if: matrix.suite.tools
+      - run: zig build c-abi
+        if: matrix.suite.tools
+      - run: zig build c-abi-test
+        if: matrix.suite.tools
+      - run: zig build bench-notifications-c
+        if: matrix.suite.tools
 
   # The process-kill suites that the zig job leaves out of its test passes, on
   # the same systems except Windows, where windows-cwal.yml runs them
