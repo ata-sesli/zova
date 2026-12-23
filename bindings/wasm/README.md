@@ -630,7 +630,7 @@ name is missing from the first column.
 | `startIndexBuild`, `resumeIndexBuild`, `cancelIndexBuild`, `indexBuildStatus`, `indexBuilds`, `runIndexBuild`, `IndexBuild` (`step`, `run`, `runAsync`, `cancel`, `progress`, `violation`, `close`), `IndexBuildRefusedError` | not applicable: online index builds need change tracking, which needs the Zova SQLite helpers (`zova_sqlite.c`) that the browser build does not compile |
 | `AsyncPool` (`open`, `readerCount`, `writerCount`, `query`, `getObject`, `exec`, `putObject`, `listen`) | not applicable: one connection owns a persistent name, so there are no separate reader and writer handles to pool |
 | `hasChanged` | not applicable: a browser database is written only through its own worker connection, which already knows when it commits |
-| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `boundStore`, `listStores`, `store`, `ObjectStoreView`, `VectorStoreView`, `GraphStoreView`, `kind` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
+| `createStore`, `bindStore`, `splitStore`, `unbindStore`, `relocateStores`, `boundStore`, `listStores`, `store`, `ObjectStoreView`, `VectorStoreView`, `GraphStoreView`, `kind` | not applicable: a named browser database is one file, and bound stores are separate files attached by path |
 
 ## Current boundaries
 
