@@ -1,7 +1,7 @@
 # Opening and repairing a CWAL set after a store file moved
 
-Status: **design, not implemented.** Nothing here is approved yet. Section 1
-lists the decisions for the maintainer.
+Status: **approved 2026-12-23, not implemented yet.** The maintainer approved
+all seven decisions in section 1 as recommended. The repair is #629.
 
 Code references are to `666fa919` (main after 2.0.0-alpha.1). Results marked
 "reproduced" were run on Linux (btrfs) with small databases, through the CLI of
@@ -10,7 +10,9 @@ Windows or macOS for this note.
 
 Related: `notes/cwal-live-membership.md` (#295), `notes/cwal-windows.md`
 (#304), #310 (store-local epochs), #356 (missing stores at open), #406 (path
-adoption), tracking issue #307.
+adoption), tracking issue #307. Separate work: #630 (a store lost for good,
+section 7), #631 (an older store copy is not detected) and #632 (a file copy of
+a set writes to the original's stores), both in section 2.3.
 
 ## 1. Summary and decisions
 
@@ -26,17 +28,17 @@ column of the moved stores in one commit to main, and closes. It changes no
 storage format. The path column is the only stored value it writes, as path
 adoption (#406) already does.
 
-Decisions needed:
+Decisions, all approved on 2026-12-23:
 
-| # | Decision | Recommendation |
+| # | Decision | Approved |
 |---|---|---|
 | D1 | The way to repair (section 3) | Option C: a new call without a handle |
-| D2 | New public surface: one Zig function, one C function with two structs, one CLI command, one function per binding (section 8) | Approve; numeric ABI stays 2.0.0 because 2.0.0 is not final |
+| D2 | New public surface: one Zig function, one C function with two structs, one CLI command, one function per binding (section 8) | Yes, and nothing public beyond it; numeric ABI stays 2.0.0 because 2.0.0 is not final |
 | D3 | An older copy of the right store cannot always be recognized (section 4.3) | Accept it with a warning in the result; do not refuse |
-| D4 | Keep a missing store's file stamp in `-cwal-snap` when an open fails, so that the warning in D3 can be avoided in the usual case (section 4.3) | Approve; same layout, but it changes what the file holds |
+| D4 | Keep a missing store's file stamp in `-cwal-snap` when an open fails, so that the warning in D3 can be avoided in the usual case (section 4.3) | Yes; same layout, but it changes what the file holds |
 | D5 | Refuse the repair when recovery would roll back a commit (section 5) | Refuse |
 | D6 | Refuse the repair while a prepared transaction holds main (section 5) | Refuse, and document the symbolic-link route |
-| D7 | Dropping a store that is lost for good (section 7) | Separate work, before 2.0 stable |
+| D7 | Dropping a store that is lost for good (section 7) | Separate work, before 2.0 stable (#630) |
 
 ## 2. What fails today
 
@@ -99,12 +101,12 @@ rewrite the coordination file `-cwal-snap` (section 4.3).
 
 These are existing behavior, and this note does not fix them.
 
-- **A file copy of a set can damage the original.** The copy's main holds the
+- **A file copy of a set can damage the original** (#632). The copy's main holds the
   absolute path of the original's store, so both mains use one store file.
   Reproduced: open the copy, make one commit that writes main and the store,
   close. The original then fails to open with `CommitSetNeedsRepair`. Ownership
   (`-cwal-own`) stops two mains from sharing a store only while both are open.
-- **An older store copy on a replication source is not noticed.** Reproduced:
+- **An older store copy on a replication source is not noticed** (#631). Reproduced:
   with one object committed and in envelope 2, the store was replaced by a copy
   from before that commit while the set was closed. `replication status` showed
   `invalidated: no`, the next commit went out as envelope 3, and the object was
@@ -249,7 +251,7 @@ The first failed open erases the missing store's stamp (`stampMembers`,
 `src/cwal/cwal.zig:6410`; reproduced). A user normally learns about the problem
 from a failed open, so the stamp is usually gone when it is needed.
 
-Proposal (D3, D4):
+Approved (D3, D4):
 
 - Keep the old stamp for a slot whose store is missing. The layout stays the
   same. A wrong stamp can only cause the markers to be read, which is safe.
@@ -338,7 +340,7 @@ name, a rewrite of those markers as `unbind` does (`markersNaming`, #295), and
 rules for prepares and replication streams of that store. It can delete the
 reference to data that is only misplaced, so it needs an explicit confirmation.
 
-**Recommendation (D7):** do it separately, after this repair, and before 2.0
+**Decision (D7):** separate work (#630), after this repair, and before 2.0
 stable. A first step could be that `salvage` reads the remaining members, which
 writes nothing to the set.
 
@@ -346,17 +348,17 @@ writes nothing to the set.
 
 ### 8.1 What would change
 
-| Item | Change | Needs approval |
+| Item | Change | Approval |
 |---|---|---|
-| Storage format, SQLite schema, `-node`, prepare and replication files | **None** | no |
-| Stored values | The `path` column of the moved stores | with D1 |
-| `-cwal-snap` | Same layout; a missing store's stamp is kept, not erased | **yes, D4** |
-| Error codes | **None new** | no |
-| Error messages | Name the missing store and its path | no |
-| Zig API | New `relocateStores` and its types | **yes, D2** |
-| C ABI | New `zova_database_relocate_stores`, a request struct and a move struct. No existing struct or function changes | **yes, D2** |
-| CLI | New `relocate-stores` | **yes, D2** |
-| Rust, Python, Go, JavaScript | One new function each. Not in `zova-wasm`, which has no bound stores | **yes, D2** |
+| Storage format, SQLite schema, `-node`, prepare and replication files | **None** | not needed |
+| Stored values | The `path` column of the moved stores | D1 |
+| `-cwal-snap` | Same layout; a missing store's stamp is kept, not erased | D4 |
+| Error codes | **None new** | not needed |
+| Error messages | Name the missing store and its path | not needed |
+| Zig API | New `relocateStores` and its types | D2 |
+| C ABI | New `zova_database_relocate_stores`, a request struct and a move struct. No existing struct or function changes | D2 |
+| CLI | New `relocate-stores` | D2 |
+| Rust, Python, Go, JavaScript | One new function each. Not in `zova-wasm`, which has no bound stores | D2 |
 
 The C request holds the main path, the array of moves (member, name, path) with
 its length, the busy timeout, an optional result and the optional error message.
@@ -401,9 +403,9 @@ Sizes are estimates from reading the code, without a prototype.
 | 3 | C ABI, header, CLI, user documentation | ~350 | ~250 |
 | 4 | Rust, Python, Go, JavaScript, synchronized snapshots | ~400 | ~250 |
 
-PR 1 is useful alone. PR 2 carries the risk, and changes `cwal.zig`,
-`cwal_set.zig` and `zova.zig`, which the work on #305 also changes, so the two
-must not run at the same time. PRs 3 and 4 need the approval of D2.
+PR 1 is useful alone. PR 2 carries the risk. It may run at the same time as
+#305, which changes tests, `build.zig` and the test hooks in `cwal.zig`, not the
+engine's behavior. The power-loss tests of PR 2 need the seed fix of #628.
 
 After PR 3, the known limit in `README.md` can be replaced by the new command.
 The published alpha.1 notes stay as they are.
