@@ -435,6 +435,35 @@ pub fn create_store(role: String, path: String) -> Result<()> {
     zova::create_store(parse_store_role(&role)?, path).map_err(zova_error)
 }
 
+/// The new file of a bound store, for `relocateStores`.
+#[napi(object)]
+pub struct NativeStoreMove {
+    pub role: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[napi]
+#[cfg_attr(test, allow(dead_code))]
+pub fn relocate_stores(
+    path: String,
+    moves: Vec<NativeStoreMove>,
+    busy_timeout_ms: u32,
+) -> Result<Vec<u32>> {
+    let moves = moves
+        .iter()
+        .map(|item| {
+            Ok(zova::StoreMove {
+                role: parse_store_role(&item.role)?,
+                name: &item.name,
+                path: Path::new(&item.path),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let unproven = zova::relocate_stores(path, &moves, busy_timeout_ms).map_err(zova_error)?;
+    Ok(unproven.into_iter().map(|index| index as u32).collect())
+}
+
 #[napi]
 #[cfg_attr(test, allow(dead_code))]
 pub fn restore_backup(

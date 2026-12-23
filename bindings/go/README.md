@@ -695,7 +695,10 @@ The object, vector, and graph methods above transparently use the stores named
 graph methods.
 
 `BindStore` fails with `StatusBoundStoreExists` when the kind and name are already
-bound. To move a store file, unbind it first; see
+bound. To move a store file, unbind it first. After store files were moved,
+`RelocateStores(path, moves, busyTimeoutMS)` saves their new paths, so that a CWAL
+set opens again; it returns the indexes of the files that it could not show to be
+the newest copy of their store. See
 [Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).
 
 Zova also registers SQL-native exact vector search on `.zova` connections. Use
