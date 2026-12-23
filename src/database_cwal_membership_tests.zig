@@ -1701,26 +1701,33 @@ test "public prepared transactions: refused on read-only handles and plain WAL; 
 // header
 // ---------------------------------------------------------------------------
 
-/// Bytes `at..at+n` of `<main><suffix>`.
-fn readSide(main: [:0]const u8, comptime suffix: []const u8, comptime n: usize, at: i64) ![n]u8 {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ suffix, .{main}, 0);
-    const fd = try os.open(path, .{});
-    defer os.close(fd);
-    var out: [n]u8 = undefined;
-    if (os.pread(fd, &out, n, at) != n) return error.ReadFailed;
-    return out;
-}
+/// Main's WAL header salts, on disk, and mxFrame of its wal-index header.
+const MainWal = struct {
+    salts: [8]u8,
+    mx_frame: u32,
 
-/// Main's WAL header salts, on disk.
-fn walSalts(main: [:0]const u8) ![8]u8 {
-    return readSide(main, "-wal", 8, 16);
-}
+    /// Read by a child process: on POSIX a process that closes a file loses
+    /// its locks on it, and this one may have the set open.
+    fn read(main: [:0]const u8) !MainWal {
+        var child = try cwal_child.spawn(send, .{main}, .{});
+        defer child.kill();
+        var bytes: [12]u8 = undefined;
+        try child.receive(&bytes);
+        try child.finish();
+        return .{ .salts = bytes[0..8].*, .mx_frame = std.mem.readInt(u32, bytes[8..12], .native) };
+    }
 
-/// mxFrame of main's wal-index header.
-fn indexMxFrame(main: [:0]const u8) !u32 {
-    return std.mem.readInt(u32, &try readSide(main, "-shm", 4, 16), .native);
-}
+    fn send(main: [:0]const u8) !void {
+        var bytes: [12]u8 = undefined;
+        inline for (.{ "-wal", "-shm" }, .{ bytes[0..8], bytes[8..12] }) |suffix, out| {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const fd = try os.open(try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ suffix, .{main}, 0), .{});
+            defer os.close(fd);
+            if (os.pread(fd, out, out.len, 16) != out.len) return error.ReadFailed;
+        }
+        try test_child.parent.send(&bytes);
+    }
+};
 
 /// A table in main, one row, and main's WAL checkpointed whole but not
 /// restarted: the next commit to main restarts it.
@@ -1747,12 +1754,13 @@ fn restartAndDie(main: [:0]const u8) !void {
 /// Kill `restartAndDie`'s handle and check the state it leaves: main
 /// restarted in the wal-index, its old WAL header on disk.
 fn killInRestart(case: *const Case) !void {
-    const salts = try walSalts(case.main);
-    try std.testing.expect(try indexMxFrame(case.main) != 0);
+    const before: MainWal = try .read(case.main);
+    try std.testing.expect(before.mx_frame != 0);
     var child = try cwal_child.spawn(restartAndDie, .{case.main}, .{});
     if (try cwal_child.outcome(&child) != .killed) return error.PointNotReached;
-    if (try indexMxFrame(case.main) != 0) return error.PointNotReached;
-    if (!std.mem.eql(u8, &salts, &try walSalts(case.main))) return error.PointNotReached;
+    const after: MainWal = try .read(case.main);
+    if (after.mx_frame != 0) return error.PointNotReached;
+    if (!std.mem.eql(u8, &before.salts, &after.salts)) return error.PointNotReached;
 }
 
 /// Rows 1 and, if `survivor`, 3; never the dead commit's row 2.
