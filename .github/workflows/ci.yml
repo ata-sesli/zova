@@ -116,11 +116,12 @@ jobs:
           grep -F "CWAL is not qualified on x86_64-freebsd" "$RUNNER_TEMP/freebsd.log"
 
   # The process-kill suites that the zig job leaves out of its test passes, on
-  # the same systems except Windows, which waits for #305. Three jobs per
-  # system: the replication suite alone takes about 90 minutes of a Debug
-  # step on an ARM64 runner, against a 60-minute limit, so each job runs a
-  # third of it (build.zig's `replication_crash_pinned`). The second job
-  # also runs the other two suites, at the same time as its third.
+  # the same systems except Windows, where windows-cwal.yml runs those that
+  # are ported (#305). Three jobs per system: the replication suite alone
+  # takes about 90 minutes of a Debug step on an ARM64 runner, against a
+  # 60-minute limit, so each job runs a third of it (build.zig's
+  # `replication_crash_pinned`). The second job also runs the other two
+  # suites, at the same time as its third.
   zig-crash:
     name: Zig crash suites ${{ matrix.part }} (${{ matrix.os }})
     needs: changes

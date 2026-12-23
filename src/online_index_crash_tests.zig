@@ -1,7 +1,7 @@
-//! Online index build process kills (#417, I3c D8). A forked process runs
+//! Online index build process kills (#417, I3c D8). A child process runs
 //! a build, a cancellation or a refused unique build under writes, on a
 //! plain-WAL file and on a CWAL set (main plus a vector store), and is
-//! killed with SIGKILL at a named point of `src/online_index.zig`
+//! killed at a named point of `src/online_index.zig`
 //! (`crashPoint`, `CWAL_KILL=oi-<name>[:nth]`).
 //!
 //! After each kill this process opens the database and checks
@@ -21,6 +21,7 @@ const std = @import("std");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const online = @import("online_index.zig");
 const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
@@ -28,8 +29,6 @@ const oit = @import("online_index_tests.zig");
 
 const Conn = oit.Conn;
 const Spec = oit.Spec;
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 const rows = 600;
 const options: online.Options = .{ .initial_batch = 25, .min_batch = 25, .max_batch = 25, .max_duty_percent = 100 };
@@ -179,12 +178,16 @@ const Set = struct {
     }
 
     fn open(s: *const Set) !Handle {
-        return switch (s.protocol) {
-            .wal => .{ .wal = try Conn.file(s.main()) },
-            .cwal => .{ .cwal = try zova.Database.openWithOptions(s.main(), .{ .busy_timeout_ms = 5000 }) },
-        };
+        return openSet(s.protocol, s.main());
     }
 };
+
+fn openSet(protocol: Protocol, main: [:0]const u8) !Handle {
+    return switch (protocol) {
+        .wal => .{ .wal = try Conn.file(main) },
+        .cwal => .{ .cwal = try zova.Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 }) },
+    };
+}
 
 const Handle = union(Protocol) {
     wal: Conn,
@@ -225,9 +228,9 @@ const Writes = struct {
     }
 };
 
-/// The forked process: the case's job, from its start.
-fn childJob(s: *const Set, case: Case) !void {
-    var h = try s.open();
+/// The child process: the case's job, from its start.
+fn childJob(protocol: Protocol, main: [:0]const u8, case: Case) !void {
+    var h = try openSet(protocol, main);
     defer h.deinit();
     var m = h.conn();
     var buf: [512]u8 = undefined;
@@ -265,26 +268,10 @@ fn entries(m: *Conn) !i64 {
     return dump.count;
 }
 
-const Outcome = enum { finished, failed, killed };
-
-/// Run the case's job in a forked process with `CWAL_KILL` set. No SQLite
-/// connection of this process is open across the fork.
-fn runChild(s: *const Set, case: Case) Outcome {
-    const pid = std.c.fork();
-    if (pid < 0) @panic("fork");
-    if (pid == 0) {
-        _ = setenv("CWAL_KILL", case.point.ptr, 1);
-        cwal.reloadHooks();
-        childJob(s, case) catch |err| {
-            std.debug.print("child: {s}\n", .{@errorName(err)});
-            std.c._exit(1);
-        };
-        std.c._exit(0);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status & 0x7f != 0) return .killed;
-    return if ((status >> 8) & 0xff == 0) .finished else .failed;
+/// Run the case's job in a child process with `CWAL_KILL` set.
+fn runChild(s: *const Set, case: Case) !cwal_child.Outcome {
+    var child = try cwal_child.spawn(childJob, .{ s.protocol, s.main(), case }, .{ .env = &.{.{ "CWAL_KILL", case.point }} });
+    return cwal_child.outcome(&child);
 }
 
 fn count(m: *Conn, sql: []const u8) !i64 {
@@ -328,7 +315,7 @@ fn runCase(protocol: Protocol, case: Case) !void {
     var s: Set = undefined;
     try s.init(protocol, case.target);
     defer s.deinit();
-    const outcome = runChild(&s, case);
+    const outcome = try runChild(&s, case);
     if (outcome != .killed) {
         std.debug.print("not killed: {s}\n", .{@tagName(outcome)});
         return error.NotKilled;
@@ -400,7 +387,7 @@ test "online index: a mid-delete kill of a cancellation that does not lower its 
         var s: Set = undefined;
         try s.init(protocol, case.target);
         defer s.deinit();
-        try testing.expectEqual(Outcome.killed, runChild(&s, case));
+        try testing.expectEqual(.killed, try runChild(&s, case));
         var h = try s.open();
         defer h.deinit();
         const m = h.conn();
