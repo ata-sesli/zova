@@ -79,8 +79,14 @@ fn expectRefused(set: *Set, err: zova.Error, text: ?[]const u8, moves: []const S
     try before.expectSame(set);
 }
 
+/// A copy whose modification time is its own. Windows' clock moves every
+/// 15.6 ms: without the waits, the copy, the last commit before it and the
+/// next one can get the same time, and an older copy then has the stamp of
+/// the newest file.
 fn copy(set: *Set, from: []const u8, to: []const u8) !void {
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
     try set.tmp.dir.copyFile(from, set.tmp.dir, to, testing.io, .{});
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
 }
 
 fn delete(set: *Set, name: []const u8) !void {
