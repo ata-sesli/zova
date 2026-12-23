@@ -160,6 +160,11 @@ pub fn setDetail(err: anyerror, comptime format: []const u8, args: anytype) void
     detail = err;
 }
 
+/// Forget this thread's last refusal.
+pub fn clearDetail() void {
+    detail = null;
+}
+
 /// The detail of this thread's last refusal, if it was `err`. Clears it.
 pub fn takeDetail(err: anyerror) ?[]const u8 {
     const recorded = detail orelse return null;

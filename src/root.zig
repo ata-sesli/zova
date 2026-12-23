@@ -18,6 +18,7 @@ pub const CommitProtocolProbe = zova.CommitProtocolProbe;
 pub const probeCommitProtocol = zova.probeCommitProtocol;
 pub const classifyCommitProtocol = zova.classifyCommitProtocol;
 pub const migration_required_message = zova.migration_required_message;
+pub const takeErrorDetail = zova.takeErrorDetail;
 pub const replication_wal_suffix = zova.replication_wal_suffix;
 pub const isReplicationProtected = zova.isReplicationProtected;
 pub const PreparedXid = zova.PreparedXid;

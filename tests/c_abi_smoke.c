@@ -1942,6 +1942,69 @@ static void run_named_store_smoke(const char *db_path) {
     remove(images_path);
 }
 
+/* A CWAL set whose store file was renamed opens again after
+ * zova_database_relocate_stores. */
+static void run_relocate_stores_smoke(const char *db_path) {
+    SMOKE_PATH(main_path, "relocate-main.zova");
+    SMOKE_PATH(old_path, "relocate-old.zova");
+    SMOKE_PATH(new_path, "relocate-new.zova");
+    remove(main_path);
+    remove(old_path);
+    remove(new_path);
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = old_path, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}),
+                  ZOVA_OK, "create the store to move");
+    zova_database *db = NULL;
+    expect_status(zova_database_create(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_OK, "create the CWAL main");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = old_path, .name = "images"}),
+                  ZOVA_OK, "bind the store to move");
+    expect_status(zova_database_close(db), ZOVA_OK, "close the set");
+    if (rename(old_path, new_path) != 0) {
+        perror("rename the store file");
+        exit(1);
+    }
+    expect_status(zova_database_open(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_NOT_ZOVA_DATABASE, "open a set whose store moved");
+
+    zova_store_move move = {.member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .name = "images", .path = new_path};
+    zova_message message = {0};
+    uint32_t unproven = 1;
+    zova_database_relocate_stores_request request = {
+        .path = main_path, .moves = &move, .moves_len = 1, .out_unproven = &unproven, .out_error_message = &message};
+    move.name = NULL;
+    expect_status(zova_database_relocate_stores(&request), ZOVA_BOUND_STORE_NOT_FOUND, "relocate a store that is not bound");
+    move.name = "images";
+    move.member = 0;
+    expect_status(zova_database_relocate_stores(&request), ZOVA_INVALID_ARGUMENT, "relocate an unknown role");
+    move.member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE;
+    request.moves_len = 0;
+    expect_status(zova_database_relocate_stores(&request), ZOVA_INVALID_ARGUMENT, "relocate no store");
+    request.moves_len = 1;
+    expect_status(zova_database_relocate_stores(&request), ZOVA_OK, "relocate the store");
+    if (unproven != 0) {
+        fprintf(stderr, "a renamed store of a closed set is not proven\n");
+        exit(1);
+    }
+    zova_message_free(&message);
+
+    expect_status(zova_database_open(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_OK, "open the relocated set");
+    zova_bound_store_info info = {0};
+    expect_status(zova_database_bound_store_info(&(zova_database_bound_store_info_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .name = "images", .out_info = &info}),
+                  ZOVA_OK, "info of the relocated store");
+    if (info.path == NULL || strcmp(info.path, new_path) != 0) {
+        fprintf(stderr, "the relocated store has its old path\n");
+        exit(1);
+    }
+    zova_bound_store_info_free(&info);
+    expect_status(zova_database_close(db), ZOVA_OK, "close the relocated set");
+    remove(main_path);
+    remove(new_path);
+}
+
 static void run_probe_migrate_smoke(const char *db_path) {
     // Null request validation
     expect_status(zova_database_probe_format(NULL), ZOVA_INVALID_ARGUMENT, "probe null request");
@@ -2407,6 +2470,7 @@ int main(int argc, char **argv) {
     run_probe_migrate_smoke(db_path);
     run_bound_store_smoke(db_path);
     run_named_store_smoke(db_path);
+    run_relocate_stores_smoke(db_path);
 
     char backup_path[1024];
     char compact_path[1024];
