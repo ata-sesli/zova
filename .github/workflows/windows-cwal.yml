@@ -1,7 +1,8 @@
 name: Windows CWAL
 
 # The suites that use CWAL, on both Windows Server versions and on drafts too
-# (#304), with the process-kill suites that run on Windows (#305). The Windows job of ci.yml runs them as well, with everything else.
+# (#304), with the process-kill suites that run on Windows (#305). The Windows
+# job of ci.yml runs all but the process-kill suites as well.
 on:
   pull_request:
     paths:
