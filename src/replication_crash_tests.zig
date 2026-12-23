@@ -1,8 +1,8 @@
 //! Gate A row A1's standby rows (#363) and the replication transitions'
-//! process kills (#359). A forked process runs a standby's create, receive,
+//! process kills (#359). A child process runs a standby's create, receive,
 //! apply or recovery through `zova.replication.Standby`, a set's
 //! `enableReplication` or `disableReplication`, or a source's
-//! `exportBootstrap` (#363), and is killed with SIGKILL
+//! `exportBootstrap` (#363), and is killed
 //! at every CWAL event in turn (`CWAL_CRASH_AT`; the standby's and the
 //! transitions' own steps are events too, see `crashPoint` in
 //! src/replication_sidecar.zig) or at a named point (`CWAL_KILL`).
@@ -27,6 +27,8 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const test_child = @import("test_child.zig");
 const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
 const replication = @import("replication.zig");
 const zova = @import("zova.zig");
@@ -51,6 +53,7 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
+const os = cwal.os;
 const Database = zova.Database;
 const PreparedOutcome = zova.PreparedOutcome;
 const Fixture = fixtures.Fixture;
@@ -63,19 +66,13 @@ const large_segment_limit = 32 << 10;
 /// above the events of any one run (see `Stats`).
 const max_runs = 5000;
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-
 // ---------------------------------------------------------------------------
-// Forked jobs
+// Jobs in child processes
 // ---------------------------------------------------------------------------
 
-/// Windows has no `fork`: this suite, and the tests elsewhere that use
-/// `runChild`, wait for #305 there.
-pub const unported = builtin.os.tag == .windows;
+pub const Outcome = cwal_child.Outcome;
 
-pub const Outcome = enum { finished, failed, killed };
-
-/// What a forked process does. Progress lines go to `progress`: `O<k>`
+/// What a child process does. Progress lines go to `progress`: `O<k>`
 /// opened (and recovered) with k applied, `R<k>` received through k, `A<k>`
 /// applied through k; at a source, `C<k>` cut k, `I1` the gate released
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
@@ -136,7 +133,7 @@ pub const Job = struct {
                 var handle = while (true) : (tries += 1) {
                     break replication.Standby.open(a, job.main) catch |err| {
                         if (err != error.Busy or tries == 1000) return err;
-                        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+                        os.sleepNs(std.time.ns_per_ms);
                         continue;
                     };
                 };
@@ -146,7 +143,7 @@ pub const Job = struct {
                 job.note('R', handle.positions().received.k);
                 while (try handle.apply(1) == 1) {
                     job.note('A', handle.positions().applied.k);
-                    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 3 * std.time.ns_per_ms }, null);
+                    os.sleepNs(3 * std.time.ns_per_ms);
                 }
             },
             .create => try replication.Standby.create(job.main, job.bootstrap),
@@ -381,25 +378,28 @@ pub const Job = struct {
         // counts as durable.
         var buffer: [24]u8 = undefined;
         var at_buffer: [24]u8 = undefined;
-        _ = setenv("CWAL_POWERLOSS", "1", 1);
-        _ = setenv("CWAL_FAIL_TAG", if (job.unsynced == .state_failed) "repl-state-sync" else "repl-state-unsynced", 1);
-        _ = setenv("CWAL_FAIL_AT", try std.fmt.bufPrintSentinel(&buffer, "{d}", .{state.fail_at}, 0), 1);
+        const fail_at = try std.fmt.bufPrintSentinel(&buffer, "{d}", .{state.fail_at}, 0);
         const at = try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{state.loss_at}, 0);
         var seed_buffer: [24]u8 = undefined;
-        _ = setenv("CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{state.seed + state.loss_at}, 0), 1);
-        _ = setenv("CWAL_FAIL_ALSO", state.settle_fail orelse "", 1);
-        cwal.reloadHooks();
+        cwal_child.setHooks(&.{
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_FAIL_TAG", if (job.unsynced == .state_failed) "repl-state-sync" else "repl-state-unsynced" },
+            .{ "CWAL_FAIL_AT", fail_at },
+            .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{state.seed + state.loss_at}, 0) },
+            .{ "CWAL_FAIL_ALSO", state.settle_fail orelse "" },
+        });
         job.stateWork(&db) catch |err| if (cwal.fault.failureCount() == 0) return err;
         if (cwal.fault.failureCount() == 0) return;
         job.note('F', 1);
         // The work may have tried, and failed, to make the slot durable.
         const settling = state.settle_fail != null and cwal.fault.failureCount() == 1;
         // Count the crash events from here on.
-        _ = setenv("CWAL_FAIL_AT", "0", 1);
-        _ = setenv("CWAL_CRASH_TAG", state_loss_tags, 1);
-        _ = setenv("CWAL_CRASH_AT", at, 1);
-        if (!settling) _ = setenv("CWAL_FAIL_ALSO", "", 1);
-        cwal.reloadHooks();
+        cwal_child.setHooks(&.{
+            .{ "CWAL_FAIL_AT", "0" },
+            .{ "CWAL_CRASH_TAG", state_loss_tags },
+            .{ "CWAL_CRASH_AT", at },
+            .{ "CWAL_FAIL_ALSO", if (settling) state.settle_fail.? else "" },
+        });
         const handle = if (other) |*o| o else &db;
         if (settling) {
             // A state that cannot be made durable is not served.
@@ -450,50 +450,63 @@ pub const Job = struct {
     }
 
     fn note(job: *const Job, what: u8, k: u64) void {
-        const fd = std.c.open(job.progress.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
-        if (fd < 0) return;
-        defer _ = std.c.close(fd);
+        const fd = os.open(job.progress, .{ .access = .write, .create = true, .append = true }) catch return;
+        defer os.close(fd);
         var buffer: [32]u8 = undefined;
         const line = std.fmt.bufPrint(&buffer, "{c}{d}\n", .{ what, k }) catch return;
-        _ = std.c.write(fd, line.ptr, line.len);
+        os.append(fd, line);
     }
 };
 
 /// Stop on a job built from undefined memory, in the parent: the child's
 /// switch on its kind would be undefined behaviour and run some other job,
 /// differently on each architecture (#595's `CutRun`), and a panic in the
-/// child would count as a kill.
+/// child would count as a kill where it ends by a signal.
 fn expectKind(job: *const Job) void {
     if (std.enums.fromInt(@TypeOf(job.kind), @backingInt(job.kind)) == null) @panic("a crash-test job of no kind");
 }
 
-/// Run `job` in a forked process with `env` set and CWAL's hooks reloaded.
-/// No SQLite connection of this process is open across the fork.
+/// Run `job` in a child process with `env` set.
 pub fn runChild(env: []const [2][:0]const u8, job: *const Job) Outcome {
+    return spawnAndWait(env, job) catch |err| std.debug.panic("a crash-test child: {t}", .{err});
+}
+
+fn spawnAndWait(env: []const [2][:0]const u8, job: *const Job) !Outcome {
     expectKind(job);
-    const pid = std.c.fork();
-    if (pid < 0) @panic("fork");
-    if (pid == 0) {
-        for (env) |kv| _ = setenv(kv[0], kv[1], 1);
-        cwal.reloadHooks();
-        job.run() catch |err| {
-            // An injected failure (CWAL_FAIL_TAG) may fail any job: a
-            // pass, so long as the parent's checks hold.
-            if (cwal.fault.failureCount() == 0) {
-                std.debug.print("child: {s}\n", .{@errorName(err)});
-                std.c._exit(1);
-            }
-        };
-        // `F<n>`: the failures injected, some of them caught on the way.
-        if (cwal.fault.failureCount() != 0) job.note('F', cwal.fault.failureCount());
-        // Writes the power-loss model still holds (CWAL_POWERLOSS).
-        cwal.flushPending();
-        std.c._exit(0);
+    const a = testing.allocator;
+    // The mutation of a check in this process is not the job's.
+    var child_env: std.ArrayList([2][]const u8) = .empty;
+    defer child_env.deinit(a);
+    try child_env.append(a, .{ "CWAL_MUTATE", "" });
+    for (env) |kv| try child_env.append(a, .{ kv[0], kv[1] });
+    // The envelopes are too long for a command line.
+    const lengths = try a.alloc(usize, job.envelopes.len);
+    defer a.free(lengths);
+    for (lengths, job.envelopes) |*len, bytes| len.* = bytes.len;
+    var sent = job.*;
+    sent.envelopes = &.{};
+    var child = try cwal_child.spawn(jobProcess, .{ sent, lengths }, .{ .env = child_env.items });
+    defer child.kill();
+    for (job.envelopes) |bytes| try child.send(bytes);
+    return cwal_child.outcome(&child);
+}
+
+fn jobProcess(sent: Job, lengths: []const usize) !void {
+    const a = std.heap.c_allocator;
+    var job = sent;
+    const envelopes = try a.alloc([]u8, lengths.len);
+    for (envelopes, lengths) |*bytes, len| {
+        bytes.* = try a.alloc(u8, len);
+        try test_child.parent.receive(bytes.*);
     }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    if (status & 0x7f != 0) return .killed;
-    return if ((status >> 8) & 0xff == 0) .finished else .failed;
+    job.envelopes = envelopes;
+    // An injected failure (CWAL_FAIL_TAG) may fail any job: a pass, so
+    // long as the parent's checks hold.
+    job.run() catch |err| if (cwal.fault.failureCount() == 0) return err;
+    // `F<n>`: the failures injected, some of them caught on the way.
+    if (cwal.fault.failureCount() != 0) job.note('F', cwal.fault.failureCount());
+    // Writes the power-loss model still holds (CWAL_POWERLOSS).
+    cwal.flushPending();
 }
 
 pub fn crashAtEnv(buffer: []u8, at: u64) ![2][:0]const u8 {
@@ -1070,7 +1083,7 @@ fn readerLoop(main: [:0]const u8) !void {
             last = m;
             reads += 1;
             if (m == reader_cuts) return;
-            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 500 * std.time.ns_per_us }, null);
+            os.sleepUs(500);
         }
     }
     return error.Timeout;
@@ -1085,19 +1098,9 @@ test "readers in other processes see only cuts and never step back while the app
     try readerEnvelopes(&fixture, &envelopes);
     defer for (envelopes) |bytes| testing.allocator.free(bytes);
 
-    // No SQLite connection is open across these forks.
-    var readers: [2]std.c.pid_t = undefined;
-    for (&readers) |*pid| {
-        pid.* = std.c.fork();
-        try testing.expect(pid.* >= 0);
-        if (pid.* == 0) {
-            readerLoop(fixture.main) catch |err| {
-                std.debug.print("reader: {s}\n", .{@errorName(err)});
-                std.c._exit(1);
-            };
-            std.c._exit(0);
-        }
-    }
+    var readers: [2]?test_child.Child = @splat(null);
+    defer for (&readers) |*reader| if (reader.*) |*child| child.kill();
+    for (&readers) |*reader| reader.* = try cwal_child.spawn(readerLoop, .{fixture.main}, .{});
     var progress_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const progress = try std.fmt.bufPrintSentinel(&progress_buffer, "{s}/progress", .{fixture.dir}, 0);
     const job: Job = .{ .kind = .ship, .main = fixture.main, .progress = progress, .envelopes = &envelopes };
@@ -1114,24 +1117,18 @@ test "readers in other processes see only cuts and never step back while the app
         // No applier runs for a while: the readers reopen meanwhile, and
         // one recovers the standby, applying the envelope the dead applier
         // left (`recoverForReader`), or opens it alone after another did.
-        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }, null);
+        os.sleepNs(300 * std.time.ns_per_ms);
     } else return error.NeverFinished;
-    for (readers) |pid| {
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-        try testing.expectEqual(@as(c_int, 0), status);
-    }
+    for (&readers) |*reader| try reader.*.?.finish();
     try testing.expect(kills > 0);
     var handle = try replication.Standby.open(testing.allocator, fixture.main);
     defer handle.close();
     try testing.expectEqual(@as(u64, reader_cuts), handle.positions().applied.k);
 }
 
-/// The reader of the next test: once told to, it opens the standby and
-/// expects both stores.
-fn bindReader(main: [:0]const u8, go: c_int) !void {
-    var byte: [1]u8 = undefined;
-    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+/// The reader of the next test: it opens the standby and expects both
+/// stores.
+fn bindReader(main: [:0]const u8) !void {
     var db = try Database.openWithOptions(main, .{ .read_only = true });
     defer db.deinit();
     var list = try db.listStores(std.heap.c_allocator);
@@ -1141,15 +1138,14 @@ fn bindReader(main: [:0]const u8, go: c_int) !void {
 }
 
 pub fn touch(path: [:0]const u8) void {
-    const fd = std.c.open(path.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, @as(c_uint, 0o644));
-    if (fd >= 0) _ = std.c.close(fd);
+    if (os.open(path, .{ .access = .write, .create = true })) |fd| os.close(fd) else |_| {}
 }
 
 pub fn waitForFile(path: [:0]const u8) !void {
     var tries: usize = 0;
-    while (std.c.access(path.ptr, std.c.F_OK) != 0) : (tries += 1) {
+    while (!os.exists(path)) : (tries += 1) {
         if (tries == 10_000) return error.Timeout;
-        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+        os.sleepNs(std.time.ns_per_ms);
     }
 }
 
@@ -1162,38 +1158,10 @@ test "a reader whose member list predates an applied bind opens alone with the b
     try fixture.source.bind("two");
     const bytes = try fixture.source.cut();
     defer a.free(bytes);
-    const pause_dir = try a.dupeSentinel(u8, fixture.dir, 0);
-    defer a.free(pause_dir);
     const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-members.reached", .{fixture.dir}, 0);
     defer a.free(reached);
     const go = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-members.go", .{fixture.dir}, 0);
     defer a.free(go);
-
-    var to_child: [2]c_int = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
-    // No SQLite connection is open across the fork.
-    const pid = std.c.fork();
-    try testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = std.c.close(to_child[1]);
-        _ = setenv("CWAL_PAUSE", "standby-members", 1);
-        _ = setenv("CWAL_PAUSE_DIR", pause_dir, 1);
-        _ = setenv("CWAL_LABEL", "r", 1);
-        cwal.reloadHooks();
-        bindReader(fixture.main, to_child[0]) catch |err| {
-            std.debug.print("reader: {s}\n", .{@errorName(err)});
-            std.c._exit(1);
-        };
-        std.c._exit(0);
-    }
-    _ = std.c.close(to_child[0]);
-    var child_done = false;
-    defer if (!child_done) {
-        _ = std.c.close(to_child[1]);
-        touch(go);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
 
     // With the applier open, the reader's open recovers nothing (Busy) and
     // takes its member list from the apply record: store one alone.
@@ -1201,7 +1169,10 @@ test "a reader whose member list predates an applied bind opens alone with the b
     var handle_open = true;
     defer if (handle_open) handle.close();
     try handle.receive(bytes);
-    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    var child = try cwal_child.spawn(bindReader, .{fixture.main}, .{ .env = &.{
+        .{ "CWAL_PAUSE", "standby-members" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+    } });
+    defer child.kill();
     try waitForFile(reached);
     // The applier applies the bind and closes, the set's last handle.
     try testing.expectEqual(@as(usize, 1), try handle.apply(0));
@@ -1209,29 +1180,21 @@ test "a reader whose member list predates an applied bind opens alone with the b
     handle_open = false;
     // The reader opens alone, with its list from before the bind.
     touch(go);
-    _ = std.c.close(to_child[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    child_done = true;
-    try testing.expectEqual(@as(c_int, 0), status);
+    try child.finish();
 }
 
-/// The reader of the next two tests: once told to, it opens the standby
-/// and expects store `one` alone. With `refresh`, it opens first, says so
-/// (`<dir>/r.opened`) and reads at a second byte, so that it lists store
-/// `two` in a refresh of its members.
-fn unbindReader(main: [:0]const u8, dir: [:0]const u8, go: c_int, refresh: bool) !void {
-    var byte: [1]u8 = undefined;
-    if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+/// The reader of the next two tests: it opens the standby and expects
+/// store `one` alone. With `refresh`, it says that it opened and reads
+/// once told to, so that it lists store `two` in a refresh of its members.
+fn unbindReader(main: [:0]const u8, refresh: bool) !void {
     var db = try Database.openWithOptions(main, .{ .read_only = true });
     defer db.deinit();
     if (refresh) {
         if (try boundStores(&db) != 1) return error.StoreListed;
-        _ = setenv("CWAL_PAUSE", "refresh-resolved", 1);
-        cwal.reloadHooks();
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        touch(try std.fmt.bufPrintSentinel(&buffer, "{s}/r.opened", .{dir}, 0));
-        if (std.c.read(go, &byte, 1) != 1) return error.Pipe;
+        cwal_child.setHooks(&.{.{ "CWAL_PAUSE", "refresh-resolved" }});
+        try test_child.parent.send("o");
+        var byte: [1]u8 = undefined;
+        try test_child.parent.receive(&byte);
     }
     if (try boundStores(&db) != 1) return error.StoreListed;
     var list = try db.listStores(std.heap.c_allocator);
@@ -1259,54 +1222,30 @@ fn readerAcrossUnbind(pause: [:0]const u8, refresh: bool) !void {
         try handle.receive(bind_bytes);
         try testing.expectEqual(@as(usize, 1), try handle.apply(0));
     }
-    const dir = try a.dupeSentinel(u8, fixture.dir, 0);
-    defer a.free(dir);
     const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.{s}.reached", .{ fixture.dir, pause }, 0);
     defer a.free(reached);
     const go = try std.fmt.allocPrintSentinel(a, "{s}/r.{s}.go", .{ fixture.dir, pause }, 0);
     defer a.free(go);
-    const opened = try std.fmt.allocPrintSentinel(a, "{s}/r.opened", .{fixture.dir}, 0);
-    defer a.free(opened);
-
-    var to_child: [2]c_int = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&to_child));
-    // No SQLite connection is open across the fork.
-    const pid = std.c.fork();
-    try testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = std.c.close(to_child[1]);
-        if (!refresh) _ = setenv("CWAL_PAUSE", pause, 1);
-        _ = setenv("CWAL_PAUSE_DIR", dir, 1);
-        _ = setenv("CWAL_LABEL", "r", 1);
-        cwal.reloadHooks();
-        unbindReader(fixture.main, dir, to_child[0], refresh) catch |err| {
-            std.debug.print("reader: {s}\n", .{@errorName(err)});
-            std.c._exit(1);
-        };
-        std.c._exit(0);
-    }
-    _ = std.c.close(to_child[0]);
-    var child_done = false;
-    defer if (!child_done) {
-        _ = std.c.close(to_child[1]);
-        touch(go);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
-
     var handle = try replication.Standby.open(a, fixture.main);
     var handle_open = true;
     defer if (handle_open) handle.close();
+    var child: ?test_child.Child = null;
+    defer if (child) |*ch| ch.kill();
     if (refresh) {
-        try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "o", 1));
-        try waitForFile(opened);
+        child = try cwal_child.spawn(unbindReader, .{ fixture.main, true }, .{ .env = &.{ .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" } } });
+        var byte: [1]u8 = undefined;
+        try child.?.receive(&byte);
         try handle.receive(bind_bytes);
         try testing.expectEqual(@as(usize, 1), try handle.apply(0));
     }
     try handle.receive(unbind_bytes);
     // The reader lists store `two`, from the apply record (an open) or
     // the map at the bind (a refresh at its next read).
-    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    if (child) |*ch| {
+        try ch.send("g");
+    } else child = try cwal_child.spawn(unbindReader, .{ fixture.main, false }, .{ .env = &.{
+        .{ "CWAL_PAUSE", pause }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+    } });
     try waitForFile(reached);
     // The applier applies the unbind, which removes `two`'s file, and
     // closes, the set's last handle.
@@ -1314,11 +1253,7 @@ fn readerAcrossUnbind(pause: [:0]const u8, refresh: bool) !void {
     handle.close();
     handle_open = false;
     touch(go);
-    _ = std.c.close(to_child[1]);
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    child_done = true;
-    try testing.expectEqual(@as(c_int, 0), status);
+    try child.?.finish();
     // Nothing of `two` is left once an applier opened: a reader's attach
     // after the removal created its CWAL locks again.
     var again = try replication.Standby.open(a, fixture.main);
@@ -1337,40 +1272,21 @@ test "a reader that lists a store before an applied unbind removes its file read
     try readerAcrossUnbind("refresh-resolved", true);
 }
 
-/// A forked child of the next test: waits for `go`, sets `env` (name,
-/// value pairs) and opens the standby, applying what it received.
-fn standbyChild(main: [:0]const u8, go: c_int, env: []const [2][:0]const u8) noreturn {
-    var byte: [1]u8 = undefined;
-    if (std.c.read(go, &byte, 1) != 1) std.c._exit(2);
-    for (env) |pair| _ = setenv(pair[0], pair[1], 1);
-    cwal.reloadHooks();
-    var handle = replication.Standby.open(std.heap.c_allocator, main) catch |err| {
-        std.debug.print("standby child: {s}\n", .{@errorName(err)});
-        std.c._exit(1);
-    };
+/// A child process of the next tests: it opens the standby, applying what
+/// it received.
+fn openStandby(main: [:0]const u8) !void {
+    var handle = try replication.Standby.open(std.heap.c_allocator, main);
     handle.close();
-    std.c._exit(0);
 }
 
-/// Fork one `standbyChild` per entry of `envs`, the `i`th waiting for a
-/// byte on `pipes[i]`; keeps only the write ends here. Call it before any
-/// connection opens here: none is open across a fork.
-fn forkStandbyChildren(main: [:0]const u8, envs: []const []const [2][:0]const u8, pipes: [][2]c_int, pids: []std.c.pid_t) !void {
-    for (pipes) |*pipe| try testing.expectEqual(@as(c_int, 0), std.c.pipe(pipe));
-    for (pids, 0..) |*pid, index| {
-        pid.* = std.c.fork();
-        try testing.expect(pid.* >= 0);
-        if (pid.* == 0) {
-            // Only the parent writes: a child's read sees the end of input
-            // once the parent closes its end.
-            for (pipes, 0..) |pipe, other| {
-                _ = std.c.close(pipe[1]);
-                if (other != index) _ = std.c.close(pipe[0]);
-            }
-            standbyChild(main, pipes[index][0], envs[index]);
-        }
-    }
-    for (pipes) |pipe| _ = std.c.close(pipe[0]);
+fn spawnStandby(main: [:0]const u8, env: []const [2][]const u8) !test_child.Child {
+    return cwal_child.spawn(openStandby, .{main}, .{ .env = env });
+}
+
+/// Run `openStandby` in a child that must be killed at `point`.
+fn killStandbyAt(main: [:0]const u8, point: []const u8) !void {
+    var child = try spawnStandby(main, &.{.{ "CWAL_KILL", point }});
+    try testing.expectEqual(Outcome.killed, try cwal_child.outcome(&child));
 }
 
 /// The bound stores `db` sees, in one read of every member at a cut.
@@ -1390,24 +1306,6 @@ test "a dead applier's published commit is not finished: readers see the applied
     const bytes = try fixture.source.cut();
     defer a.free(bytes);
 
-    // Each child opens the standby, which applies the received bind:
-    // 0. killed in its commit after it published, before its window closes;
-    // 1. finds that dead commit when its own transaction begins, and is
-    //    killed before it commits the envelope again.
-    var pipes: [2][2]c_int = undefined;
-    var pids: [2]std.c.pid_t = undefined;
-    const envs = [2][]const [2][:0]const u8{
-        &.{.{ "CWAL_KILL", "phase2" }},
-        &.{.{ "CWAL_KILL", "standby-before_commit" }},
-    };
-    try forkStandbyChildren(fixture.main, &envs, &pipes, &pids);
-    var waited = [2]bool{ false, false };
-    defer for (pids, pipes, waited) |pid, pipe, done| if (!done) {
-        _ = std.c.close(pipe[1]);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
-
     // A reader holds the set, so no child recovers it alone. It opens
     // before the standby receives the bind: a reader's open applies a
     // received envelope when no applier holds the standby.
@@ -1419,14 +1317,12 @@ test "a dead applier's published commit is not finished: readers see the applied
         try handle.receive(bytes);
     }
     try testing.expectEqual(@as(i64, 1), try boundStores(&holder));
-    var status: c_int = 0;
-    for (0..2) |index| {
-        try testing.expectEqual(@as(isize, 1), std.c.write(pipes[index][1], "g", 1));
-        _ = std.c.waitpid(pids[index], &status, 0);
-        waited[index] = true;
-        _ = std.c.close(pipes[index][1]);
-        try testing.expectEqual(@as(c_int, 9), status & 0x7f);
-    }
+    // Each child opens the standby, which applies the received bind. The
+    // first is killed in its commit after it published, before its window
+    // closes. The second finds that dead commit when its own transaction
+    // begins, and is killed before it commits the envelope again.
+    try killStandbyAt(fixture.main, "phase2");
+    try killStandbyAt(fixture.main, "standby-before_commit");
     // The dead commit is rolled back, not finished: the reader still sees
     // the applied cut, whose envelope `ReplShared.standby_applied_k` names.
     try testing.expectEqual(@as(i64, 1), try boundStores(&holder));
@@ -1459,47 +1355,30 @@ test "an applier that recovers alone keeps the gate through its redo: readers op
     try fixture.source.bind("two");
     const bytes = try fixture.source.cut();
     defer a.free(bytes);
-    const pause_dir = try a.dupeSentinel(u8, fixture.dir, 0);
-    defer a.free(pause_dir);
     const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.reached", .{fixture.dir}, 0);
     defer a.free(reached);
     const go = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.go", .{fixture.dir}, 0);
     defer a.free(go);
 
-    // Each child opens the standby, which applies the received bind:
-    // 0. killed in its commit after it published, before its window closes;
-    // 1. alone, so its recovery keeps that commit, which the apply record
-    //    does not name; pauses in redo before it applies the bind again.
-    var pipes: [2][2]c_int = undefined;
-    var pids: [2]std.c.pid_t = undefined;
-    const envs = [2][]const [2][:0]const u8{
-        &.{.{ "CWAL_KILL", "phase2" }},
-        &.{ .{ "CWAL_PAUSE", "standby-after_bootstrap" }, .{ "CWAL_PAUSE_DIR", pause_dir }, .{ "CWAL_LABEL", "r" } },
-    };
-    try forkStandbyChildren(fixture.main, &envs, &pipes, &pids);
-    var waited = [2]bool{ false, false };
-    defer for (pids, pipes, waited) |pid, pipe, done| if (!done) {
-        _ = std.c.close(pipe[1]);
-        touch(go);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
     {
         var handle = try replication.Standby.open(a, fixture.main);
         defer handle.close();
         try handle.receive(bytes);
     }
-    var status: c_int = 0;
-    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[0][1], "g", 1));
-    _ = std.c.waitpid(pids[0], &status, 0);
-    waited[0] = true;
-    _ = std.c.close(pipes[0][1]);
-    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+    // A child opens the standby, which applies the received bind, and is
+    // killed in its commit after it published, before its window closes.
+    try killStandbyAt(fixture.main, "phase2");
+    // Another opens it alone, so its recovery keeps that commit, which the
+    // apply record does not name; it pauses in redo before it applies the
+    // bind again.
+    var child = try spawnStandby(fixture.main, &.{
+        .{ "CWAL_PAUSE", "standby-after_bootstrap" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+    });
+    defer child.kill();
 
     // A reader's open while the redo is paused waits for the gate, and
     // opens with the bind applied and recorded. (Without the gate it opened
     // at the record, without `two`, while main listed it.)
-    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[1][1], "g", 1));
     try waitForFile(reached);
     var result: anyerror!i64 = error.Unexpected;
     const thread = std.Thread.spawn(.{}, openAndCount, .{ fixture.main, &result }) catch |err| {
@@ -1507,14 +1386,11 @@ test "an applier that recovers alone keeps the gate through its redo: readers op
         return err;
     };
     // Time for the reader to reach the gate, or, without it, to open.
-    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }, null);
+    os.sleepNs(300 * std.time.ns_per_ms);
     touch(go);
     thread.join();
-    _ = std.c.waitpid(pids[1], &status, 0);
-    waited[1] = true;
-    _ = std.c.close(pipes[1][1]);
+    try child.finish();
     try testing.expectEqual(@as(i64, 2), try result);
-    try testing.expectEqual(@as(c_int, 0), status);
 
     var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
     defer reader.deinit();
@@ -1530,48 +1406,31 @@ test "a reader that finds itself alone after its recovery was busy recovers agai
     try fixture.source.bind("two");
     const bytes = try fixture.source.cut();
     defer a.free(bytes);
-    const pause_dir = try a.dupeSentinel(u8, fixture.dir, 0);
-    defer a.free(pause_dir);
     const reached = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.reached", .{fixture.dir}, 0);
     defer a.free(reached);
     const go = try std.fmt.allocPrintSentinel(a, "{s}/r.standby-after_bootstrap.go", .{fixture.dir}, 0);
     defer a.free(go);
 
-    // Each child opens the standby, which applies the received bind:
-    // 0. killed in its commit after it published, before its window closes;
-    // 1. alone, so its recovery keeps that commit; pauses in redo, holding
-    //    the standby and the gate, and is killed there.
-    var pipes: [2][2]c_int = undefined;
-    var pids: [2]std.c.pid_t = undefined;
-    const envs = [2][]const [2][:0]const u8{
-        &.{.{ "CWAL_KILL", "phase2" }},
-        &.{ .{ "CWAL_PAUSE", "standby-after_bootstrap" }, .{ "CWAL_PAUSE_DIR", pause_dir }, .{ "CWAL_LABEL", "r" } },
-    };
-    try forkStandbyChildren(fixture.main, &envs, &pipes, &pids);
-    var waited = [2]bool{ false, false };
-    defer for (pids, pipes, waited) |pid, pipe, done| if (!done) {
-        _ = std.c.close(pipe[1]);
-        touch(go);
-        var status: c_int = 0;
-        _ = std.c.waitpid(pid, &status, 0);
-    };
     {
         var handle = try replication.Standby.open(a, fixture.main);
         defer handle.close();
         try handle.receive(bytes);
     }
-    var status: c_int = 0;
-    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[0][1], "g", 1));
-    _ = std.c.waitpid(pids[0], &status, 0);
-    waited[0] = true;
-    _ = std.c.close(pipes[0][1]);
-    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
+    // A child opens the standby, which applies the received bind, and is
+    // killed in its commit after it published, before its window closes.
+    try killStandbyAt(fixture.main, "phase2");
+    // Another opens it alone, so its recovery keeps that commit, which the
+    // apply record does not name; it pauses in redo, holding the standby
+    // and the gate, and is killed there.
+    var child = try spawnStandby(fixture.main, &.{
+        .{ "CWAL_PAUSE", "standby-after_bootstrap" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+    });
+    defer child.kill();
 
     // The reader's recovery finds the standby busy, and its open waits for
     // the gate. The applier dies: the reader is the only handle, and the
     // set holds the bind, which the apply record does not name. (It opened
     // there, without `two`, while main listed it.)
-    try testing.expectEqual(@as(isize, 1), std.c.write(pipes[1][1], "g", 1));
     try waitForFile(reached);
     var result: anyerror!i64 = error.Unexpected;
     const thread = std.Thread.spawn(.{}, openAndCount, .{ fixture.main, &result }) catch |err| {
@@ -1579,13 +1438,9 @@ test "a reader that finds itself alone after its recovery was busy recovers agai
         return err;
     };
     // Time for the reader to find the standby busy and reach the gate.
-    _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 300 * std.time.ns_per_ms }, null);
-    _ = std.c.kill(pids[1], std.c.SIG.KILL);
-    _ = std.c.waitpid(pids[1], &status, 0);
-    waited[1] = true;
-    _ = std.c.close(pipes[1][1]);
+    os.sleepNs(300 * std.time.ns_per_ms);
+    child.kill();
     thread.join();
-    try testing.expectEqual(@as(c_int, 9), status & 0x7f);
     try testing.expectEqual(@as(i64, 2), try result);
 
     var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
@@ -1632,16 +1487,15 @@ fn createSet(paths: *const SetPaths, enabled: bool) !void {
 }
 
 fn rawVersions(path: [:0]const u8) ![2]u8 {
-    const fd = std.c.open(path.ptr, .{}, @as(c_uint, 0));
-    if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    const fd = try os.open(path, .{});
+    defer os.close(fd);
     var bytes: [2]u8 = undefined;
-    if (std.c.pread(fd, &bytes, 2, 18) != 2) return error.Read;
+    if (os.pread(fd, &bytes, 2, 18) != 2) return error.Read;
     return bytes;
 }
 
 fn exists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
+    return os.exists(path);
 }
 
 fn queryInt(db: *Database, sql: [:0]const u8) !i64 {
@@ -2859,7 +2713,7 @@ const OldSource = struct {
 
     fn init(dir: [:0]const u8) !OldSource {
         var self: OldSource = .{ .dir = dir, .sum = try sumDir(dir) };
-        if (comptime @import("builtin").os.tag == .linux) {
+        if (comptime builtin.os.tag == .linux) {
             // IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_*, IN_CREATE, IN_DELETE
             const mask: u32 = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200;
             self.watch = inotify_init1(0o4000 | 0o2000000);
@@ -2868,6 +2722,7 @@ const OldSource = struct {
         return self;
     }
     fn deinit(self: *OldSource) void {
+        if (comptime builtin.os.tag != .linux) return;
         if (self.watch >= 0) _ = std.c.close(self.watch);
     }
 
@@ -2887,11 +2742,11 @@ const OldSource = struct {
     }
 
     fn expectUntouched(self: *const OldSource) !void {
-        if (self.watch >= 0) {
+        if (comptime builtin.os.tag == .linux) {
             var buffer: [4096]u8 align(8) = undefined;
             const n = std.c.read(self.watch, &buffer, buffer.len);
             if (n > 0) {
-                const mask = std.mem.readInt(u32, buffer[4..8], @import("builtin").cpu.arch.endian());
+                const mask = std.mem.readInt(u32, buffer[4..8], builtin.cpu.arch.endian());
                 const name = std.mem.sliceTo(buffer[16..@intCast(n)], 0);
                 std.debug.print("the old source's {s} was touched (inotify mask {x})\n", .{ name, mask });
                 return error.OldSourceTouched;
@@ -3353,10 +3208,9 @@ fn fileLength(path: [:0]const u8) !u64 {
 }
 
 fn truncateFile(path: [:0]const u8, len: u64) !void {
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-    if (fd < 0) return error.Io;
-    defer _ = std.c.close(fd);
-    if (std.c.ftruncate(fd, @intCast(len)) != 0) return error.Io;
+    const fd = try os.open(path, .{ .access = .read_write });
+    defer os.close(fd);
+    try os.truncate(fd, len);
 }
 
 /// Whether the standby in `cell` has an apply record file with a valid
@@ -4003,17 +3857,19 @@ test "#406 mutations: a promotion that writes main or skips `promoting`, an igno
 /// Decode `bytes` in a child with `mutation` on: whether the mutation is
 /// caught, that is the child accepts them or dies (a read out of bounds),
 /// rather than refusing them as without it.
-fn decodeCaught(mutation: []const u8, bytes: []const u8) bool {
-    const pid = std.c.fork();
-    if (pid < 0) @panic("fork");
-    if (pid == 0) {
-        cwal.fault.mutate = mutation;
-        _ = replication_format.decode(bytes) catch std.c._exit(0);
-        std.c._exit(3);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    return status != 0;
+fn decodeCaught(comptime decode: anytype, mutation: []const u8, bytes: []const u8) !bool {
+    const run = struct {
+        fn run(len: usize) !void {
+            const received = try std.heap.c_allocator.alloc(u8, len);
+            try test_child.parent.receive(received);
+            _ = decode(received) catch return;
+            return error.Accepted;
+        }
+    }.run;
+    var child = try cwal_child.spawn(run, .{bytes.len}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+    defer child.kill();
+    try child.send(bytes);
+    return try cwal_child.outcome(&child) != .finished;
 }
 
 test "#409 mutations: each record check of the envelope decoder, turned off, is caught" {
@@ -4023,8 +3879,8 @@ test "#409 mutations: each record check of the envelope decoder, turned off, is 
         defer testing.allocator.free(bytes);
         try testing.expectError(error.ReplicationFormatCorrupt, replication_format.decode(bytes));
         // Control: a child without the mutation refuses them.
-        try testing.expect(!decodeCaught("", bytes));
-        if (!decodeCaught(case.mutation, bytes)) {
+        try testing.expect(!try decodeCaught(replication_format.decode, "", bytes));
+        if (!try decodeCaught(replication_format.decode, case.mutation, bytes)) {
             std.debug.print("mutation {s} not caught\n", .{case.mutation});
             return error.MutationNotCaught;
         }
@@ -4174,21 +4030,6 @@ test "S1 cut open set mutation: a cut counted before its envelope is synced is c
     return error.MutationNotCaught;
 }
 
-/// Decode a bootstrap's `prepared` file in a child with `mutation` on, as
-/// `decodeCaught` does an envelope.
-fn bootstrapPreparedCaught(mutation: []const u8, bytes: []const u8) bool {
-    const pid = std.c.fork();
-    if (pid < 0) @panic("fork");
-    if (pid == 0) {
-        cwal.fault.mutate = mutation;
-        _ = export_prepared_fx.decode(bytes) catch std.c._exit(0);
-        std.c._exit(3);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    return status != 0;
-}
-
 test "#414 kills: an export killed before its position leaves no bootstrap; one killed after it leaves a complete one, whose open prepare a standby imports" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (export_prepared_fx.export_kill_points) |at| {
@@ -4206,8 +4047,8 @@ test "#414 mutations: each check of a bootstrap's prepared file, turned off, is 
         defer testing.allocator.free(bytes);
         if (export_prepared_fx.decode(bytes)) |_| return error.DefectAccepted else |_| {}
         // Control: a child without the mutation refuses them.
-        try testing.expect(!bootstrapPreparedCaught("", bytes));
-        if (!bootstrapPreparedCaught(case.mutation, bytes)) {
+        try testing.expect(!try decodeCaught(export_prepared_fx.decode, "", bytes));
+        if (!try decodeCaught(export_prepared_fx.decode, case.mutation, bytes)) {
             std.debug.print("mutation {s} not caught\n", .{case.mutation});
             return error.MutationNotCaught;
         }
@@ -4823,45 +4664,6 @@ test "#575 bind on an enabled set: a kill or power loss at each step of the bind
     try testing.expect(faults > 0);
 }
 
-/// `job` in a forked process that waits until the parent has opened its
-/// own handles (SQLite connections must not cross a fork): `go` starts
-/// it, then `waitChild`.
-const HeldChild = struct {
-    pid: std.c.pid_t,
-    go_fd: c_int,
-
-    fn spawn(env: []const [2][:0]const u8, job: *const Job) !HeldChild {
-        expectKind(job);
-        var fds: [2]c_int = undefined;
-        if (std.c.pipe(&fds) != 0) return error.Unexpected;
-        const pid = std.c.fork();
-        if (pid < 0) return error.Unexpected;
-        if (pid == 0) {
-            _ = std.c.close(fds[1]);
-            var byte: [1]u8 = undefined;
-            _ = std.c.read(fds[0], &byte, 1);
-            for (env) |kv| _ = setenv(kv[0], kv[1], 1);
-            cwal.reloadHooks();
-            job.run() catch |err| {
-                std.debug.print("child: {s}\n", .{@errorName(err)});
-                std.c._exit(1);
-            };
-            std.c._exit(0);
-        }
-        _ = std.c.close(fds[0]);
-        return .{ .pid = pid, .go_fd = fds[1] };
-    }
-
-    fn wait(ch: *HeldChild) Outcome {
-        _ = std.c.write(ch.go_fd, "g", 1);
-        _ = std.c.close(ch.go_fd);
-        var status: c_int = 0;
-        _ = std.c.waitpid(ch.pid, &status, 0);
-        if (status & 0x7f != 0) return .killed;
-        return if ((status >> 8) & 0xff == 0) .finished else .failed;
-    }
-};
-
 /// The binder killed at each event tagged `tags` while another handle has
 /// the set open. That handle survives: it commits to main (its death check
 /// and fence recovery decide the dead bind), cuts, and a standby follows
@@ -4878,12 +4680,11 @@ fn sweepBindSurvivor(tags: [:0]const u8) !Stats {
         defer s.deinit();
         const job = s.job();
         var at_buffer: [24]u8 = undefined;
-        var child = try HeldChild.spawn(&.{ .{ "CWAL_CRASH_TAG", tags }, try crashAtEnv(&at_buffer, at) }, &job);
         var outcome: Outcome = undefined;
         {
             var w = try export_tests.open(s.set.main);
             defer w.deinit();
-            outcome = child.wait();
+            outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", tags }, try crashAtEnv(&at_buffer, at) }, &job);
             if (outcome == .failed) return error.ChildFailed;
             w.exec("insert into t values (999, 'survivor')") catch |err| {
                 std.debug.print("bind survivor, kill at event {d}: write {s}\n", .{ at, @errorName(err) });
@@ -5119,7 +4920,6 @@ fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
         defer s.deinit();
         const job = s.job();
         var at_buffer: [24]u8 = undefined;
-        var child = try HeldChild.spawn(&.{ .{ "CWAL_CRASH_TAG", tags }, try crashAtEnv(&at_buffer, at) }, &job);
         var outcome: Outcome = undefined;
         {
             var w = try export_tests.open(s.set.main);
@@ -5128,7 +4928,7 @@ fn sweepUnbindSurvivor(tags: [:0]const u8) !Stats {
                 const view = try (try w.storeView(.vector, "img")).vectors();
                 try testing.expect(try view.hasVector("img", "r0"));
             }
-            outcome = child.wait();
+            outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", tags }, try crashAtEnv(&at_buffer, at) }, &job);
             if (outcome == .failed) return error.ChildFailed;
             // A commit killed after it restarted main's WAL is fenced by
             // the survivor's death check inside SQLite's lock call; the
@@ -5969,31 +5769,25 @@ const DiscontinuityScenario = struct {
         errdefer s.cell.deinit();
         s.set = .{};
         try s.set.create(&s.cell.tmp, false);
-        var up: [2]c_int = undefined;
-        if (std.c.pipe(&up) != 0) return error.Unexpected;
-        // No SQLite connection is open across the fork.
-        const pid = std.c.fork();
-        if (pid < 0) return error.Unexpected;
-        if (pid == 0) {
-            _ = std.c.close(up[0]);
-            var db = history_fx.open(s.set.main) catch std.c._exit(1);
-            db.exec("insert into t values (1, 2)") catch std.c._exit(2);
-            _ = history_fx.cut(&db) catch std.c._exit(3);
-            db.exec("insert into t values (3, 4)") catch std.c._exit(4);
-            _ = std.c.write(up[1], "r", 1);
-            while (true) _ = std.c.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+        {
+            var child = try cwal_child.spawn(writer, .{s.set.main}, .{});
+            defer child.kill();
+            var byte: [1]u8 = undefined;
+            try child.receive(&byte);
         }
-        _ = std.c.close(up[1]);
-        defer _ = std.c.close(up[0]);
-        var byte: [1]u8 = undefined;
-        const got = std.c.read(up[0], &byte, 1);
-        _ = std.c.kill(pid, std.c.SIG.KILL);
-        var wait_status: c_int = 0;
-        _ = std.c.waitpid(pid, &wait_status, 0);
-        try testing.expectEqual(@as(isize, 1), got);
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const wal = try std.fmt.bufPrint(&buffer, "{s}" ++ protect.hidden_wal_suffix, .{s.set.main});
         try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
+    }
+    /// Runs until it is killed.
+    fn writer(main: [:0]const u8) !void {
+        var db = try history_fx.open(main);
+        try db.exec("insert into t values (1, 2)");
+        _ = try history_fx.cut(&db);
+        try db.exec("insert into t values (3, 4)");
+        try test_child.parent.send("r");
+        var byte: [1]u8 = undefined;
+        try test_child.parent.receive(&byte);
     }
     fn deinit(s: *DiscontinuityScenario) void {
         s.cell.deinit();

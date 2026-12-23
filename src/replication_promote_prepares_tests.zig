@@ -344,9 +344,24 @@ test "promotion: a prepare whose store identity is not the slot's store is refus
 
 // -- Copies (decision 7) -------------------------------------------------------
 
+/// `promote` refuses a main that is not the file its node state names.
+fn checkOtherInstallation(main: [:0]const u8) !void {
+    var handle = try replication.Standby.open(a, main);
+    const node = (try node_state.read(main)).?;
+    var other = node;
+    other.install_ino +%= 1;
+    node_state.write(main, &other) catch |err| {
+        handle.close();
+        return err;
+    };
+    try testing.expectError(error.ReplicationNeedsBootstrap, handle.promote());
+    try node_state.write(main, &node);
+}
+
 /// The standby's main replaced by a copy under an open handle: `promote`
 /// checks the installation again (`promote-copy-ok`), as `open` does.
-/// Windows renames no open file, so there the copy waits for the close.
+/// Windows renames no open file, so there the copy waits for the close, and
+/// `promote` finds a node state that names another file than main.
 pub fn checkCopiedStandby() !void {
     var stream: Stream = undefined;
     try stream.init();
@@ -362,6 +377,7 @@ pub fn checkCopiedStandby() !void {
             defer handle.close();
             if (cwd.rename(main, cwd, kept, io)) |_| return error.TestExpectedError else |_| {}
         }
+        try checkOtherInstallation(main);
         try cwd.rename(main, cwd, kept, io);
         try cwd.copyFile(kept, cwd, main, io, .{});
     } else {
