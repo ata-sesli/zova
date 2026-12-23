@@ -1572,7 +1572,8 @@ def enforce_live(work):
         t.start()
         t0 = time.time()
         try:
-            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200])
+            # A truncating checkpoint blocks the writer, and syncs, each time.
+            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200], timeout=180 if case == "truncate ckpt" else 60)
         except subprocess.TimeoutExpired:
             print(f"live plain {case}: plain={dict(outs)}", flush=True)
             raise
