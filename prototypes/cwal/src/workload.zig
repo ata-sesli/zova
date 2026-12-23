@@ -10,12 +10,14 @@
 //! latency runs from that time, so a slow commit also delays (and is
 //! charged to) the ops queued behind it. Readers are open-loop too.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 // The integrated build's module root is `src/` (see
 // src/cwal_prototype_root.zig), with CWAL under `integrated`.
 const cwal_module = @import("cwal");
 const cwal = if (@hasDecl(cwal_module, "integrated")) cwal_module.integrated else cwal_module;
 const Conn = cwal.Conn;
+const sys = @import("sys.zig");
 
 /// The automatic checkpoint before a write transaction (the integrated
 /// build's `Conn.autoCheckpoint`, with `--autocheckpoint`; the prototype has
@@ -162,7 +164,7 @@ const schemas = [_][:0]const u8{
 fn out(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    _ = c.write(1, text.ptr, text.len);
+    sys.print(text);
 }
 
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
@@ -601,7 +603,7 @@ const Writer = struct {
             }
             w.conn.rollbackOpen();
             w.next_doc, w.next_node, w.next_big, w.payload = saved;
-            _ = c.usleep(1000);
+            sys.sleepUs(1000);
         }
     }
 };
@@ -799,7 +801,7 @@ const Reader = struct {
                 _ = c.sqlite3_exec(r.conn.db, "rollback", null, null, null);
                 if (ok) return retries;
             } else |_| {}
-            _ = c.usleep(1000);
+            sys.sleepUs(1000);
         }
     }
 };
@@ -850,8 +852,7 @@ pub fn seed(dir: []const u8, cfg: SeedConfig) void {
     var total: u64 = 0;
     for (l) |p| {
         var zb: [1100]u8 = undefined;
-        var st: c.struct_stat = undefined;
-        if (c.stat(bufPrintZ(&zb, "{s}", .{p}).ptr, &st) == 0) total += @intCast(st.st_size);
+        total += sys.sizeOf(bufPrintZ(&zb, "{s}", .{p}).ptr);
     }
     out("wseed journal={s} docs={d} object_kib={d} big={d} big_mib={d} payload_mb={d:.1} files_mb={d:.1}\n", .{ cfg.journal, cfg.docs, cfg.object_kib, cfg.big, cfg.big_mib, @as(f64, @floatFromInt(w.payload)) / 1048576.0, @as(f64, @floatFromInt(total)) / 1048576.0 });
 }
@@ -862,7 +863,13 @@ pub fn seed(dir: []const u8, cfg: SeedConfig) void {
 
 /// Sleep until monotonic time `ns` (absolute).
 fn sleepUntil(ns: u64) void {
-    if (@hasDecl(c, "clock_nanosleep")) {
+    if (builtin.os.tag == .windows) {
+        while (true) {
+            const now = cwal.monotonicNs();
+            if (now >= ns) return;
+            sys.sleepUs((ns - now + 999) / 1000);
+        }
+    } else if (@hasDecl(c, "clock_nanosleep")) {
         var ts: [2]c_long = .{ @intCast(ns / 1_000_000_000), @intCast(ns % 1_000_000_000) };
         while (c.clock_nanosleep(c.CLOCK_MONOTONIC, 1, @ptrCast(&ts), null) != 0) {}
     } else {
@@ -876,12 +883,6 @@ fn sleepUntil(ns: u64) void {
             _ = c.nanosleep(&ts, null);
         }
     }
-}
-
-fn threadCpuNs() u64 {
-    var ru: c.struct_rusage = undefined;
-    _ = c.getrusage(1, &ru); // RUSAGE_THREAD
-    return @as(u64, @intCast(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec)) * 1_000_000_000 + @as(u64, @intCast(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec)) * 1000;
 }
 
 const Shared = struct {
@@ -1001,7 +1002,7 @@ fn writerThread(job: *WriterJob) void {
         _ = job.ops.fetchAdd(1, .monotonic);
         if (period == 0 and end >= job.shared.end_ns) break;
     }
-    job.cpu_ns = threadCpuNs();
+    job.cpu_ns = sys.threadCpuNs();
     w.deinit();
 }
 
@@ -1024,7 +1025,7 @@ fn longReaderThread(job: *LongJob) void {
     sleepUntil(job.shared.start_ns + prng.random().uintLessThan(u64, cfg.hold_ms * 1_000_000 + 1));
     while (!job.shared.stop.load(.monotonic) and cwal.monotonicNs() < job.shared.end_ns) {
         while (true) : (job.retries += 1) {
-            if (r.begin()) |_| break else |_| _ = c.usleep(1000);
+            if (r.begin()) |_| break else |_| sys.sleepUs(1000);
         }
         const t0 = cwal.monotonicNs();
         r.op(r.pick()) catch {};
@@ -1068,7 +1069,7 @@ fn readerThread(job: *ReaderJob) void {
         if (period == 0 and end >= job.shared.end_ns) break;
     }
     job.bytes = r.bytes;
-    job.cpu_ns = threadCpuNs();
+    job.cpu_ns = sys.threadCpuNs();
     job.snapshot_reads = conn.stats.snapshot_reads;
     if (@hasField(cwal.Stats, "snapshot_waits")) job.snapshot_waits = conn.stats.snapshot_waits;
     if (@hasField(cwal.Stats, "admission_waits")) job.admission_waits = conn.stats.admission_waits;
@@ -1077,65 +1078,21 @@ fn readerThread(job: *ReaderJob) void {
     conn.close();
 }
 
-const ProcIo = struct { wchar: u64 = 0, write_bytes: u64 = 0 };
-
-fn procIo() ProcIo {
-    var buf: [1024]u8 = undefined;
-    const fd = c.open("/proc/self/io", c.O_RDONLY);
-    if (fd < 0) return .{};
-    defer _ = c.close(fd);
-    const n = c.read(fd, &buf, buf.len);
-    if (n <= 0) return .{};
-    var r: ProcIo = .{};
-    var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "wchar: ")) r.wchar = std.fmt.parseInt(u64, line[7..], 10) catch 0;
-        if (std.mem.startsWith(u8, line, "write_bytes: ")) r.write_bytes = std.fmt.parseInt(u64, line[13..], 10) catch 0;
-    }
-    return r;
-}
-
-fn rssBytes() u64 {
-    var buf: [128]u8 = undefined;
-    const fd = c.open("/proc/self/statm", c.O_RDONLY);
-    if (fd < 0) return 0;
-    defer _ = c.close(fd);
-    const n = c.read(fd, &buf, buf.len);
-    if (n <= 0) return 0;
-    var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
-    _ = it.next();
-    const pages = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-    return pages * 4096;
-}
-
 fn fileSize(dir: []const u8, name: []const u8, suffix: []const u8) u64 {
     var zb: [1100]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    if (c.stat(bufPrintZ(&zb, "{s}/{s}{s}", .{ dir, name, suffix }).ptr, &st) != 0) return 0;
-    return @intCast(st.st_size);
+    return sys.sizeOf(bufPrintZ(&zb, "{s}/{s}{s}", .{ dir, name, suffix }).ptr);
 }
 
 /// The checkpoint sequence number in a member's WAL header (big-endian, at
 /// byte 12), or 0 when the WAL has no header yet.
 fn walCheckpointSeq(dir: []const u8, name: []const u8) u32 {
     var zb: [1100]u8 = undefined;
-    const fd = c.open(bufPrintZ(&zb, "{s}/{s}-wal", .{ dir, name }).ptr, c.O_RDONLY);
+    const fd = sys.open(bufPrintZ(&zb, "{s}/{s}-wal", .{ dir, name }).ptr);
     if (fd < 0) return 0;
-    defer _ = c.close(fd);
+    defer sys.close(fd);
     var hdr: [16]u8 = undefined;
-    if (c.pread(fd, &hdr, hdr.len, 0) != hdr.len) return 0;
+    if (sys.pread(fd, &hdr, 0) != hdr.len) return 0;
     return std.mem.readInt(u32, hdr[12..16], .big);
-}
-
-/// Open file descriptors of this process.
-fn openFds() u64 {
-    const d = c.opendir("/proc/self/fd") orelse return 0;
-    defer _ = c.closedir(d);
-    var n: u64 = 0;
-    while (c.readdir(d)) |e| {
-        if (e.*.d_name[0] != '.') n += 1;
-    }
-    return n -| 1; // the directory stream's own descriptor
 }
 
 fn walBytes(dir: []const u8) u64 {
@@ -1175,7 +1132,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
     if (cfg.readers > 64) die("--readers at most 64", .{});
     if (cfg.long_readers > 16) die("--long-readers at most 16", .{});
     var ljobs: [16]LongJob = undefined;
-    const io0 = procIo();
+    const io0 = sys.io();
     const syncs0 = cwal.fault.syncs;
     const wal0 = walBytes(dir);
     const db0 = dbBytes(dir);
@@ -1214,9 +1171,9 @@ pub fn run(dir: []const u8, cfg: Config) void {
     defer std.heap.c_allocator.free(prev_reader);
     @memset(prev_reader, 0);
     while (cwal.monotonicNs() < shared.end_ns + 50_000_000) {
-        _ = c.usleep(100_000);
-        peak_rss = @max(peak_rss, rssBytes());
-        peak_fds = @max(peak_fds, openFds());
+        sys.sleepUs(100_000);
+        peak_rss = @max(peak_rss, sys.rssBytes());
+        peak_fds = @max(peak_fds, sys.openFds());
         const wal_now = walBytes(dir);
         peak_wal = @max(peak_wal, wal_now);
         wal_sample_sum += wal_now;
@@ -1254,7 +1211,7 @@ pub fn run(dir: []const u8, cfg: Config) void {
             out("interval t_s={d:.0} write_ops_s={d:.1} write_p50_us={d:.0} write_p99_us={d:.0} read_ops_s={d:.1} read_p50_us={d:.0} read_p99_us={d:.0} min_reader_ops_s={d:.1} rss_mb={d:.1} fds={d} wal_mb={d:.1} db_mb={d:.1} ckpt_runs={d} ckpt_complete={d} fsyncs={d}\n", .{
                 @as(f64, @floatFromInt(now - shared.start_ns)) / 1e9, @as(f64, @floatFromInt(wops - prev_wops)) / secs, us(dw.pct(0.5)),           us(dw.pct(0.99)),
                 @as(f64, @floatFromInt(rops - prev_rops)) / secs,     us(dr.pct(0.5)),                                  us(dr.pct(0.99)),          @as(f64, @floatFromInt(min_reader)) / secs,
-                mb(rssBytes()),                                       openFds(),                                        mb(walBytes(dir)),         mb(dbBytes(dir)),
+                mb(sys.rssBytes()),                                   sys.openFds(),                                    mb(walBytes(dir)),         mb(dbBytes(dir)),
                 @atomicLoad(u64, &wjob.ckpt_runs, .monotonic),        wjob.ckpt_complete.load(.monotonic),              cwal.fault.syncs - syncs0,
             });
             prev_w = w;
@@ -1274,15 +1231,14 @@ pub fn run(dir: []const u8, cfg: Config) void {
     const conn = wjob.conn.?;
     if (cfg.mode != .journal) _ = c.sqlite3_wal_checkpoint_v2(conn.db, null, c.SQLITE_CHECKPOINT_TRUNCATE, null, null);
     const final_ckpt_ms = @as(f64, @floatFromInt(cwal.monotonicNs() - run_end)) / 1e6;
-    const io1 = procIo();
+    const io1 = sys.io();
     const syncs = cwal.fault.syncs - syncs0;
     const db1 = dbBytes(dir);
     const restart_windows = if (@hasField(cwal.Stats, "restart_windows")) conn.stats.restart_windows else 0;
     const auto_checkpoints = if (@hasField(cwal.Stats, "auto_checkpoints")) conn.stats.auto_checkpoints else 0;
     conn.close();
 
-    var ru: c.struct_rusage = undefined;
-    _ = c.getrusage(c.RUSAGE_SELF, &ru);
+    const used = sys.usage();
     var rall: Hist = .{};
     var rops: u64 = 0;
     var rretries: u64 = 0;
@@ -1322,17 +1278,17 @@ pub fn run(dir: []const u8, cfg: Config) void {
     const w = &wjob.all;
     const wops = wjob.ops.load(.monotonic);
     const payload = wjob.payload.load(.monotonic);
-    const cpu_total = @as(f64, @floatFromInt(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec)) + @as(f64, @floatFromInt(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec)) / 1e6;
+    const cpu_total = @as(f64, @floatFromInt(used.cpu_ns)) / 1e9;
     out("summary mode={s} scenario={s} target_write_ops_s={d:.1} write_ops_s={d:.2} write_p50_us={d:.0} write_p95_us={d:.0} write_p99_us={d:.0} write_max_us={d:.0} max_lag_ms={d:.1} write_retries={d} target_read_ops_s={d:.1} read_ops_s={d:.1} read_p50_us={d:.0} read_p95_us={d:.0} read_p99_us={d:.0} read_max_us={d:.0} read_retries={d} read_mb_s={d:.1} snapshot_reads={d} snapshot_waits={d} admission_waits={d} reader_window_wait_ms={d:.1} restart_windows={d} auto_checkpoints={d}\n", tag ++ .{
         cfg.rate,                                             @as(f64, @floatFromInt(wops)) / wall, us(w.pct(0.5)),    us(w.pct(0.95)),                      us(w.pct(0.99)),    us(w.max),        @as(f64, @floatFromInt(wjob.max_lag_ns)) / 1e6, wjob.retries,
         cfg.read_rate * @as(f64, @floatFromInt(cfg.readers)), @as(f64, @floatFromInt(rops)) / wall, us(rall.pct(0.5)), us(rall.pct(0.95)),                   us(rall.pct(0.99)), us(rall.max),     rretries,                                       mb(rbytes) / wall,
         snaps,                                                swaits,                               awaits,            @as(f64, @floatFromInt(wwait)) / 1e6, restart_windows,    auto_checkpoints,
     });
     out("resources mode={s} scenario={s} wall_s={d:.1} cpu_s={d:.2} writer_cpu_s={d:.2} reader_cpu_s={d:.2} ckpt_s={d:.2} final_ckpt_ms={d:.0} max_rss_mb={d:.1} peak_rss_mb={d:.1} peak_fds={d} payload_mb={d:.2} wchar_mb={d:.1} write_bytes_mb={d:.1} write_amp={d:.2} disk_write_amp={d:.2} fsyncs={d} fsyncs_per_write_op={d:.2} peak_wal_mb={d:.1} db_growth_mb={d:.1}\n", tag ++ .{
-        wall,                                                                                                       cpu_total,                                                                                                              @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,               @as(f64, @floatFromInt(rcpu)) / 1e9,
-        @as(f64, @floatFromInt(wjob.ckpt_ns)) / 1e9,                                                                final_ckpt_ms,                                                                                                          @as(f64, @floatFromInt(if (@hasField(c.struct_rusage, "ru_maxrss")) ru.ru_maxrss else ru.unnamed_0.ru_maxrss)) / 1024.0, mb(peak_rss),
-        peak_fds,                                                                                                   mb(payload),                                                                                                            mb(io1.wchar - io0.wchar),                                mb(io1.write_bytes - io0.write_bytes),
-        if (payload != 0) @as(f64, @floatFromInt(io1.wchar - io0.wchar)) / @as(f64, @floatFromInt(payload)) else 0, if (payload != 0) @as(f64, @floatFromInt(io1.write_bytes - io0.write_bytes)) / @as(f64, @floatFromInt(payload)) else 0, syncs,                                                    if (wops != 0) @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(wops)) else 0,
+        wall,                                                                                                       cpu_total,                                                                                                              @as(f64, @floatFromInt(wjob.cpu_ns)) / 1e9,         @as(f64, @floatFromInt(rcpu)) / 1e9,
+        @as(f64, @floatFromInt(wjob.ckpt_ns)) / 1e9,                                                                final_ckpt_ms,                                                                                                          @as(f64, @floatFromInt(used.max_rss_kib)) / 1024.0, mb(peak_rss),
+        peak_fds,                                                                                                   mb(payload),                                                                                                            mb(io1.wchar - io0.wchar),                          mb(io1.write_bytes - io0.write_bytes),
+        if (payload != 0) @as(f64, @floatFromInt(io1.wchar - io0.wchar)) / @as(f64, @floatFromInt(payload)) else 0, if (payload != 0) @as(f64, @floatFromInt(io1.write_bytes - io0.write_bytes)) / @as(f64, @floatFromInt(payload)) else 0, syncs,                                              if (wops != 0) @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(wops)) else 0,
         mb(peak_wal),                                                                                               mb(db1 -| db0),
     });
     // Starvation: an open-loop reader that falls behind its schedule shows
@@ -1594,7 +1550,7 @@ fn nbReader(job: *NbJob) void {
         const begin = if (period != 0) due else cwal.monotonicNs();
         while (true) : (job.retries += 1) {
             if (nbBegin(conn, cfg)) break;
-            _ = c.usleep(1000);
+            sys.sleepUs(1000);
         }
         for (0..2) |_| {
             const m = rand.uintLessThan(usize, cfg.files);
@@ -1648,8 +1604,8 @@ pub fn nbench(dir: []const u8, cfg: NBenchConfig) void {
         _ = c.sqlite3_close(db);
     }
     var sh: NbShared = .{ .cfg = cfg, .paths = list[0..cfg.files] };
-    const fds0 = openFds();
-    const rss0 = rssBytes();
+    const fds0 = sys.openFds();
+    const rss0 = sys.rssBytes();
     sh.start_ns = cwal.monotonicNs() + 300_000_000;
     sh.end_ns = sh.start_ns + @as(u64, @intFromFloat(cfg.duration_s * 1e9));
     var wjob: NbJob = .{ .shared = &sh, .seed = 7 };
@@ -1664,14 +1620,13 @@ pub fn nbench(dir: []const u8, cfg: NBenchConfig) void {
     var peak_fds: u64 = 0;
     var peak_wal: u64 = 0;
     while (cwal.monotonicNs() < sh.end_ns) {
-        _ = c.usleep(20_000);
-        peak_rss = @max(peak_rss, rssBytes());
-        peak_fds = @max(peak_fds, openFds());
+        sys.sleepUs(20_000);
+        peak_rss = @max(peak_rss, sys.rssBytes());
+        peak_fds = @max(peak_fds, sys.openFds());
         var wal: u64 = 0;
         for (list[0..cfg.files]) |p| {
             var zb: [1100]u8 = undefined;
-            var st: c.struct_stat = undefined;
-            if (c.stat(bufPrintZ(&zb, "{s}-wal", .{p}).ptr, &st) == 0) wal += @intCast(st.st_size);
+            wal += sys.sizeOf(bufPrintZ(&zb, "{s}-wal", .{p}).ptr);
         }
         peak_wal = @max(peak_wal, wal);
     }

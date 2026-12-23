@@ -16,13 +16,14 @@ const Conn = cwal.Conn;
 /// The commit-marker table: the integrated build names it `_zova_cwal_marker`.
 const marker_table = if (@hasDecl(cwal, "marker_table")) cwal.marker_table else "cwal_marker";
 const workload = @import("workload.zig");
+const sys = @import("sys.zig");
 
 const max_path = 1024;
 
 fn out(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    _ = c.write(1, text.ptr, text.len);
+    sys.print(text);
 }
 
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
@@ -222,7 +223,7 @@ fn cmdWriter(dir: []const u8, args: Args) void {
     const auto = tortureAutoCheckpoint(conn);
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
-        if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
+        if (delay_us != 0) sys.sleepUs(delay_us);
         if (comptime @hasDecl(Conn, "autoCheckpoint")) {
             if (auto) conn.autoCheckpoint();
         }
@@ -384,7 +385,7 @@ fn cmdNExec(dir: []const u8, args: Args) void {
     var input: std.ArrayList(u8) = .empty;
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const got = c.read(0, &chunk, chunk.len);
+        const got = sys.readInput(&chunk);
         if (got <= 0) break;
         input.appendSlice(std.heap.c_allocator, chunk[0..@intCast(got)]) catch die("oom", .{});
     }
@@ -396,7 +397,7 @@ fn cmdNExec(dir: []const u8, args: Args) void {
             // A process crash: no close, no checkpoint; the page cache keeps
             // every write.
             cwal.flushPending();
-            _ = c.kill(c.getpid(), 9);
+            sys.crash();
         }
         // A power loss under CWAL_POWERLOSS=1: unsynced writes and
         // truncations may be lost, torn or kept (see the overlay model).
@@ -476,12 +477,12 @@ fn ownThread(job: *OwnJob) void {
             continue;
         };
         const start = cwal.monotonicNs();
-        _ = c.usleep(rand.uintLessThan(u32, job.hold_us + 1));
+        sys.sleepUs(rand.uintLessThan(u32, job.hold_us + 1));
         const end = cwal.monotonicNs();
         out("{c} {d} {d}\n", .{ "AB"[s], start, end });
         conn.close();
         job.opened[s] += 1;
-        _ = c.usleep(rand.uintLessThan(u32, job.gap_us + 1));
+        sys.sleepUs(rand.uintLessThan(u32, job.gap_us + 1));
     }
 }
 
@@ -500,7 +501,7 @@ fn cmdNOwn(dir: []const u8, args: Args) void {
     const deadline = cwal.monotonicNs() + args.int("--duration-ms", 1000) * 1_000_000;
     const dir_b = args.get("--dir-b") orelse die("--dir-b required", .{});
     for (0..threads) |i| {
-        jobs[i] = .{ .dirs = .{ dir, dir_b }, .files = .{ nFiles(args), @intCast(args.int("--files-b", 2)) }, .deadline_ns = deadline, .hold_us = @intCast(args.int("--hold-us", 500)), .gap_us = @intCast(args.int("--gap-us", 500)), .seed = i * 7919 + @as(u64, @intCast(c.getpid())) };
+        jobs[i] = .{ .dirs = .{ dir, dir_b }, .files = .{ nFiles(args), @intCast(args.int("--files-b", 2)) }, .deadline_ns = deadline, .hold_us = @intCast(args.int("--hold-us", 500)), .gap_us = @intCast(args.int("--gap-us", 500)), .seed = i * 7919 + @as(u64, @intCast(sys.processId())) };
         handles[i] = std.Thread.spawn(.{}, ownThread, .{&jobs[i]}) catch die("spawn", .{});
     }
     var opened: [2]u64 = .{ 0, 0 };
@@ -581,7 +582,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
     const auto = tortureAutoCheckpoint(conn);
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
-        if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
+        if (delay_us != 0) sys.sleepUs(delay_us);
         if (comptime @hasDecl(Conn, "autoCheckpoint")) {
             if (auto) conn.autoCheckpoint();
         }
@@ -683,7 +684,7 @@ fn writersThread(job: *WritersJob) void {
                 error.Broken => job.broken += 1,
                 else => die("writer open {s}", .{@errorName(err)}),
             }
-            _ = c.usleep(100 + rand.uintLessThan(u32, 900));
+            sys.sleepUs(100 + rand.uintLessThan(u32, 900));
             continue;
         };
         job.opens += 1;
@@ -707,7 +708,7 @@ fn cmdNWriters(dir: []const u8, args: Args) void {
     var handles: [32]std.Thread = undefined;
     const deadline = cwal.monotonicNs() + args.int("--duration-ms", 1000) * 1_000_000;
     for (0..threads) |i| {
-        jobs[i] = .{ .dir = dir, .mode = args.mode(), .n = nFiles(args), .deadline_ns = deadline, .rounds = args.int("--rounds", 12), .seed = args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% i * 7919 +% @as(u64, @intCast(c.getpid())), .id = args.int("--id-base", 0) + i };
+        jobs[i] = .{ .dir = dir, .mode = args.mode(), .n = nFiles(args), .deadline_ns = deadline, .rounds = args.int("--rounds", 12), .seed = args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% i * 7919 +% @as(u64, @intCast(sys.processId())), .id = args.int("--id-base", 0) + i };
         if (jobs[i].id >= writer_stride) die("--id-base + --threads must be at most {d}", .{writer_stride});
         handles[i] = std.Thread.spawn(.{}, writersThread, .{&jobs[i]}) catch die("spawn", .{});
     }
@@ -737,6 +738,7 @@ fn cmdNWriters(dir: []const u8, args: Args) void {
 const sem_names = [_][]const u8{ "explicit", "solo", "trigger", "trigger-direct", "savepoint", "savepoint-outer", "constraint", "or-rollback", "raise-abort", "raise-rollback", "deferred-fk", "busy", "spill", "immediate", "prepared" };
 
 const Sem = struct {
+    dir: []const u8,
     conn: *Conn,
     mode: cwal.Mode,
     n: usize,
@@ -768,11 +770,16 @@ const Sem = struct {
 
     fn lockedMask(s: *Sem) u32 {
         const members = (@as(u32, 1) << @intCast(s.n)) - 1;
-        // The integrated engine keeps a mask; the prototype an array.
-        if (@TypeOf(s.conn.write_locked) == u32) return s.conn.write_locked & members;
+        // The integrated engine keeps a mask, in CWAL mode only; the
+        // prototype an array.
+        const plain = s.mode != .cwal;
+        if (!plain and @TypeOf(s.conn.write_locked) == u32) return s.conn.write_locked & members;
         var mask: u32 = 0;
         for (0..s.n) |m| {
-            if (s.conn.write_locked[m]) mask |= @as(u32, 1) << @intCast(m);
+            const locked = if (plain)
+                c.sqlite3_txn_state(s.conn.db, Conn.schemaName(m)) == c.SQLITE_TXN_WRITE
+            else if (@TypeOf(s.conn.write_locked) == u32) unreachable else s.conn.write_locked[m];
+            if (locked) mask |= @as(u32, 1) << @intCast(m);
         }
         return mask;
     }
@@ -803,6 +810,46 @@ const Sem = struct {
             mask |= @as(u32, 1) << @intCast(idx[i]);
         }
         return mask;
+    }
+
+    /// Another connection's hold on one file's write lock.
+    const Blocker = union(enum) {
+        plain: *c.sqlite3,
+        member: *Conn,
+
+        fn release(b: Blocker) void {
+            switch (b) {
+                .plain => |db| {
+                    _ = c.sqlite3_exec(db, "rollback", null, null, null);
+                    _ = c.sqlite3_close(db);
+                },
+                .member => |conn| {
+                    conn.exec("rollback") catch die("blocker rollback", .{});
+                    conn.close();
+                },
+            }
+        }
+    };
+
+    /// Take file f's write lock on another connection. The integrated
+    /// engine's open handles keep an ordinary connection from it
+    /// (`pinWriteLock`, src/cwal/cwal.zig), so there the other connection is
+    /// a second writer of the set.
+    fn lockFile(s: *Sem, f: usize) Blocker {
+        var buf: [max_path]u8 = undefined;
+        if (@hasDecl(Conn, "beginOcc") and s.mode == .cwal) {
+            const conn = openN(s.dir, s.n, .{ .mode = .cwal, .role = .writer }) catch |err| die("blocker open: {s}", .{@errorName(err)});
+            conn.exec("begin") catch die("blocker begin", .{});
+            conn.exec(bufPrintZ(&buf, "update {s}.t set k = k where 0", .{Conn.schemaName(f)}) catch unreachable) catch die("blocker lock", .{});
+            return .{ .member = conn };
+        }
+        var db: ?*c.sqlite3 = null;
+        const name = c.sqlite3_db_filename(s.conn.db, Conn.schemaName(f));
+        const z = bufPrintZ(&buf, "{s}", .{std.mem.span(name)}) catch unreachable;
+        if (c.sqlite3_open_v2(z.ptr, &db, c.SQLITE_OPEN_READWRITE, sys.vfs_name) != c.SQLITE_OK) die("blocker open", .{});
+        _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        if (c.sqlite3_exec(db, "begin immediate", null, null, null) != c.SQLITE_OK) die("blocker begin: {s}", .{c.sqlite3_errmsg(db)});
+        return .{ .plain = db.? };
     }
 
     fn multi(s: *Sem) u32 {
@@ -1036,21 +1083,14 @@ const Sem = struct {
             11 => {
                 const mask = s.multi();
                 const f: usize = @ctz(mask);
-                var blocker: ?*c.sqlite3 = null;
-                var path: [max_path]u8 = undefined;
-                const name = c.sqlite3_db_filename(s.conn.db, Conn.schemaName(f));
-                const z = bufPrintZ(&path, "{s}", .{std.mem.span(name)}) catch unreachable;
-                if (c.sqlite3_open_v2(z.ptr, &blocker, c.SQLITE_OPEN_READWRITE, "unix") != c.SQLITE_OK) die("blocker open", .{});
-                _ = c.sqlite3_db_config(blocker, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
-                if (c.sqlite3_exec(blocker, "begin immediate", null, null, null) != c.SQLITE_OK) die("blocker begin: {s}", .{c.sqlite3_errmsg(blocker)});
+                const blocker = s.lockFile(f);
                 _ = c.sqlite3_busy_timeout(s.conn.db, 20);
                 s.ok("begin", .{});
                 s.insert(mask & ~(@as(u32, 1) << @intCast(f)), 100);
                 const rc = s.rawFmt("insert into {s}.t values ({d}, 0, 0, 0, randomblob(100))", .{ Conn.schemaName(f), s.k });
                 if (rc & 0xff != c.SQLITE_BUSY) die("k={d}: expected busy, got {s}", .{ s.k, c.sqlite3_errstr(rc) });
                 if (!s.inTxn()) die("k={d}: busy ended the transaction", .{s.k});
-                _ = c.sqlite3_exec(blocker, "rollback", null, null, null);
-                _ = c.sqlite3_close(blocker);
+                blocker.release();
                 _ = c.sqlite3_busy_timeout(s.conn.db, 10_000);
                 if (s.rand.boolean()) {
                     s.ok("rollback", .{});
@@ -1112,7 +1152,7 @@ fn cmdNSem(dir: []const u8, args: Args) void {
     var buf: [8192]u8 = undefined;
     const k = firstKey(conn, n, &buf);
     var prng = std.Random.DefaultPrng.init(args.int("--seed", 1) *% 0x9e3779b97f4a7c15 +% @as(u64, @intCast(k)));
-    var s: Sem = .{ .conn = conn, .mode = mode, .n = n, .k = k, .rand = prng.random() };
+    var s: Sem = .{ .dir = dir, .conn = conn, .mode = mode, .n = n, .k = k, .rand = prng.random() };
     // Per-file audit trigger (a trigger write inside each file's commit)
     // and the deferred foreign key, created by one cross-file DDL
     // transaction. It also commits a row of k to every file, like any other
@@ -1136,7 +1176,7 @@ fn cmdNSem(dir: []const u8, args: Args) void {
     const delay_us = args.int("--delay-us", 0);
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
-        if (delay_us != 0) _ = c.usleep(@intCast(delay_us));
+        if (delay_us != 0) sys.sleepUs(delay_us);
         const scenario = r % (sem_names.len + 1);
         if (scenario == sem_names.len) {
             // A commit that writes only TEMP reaches the commit hook but no
@@ -1166,13 +1206,13 @@ fn cmdNSem(dir: []const u8, args: Args) void {
 fn readWhole(path: []const u8) []u8 {
     var pbuf: [max_path]u8 = undefined;
     const z = bufPrintZ(&pbuf, "{s}", .{path}) catch die("path", .{});
-    const fd = c.open(z.ptr, c.O_RDONLY);
+    const fd = sys.open(z.ptr);
     if (fd < 0) die("open {s}", .{path});
-    defer _ = c.close(fd);
+    defer sys.close(fd);
     const size = cwal.fileSize(fd) orelse die("size {s}", .{path});
     if (size == 0) return &.{};
     const data = std.heap.c_allocator.alloc(u8, @intCast(size)) catch die("oom", .{});
-    if (c.pread(fd, data.ptr, data.len, 0) != data.len) die("read {s}", .{path});
+    if (sys.pread(fd, data, 0) != data.len) die("read {s}", .{path});
     return data;
 }
 
@@ -1304,27 +1344,27 @@ fn cmdState(dir: []const u8) void {
     // Report the seqlock page without opening the set (no recovery).
     var buf: [max_path]u8 = undefined;
     const path = bufPrintZ(&buf, "{s}/main.db-cwal-snap", .{dir}) catch unreachable;
-    const fd = c.open(path.ptr, c.O_RDONLY);
+    const fd = sys.open(path.ptr);
     if (fd < 0) {
         out("state none\n", .{});
         return;
     }
-    defer _ = c.close(fd);
+    defer sys.close(fd);
     if (@hasDecl(cwal, "snap_layout")) {
         // Multi-writer page (layout 3): seq, cur, ctr, then the checkpoint
         // counter. Fences live in the data copies; see `ncheck`.
         var p: [48]u8 = undefined;
-        if (c.pread(fd, &p, p.len, 0) != p.len) die("read {s}", .{path});
+        if (!sys.readStart(fd, &p)) die("read {s}", .{path});
         const ckpt = std.mem.readInt(u64, p[24..32], .native);
         out("state seq={d} ctr={d} ckpt_active={d} ckpt_started={d} layout={d}\n", .{
-            std.mem.readInt(u64, p[0..8], .native), std.mem.readInt(u64, p[16..24], .native),
-            @as(u32, @truncate(ckpt)),              ckpt >> 32,
+            std.mem.readInt(u64, p[0..8], .native),   std.mem.readInt(u64, p[16..24], .native),
+            @as(u32, @truncate(ckpt)),                ckpt >> 32,
             std.mem.readInt(u32, p[44..48], .native),
         });
         return;
     }
     var b: [24]u8 = undefined;
-    if (c.pread(fd, &b, b.len, 0) != b.len) die("read {s}", .{path});
+    if (!sys.readStart(fd, &b)) die("read {s}", .{path});
     const ckpt = std.mem.readInt(u64, b[16..24], .native);
     out("state seq={d} cross={d} broken={d} ckpt_active={d} ckpt_started={d}\n", .{
         std.mem.readInt(u64, b[0..8], .native),   std.mem.readInt(u32, b[8..12], .native),
@@ -1384,7 +1424,7 @@ fn openReader(job: *ReaderJob) ?*Conn {
         } else |err| {
             if (err != error.Broken and err != error.Sqlite) die("reader open {s}", .{@errorName(err)});
             job.stats.broken += 1;
-            _ = c.usleep(@intCast(1000 + job.seed % 4000));
+            sys.sleepUs(1000 + job.seed % 4000);
             job.seed = job.seed *% 6364136223846793005 +% 1442695040888963407;
         }
     }
@@ -1432,7 +1472,7 @@ fn readerThread(job: *ReaderJob) void {
             if (job.hold_us != 0) {
                 // A long-lived read transaction must keep its snapshot
                 // while the writer commits and checkpoints.
-                _ = c.usleep(job.hold_us);
+                sys.sleepUs(job.hold_us);
                 const again = nState(conn, job.nfiles);
                 if (!std.meta.eql(st, again)) {
                     if (job.stats.mixed < 3) out("MIXED snapshot moved max {d}->{d} distinct {d}->{d}\n", .{ st.max_k, again.max_k, st.distinct, again.distinct });
@@ -1449,7 +1489,7 @@ fn readerThread(job: *ReaderJob) void {
             mixed = a != b or ba != bb or (job.solo_order and sb != sa and sb + 1 != sa);
             if (mixed and job.stats.mixed < 3) out("MIXED pairs {d}/{d} bulk {d}/{d} solo {d}/{d}\n", .{ a, b, ba, bb, sa, sb });
         }
-        if (job.hold_us != 0 and job.nfiles == 0) _ = c.usleep(job.hold_us);
+        if (job.hold_us != 0 and job.nfiles == 0) sys.sleepUs(job.hold_us);
         if (!conn.snapshotIntact()) job.stats.ckpt_violations += 1;
         conn.exec("rollback") catch {};
         job.stats.reads += 1;
@@ -1478,7 +1518,7 @@ fn cmdReader(dir: []const u8, args: Args) void {
     var handles: [16]std.Thread = undefined;
     const deadline = cwal.monotonicNs() + duration_ms * 1_000_000;
     for (0..threads) |i| {
-        jobs[i] = .{ .dir = dir, .mode = args.mode(), .deadline_ns = deadline, .gap_us = @intCast(args.int("--gap-us", 0)), .hold_us = @intCast(args.int("--hold-us", 0)), .seed = i * 7919 + @as(u64, @intCast(c.getpid())), .solo_order = args.int("--solo-order", 0) != 0, .allow_gaps = args.int("--allow-gaps", 0) != 0, .nfiles = if (args.get("--files") != null) nFiles(args) else 0 };
+        jobs[i] = .{ .dir = dir, .mode = args.mode(), .deadline_ns = deadline, .gap_us = @intCast(args.int("--gap-us", 0)), .hold_us = @intCast(args.int("--hold-us", 0)), .seed = i * 7919 + @as(u64, @intCast(sys.processId())), .solo_order = args.int("--solo-order", 0) != 0, .allow_gaps = args.int("--allow-gaps", 0) != 0, .nfiles = if (args.get("--files") != null) nFiles(args) else 0 };
         handles[i] = std.Thread.spawn(.{}, readerThread, .{&jobs[i]}) catch die("spawn", .{});
     }
     var total: ReaderStats = .{};
@@ -1578,7 +1618,7 @@ fn cmdBenchRw(dir: []const u8, args: Args) void {
     var handles: [17]std.Thread = undefined;
     // Open the writer first so it performs any recovery.
     handles[16] = std.Thread.spawn(.{}, rwWriter, .{&writer}) catch die("spawn", .{});
-    _ = c.usleep(50_000);
+    sys.sleepUs(50_000);
     for (0..readers) |i| {
         jobs[i] = .{ .dir = dir, .mode = mode, .deadline_ns = deadline };
         handles[i] = std.Thread.spawn(.{}, rwReader, .{&jobs[i]}) catch die("spawn", .{});
@@ -1711,9 +1751,9 @@ fn cmdGBench(dir: []const u8, args: Args) void {
     conn.close();
     std.mem.sort(u64, samples[0..commits], {}, std.sort.asc(u64));
     out("gbench files={d} kind={s} commits={d} open_alone_us={d:.1} open_joined_us={d:.1} commit_p50_us={d:.1} commit_p99_us={d:.1} commits_per_s={d:.1} syncs_per_commit={d:.3}\n", .{
-        n,                                                                    if (all) "all" else "main",                                                    commits,
-        @as(f64, @floatFromInt(open_alone)) / 1000.0,                         @as(f64, @floatFromInt(open_joined)) / 1000.0,                                 @as(f64, @floatFromInt(samples[commits / 2])) / 1000.0,
-        @as(f64, @floatFromInt(samples[commits * 99 / 100])) / 1000.0,        @as(f64, @floatFromInt(commits)) * 1e9 / @as(f64, @floatFromInt(elapsed)),     @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(commits)),
+        n,                                                             if (all) "all" else "main",                                                commits,
+        @as(f64, @floatFromInt(open_alone)) / 1000.0,                  @as(f64, @floatFromInt(open_joined)) / 1000.0,                             @as(f64, @floatFromInt(samples[commits / 2])) / 1000.0,
+        @as(f64, @floatFromInt(samples[commits * 99 / 100])) / 1000.0, @as(f64, @floatFromInt(commits)) * 1e9 / @as(f64, @floatFromInt(elapsed)), @as(f64, @floatFromInt(syncs)) / @as(f64, @floatFromInt(commits)),
     });
 }
 
