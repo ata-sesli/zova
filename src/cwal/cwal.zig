@@ -1457,7 +1457,8 @@ pub const raw_file = struct {
     /// `path` as the power-loss model names files: its directory's real
     /// path (absolute, symlinks resolved, as SQLite names a database file)
     /// and its last component, so that every caller's name for a file or a
-    /// directory is the same key. `path` itself when its directory does not
+    /// directory is the same key: with the system's separator, as SQLite and
+    /// `os.fdPath` give it. `path` itself when its directory does not
     /// resolve.
     fn modelPath(path: [:0]const u8, buf: *PathBuf) [:0]const u8 {
         if (!fault.powerLoss()) return path;
@@ -1467,7 +1468,8 @@ pub const raw_file = struct {
         var real: PathBuf = undefined;
         const r = os.realPath(dir, &real) orelse return path;
         const base = if (slash) |i| path[i + 1 ..] else path;
-        return bufPrintZ(buf, "{s}/{s}", .{ if (std.mem.eql(u8, r, "/")) "" else r, base }) catch path;
+        const sep = os.separators[0..1];
+        return bufPrintZ(buf, "{s}{s}{s}", .{ r, if (std.mem.endsWith(u8, r, sep)) "" else sep, base }) catch path;
     }
 
     /// Directory `dir` as the power-loss model names it.
@@ -2052,6 +2054,9 @@ pub const test_delay = struct {
     /// Sleep in each sync of a member's database file, as a slow drive or
     /// F_FULLFSYNC does.
     pub var db_sync_delay_us: u32 = 0;
+    /// How long `waitCommit` sleeps at most where waits poll (Windows), for
+    /// a test of what ends the wait. Null: the caller's `poll_ns`.
+    pub var commit_poll_ns: ?u64 = null;
     /// `CWAL_DELAY_POINTS=name=us[,name=us...]`: sleep at named points
     /// around the checkpoint counter (see `point`).
     var points: [8]struct { name: []const u8, us: u32 } = undefined;

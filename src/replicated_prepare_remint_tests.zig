@@ -645,7 +645,6 @@ fn sweepKills(context: *RemintScenario.Context, point: ?[:0]const u8, mutation: 
 }
 
 test "kills: a re-mint over prepares killed throughout keeps every hold and vote, and completes" {
-    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     var context: RemintScenario.Context = undefined;
     try context.init();
@@ -660,7 +659,6 @@ test "kills: a re-mint over prepares killed throughout keeps every hold and vote
 const open_points = [_][:0]const u8{ "repl_remint_out", "repl_remint_restart", "repl_remint_start", "repl_remint_in" };
 
 test "kills: the open that recovers an interrupted re-mint over prepares, killed throughout, converges" {
-    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     for (open_points, 0..) |point, i| {
         var context: RemintScenario.Context = undefined;
@@ -679,7 +677,6 @@ pub const remint_loss_tags = crash.cellTags("prep") ++ ",repl-invalidate,repl-st
 const remint_fail_tags = crash.cellTags("prep") ++ ",repl-state-write,repl-state-sync";
 
 test "power loss at each step of a re-mint over prepares, and ENOSPC or EIO at each prepare file operation or state store, keep every hold and vote, and the retry completes" {
-    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     var context: RemintScenario.Context = undefined;
     try context.init();
@@ -695,7 +692,6 @@ test "power loss at each step of a re-mint over prepares, and ENOSPC or EIO at e
 // -- Mutations ------------------------------------------------------------------------
 
 test "re-mint mutations: no preflight, a late outcome check, no sweep of resolved holds, an unverified restamp, a restart before the files are at 0, an open that skips them, an ignored owed translation, a plain hold, a cut before translation, and an unsynced state, an in-place file or an unsynced manual invalidation are caught" {
-    if (crash.unported) return error.SkipZigTest;
     if (!cwal_set.available) return error.SkipZigTest;
     const checks = [_]*const fn () anyerror!void{ checkRemint, checkPreflight, checkOutcomeFirst, checkUnverified, checkStops, checkFailures };
     for (checks) |check| try check();
