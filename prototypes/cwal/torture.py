@@ -1285,7 +1285,7 @@ def permissions(work, n, torn, kind, name):
     """Make one file read-only (0444; the directory 0555), then run a
     writer and a reader: each must fail with an error or work correctly,
     never crash or commit a torn transaction. After the permissions are
-    restored, every acknowledged commit must be there."""
+    restored (a member's with its -wal's and -shm's), every acknowledged commit must be there."""
     d = os.path.join(work, f"perm-{n}-{torn}-{kind}")
     rmset(d, ignore_errors=True)
     copyset(ntemplate(work, n), d)
@@ -1296,6 +1296,10 @@ def permissions(work, n, torn, kind, name):
         rmset(d, ignore_errors=True)
         return None
     mode0 = os.stat(path).st_mode & 0o777
+    # SQLite gives a -wal or -shm it creates its database's mode, so the
+    # read-only member's own files can be read-only too.
+    beside = [path + "-wal", path + "-shm"] if kind == "db" else []
+    modes = {p: os.stat(p).st_mode & 0o777 for p in beside if os.path.exists(p)}
     set_read_only(path, kind, 0o555 if kind == "dir" else 0o444)
     try:
         w = run(["nwriter", d, "--files", n, "--rounds", 10, "--tolerate", 1])
@@ -1305,6 +1309,9 @@ def permissions(work, n, torn, kind, name):
         os.unlink(d + ".failed")
     finally:
         set_read_only(path, kind, mode0)
+        for p in beside:
+            if os.path.exists(p):
+                os.chmod(p, modes.get(p, mode0))
     res = dict(writer_rc=w.returncode, acked=len(nacks(w.stdout)), failed=len(nacks(w.stdout, "fail")), reader_rc=r.returncode, stats=reader_stats(r.stdout))
     res["writer_msg"] = (w.stdout + w.stderr).strip().splitlines()[-1:] if w.returncode else []
     err = None

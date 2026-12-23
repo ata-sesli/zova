@@ -532,7 +532,9 @@ fn cmdNSeed(dir: []const u8, args: Args) void {
 /// "try k txn" before and "ack k txn" after each commit. With --use-files M,
 /// the run writes only M randomly chosen files of the set; with --file-mask,
 /// only the files in that mask (one file: single-file commits only). With
-/// --taken, "try" and "ack" give the marker number a commit took (`Rounds`).
+/// --taken, "try" and "ack" give the marker number a commit took, and the
+/// first transaction, which writes two or more files whatever k is, reads its
+/// k itself (`Rounds`).
 fn cmdNWriter(dir: []const u8, args: Args) void {
     const mode = args.mode();
     const n = nFiles(args);
@@ -564,7 +566,7 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
         }
         if (used == 0) die("empty --file-mask", .{});
     }
-    const completed = nRounds(conn, mode, k, 1, rounds, rand, delay_us, passive_only, files[0..used], .{ .n = n, .tolerate = args.int("--tolerate", 0) != 0, .taken = args.int("--taken", 0) != 0 });
+    const completed = nRounds(conn, mode, k, 1, rounds, rand, delay_us, passive_only, files[0..used], .{ .n = n, .tolerate = args.int("--tolerate", 0) != 0, .taken = args.int("--taken", 0) != 0, .key_inside = args.int("--taken", 0) != 0 });
     const reset_waits = conn.stats.reset_waits;
     conn.close();
     cwal.flushPending();
@@ -583,6 +585,10 @@ const Rounds = struct {
     /// which another writer can take first, and which a writer killed before
     /// it takes a number leaves to the next. "begin k" comes first.
     taken: bool = false,
+    /// The first transaction reads its k itself (`multiCommit`). A k read
+    /// before it can be a dead writer's: this transaction's begin can finish
+    /// a commit that the earlier read did not see.
+    key_inside: bool = false,
     /// Count of commits refused with `Conflict` because another writer
     /// committed first. Such a transaction did nothing and runs again
     /// (docs/concurrency.md). Null: a conflict is a failure.
@@ -604,6 +610,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
     var fails: u32 = 0;
     const auto = tortureAutoCheckpoint(conn);
     const taken = how.taken and mode == .cwal and @hasDecl(Conn, "writeMarkers");
+    var read_key = how.key_inside and taken and used > 1;
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
         if (delay_us != 0) sys.sleepUs(delay_us);
@@ -616,7 +623,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
             continue;
         }
         const size = 50 + rand.uintLessThan(u32, 400) + rowExtra();
-        if (@mod(@divFloor(k, step), 2) == 1 or used == 1) {
+        if (!read_key and (@mod(@divFloor(k, step), 2) == 1 or used == 1)) {
             const f = files[rand.uintLessThan(usize, used)];
             out("try {d} 0\n", .{k});
             if (autocommitFmt(conn, "insert into {s}.t values ({d}, 0, {d}, 1, randomblob({d}))", .{ Conn.schemaName(f), k, @as(u32, 1) << @intCast(f), size })) |_| {
@@ -642,7 +649,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
             var fenced = false;
             var conflicts: u32 = 0;
             const result = while (true) {
-                const result = multiCommit(conn, k, &txn, mask, count, size, idx[0..count], taken);
+                const result = multiCommit(conn, &k, if (read_key) how.n else 0, &txn, mask, count, size, idx[0..count], taken);
                 const err = if (result) |_| break result else |err| err;
                 if (err == error.Fenced and !fenced) {
                     // A dead writer's commit that this optimistic transaction
@@ -654,12 +661,12 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                     // retry with the same marker number is the same attempt.
                     // The recovery can complete the dead commit, whose key
                     // this writer may have been given before (`firstKey`):
-                    // choose the key again. Competing writers have keys of
-                    // their own.
+                    // choose the key again, in the transaction itself if it
+                    // can. Competing writers have keys of their own.
                     fenced = true;
                     out("fenced {d} {d}\n", .{ k, txn });
                     var buf: [8192]u8 = undefined;
-                    if (step == 1) k = @max(k, firstKey(conn, how.n, &buf));
+                    if (how.key_inside and taken) read_key = true else if (step == 1) k = @max(k, firstKey(conn, how.n, &buf));
                 } else if (err == error.Conflict and how.conflicts != null and conflicts < max_conflicts) {
                     conflicts += 1;
                     how.conflicts.?.* += 1;
@@ -669,6 +676,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                 if (taken) out("begin {d}\n", .{k}) else out("try {d} {d}\n", .{ k, again });
                 txn = again;
             };
+            read_key = false;
             if (result) |_| {
                 // Another writer's commit moves the counter on; multiCommit
                 // compared the marker rows with the number.
@@ -690,13 +698,20 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
 /// One transaction over `files`, numbered `txn` in its rows. With `taken`,
 /// that is the marker number the commit takes: the two halves of
 /// `Conn.commit` with the rows corrected in between. "try k txn" is printed
-/// and `txn` set as soon as the number is known.
-fn multiCommit(conn: *Conn, k: i64, txn: *u64, mask: u32, count: usize, size: u32, files: []const usize, taken: bool) cwal.Error!void {
+/// and `txn` set as soon as the number is known. With `key_files`, the files
+/// of the set, k is one more than the largest in them at the transaction's
+/// own view; every member then counts as read by it.
+fn multiCommit(conn: *Conn, key: *i64, key_files: usize, txn: *u64, mask: u32, count: usize, size: u32, files: []const usize, taken: bool) cwal.Error!void {
     // An optimistic begin recovers a member fenced before it; one fenced
     // after it fails the transaction with Fenced (nRounds runs it again).
     if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
+    if (key_files != 0) {
+        var buf: [8192]u8 = undefined;
+        key.* = queryInt(conn, unionSql(&buf, key_files, "select coalesce(max(k), 0) from u")) + 1;
+    }
+    const k = key.*;
     for (files) |f| try execFmt(conn, "insert into {s}.t values ({d}, {d}, {d}, {d}, randomblob({d}))", .{ Conn.schemaName(f), k, txn.*, mask, count, size });
     if (!@hasDecl(Conn, "writeMarkers")) return conn.commit();
     if (!taken) return conn.commit();
@@ -750,7 +765,12 @@ fn writersThread(job: *WritersJob) void {
         };
         job.opens += 1;
         var buf: [8192]u8 = undefined;
+        // At one view of every member, like every query of Zova: a bare
+        // statement can read frames of a dead writer's commit while another
+        // writer's recovery cuts them ("disk I/O error").
+        conn.beginRead(0) catch |err| die("writer read {s}", .{@errorName(err)});
         const next = queryInt(conn, unionSql(&buf, job.n, "select coalesce(max(k), 0) from u")) + 1;
+        conn.exec("rollback") catch |err| die("writer read end {s}", .{@errorName(err)});
         const k = next + @mod(@as(i64, @intCast(job.id)) - next, writer_stride);
         _ = nRounds(conn, job.mode, k, writer_stride, 1 + rand.uintLessThan(u64, job.rounds), rand, 0, true, files[0..job.n], .{ .n = job.n, .taken = true, .conflicts = &job.conflicts });
         conn.close();
