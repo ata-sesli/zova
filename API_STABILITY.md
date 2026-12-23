@@ -85,11 +85,11 @@ ABI function. In JavaScript the low-level surfaces are on the synchronous
 
 Bound-store management (`zova_database_create_store`,
 `zova_database_bind_store`, `zova_database_split_store`,
-`zova_database_unbind_store`, `zova_database_bound_store_info`,
-`zova_database_list_stores` and `zova_database_store_view`) is part of the
-stable contract for the object, vector and graph roles, and every native
-binding wraps it. The browser package does not offer it: a named browser
-database is one file.
+`zova_database_unbind_store`, `zova_database_relocate_stores`,
+`zova_database_bound_store_info`, `zova_database_list_stores` and
+`zova_database_store_view`) is part of the stable contract for the object,
+vector and graph roles, and every native binding wraps it. The browser package
+does not offer it: a named browser database is one file.
 
 The cross-file commit protocol (CWAL, `zova_database_set_commit_protocol` and
 `zova_database_commit_protocol`) is part of the stable contract from 2.0.0,
@@ -373,6 +373,10 @@ registry storage are implementation details. Applications must use the methods
 rather than construct, replace, or mutate that state directly. Internal fields
 may change as implementation evolves; this is a documentation boundary, not
 an assertion that Zig enforces field privacy.
+
+`takeErrorDetail(err)` returns the explanation Zova recorded for the last error
+on the calling thread, if that error is `err`: the text that the C ABI gives as
+the error's message. The wording is not a contract; the error itself is.
 
 The currently accessible `sqlite_db` connection is an advanced escape hatch,
 not a promise to preserve the `Database` representation. Prefer Zova's `exec`,

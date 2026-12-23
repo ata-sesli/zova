@@ -510,12 +510,25 @@ mv objects.zova /new/path/objects.zova
 zova object-store bind main.zova /new/path/objects.zova
 ```
 
-If the file was moved first, the database no longer opens:
+If the files were moved first, or a directory that holds them was renamed, the
+database no longer opens until it has their new paths:
 
-- On a CWAL set, the default for new databases, every command fails, `unbind`
-  and `doctor` included. Put the file back at its recorded path, or put a
-  symbolic link to it there, then follow the steps above. The same applies
-  after a directory that holds a store was renamed.
+- On a CWAL set, the default for new databases, `relocate-stores` saves the new
+  paths of all missing stores in one step:
+
+  ```sh
+  zova relocate-stores main.zova object-store:default=/new/objects.zova vector-store:images=/new/images.zova
+  ```
+
+  Close every handle of the database first. Move a store's `-wal` file, if it
+  has one, together with the store. The command moves, copies and deletes no
+  file, and it can be repeated. It refuses a file that is not the bound store,
+  a set that still has another copy of the store at the recorded path, and a
+  copy that a commit across several files shows to be older. It cannot
+  recognize an older copy when only commits of that one store followed; then
+  it prints `proven=false` and a warning for that file, as it does for any file
+  whose size or modification time differs from the last clean close, or whose
+  WAL file still held commits after it.
 - On a plain-WAL database, `unbind` and then `bind` with the new path work
   while the file is missing.
 
@@ -540,10 +553,11 @@ lists every store of the kind in slot order, `default` included, each with its
 (text: one `store: name=… slot=… path=… store_id=…` line each). With `--name`,
 `info` prints the same fields for that store, plus its `name`.
 
-The same create, bind, split, unbind and info operations are in the C ABI
-(`zova_database_create_store`, `zova_database_bind_store`,
-`zova_database_split_store`, `zova_database_unbind_store` and
-`zova_database_bound_store_info`) and in every native binding.
+The same create, bind, split, unbind, info and relocate operations are in the C
+ABI (`zova_database_create_store`, `zova_database_bind_store`,
+`zova_database_split_store`, `zova_database_unbind_store`,
+`zova_database_bound_store_info` and `zova_database_relocate_stores`) and in
+every native binding.
 
 `bind` validates the store file before it updates the main database's binding
 metadata. It never replaces a binding: a kind and name that are already bound
@@ -586,8 +600,8 @@ some files with a transaction and others without it.
 Replacing or restoring a single file of a set outside Zova's APIs is
 unsupported, and open does not detect it. Copy a set with `backup`.
 
-This is local, manual storage placement. It is not distributed storage, cloud
-sync, or automatic path repair.
+This is local, manual storage placement. It is not distributed storage or cloud
+sync, and Zova does not look for a moved store file by itself.
 
 The streaming `ObjectWriter` is the one object API that still rejects a
 caller-owned transaction for the main file, because it holds no transaction
@@ -1218,9 +1232,12 @@ zova extension list app.zova
 zova extension check app.zova
 ```
 
-JSON output includes `cli_json_version = 1`. CLI output is bounded and avoids
-printing object bytes, chunk bytes, vector values, private schema SQL, and user
-row values.
+When a command fails, its text output names the error and, where Zova knows
+more, says what is wrong, for example which bound store is missing. JSON output
+includes `cli_json_version = 1`; a JSON error has that explanation in an
+optional `message` field, which is absent when there is none. CLI output is
+bounded and avoids printing object bytes, chunk bytes, vector values, private
+schema SQL, and user row values.
 
 ## Bindings
 

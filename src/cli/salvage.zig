@@ -46,6 +46,8 @@ const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
 const writeDiagnosticIssuesJson = @import("render.zig").writeDiagnosticIssuesJson;
 const writeDiagnosticSeverityCountsJson = @import("render.zig").writeDiagnosticSeverityCountsJson;
+const writeErrorLine = @import("render.zig").writeErrorLine;
+const writeJsonErrorDetail = @import("render.zig").writeJsonErrorDetail;
 const writeJsonString = @import("render.zig").writeJsonString;
 
 const ObjectPlace = StorePlace(zova.ObjectStoreView);
@@ -224,7 +226,10 @@ fn salvageExecutionErrorFormat(
     err: anyerror,
 ) !u8 {
     switch (format) {
-        .text => try stderr.print("salvage failed: {s}\nsource: {s}\ndestination: {s}\n", .{ @errorName(err), source_path, destination_path }),
+        .text => {
+            try writeErrorLine(stderr, "salvage failed", .{}, err);
+            try stderr.print("source: {s}\ndestination: {s}\n", .{ source_path, destination_path });
+        },
         .json => {
             try stderr.writeAll("{\n");
             try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
@@ -236,6 +241,7 @@ fn salvageExecutionErrorFormat(
             try writeJsonString(stderr, destination_path);
             try stderr.writeAll(",\n  \"error\": ");
             try writeJsonString(stderr, @errorName(err));
+            try writeJsonErrorDetail(stderr, err);
             try stderr.writeAll(",\n  \"destination_verified\": false\n");
             try stderr.writeAll("}\n");
         },

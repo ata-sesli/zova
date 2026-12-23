@@ -2330,6 +2330,45 @@ typedef struct zova_database_unbind_store_request {
     const char *name;
 } zova_database_unbind_store_request;
 
+/* The new file of a bound store. member is ZOVA_PROGRESS_MEMBER_OBJECT_STORE,
+ * _VECTOR_STORE or _GRAPH_STORE; a NULL name is "default". */
+typedef struct zova_store_move {
+    uint32_t member;
+    const char *name;
+    const char *path;
+} zova_store_move;
+
+/*
+ * Save the new paths of bound stores whose files were moved or renamed, so
+ * that the CWAL set whose main file is path opens again. Every store that is
+ * missing must be in moves, and no other handle may have the set open
+ * (ZOVA_BUSY). The call does not move, copy or delete a file; a store's
+ * "-wal" file, if it has one, must be beside its new file. Calling it again
+ * with the same moves changes nothing.
+ *
+ * ZOVA_BOUND_STORE_INVALID: a file is not the store this set has bound.
+ * ZOVA_BOUND_STORE_EXISTS: another copy of the store is at its recorded
+ * path. ZOVA_COMMIT_SET_NEEDS_REPAIR: commits were left behind at the
+ * recorded path, a crash interrupted a commit, or a file is an older copy.
+ * ZOVA_BUSY also while a prepared transaction holds main.
+ * ZOVA_REPLICATION_STANDBY for a standby; ZOVA_MISUSE for a set in plain WAL
+ * mode, whose stores are bound again instead. The message says what to do. A
+ * refused call changes no path.
+ *
+ * out_unproven (may be NULL): bit i is set when nothing shows that the file
+ * of moves[i] is the newest copy of its store. An older copy that only
+ * commits of that store alone followed is not refused, and those commits are
+ * then missing.
+ */
+typedef struct zova_database_relocate_stores_request {
+    const char *path;
+    const zova_store_move *moves;
+    size_t moves_len;
+    uint32_t busy_timeout_ms;
+    uint32_t *out_unproven;
+    zova_message *out_error_message;
+} zova_database_relocate_stores_request;
+
 /* Owned bound-store info. Free with zova_bound_store_info_free. */
 typedef struct zova_bound_store_info {
     char *path;
@@ -3707,6 +3746,7 @@ zova_status zova_database_create_store(const zova_database_create_store_request 
 zova_status zova_database_bind_store(const zova_database_bind_store_request *request);
 zova_status zova_database_split_store(const zova_database_split_store_request *request);
 zova_status zova_database_unbind_store(const zova_database_unbind_store_request *request);
+zova_status zova_database_relocate_stores(const zova_database_relocate_stores_request *request);
 zova_status zova_database_bound_store_info(const zova_database_bound_store_info_request *request);
 zova_status zova_database_list_stores(const zova_database_list_stores_request *request);
 zova_status zova_database_store_view(zova_database *db, uint32_t member, const char *name, zova_database **out_view);

@@ -116,6 +116,23 @@ pub const CommitProtocolProbe = @import("database/migration.zig").CommitProtocol
 pub const classifyCommitProtocol = @import("database/migration.zig").classifyCommitProtocol;
 pub const migration_required_message = @import("database/migration.zig").migration_required_message;
 
+/// The detail of the last error on the calling thread, if that error is
+/// `err`: text such as "zova: the bound object_store ... is missing", which
+/// the C ABI and the language bindings give as the error's message. Null if
+/// Zova recorded none, as for most errors.
+///
+/// Call it right after the call that returned `err`, on the same thread: a
+/// later call can replace the detail. Reading it clears it, also when it
+/// belongs to another error. Read it after every error: a detail left unread
+/// is returned for a later failure with the same error that recorded none,
+/// unless that failure is an open, which clears it first. The text is Zova's
+/// memory and stays valid until this thread's next call into Zova.
+pub fn takeErrorDetail(err: anyerror) ?[]const u8 {
+    const of_open = cwal_set.takeOpenDetail(err);
+    const of_refusal = @import("database/filesystem.zig").takeDetail(err);
+    return of_open orelse of_refusal;
+}
+
 /// Experimental: the commit protocol a set opens with, from main's raw
 /// header, without SQLite. Sees only checkpointed content, so an enable
 /// that stopped before its checkpoint still probes as `.plain_wal`.
@@ -1344,6 +1361,8 @@ pub const Database = struct {
     }
 
     fn openInternal(path: [:0]const u8, requested: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
+        // A failed open reports no detail that an earlier call left unread.
+        filesystem.clearDetail();
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
