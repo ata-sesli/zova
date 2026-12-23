@@ -891,6 +891,21 @@ database is written only through its own worker connection.
   `isReadOnly` (`zova_database_is_read_only`) reports it, and writes return
   `ZOVA_READ_ONLY`. FUSE and 9P mounts are not detected. On Windows any
   network share counts as a network filesystem.
+- **A store file that was read-only for a while can leave a read-only `-shm`
+  behind.** A set whose main file is writable opens read-write even if a bound
+  store's file is not; writes to that store return `ZOVA_READ_ONLY`. On Linux
+  and macOS SQLite gives the `-wal` and `-shm` files it creates the database
+  file's permissions, and they keep them when the store file is made writable
+  again. The next open of a CWAL set then fails with `ZOVA_CANT_OPEN`, and the
+  message names the file that must be writable. No data is lost: make the named
+  file writable (`chmod u+w vectors.zova-shm`) and open the set again. Zova
+  never changes a file's permissions, and don't delete the `-wal` file, which
+  can hold commits. If only a `-wal` file is read-only, the set opens, but
+  writes to that file's database return `ZOVA_READ_ONLY`, and an open that has
+  to undo an unfinished commit in it fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`,
+  naming the file. On Windows a read-only store file has no such effect on the
+  files SQLite creates, but the same errors follow if the `-shm` or `-wal` file
+  itself is marked read-only.
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
   machine. It does not work across a network filesystem, so Zova refuses one.
 - **Long read transactions make the WAL file grow.** SQLite moves WAL content

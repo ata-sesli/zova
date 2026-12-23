@@ -593,6 +593,29 @@ pub fn takeOpenDetail(err: anyerror) ?[]const u8 {
     return if (detail.err == err) detail.text else null;
 }
 
+/// The detail of `err`, an open refused because recovery could not open a
+/// side file of the member `path` for writing: names those that this process
+/// cannot write. SQLite creates them with the permissions of the database
+/// file, and they stay when that file is made writable again. False, and no
+/// detail, when both are writable or missing.
+fn unwritableSideFilesDetail(err: Error, path: []const u8) bool {
+    var buffers: [2][max_path_bytes]u8 = undefined;
+    var files: [2][]const u8 = undefined;
+    var len: usize = 0;
+    for ([_][]const u8{ "-shm", "-wal" }, &buffers) |suffix, *buffer| {
+        const file = std.fmt.bufPrint(buffer, "{s}{s}", .{ path, suffix }) catch return false;
+        if (!filesystem.canAccess(file, .{}) or filesystem.isWritable(file)) continue;
+        files[len] = file;
+        len += 1;
+    }
+    switch (len) {
+        0 => return false,
+        1 => filesystem.setDetail(err, "{s} must be writable, but this process cannot write it; make it writable and open the database again", .{files[0]}),
+        else => filesystem.setDetail(err, "{s} and {s} must be writable, but this process cannot write them; make them writable and open the database again", .{ files[0], files[1] }),
+    }
+    return true;
+}
+
 /// The detail of a writable open refused because the set holds prepared
 /// transactions of another installation of main (#407, decisions 7.6): a
 /// file-level copy, restore or cross-file-system move. Names the ids. False
@@ -767,6 +790,10 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             // (#594): list them again.
             if (is_standby and attempts < max_standby_open_attempts and standbyListMoved(path, members.cut_generation)) continue;
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
+            if (cwal.recovery_unopened) |slot| {
+                const index = std.mem.indexOfScalar(u8, members.slots[0..members.len], slot);
+                if (index) |n| if (unwritableSideFilesDetail(mapError(err), members.paths[n])) return mapError(err);
+            }
             if (err == error.ProtocolViolation) {
                 const named = if (routing) |r| absentStoreDetail(path, r, cwal.recovery_absent) else false;
                 if (!named and (options.read_only or !foreignPreparesDetail(path))) damagedPreparesDetail(path);

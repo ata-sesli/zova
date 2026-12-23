@@ -4315,6 +4315,7 @@ pub const Conn = struct {
     /// `max_writers` writer slots (`WriterBusy` when none is free).
     pub fn open(paths: []const []const u8, options: Options) Error!*Conn {
         recovery_absent = 0;
+        recovery_unopened = null;
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
         if (paths.len == 0 or paths.len > max_members) return error.ProtocolViolation;
@@ -6339,7 +6340,10 @@ pub const Conn = struct {
                     }
                     var buf: [1100]u8 = undefined;
                     const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
-                    fds[i] = os.open(wal, .{ .access = .read_write }) catch return conn.refuseRecovery("no WAL", n);
+                    fds[i] = os.open(wal, .{ .access = .read_write }) catch {
+                        recovery_unopened = @intCast(i);
+                        return conn.refuseRecovery("no WAL", n);
+                    };
                     const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
                     // A commit from outside the protocol on top of the torn
                     // one: that one is not the last, and dropping it would
@@ -6396,6 +6400,7 @@ pub const Conn = struct {
             if (owners) |o| if (o[i] == null) continue;
             resetShm(conn.paths[i]) catch |err| {
                 conn.log("recover member {d}: cannot reset its -shm: {s}", .{ i, @errorName(err) });
+                if (err == error.Io) recovery_unopened = @intCast(i);
                 return err;
             };
         }
@@ -11338,6 +11343,10 @@ pub var last_recovery_read_markers: bool = false;
 /// when that made this thread's last recovery refuse; else 0. An open passes
 /// over a store whose file is missing (#356), so its slot is among them.
 pub threadlocal var recovery_absent: u32 = 0;
+
+/// The slot of the member whose -shm or -wal this thread's last recovery
+/// could not open for writing, when that made it fail; else null.
+pub threadlocal var recovery_unopened: ?u8 = null;
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;
