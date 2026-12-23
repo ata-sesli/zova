@@ -3,7 +3,7 @@ name: CWAL ARM64
 # Manual only (tracked item T1): native ARM64 Linux evidence for CWAL's
 # checkpoint-counter memory ordering, which x86-64 gives for free. It runs
 # the CWAL tests and the torture sections in
-# prototypes/cwal/t1-native.sh, for each selected build mode, and uploads
+# prototypes/cwal/t1_native.py, for each selected build mode, and uploads
 # every log. It never runs on push or pull request.
 on:
   workflow_dispatch:
@@ -67,7 +67,7 @@ jobs:
         env:
           CWAL_BIN: zig-out-ci/bin/cwal
           CKPTRACE_RUNS: ${{ inputs.ckptrace_runs }}
-        run: prototypes/cwal/t1-native.sh "$LOGS" "$RUNNER_TEMP/cwal-t1-work"
+        run: prototypes/cwal/t1_native.py "$LOGS" "$RUNNER_TEMP/cwal-t1-work"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
