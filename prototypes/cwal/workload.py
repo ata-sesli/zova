@@ -19,7 +19,7 @@ of the seeded set.
 """
 import argparse, os, re, shutil, subprocess, sys, time
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zig-out/bin/cwal")
+BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zig-out", "bin", "cwal.exe" if os.name == "nt" else "cwal")
 MODES = ["plain", "journal", "cwal"]
 SCENARIOS = ["mixed", "objects", "vectors", "graph"]
 # Seed and per-scenario options. Readers run at a fixed rate everywhere.
