@@ -1,0 +1,643 @@
+//! `Database.relocateStores` (#629) killed at every step, against another
+//! process, and with each of its checks turned off (mutations). Runs in the
+//! membership suite, whose build has the CWAL test hooks. What the call
+//! accepts and refuses: database_relocate_tests.zig.
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const relocate_tests = @import("database_relocate_tests.zig");
+const sqlite = @import("sqlite.zig");
+const test_child = @import("test_child.zig");
+const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
+const Set = @import("database_moved_store_tests.zig").Set;
+
+const Database = zova.Database;
+const StoreMove = zova.StoreMove;
+const testing = std.testing;
+const a = testing.allocator;
+
+const moved_names = [_][2][]const u8{ .{ "objects.zova", "o.zova" }, .{ "stores/images.zova", "i.zova" } };
+
+fn movesOf(set: *Set) ![2]StoreMove {
+    return .{ .{ .kind = .object, .path = try set.path("o.zova") }, .{ .kind = .vector, .name = "images", .path = try set.path("i.zova") } };
+}
+
+fn copy(set: *Set, from: []const u8, to: []const u8) !void {
+    try set.tmp.dir.copyFile(from, set.tmp.dir, to, testing.io, .{});
+}
+
+fn delete(set: *Set, name: []const u8) !void {
+    set.tmp.dir.deleteFile(testing.io, name) catch |err| if (err != error.FileNotFound) return err;
+}
+
+/// Child: the relocation of both stores.
+fn relocateBoth(main: [:0]const u8, objects: [:0]const u8, images: [:0]const u8) !void {
+    _ = try Database.relocateStores(main, &.{ .{ .kind = .object, .path = objects }, .{ .kind = .vector, .name = "images", .path = images } }, .{});
+}
+
+/// Child: a commit of main and `images`.
+fn commitBoth(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try commitPair(&db);
+}
+
+fn commitPair(db: *Database) !void {
+    try db.begin();
+    try db.exec("insert into t values (2)");
+    try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+    try db.commit();
+}
+
+/// How many of the two recorded paths are the new ones, and whether the
+/// commit of `commitPair` is there; an error if a member lacks what the
+/// other has, or what `Set.init` wrote.
+const State = struct { new: usize = 0, committed: bool };
+
+fn stateOf(set: *Set, moves: *const [2]StoreMove) !State {
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    var object = try db.getObject(a, zova.objectId("payload"));
+    object.deinit(a);
+    const view = try (try db.storeView(.vector, "images")).vectors();
+    try testing.expect(try view.hasVectorCollection("v"));
+    var stmt = try db.sqlite_db.prepare("select count(*) from t");
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    var state: State = .{ .committed = stmt.columnInt64(0) == 2 };
+    try testing.expectEqual(state.committed, try view.hasVectorCollection("w"));
+    for (moves) |move| {
+        var info = (try db.namedStoreInfo(a, move.kind, move.name)).?;
+        defer info.deinit(a);
+        if (std.mem.eql(u8, info.path, move.path)) state.new += 1;
+    }
+    return state;
+}
+
+/// How many of `moves` main's rows have, read by plain SQLite through main's
+/// WAL: an ordinary open can be refused in between.
+fn savedPaths(set: *Set, moves: *const [2]StoreMove) !usize {
+    var db = try zova.openSqliteReadOnly(set.main);
+    defer db.deinit();
+    var stmt = try db.prepare("select count(*) from _zova_bound_stores where path = ?1");
+    defer stmt.deinit();
+    var n: usize = 0;
+    for (moves) |move| {
+        try stmt.reset();
+        try stmt.bindText(1, move.path);
+        try testing.expect(try stmt.step() == .row);
+        n += @intCast(stmt.columnInt64(0));
+    }
+    return n;
+}
+
+/// Ends children at their CWAL events: with a kill, or with `seed` by a power
+/// loss, which keeps, drops or tears each write that is not synced yet. The
+/// sweeps with a seed run once per `cwal.PowerLossRounds` round.
+const Crash = struct {
+    seed: ?u64 = null,
+    mutation: []const u8 = "",
+    /// How many power losses came while a write was not synced.
+    unsynced: usize = 0,
+
+    /// The events of a power-loss sweep: all but the locks and barriers of
+    /// the shared memory, two thirds of the events, which leave the files as
+    /// they are.
+    const tags = "open-alive,open-create,lock,recover-begin,recover-reset-shm,reset-held,ckpt-reset,ckpt-pre-inc,ckpt-locked,ckpt-pre-dec,ckpt-post-dec,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+    /// What the last power loss did, in the set's directory.
+    const log_name = "power-loss.log";
+
+    /// Run `body` in a child until its event `event`. Whether it finished
+    /// before.
+    fn finishesBefore(self: *Crash, set: *Set, event: usize, comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body))) !bool {
+        var buffers: [2][24]u8 = undefined;
+        var env: [6][2][]const u8 = undefined;
+        env[0] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffers[0], "{d}", .{event}) };
+        env[1] = .{ "CWAL_MUTATE", self.mutation };
+        if (self.seed) |seed| {
+            env[2] = .{ "CWAL_POWERLOSS", "1" };
+            env[3] = .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{seed + event}) };
+            env[4] = .{ "CWAL_CRASH_TAG", tags };
+            env[5] = .{ "CWAL_PL_LOG", try set.path(log_name) };
+        }
+        var child = try cwal_child.spawn(body, args, .{ .env = env[0..if (self.seed == null) 2 else 6] });
+        switch (try cwal_child.outcome(&child)) {
+            .finished => return true,
+            .failed => return error.TestUnexpectedResult,
+            .killed => {},
+        }
+        if (self.seed != null) {
+            const line = try readLog(set);
+            defer a.free(line);
+            if (std.mem.indexOf(u8, line, "unsynced_writes=0 ") == null) self.unsynced += 1;
+        }
+        return false;
+    }
+
+    fn readLog(set: *Set) ![]u8 {
+        return set.tmp.dir.readFileAlloc(testing.io, log_name, a, .limited(4096));
+    }
+
+    /// Print a sweep's result. A power-loss sweep must have lost writes.
+    fn report(self: *const Crash, comptime format: []const u8, args: anytype) !void {
+        if (self.seed) |seed| {
+            std.debug.print("power loss, seed {d}, round {d}, {d} with unsynced writes: ", .{ seed, cwal.PowerLossRounds.round, self.unsynced });
+        } else std.debug.print("kill: ", .{});
+        std.debug.print(format ++ "\n", args);
+        if (self.seed != null) try testing.expect(self.unsynced > 0);
+    }
+};
+
+/// Kill a relocation of both stores at each CWAL event in turn. `live`: the
+/// set's last commit is only in its WALs, as a crash leaves it. Returns how
+/// many kills left one path saved without the other; every kill must leave a
+/// set that the same call then repairs.
+fn killSweep(crash: *Crash, live: bool, stride: usize) !struct { kills: usize, split: usize, saved: usize } {
+    var kills: usize = 0;
+    var split: usize = 0;
+    var saved: usize = 0;
+    var at: usize = 1;
+    while (at < 2000) : (at += stride) {
+        var finished = false;
+        // Every outcome of a small power loss (`cwal.PowerLossOutcomes`).
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            // The second round reads the recorded paths before the repair.
+            for ([_]bool{ false, true }) |read_paths| {
+                var set = try Set.init(.cwal);
+                defer set.deinit();
+                if (live) {
+                    var child = try test_child.spawn(commitAndDie, .{set.main}, .{});
+                    try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+                }
+                for (moved_names) |names| {
+                    try set.rename(names[0], names[1]);
+                    if (live) moveWal(&set, names) catch |err| if (err != error.FileNotFound) return err;
+                }
+                const moves = try movesOf(&set);
+                finished = try crash.finishesBefore(&set, at, relocateBoth, .{ set.main, moves[0].path, moves[1].path });
+                if (!finished) kills += 1;
+                if (read_paths) {
+                    const new = try savedPaths(&set, &moves);
+                    if (new == 1) {
+                        split += 1;
+                        if (crash.mutation.len != 0) return .{ .kills = kills, .split = split, .saved = saved };
+                    }
+                    if (finished) try testing.expectEqual(@as(usize, 2), new) else if (new == 2) saved += 1;
+                }
+                _ = Database.relocateStores(set.main, &moves, .{}) catch |err| {
+                    std.debug.print("relocation ended at event {d}: the repeated call failed: {t}\n", .{ at, err });
+                    return err;
+                };
+                const state = try stateOf(&set, &moves);
+                try testing.expectEqual(State{ .new = 2, .committed = live }, state);
+            }
+            if (finished) break;
+        }
+        if (finished) break;
+    } else return error.TestUnexpectedResult;
+    return .{ .kills = kills, .split = split, .saved = saved };
+}
+
+fn commitAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    try commitPair(&db);
+    test_child.exit(7);
+}
+
+fn moveWal(set: *Set, names: [2][]const u8) !void {
+    var buffers: [2][64]u8 = undefined;
+    try set.rename(try std.fmt.bufPrint(&buffers[0], "{s}-wal", .{names[0]}), try std.fmt.bufPrint(&buffers[1], "{s}-wal", .{names[1]}));
+}
+
+test "a relocation killed at every CWAL event saves all paths or none, and the same call repairs the set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |live| {
+        try expectWholeRelocations(live, if (live) 3 else 1, null);
+    }
+}
+
+fn expectWholeRelocations(live: bool, stride: usize, seed: ?u64) !void {
+    var crash: Crash = .{ .seed = seed };
+    const swept = try killSweep(&crash, live, stride);
+    try crash.report("{d} relocations of a {s} set, {d} read before the repair, {d} of them with both paths saved", .{ swept.kills, if (live) "crashed" else "closed", swept.kills / 2, swept.saved });
+    try testing.expect(swept.kills > 10 and swept.saved > 0 and swept.saved < swept.kills / 2);
+    try testing.expectEqual(@as(usize, 0), swept.split);
+}
+
+test "a relocation that a power loss ended saves all paths or none, and the same call repairs the set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| {
+        for ([_]bool{ false, true }) |live| try expectWholeRelocations(live, 1, 7);
+    }
+}
+
+test "mutation relocate-one-by-one: a kill between two saved paths is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var crash: Crash = .{ .mutation = "relocate-one-by-one" };
+    try testing.expect((try killSweep(&crash, false, 1)).split > 0);
+}
+
+test "a relocation killed at each named step is finished by the same call" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "relocate-committed", "relocate-checkpointed" }) |point| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        for (moved_names) |names| try set.rename(names[0], names[1]);
+        const moves = try movesOf(&set);
+        var child = try test_child.spawn(relocateBoth, .{ set.main, moves[0].path, moves[1].path }, .{ .env = &.{.{ "CWAL_KILL", point }} });
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+        // The paths are saved: an ordinary open works at once.
+        try testing.expectEqual(State{ .new = 2, .committed = false }, try stateOf(&set, &moves));
+        _ = try Database.relocateStores(set.main, &moves, .{});
+        try testing.expectEqual(State{ .new = 2, .committed = false }, try stateOf(&set, &moves));
+    }
+}
+
+test "a set whose commit was killed, then moved: the relocation keeps the commit whole or refuses and changes nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try commitSweep(1, null);
+}
+
+test "a set whose commit a power loss ended, then moved: the relocation keeps the commit whole or refuses and changes nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try commitSweep(1, 7);
+}
+
+fn commitSweep(stride: usize, seed: ?u64) !void {
+    var crash: Crash = .{ .seed = seed };
+    var refused: usize = 0;
+    var relocated: usize = 0;
+    var at: usize = 1;
+    events: while (at < 2000) : (at += stride) {
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            var set = try Set.init(.cwal);
+            defer set.deinit();
+            const finished = try crash.finishesBefore(&set, at, commitBoth, .{set.main});
+            for (moved_names) |names| {
+                try set.rename(names[0], names[1]);
+                moveWal(&set, names) catch |err| if (err != error.FileNotFound) return err;
+            }
+            const moves = try movesOf(&set);
+            if (Database.relocateStores(set.main, &moves, .{})) |_| {
+                relocated += 1;
+                const state = try stateOf(&set, &moves);
+                try testing.expectEqual(@as(usize, 2), state.new);
+                if (finished) try testing.expect(state.committed);
+            } else |err| {
+                try testing.expectEqual(error.CommitSetNeedsRepair, err);
+                refused += 1;
+                // The way out: the files back at their paths, then an open.
+                for (moved_names) |names| {
+                    try set.rename(names[1], names[0]);
+                    moveWal(&set, .{ names[1], names[0] }) catch |e| if (e != error.FileNotFound) return e;
+                }
+                try testing.expectEqual(State{ .new = 0, .committed = false }, try stateOf(&set, &moves));
+            }
+            if (finished) break :events;
+        }
+    } else return error.TestUnexpectedResult;
+    try crash.report("{d} sets relocated after a commit, {d} refused", .{ relocated, refused });
+    try testing.expect(refused > 0 and relocated > 0);
+}
+
+/// Child: bind the store file `path` as `extra`, or unbind it.
+fn bindExtra(main: [:0]const u8, path: [:0]const u8, bind: bool) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    if (bind) try db.bindNamedStore(.vector, "extra", path) else try db.unbindNamedStore(.vector, "extra");
+}
+
+test "a bind or an unbind was killed and its store file moved: the relocation repairs the set, or refuses and changes nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try bindSweep(7, null);
+}
+
+test "a power loss ended a bind or an unbind and its store file moved: the relocation repairs the set, or refuses and changes nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try bindSweep(1, 7);
+}
+
+fn bindSweep(stride: usize, seed: ?u64) !void {
+    for ([_]bool{ true, false }) |bind| {
+        var crash: Crash = .{ .seed = seed };
+        var not_bound: usize = 0;
+        var bound: usize = 0;
+        var refused: usize = 0;
+        var at: usize = 1;
+        events: while (at < 4000) : (at += stride) {
+            var outcomes: cwal.PowerLossOutcomes = .init(at);
+            while (outcomes.next()) {
+                var set = try Set.init(.cwal);
+                defer set.deinit();
+                const old = try set.path("e.zova");
+                const new = try set.path("extra.zova");
+                try zova.createVectorStore(old);
+                if (!bind) try bindExtra(set.main, old, true);
+                const finished = try crash.finishesBefore(&set, at, bindExtra, .{ set.main, old, bind });
+                const names = [2][]const u8{ "e.zova", "extra.zova" };
+                try set.rename(names[0], names[1]);
+                moveWal(&set, names) catch |err| if (err != error.FileNotFound) return err;
+                const moves = [_]StoreMove{.{ .kind = .vector, .name = "extra", .path = new }};
+                if (Database.relocateStores(set.main, &moves, .{})) |_| {
+                    bound += 1;
+                } else |err| switch (err) {
+                    // Nothing to repair: the set opens without the file.
+                    error.BoundStoreNotFound => not_bound += 1,
+                    error.CommitSetNeedsRepair => {
+                        refused += 1;
+                        try set.rename(names[1], names[0]);
+                        moveWal(&set, .{ names[1], names[0] }) catch |e| if (e != error.FileNotFound) return e;
+                    },
+                    else => {
+                        std.debug.print("{s} ended at event {d}: {t}\n", .{ if (bind) "bind" else "unbind", at, err });
+                        return err;
+                    },
+                }
+                {
+                    var db = try Database.open(set.main);
+                    defer db.deinit();
+                    var object = try db.getObject(a, zova.objectId("payload"));
+                    object.deinit(a);
+                    if (try db.namedStoreInfo(a, .vector, "extra")) |found| {
+                        var info = found;
+                        defer info.deinit(a);
+                        _ = try (try (try db.storeView(.vector, "extra")).vectors()).hasVectorCollection("v");
+                    }
+                }
+                if (finished) break :events;
+            }
+        } else return error.TestUnexpectedResult;
+        try crash.report("{s}: {d} bound, {d} not bound, {d} refused", .{ if (bind) "binds" else "unbinds", bound, not_bound, refused });
+        try testing.expect(bound > 0 and not_bound > 0);
+        // A bind whose commit reached main and not the store.
+        if (bind) try testing.expect(refused > 0);
+    }
+}
+
+test "a relocation killed before its checkpoint, with another file at the old path: an ordinary open refuses and the same call repairs the set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    for (moved_names) |names| try set.rename(names[0], names[1]);
+    try zova.createVectorStore(set.images);
+    const moves = try movesOf(&set);
+    var child = try test_child.spawn(relocateBoth, .{ set.main, moves[0].path, moves[1].path }, .{ .env = &.{.{ "CWAL_KILL", "relocate-committed" }} });
+    try testing.expectEqual(test_child.Result.killed, try child.wait());
+    try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+    _ = try Database.relocateStores(set.main, &moves, .{});
+    try testing.expectEqual(State{ .new = 2, .committed = false }, try stateOf(&set, &moves));
+}
+
+/// Child: have the set open until told to end.
+fn holdOpen(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try test_child.parent.send("o");
+    var byte: [1]u8 = undefined;
+    try test_child.parent.receive(&byte);
+}
+
+test "a relocation is Busy while another process has the set open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    var child = try test_child.spawn(holdOpen, .{set.main}, .{});
+    defer child.kill();
+    var byte: [1]u8 = undefined;
+    try child.receive(&byte);
+    // Copies: Windows does not rename a file that is open.
+    for (moved_names) |names| try copy(&set, names[0], names[1]);
+    const moves = try movesOf(&set);
+    try testing.expectError(error.Busy, Database.relocateStores(set.main, &moves, .{}));
+    try child.send("e");
+    try child.finish();
+    for (moved_names) |names| {
+        try delete(&set, names[1]);
+        try set.rename(names[0], names[1]);
+    }
+    _ = try Database.relocateStores(set.main, &moves, .{});
+    try testing.expectEqual(State{ .new = 2, .committed = false }, try stateOf(&set, &moves));
+}
+
+/// Run `images` of `set` at the copy `old.zova` through a relocation under
+/// `mutation`.
+fn relocateOld(set: *Set, mutation: []const u8) !u32 {
+    cwal.fault.mutate = mutation;
+    defer cwal.fault.mutate = "";
+    return (try Database.relocateStores(set.main, &.{.{ .kind = .vector, .name = "images", .path = try set.path("old.zova") }}, .{})).unproven;
+}
+
+test "mutation relocate-rolls-back: an older copy loses a commit of main" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try copy(&set, "stores/images.zova", "old.zova");
+    // The commit is in the WALs only: a clean close checkpoints main, and
+    // recovery rolls back no checkpointed commit.
+    var child = try test_child.spawn(commitAndDie, .{set.main}, .{});
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    try delete(&set, "stores/images.zova");
+    try delete(&set, "stores/images.zova-wal");
+    try testing.expectError(error.CommitSetNeedsRepair, relocateOld(&set, ""));
+    _ = try relocateOld(&set, "relocate-rolls-back");
+    var moves = try movesOf(&set);
+    try testing.expect(!(try stateOf(&set, &moves)).committed);
+}
+
+test "mutation relocate-any-bind: a copy from before the last bind is accepted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try copy(&set, "stores/images.zova", "old.zova");
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "images");
+        try db.bindNamedStore(.vector, "images", set.images);
+    }
+    try delete(&set, "stores/images.zova");
+    try testing.expectError(error.BoundStoreInvalid, relocateOld(&set, ""));
+    if (relocateOld(&set, "relocate-any-bind")) |_| {} else |err| try testing.expect(err != error.BoundStoreInvalid);
+}
+
+test "mutation relocate-ignores-old-wal: commits left behind in the old WAL are lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    var child = try test_child.spawn(commitStoreAndDie, .{set.main}, .{});
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    // The file moved without its WAL.
+    try set.rename("stores/images.zova", "old.zova");
+    try testing.expectError(error.CommitSetNeedsRepair, relocateOld(&set, ""));
+    _ = try relocateOld(&set, "relocate-ignores-old-wal");
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try testing.expect(!try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("alone"));
+}
+
+fn commitStoreAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("alone", .{ .dimensions = 2, .metric = .l2 });
+    test_child.exit(7);
+}
+
+test "mutation missing-stamp-erased: a failed open makes the newest file look unproven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "missing-stamp-erased" }) |mutation| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        try set.rename("stores/images.zova", "old.zova");
+        {
+            cwal.fault.mutate = mutation;
+            defer cwal.fault.mutate = "";
+            try testing.expectError(error.NotZovaDatabase, Database.open(set.main));
+        }
+        try testing.expectEqual(@as(u32, if (mutation.len == 0) 0 else 1), try relocateOld(&set, ""));
+    }
+}
+
+test "mutation kept-wal-stamped: a file moved without its WAL looks proven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "kept-wal-stamped" }) |mutation| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        const path = blk: {
+            cwal.fault.mutate = mutation;
+            defer cwal.fault.mutate = "";
+            break :blk try relocate_tests.moveWithKeptWal(&set, .prepared_store, false);
+        };
+        const result = try Database.relocateStores(set.main, &.{.{ .kind = .vector, .name = "images", .path = path }}, .{});
+        try testing.expectEqual(@as(u32, if (mutation.len == 0) 1 else 0), result.unproven);
+    }
+}
+
+test "mutation relocate-clean-lost: a relocation that recovery failed makes the newest file look unproven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "relocate-clean-lost" }) |mutation| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        try set.rename("stores/images.zova", "old.zova");
+        {
+            // A connection outside Zova keeps recovery from owning a member.
+            var reader = try sqlite.Database.open(set.objects);
+            defer reader.deinit();
+            try reader.exec("begin; select count(*) from sqlite_schema");
+            try testing.expectError(error.Busy, relocateOld(&set, mutation));
+        }
+        try testing.expectEqual(@as(u32, if (mutation.len == 0) 0 else 1), try relocateOld(&set, ""));
+    }
+}
+
+/// Child: a commit of `images` alone, and the last close of the set.
+fn commitImages(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+}
+
+/// End `commitImages` at each CWAL event in turn, move the store's file
+/// without its WAL, and relocate it. Returns how many of the files reported
+/// as proven lack a commit that the store had with its WAL.
+fn provenSweep(stride: usize, seed: ?u64, mutation: []const u8) !usize {
+    var crash: Crash = .{ .seed = seed, .mutation = mutation };
+    var proven: usize = 0;
+    var unproven: usize = 0;
+    var lost: usize = 0;
+    var wrong: usize = 0;
+    var at: usize = 1;
+    events: while (at < 2000) : (at += stride) {
+        var outcomes: cwal.PowerLossOutcomes = .init(at);
+        while (outcomes.next()) {
+            var set = try Set.init(.cwal);
+            defer set.deinit();
+            const finished = try crash.finishesBefore(&set, at, commitImages, .{set.main});
+            // What the store holds with its WAL, read from a copy.
+            try copy(&set, "stores/images.zova", "peek.zova");
+            copy(&set, "stores/images.zova-wal", "peek.zova-wal") catch |err| if (err != error.FileNotFound) return err;
+            const newest = blk: {
+                var db = try sqlite.Database.open(try set.path("peek.zova"));
+                defer db.deinit();
+                var stmt = try db.prepare("select count(*) from _zova_vector_collections where name = 'w'");
+                defer stmt.deinit();
+                try testing.expect(try stmt.step() == .row);
+                break :blk stmt.columnInt64(0) == 1;
+            };
+            try set.rename("stores/images.zova", "old.zova");
+            try delete(&set, "stores/images.zova-wal");
+            const is_proven = try relocateOld(&set, "") == 0;
+            if (is_proven) proven += 1 else unproven += 1;
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            if (try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("w") != newest) {
+                lost += 1;
+                if (is_proven) wrong += 1;
+            }
+            if (finished) {
+                try testing.expect(newest and is_proven);
+                break :events;
+            }
+        }
+    } else return error.TestUnexpectedResult;
+    try crash.report("files moved without the WAL {s}: {d} proven, {d} not; {d} lost the commit, {d} of them proven", .{ mutation, proven, unproven, lost, wrong });
+    // Some moved files lacked the commit, and each was reported.
+    if (mutation.len == 0) try testing.expect(lost > 0);
+    return wrong;
+}
+
+test "a file reported as proven lacks no commit, after a kill or a power loss at any event" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), try provenSweep(3, null, ""));
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try testing.expectEqual(@as(usize, 0), try provenSweep(1, 7, ""));
+}
+
+test "mutation snap-clean-unsynced: after a power loss, a file without its last commit looks proven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try provenSweep(1, 7, "snap-clean-unsynced") > 0);
+}
+
+/// What power losses with `seed` did to a relocation, one line per event: how
+/// many paths were saved, and what the model kept or lost.
+fn powerLossLog(seed: u64) ![]u8 {
+    var log: std.ArrayList(u8) = .empty;
+    errdefer log.deinit(a);
+    var crash: Crash = .{ .seed = seed };
+    var at: usize = 1;
+    while (at < 2000) : (at += 1) {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        for (moved_names) |names| try set.rename(names[0], names[1]);
+        const moves = try movesOf(&set);
+        if (try crash.finishesBefore(&set, at, relocateBoth, .{ set.main, moves[0].path, moves[1].path })) return log.toOwnedSlice(a);
+        const line = try Crash.readLog(&set);
+        defer a.free(line);
+        try log.print(a, "event {d}: {d} saved, {s}", .{ at, try savedPaths(&set, &moves), line });
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "the seed of a power loss picks its outcome" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const first = try powerLossLog(1);
+    defer a.free(first);
+    const again = try powerLossLog(1);
+    defer a.free(again);
+    try testing.expectEqualStrings(first, again);
+    for ([_]u64{ 2, 3 }) |seed| {
+        const other = try powerLossLog(seed);
+        defer a.free(other);
+        var differ: usize = 0;
+        var lines = std.mem.splitScalar(u8, first, '\n');
+        var others = std.mem.splitScalar(u8, other, '\n');
+        while (lines.next()) |line| differ += @intFromBool(!std.mem.eql(u8, line, others.next() orelse ""));
+        std.debug.print("power loss of a relocation: seeds 1 and {d} differ at {d} of {d} events\n", .{ seed, differ, std.mem.count(u8, first, "\n") });
+        try testing.expect(differ > 0);
+    }
+}

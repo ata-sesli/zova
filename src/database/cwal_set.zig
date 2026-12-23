@@ -80,6 +80,8 @@ const Members = struct {
     /// Main is protected (P3): the set is replication-enabled and the
     /// handle keeps the source history (#360).
     replication: bool = false,
+    /// Slots of listed stores with no file (`cwal.Options.missing`).
+    missing: u32 = 0,
     /// A standby's list: the apply record's `cut_generation` it is from.
     cut_generation: u64 = 0,
 
@@ -273,7 +275,10 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
         // gone. As in `cwal.Conn.addWalListed`, a missing file holds no
         // frame and recovery refuses if a marker names it; the open then
         // requires every store SQL lists to exist (`openCwal`).
-        paths.ensurePathExists(path) catch continue;
+        paths.ensurePathExists(path) catch {
+            members.missing |= @as(u32, 1) << @intCast(slot);
+            continue;
+        };
         var schema_buffer: [96]u8 = undefined;
         const schema = memberSchemaName(&schema_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return error.BoundStoreInvalid;
         try members.add(path, schema, @intCast(slot));
@@ -402,7 +407,9 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     conn.internal = true;
     defer conn.internal = was_internal;
     const db = conn.db.?;
-    const routing = store_routing.forConnection(db) catch return error.Io;
+    // In a relocation's recovery, `db` is an owner connection, whose own
+    // routing lacks the moves.
+    const routing = if (conn.relocation) |r| relocate.Relocation.of(r).routing else store_routing.forConnection(db) catch return error.Io;
     {
         var statement: ?*sqlite.c.sqlite3_stmt = null;
         defer _ = sqlite.c.sqlite3_finalize(statement);
@@ -459,6 +466,7 @@ const filesystem = @import("filesystem.zig");
 const replication_identity = @import("replication_identity.zig");
 const replication = @import("../replication.zig");
 const store_routing = @import("store_routing.zig");
+const relocate = @import("relocate.zig");
 const node_state = store_routing.node_state;
 const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
 const protect = if (available) cwal.protect else struct {};
@@ -554,7 +562,7 @@ pub fn ensureRegistered() void {
     while (registered.load(.acquire) != 2) std.atomic.spinLoopHint();
 }
 
-fn mapError(err: anyerror) Error {
+pub fn mapError(err: anyerror) Error {
     return switch (err) {
         error.Sqlite => error.SqliteError,
         error.Io => error.CantOpen,
@@ -728,7 +736,9 @@ fn markerFloor(routing: ?*store_routing.Routing) u64 {
     return node.marker_floor;
 }
 
-pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
+/// With `relocation`, its moves' files take the place of the recorded ones,
+/// for as long as the handle is open (relocate.zig).
+pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation) Error!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
     open_detail = null;
     ensureRegistered();
@@ -741,6 +751,10 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
     var routing: ?*store_routing.Routing = if (is_standby) null else try store_routing.load(path);
     defer if (routing) |r| r.deinit();
     if (routing) |r| if (r.node == null) try refuseMissingNodeState(path);
+    if (relocation) |r| {
+        routing.?.moves = r.moves;
+        r.routing = routing.?;
+    }
     var attempts: usize = 0;
     const conn = while (true) : (attempts += 1) {
         // A standby reader keeps the applier that recovered the standby
@@ -782,6 +796,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             .hold_gate = is_standby,
             .store_id = readStoreId,
             .ctr_floor = markerFloor(routing),
+            .missing = members.missing,
+            .relocation = if (relocation) |r| &r.engine else null,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
@@ -790,6 +806,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions) Error!*Conn {
             // (#594): list them again.
             if (is_standby and attempts < max_standby_open_attempts and standbyListMoved(path, members.cut_generation)) continue;
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
+            if (relocation) |r| if (r.refusedError(path)) |refused| return refused;
             if (cwal.recovery_unopened) |slot| {
                 const index = std.mem.indexOfScalar(u8, members.slots[0..members.len], slot);
                 if (index) |n| if (unwritableSideFilesDetail(mapError(err), members.paths[n])) return mapError(err);
@@ -3056,6 +3073,21 @@ pub fn adoptPaths(conn: *Conn, db: *sqlite.Database) Error!void {
     // `writeNode` drops the overrides main's database file no longer needs.
     try writeNode(conn, &node);
     hit("path-adopt-dropped");
+}
+
+/// Drop the overrides of `slots`, whose rows a relocation (#629) gave the
+/// path to use, once main's database file holds the rows, from which the
+/// next opener lists the stores. Until then the overrides still
+/// route to the old files: `Busy`, and the relocation can be run again.
+pub fn dropMovedOverrides(conn: *Conn, slots: []const u8) Error!void {
+    var node = (try store_routing.reloadNode(conn.db.?)) orelse return;
+    var found = false;
+    for (slots) |slot| found = found or node.findOverride(slot) != null;
+    if (!found) return;
+    if (conn.mainSettled() == null) return error.Busy;
+    for (slots) |slot| node.dropOverride(slot);
+    try writeNode(conn, &node);
+    hit("relocate-override-dropped");
 }
 
 /// Path adoption's {main} commit: per slot in `adopt`, the row's path

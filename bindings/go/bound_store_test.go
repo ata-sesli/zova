@@ -3,10 +3,12 @@ package zova
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // plainCreate: store management needs plain WAL until #295 adds it to CWAL.
@@ -86,6 +88,51 @@ func TestBoundStoreCreateBindUnbindAndInfo(t *testing.T) {
 	}
 	if err := reader.UnbindStore(StoreRoleObject); !errorStatusIs(err, StatusReadOnly) {
 		t.Fatalf("unbind on a read-only handle: got %v", err)
+	}
+}
+
+func TestRelocateStoresOpensASetWhoseStoreFileWasMoved(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.zova")
+	oldPath := filepath.Join(dir, "images.zova")
+	newPath := filepath.Join(dir, "moved.zova")
+	must(t, CreateStore(StoreRoleObject, oldPath))
+	db, err := Create(main)
+	must(t, err)
+	must(t, db.BindNamedStore(StoreRoleObject, "images", oldPath))
+	must(t, db.Close())
+	must(t, os.Rename(oldPath, newPath))
+	if _, err := Open(main); !errorStatusIs(err, StatusNotZovaDatabase) {
+		t.Fatalf("open a set whose store moved: got %v", err)
+	}
+
+	if _, err := RelocateStores(main, []StoreMove{{Role: StoreRoleObject, Path: newPath}}, 0); !errorStatusIs(err, StatusBoundStoreNotFound) {
+		t.Fatalf("relocate a store that is not bound: got %v", err)
+	}
+	if _, err := RelocateStores(main, nil, 0); !errorStatusIs(err, StatusInvalidArgument) {
+		t.Fatalf("relocate no store: got %v", err)
+	}
+	unproven, err := RelocateStores(main, []StoreMove{{StoreRoleObject, "images", newPath}}, 0)
+	must(t, err)
+	if len(unproven) != 0 {
+		t.Fatalf("a renamed store of a closed set: got unproven %v", unproven)
+	}
+	db, err = Open(main)
+	must(t, err)
+	info, err := db.NamedStore(StoreRoleObject, "images")
+	must(t, err)
+	if info == nil || info.Path != newPath {
+		t.Fatalf("info of the relocated store: got %+v", info)
+	}
+	must(t, db.Close())
+
+	// Another modification time than the last close recorded.
+	must(t, os.Chtimes(newPath, time.Unix(1, 0), time.Unix(1, 0)))
+	must(t, os.Rename(newPath, oldPath))
+	unproven, err = RelocateStores(main, []StoreMove{{StoreRoleObject, "images", oldPath}}, 10)
+	must(t, err)
+	if !slices.Equal(unproven, []int{0}) {
+		t.Fatalf("a changed file: got unproven %v", unproven)
 	}
 }
 

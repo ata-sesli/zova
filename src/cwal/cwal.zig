@@ -79,7 +79,7 @@ const wal_ckpt_lock = 1;
 /// WAL_READ_LOCK(0): a checkpointer takes it after choosing how far to
 /// copy and before recording that choice (nBackfillAttempted).
 const wal_read_lock0 = 3;
-const wal_header_size = 32;
+pub const wal_header_size = 32;
 /// What the set leaves of a WAL it empties while a commit's window is open:
 /// its header, which SQLite takes for an empty WAL and never leaves alone
 /// itself (`rollBackMember`).
@@ -1457,7 +1457,8 @@ pub const raw_file = struct {
     /// `path` as the power-loss model names files: its directory's real
     /// path (absolute, symlinks resolved, as SQLite names a database file)
     /// and its last component, so that every caller's name for a file or a
-    /// directory is the same key. `path` itself when its directory does not
+    /// directory is the same key: with the system's separator, as SQLite and
+    /// `os.fdPath` give it. `path` itself when its directory does not
     /// resolve.
     fn modelPath(path: [:0]const u8, buf: *PathBuf) [:0]const u8 {
         if (!fault.powerLoss()) return path;
@@ -1467,7 +1468,8 @@ pub const raw_file = struct {
         var real: PathBuf = undefined;
         const r = os.realPath(dir, &real) orelse return path;
         const base = if (slash) |i| path[i + 1 ..] else path;
-        return bufPrintZ(buf, "{s}/{s}", .{ if (std.mem.eql(u8, r, "/")) "" else r, base }) catch path;
+        const sep = os.separators[0..1];
+        return bufPrintZ(buf, "{s}{s}{s}", .{ r, if (std.mem.endsWith(u8, r, sep)) "" else sep, base }) catch path;
     }
 
     /// Directory `dir` as the power-loss model names it.
@@ -2052,6 +2054,9 @@ pub const test_delay = struct {
     /// Sleep in each sync of a member's database file, as a slow drive or
     /// F_FULLFSYNC does.
     pub var db_sync_delay_us: u32 = 0;
+    /// How long `waitCommit` sleeps at most where waits poll (Windows), for
+    /// a test of what ends the wait. Null: the caller's `poll_ns`.
+    pub var commit_poll_ns: ?u64 = null;
     /// `CWAL_DELAY_POINTS=name=us[,name=us...]`: sleep at named points
     /// around the checkpoint counter (see `point`).
     var points: [8]struct { name: []const u8, us: u32 } = undefined;
@@ -3848,6 +3853,32 @@ pub const Options = struct {
     /// (#406), above every marker number its members copied from the
     /// source. 0: none.
     ctr_floor: u64 = 0,
+    /// Slots of listed stores whose file is missing, which this open is
+    /// without: their stamps stay on the shared page (`stampMembers`).
+    missing: u32 = 0,
+    /// The open repairs the paths of moved stores: see `Relocation`.
+    relocation: ?*Relocation = null,
+};
+
+/// An open that repairs the recorded paths of moved stores (#629,
+/// src/database/relocate.zig). It needs the set alone (`Busy` otherwise),
+/// always reads the markers, and refuses to roll back a commit: a store
+/// file that is an older copy looks like a commit the crash interrupted.
+pub const Relocation = struct {
+    /// Checks the moved files with every member owned through `owners`,
+    /// before recovery changes a file. An error stops the open.
+    verify: *const fn (self: *Relocation, conn: *Conn, owners: []const ?*c.sqlite3) Error!void,
+    /// Slots whose file still has the size and modification time that the
+    /// last close recorded, with no crash since.
+    unchanged: u32 = 0,
+    /// `verify` found a store that main lists but that is not bound itself.
+    /// An interrupted bind looks like that too, so recovery reads the
+    /// markers before it refuses.
+    unbound: bool = false,
+    /// Recovery stopped before it changed a file: `verify` failed, or a
+    /// commit would have been rolled back (`torn`).
+    refused: bool = false,
+    torn: bool = false,
 };
 
 /// The members a set lists (#295): per slot, the member's resolved path
@@ -4283,6 +4314,15 @@ pub const Conn = struct {
     require_markers: bool = false,
     /// `Options.ctr_floor`.
     ctr_floor: u64 = 0,
+    /// `Options.missing`, and `Options.relocation` while `open` runs.
+    missing: u32 = 0,
+    relocation: ?*Relocation = null,
+    /// The set was closed cleanly before this handle recovered it alone.
+    began_clean: bool = false,
+    /// Slots a relocation found unproven (`Relocation.unchanged`) and has
+    /// not saved the path of: a close leaves them no stamp, so that the next
+    /// relocation finds them unproven too.
+    unsaved: u32 = 0,
     /// `Options.store_id`, and the store identities `prepare` captured for
     /// its write members (`captureMember` writes them).
     store_id: ?StoreIdFn = null,
@@ -4345,6 +4385,8 @@ pub const Conn = struct {
             .store_id = options.store_id,
             .pending = options.pending,
             .ctr_floor = options.ctr_floor,
+            .missing = options.missing,
+            .relocation = options.relocation,
         };
         for (paths, 0..) |p, i| {
             const s: usize = if (options.slots) |slots| slots[i] else i;
@@ -4444,6 +4486,7 @@ pub const Conn = struct {
                 conn.sweepRetired();
             }
         }
+        conn.relocation = null;
         return conn;
     }
 
@@ -5853,6 +5896,7 @@ pub const Conn = struct {
             if (fault.mutated("heads-before-ownership")) conn.readShmHeads();
             try conn.recoverAlone();
         } else {
+            if (conn.relocation != null) return error.Busy;
             if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
             // The handle that opened alone initialised the page before it
             // shared `-alive`; another layout is another build's page.
@@ -6169,6 +6213,7 @@ pub const Conn = struct {
         // Read and clear the clean-close flag before recovery: from here
         // until this handle's last close, a death leaves it clear.
         const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
+        conn.began_clean = clean;
         @atomicStore(u32, &p.clean, 0, .seq_cst);
         // The cleared flag reaches the disk before any commit can take a
         // number (#561). The page is a shared mapping: writeback stores its
@@ -6183,7 +6228,13 @@ pub const Conn = struct {
             try conn.syncSnap();
             test_delay.hit("snap-synced");
         }
-        const max_txn = try conn.recover(clean);
+        const max_txn = conn.recover(clean) catch |err| {
+            // A relocation's recovery drops no commit and writes no database
+            // file, so after one that failed the stamps still show which
+            // files are as the last close left them.
+            if (conn.relocation != null and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, 1, .seq_cst);
+            return err;
+        };
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
         if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
             // Another layout's header: its counters mean something else.
@@ -6261,7 +6312,8 @@ pub const Conn = struct {
         // checkpointed changes the member's stamp. The page's counter, of the
         // current layout, is past every marker number, so `recoverAlone`
         // needs no maximum from the members.
-        last_recovery_read_markers = !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
+        if (conn.relocation) |r| r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
+        last_recovery_read_markers = conn.relocation != null or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
             // A standby reader's member list is the apply record's cut,
             // read before this open held `-alive`: an applier may have
@@ -6279,6 +6331,10 @@ pub const Conn = struct {
             }
         }
         try conn.addWalListed(&owners);
+        if (conn.relocation) |r| r.verify(r, conn, &owners) catch |err| {
+            r.refused = true;
+            return err;
+        };
         var markers: [max_members]Marker = @splat(.{});
         var max_txn: u64 = 0;
         for (0..max_members) |i| {
@@ -6330,6 +6386,11 @@ pub const Conn = struct {
                 const lacks = if (fault.mutated("ne-rule")) markers[i].txn != n else markers[i].txn < n;
                 if (lacks) torn = true;
             }
+            if (torn) if (conn.relocation) |r| if (!fault.mutated("relocate-rolls-back")) {
+                r.refused = true;
+                r.torn = true;
+                return conn.refuseRecovery("a relocation rolls nothing back", n);
+            };
             if (torn and !fault.mutated("no-marker-rollback")) {
                 last_recovery = "rollback";
                 for (0..max_members) |i| {
@@ -6378,6 +6439,10 @@ pub const Conn = struct {
                 break;
             }
         }
+        if (conn.relocation) |r| if (r.unbound) {
+            r.refused = true;
+            return conn.refuseRecovery("a moved store is not bound", max_txn);
+        };
         test_delay.pause("recover-truncate");
         test_delay.hit("recover-truncate");
         for (0..max_members) |i| {
@@ -6416,14 +6481,37 @@ pub const Conn = struct {
         return owner;
     }
 
-    /// Record every member's stamp; false if one cannot be read.
+    /// Record every member's stamp; false if one cannot be read. A member
+    /// whose WAL kept frames gets none: its file alone lacks their commits,
+    /// so a relocation must not take it for the newest without that WAL. The
+    /// next open reads the markers in any case while the frames are there,
+    /// and without a stamp also once they are gone. A listed
+    /// store whose file is missing keeps its stamp (#629), which shows a
+    /// relocation that the file it is given is as that close left it. Only
+    /// if the set was closed cleanly before: after a crash, the stamp can be
+    /// older than the store's last commits.
     fn stampMembers(conn: *Conn, stamps: *[max_members]FileStamp) bool {
         for (0..max_members) |i| {
+            if (!conn.has(i) and conn.began_clean and conn.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
             stamps[i] = .{};
-            if (!conn.has(i)) continue;
+            if (!conn.has(i) or conn.unsaved & slotBit(i) != 0) continue;
+            if (conn.keepsWalFrames(i) and !fault.mutated("kept-wal-stamped")) continue;
             stamps[i] = os.fileStamp(conn.paths[i].ptr) orelse return false;
         }
         return true;
+    }
+
+    /// The members whose file has the size and modification time of its
+    /// stamp. A rename keeps both; so does a copy that preserves times.
+    fn sameContent(conn: *Conn, stamps: *const [max_members]FileStamp) u32 {
+        var same: u32 = 0;
+        for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
+            const then = &stamps[i];
+            if (now.size == then.size and now.mtime_sec == then.mtime_sec and now.mtime_nsec == then.mtime_nsec) same |= slotBit(i);
+        }
+        return same;
     }
 
     /// Whether every member file has the stamp the last closer recorded.
@@ -6436,22 +6524,23 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Whether some member's WAL file may hold a frame: it exists and is
-    /// longer than its header, or cannot be checked.
+    /// Whether some member's WAL file may hold a frame.
     fn anyWalFrames(conn: *Conn) bool {
         for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
-            var buf: [1100]u8 = undefined;
-            const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
-            const fd = os.open(wal, .{}) catch |err| {
-                if (err == error.NotFound) continue;
-                return true;
-            };
-            defer os.close(fd);
-            const size = fileSize(fd) orelse return true;
-            if (size > wal_header_size) return true;
+            if (conn.has(i) and conn.keepsWalFrames(i)) return true;
         }
         return false;
+    }
+
+    /// Whether member `i`'s WAL file may hold a frame: it exists and is
+    /// longer than its header, or cannot be checked.
+    fn keepsWalFrames(conn: *Conn, i: usize) bool {
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
+        const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
+        defer os.close(fd);
+        const size = fileSize(fd) orelse return true;
+        return size > wal_header_size;
     }
 
     fn refuseRecovery(conn: *Conn, why: []const u8, n: u64) Error {

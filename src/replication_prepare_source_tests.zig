@@ -556,7 +556,11 @@ fn holdIdleProducer() anyerror!void {
 /// resolution's commit (`release-no-wake`: it sleeps out its idle second). The producer is held
 /// at its idle point, with the commit sequence it will wait on already
 /// read, while each change is made; the 500 ms bound starts once it waits.
+/// Windows wakes no wait: there the change shows in the commit sequence,
+/// so that the wait does not start, and the idle second is the poll's.
 pub fn checkWake() !void {
+    cwal.test_delay.commit_poll_ns = std.time.ns_per_s;
+    defer cwal.test_delay.commit_poll_ns = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var set: fx.Set = .{};
@@ -687,8 +691,10 @@ fn releaseByOpenThenIdle() anyerror!void {
 }
 
 /// The token of a resolution whose hold was released first wakes an idle
-/// producer too (`release-no-wake`).
+/// producer too (`release-no-wake`; on Windows as in `checkWake`).
 pub fn checkReleasedByOpenWake() !void {
+    cwal.test_delay.commit_poll_ns = std.time.ns_per_s;
+    defer cwal.test_delay.commit_poll_ns = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var set: fx.Set = .{};
@@ -1008,17 +1014,7 @@ pub fn checkOpenSetRecovery(at: []const u8) !void {
     defer tmp.cleanup();
     var set: fx.Set = .{};
     try set.create(tmp.sub_path[0..]);
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        kill_at = at;
-        cwal.test_delay.point_hook = exitAt;
-        childCutKilled(set.main) catch std.c._exit(3);
-        std.c._exit(4);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    try testing.expectEqual(@as(c_int, 0), status);
+    try inChild(set.main, at, childCutKilled);
     try expectOpenSetRecovered(set.main);
 }
 
@@ -1026,8 +1022,6 @@ pub fn checkOpenSetRecovery(at: []const u8) !void {
 /// the cut log's, the cut's named steps and its state store.
 pub const cut_loss_tags = "segment-file-create,segment-file-write,segment-file-sync,segment-file-truncate,segment-dir-op,segment-dir-sync," ++
     "repl-cut-appended,repl-cut-synced,repl-state-write,repl-state_written,repl-state_synced,repl-cut-counted,repl-cut-before-retired";
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 /// As `checkOpenSetRecovery`, with power loss at event `at` tagged
 /// `cut_loss_tags` of the cut that adds the second prepare, seed
@@ -1038,23 +1032,14 @@ pub fn checkOpenSetPowerLoss(at: u64, seed: u64, mutation: [:0]const u8) !bool {
     defer tmp.cleanup();
     var set: fx.Set = .{};
     try set.create(tmp.sub_path[0..]);
-    const pid = std.c.fork();
-    if (pid < 0) return error.Fork;
-    if (pid == 0) {
-        childCutPowerLoss(set.main, at, seed, mutation) catch std.c._exit(3);
-        // Writes the power-loss model still holds.
-        cwal.flushPending();
-        std.c._exit(0);
-    }
-    var status: c_int = 0;
-    _ = std.c.waitpid(pid, &status, 0);
-    const killed = status & 0x7f != 0;
-    if (!killed and status != 0) return error.ChildFailed;
+    var child = try cwal_child.spawn(childCutPowerLoss, .{ set.main, at, seed, mutation }, .{});
+    const outcome = try cwal_child.outcome(&child);
+    if (outcome == .failed) return error.ChildFailed;
     try expectOpenSetRecovered(set.main);
-    return !killed;
+    return outcome == .finished;
 }
 
-fn childCutPowerLoss(main: [:0]const u8, at: u64, seed: u64, mutation: [:0]const u8) anyerror!void {
+fn childCutPowerLoss(main: [:0]const u8, at: u64, seed: u64, mutation: [:0]const u8) !void {
     var db = try fx.open(main);
     try prepare(&db, .main, recovery_xids[0], 700);
     _ = try cut(&db);
@@ -1062,13 +1047,16 @@ fn childCutPowerLoss(main: [:0]const u8, at: u64, seed: u64, mutation: [:0]const
     // Only what is synced from here on counts as durable.
     var at_buffer: [24]u8 = undefined;
     var seed_buffer: [24]u8 = undefined;
-    _ = setenv("CWAL_POWERLOSS", "1", 1);
-    _ = setenv("CWAL_CRASH_TAG", cut_loss_tags, 1);
-    _ = setenv("CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{at}, 0), 1);
-    _ = setenv("CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0), 1);
-    _ = setenv("CWAL_MUTATE", mutation, 1);
-    cwal.reloadHooks();
+    cwal_child.setHooks(&.{
+        .{ "CWAL_POWERLOSS", "1" },
+        .{ "CWAL_CRASH_TAG", cut_loss_tags },
+        .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buffer, "{d}", .{at}, 0) },
+        .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{seed + at}, 0) },
+        .{ "CWAL_MUTATE", mutation },
+    });
     _ = try cut(&db);
+    // Writes the power-loss model still holds.
+    cwal.flushPending();
 }
 
 /// The state a new handle loads from main's files has the exact open set

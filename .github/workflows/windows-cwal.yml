@@ -1,8 +1,8 @@
 name: Windows CWAL
 
 # The suites that use CWAL, on both Windows Server versions and on drafts too
-# (#304), with the process-kill suites that run on Windows (#305). The Windows
-# job of ci.yml runs all but the process-kill suites as well.
+# (#304), with the process-kill suites (#305). The Windows job of ci.yml runs
+# all but the process-kill suites as well.
 on:
   pull_request:
     paths:
@@ -38,6 +38,10 @@ jobs:
           # One test of these sweeps every crash point in turn.
           - { name: membership crash, steps: test-cwal-membership, minutes: 60, test_timeout: 30m }
           - { name: online index crash, steps: test-online-index-crash, minutes: 60, test_timeout: 30m }
+          - { name: replication crash 1, steps: test-replication-crash-1, minutes: 60, test_timeout: 30m }
+          - { name: replication crash 2, steps: test-replication-crash-2, minutes: 60, test_timeout: 30m }
+          - { name: replication crash 3, steps: test-replication-crash-3, minutes: 60, test_timeout: 30m }
+          - { name: replication crash 4, steps: test-replication-crash-4, minutes: 60, test_timeout: 30m }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

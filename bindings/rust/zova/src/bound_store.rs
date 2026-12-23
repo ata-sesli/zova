@@ -108,6 +108,73 @@ pub fn create_store(role: StoreRole, path: impl AsRef<Path>) -> Result<()> {
     Err(Error::from_status(status, take_message(&mut message)))
 }
 
+/// The new file of a bound store, for [`relocate_stores`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreMove<'a> {
+    pub role: StoreRole,
+    /// [`DEFAULT_STORE_NAME`] for the store that calls naming no store use.
+    pub name: &'a str,
+    /// Recorded as given.
+    pub path: &'a Path,
+}
+
+/// Save the new paths of bound stores whose files were moved or renamed, so
+/// that the CWAL set whose main file is `path` opens again. `moves` must have
+/// every store that is missing, and no other handle may have the set open
+/// ([`crate::Status::Busy`] after `busy_timeout_ms`). No file is moved, copied
+/// or deleted; a store's `-wal` file, if it has one, must be beside its new
+/// file. A second call with the same moves changes nothing.
+///
+/// Returns the indexes of the `moves` whose file nothing shows to be the
+/// newest copy of its store. An older copy that only commits of that store
+/// alone followed is not refused, and those commits are then missing.
+///
+/// Fails with [`crate::Status::BoundStoreInvalid`] when a file is not the
+/// store the set has bound, [`crate::Status::BoundStoreExists`] when another
+/// copy is at the recorded path, [`crate::Status::CommitSetNeedsRepair`] when
+/// commits were left behind there, a crash interrupted a commit or a file is
+/// an older copy, [`crate::Status::ReplicationStandby`] for a standby, and
+/// [`crate::Status::Misuse`] for a set in plain WAL mode, whose stores are
+/// bound again instead.
+pub fn relocate_stores(
+    path: impl AsRef<Path>,
+    moves: &[StoreMove<'_>],
+    busy_timeout_ms: u32,
+) -> Result<Vec<usize>> {
+    let path = path_to_cstring(path.as_ref())?;
+    let strings = moves
+        .iter()
+        .map(|item| Ok((store_name(item.name)?, path_to_cstring(item.path)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let raw: Vec<_> = moves
+        .iter()
+        .zip(&strings)
+        .map(|(item, (name, path))| zova_sys::zova_store_move {
+            member: item.role.code(),
+            name: name.as_ptr(),
+            path: path.as_ptr(),
+        })
+        .collect();
+    let mut unproven = 0u32;
+    let mut message = empty_message();
+    let request = zova_sys::zova_database_relocate_stores_request {
+        path: path.as_ptr(),
+        moves: raw.as_ptr(),
+        moves_len: raw.len(),
+        busy_timeout_ms,
+        out_unproven: &mut unproven,
+        out_error_message: &mut message,
+    };
+    // SAFETY: the request, the moves and their strings outlive the synchronous call.
+    let status = unsafe { zova_sys::zova_database_relocate_stores(&request) };
+    if status != zova_sys::ZOVA_OK {
+        return Err(Error::from_status(status, take_message(&mut message)));
+    }
+    Ok((0..moves.len())
+        .filter(|i| unproven >> i & 1 != 0)
+        .collect())
+}
+
 impl Database {
     /// Bind the store file at `path` for `role`, or replace the store already
     /// bound for it. The path is recorded as given. A first bind fails with

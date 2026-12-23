@@ -20,6 +20,8 @@ const OutputFormat = @import("types.zig").OutputFormat;
 const ParsedGlobalArgs = @import("types.zig").ParsedGlobalArgs;
 const SalvageCommandArgs = @import("types.zig").SalvageCommandArgs;
 const SalvageCommandParseError = @import("types.zig").SalvageCommandParseError;
+const RelocateStoresArgs = @import("types.zig").RelocateStoresArgs;
+const RelocateStoresParseError = @import("types.zig").RelocateStoresParseError;
 const SplitCommandArgs = @import("types.zig").SplitCommandArgs;
 const SplitCommandParseError = @import("types.zig").SplitCommandParseError;
 const SplitRole = @import("types.zig").SplitRole;
@@ -384,6 +386,54 @@ pub fn splitUsageMessage(err: SplitCommandParseError) []const u8 {
         error.MissingStoreName => "--name requires a store name",
         error.InvalidStoreName => invalid_store_name_message,
     };
+}
+
+pub fn parseRelocateStoresArgs(args: []const []const u8) RelocateStoresParseError!RelocateStoresArgs {
+    var format: OutputFormat = .text;
+    var main_path: ?[]const u8 = null;
+    var moves: usize = 0;
+    var first_move: usize = args.len;
+    for (args, 0..) |arg, index| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            if (format == .json) return error.DuplicateJson;
+            format = .json;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.UnknownFlag;
+        } else if (main_path == null) {
+            main_path = arg;
+        } else {
+            first_move = @min(first_move, index);
+            moves += 1;
+        }
+    }
+    const main = main_path orelse return error.MissingMainPath;
+    if (moves == 0) return error.MissingMove;
+    return .{ .format = format, .main_path = main, .moves = args[first_move..] };
+}
+
+pub fn relocateStoresUsageMessage(err: RelocateStoresParseError) []const u8 {
+    return switch (err) {
+        error.DuplicateJson => "duplicate --json",
+        error.UnknownFlag => "unknown flag",
+        error.MissingMainPath => "relocate-stores requires <main.zova>",
+        error.MissingMove => invalid_store_move_message,
+    };
+}
+
+pub const invalid_store_move_message = "relocate-stores requires the new file of each moved store as <kind>-store:<name>=<path>, for example object-store:default=/new/objects.zova";
+
+/// The store and path of a `<kind>-store:<name>=<path>` argument. A path may
+/// contain `=`: a store name cannot.
+pub fn parseStoreMove(arg: []const u8) ?struct { kind: zova.StoreKind, name: []const u8, path: []const u8 } {
+    const equals = std.mem.indexOfScalar(u8, arg, '=') orelse return null;
+    const colon = std.mem.indexOfScalar(u8, arg[0..equals], ':') orelse return null;
+    const name = arg[colon + 1 .. equals];
+    const path = arg[equals + 1 ..];
+    if (!zova.isValidStoreName(name) or path.len == 0) return null;
+    inline for (comptime std.meta.tags(zova.StoreKind)) |kind| {
+        if (std.mem.eql(u8, arg[0..colon], @tagName(kind) ++ "-store")) return .{ .kind = kind, .name = name, .path = path };
+    }
+    return null;
 }
 
 pub fn parseObjectStoreCommandArgs(args: []const []const u8) ObjectStoreCommandParseError!ObjectStoreCommandArgs {
