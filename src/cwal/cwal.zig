@@ -6220,9 +6220,10 @@ pub const Conn = struct {
             test_delay.hit("snap-synced");
         }
         const max_txn = conn.recover(clean) catch |err| {
-            // A refused relocation changed nothing: the stamps still show
-            // the next one which files are as the last close left them.
-            if (conn.relocation) |r| if (r.refused and clean) @atomicStore(u32, &p.clean, 1, .seq_cst);
+            // A relocation's recovery drops no commit and writes no database
+            // file, so after one that failed the stamps still show which
+            // files are as the last close left them.
+            if (conn.relocation != null and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, 1, .seq_cst);
             return err;
         };
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
@@ -6467,7 +6468,11 @@ pub const Conn = struct {
         return owner;
     }
 
-    /// Record every member's stamp; false if one cannot be read. A listed
+    /// Record every member's stamp; false if one cannot be read. A member
+    /// whose WAL kept frames gets none: its file alone lacks their commits,
+    /// so a relocation must not take it for the newest without that WAL. The
+    /// next open reads the markers in any case while the frames are there,
+    /// and without a stamp also once they are gone. A listed
     /// store whose file is missing keeps its stamp (#629), which shows a
     /// relocation that the file it is given is as that close left it. Only
     /// if the set was closed cleanly before: after a crash, the stamp can be
@@ -6477,6 +6482,7 @@ pub const Conn = struct {
             if (!conn.has(i) and conn.began_clean and conn.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
             stamps[i] = .{};
             if (!conn.has(i) or conn.unsaved & slotBit(i) != 0) continue;
+            if (conn.keepsWalFrames(i) and !fault.mutated("kept-wal-stamped")) continue;
             stamps[i] = os.fileStamp(conn.paths[i].ptr) orelse return false;
         }
         return true;
@@ -6505,22 +6511,23 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Whether some member's WAL file may hold a frame: it exists and is
-    /// longer than its header, or cannot be checked.
+    /// Whether some member's WAL file may hold a frame.
     fn anyWalFrames(conn: *Conn) bool {
         for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
-            var buf: [1100]u8 = undefined;
-            const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
-            const fd = os.open(wal, .{}) catch |err| {
-                if (err == error.NotFound) continue;
-                return true;
-            };
-            defer os.close(fd);
-            const size = fileSize(fd) orelse return true;
-            if (size > wal_header_size) return true;
+            if (conn.has(i) and conn.keepsWalFrames(i)) return true;
         }
         return false;
+    }
+
+    /// Whether member `i`'s WAL file may hold a frame: it exists and is
+    /// longer than its header, or cannot be checked.
+    fn keepsWalFrames(conn: *Conn, i: usize) bool {
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
+        const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
+        defer os.close(fd);
+        const size = fileSize(fd) orelse return true;
+        return size > wal_header_size;
     }
 
     fn refuseRecovery(conn: *Conn, why: []const u8, n: u64) Error {

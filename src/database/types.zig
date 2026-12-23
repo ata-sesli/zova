@@ -421,7 +421,8 @@ pub const RelocateOptions = struct {
 pub const RelocateResult = struct {
     /// Bit `i`: nothing shows that the file of `moves[i]` is the newest copy
     /// of the store. Its size or modification time is not what the last
-    /// close of the set recorded, or the set was not closed cleanly.
+    /// close of the set recorded, the set was not closed cleanly, or that
+    /// close left commits in the store's WAL.
     unproven: u32 = 0,
 };
 

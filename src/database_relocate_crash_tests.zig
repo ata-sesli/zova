@@ -7,6 +7,8 @@ const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
+const relocate_tests = @import("database_relocate_tests.zig");
+const sqlite = @import("sqlite.zig");
 const test_child = @import("test_child.zig");
 const Set = @import("database_moved_store_tests.zig").Set;
 
@@ -406,6 +408,38 @@ test "mutation missing-stamp-erased: a failed open makes the newest file look un
             cwal.fault.mutate = mutation;
             defer cwal.fault.mutate = "";
             try testing.expectError(error.NotZovaDatabase, Database.open(set.main));
+        }
+        try testing.expectEqual(@as(u32, if (mutation.len == 0) 0 else 1), try relocateOld(&set, ""));
+    }
+}
+
+test "mutation kept-wal-stamped: a file moved without its WAL looks proven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "kept-wal-stamped" }) |mutation| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        const path = blk: {
+            cwal.fault.mutate = mutation;
+            defer cwal.fault.mutate = "";
+            break :blk try relocate_tests.moveWithKeptWal(&set, .prepared_store, false);
+        };
+        const result = try Database.relocateStores(set.main, &.{.{ .kind = .vector, .name = "images", .path = path }}, .{});
+        try testing.expectEqual(@as(u32, if (mutation.len == 0) 1 else 0), result.unproven);
+    }
+}
+
+test "mutation relocate-clean-lost: a relocation that recovery failed makes the newest file look unproven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "relocate-clean-lost" }) |mutation| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        try set.rename("stores/images.zova", "old.zova");
+        {
+            // A connection outside Zova keeps recovery from owning a member.
+            var reader = try sqlite.Database.open(set.objects);
+            defer reader.deinit();
+            try reader.exec("begin; select count(*) from sqlite_schema");
+            try testing.expectError(error.Busy, relocateOld(&set, mutation));
         }
         try testing.expectEqual(@as(u32, if (mutation.len == 0) 0 else 1), try relocateOld(&set, ""));
     }

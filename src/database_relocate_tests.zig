@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
+const sqlite = @import("sqlite.zig");
 pub const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -369,6 +370,79 @@ test "relocateStores and an older copy: refused where the markers or the last bi
         try expectRefused(&set, error.BoundStoreInvalid, "last bound", &.{.{ .kind = .vector, .name = "images", .path = try set.path("old.zova") }});
         try testing.expectEqual(@as(u32, 0), try relocate(&set, &.{.{ .kind = .vector, .name = "images", .path = try set.path("newest.zova") }}));
     }
+}
+
+/// What makes the last close leave frames in the WAL of `images`.
+pub const KeptWal = enum { prepared_store, replication_source, other_reader };
+
+/// Commit the collection "w" to `images` alone, close the set with that
+/// commit in the store's WAL only, and move the store's file, with the WAL
+/// or without it. The new path.
+pub fn moveWithKeptWal(set: *Set, cause: KeptWal, with_wal: bool) ![:0]const u8 {
+    var reader: ?sqlite.Database = null;
+    defer if (reader) |*r| r.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        if (cause == .replication_source) try db.enableReplication(.{});
+        if (cause == .other_reader) {
+            reader = try sqlite.Database.open(set.images);
+            try reader.?.exec("pragma query_only = 1; begin; select count(*) from sqlite_schema");
+        }
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+        if (cause == .prepared_store) {
+            try db.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "images" } }} });
+            try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("prepared", .{ .dimensions = 2, .metric = .l2 });
+            _ = try db.prepareTransaction(@splat(0x31));
+        }
+        // As a replication source closes while it cannot copy its frames
+        // (`cwal.Conn.replCloseRule`).
+        if (cause != .other_reader) _ = sqlite.c.sqlite3_db_config(db.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    }
+    const suffix = if (cause == .replication_source) cwal_set.hidden_wal_suffix else "-wal";
+    const wal = if (cause == .replication_source) "stores/images.zova" ++ cwal_set.hidden_wal_suffix else "stores/images.zova-wal";
+    try testing.expect((try set.tmp.dir.statFile(testing.io, wal, .{})).size > 32);
+    try set.rename("stores/images.zova", "images.zova");
+    var buffer: [32]u8 = undefined;
+    if (with_wal) try set.rename(wal, try std.fmt.bufPrint(&buffer, "images.zova{s}", .{suffix})) else try delete(set, wal);
+    return set.path("images.zova");
+}
+
+test "a store file moved without the WAL that held its last commit is reported as unproven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(KeptWal)) |cause| for ([_]bool{ true, false }) |with_wal| {
+        // Windows renames no file that a connection has open.
+        if (cause == .other_reader and builtin.os.tag == .windows) continue;
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try moveWithKeptWal(&set, cause, with_wal) }};
+        errdefer std.debug.print("{t}, {s} its WAL\n", .{ cause, if (with_wal) "with" else "without" });
+        try testing.expectEqual(@as(u32, 1), try relocate(&set, &moves));
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try testing.expectEqual(with_wal, try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("w"));
+        }
+        // The close emptied the WAL, so the file holds every commit again.
+        try set.rename("images.zova", "again.zova");
+        try testing.expectEqual(@as(u32, 0), try relocate(&set, &.{.{ .kind = .vector, .name = "images", .path = try set.path("again.zova") }}));
+    };
+}
+
+test "a relocation that recovery failed leaves the files proven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try set.rename("stores/images.zova", "images.zova");
+    const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try set.path("images.zova") }};
+    {
+        // A connection outside Zova keeps recovery from owning the store.
+        var reader = try sqlite.Database.open(set.objects);
+        defer reader.deinit();
+        try reader.exec("begin; select count(*) from sqlite_schema");
+        try testing.expectError(error.Busy, relocate(&set, &moves));
+    }
+    try testing.expectEqual(@as(u32, 0), try relocate(&set, &moves));
 }
 
 test "a relocation that could not save its paths leaves an unproven file unproven" {
