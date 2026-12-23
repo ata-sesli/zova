@@ -373,6 +373,10 @@ pub const Job = struct {
         var other = if (state.who == .second) try history_fx.open(job.main) else null;
         defer if (other) |*o| o.deinit();
         db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        // The first process of a `reopened` run only dies (CWAL_KILL): its
+        // writes stay in the page cache. The power is lost in the second,
+        // which marks the slot this one left unsynced (`Unsynced.mark`).
+        if (state.fail_at == 0) return job.stateWork(&db);
         // The power-loss model is on from the start: only what is synced
         // counts as durable.
         var buffer: [24]u8 = undefined;
@@ -4448,6 +4452,9 @@ const Unsynced = enum {
                 const path = try std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{main}, 0);
                 const bytes = try fixtures.readFile(a, path);
                 const found = try repl_state.decodeFile(bytes[0..repl_state.file_len]);
+                // The writer died, but lost no power: its slot is whole. If
+                // it were torn, `found` would be the older, durable slot.
+                _ = try repl_state.decodeSlot(bytes[@as(usize, found.index ^ 1) * repl_state.slot_len ..][0..repl_state.slot_len]);
                 cwal.raw_file.leftUnsynced(path, @as(u64, found.index) * repl_state.slot_len, &torn_state, bytes.len, false);
             },
             .envelope, .envelope_failed => {
@@ -5697,7 +5704,8 @@ const StateJob = struct {
     /// Cuts of the work. The second also adopts a new WAL generation and
     /// reclaims the envelope the first one shipped.
     rounds: usize = 1,
-    /// The state store that fails after its write.
+    /// The state store that fails after its write; 0: none, in the first
+    /// process of a `reopened` run.
     fail_at: u64 = 0,
     /// The event after it at which the power is lost.
     loss_at: u64 = 0,
