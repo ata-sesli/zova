@@ -304,6 +304,12 @@ zig build -Doptimize=ReleaseFast -Dimpl=integrated -p zig-out-int
 instead of this prototype's `src/cwal.zig`; `-Dtest-hooks=true` enables the
 integrated module's fault and delay hooks (the prototype always has them).
 
+`win_run.py GROUP LOGDIR WORKDIR` runs one group of torture sections, or
+the mutations it lists, for
+`.github/workflows/cwal-windows.yml` (#305). It fails when a section reports
+no runs on a file count it was given, or when a mutation is not caught. It
+also runs on Linux and macOS.
+
 `zig-out/bin/cwal` commands: `seed`, `writer`, `reader`, `check`, `recover`,
 `state` (prints the seqlock page), `bench`, `benchrw`, and for sets of 2 to
 32 files (`--files N`) `nseed`, `nwriter`, `nwriters` (competing writer

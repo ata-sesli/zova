@@ -502,6 +502,8 @@ def checkpoint_reset(work, tpl, trials=5, n=None):
 # N-file sets (nseed/nwriter/nreader/ncheck)
 # ---------------------------------------------------------------------------
 
+# The integrated engine allows 31 files (#291): --files 31 gets the sections
+# and cases of 32 there.
 NFILES = (1, 2, 3, 4, 8, 16, 32)
 # Every participating file's commit boundary: frame writes, WAL fsyncs,
 # wal-index publication (barriers), and the protocol's own steps.
@@ -3368,7 +3370,7 @@ def main():
                 for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
                     print(f"    {cnt:5d}  {r}")
                 failed |= mode == "cwal" and (bool(fails) or crashed != runs)
-                if mode == "cwal" and n in (1, 3, 8, 32) and snaps:
+                if mode == "cwal" and n in (1, 3, 8, 31, 32) and snaps:
                     nt, total_r, rfails = recovery_crash(a.work, snaps, a.jobs, cap=8, files=n)
                     print(f"{n} files cwal recovery crash: torn states={nt} runs={total_r} failures={len(rfails)}")
                     for f in rfails[:3]:
@@ -3376,7 +3378,7 @@ def main():
                     failed |= bool(rfails)
                 drop_snaps(snaps)
         print("== N files: power loss at every commit-boundary event (sampled)", flush=True)
-        for n in [x for x in a.files if x in (1, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 3, 8, 31, 32)]:
             for mode in ("plain", "cwal"):
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, pl, cap=a.ncap)
                 drop_snaps(snaps)
@@ -3439,7 +3441,7 @@ def main():
     if want("nsemcrash"):
         sem = ("nsem", SEM_ROUNDS)
         print(f"== N files: nsem process crash at every commit-boundary event ({NTAGS})", flush=True)
-        for n in [x for x in a.files if x in (2, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (2, 3, 8, 31, 32)]:
             for mode in ("plain", "cwal"):
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, cap=a.ncap, writer=sem)
                 print(f"{n} files {mode}: events={total} runs={runs} crashed={crashed} failures={len(fails)} recoveries={dict(recoveries)}")
@@ -3465,7 +3467,7 @@ def main():
 
     if want("scale"):
         print("== readers 1/4/8/16/32 (processes x threads) with a saturating writer", flush=True)
-        for n in [x for x in a.files if x in (3, 8, 32)]:
+        for n in [x for x in a.files if x in (3, 8, 31, 32)]:
             for ckpt in ("passive", "all"):
                 for mode in ("plain", "cwal"):
                     for readers in READER_SPLIT:
@@ -3478,7 +3480,7 @@ def main():
         # Always 8 files too: with 2 or 3, two writers seldom take a marker
         # number at the same time, and the mutation marker-number-race
         # passes.
-        for n in sorted({x for x in a.files if x in (1, 2, 3, 8, 32)} | {8}):
+        for n in sorted({x for x in a.files if x in (1, 2, 3, 8, 31, 32)} | {8}):
             for procs, threads in ((1, 8), (4, 1), (4, 4)):
                 for seed, kill in ((1, False), (2, True), (3, True)):
                     st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
@@ -3487,7 +3489,7 @@ def main():
 
     if want("longsnap"):
         print("== long-lived snapshot (1.5 s) under a saturating writer", flush=True)
-        for n in [x for x in a.files if x in (1, 3, 32)]:
+        for n in [x for x in a.files if x in (1, 3, 31, 32)]:
             for ckpt in ("passive", "all"):
                 for mode in ("plain", "cwal"):
                     h, st, err, rate, stall, peak, final = long_snapshot(a.work, n, mode, ckpt)
@@ -3593,7 +3595,7 @@ def main():
 
     if want("allevents"):
         print("== N files: crash at every event of any kind (open, checkpoint, WAL create/delete, close), sampled", flush=True)
-        for n in [x for x in a.files if x in (3, 8, 32)]:
+        for n in [x for x in a.files if x in (3, 8, 31, 32)]:
             for seeds, label in (((None,), "crash"), (pl, "powerloss")):
                 PL_TOTALS.clear()
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, "cwal", a.jobs, seeds, cap=a.allcap, tags=None)
@@ -3620,7 +3622,7 @@ def main():
 
     if want("readerkill"):
         print("== reader processes killed (at random events and by SIGKILL) while a writer and other readers run", flush=True)
-        for n in [x for x in a.files if x in (1, 2, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 2, 3, 8, 31, 32)]:
             for seed in (1, 2, 3):
                 r = reader_kill(a.work, n, seed)
                 st = r["stats"]
