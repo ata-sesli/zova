@@ -1327,15 +1327,16 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
                 coordination.query_wrote = true;
                 return false;
             }
+            const writes = sqlite.c.sqlite3_stmt_readonly(statement) == 0;
             const settles = conn.stats.schema_settles;
-            conn.beginWriteStatement() catch |err| return stepError(conn, err);
+            conn.beginWriteStatement(writes) catch |err| return stepError(conn, err);
             if (conn.stats.schema_settles != settles) prepareAgain(statement) catch |err| {
                 conn.endStatement();
                 return err;
             };
             coordination.own = statement;
             coordination.own_reprepares = reprepares(statement);
-            if (sqlite.c.sqlite3_stmt_readonly(statement) == 0) {
+            if (writes) {
                 conn.write_open = true;
                 startWriter(conn, statement);
             }
