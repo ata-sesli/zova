@@ -1158,7 +1158,7 @@ fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sql
 
 fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
     const conn = coordination.conn;
-    forgetEndedRead(conn);
+    forgetEnded(conn);
     if (conn.writeRunning()) {
         // Zova's own calls end the transaction they begin, and SQLite cannot
         // commit one while a statement writes.
@@ -1222,6 +1222,7 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
         coordination.savepoints.push(savepointName(sql), false);
         return;
     }
+    forgetEnded(conn);
     // SQLite refuses it (`Busy`).
     if (conn.writeRunning()) return db.execKept(sql);
     conn.statement_read = null;
@@ -1249,7 +1250,7 @@ fn savepointName(sql: []const u8) []const u8 {
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
-    forgetEndedRead(conn);
+    forgetEnded(conn);
     if (coordination.conflicted) return error.Conflict;
     if (conn.writeRunning()) {
         conn.joined = true;
@@ -1273,7 +1274,7 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
 fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!bool {
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
-    forgetEndedRead(conn);
+    forgetEnded(conn);
     // Before anything else: an open write may have outlived the caller's
     // transaction, and nothing may join it before the caller's rollback.
     if (coordination.conflicted) {
@@ -1508,9 +1509,15 @@ fn endQueryRead(coordination: *Coordination) sqlite.Error!void {
 
 /// A `ROLLBACK` or `COMMIT` can end a query's read while the query still has
 /// rows. The next transaction is not that query's: its end must not commit
-/// it.
-fn forgetEndedRead(conn: *Conn) void {
-    if (sqlite.c.sqlite3_get_autocommit(conn.db) != 0 and !mutated("ended-read-kept")) conn.statement_read = null;
+/// it. And raw SQLite calls (`sqlite_db`, a blob opened for writing) can end
+/// an open write that Zova's own statements joined, unseen.
+fn forgetEnded(conn: *Conn) void {
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return;
+    if (!mutated("ended-read-kept")) conn.statement_read = null;
+    if (!conn.write_open or conn.openWriter() != null) return;
+    conn.write_open = false;
+    conn.writer = null;
+    conn.endStatement();
 }
 
 fn inStatementRead(context: *anyopaque) bool {
