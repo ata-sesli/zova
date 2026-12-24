@@ -4227,8 +4227,7 @@ pub const Database = struct {
     /// reports only the start and end, in the store's pages. The statements
     /// share one transaction, so another handle's commit cannot leave the
     /// copy of one store with rows of two commits (#655).
-    // badbox-ignore zig/autocommit-is-not-idle: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else
-    // badbox-ignore zig/stale-store-list: every caller has updated the list
+    // badbox-ignore zig/autocommit-is-not-idle, zig/stale-store-list: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else; every caller has updated the store list
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
         if (!self.copiesInline()) return error.Misuse;
