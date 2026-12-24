@@ -1082,7 +1082,7 @@ pub fn build(b: *std.Build) void {
         const membership_tests = addSpawningTest(b, .{
             .name = "test-cwal-membership",
             .root_module = membership_module,
-            .filters = &.{ "database_cwal_membership_tests", "database_relocate_crash_tests" },
+            .filters = &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_copy_crash_tests" },
         });
         const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
         membership_step.dependOn(&addHookedRun(b, membership_tests).step);

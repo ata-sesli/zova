@@ -1389,6 +1389,11 @@ pub const Database = struct {
         filesystem.clearDetail();
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
+        return openPath(path, requested, load_bound_stores, registry, extension_mode);
+    }
+
+    /// `openInternal` for a path of any name, such as an unfinished copy's.
+    fn openPath(path: [:0]const u8, requested: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
         try ensurePathExists(path);
         if (!requested.read_only) try refuseWritableStandby(path);
         // Where main lives decides how it opens (#296): never on a network
@@ -3188,6 +3193,14 @@ pub const Database = struct {
     /// (for example `copy.vectors.images.zova`), bound to the copied main.
     /// None of those files may exist either.
     ///
+    /// Every file is written as `<its name>.<random>.unfinished` and renamed
+    /// once the whole copy is complete, main last. A crash can leave such
+    /// files, which can be deleted, and store files without a main. When
+    /// another file took a name meanwhile, the copy fails with
+    /// `DestinationExists`. It fails the same way, before it writes anything,
+    /// when a deleted database left a non-empty `-wal` or `-journal` at one
+    /// of the names; the message names that file, which Zova never deletes.
+    ///
     /// Fails with `Busy`, before it touches a file, while a write outside a
     /// transaction still runs on this handle, such as an `insert` whose
     /// `returning` rows are not all read. Fails with `Busy` as well inside a
@@ -3195,20 +3208,15 @@ pub const Database = struct {
     /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
-        try reserveDestinationZovaFile(destination_path);
-        errdefer deleteDestinationFile(destination_path);
-        var copies = try self.copySetPages(destination_path, options.store_files, options.progress);
-        defer copies.deinit();
-        errdefer copies.remove();
-
-        try self.finishCopy(destination_path, &copies);
-        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+        var files: CopyFiles = try .init(destination_path);
+        defer files.deinit();
+        try self.copySetPages(&files, options.store_files, options.progress);
+        try self.finishCopy(&files, options.verify, options.progress);
     }
 
-    /// Copy main into `destination_path` page by page, then each store:
-    /// inline into the copied main, or into the new file beside it that the
-    /// result lists.
-    fn copySetPages(self: *Database, destination_path: [:0]const u8, store_files: bool, progress: ?ProgressCallback) Error!StoreCopies {
+    /// Copy main into its file of `files` page by page, then each store:
+    /// inline into the copied main, or into a file this adds to `files`.
+    fn copySetPages(self: *Database, files: *CopyFiles, store_files: bool, progress: ?ProgressCallback) Error!void {
         // A CWAL set: one read of every member at one commit, held from the
         // choice of files through the store copies, so a store another
         // handle binds or unbinds is copied or left out whole (#668).
@@ -3217,24 +3225,28 @@ pub const Database = struct {
         const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
         defer self.endRead(read_scope);
         try self.syncStores();
-        var copies = try StoreCopies.reserve(self, destination_path, store_files);
-        errdefer copies.remove();
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        const stores = self.setMembers(&buffer)[1..];
+        if (self.copiesToFiles(store_files)) {
+            for (stores) |member| {
+                const store = self.stores[member.slot - 1].?;
+                try files.addStore(store.kind, store.name());
+            }
+        } else try self.refuseForeignStoreObjects();
+        try files.create();
         {
-            var dest = try sqlite.Database.open(destination_path);
+            var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
             try backupMainDatabaseReporting(&self.sqlite_db, &dest, progress, .main, 0);
         }
-        if (copies.count == 0) {
-            try self.inlineBoundStoresIntoDestination(destination_path, progress);
-            return copies;
-        }
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
-            var dest = try sqlite.Database.open(path);
+        cwal_set.hit("copy-main-copied");
+        if (files.count == 0) return self.inlineBoundStoresIntoDestination(files.main.unfinished, progress);
+        for (stores, files.stores[0..files.count]) |member, *file| {
+            var dest = try sqlite.Database.open(file.unfinished);
             defer dest.deinit();
             try backupSchemaReporting(&self.sqlite_db, member.schema, &dest, progress, member.member, member.slot);
         }
-        return copies;
+        cwal_set.hit("copy-stores-copied");
     }
 
     /// Whether a copy puts the stores into files of their own.
@@ -3293,9 +3305,9 @@ pub const Database = struct {
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refreshStores();
-        try ensureDestinationZovaPathAvailable(destination_path);
-        errdefer deleteDestinationFile(destination_path);
-        if (self.copiesToFiles(options.store_files)) return self.compactToFiles(destination_path, options);
+        var files: CopyFiles = try .init(destination_path);
+        defer files.deinit();
+        if (self.copiesToFiles(options.store_files)) return self.compactToFiles(&files, options);
         {
             const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
             defer self.endRead(read_scope);
@@ -3316,7 +3328,8 @@ pub const Database = struct {
         var vacuum_stmt = try self.prepare("vacuum into ?");
         defer vacuum_stmt.deinit();
 
-        try vacuum_stmt.bindText(1, destination_path);
+        try files.create();
+        try vacuum_stmt.bindText(1, files.main.unfinished);
         // `VACUUM INTO` reads main outside any transaction, so another handle
         // can commit to main and a store before the stores are read (#655).
         const shares_read = self.cwal_conn != null;
@@ -3340,39 +3353,36 @@ pub const Database = struct {
             const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
             main_changed = shares_read and has_stores and try self.dataVersion("main") != vacuumed_version;
             if (main_changed and !needs_files) {
-                deleteDestinationFile(destination_path);
-                try reserveDestinationZovaFile(destination_path);
-                var dest = try sqlite.Database.open(destination_path);
+                files.restart();
+                try files.create();
+                var dest = try sqlite.Database.open(files.main.unfinished);
                 defer dest.deinit();
                 try backupMainDatabase(&self.sqlite_db, &dest);
             }
             if (!needs_files) {
                 try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
-                try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+                try self.inlineBoundStoresIntoDestination(files.main.unfinished, options.progress);
             }
         }
         // Another handle bound a store meanwhile that needs its own file.
         if (needs_files) {
-            deleteDestinationFile(destination_path);
-            return self.compactToFiles(destination_path, options);
+            files.restart();
+            return self.compactToFiles(&files, options);
         }
-        if (main_changed) try vacuumMainCopy(destination_path, self.extension_registry);
-        try self.finishCopy(destination_path, &.{});
-        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+        cwal_set.hit("copy-main-copied");
+        if (main_changed) try vacuumMainCopy(files.main.unfinished, self.extension_registry);
+        try self.finishCopy(&files, options.verify, options.progress);
     }
 
     /// `VACUUM INTO` attaches its target, and a set can use every attach
     /// slot: copy each member page by page, as `backupTo` does, then vacuum
     /// each copy on its own connection.
-    fn compactToFiles(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
+    fn compactToFiles(self: *Database, files: *CopyFiles, options: CompactOptions) Error!void {
         if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
-        var copies = try self.copySetPages(destination_path, options.store_files, options.progress);
-        defer copies.deinit();
-        errdefer copies.remove();
-        try vacuumCopy(destination_path);
-        for (copies.paths[0..copies.count]) |path| try vacuumCopy(path);
-        try self.finishCopy(destination_path, &copies);
-        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+        try self.copySetPages(files, options.store_files, options.progress);
+        try vacuumCopy(files.main.unfinished);
+        for (files.stores[0..files.count]) |*file| try vacuumCopy(file.unfinished);
+        try self.finishCopy(files, options.verify, options.progress);
     }
 
     /// Release free pages back to the filesystem in bounded steps.
@@ -4296,32 +4306,20 @@ pub const Database = struct {
         return true;
     }
 
-    /// Finish a copy of this set at `destination_path`: bind the copied main
-    /// to the store files of `copies`, make a CWAL set's copy a plain set by
-    /// clearing the protocol from each member, and put every member in WAL
-    /// mode.
-    fn finishCopy(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies) Error!void {
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        if (copies.count != 0) {
-            var dest = try sqlite.Database.open(destination_path);
-            defer dest.deinit();
-            for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
-                const store = self.stores[member.slot - 1].?;
-                var update = try dest.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");
-                defer update.deinit();
-                try update.bindText(1, path);
-                try update.bindText(2, store.kind.role());
-                try update.bindText(3, store.name());
-                try update.expectDone();
-                if (self.cwal_conn != null) {
-                    var store_copy = try sqlite.Database.open(path);
-                    defer store_copy.deinit();
-                    try commit_protocol.removeLeftovers(&store_copy, &.{"main"});
-                }
-            }
-        }
+    /// Finish the copy in `files`: bind the copied main to the copied store
+    /// files, make a CWAL set's copy a plain set by clearing the protocol
+    /// from each member, put every member in WAL mode, verify the copy, and
+    /// give its files their final names. Until it is verified, main lists
+    /// the stores' unfinished files.
+    fn finishCopy(self: *Database, files: *CopyFiles, verify: bool, progress: ?ProgressCallback) Error!void {
+        try self.setCopyPaths(files, .unfinished);
         if (self.cwal_conn != null) {
-            var dest = try sqlite.Database.open(destination_path);
+            for (files.stores[0..files.count]) |*file| {
+                var store_copy = try sqlite.Database.open(file.unfinished);
+                defer store_copy.deinit();
+                try commit_protocol.removeLeftovers(&store_copy, &.{"main"});
+            }
+            var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
             try clearCommitProtocol(&dest);
         }
@@ -4329,15 +4327,43 @@ pub const Database = struct {
         // (#292, #293); `VACUUM INTO` writes its file in the rollback
         // journal.
         if (!@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.copy_skips_wal)) {
-            var dest = try sqlite.Database.open(destination_path);
+            var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
             try wal_mode.enable(&dest, "main");
-            for (copies.paths[0..copies.count]) |path| {
-                var store_copy = try sqlite.Database.open(path);
+            for (files.stores[0..files.count]) |*file| {
+                var store_copy = try sqlite.Database.open(file.unfinished);
                 defer store_copy.deinit();
                 try wal_mode.enable(&store_copy, "main");
             }
         }
+        if (verify) {
+            var copy = try openPath(files.main.unfinished, .{ .read_only = true }, true, self.extension_registry, .enforce);
+            defer copy.deinit();
+            try verifyCurrentDatabase(&copy, progress);
+        }
+        cwal_set.hit("copy-verified");
+        try self.setCopyPaths(files, .final);
+        cwal_set.hit("copy-finished");
+        try files.publish();
+    }
+
+    /// Record in the copied main where the copied stores are, or will be.
+    fn setCopyPaths(self: *Database, files: *const CopyFiles, comptime which: enum { unfinished, final }) Error!void {
+        if (files.count == 0) return;
+        var dest = try sqlite.Database.open(files.main.unfinished);
+        defer dest.deinit();
+        try dest.begin();
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)[1..], files.stores[0..files.count]) |member, *file| {
+            const store = self.stores[member.slot - 1].?;
+            var update = try dest.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");
+            defer update.deinit();
+            try update.bindText(1, @field(file, @tagName(which)));
+            try update.bindText(2, store.kind.role());
+            try update.bindText(3, store.name());
+            try update.expectDone();
+        }
+        try dest.commit();
     }
 
     /// Start a store-management call: no CWAL set (it changes members only
@@ -4965,57 +4991,7 @@ fn vacuumMainCopy(path: [:0]const u8, registry: ExtensionRegistry) Error!void {
     };
 }
 
-/// The store files of a copy of a set that does not hold its stores inline
-/// (`Database.copiesInline`): one new file beside the copied main per bound
-/// store, `<stem>.<kind>s.<name>.zova`, in `setMembers` order.
-const StoreCopies = struct {
-    paths: [max_bound_store_slot][:0]u8 = undefined,
-    count: usize = 0,
-
-    /// Reserve every store file of a copy of `db` at `destination_path`, or
-    /// none when the copy holds its stores inline: every store is named
-    /// `default` and `store_files` is not set. Fails with
-    /// `DestinationExists` when one exists, after removing those reserved,
-    /// and with `Misuse` before any copy when an inline copy would drop a
-    /// store's table (`refuseForeignStoreObjects`; the copy checks again).
-    fn reserve(db: *Database, destination_path: [:0]const u8, store_files: bool) Error!StoreCopies {
-        var copies: StoreCopies = .{};
-        if (!store_files and db.copiesInline()) {
-            try db.refuseForeignStoreObjects();
-            return copies;
-        }
-        errdefer copies.remove();
-        const stem = destination_path[0 .. destination_path.len - ".zova".len];
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        for (db.setMembers(&buffer)[1..]) |member| {
-            const store = db.stores[member.slot - 1].?;
-            const kind_name = switch (store.kind) {
-                .object => "objects",
-                .vector => "vectors",
-                .graph => "graphs",
-            };
-            const path = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}.{s}.{s}.zova", .{ stem, kind_name, store.name() }, 0) catch return error.OutOfMemory;
-            reserveDestinationZovaFile(path) catch |err| {
-                std.heap.c_allocator.free(path);
-                return err;
-            };
-            copies.paths[copies.count] = path;
-            copies.count += 1;
-        }
-        return copies;
-    }
-
-    /// Delete the reserved files, then free their paths.
-    fn remove(self: *StoreCopies) void {
-        for (self.paths[0..self.count]) |path| deleteDestinationFile(path);
-        self.deinit();
-    }
-
-    fn deinit(self: *StoreCopies) void {
-        for (self.paths[0..self.count]) |path| std.heap.c_allocator.free(path);
-        self.count = 0;
-    }
-};
+const CopyFiles = @import("database/copy_files.zig").CopyFiles;
 
 /// A `Database` view of one bound store (`Database.storeView`). It holds the
 /// database and the store's slot; `objects`, `vectors` and `graphs` return

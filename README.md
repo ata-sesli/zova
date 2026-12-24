@@ -591,7 +591,15 @@ the produced file is self-contained. A set with any other named store is
 copied as a set: each store goes into its own new file beside the
 destination, `<stem>.<kind>s.<name>.zova` (for example
 `app.backup.vectors.images.zova`), bound to the copied main. None of those
-files may already exist.
+files may already exist. A copy also fails, before it writes anything, when a
+deleted database left a non-empty `-wal` or `-journal` file at one of those
+names. The message names the file; Zova never deletes it.
+
+A copy gets its name when it is complete: until then each file is called
+`<its name>.<random>.unfinished`, and the main file is renamed last. After a
+crash, delete the `.unfinished` files and, if the main file is missing, the
+store files of that copy, then run the copy again. Never rename an
+`.unfinished` file yourself: it can still refer to the original's stores.
 
 Synchronous object writes, deletes, chunk writes, and assembly are
 operation-atomic and join a caller-owned transaction through an internal

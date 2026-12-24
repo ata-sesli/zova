@@ -34,6 +34,14 @@ pub fn isZovaPath(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".zova");
 }
 
+/// Ends the name of a copy's file until the copy is complete
+/// (copy_files.zig).
+pub const unfinished_suffix = ".unfinished";
+
+pub fn isUnfinishedCopyPath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, unfinished_suffix);
+}
+
 pub fn isMemoryPath(path: []const u8) bool {
     return std.mem.eql(u8, path, ":memory:");
 }
