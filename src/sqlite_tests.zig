@@ -762,3 +762,42 @@ test "beginImmediate maps busy when another connection holds write lock" {
 
     try std.testing.expectError(error.Busy, second.beginImmediate());
 }
+
+test "a query is recognised after everything SQLite accepts before its first word" {
+    var db = try Database.open(":memory:");
+    defer db.deinit();
+    try db.exec("create table t(v)");
+    const starts = [_][]const u8{
+        "",                      " \t\r\n\x0c", "-- a ; comment\n", "--\n",                      "/* a ; comment */", "/**/",
+        ";",                     " ; ;; ",      "\xef\xbb\xbf",     "\xef\xbb\xbf \xef\xbb\xbf", "/* c */;-- c\n;",   ";\xef\xbb\xbf/* c */ ;\n",
+        "\xef\xbb\xbf;-- c\n\t",
+    };
+    const Case = struct { []const u8, bool };
+    for ([_]Case{
+        .{ "select v from t", true },
+        .{ "SELECT(1)", true },
+        .{ "select*from t", true },
+        .{ "Values (1)", true },
+        .{ "with a as (select 1) select * from a", true },
+        .{ "with a as (select 1) insert into t select * from a", false },
+        .{ "insert into t values (1)", false },
+        .{ "explain select v from t", false },
+        .{ "explain query plan select v from t", false },
+        .{ "pragma user_version", false },
+        .{ "begin", false },
+        .{ "commit", false },
+        .{ "rollback", false },
+        .{ "savepoint \"select\"", false },
+    }) |case| {
+        for (starts) |start| {
+            var buffer: [128]u8 = undefined;
+            const sql = try std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ start, case[0] }, 0);
+            var stmt = try db.prepare(sql);
+            defer stmt.deinit();
+            std.testing.expectEqual(case[1], sqlite.isQuery(stmt.handle)) catch |err| {
+                std.debug.print("{s}\n", .{sql});
+                return err;
+            };
+        }
+    }
+}

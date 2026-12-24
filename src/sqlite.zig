@@ -438,16 +438,20 @@ fn failed(handle: *c.sqlite3, rc: c_int) Error {
     return recordFailure(handle, mapResultCode(rc));
 }
 
-/// A read-only statement that reads rows: SELECT, WITH or VALUES. Not a
-/// transaction statement or a PRAGMA.
-fn isQuery(statement: *c.sqlite3_stmt) bool {
-    if (c.sqlite3_stmt_readonly(statement) == 0) return false;
-    const sql = sqlAfterTrivia(std.mem.span(c.sqlite3_sql(statement) orelse return false));
-    const word_end = for (sql, 0..) |byte, i| {
-        if (!std.ascii.isAlphabetic(byte)) break i;
-    } else sql.len;
-    const word = sql[0..word_end];
-    return std.ascii.eqlIgnoreCase(word, "select") or std.ascii.eqlIgnoreCase(word, "with") or std.ascii.eqlIgnoreCase(word, "values");
+/// A read-only statement that reads rows: SELECT, WITH or VALUES. Every
+/// read-only statement with result columns counts, except an EXPLAIN and a
+/// PRAGMA, so that one spelled in an unexpected way is still a query.
+pub fn isQuery(statement: *c.sqlite3_stmt) bool {
+    if (c.sqlite3_stmt_readonly(statement) == 0 or c.sqlite3_column_count(statement) == 0) return false;
+    if (c.sqlite3_stmt_isexplain(statement) != 0) return false;
+    var words = SqlWords.of(statement);
+    return !words.skip("pragma");
+}
+
+/// A ROLLBACK of the whole transaction, not to a savepoint.
+pub fn isRollback(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("rollback") and SavepointStatement.of(statement) == null;
 }
 
 /// Whether the transaction open on `handle` is only the read its commit
