@@ -147,6 +147,24 @@ rule zig/sql-word-without-sqlwords for zig {
   }
 }
 
+# #677: a bind had committed, and then an error from reading the store list
+# again was returned as if the bind had failed.
+rule zig/error-after-membership-commit for zig {
+  summary "A membership change that committed can still return an error"
+  find code(callee, args...) `try callee(args)`
+  where text(callee) matches "\\b(cwal_set\\.refresh|refreshStores)$"
+  where group has any {
+    code(rest...) `cwal_set.checkpointMainFull(rest)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The change is committed here; report success, the handle reads the list before its next use"
+    evidence "list reads that can fail the call"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -210,6 +228,14 @@ test zig/sql-word-without-sqlwords "reports a first word read by hand" {
   expect findings 1
 }
 test zig/sql-word-without-sqlwords "accepts SqlWords" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/error-after-membership-commit "reports an error after the commit" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/error-after-membership-commit "accepts a list read whose error is not the change's" {
   input "fixtures/good.zig"
   expect findings 0
 }

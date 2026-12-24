@@ -53,3 +53,9 @@ fn isPragma(statement: *c.sqlite3_stmt) bool {
     var words = SqlWords.of(statement);
     return words.skip("pragma");
 }
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    self.refreshStores() catch {};
+}

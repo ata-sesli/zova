@@ -4722,8 +4722,9 @@ pub const Database = struct {
         // Step 9.
         _ = cwal_set.checkpointMainFull(conn);
         cwal_set.hit("bind-checkpointed");
-        try cwal_set.refresh(conn);
-        try self.syncStores();
+        // The store is bound: a failure to read the new list is not the
+        // bind's (#677). The handle reads it before its next use of a store.
+        self.refreshStores() catch {};
         return .{
             .store_path = path,
             .store_id = store_id,

@@ -36,3 +36,10 @@ fn isPragma(statement: *c.sqlite3_stmt) bool {
     const text = sqlAfterTrivia(std.mem.span(c.sqlite3_sql(statement) orelse return false));
     return std.ascii.startsWithIgnoreCase(text, "pragma");
 }
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    try cwal_set.refresh(conn);
+    try self.syncStores();
+}
