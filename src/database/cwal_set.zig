@@ -1225,9 +1225,8 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     // A statement in autocommit mode: no savepoint of an earlier
     // transaction is open any more.
     coordination.savepoints = .{};
-    const kind = statementKind(statement);
     if (coordination.conflicted) {
-        if (kind != .rollback) return error.Conflict;
+        if (!sqlite.isRollback(statement)) return error.Conflict;
         coordination.conflicted = false;
         coordination.preparable = false;
         return true;
@@ -1235,7 +1234,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     coordination.preparable = false;
     if (conn.role != .writer) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
-    switch (kind) {
+    switch (statementKind(statement)) {
         .begin, .savepoint => {
             conn.statement_read = null;
             conn.beginOccAs(sql) catch |err| return stepError(conn, err);
@@ -1244,7 +1243,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
             conn.statement_read = null;
             conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
         },
-        .rollback, .other => {
+        .other => {
             conn.beginWriteStatement() catch |err| return stepError(conn, err);
             return false;
         },
@@ -1253,7 +1252,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     return true;
 }
 
-const StatementKind = enum { begin, begin_immediate, savepoint, rollback, other };
+const StatementKind = enum { begin, begin_immediate, savepoint, other };
 
 /// What a statement in autocommit mode does to the transaction, from its
 /// leading keywords.
@@ -1262,12 +1261,6 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
     var words = std.mem.tokenizeAny(u8, text, " \t\n\r\x0b\x0c;");
     const first = words.next() orelse return .other;
     if (std.ascii.eqlIgnoreCase(first, "savepoint")) return .savepoint;
-    if (std.ascii.eqlIgnoreCase(first, "rollback")) {
-        while (words.next()) |word| {
-            if (std.ascii.eqlIgnoreCase(word, "to")) return .other;
-        }
-        return .rollback;
-    }
     if (!std.ascii.eqlIgnoreCase(first, "begin")) return .other;
     const second = words.next() orelse return .begin;
     if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
