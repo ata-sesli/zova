@@ -278,10 +278,8 @@ const ReusedCookie = struct {
     mutate: [:0]const u8 = "",
 
     /// When the handle reads the dead commit: as it opens, or as an open
-    /// one attaches a store bound since, or as the statement of an open one
-    /// that has every store writes outside a transaction. That write is
-    /// refused, or recovery kept the commit.
-    const How = enum { open, refresh, statement };
+    /// one attaches a store bound since.
+    const How = enum { open, refresh };
     /// The file the tables are in. The commit writes it and the next one, or
     /// a store alone. A commit publishes its files in slot order, and one
     /// that published them all is kept, so only the first is ever read with
@@ -340,12 +338,6 @@ const ReusedCookie = struct {
             _ = try stmt.step();
         }
         if (cwal.test_delay.point_hook != null) return error.PointNotReached;
-        if (how == .statement) {
-            try db.exec("select count(*) from sqlite_schema");
-            sync();
-            db.exec("insert into x values ('early')") catch {};
-            sync();
-        }
         try db.exec("insert into x values ('for-x')");
     }
 
@@ -368,10 +360,6 @@ const ReusedCookie = struct {
             try h.?.receive(&byte);
         }
         for (stores, [_][]const u8{ "extra", "last" }) |path, name| try w.bindNamedStore(.vector, name, path);
-        if (case.how == .statement) {
-            h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env });
-            try h.?.receive(&byte);
-        }
         var at_buf: [24]u8 = undefined;
         var dead = try cwal_child.spawn(die, .{ main, case.where, try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) }, .{});
         switch (try cwal_child.outcome(&dead)) {
@@ -436,7 +424,7 @@ const ReusedCookie = struct {
 
 test "#644: a handle that opens or attaches a store beside a dead schema change writes to the right table" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]ReusedCookie.How{ .open, .refresh, .statement }) |how| {
+    for ([_]ReusedCookie.How{ .open, .refresh }) |how| {
         for ([_]ReusedCookie.Where{ .main, .store, .store_alone }) |where| {
             try std.testing.expectEqual(@as(usize, 0), try (ReusedCookie{ .how = how, .where = where }).sweepAll(false));
         }

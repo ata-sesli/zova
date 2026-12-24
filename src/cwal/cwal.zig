@@ -8773,16 +8773,10 @@ pub const Conn = struct {
                 },
                 else => return err,
             };
-            if (kind == .list or !conn.schemasStale()) return;
-            if (kind != .declared) {
-                errdefer conn.abandonBegin();
-                return conn.reloadSchemas();
-            }
-            // It has only the members it declared, and no cut. Its own
-            // begin came first, so that a recovery it needs has run, or was
-            // refused with that error.
-            conn.abandonBegin();
-            try conn.settleSchemas();
+            // A declared begin has done it (`declaredOnce`).
+            if (kind == .list or kind == .declared or !conn.schemasStale()) return;
+            errdefer conn.abandonBegin();
+            return conn.reloadSchemas();
         }
     }
 
@@ -8887,7 +8881,7 @@ pub const Conn = struct {
     }
 
     /// Outside any transaction, for a begin that has no cut of every member:
-    /// a read that reloads the schemas (`beginLoop`) and ends.
+    /// a read that reloads the schemas and ends.
     fn settleSchemas(conn: *Conn) Error!void {
         try conn.beginRead(0);
         errdefer conn.rollbackOpen();
@@ -8982,6 +8976,16 @@ pub const Conn = struct {
         conn.resetTxn();
         errdefer conn.abandonBegin();
         try conn.reserve(rmask, wmask);
+        if (conn.schemasStale()) {
+            // It has only the members it declared, and no cut. Its own
+            // reservations came first, so that a recovery it needs has run,
+            // or was refused with that error; no transaction is open, so no
+            // rollback hook runs.
+            conn.releaseAll();
+            try conn.settleSchemas();
+            conn.resetTxn();
+            try conn.reserve(rmask, wmask);
+        }
         // Under the reservations: a membership change that removes one of
         // these members waits for them (#295), so the footprint, computed
         // at this handle's generation, stays valid to the commit.
