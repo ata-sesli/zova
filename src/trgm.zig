@@ -1192,10 +1192,10 @@ fn searchColumn(cursor: ?*c.sqlite3_vtab_cursor, ctx: ?*c.sqlite3_context, colum
     const row = search_cursor.rows.?[search_cursor.index];
     switch (@as(SearchColumn, @fromBackingInt(@intCast(column_index)))) {
         .rank => c.sqlite3_result_int64(context, @intCast(search_cursor.index + 1)),
-        .document_id => resultText(context, row.document_id),
-        .target_type => resultText(context, row.target_type),
-        .target_namespace => if (row.target_namespace) |value| resultText(context, value) else c.sqlite3_result_null(context),
-        .target_ref => if (row.target_ref) |value| resultText(context, value) else c.sqlite3_result_null(context),
+        .document_id => sqlite.resultText(context, row.document_id),
+        .target_type => sqlite.resultText(context, row.target_type),
+        .target_namespace => if (row.target_namespace) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
+        .target_ref => if (row.target_ref) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
         .score => c.sqlite3_result_double(context, row.score),
         else => c.sqlite3_result_null(context),
     }
@@ -1552,10 +1552,6 @@ fn parseThreshold(value: *c.sqlite3_value) Error!f64 {
     if (std.math.isNan(threshold) or std.math.isInf(threshold)) return error.TrgmInvalid;
     if (threshold < 0.0 or threshold > 1.0) return error.TrgmInvalid;
     return threshold;
-}
-
-fn resultText(ctx: *c.sqlite3_context, value: []const u8) void {
-    c.sqlite3_result_text(ctx, value.ptr, @intCast(value.len), null);
 }
 
 fn resultError(ctx: *c.sqlite3_context, message: []const u8) void {

@@ -34,3 +34,8 @@ fn copyMembers(self: *Database) Error!void {
     try self.syncStores();
     for (self.setMembers(&self.buffer)) |member| try self.copyMember(member);
 }
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    sqlite.resultText(ctx, row.id);
+    c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
+}

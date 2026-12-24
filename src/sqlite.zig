@@ -212,7 +212,10 @@ pub fn version() []const u8 {
     return std.mem.span(c.sqlite3_libversion());
 }
 
-/// Return UTF-8 text from a SQLite scalar function callback.
+/// Return UTF-8 text from a SQLite scalar function or virtual table callback.
+///
+/// SQLite can keep a virtual table's text past the cursor's next search, inside
+/// an aggregate, so a pointer into the cursor's rows is not enough (#674).
 ///
 /// Zig cannot safely use SQLite's `SQLITE_TRANSIENT` function-pointer macro
 /// directly, so this makes a SQLite-owned copy and asks SQLite to free it.

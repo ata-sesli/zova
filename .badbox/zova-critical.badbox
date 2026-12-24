@@ -93,6 +93,21 @@ rule zig/stale-store-list for zig {
   }
 }
 
+# #674: the search tables gave SQLite a pointer to their own text. An aggregate
+# kept it, the cursor's next search freed it, and `max` returned freed memory.
+rule zig/borrowed-sql-result for zig {
+  summary "SQLite gets text or a blob without a copy"
+  find code(callee, ctx, bytes, len) `callee(ctx, bytes, len, null)`
+  where text(callee) matches "\\bsqlite3_result_(text|blob|blob64)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "SQLite can keep the pointer past the cursor's next search; return a copy with `sqlite.resultText` or `sqlite.resultBlob`"
+    evidence "results without a copy"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -129,6 +144,17 @@ test zig/stale-store-list "reports members listed without an update" {
   expect findings 1
 }
 test zig/stale-store-list "accepts members listed after an update" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/borrowed-sql-result "reports text and blobs without a copy" {
+  input "fixtures/bad.zig"
+  expect {
+    findings 1
+    count 2
+  }
+}
+test zig/borrowed-sql-result "accepts copies" {
   input "fixtures/good.zig"
   expect findings 0
 }

@@ -4,6 +4,7 @@ const test_support = @import("zova_test_support.zig");
 const trgm = @import("trgm.zig");
 const zova = @import("zova.zig");
 
+const expectAggregatesKeepText = test_support.expectAggregatesKeepText;
 const testingDbPath = test_support.testingDbPath;
 
 test "bundled trgm installs checks searches drops and reinstalls" {
@@ -947,4 +948,23 @@ test "#673: a trigram put, delete or index drop happens completely or not at all
         wrong += bad;
     };
     try std.testing.expectEqual(0, wrong);
+}
+
+test "an aggregate over several trgm searches keeps the right text (#674)" {
+    var db = try zova.Database.create(":memory:");
+    defer db.deinit();
+    try db.installExtension("trgm");
+    try db.exec(
+        \\select zova_trgm_create_index('x');
+        \\select zova_trgm_put('x', 'document-number-1-of-three', 'record', 'namespace-number-1', 'reference-number-1', 'attachment upload failed');
+        \\select zova_trgm_put('x', 'document-number-2-of-three', 'record', 'namespace-number-2', 'reference-number-2', 'database opened well');
+        \\select zova_trgm_put('x', 'document-number-3-of-three', 'record', 'namespace-number-3', 'reference-number-3', 'receipt processor');
+        \\create table searches(id integer primary key, text);
+        \\insert into searches(text) values ('receipt processor'), ('database opened well'), ('attachment upload failed'), ('nothing like it zzz');
+    );
+    const from = "searches q, zova_trgm_search s where s.index_name = 'x' and s.query = q.text";
+    try expectAggregatesKeepText(&db, "s.document_id", from, "document-number-3-of-three");
+    try expectAggregatesKeepText(&db, "s.target_type", from, "record");
+    try expectAggregatesKeepText(&db, "s.target_namespace", from, "namespace-number-3");
+    try expectAggregatesKeepText(&db, "s.target_ref", from, "reference-number-3");
 }

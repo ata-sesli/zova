@@ -20,3 +20,8 @@ fn hasChanged(self: *Database) Error!bool {
     var buffer: [max_set_members]Member = undefined;
     return self.changed(self.setMembers(&buffer));
 }
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    c.sqlite3_result_text(ctx, row.id.ptr, @intCast(row.id.len), null);
+    c.sqlite3_result_blob64(ctx, row.key.ptr, row.key.len, null);
+}
