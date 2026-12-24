@@ -17,13 +17,14 @@ from runs import Runs, need_binary, say
 
 # Group: its steps, each the sections of one torture.py run and their file
 # counts. `recovery` runs only inside `crash`, `recchain` inside `allevents`.
+# Not here: `guardcrash`, whose T8 guard the multi-writer engine removed.
 GROUPS = {
     "core": [(["crash", "recovery"], []), (["powerloss"], [])],
     "readers": [(["readers"], []), (["survivors"], []), (["closeckpt"], [1]), (["nreaders"], [2, 3, 8, 31]),
                 (["scale"], [3, 8, 31]), (["longsnap"], [1, 3, 31]), (["readerkill"], [1, 2, 3, 8, 31]),
                 (["ioerrreaders"], [1, 3, 8])],
     "writers": [(["writers"], [1, 2, 3, 8, 31]), (["nrestart"], [2, 3, 8, 31]), (["permissions"], [3]),
-                (["guardcrash"], [2, 3, 8]), (["enforce"], []), (["ownership"], [])],
+                (["enforce"], []), (["ownership"], [])],
     "failures": [(["ioerr"], [1, 2, 3, 8]), (["solosync"], []), (["ndangle"], [2, 3, 8])],
     "nfiles-small": [(["nfiles"], [2, 3, 8])],
     "nfiles-31": [(["nfiles"], [31])],
@@ -35,8 +36,6 @@ GROUPS = {
     "allevents-31": [(["allevents"], [31])],
     "membership": [(["bind"], []), (["unbind"], []), (["split"], []), (["dirsync"], []), (["churn"], [])],
 }
-# guardcrash takes a guard only with these (see torture.py).
-ENV = {"guardcrash": {"CWAL_GUARD": "on", "CWAL_RESET": "pending", "CWAL_RESET_REFUSE": "1", "CWAL_TORTURE_AUTOCKPT": "8"}}
 
 # A mutation and the torture.py sections and options that catch it, in at most
 # 3 tries: some need a race (no-open-gate was missed in 1 of 5 runs).
@@ -80,7 +79,7 @@ def main():
     say(f"GROUP {group} BIN {binary} jobs={jobs} timeout={timeout}s")
     for sections, files in GROUPS.get(group, []):
         r.opts = ["--jobs", jobs] + (["--files", *map(str, files)] if files else [])
-        r.step(f"{sections[0]}.log", sections, env=ENV.get(sections[0]), files=files)
+        r.step(f"{sections[0]}.log", sections, files=files)
     if group == "mutations":
         for mutation, sections, opts in MUTATIONS:
             r.opts = ["--jobs", jobs, *opts]

@@ -37,7 +37,6 @@ RESULTS = {
     "solosync": r"\d+ files a@.*: runs=(\d+)",
     "ioerrreaders": r"\d+ files .* at=\d+: writer_exit=",
     "permissions": r"\d+ files .* read-only: writer_exit=",
-    "guardcrash": r"\d+ files cwal guard \w+: events=\d+ runs=(\d+)",
     "allevents": r"\d+ files cwal (?:crash|powerloss): events=\d+ runs=(\d+)",
     "recchain": r"\d+ files \w+ recovery chains .*: runs=(\d+)",
     "readerkill": r"\d+ files seed=",
