@@ -3,6 +3,8 @@
 const Database = @import("zova.zig").Database;
 const Error = @import("zova.zig").Error;
 const createGraphStore = @import("zova.zig").createGraphStore;
+const cwal_set = @import("database/cwal_set.zig");
+const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -193,4 +195,64 @@ test "scoped savepoint helper releases rolls back nests and reports cleanup fail
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from notes where body = 'kept scoped'"));
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from notes where body = 'manual release kept'"));
     try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from notes where body like '%rolled back%'"));
+}
+
+test "a savepoint helper whose release fails leaves no transaction of its own open (#664)" {
+    const Ctx = struct {
+        db: *Database,
+        fail: bool = false,
+        running: ?sqlite.Statement = null,
+
+        fn breakForeignKey(self: *@This()) Error!void {
+            try self.db.exec("insert into child(parent) values (99)");
+        }
+
+        fn leaveWriteRunning(self: *@This()) Error!void {
+            self.running = try self.db.prepare("insert into parent(id) values (7), (8) returning id");
+            _ = try self.running.?.step();
+            if (self.fail) return error.InvalidArgument;
+        }
+    };
+    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
+        if (protocol == .cwal and !cwal_set.available) continue;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "savepoint-release.zova");
+        var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
+        defer db.deinit();
+        try db.exec("pragma foreign_keys = on");
+        try db.exec("create table parent(id integer primary key)");
+        try db.exec("create table child(parent integer references parent(id) deferrable initially deferred)");
+
+        // The release is the commit, and the foreign key fails it.
+        var ctx: Ctx = .{ .db = &db };
+        try std.testing.expectError(error.Constraint, db.withSavepoint("sp", &ctx, Ctx.breakForeignKey));
+        try db.exec("insert into parent(id) values (1)");
+
+        // SQLite releases no savepoint while a write still runs.
+        for ([_]bool{ false, true }) |fail| {
+            ctx = .{ .db = &db, .fail = fail };
+            try std.testing.expectError(error.Busy, db.withSavepoint("sp", &ctx, Ctx.leaveWriteRunning));
+            ctx.running.?.deinit();
+            try db.begin();
+            try db.rollback();
+        }
+
+        // Another handle sees the later write and nothing of the failed calls.
+        try db.exec("insert into parent(id) values (2)");
+        var other = try Database.open(path);
+        defer other.deinit();
+        try std.testing.expectEqual(@as(i64, 2), try testingCount(&other, "select count(*) from parent"));
+        try std.testing.expectEqual(@as(i64, 0), try testingCount(&other, "select count(*) from child"));
+
+        // A transaction the caller opened stays open, with its earlier write.
+        try db.begin();
+        try db.exec("insert into parent(id) values (3)");
+        ctx = .{ .db = &db };
+        try std.testing.expectError(error.Busy, db.withSavepoint("sp", &ctx, Ctx.leaveWriteRunning));
+        ctx.running.?.deinit();
+        try db.commit();
+        try std.testing.expectEqual(@as(i64, 3), try testingCount(&other, "select count(*) from parent"));
+    }
 }

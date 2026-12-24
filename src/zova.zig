@@ -2887,20 +2887,31 @@ pub const Database = struct {
     ///
     /// The savepoint is released when the callback succeeds. If the callback
     /// returns an error, Zova rolls back to the savepoint, releases it, and then
-    /// returns the callback error unless cleanup itself fails.
+    /// returns the callback error unless cleanup itself fails. A release that
+    /// fails, such as a commit that breaks a deferred foreign key, is undone in
+    /// the same way, and its error is returned. No transaction this call
+    /// started stays open; one the caller opened does.
     pub fn withSavepoint(
         self: *Database,
         name: []const u8,
         context: anytype,
         comptime callback: fn (@TypeOf(context)) Error!void,
     ) Error!void {
+        const owned = !inCallerTransaction(&self.sqlite_db);
         try self.savepoint(name);
+        // A write the callback left running blocks every release, so only a
+        // rollback ends the transaction then.
+        defer if (owned and inCallerTransaction(&self.sqlite_db)) self.rollback() catch {};
         callback(context) catch |callback_err| {
             self.rollbackToSavepoint(name) catch |cleanup_err| return cleanup_err;
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;
             return callback_err;
         };
-        try self.releaseSavepoint(name);
+        self.releaseSavepoint(name) catch |release_err| {
+            self.rollbackToSavepoint(name) catch return release_err;
+            self.releaseSavepoint(name) catch {};
+            return release_err;
+        };
     }
 
     /// Reclaim SQLite free pages with an explicit in-place `VACUUM`.
