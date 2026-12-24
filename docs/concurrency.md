@@ -623,7 +623,8 @@ On a CWAL set, also:
   `Conflict` if another handle has committed to a member it needs since the
   statement started. A SQL write that succeeds becomes a part of the statement,
   which then fails with `Conflict` at its end if another handle changed any
-  member. Zova calls that write, and savepoints, fail with `Busy` there.
+  member. Zova calls that write, and savepoints, fail with `Busy` there. To
+  avoid all of this, read the rows to the end before you write.
 - **A rollback while a write has rows left** undoes that write, but the statement
   stays open: also after a `Conflict` ended the transaction, and whether the
   write started before or after `BEGIN`. The handle keeps its reservations, a
