@@ -9152,8 +9152,10 @@ pub const Conn = struct {
     /// write to s (`statementOccWrite`), and the commit validates the
     /// members the statement read, those it took a read lock on, against
     /// the recorded versions. A fenced member is recovered first. Ends with
-    /// the statement (`endStatement`).
-    pub fn beginWriteStatement(conn: *Conn) Error!void {
+    /// the statement (`endStatement`). One that `writes` nothing, such as a
+    /// `ROLLBACK` with nothing to roll back, may run over an older view: what
+    /// a function in it writes is validated against that view.
+    pub fn beginWriteStatement(conn: *Conn, writes: bool) Error!void {
         if (conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         conn.autoCheckpoint();
@@ -9177,7 +9179,7 @@ pub const Conn = struct {
             restarts += 1;
             try conn.recoverFence(@ctz(fenced));
         }
-        if (conn.keepViews(conn.present)) return error.Conflict;
+        if (conn.keepViews(conn.present) and writes) return error.Conflict;
         conn.txn = .occ;
         conn.stmt_occ = true;
         // SQLite locks no read mark again for a member it holds, so the
