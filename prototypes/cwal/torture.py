@@ -3495,9 +3495,16 @@ def main():
         for n in sorted({x for x in a.files if x in (1, 2, 3, 8, 31, 32)} | {8}):
             for procs, threads in ((1, 8), (4, 1), (4, 4)):
                 for seed, kill in ((1, False), (2, True), (3, True)):
-                    st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
-                    print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} in_a_row={wst['in_a_row']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
-                    failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or bool(err) or wst["opens"] < 2
+                    # Readers that read nothing checked nothing: the case runs
+                    # once more, and must read something then.
+                    for again in (False, True):
+                        st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
+                        print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} in_a_row={wst['in_a_row']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
+                        failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or bool(err) or wst["opens"] < 2
+                        if st["reads"]:
+                            break
+                        print(f"  {n} files {procs}x{threads} seed={seed}: the readers read nothing " + ("again: FAIL" if again else "- runs once more on a fresh set"), flush=True)
+                        failed |= again
 
     if want("longsnap"):
         print("== long-lived snapshot (1.5 s) under a saturating writer", flush=True)
