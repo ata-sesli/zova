@@ -572,6 +572,15 @@ pub fn transactionActive(db: *sqlite.Database) error{ObjectTransactionActive} {
     return error.ObjectTransactionActive;
 }
 
+/// Refuse a copy (`Busy`) while a statement outside a transaction still
+/// writes, such as `insert ... returning` with rows left (#662): the copy's
+/// read would join its transaction, and end it with a rollback.
+pub fn refuseOpenWrite(db: *sqlite.Database) error{Busy}!void {
+    if (inCallerTransaction(db) or sqlite.c.sqlite3_txn_state(db.handle, null) != sqlite.c.SQLITE_TXN_WRITE) return;
+    filesystem.setDetail(error.Busy, "this call cannot run while a write is still returning rows on this handle; reset or finish it first", .{});
+    return error.Busy;
+}
+
 pub fn rejectReservedZovaNames(db: *sqlite.Database) Error!void {
     var objects = try db.prepare("select name from sqlite_master where name is not null");
     defer objects.deinit();

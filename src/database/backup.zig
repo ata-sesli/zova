@@ -488,6 +488,7 @@ pub fn backupSchemaReporting(
     member: ProgressMember,
     slot: u8,
 ) Error!void {
+    try @import("bound_stores.zig").refuseOpenWrite(source);
     const hold_snapshot = sqlite.c.sqlite3_get_autocommit(source.handle) != 0;
     if (hold_snapshot) {
         // Through the connection's commit protocol, if it has one: a CWAL

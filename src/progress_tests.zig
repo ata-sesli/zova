@@ -508,3 +508,38 @@ test "backup and compact of a named set report each store with its slot" {
         try std.testing.expectEqual(zova.ProgressPhase.verify, groups[4].phase);
     }
 }
+
+test "backup and compact are refused beside a write with rows left, and the write is saved (#662)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| for ([_]bool{ false, true }) |compact| {
+        var name: [40]u8 = undefined;
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const path = try test_support.testingDbPath(&buffers[0], tmp.sub_path[0..], try std.fmt.bufPrint(&name, "{t}-{}.zova", .{ protocol, compact }));
+        const copy_path = try test_support.testingDbPath(&buffers[1], tmp.sub_path[0..], try std.fmt.bufPrint(&name, "{t}-{}-copy.zova", .{ protocol, compact }));
+        {
+            var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
+            defer db.deinit();
+            try db.exec("create table t(x)");
+            var write = try db.prepare("insert into t values (1), (2) returning x");
+            defer write.deinit();
+            _ = try write.step();
+            try std.testing.expectError(error.Busy, if (compact) db.compactTo(copy_path, .{}) else db.backupTo(copy_path, .{}));
+            while (try write.step() == .row) {}
+        }
+        // The next copy has the rows. A query with rows left does not stop a
+        // backup; SQLite's VACUUM refuses to run beside one.
+        var db = try Database.open(path);
+        defer db.deinit();
+        var query = try db.prepare("select x from t");
+        defer query.deinit();
+        if (!compact) try std.testing.expectEqual(.row, try query.step());
+        try if (compact) db.compactTo(copy_path, .{}) else db.backupTo(copy_path, .{});
+        var copy = try Database.open(copy_path);
+        defer copy.deinit();
+        var rows = try copy.prepare("select count(*) from t");
+        defer rows.deinit();
+        _ = try rows.step();
+        try std.testing.expectEqual(2, rows.columnInt64(0));
+    };
+}

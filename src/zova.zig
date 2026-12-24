@@ -4829,6 +4829,7 @@ const StoreCopies = struct {
     /// and with `Misuse` before any copy when an inline copy would drop a
     /// store's table (`refuseForeignStoreObjects`; the copy checks again).
     fn reserve(db: *Database, destination_path: [:0]const u8, store_files: bool) Error!StoreCopies {
+        try refuseOpenWrite(&db.sqlite_db);
         var copies: StoreCopies = .{};
         if (!store_files and db.copiesInline()) {
             try db.refuseForeignStoreObjects();
@@ -6226,6 +6227,7 @@ const copyStoreId = @import("database/bound_stores.zig").copyStoreId;
 const hasActiveTransaction = @import("database/bound_stores.zig").hasActiveTransaction;
 const inCallerTransaction = @import("database/bound_stores.zig").inCallerTransaction;
 const transactionActive = @import("database/bound_stores.zig").transactionActive;
+const refuseOpenWrite = @import("database/bound_stores.zig").refuseOpenWrite;
 
 const rejectReservedZovaNames = @import("database/bound_stores.zig").rejectReservedZovaNames;
 
