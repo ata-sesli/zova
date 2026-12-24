@@ -381,9 +381,6 @@ fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) []const u8 {
     return std.mem.span(text);
 }
 
-/// `cwal.Resolver` for a Zova set: main's binding rows and a bind's pending
-/// key, read raw on the handle's own connection in autocommit, so the
-/// committed frames in main's WAL count too (#295 section 4.2).
 /// `cwal.Options.store_id` (#407): the store id in the `_zova_meta` of
 /// the store attached at slot `s`, read in the open transaction. False
 /// when the table, the row or a valid 64-hex value is missing: such a
@@ -402,6 +399,11 @@ fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) bool {
     return true;
 }
 
+/// `cwal.Resolver` for a Zova set: main's binding rows and a bind's pending
+/// key, read on the handle's own connection, so the committed frames in
+/// main's WAL count too (#295 section 4.2): in a snapshot of main at a cut
+/// (`Conn.listMembers`, #644), or, before recovery, on the connection that
+/// owns main (`Conn.addWalListed`).
 fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     const was_internal = conn.internal;
     conn.internal = true;
@@ -881,16 +883,27 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
 
 /// After the open, with SQL seeing main's WAL as well (#295 section 4.8):
 /// reconcile under the gate. A bind holding it reconciles itself, so then
-/// this handle only refreshes its attachments.
+/// this handle only refreshes its attachments. A reader never changes the
+/// set's members (#644): it follows the list and the page as they are.
 fn reconcileOpen(conn: *Conn) Error!void {
     // A standby's membership is its applier's: only follow it.
     if (conn.replica) return conn.refreshMembers(true) catch |err| mapError(err);
     if (conn.owned_elsewhere != 0) try checkOwnedElsewhere(conn);
+    if (conn.role != .writer and !mutated("reader-reconciles")) return conn.refreshMembers(true) catch |err| mapError(err);
     conn.lockGate() catch |err| {
         if (err != error.Busy) return mapError(err);
         return conn.refreshMembers(true) catch |e| mapError(e);
     };
     defer conn.unlockGate();
+    // A commit on main that is still in progress past the wait: this handle
+    // only follows the list and the page, as when another holds the gate. It
+    // reads both at a cut and changes no slot, so nothing depends on how the
+    // commit ends; if it changes the members, the next begin lists again.
+    // The set waits for a later writer's open for its repairs.
+    conn.settleMain() catch |err| {
+        if (err != error.Busy or mutated("open-waits-or-fails")) return mapError(err);
+        return conn.refreshMembers(true) catch |e| mapError(e);
+    };
     try reconcile(conn);
 }
 
@@ -902,7 +915,7 @@ fn reconcileOpen(conn: *Conn) Error!void {
 fn checkOwnedElsewhere(conn: *Conn) Error!void {
     var listing: cwal.Listing = .{};
     defer listing.deinit();
-    resolveMembers(conn, &listing) catch |err| return mapError(err);
+    _ = conn.listMembers(&listing) catch |err| return mapError(err);
     for (1..cwal.max_members) |slot| {
         if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) == 0) continue;
         if (listing.paths[slot] != null) return error.MemberOwned;
@@ -916,13 +929,19 @@ fn checkOwnedElsewhere(conn: *Conn) Error!void {
 /// with no row is an abandoned bind, which a writer deletes. Then this
 /// handle attaches and detaches to match; a detached store's ownership is
 /// kept until main's database file no longer lists it.
+///
+/// A commit on main whose writer died is finished or rolled back first, so
+/// the list is final (#644): read before that, it would lack a store whose
+/// bind recovery then keeps, or have one it drops. A row whose slot the page
+/// lacks, as an earlier version left it after reading such a list, gets its
+/// slot back. No row is ever deleted here.
 pub fn reconcile(conn: *Conn) Error!void {
     if (!available) unreachable;
+    conn.settleMain() catch |err| return mapError(err);
     conn.refreshMembers(true) catch |err| return mapError(err);
     var listing: cwal.Listing = .{};
     defer listing.deinit();
-    resolveMembers(conn, &listing) catch |err| return mapError(err);
-    const page = conn.pageMembers();
+    const page = conn.listMembers(&listing) catch |err| return mapError(err);
     var change: Conn.MemberChange = .{};
     var abandoned: u32 = 0;
     for (1..cwal.max_members) |slot| {
@@ -930,7 +949,14 @@ pub fn reconcile(conn: *Conn) Error!void {
         const key = listing.pending & bit != 0;
         const row = listing.paths[slot] != null and !key;
         if (key) abandoned |= bit;
-        if (page.present & bit == 0) continue;
+        if (page.present & bit == 0) {
+            // A store whose file is gone is reported by the open.
+            if (row and conn.role == .writer and cwal.os.exists(listing.paths[slot].?) and !mutated("reconcile-no-slot-repair")) {
+                change.grow |= bit;
+                change.activate |= bit;
+            }
+            continue;
+        }
         if (row) {
             if (page.pending & bit != 0) change.activate |= bit;
         } else if (!key) change.remove |= bit;
@@ -946,7 +972,7 @@ pub fn reconcile(conn: *Conn) Error!void {
         try deletePendingKey(&db);
         change.remove |= abandoned & page.present;
     }
-    if (change.remove | change.activate != 0) {
+    if (change.grow | change.remove | change.activate != 0) {
         conn.changeMembers(change);
         conn.refreshMembers(true) catch |err| return mapError(err);
     }
@@ -972,6 +998,10 @@ const Coordination = struct {
     /// The statements `keptStatement` keeps, replaced in turn.
     kept: [kept_count]Kept = @splat(.{}),
     kept_next: usize = 0,
+    /// The statement that runs as its own optimistic transaction, and how
+    /// often it had been prepared again when that began.
+    own: ?*sqlite.c.sqlite3_stmt = null,
+    own_reprepares: c_int = 0,
     /// The caller's transaction ended in `Conflict`: every statement fails
     /// with `Conflict` until the caller's `rollback`.
     conflicted: bool = false,
@@ -1244,7 +1274,14 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
             conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
         },
         .other => {
+            const settles = conn.stats.schema_settles;
             conn.beginWriteStatement() catch |err| return stepError(conn, err);
+            if (conn.stats.schema_settles != settles) prepareAgain(statement) catch |err| {
+                conn.endStatement();
+                return err;
+            };
+            coordination.own = statement;
+            coordination.own_reprepares = reprepares(statement);
             return false;
         },
     }
@@ -1267,8 +1304,34 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
     return .begin;
 }
 
+/// The schemas were reloaded after `statement` was prepared, so SQLite would
+/// prepare it again as it runs. Do that now, on the schemas loaded at a cut:
+/// a later one then means that it loaded a schema itself (`endStatementRead`).
+/// SQLite prepares a statement again, bindings kept, to make it an `EXPLAIN
+/// QUERY PLAN`, and then turns it back without doing so.
+// badbox-ignore zig/raw-sqlite-operation-bypass: the hook gets the raw statement, and the reset's error is an earlier step's
+fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
+    if (sqlite.c.sqlite3_stmt_isexplain(statement) != 0) return;
+    _ = sqlite.c.sqlite3_reset(statement);
+    const rc = sqlite.c.sqlite3_stmt_explain(statement, 2);
+    const back = sqlite.c.sqlite3_stmt_explain(statement, 0);
+    if (rc != sqlite.c.SQLITE_OK or back != sqlite.c.SQLITE_OK) return error.SqliteError;
+}
+
+fn reprepares(statement: *sqlite.c.sqlite3_stmt) c_int {
+    return sqlite.c.sqlite3_stmt_status(statement, sqlite.c.SQLITE_STMTSTATUS_REPREPARE, 0);
+}
+
+// badbox-ignore zig/swallowed-commit-error: a write beside an open query can be lost here (#658); the next change fixes it
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {
     const conn = connFrom(context);
+    const coordination = coordinationFrom(context);
+    if (coordination.own == statement) {
+        coordination.own = null;
+        // It read the members one by one, not at a cut, and loaded their
+        // schemas meanwhile (#644).
+        if (reprepares(statement) != coordination.own_reprepares) conn.schemas_raw = true;
+    }
     conn.endStatement();
     if (conn.statement_read != @as(?*anyopaque, statement)) return;
     conn.statement_read = null;
@@ -1563,6 +1626,12 @@ pub fn attachSerial(conn: *Conn, slot: u8) u32 {
 pub fn memberSchema(conn: *Conn, slot: u8) [:0]const u8 {
     if (!available) unreachable;
     return conn.schemas[slot];
+}
+
+/// The open checked main's rows against the members (`Conn.requireRows`).
+pub fn requireRows(conn: *Conn) void {
+    if (!available) unreachable;
+    conn.requireRows();
 }
 
 /// Outside a transaction: bring this handle's member set up to the set's.

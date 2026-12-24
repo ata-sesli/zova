@@ -1713,6 +1713,7 @@ pub const Database = struct {
         }
         try raw.commit();
         validated = true;
+        cwal_set.requireRows(conn);
         // Main adopts a history the node state minted (#402) and the paths
         // of a promotion's overrides (#406), unless busy.
         try cwal_set.adoptHistory(conn, &raw);

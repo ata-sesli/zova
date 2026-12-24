@@ -206,13 +206,45 @@ Every open holds the gate.
 2. An alone opener rebuilds the page with `present` = rows plus candidates and `generation = 0`. It runs `recover` over the attached members, then marks the set open. A non-alone opener takes `conn.generation` from the page.
 3. **Reconcile** runs after the open. SQL now sees main's WAL as well. A writer opener reconciles under the gate. A reader opener only adjusts its own attachments.
    - For a candidate:
-     - if its row exists, it is a member;
+     - if its row exists, it is a member; a writer opener makes its slot active (4.9);
      - if the key is still present, the bind never activated. A writer opener deletes the key in a main-only commit, removes the slot from `present` with `generation += 1`, detaches it, and retains its ownership until that commit is in main's database file;
      - if neither exists (the undo committed but was not checkpointed), it is treated as a stale slot.
    - A listed member whose row is gone (the removal committed but main's database file is stale) is a stale slot. The writer opener clears it from `present` with `generation += 1`, then detaches and retains it. A reader opener detaches it and releases its shared lock.
 4. Bind step 3 runs the same reconcile, so an abandoned key from a crashed bind cannot block the next bind.
 
 Candidates are attached before `recover` because a crash inside the activation window leaves the activation's frames in S's WAL. Recovery needs S's marker to decide them. Prepare left S's WAL empty and its marker at `(0, 0)`, so any frame recovery finds in S belongs to the activation or a later commit.
+
+### 4.9 Reads outside a cut (#644)
+
+While a handle opens, or attaches a store bound since, SQLite reads the files one by one and outside any cut. Such a read can see a commit whose writer died or failed half-way through its publication, and that is rolled back afterwards. The rules above assumed that what an opener reads in main is final. Two defects followed, both in 2.0.0-alpha.1:
+
+- **A lost write.** An opener that read the rows of a dead bind, split or unbind changed the page's slots to match. After the rollback, the slots and the rows disagreed, and an open handle's writes went to main's tables instead of the store's, or the other way round.
+- **A wrong table.** SQLite cached the dead commit's schema. The next schema change takes the same cookie value again, so SQLite did not notice, and used a table's old root page, which may be another table's.
+
+The rules:
+
+1. **Resolve first.** A writer's open, under the gate, finishes or rolls back an unresolved commit on main before it reads the list (`settleMain`). A dead commit on a store alone does not matter here, since the list is main's; rule 6 and the next begin cover the store. It waits for a live one, up to the busy timeout. If that commit is still in progress then, the open does not fail: it reconciles nothing and only refreshes its own attachments, as it does when another handle holds the gate. That is safe. A bind, split or unbind holds the gate until it ends, and this open has the gate, so a live commit cannot be changing the list. The list and the slots are read together at a cut (rule 2), and no slot is changed, so nothing has to be undone if the writer dies later: the next begin settles its commit and lists again if the members changed. Slots an earlier version left wrong wait for a later writer's open. An open does not wait for a transaction that has no commit in progress. A snapshot alone is not enough: a dead bind that recovery then keeps is still only a pending key in the old list, and the reconcile would remove the store.
+2. **The list is read at a cut.** `listMembers` reads main at a cut, like any read (a handle that cannot write the -shm has no wal-index header to open a snapshot from, #296), and takes the page's slots under the cut's `seq`, so the two belong together. It serves the reconcile and every refresh. (A standby matches its own list with its apply record.)
+3. **A reader never changes the slots.** Its open only refreshes its own attachments.
+4. **A row routes, the slot does not.** A store is active for a handle when the list has its row, even while the page still has the slot pending: a reader may not activate it, and must still read it. With only the pending key it is attached and not routed to, whatever the page says.
+5. **A row without a slot is an error.** Once a handle is open, a refresh that finds one fails with `CommitSetNeedsRepair`, and so does every begin after it, instead of using main's own tables for the store's data.
+6. **Schemas are loaded at a cut.** A read outside a cut sets `schemas_raw`, unless its member has neither an open window nor a fence once SQLite holds the read mark (`readsFinal`). Such a read sees only commits that stay: a commit opens its window before it publishes, a rollback puts the header back before it closes the window, and SQLite starts the read again if the header changed before it had the mark. So an open or a refresh reloads only beside an unfinished commit. The next read or optimistic transaction has every member at one cut: before its first statement it drops every schema and loads them again there (`reloadSchemas`). The caller's `writable_schema` is kept. In the steady state nothing sets the flag.
+
+   A declared transaction has only the members it declared, and a write statement in autocommit mode has no cut. For these two, `settleSchemas` runs a short read that reloads the schemas, and then they begin again. It runs only after their own begin found no fence and no needed rebuild: a recovery, and its refusal, come first as they did before. It also runs before they open a transaction, so a caller's rollback hook does not run. The write statement was prepared before the reload, so it is prepared again on the reloaded schemas before it runs: SQLite preparing it once more after that means that it loaded a schema itself, and sets the flag. `VACUUM` and `VACUUM INTO` copy each table from its cached root page, so they reload first as well.
+
+   That short read ends before the begin it serves, and another writer can change a schema in between. That is safe: the schemas loaded at the cut come from commits that were kept, every later commit follows those, and a schema change raises the cookie. So the cookie in the begin's snapshot differs from the cached one, and SQLite loads the schema again inside that snapshot. A commit that dies in between can still be read by a begin whose attempt then fails; an attempt that failed after it loaded a schema sets the flag again.
+7. **A failed read is tried again**, at most six times in about 60 ms: one that meets the rollback itself can find a header whose frames are already cut. `SQLITE_BUSY`, `SQLITE_LOCKED` and no memory are not retried, and an error that stays is reported.
+
+Repair, by a writer's open, of slots an earlier version left wrong while other handles keep the set open (the page is rebuilt when the last one closes):
+
+| State | Repair |
+|---|---|
+| slot, neither row nor key | the slot is removed; the file is left alone (4.8) |
+| row, no slot | the slot is added again from the row, if the file is there |
+
+Neither deletes a row.
+
+**A 2.0.0-alpha.1 handle in the same set.** Rules 4 and 5 protect the handles of this version from slots an alpha.1 handle changed after it read a dead commit: they follow the rows, or fail. They do not protect the alpha.1 handle: its own writes can still go to the wrong file, and it can still use a wrong table. The slots it changed stay wrong until a writer of this version opens, or every handle closes.
 
 ## 5. Crash points and what an opener finds
 
