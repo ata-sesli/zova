@@ -616,6 +616,13 @@ On a CWAL set, also:
   transaction, as in SQLite. `BEGIN IMMEDIATE` waits up to the busy timeout for
   the other members; if it fails, the write goes on. Zova write calls and
   savepoints fail with `Busy` there.
+- **A rollback while a write has rows left** undoes that write, but the statement
+  stays open: also after a `Conflict` ended the transaction, and whether the
+  write started before or after `BEGIN`. The handle keeps its reservations, a
+  later write becomes a part of the open one, and it is saved when the last of
+  them ends. That end fails with `Conflict` if another handle has committed to a
+  member that the rolled-back transaction had read. End or close the statement
+  before you roll back, or right after, to avoid both.
 - **A SQL write while a query has rows left** is saved when the write ends, as
   in plain WAL, with one commit for each write. The query goes on and still does
   not see other handles' commits. The query reads every member at one commit, so

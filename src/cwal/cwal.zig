@@ -4320,6 +4320,8 @@ pub const Conn = struct {
     /// starts such a statement again from the beginning, after a rollback.
     writer: ?*c.sqlite3_stmt = null,
     writer_rolled_back: c_int = -1,
+    /// SQLite rolled back since the last statement ended (`endStatement`).
+    rolled_back: bool = false,
     /// Snapshot opens in progress (`ckptLockShared`).
     opening: bool = false,
     /// Per member, during a snapshot open: SQLite's shared checkpoint lock
@@ -5894,6 +5896,10 @@ pub const Conn = struct {
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        if (conn.rolled_back) {
+            conn.rolled_back = false;
+            if (conn.role == .writer and conn.openWriter() != null and !fault.mutated("rollback-ends-write")) conn.keepOpenWrite();
+        }
         if (conn.write_open and !fault.mutated("open-write-released")) return;
         if (conn.in_commit) conn.failedCommit();
         if (conn.keep_read) return;
@@ -9187,6 +9193,43 @@ pub const Conn = struct {
         return null;
     }
 
+    /// SQLite rolled back while a statement that writes is still open. What
+    /// that wrote is gone, but SQLite commits nothing before it has ended,
+    /// so it goes on as an open write (`write_open`), which later statements
+    /// join, whether it started before the caller's transaction or in it.
+    /// It keeps its reservations. SQLite usually goes on reading each member
+    /// as it was before the rollback, as long as any statement is open. Such
+    /// a member keeps the version noted for that, and what is written from
+    /// here on is validated against it.
+    fn keepOpenWrite(conn: *Conn) void {
+        for (0..max_members) |m| {
+            const b = slotBit(m);
+            // Nobody else could change a member a declared transaction holds.
+            if (conn.txn == .declared and (conn.r_ex | conn.r_sh) & b != 0) {
+                conn.cut_ver[m] = conn.pageVer(m);
+                conn.cut_win &= ~b;
+            }
+            if (conn.r_sh & b != 0) conn.dropR(m);
+        }
+        conn.endCommit();
+        conn.decl_r = 0;
+        conn.decl_w = 0;
+        conn.txn = .occ;
+        conn.stmt_occ = true;
+        conn.write_open = true;
+        conn.joined = true;
+        conn.read_touched = conn.membersRead();
+    }
+
+    /// The members SQLite holds a read or write transaction on.
+    fn membersRead(conn: *const Conn) u32 {
+        var mask: u32 = 0;
+        for (0..max_members) |m| {
+            if (conn.has(m) and c.sqlite3_txn_state(conn.db, conn.schemas[m].ptr) > c.SQLITE_TXN_NONE) mask |= slotBit(m);
+        }
+        return mask;
+    }
+
     /// A statement that joined an open write (`joined`) starts to read
     /// member m, whose read mark it has just locked. The members read
     /// before are still as they were read, and no commit of m is under way:
@@ -9730,6 +9773,7 @@ pub const Conn = struct {
 
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        conn.rolled_back = true;
         if (conn.writer) |stmt| conn.writer_rolled_back = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
         if (conn.tracking) |t| t.rollback(t.ctx);
         conn.failedCommit();

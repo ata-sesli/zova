@@ -416,33 +416,43 @@ const query_cases = [_]Case{
         .{ 'a', "done", "", ok },
         .{ 'b', "exec", "insert into r values (20, 'b')", ok },
     }, .want = "1- 2- 3- 9a 10a 11a 20b" },
-    .{ .name = "two handles that each hold a file and want the other's", .where = .set, .steps = &.{
-        .{ 'b', "open1", "select a from vector_store.v", "row" },
-        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
-        .{ 'a', "open", "select n from r", "row" },
-        // A query's read covers every file, so its writes need them all.
-        .{ 'a', "exec", "insert into r values (9, 'a')", "Busy" },
-        .{ 'a', "exec", "insert into vector_store.v values (4)", "Conflict" },
-        .{ 'b', "exec", "insert into r values (19, 'b')", ok },
-        .{ 'a', "done", "", ok },
-        .{ 'b', "done1", "", ok },
-        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
-        .{ 'a', "exec", "insert into vector_store.v values (4)", ok },
-        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
-        .{ 'b', "one", "select count(*) from vector_store.v", "4" },
-    }, .want = "1- 2- 3- 9a 19b 20b" },
-    .{ .name = "two handles with open writes that want each other's file", .where = .set, .steps = &.{
-        .{ 'a', "open", returning, "row" },
-        .{ 'b', "open1", "insert into vector_store.v values (3), (4) returning a", "row" },
-        .{ 'a', "exec", "insert into vector_store.v values (5)", "Conflict" },
-        .{ 'b', "exec", "insert into r values (19, 'b')", "Conflict" },
-        // Each has read the file that the other holds.
-        .{ 'a', "done", "", "Busy" },
-        .{ 'b', "done1", "", ok },
-        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
-        .{ 'a', "one", "select count(*) from vector_store.v", "4" },
-        .{ 'a', "drop", "", ok },
-    }, .want = "1- 2- 3- 20b" },
+    .{
+        .name = "two handles that each hold a file and want the other's",
+        .where = .set,
+        .steps = &.{
+            .{ 'b', "open1", "select a from vector_store.v", "row" },
+            .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+            .{ 'a', "open", "select n from r", "row" },
+            // A query's read covers every file, so its writes need them all.
+            .{ 'a', "exec", "insert into r values (9, 'a')", "Busy" },
+            .{ 'a', "exec", "insert into vector_store.v values (4)", "Conflict" },
+            .{ 'b', "exec", "insert into r values (19, 'b')", ok },
+            .{ 'a', "done", "", ok },
+            .{ 'b', "done1", "", ok },
+            .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+            .{ 'a', "exec", "insert into vector_store.v values (4)", ok },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+            .{ 'b', "one", "select count(*) from vector_store.v", "4" },
+        },
+        .want = "1- 2- 3- 9a 19b 20b",
+    },
+    .{
+        .name = "two handles with open writes that want each other's file",
+        .where = .set,
+        .steps = &.{
+            .{ 'a', "open", returning, "row" },
+            .{ 'b', "open1", "insert into vector_store.v values (3), (4) returning a", "row" },
+            .{ 'a', "exec", "insert into vector_store.v values (5)", "Conflict" },
+            .{ 'b', "exec", "insert into r values (19, 'b')", "Conflict" },
+            // Each has read the file that the other holds.
+            .{ 'a', "done", "", "Busy" },
+            .{ 'b', "done1", "", ok },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+            .{ 'a', "one", "select count(*) from vector_store.v", "4" },
+            .{ 'a', "drop", "", ok },
+        },
+        .want = "1- 2- 3- 20b",
+    },
     .{ .name = "begin immediate waits for a query's files, then gives up", .steps = &.{
         .{ 'a', "open", "select n from r", "row" },
         .{ 'a', "exec", "insert into r values (9, 'a')", ok },
@@ -696,6 +706,171 @@ const write_cases = [_]Case{
     }, .want = "1- 1a 2- 3- 9f 20b" },
 };
 
+/// A rollback while a write is open (`RETURNING`): SQLite commits nothing
+/// before that write has ended, so later writes are saved with its end.
+const rollback_cases = [_]Case{
+    .{ .name = "rollback: a write after it is saved when the open write ends", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 20b" },
+    .{ .name = "the same with ROLLBACK as SQL text, and a reset", .steps = &.{
+        .{ 'a', "exec", "begin", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "exec", "rollback", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "reset", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 20b" },
+    .{ .name = "the same, the write opened before begin", .steps = &.{
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "rollback", "", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 20b" },
+    .{ .name = "the same after begin immediate", .steps = &.{
+        .{ 'a', "immediate", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 20b" },
+    .{ .name = "rollback: a query that starts after the write and ends first", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "open1", "select n from r", "row" },
+        .{ 'a', "done1", "", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "rollback: a query that ends last", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "open1", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "one", "select count(*) from r", "4" },
+        .{ 'a', "done1", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 20b" },
+    .{ .name = "rollback: nothing written after it, a query open all along", .steps = &.{
+        .{ 'a', "open1", "select n from r", "row" },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "done1", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 20b" },
+    .{ .name = "rollback: the next transaction is committed", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "rollback: twice, with a write between", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 10a" },
+    .{ .name = "rollback: a write after it that SQLite rolls back is reported at the end", .steps = &.{
+        .{ 'a', "exec", "create unique index u on r(n)", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "insert or rollback into r values (1, 'x')", "Constraint" },
+        .{ 'a', "done", "", "Conflict" },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+    }, .want = "1- 2- 3- 10a" },
+    .{ .name = "rollback to a savepoint in a transaction", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "savepoint", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "exec", "rollback to zz", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "rollback to the savepoint that started the transaction", .steps = &.{
+        .{ 'a', "savepoint", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "exec", "rollback to zz", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "release", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{
+        .name = "a Conflict ends the transaction of an open write",
+        .where = .set,
+        .steps = &.{
+            .{ 'a', "begin", "", ok },
+            .{ 'a', "open", returning, "row" },
+            .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+            .{ 'a', "exec", "insert into vector_store.v values (4)", "Conflict" },
+            .{ 'a', "exec", "insert into r values (8, 'a')", "Conflict" },
+            .{ 'a', "rollback", "", ok },
+            // SQLite still reads the store as it was, for the refused statement.
+            .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+            .{ 'a', "done", "", "Conflict" },
+            .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        },
+        .want = "1- 2- 3- 10a 20b",
+    },
+    .{
+        .name = "the same, the write opened before begin, and ROLLBACK as SQL text",
+        .where = .set,
+        .steps = &.{
+            .{ 'a', "open", returning, "row" },
+            .{ 'a', "begin", "", ok },
+            .{ 'a', "one", "select count(*) from vector_store.v", "2" },
+            .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+            .{ 'a', "exec", "insert into vector_store.v values (4)", "Conflict" },
+            .{ 'a', "exec", "insert into r values (8, 'a')", "Conflict" },
+            .{ 'a', "one", "select count(*) from r", "Conflict" },
+            .{ 'a', "exec", "rollback", ok },
+            // SQLite still reads the store as it was, for the refused statement.
+            .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+            .{ 'a', "done", "", "Conflict" },
+            .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        },
+        .want = "1- 2- 3- 10a 20b",
+    },
+    .{ .name = "rollback: the older view of an open query is never committed", .where = .set, .steps = &.{
+        .{ 'a', "open", both_files, "row" },
+        .{ 'a', "open1", returning, "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "drop1", "", ok },
+        .{ 'a', "open2", "insert into r select count(*) + 20, 'a' from vector_store.v returning n", "row" },
+        .{ 'a', "done2", "", ok },
+        .{ 'a', "commit", "", "Conflict" },
+    }, .want = "1- 2- 3-" },
+};
+
 fn runCases(cases: []const Case) !void {
     var failed: usize = 0;
     for (cases) |case| for ([_]bool{ false, true }) |store| {
@@ -709,6 +884,13 @@ fn runCases(cases: []const Case) !void {
 
 test "#658: a write beside an open query is saved when it ends, or fails then" {
     try runCases(&query_cases);
+}
+
+test "#657: a write after a rollback beside an open write is saved, or its loss is reported" {
+    try runCases(&rollback_cases);
+    defer setMutation("");
+    setMutation("rollback-ends-write");
+    try std.testing.expect(!try play(false, rollback_cases[0].steps, all_rows, rollback_cases[0].want, true));
 }
 
 test "#658: the files written beside two queries stay reserved until the second one ends" {

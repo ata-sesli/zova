@@ -1182,6 +1182,8 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
         // not end in `Conflict` cannot adopt it.
         if (immediate) return error.Misuse;
         _ = adoptStatementRead(conn);
+        // From here on the caller decides whether an open write is kept.
+        conn.writer = null;
         if (conn.role == .writer) conn.declare(declared);
         return;
     }
@@ -1273,10 +1275,22 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     const conn = coordination.conn;
     forgetEndedRead(conn);
     const kind = statementKind(statement);
+    // Before anything else: an open write may have outlived the caller's
+    // transaction, and nothing may join it before the caller's rollback.
+    if (coordination.conflicted) {
+        if (kind != .rollback) return error.Conflict;
+        coordination.savepoints = .{};
+        coordination.conflicted = false;
+        coordination.preparable = false;
+        return true;
+    }
     if (conn.writeRunning()) {
         const text = sqlite.c.sqlite3_sql(statement) orelse return false;
         // SQLite runs every other statement as a part of the open write.
         if (kind != .begin and kind != .begin_immediate) {
+            // The open write was rolled back with the caller's transaction,
+            // and commits this one when it ends.
+            if (conn.writer == null) if (conn.openWriter()) |writer| startWriter(conn, writer);
             conn.joined = true;
             return false;
         }
@@ -1286,12 +1300,6 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     // A statement in autocommit mode: no savepoint of an earlier
     // transaction is open any more.
     coordination.savepoints = .{};
-    if (coordination.conflicted) {
-        if (kind != .rollback) return error.Conflict;
-        coordination.conflicted = false;
-        coordination.preparable = false;
-        return true;
-    }
     coordination.preparable = false;
     if (conn.role != .writer) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
