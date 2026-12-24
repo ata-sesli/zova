@@ -531,7 +531,10 @@ fn cmdNSeed(dir: []const u8, args: Args) void {
 /// transaction with markers). Every tenth round checkpoints instead. Prints
 /// "try k txn" before and "ack k txn" after each commit. With --use-files M,
 /// the run writes only M randomly chosen files of the set; with --file-mask,
-/// only the files in that mask (one file: single-file commits only).
+/// only the files in that mask (one file: single-file commits only). With
+/// --taken, "try" and "ack" give the marker number a commit took, and the
+/// first transaction, which writes two or more files whatever k is, reads its
+/// k itself (`Rounds`).
 fn cmdNWriter(dir: []const u8, args: Args) void {
     const mode = args.mode();
     const n = nFiles(args);
@@ -563,7 +566,7 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
         }
         if (used == 0) die("empty --file-mask", .{});
     }
-    const completed = nRounds(conn, mode, k, 1, rounds, rand, delay_us, passive_only, files[0..used], args.int("--tolerate", 0) != 0);
+    const completed = nRounds(conn, mode, k, 1, rounds, rand, delay_us, passive_only, files[0..used], .{ .n = n, .tolerate = args.int("--tolerate", 0) != 0, .taken = args.int("--taken", 0) != 0, .key_inside = args.int("--taken", 0) != 0 });
     const reset_waits = conn.stats.reset_waits;
     conn.close();
     cwal.flushPending();
@@ -572,16 +575,48 @@ fn cmdNWriter(dir: []const u8, args: Args) void {
     if (!completed) c.exit(4);
 }
 
+/// How `nRounds` runs.
+const Rounds = struct {
+    /// Files in the set.
+    n: usize,
+    tolerate: bool = false,
+    /// Print the marker number each commit took, once it has taken it,
+    /// instead of `nextTxn`'s before it begins: that one is a prediction,
+    /// which another writer can take first, and which a writer killed before
+    /// it takes a number leaves to the next. "begin k" comes first.
+    taken: bool = false,
+    /// The first transaction reads its k itself (`multiCommit`). A k read
+    /// before it can be a dead writer's: this transaction's begin can finish
+    /// a commit that the earlier read did not see.
+    key_inside: bool = false,
+    /// Counts commits refused with `Conflict` because another writer
+    /// committed first. Such a transaction did nothing and runs again
+    /// (docs/concurrency.md). Null: only a writer with `key_inside` runs
+    /// it again, `max_lone_conflicts` times.
+    conflicts: ?*Conflicts = null,
+};
+
+/// Refused commits, and the most of one transaction.
+const Conflicts = struct { total: u64 = 0, in_a_row: u64 = 0 };
+
+/// A transaction refused with `Conflict` this many times in a row is a
+/// failure.
+const max_conflicts = 1000;
+/// The same for a writer without competitors.
+const max_lone_conflicts = 3;
+
 /// nwriter's workload from transaction k on (k, k + step, ...): odd k a single-file
 /// autocommit, even k a transaction over 2 or more of `files`, every 10th
 /// round a checkpoint. With `tolerate`, a failed commit prints "fail k txn"
 /// (its outcome is unknown: present or absent, never torn) and the run
 /// goes on with k + 1; it stops after 5 failures in a row and returns false.
-fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, rand: std.Random, delay_us: u64, passive_only: bool, files: []const usize, tolerate: bool) bool {
+fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, rand: std.Random, delay_us: u64, passive_only: bool, files: []const usize, how: Rounds) bool {
     var k = first_k;
     const used = files.len;
     var fails: u32 = 0;
     const auto = tortureAutoCheckpoint(conn);
+    const taken = how.taken and mode == .cwal and @hasDecl(Conn, "writeMarkers");
+    var read_key = how.key_inside and taken and used > 1;
     var r: u64 = 0;
     while (r < rounds) : (r += 1) {
         if (delay_us != 0) sys.sleepUs(delay_us);
@@ -594,14 +629,14 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
             continue;
         }
         const size = 50 + rand.uintLessThan(u32, 400) + rowExtra();
-        if (@mod(@divFloor(k, step), 2) == 1 or used == 1) {
+        if (!read_key and (@mod(@divFloor(k, step), 2) == 1 or used == 1)) {
             const f = files[rand.uintLessThan(usize, used)];
             out("try {d} 0\n", .{k});
             if (autocommitFmt(conn, "insert into {s}.t values ({d}, 0, {d}, 1, randomblob({d}))", .{ Conn.schemaName(f), k, @as(u32, 1) << @intCast(f), size })) |_| {
                 out("ack {d} 0\n", .{k});
                 fails = 0;
             } else |err| {
-                if (!tolerate) die("solo {d}: {s}", .{ k, @errorName(err) });
+                if (!how.tolerate) die("solo {d}: {s}", .{ k, @errorName(err) });
                 out("fail {d} 0\n", .{k});
                 fails += 1;
             }
@@ -615,28 +650,55 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                 std.mem.swap(usize, &idx[i], &idx[j]);
                 mask |= @as(u32, 1) << @intCast(idx[i]);
             }
-            var txn: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
-            out("try {d} {d}\n", .{ k, txn });
-            var result = multiCommit(conn, k, txn, mask, count, size, idx[0..count]);
-            // A dead writer's commit that this optimistic transaction finds
-            // at a first write fences the member and fails the transaction
-            // (CommitSetBroken in Zova, docs/concurrency.md): run it once
-            // more, and its begin recovers the fence while other handles
-            // stay open. Nothing of the refused attempt reached a WAL, so a
-            // retry with the same marker number is the same attempt.
-            if (std.meta.isError(result) and (result catch |err| err) == error.Fenced) {
-                out("fenced {d} {d}\n", .{ k, txn });
-                const again: u64 = if (mode == .cwal) conn.nextTxn() else @intCast(k);
-                if (again != txn) out("try {d} {d}\n", .{ k, again });
+            var txn: u64 = if (taken) 0 else if (mode == .cwal) conn.nextTxn() else @intCast(k);
+            if (taken) out("begin {d}\n", .{k}) else out("try {d} {d}\n", .{ k, txn });
+            var fenced = false;
+            var conflicts: u32 = 0;
+            const result = while (true) {
+                const result = multiCommit(conn, &k, if (read_key) how.n else 0, &txn, mask, count, size, idx[0..count], taken);
+                const err = if (result) |_| break result else |err| err;
+                if (err == error.Fenced and !fenced) {
+                    // A dead writer's commit that this optimistic transaction
+                    // finds at a first write fences the member and fails the
+                    // transaction (CommitSetBroken in Zova,
+                    // docs/concurrency.md): run it once more, and its begin
+                    // recovers the fence while other handles stay open.
+                    // Nothing of the refused attempt reached a WAL, so a
+                    // retry with the same marker number is the same attempt.
+                    // The recovery can complete the dead commit, whose key
+                    // this writer may have been given before (`firstKey`):
+                    // choose the key again, in the transaction itself if it
+                    // can. Competing writers have keys of their own.
+                    fenced = true;
+                    out("fenced {d} {d}\n", .{ k, txn });
+                    var buf: [8192]u8 = undefined;
+                    if (how.key_inside and taken) read_key = true else if (step == 1) k = @max(k, firstKey(conn, how.n, &buf));
+                } else if (err == error.Conflict and how.conflicts != null and conflicts < max_conflicts) {
+                    conflicts += 1;
+                    how.conflicts.?.total += 1;
+                    how.conflicts.?.in_a_row = @max(how.conflicts.?.in_a_row, conflicts);
+                    sys.sleepUs(rand.uintLessThan(u32, 1000));
+                } else if (err == error.Conflict and how.conflicts == null and how.key_inside and taken and conflicts < max_lone_conflicts) {
+                    // A lone writer: a dead writer's commit that its hook
+                    // discards, or a reader's repair of a failed snapshot
+                    // open. The whole transaction runs again, key included.
+                    conflicts += 1;
+                    out("conflict {d} {d}\n", .{ k, conflicts });
+                    read_key = true;
+                } else break result;
+                const again: u64 = if (taken) 0 else if (mode == .cwal) conn.nextTxn() else @intCast(k);
+                if (taken) out("begin {d}\n", .{k}) else out("try {d} {d}\n", .{ k, again });
                 txn = again;
-                result = multiCommit(conn, k, txn, mask, count, size, idx[0..count]);
-            }
+            };
+            read_key = false;
             if (result) |_| {
-                if (mode == .cwal and committedAs(conn) != txn) die("txn {d} committed as {d}", .{ txn, committedAs(conn) });
+                // Another writer's commit moves the counter on; multiCommit
+                // compared the marker rows with the number.
+                if (mode == .cwal and how.conflicts == null and committedAs(conn) != txn) die("txn {d} committed as {d}", .{ txn, committedAs(conn) });
                 out("ack {d} {d}\n", .{ k, txn });
                 fails = 0;
             } else |err| {
-                if (!tolerate) die("commit {d}: {s}", .{ k, @errorName(err) });
+                if (!how.tolerate) die("commit {d}: {s}", .{ k, @errorName(err) });
                 out("fail {d} {d}\n", .{ k, txn });
                 fails += 1;
             }
@@ -647,14 +709,39 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
     return true;
 }
 
-fn multiCommit(conn: *Conn, k: i64, txn: u64, mask: u32, count: usize, size: u32, files: []const usize) cwal.Error!void {
+/// One transaction over `files`, numbered `txn` in its rows. With `taken`,
+/// that is the marker number the commit takes: the two halves of
+/// `Conn.commit` with the rows corrected in between. "try k txn" is printed
+/// and `txn` set as soon as the number is known. With `key_files`, the files
+/// of the set, k is one more than the largest in them at the transaction's
+/// own view; every member then counts as read by it.
+fn multiCommit(conn: *Conn, key: *i64, key_files: usize, txn: *u64, mask: u32, count: usize, size: u32, files: []const usize, taken: bool) cwal.Error!void {
     // An optimistic begin recovers a member fenced before it; one fenced
     // after it fails the transaction with Fenced (nRounds runs it again).
     if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
-    for (files) |f| try execFmt(conn, "insert into {s}.t values ({d}, {d}, {d}, {d}, randomblob({d}))", .{ Conn.schemaName(f), k, txn, mask, count, size });
-    try conn.commit();
+    if (key_files != 0) {
+        var buf: [8192]u8 = undefined;
+        key.* = queryInt(conn, unionSql(&buf, key_files, "select coalesce(max(k), 0) from u")) + 1;
+    }
+    const k = key.*;
+    for (files) |f| try execFmt(conn, "insert into {s}.t values ({d}, {d}, {d}, {d}, randomblob({d}))", .{ Conn.schemaName(f), k, txn.*, mask, count, size });
+    if (!@hasDecl(Conn, "writeMarkers")) return conn.commit();
+    if (!taken) return conn.commit();
+    defer conn.endCommit();
+    try conn.writeMarkers();
+    txn.* = conn.marker_num;
+    out("try {d} {d}\n", .{ k, txn.* });
+    for (files) |f| {
+        const schema = Conn.schemaName(f);
+        try execFmt(conn, "update {s}.t set txn = {d} where k = {d}", .{ schema, txn.*, k });
+        var buf: [256]u8 = undefined;
+        var marker: [2]i64 = undefined;
+        queryRow(conn, bufPrintZ(&buf, "select txn, mask from {s}." ++ marker_table ++ " where k = 0", .{schema}) catch unreachable, &marker);
+        if (marker[0] != txn.* or marker[1] != mask) die("commit {d}: {s} marker {d}/{d}, number taken {d}/{d}", .{ k, schema, marker[0], marker[1], txn.*, mask });
+    }
+    try conn.exec("commit");
 }
 
 const WritersJob = struct {
@@ -670,6 +757,7 @@ const WritersJob = struct {
     opens: u64 = 0,
     busy: u64 = 0,
     broken: u64 = 0,
+    conflicts: Conflicts = .{},
 };
 
 /// One competitor: open the set as writer (WriterBusy: another thread or
@@ -691,9 +779,14 @@ fn writersThread(job: *WritersJob) void {
         };
         job.opens += 1;
         var buf: [8192]u8 = undefined;
+        // At one view of every member, like every query of Zova: a bare
+        // statement can read a dead writer's commit that another writer's
+        // recovery then rolls back.
+        conn.beginRead(0) catch |err| die("writer read {s}", .{@errorName(err)});
         const next = queryInt(conn, unionSql(&buf, job.n, "select coalesce(max(k), 0) from u")) + 1;
+        conn.exec("rollback") catch |err| die("writer read end {s}", .{@errorName(err)});
         const k = next + @mod(@as(i64, @intCast(job.id)) - next, writer_stride);
-        _ = nRounds(conn, job.mode, k, writer_stride, 1 + rand.uintLessThan(u64, job.rounds), rand, 0, true, files[0..job.n], false);
+        _ = nRounds(conn, job.mode, k, writer_stride, 1 + rand.uintLessThan(u64, job.rounds), rand, 0, true, files[0..job.n], .{ .n = job.n, .taken = true, .conflicts = &job.conflicts });
         conn.close();
     }
 }
@@ -717,14 +810,17 @@ fn cmdNWriters(dir: []const u8, args: Args) void {
     var opens: u64 = 0;
     var busy: u64 = 0;
     var broken: u64 = 0;
+    var conflicts: Conflicts = .{};
     for (0..threads) |i| {
         handles[i].join();
         opens += jobs[i].opens;
         busy += jobs[i].busy;
         broken += jobs[i].broken;
+        conflicts.total += jobs[i].conflicts.total;
+        conflicts.in_a_row = @max(conflicts.in_a_row, jobs[i].conflicts.in_a_row);
     }
     cwal.flushPending();
-    out("writers opens={d} busy={d} broken={d}\n", .{ opens, busy, broken });
+    out("writers opens={d} busy={d} broken={d} conflicts={d} in_a_row={d}\n", .{ opens, busy, broken, conflicts.total, conflicts.in_a_row });
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,6 +1330,28 @@ fn countK(conn: *Conn, n: usize, k: i64, txn: ?i64) i64 {
     return c.sqlite3_column_int64(stmt, 0);
 }
 
+/// The keys in --failed-file, whose lines are "k txn"; none without it.
+fn failedKeys(args: Args) []const i64 {
+    const path = args.get("--failed-file") orelse return &.{};
+    var keys: std.ArrayList(i64) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, readWhole(path), '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        const k = std.fmt.parseInt(i64, fields.next() orelse continue, 10) catch die("failed line {s}", .{line});
+        keys.append(std.heap.c_allocator, k) catch die("out of memory", .{});
+    }
+    return keys.items;
+}
+
+/// How many of the `failed` keys up to `max_k` are missing.
+fn absentOf(conn: *Conn, n: usize, failed: []const i64, max_k: i64) i64 {
+    var absent: i64 = 0;
+    for (failed) |k| {
+        if (k <= max_k and countK(conn, n, k, null) == 0) absent += 1;
+    }
+    return absent;
+}
+
 fn cmdNCheck(dir: []const u8, args: Args) void {
     const mode = args.mode();
     const n = nFiles(args);
@@ -1247,15 +1365,7 @@ fn cmdNCheck(dir: []const u8, args: Args) void {
     const st = nState(conn, n);
     if (st.bad != 0) die("torn transactions={d}", .{st.bad});
     // A transaction whose commit failed may be missing; no other may.
-    var absent_failed: i64 = 0;
-    if (args.get("--failed-file")) |path| {
-        var lines = std.mem.tokenizeScalar(u8, readWhole(path), '\n');
-        while (lines.next()) |line| {
-            var fields = std.mem.tokenizeScalar(u8, line, ' ');
-            const k = std.fmt.parseInt(i64, fields.next() orelse continue, 10) catch die("failed line {s}", .{line});
-            if (k <= st.max_k and countK(conn, n, k, null) == 0) absent_failed += 1;
-        }
-    }
+    const absent_failed = absentOf(conn, n, failedKeys(args), st.max_k);
     // Concurrent writers (--allow-gaps 1) take disjoint, sparse keys, so
     // only the acked keys below must be present.
     if (args.int("--allow-gaps", 0) == 0 and st.distinct + absent_failed != st.max_k) die("not a prefix distinct={d} max={d} absent_failed={d}", .{ st.distinct, st.max_k, absent_failed });
@@ -1395,6 +1505,9 @@ const ReaderStats = struct {
     ckpt_races: u64 = 0,
     ckpt_fallbacks: u64 = 0,
     ckpt_violations: u64 = 0,
+    /// Reads during which SQLite's wal-index rebuild, not a checkpoint, set
+    /// nBackfillAttempted past the snapshot (`copiedPastSnapshot`).
+    rebuild_raises: u64 = 0,
     ckpt_locks: u64 = 0,
 };
 
@@ -1413,6 +1526,8 @@ const ReaderJob = struct {
     /// Failed commits may leave keys missing (nwriter --tolerate): check
     /// atomicity and marker numbers, not the prefix property.
     allow_gaps: bool = false,
+    /// The keys whose commit failed (--failed-file): each may be missing.
+    failed: []const i64 = &.{},
     /// N-file set size, or 0 for the two-file set.
     nfiles: usize = 0,
     stats: ReaderStats = .{},
@@ -1439,6 +1554,123 @@ fn openReader(job: *ReaderJob) ?*Conn {
 fn committedAs(conn: *const Conn) u64 {
     if (@TypeOf(conn.txn) == u64) return conn.txn;
     return @atomicLoad(u64, &conn.snap.?.ctr, .seq_cst);
+}
+
+/// nBackfillAttempted of each member, 0 for one that is not mapped.
+const Attempted = [cwal.max_members]u32;
+
+/// `Conn.snapshotIntact`, but with the values it compared, or null if the
+/// snapshot is intact: a value can be lowered before `copiedPastSnapshot`
+/// looks at it.
+fn raisedPastSnapshot(conn: *Conn) ?Attempted {
+    if (!conn.snapshot_open) return null;
+    var seen: Attempted = @splat(0);
+    var raised = false;
+    for (0..cwal.max_members) |m| {
+        const f = conn.member_db[m] orelse continue;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
+        seen[m] = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 128))), .seq_cst);
+        if (seen[m] > conn.snapshot_mx[m]) raised = true;
+    }
+    return if (raised) seen else null;
+}
+
+/// During a read for which `raisedPastSnapshot` gave `seen`: whether a
+/// checkpoint copied a frame past the snapshot into a database file. The
+/// value in `seen`, nBackfillAttempted, is what a checkpoint sets before it
+/// copies, but SQLite's wal-index rebuild sets it to the last frame too, and
+/// copies nothing (walIndexRecover).
+///
+/// The value was set by a checkpoint or a rebuild that held the checkpoint
+/// lock. Once this gets that lock shared, whoever held it has finished or
+/// died, and what it copied stays visible: this read's own mark keeps the
+/// WAL from starting over. It copied past the snapshot if nBackfill says so,
+/// which a finished checkpoint sets, or if a page in the database file is
+/// the one of a later frame, which also shows a checkpoint that was killed
+/// or whose nBackfill a rebuild set back to 0. A page that no frame changed
+/// counts as copied, and so does whatever cannot be checked: a lock or a
+/// file this cannot get, a database file that ends inside the page, and any
+/// member whose value recovery lowered since `seen`, whose frames may be gone.
+fn copiedPastSnapshot(conn: *Conn, seen: *const Attempted) bool {
+    for (0..cwal.max_members) |m| {
+        const end = conn.snapshot_mx[m];
+        if (seen[m] <= end) continue;
+        const f = conn.member_db[m] orelse return true;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse return true);
+        const backfill: *u32 = @ptrCast(@alignCast(shm + 96));
+        const attempted: *u32 = @ptrCast(@alignCast(shm + 128));
+        const db = walFile(conn, m, c.SQLITE_FCNTL_FILE_POINTER) orelse return true;
+        const wal = walFile(conn, m, c.SQLITE_FCNTL_JOURNAL_POINTER) orelse return true;
+        const lock = db.*.pMethods.*.xShmLock.?;
+        const ckpt_lock = 1;
+        const deadline = cwal.monotonicNs() + 10 * std.time.ns_per_s;
+        while (lock(db, ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED) != c.SQLITE_OK) {
+            if (cwal.monotonicNs() > deadline) return true;
+            sys.sleepUs(100);
+        }
+        _ = lock(db, ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
+        const last = @atomicLoad(u32, attempted, .seq_cst);
+        const copied = last < seen[m] or @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last) or
+            // Lowered while the frames were read.
+            @atomicLoad(u32, attempted, .seq_cst) < last;
+        out("{s} member {d}: snapshot at frame {d}, nBackfillAttempted {d} then {d}, nBackfill {d}\n", .{ if (copied) "COPIED" else "raised", m, end, seen[m], last, @atomicLoad(u32, backfill, .seq_cst) });
+        if (copied) return true;
+    }
+    return false;
+}
+
+/// The member's database or WAL file as SQLite has it open. Opening it again
+/// would drop this process's POSIX locks on it at the close.
+fn walFile(conn: *Conn, m: usize, op: c_int) ?*c.sqlite3_file {
+    var file: ?*c.sqlite3_file = null;
+    const schema = if (@hasField(Conn, "schemas")) conn.schemas[m] else Conn.schemaName(m);
+    if (c.sqlite3_file_control(conn.db, schema.ptr, op, @ptrCast(&file)) != c.SQLITE_OK) return null;
+    const f = file orelse return null;
+    return if (f.pMethods == null) null else f;
+}
+
+/// Whether the database file has, for some frame of the WAL after `end` and
+/// up to `last`, that frame's page, and no frame up to `end` has the same.
+fn pageOfLaterFrame(db: *c.sqlite3_file, wal: *c.sqlite3_file, end: u32, last: u32) bool {
+    const Frame = struct {
+        header: [24]u8,
+        page: [65536]u8,
+
+        fn read(frame: *@This(), file: *c.sqlite3_file, n: u32, size: u32) bool {
+            const at = 32 + @as(i64, n - 1) * (24 + size);
+            return file.pMethods.*.xRead.?(file, &frame.header, 24, at) == c.SQLITE_OK and
+                file.pMethods.*.xRead.?(file, &frame.page, @intCast(size), at + 24) == c.SQLITE_OK;
+        }
+    };
+    const frames = std.heap.c_allocator.create([2]Frame) catch return true;
+    defer std.heap.c_allocator.destroy(frames);
+    const stored = std.heap.c_allocator.create([65536]u8) catch return true;
+    defer std.heap.c_allocator.destroy(stored);
+    const later = &frames[0];
+    const earlier = &frames[1];
+    var header: [32]u8 = undefined;
+    if (wal.pMethods.*.xRead.?(wal, &header, 32, 0) != c.SQLITE_OK) return true;
+    const size = std.mem.readInt(u32, header[8..12], .big);
+    if (size < 512 or size > 65536) return true;
+    var db_size: i64 = 0;
+    if (db.pMethods.*.xFileSize.?(db, &db_size) != c.SQLITE_OK or @mod(db_size, size) != 0) return true;
+    later: for (end + 1..last + 1) |n| {
+        if (!later.read(wal, @intCast(n), size)) return true;
+        const pgno = std.mem.readInt(u32, later.header[0..4], .big);
+        switch (db.pMethods.*.xRead.?(db, stored, @intCast(size), @as(i64, pgno - 1) * size)) {
+            c.SQLITE_OK => {},
+            // Past the end of the file: not copied.
+            c.SQLITE_IOERR_SHORT_READ => continue,
+            else => return true,
+        }
+        if (!std.mem.eql(u8, stored[0..size], later.page[0..size])) continue;
+        for (1..end + 1) |e| {
+            if (!earlier.read(wal, @intCast(e), size)) return true;
+            if (std.mem.readInt(u32, earlier.header[0..4], .big) == pgno and std.mem.eql(u8, earlier.page[0..size], stored[0..size])) continue :later;
+        }
+        return true;
+    }
+    return false;
 }
 
 fn closeReader(job: *ReaderJob, conn: *Conn) void {
@@ -1469,7 +1701,7 @@ fn readerThread(job: *ReaderJob) void {
         var mixed = false;
         if (job.nfiles != 0) {
             const st = nState(conn, job.nfiles);
-            mixed = st.bad != 0 or (st.distinct != st.max_k and !job.allow_gaps) or st.shared_txn != 0;
+            mixed = st.bad != 0 or (st.distinct + absentOf(conn, job.nfiles, job.failed, st.max_k) != st.max_k and !job.allow_gaps) or st.shared_txn != 0;
             if (mixed and job.stats.mixed < 3) out("MIXED torn={d} distinct={d} max={d} shared={d}\n", .{ st.bad, st.distinct, st.max_k, st.shared_txn });
             if (job.hold_us != 0) {
                 // A long-lived read transaction must keep its snapshot
@@ -1492,7 +1724,9 @@ fn readerThread(job: *ReaderJob) void {
             if (mixed and job.stats.mixed < 3) out("MIXED pairs {d}/{d} bulk {d}/{d} solo {d}/{d}\n", .{ a, b, ba, bb, sa, sb });
         }
         if (job.hold_us != 0 and job.nfiles == 0) sys.sleepUs(job.hold_us);
-        if (!conn.snapshotIntact()) job.stats.ckpt_violations += 1;
+        if (raisedPastSnapshot(conn)) |seen| {
+            if (copiedPastSnapshot(conn, &seen)) job.stats.ckpt_violations += 1 else job.stats.rebuild_raises += 1;
+        }
         conn.exec("rollback") catch {};
         job.stats.reads += 1;
         if (mixed) job.stats.mixed += 1;
@@ -1517,10 +1751,11 @@ fn cmdReader(dir: []const u8, args: Args) void {
     const threads = args.int("--threads", 2);
     const duration_ms = args.int("--duration-ms", 1000);
     var jobs: [16]ReaderJob = undefined;
+    const failed = failedKeys(args);
     var handles: [16]std.Thread = undefined;
     const deadline = cwal.monotonicNs() + duration_ms * 1_000_000;
     for (0..threads) |i| {
-        jobs[i] = .{ .dir = dir, .mode = args.mode(), .deadline_ns = deadline, .gap_us = @intCast(args.int("--gap-us", 0)), .hold_us = @intCast(args.int("--hold-us", 0)), .seed = i * 7919 + @as(u64, @intCast(sys.processId())), .solo_order = args.int("--solo-order", 0) != 0, .allow_gaps = args.int("--allow-gaps", 0) != 0, .nfiles = if (args.get("--files") != null) nFiles(args) else 0 };
+        jobs[i] = .{ .dir = dir, .mode = args.mode(), .deadline_ns = deadline, .gap_us = @intCast(args.int("--gap-us", 0)), .hold_us = @intCast(args.int("--hold-us", 0)), .seed = i * 7919 + @as(u64, @intCast(sys.processId())), .solo_order = args.int("--solo-order", 0) != 0, .allow_gaps = args.int("--allow-gaps", 0) != 0, .failed = failed, .nfiles = if (args.get("--files") != null) nFiles(args) else 0 };
         handles[i] = std.Thread.spawn(.{}, readerThread, .{&jobs[i]}) catch die("spawn", .{});
     }
     var total: ReaderStats = .{};
@@ -1530,7 +1765,7 @@ fn cmdReader(dir: []const u8, args: Args) void {
         inline for (comptime std.meta.fieldNames(ReaderStats)) |name| @field(total, name) += @field(jobs[i].stats, name);
         min_reads = @min(min_reads, jobs[i].stats.reads);
     }
-    out("reader reads={d} mixed={d} broken={d} reopen={d} ckpt_attempts={d} ckpt_denied={d} snapshot_reads={d} seq_retries={d} snapshot_waits={d} admission_waits={d} ckpt_races={d} ckpt_fallbacks={d} ckpt_violations={d} ckpt_locks={d} min_reads={d}\n", .{ total.reads, total.mixed, total.broken, total.reopen, total.ckpt_attempts, total.ckpt_denied, total.snapshot_reads, total.seq_retries, total.snapshot_waits, total.admission_waits, total.ckpt_races, total.ckpt_fallbacks, total.ckpt_violations, total.ckpt_locks, min_reads });
+    out("reader reads={d} mixed={d} broken={d} reopen={d} ckpt_attempts={d} ckpt_denied={d} snapshot_reads={d} seq_retries={d} snapshot_waits={d} admission_waits={d} ckpt_races={d} ckpt_fallbacks={d} ckpt_violations={d} rebuild_raises={d} ckpt_locks={d} min_reads={d}\n", .{ total.reads, total.mixed, total.broken, total.reopen, total.ckpt_attempts, total.ckpt_denied, total.snapshot_reads, total.seq_retries, total.snapshot_waits, total.admission_waits, total.ckpt_races, total.ckpt_fallbacks, total.ckpt_violations, total.rebuild_raises, total.ckpt_locks, min_reads });
     c.exit(if (total.mixed != 0 or total.ckpt_violations != 0) 1 else 0);
 }
 
