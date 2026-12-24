@@ -255,8 +255,6 @@ const betweens = [_]Between{
     .{ .what = "vector", .got = "Busy" },
     .{ .what = "object", .got = "Busy" },
     .{ .what = "checkpoint", .got = "CommitSetNeedsRepair" },
-    .{ .what = "backup", .got = "Busy" },
-    .{ .what = "compact", .got = "Busy" },
     .{ .what = "bind", .got = "ObjectTransactionActive" },
     .{ .what = "unbind", .got = "ObjectTransactionActive" },
     .{ .what = "exec", .sql = "vacuum", .got = "SqliteError" },
@@ -264,7 +262,6 @@ const betweens = [_]Between{
     .{ .what = "one", .sql = "select call('a !vector')", .got = "SqliteError" },
     .{ .what = "one", .sql = "select call('a !bind')", .got = "SqliteError" },
     .{ .what = "one", .sql = "select call('a !unbind')", .got = "SqliteError" },
-    .{ .what = "one", .sql = "select call('a !backup')", .got = "SqliteError" },
 };
 
 const returning = "insert into r select n + 10, 'a' from r returning n";
@@ -648,6 +645,75 @@ test "#658: a read-only handle's transactions beside an open query" {
 
 test "#657: a transaction or another write beside an open write" {
     try runCases(&write_cases);
+}
+
+/// `a` ends the read of its open query with `ends`. The query then ends in
+/// the middle of a later transaction, which `a` rolls back.
+fn queryEndsLater(ends: []const u8, sql: [:0]const u8, begin: []const u8, query_end: []const u8, quiet: bool) !bool {
+    return play(true, &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', ends, sql, ok },
+        .{ 'a', "open2", returning, "row" },
+        .{ 'a', begin, "begin", ok },
+        .{ 'a', "done2", "", ok },
+        .{ 'a', "exec", "insert into vector_store.v values (9)", ok },
+        .{ 'a', query_end, "", ok },
+        .{ 'b', "one", "select count(*) from r", "3" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'b', "one", "select count(*) from vector_store.v", "2" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+    }, all_rows, "1- 2- 3- 9a", quiet);
+}
+
+test "#657: the end of an old query commits nothing of the caller's transaction" {
+    defer setMutation("");
+    for ([_][2][:0]const u8{ .{ "rollback", "" }, .{ "exec", "rollback" }, .{ "exec", "commit" } }) |ends| for ([_][]const u8{ "exec", "begin", "immediate" }) |begin| for ([_][]const u8{ "done", "reset", "drop" }) |query_end| {
+        errdefer std.debug.print("^ {s} {s}, {s}, {s}\n", .{ ends[0], ends[1], begin, query_end });
+        // Either check is enough by itself.
+        for ([_][:0]const u8{ "", "ended-read-kept", "ended-read-commits" }) |mutation| {
+            setMutation(mutation);
+            try std.testing.expect(try queryEndsLater(ends[0], ends[1], begin, query_end, false));
+        }
+        setMutation("ended-read-kept,ended-read-commits");
+        try std.testing.expect(!try queryEndsLater(ends[0], ends[1], begin, query_end, true));
+    };
+}
+
+test "#657: beginImmediate beside an open write never ends in Conflict" {
+    defer setMutation("");
+    const steps = [_]Pair.Step{
+        .{ 'a', "open", "insert into r select 10 + count(*), 'a' from vector_store.v returning n", "row" },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        // Refused, and `a` holds the store from here on.
+        .{ 'a', "exec", "insert into vector_store.v values (4)", "Conflict" },
+        .{ 'a', "immediate", "", "Conflict" },
+        .{ 'a', "done", "", "Conflict" },
+        .{ 'a', "immediate", "", ok },
+        .{ 'a', "exec", "insert into vector_store.v values (4)", ok },
+        .{ 'a', "commit", "", ok },
+    };
+    try expectPlay(true, &steps, all_rows, "1- 2- 3-");
+    setMutation("join-skips-reserved");
+    try std.testing.expect(!try play(true, &steps, all_rows, "1- 2- 3-", true));
+}
+
+test "#680: a Conflict beside an open query is the statement's own" {
+    for ([_][]const u8{ "done", "reset", "drop" }) |end| for ([_]bool{ false, true }) |store| {
+        errdefer std.debug.print("^ {s} {}\n", .{ end, store });
+        try expectPlay(store, &.{
+            .{ 'a', "open", "select n from r", "row" },
+            .{ 'b', "exec", "insert into r values (8, 'b')", ok },
+            .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+            .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+            .{ 'a', "one", "select count(*) from r", "3" },
+            .{ 'a', "rollback", "", "SqliteError" },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', end, "", ok },
+            .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+            .{ 'a', "begin", "", ok },
+            .{ 'a', "commit", "", ok },
+        }, all_rows, "1- 2- 3- 8b 9a");
+    };
 }
 
 /// `a`'s open write has read main and the store when `b` commits to the

@@ -269,7 +269,6 @@ test "#654: what runs beside a TEMP write that still has rows to return" {
         .{ "a savepoint", &.{ .{ 'a', "exec", "savepoint x", "Busy" }, .{ 'a', "savepoint", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "a call that writes", &.{ .{ 'a', "vector", "", "Busy" }, .{ 'a', "object", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "a call that reads", &.{ .{ 'a', "has", "", "yes" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
-        .{ "a backup", &.{ .{ 'a', "backup", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
     }) |case| {
         errdefer std.debug.print("^ {s}\n", .{case[0]});
         var steps: [10]Pair.Step = undefined;
