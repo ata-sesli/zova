@@ -1364,6 +1364,29 @@ const spill_betweens = [_]Between{
     .{ .what = "one", .sql = "insert into r values (9, 'i') returning n", .got = "9", .rows = "9i" },
 };
 
+test "#658: after a failed commit of a function's writes, the query starts again and does not go on" {
+    var pair: Pair = undefined;
+    try pair.init(true);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    try pair.a.installExtension("trgm");
+    try pair.a.exec("select zova_trgm_create_index('docs')");
+    const put = "select zova_trgm_put('docs', 'doc:' || n, 'record', 'messages', cast(n as text), 'text ' || w), n from r";
+    const count = "select count(*) from _zova_ext_trgm_documents";
+    _ = try pair.run(&pair.a, "open", put);
+    try std.testing.expectEqualStrings("1", try Pair.value(&pair.b, count));
+    try pair.b.exec("insert into vector_store.v values (3)");
+    // The error replaces the second row, and nothing of it is saved.
+    try std.testing.expectError(error.Conflict, pair.run(&pair.a, "next", ""));
+    try std.testing.expectEqualStrings("1", try Pair.value(&pair.b, count));
+    try pair.b.exec("insert into r values (20, 'b')");
+    // As after any error, the next step runs the query from its start.
+    try std.testing.expectEqualStrings("row", try pair.run(&pair.a, "next", ""));
+    try std.testing.expectEqual(1, pair.open[0].?.columnInt64(1));
+    _ = try pair.run(&pair.a, "done", "");
+    try pair.finish(count, "4");
+}
+
 test "#657: an open write's spilled pages are never mixed with another handle's commits" {
     for (spill_betweens) |x| {
         try std.testing.expect(try spill("400", "5", x, false));
