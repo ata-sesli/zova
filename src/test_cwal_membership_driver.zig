@@ -45,11 +45,13 @@
 //!                                standby with its source
 //!   (`reader` also reports a snapshot with fewer rows than an earlier one)
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const replication = @import("replication.zig");
+const os = cwal.os;
 
 const Database = zova.Database;
 const gpa = std.heap.c_allocator;
@@ -60,17 +62,21 @@ var out_buf: [4096]u8 = undefined;
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     const text = std.fmt.bufPrint(&out_buf, fmt ++ "\n", args) catch return;
-    _ = std.c.write(1, text.ptr, text.len);
+    os.append(stdout(), text);
+}
+
+/// Standard output, as the OS layer takes it.
+fn stdout() c_int {
+    if (builtin.os.tag != .windows) return 1;
+    return @truncate(@as(isize, @bitCast(@intFromPtr(std.os.windows.peb().ProcessParameters.hStdOutput))));
 }
 
 fn sleepMs(ms: u64) void {
-    _ = std.c.nanosleep(&.{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) }, null);
+    os.sleepNs(ms * std.time.ns_per_ms);
 }
 
 fn nowMs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+    return os.monotonicNs() / std.time.ns_per_ms;
 }
 
 var path_buf: [8][1024]u8 = undefined;
@@ -96,7 +102,7 @@ fn storeName(buf: []u8, i: usize) []const u8 {
 
 fn storeCountOnDisk(dir: []const u8) usize {
     var i: usize = 1;
-    while (std.c.access(storePath(dir, i), std.c.F_OK) == 0) i += 1;
+    while (os.exists(storePath(dir, i))) i += 1;
     return i - 1;
 }
 
@@ -116,7 +122,7 @@ fn create(dir: []const u8, stores: usize, bound: usize, split: bool) !void {
     try db.sqlite_db.exec("create table t(k text primary key, s text not null)");
     if (split) {
         // The split's target file is created by the split itself.
-        for (1..stores + 1) |i| _ = std.c.unlink(storePath(dir, i));
+        for (1..stores + 1) |i| os.unlink(storePath(dir, i)) catch {};
         try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
         return;
     }
@@ -155,11 +161,16 @@ fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize, pause_ms: u
     }
     var k: usize = 0;
     var failures: usize = 0;
+    // A set that starts with bound stores has no collection in main.
+    var had_stores = false;
     while (k < count) {
         boundNames(&db, &names) catch |err| {
             if (!retriable(err)) return err;
             continue;
         };
+        // Two churners can unbind the last two stores at the same time: wait
+        // until one is bound again.
+        if (names.items.len != 0) had_stores = true else if (had_stores) continue;
         var key_buf: [64]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buf, "{s}-{d}", .{ tag, k });
         const store: []const u8 = if (names.items.len == 0) "" else names.items[random.uintLessThan(usize, names.items.len)];
@@ -170,7 +181,7 @@ fn writer(dir: []const u8, tag: []const u8, seed: u64, count: usize, pause_ms: u
                 return err;
             }
             failures += 1;
-            if (std.c.getenv("MEMB_DEBUG") != null) say("retry {s} {s}", .{ key, @errorName(err) });
+            if (os.getenv("MEMB_DEBUG") != null) say("retry {s} {s}", .{ key, @errorName(err) });
             continue;
         };
         say("ack {s}", .{key});
@@ -335,7 +346,7 @@ fn member(dir: []const u8, op: []const u8, i: usize) !void {
     } else if (std.mem.eql(u8, op, "unbind")) {
         try db.unbindNamedStore(.vector, name);
     } else if (std.mem.eql(u8, op, "split")) {
-        _ = std.c.unlink(storePath(dir, i));
+        os.unlink(storePath(dir, i)) catch {};
         _ = try db.splitNamedStore(.vector, "default", storePath(dir, i));
     } else return error.Usage;
     say("done {s} {s} events={d}", .{ op, name, cwal.fault.count() });
@@ -375,7 +386,7 @@ fn churn(dir: []const u8, seed: u64, count: usize) !void {
                 return err;
             }
             retried += 1;
-            if (std.c.getenv("MEMB_DEBUG") != null) say("retry {s} {s} {s}", .{ if (bound) "unbind" else "bind", name, @errorName(err) });
+            if (os.getenv("MEMB_DEBUG") != null) say("retry {s} {s} {s}", .{ if (bound) "unbind" else "bind", name, @errorName(err) });
             continue;
         };
         say("ack {s} {s}", .{ if (bound) "unbind" else "bind", name });
@@ -483,11 +494,11 @@ fn checkFree(dir: []const u8, list: *const zova.StoreList) !usize {
     // unlink must not delete a store.
     var probe_buf: [1024]u8 = undefined;
     const probe_main = try std.fmt.bufPrintSentinel(&probe_buf, "{s}/probe.zova", .{dir}, 0);
-    _ = std.c.unlink(probe_main);
+    os.unlink(probe_main) catch {};
     var probe = try Database.create(probe_main);
     defer {
         probe.deinit();
-        _ = std.c.unlink(probe_main);
+        os.unlink(probe_main) catch {};
     }
     var owned: usize = 0;
     var name_buf: [16]u8 = undefined;
@@ -534,7 +545,7 @@ const StoreFiles = struct {
             try files.set(i, row.path);
         }
         var i: usize = 1;
-        while (std.c.access(storePath(dir, i), std.c.F_OK) == 0) : (i += 1) {
+        while (os.exists(storePath(dir, i))) : (i += 1) {
             if (files.path(i) == null) try files.set(i, storePath(dir, i));
         }
         return files;
@@ -603,8 +614,8 @@ fn bindOne(dir: []const u8, seed: u64) !void {
     }
     var rng = std.Random.DefaultPrng.init(seed);
     const i = free.items[rng.random().uintLessThan(usize, free.items.len)];
-    const file: [:0]const u8 = if (files.path(i)) |p| (if (std.c.access(p, std.c.F_OK) == 0) p else null) orelse storePath(dir, i) else storePath(dir, i);
-    if (std.c.access(file, std.c.F_OK) != 0) try newStore(dir, file);
+    const file: [:0]const u8 = if (files.path(i)) |p| (if (os.exists(p)) p else null) orelse storePath(dir, i) else storePath(dir, i);
+    if (!os.exists(file)) try newStore(dir, file);
     const name = storeName(&name_buf, i);
     const end = nowMs() + 60_000;
     while (true) break db.bindNamedStore(.vector, name, file) catch |err| {
@@ -623,11 +634,11 @@ fn newStore(dir: []const u8, file: [:0]const u8) !void {
     try zova.createVectorStore(file);
     var scratch_buf: [1024]u8 = undefined;
     const scratch = try std.fmt.bufPrintSentinel(&scratch_buf, "{s}/scratch.zova", .{dir}, 0);
-    _ = std.c.unlink(scratch);
+    os.unlink(scratch) catch {};
     var db = try Database.create(scratch);
     defer {
         db.deinit();
-        _ = std.c.unlink(scratch);
+        os.unlink(scratch) catch {};
     }
     try db.bindNamedStore(.vector, "n", file);
     const view = try (try db.storeView(.vector, "n")).vectors();
@@ -687,16 +698,13 @@ fn openRetry(path: [:0]const u8) !Database {
 }
 
 fn readWhole(path: [:0]const u8) !?[]u8 {
-    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
-    const size = std.c.lseek(fd, 0, std.c.SEEK.END);
-    if (size < 0 or std.c.lseek(fd, 0, std.c.SEEK.SET) != 0) return error.ReadFailed;
-    const bytes = try gpa.alloc(u8, @intCast(size));
+    const fd = os.open(path, .{}) catch return null;
+    defer os.close(fd);
+    const bytes = try gpa.alloc(u8, @intCast(os.fileSize(fd) orelse return error.ReadFailed));
     errdefer gpa.free(bytes);
     var at: usize = 0;
     while (at < bytes.len) {
-        const n = std.c.read(fd, bytes[at..].ptr, bytes.len - at);
+        const n = os.pread(fd, bytes[at..].ptr, bytes.len - at, at);
         if (n <= 0) return error.ReadFailed;
         at += @intCast(n);
     }
@@ -707,19 +715,17 @@ fn readWhole(path: [:0]const u8) !?[]u8 {
 fn writeWhole(path: [:0]const u8, bytes: []const u8) !void {
     var tmp_buf: [1024]u8 = undefined;
     const tmp = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}.tmp", .{path}, 0);
-    const fd = std.c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o644));
-    if (fd < 0) return error.WriteFailed;
-    var at: usize = 0;
-    while (at < bytes.len) {
-        const n = std.c.write(fd, bytes[at..].ptr, bytes.len - at);
-        if (n <= 0) {
-            _ = std.c.close(fd);
-            return error.WriteFailed;
+    {
+        const fd = os.open(tmp, .{ .access = .write, .create = true, .truncate = true }) catch return error.WriteFailed;
+        defer os.close(fd);
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = os.pwrite(fd, bytes[at..].ptr, bytes.len - at, at);
+            if (n <= 0) return error.WriteFailed;
+            at += @intCast(n);
         }
-        at += @intCast(n);
     }
-    _ = std.c.close(fd);
-    if (std.c.rename(tmp, path) != 0) return error.WriteFailed;
+    os.rename(tmp, path) catch return error.WriteFailed;
 }
 
 fn envelopePath(stage: []const u8, k: u64) [:0]const u8 {
@@ -873,7 +879,7 @@ fn applyLoop(dir: []const u8, stage: []const u8) !void {
         if (try readWhole(path)) |bytes| {
             defer gpa.free(bytes);
             try standby.receive(bytes);
-            _ = std.c.unlink(path);
+            os.unlink(path) catch {};
             worked = true;
         }
         const p = standby.positions();
@@ -889,7 +895,7 @@ fn applyLoop(dir: []const u8, stage: []const u8) !void {
         // Envelopes the shipper wrote again after their receipt.
         if (nowMs() - cleaned_ms > 10_000) {
             var k = now.received.k;
-            while (k > 0 and k + 2 * ship_window > now.received.k) : (k -= 1) _ = std.c.unlink(envelopePath(stage, k));
+            while (k > 0 and k + 2 * ship_window > now.received.k) : (k -= 1) os.unlink(envelopePath(stage, k)) catch {};
             cleaned_ms = nowMs();
         }
         if (!worked) sleepMs(2);
