@@ -304,6 +304,14 @@ try {
   await status(db.savepoint("fk", sp => sp.query("INSERT INTO fc VALUES (99)")), "ZOVA_CONSTRAINT");
   await status(db.commit(), "ZOVA_SQLITE_ERROR");
   assert((await db.query("SELECT count(*) FROM fc")).rows[0][0] === 0n, "a failed savepoint release is undone");
+  // SQLite releases no savepoint while a write still runs.
+  const halfWrite = await db.prepare("INSERT INTO fp VALUES (7), (8) RETURNING id");
+  let unfinished;
+  try { await db.savepoint("rw", () => halfWrite.step()); } catch (error) { unfinished = error; }
+  assert(unfinished instanceof ZovaError, "a savepoint beside a running write fails");
+  await halfWrite.finalize();
+  await status(db.commit(), "ZOVA_SQLITE_ERROR");
+  assert((await db.query("SELECT count(*) FROM fp")).rows[0][0] === 0n, "the savepoint's transaction is rolled back");
   await db.exec("PRAGMA foreign_keys = OFF; DROP TABLE fc; DROP TABLE fp");
   // Statements step one row at a time.
   const stepper = await db.prepare("SELECT ?1 AS i, :f AS f, :t AS t, ?4 AS b, NULL AS n");
