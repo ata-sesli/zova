@@ -30,14 +30,15 @@ from runs import Runs, need_binary, say
 # repair lock, refuses with ProtocolViolation instead of Busy, and no WAL
 # changes. Only the pair with no-backfill-check truncates the WALs after the
 # outsider's checkpoint (supporting evidence). no-backfill-check also fails
-# both R3 cases. no-root-check and no-torn-page-check are caught by Zig
+# all four R3 cases. no-root-check and no-torn-page-check are caught by Zig
 # crash-image tests in src/cwal/cwal_tests.zig (zig build test-cwal).
 MUTATIONS = [
     ("no-repair-lock", ["R6: same, outsider stays open", "R6: foreign ckpt attempt before truncation"]),
     ("no-repair-lock,no-backfill-check",
      ["R6: foreign ckpt during recovery, outsider dies", "R6: same, outsider stays open",
       "R6: foreign ckpt attempt before truncation", "R3: foreign checkpoint + late alone",
-      "R3: same, opener holds another set"]),
+      "R3: same, opener holds another set", "R3: the shared page kept",
+      "R3: page kept, opener holds another set"]),
 ]
 
 
