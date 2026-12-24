@@ -1023,6 +1023,8 @@ from two commits.
 A backup or compaction returns `Busy`, and writes no file, while a write outside
 a transaction still runs on the same handle, such as an `insert` whose
 `returning` rows are not all read. Read the rows or reset the statement first.
+A backup inside a transaction returns `Busy` as well when that transaction has
+uncommitted changes in any file of the set; one that only read does not stop it.
 
 A single-file compaction holds the read it copies the stores in until they are
 all copied, so the write-ahead logs cannot be reset meanwhile and can grow when

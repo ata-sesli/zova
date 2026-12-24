@@ -392,3 +392,50 @@ test "a copy beside an unfinished RETURNING write is refused and the write keeps
         try std.testing.expectEqual(count, try readInt(&copied, "select count(*) from r"));
     };
 }
+
+test "a copy inside a transaction holds no uncommitted change, and one that only read still copies (#665)" {
+    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
+        if (protocol == .cwal and !cwal_set.available) continue;
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        var db = try Database.open(try createSet(&dir, protocol));
+        defer db.deinit();
+        try db.exec("create temp table own(x)");
+        try commitAll(&db, 1);
+
+        for ([_]enum { main, object, vector, graph }{ .main, .object, .vector, .graph }) |member|
+            for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
+                try db.begin();
+                switch (member) {
+                    .main => try db.exec("insert into t values (2)"),
+                    .object => _ = try db.putObject("commit-2"),
+                    .vector => try db.putVector("v", "commit-2", .{ .f32 = &.{ 1, 2 } }),
+                    .graph => {
+                        try db.putGraphNode(.{ .graph_name = "g", .node_id = "commit-2", .kind = "k" });
+                        try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = "root", .edge_type = "e", .to_node_id = "commit-2" });
+                    },
+                }
+                // A single-file compaction runs in no transaction at all.
+                const refusal: anyerror = if (copy == .compact and !files) error.ObjectTransactionActive else error.Busy;
+                try std.testing.expectError(refusal, copyWith(&db, &dir, copy, files));
+                try expectNoCopy(&dir);
+                // The transaction is still open with its write.
+                try std.testing.expect(std.mem.indexOfScalar(bool, &try members(&db, 2), true) != null);
+                try db.rollback();
+            };
+
+        for ([_]bool{ false, true }) |files| {
+            try db.begin();
+            defer db.rollback() catch {};
+            _ = try members(&db, 1);
+            // A TEMP table is in no file of the set.
+            try db.exec("insert into own values (1)");
+            try copyWith(&db, &dir, .backup, files);
+            var copied = try Database.open(try dir.path(5, "copy.zova"));
+            defer copied.deinit();
+            try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copied, 1));
+            try std.testing.expectEqual([4]bool{ false, false, false, false }, try members(&copied, 2));
+            try std.Io.Dir.cwd().deleteFile(std.testing.io, try dir.path(5, "copy.zova"));
+        }
+    }
+}

@@ -1105,7 +1105,9 @@ typedef struct zova_convert_sqlite_to_zova_request {
  *
  * Backup and compact return ZOVA_BUSY and write no file while a write outside
  * a transaction still runs on the same handle, such as an INSERT whose
- * RETURNING rows are not all read.
+ * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a
+ * transaction with uncommitted changes in any file of the set; one that only
+ * read does not stop it.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;
