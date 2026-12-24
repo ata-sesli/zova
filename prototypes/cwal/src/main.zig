@@ -1554,8 +1554,12 @@ fn committedAs(conn: *const Conn) u64 {
 /// which a finished checkpoint sets, or if a page in the database file is
 /// the one of a later frame, which also shows a checkpoint that was killed
 /// or whose nBackfill a rebuild set back to 0. A page that no frame changed
-/// counts as copied, and so does a lock or a file this cannot get.
+/// counts as copied, and so does whatever cannot be checked: a lock or a
+/// file this cannot get, a database file that ends inside the page, and a
+/// value that recovery lowered since `snapshotIntact` saw it, whose frames
+/// may be gone.
 fn copiedPastSnapshot(conn: *Conn) bool {
+    var raised = false;
     for (0..cwal.max_members) |m| {
         const f = conn.member_db[m] orelse continue;
         const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
@@ -1564,6 +1568,7 @@ fn copiedPastSnapshot(conn: *Conn) bool {
         const end = conn.snapshot_mx[m];
         const seen = @atomicLoad(u32, attempted, .seq_cst);
         if (seen <= end) continue;
+        raised = true;
         const db = walFile(conn, m, c.SQLITE_FCNTL_FILE_POINTER) orelse return true;
         const wal = walFile(conn, m, c.SQLITE_FCNTL_JOURNAL_POINTER) orelse return true;
         const lock = db.*.pMethods.*.xShmLock.?;
@@ -1574,12 +1579,13 @@ fn copiedPastSnapshot(conn: *Conn) bool {
             sys.sleepUs(100);
         }
         _ = lock(db, ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
-        const last = @max(seen, @atomicLoad(u32, attempted, .seq_cst));
-        const copied = @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last);
+        const last = @atomicLoad(u32, attempted, .seq_cst);
+        const copied = last < seen or @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last);
         out("{s} member {d}: snapshot at frame {d}, nBackfillAttempted {d}, nBackfill {d}\n", .{ if (copied) "COPIED" else "raised", m, end, last, @atomicLoad(u32, backfill, .seq_cst) });
         if (copied) return true;
     }
-    return false;
+    if (!raised) out("COPIED unknown: nBackfillAttempted was lowered before it could be checked\n", .{});
+    return !raised;
 }
 
 /// The member's database or WAL file as SQLite has it open. Opening it again
@@ -1615,6 +1621,8 @@ fn pageOfLaterFrame(db: *c.sqlite3_file, wal: *c.sqlite3_file, end: u32, last: u
     if (wal.pMethods.*.xRead.?(wal, &header, 32, 0) != c.SQLITE_OK) return true;
     const size = std.mem.readInt(u32, header[8..12], .big);
     if (size < 512 or size > 65536) return true;
+    var db_size: i64 = 0;
+    if (db.pMethods.*.xFileSize.?(db, &db_size) != c.SQLITE_OK or @mod(db_size, size) != 0) return true;
     later: for (end + 1..last + 1) |n| {
         if (!later.read(wal, @intCast(n), size)) return true;
         const pgno = std.mem.readInt(u32, later.header[0..4], .big);
