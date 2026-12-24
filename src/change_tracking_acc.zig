@@ -370,6 +370,7 @@ fn bindKey(s: *c.sqlite3_stmt, key: []const u8, len: u8, first: c_int) Error!usi
 }
 
 /// Column `i` of a serialized key, as a result, borrowing its bytes.
+// badbox-ignore zig/borrowed-sql-result: only the flush's own statement sees rows, and the keys are freed after it
 fn resultColumn(ctx: ?*c.sqlite3_context, key: []const u8, i: usize) void {
     var at: usize = 0;
     var col: usize = 0;

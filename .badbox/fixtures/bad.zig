@@ -15,3 +15,8 @@ fn compactTo(self: *Database, path: [:0]const u8) Error!void {
     try self.vacuumInto(path);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    c.sqlite3_result_text(ctx, row.id.ptr, @intCast(row.id.len), null);
+    c.sqlite3_result_blob64(ctx, row.key.ptr, row.key.len, null);
+}

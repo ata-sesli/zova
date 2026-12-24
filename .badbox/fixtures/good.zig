@@ -21,3 +21,8 @@ fn copyInto(self: *Database, path: [:0]const u8) Error!void {
     defer self.endRead(read_scope);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    sqlite.resultText(ctx, row.id);
+    c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
+}
