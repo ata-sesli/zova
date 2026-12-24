@@ -265,6 +265,42 @@ test "SQL that starts a transaction does so whatever stands before its first wor
     };
 }
 
+test "a reader's SQL transaction reads every member at the commit it started at (#683)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+    var writer = try Database.open(paths.main);
+    defer writer.deinit();
+    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
+    defer reader.deinit();
+
+    var commits: usize = 0;
+    // `first_read`: the transaction reads main before the commit, or nothing.
+    for (sql_starts) |start| for ([_][]const u8{ "begin", "savepoint s", "begin immediate", "begin exclusive" }) |words| for ([_]bool{ true, false }) |first_read| {
+        var buffer: [64]u8 = undefined;
+        const sql = try std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ start, words }, 0);
+        errdefer std.debug.print("\"{f}\", first read {}\n", .{ std.zig.fmtString(sql), first_read });
+        const before = try rows(&writer);
+        try reader.exec(sql);
+        if (first_read) try std.testing.expectEqual(before, try rows(&reader));
+        commits += 1;
+        var id_buffer: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "read-{d}", .{commits});
+        try writer.begin();
+        try writer.exec("insert into t values (1)");
+        try writer.putVector("v", id, .{ .f32 = &.{ 1, 2 } });
+        try writer.commit();
+        try std.testing.expect(!try reader.hasVector("v", id));
+        try std.testing.expectEqual(before, try rows(&reader));
+        try std.testing.expectError(error.ReadOnly, reader.exec("insert into t values (3)"));
+        try reader.exec(if (first_read) "rollback" else if (words[0] == 's') "release s" else "commit");
+        try std.testing.expect(try reader.hasVector("v", id));
+        try std.testing.expectEqual(before + 1, try rows(&reader));
+    };
+}
+
 test "a commit whose snapshot another writer changed returns Conflict" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
