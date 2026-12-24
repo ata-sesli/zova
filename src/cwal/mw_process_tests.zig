@@ -3338,6 +3338,35 @@ fn recoveredAgain(comptime kill: [:0]const u8, comptime deaths: []const [:0]cons
     }.run;
 }
 
+/// E1: recovery dies after it emptied m1's WAL, while no live handle has m1
+/// mapped. d maps it next, and SQLite makes a new wal-index from the emptied
+/// WAL: nothing in its header comes from the window's saved one or from the
+/// WAL's, so a read's cut must be that header itself (`takeCut`). d reads
+/// the cut before t1, and recovery leaves it on every member.
+fn emptiedUnmapped(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const w = try s.proc("w", .{ .env = &.{.{ "CWAL_KILL", "fence-truncated-m1" }} });
+    try fillWal(s, d, true);
+    const before = View.of(d.read());
+    s.note("d detaches m1: {?s}", .{d.call("away 1", .{})});
+    _ = a.begin(1, 0, 7, 'd');
+    for (0..3) |m| _ = a.put(m, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    const res = w.begin(4, 0, 2, 'd');
+    s.note("w begin, to die at fence-truncated-m1: {?s}", .{res});
+    w.kill();
+    if (res != null or walSize(s, 1) != 32) s.violation("HARNESS w did not die with m1's WAL emptied: {?s}, {d} bytes", .{ res, walSize(s, 1) });
+    expectView(s, d, "with a new wal-index", &before);
+    // Recovery's own header has the WAL's salts, a rebuilt one has none.
+    var h: [96]u8 = undefined;
+    try shmHeader(s, 1, &h);
+    const index = try WalIndex.of(s, "after that read");
+    if (h[12] != 1 or index.mx != 0 or !std.mem.allEqual(u8, h[32..40], 0)) s.violation("HARNESS m1's wal-index was not rebuilt from the emptied WAL", .{});
+    try recoveredAll(s, d, &before);
+}
+
 /// E2: t1's first WAL sync fails, and it dies once its rollback has emptied
 /// m1's WAL, which t1 had restarted.
 fn discardDied(s: *Scenario) !void {
@@ -4306,14 +4335,20 @@ test "mw E1 recovery dies after it emptied a restarted WAL, and again (#416)" {
             try directed(name ++ "fence-published-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-published-m1", third }, true), &.{.declared}, &.{});
         // The second recovery finds the two header copies different, or the
         // wal-index SQLite rebuilt from the whole WAL, with t1's frames.
-        const edited: []const Run = if (sqliteAsserts()) &.{.{ .mode = .declared, .mutate = "empty-cut-edited" }} else &.{};
-        try directed(name ++ "fence-header-m1, reads", 3, recoveredAgain(dead[1], &.{"fence-header-m1"}, true), both, edited);
+        try directed(name ++ "fence-header-m1, reads", 3, recoveredAgain(dead[1], &.{"fence-header-m1"}, true), both, &.{});
         inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-header-m1", "fence-member-m1" }) |third|
             try directed(name ++ "fence-header-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-header-m1", third }, false), &.{.declared}, &.{});
         inline for (.{ "fence-reserved", "fence-header-m1", "fence-published-m1", "fence-truncated-m1", "fence-member-m1" }) |third|
             try directed(name ++ "fence-header-m1, reads, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-header-m1", third }, true), &.{.declared}, &.{});
         try directed(name ++ "fence-member-m1, fence-member-m1", 3, recoveredAgain(dead[1], &.{ "fence-member-m1", "fence-member-m1" }, true), &.{.declared}, &.{});
     }
+}
+
+test "mw E1 a wal-index made anew from a WAL that recovery emptied (#416)" {
+    // SQLite's assertions refuse a snapshot that differs from an empty WAL's
+    // header; without them it reads the same.
+    const edited: []const Run = if (sqliteAsserts()) &.{.{ .mode = .declared, .mutate = "empty-cut-edited" }} else &.{};
+    try directed("E1 emptied WAL, m1 mapped anew", 3, emptiedUnmapped, both, edited);
 }
 
 test "mw E1 recovery of a restarted WAL dies as it lowers nBackfillAttempted (#416)" {
