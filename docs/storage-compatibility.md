@@ -1030,12 +1030,13 @@ A single-file compaction holds the read it copies the stores in until they are
 all copied, so the write-ahead logs cannot be reset meanwhile and can grow when
 other handles write. `VACUUM INTO` reads main before that read starts. When
 another handle commits to main in between, the compaction copies main a second
-time, page by page, and runs `VACUUM` on that copy. That takes longer, and for
-a while needs disk space for a full copy of main, the compacted copy in
-SQLite's temporary directory, and the copy's write-ahead log. This second pass
-runs on a connection of its own: it fails with `SqliteError` when an index of
-main uses an SQL function the application registered, and then the compaction
-leaves no file. A commit that only writes to stores causes no second pass.
+time, page by page, and compacts that copy into another new file. That takes
+longer, and for a while needs disk space beside the destination for a full copy
+of main and the compacted one; so does every compaction into store files. The
+second pass of a single-file compaction runs on a connection of its own: it
+fails with `SqliteError` when an index of main uses an SQL function the
+application registered, and then the compaction leaves no file. A commit that
+only writes to stores causes no second pass.
 
 The single-file copy holds only Zova's own storage of each store. Since 2.0.0
 it refuses a set with a table, index, view or trigger in a store file that Zova
