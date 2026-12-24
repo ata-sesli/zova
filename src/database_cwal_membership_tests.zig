@@ -2126,10 +2126,11 @@ test "#305 mutation rollback-cut-first: a new handle cannot open the set" {
 
 /// A commit to main and the store that dies at each CWAL event in turn, then
 /// a query through a reader and a writer that were open before. The query
-/// starts with `start` and must see the commit whole or not at all, and never
-/// one that recovery rolls back. Returns how many saw anything else, on the
-/// reader and on the writer.
-fn deadCommitQueries(start: []const u8) ![2]usize {
+/// starts with `start`, in the transaction that the SQL `begin` starts if
+/// any, and must see the commit whole or not at all, and never one that
+/// recovery rolls back. Returns how many saw anything else, on the reader
+/// and on the writer.
+fn deadCommitQueries(begin: ?[:0]const u8, start: []const u8) ![2]usize {
     const write = struct {
         fn write(main: [:0]const u8, at: [:0]const u8) !void {
             var db = try Database.open(main);
@@ -2164,6 +2165,8 @@ fn deadCommitQueries(start: []const u8) ![2]usize {
                 .killed => {},
             }
             for ([_]*Database{ &r, &w }, &seen) |db, *rows| {
+                if (begin) |text| try db.exec(text);
+                defer if (begin != null) db.exec("rollback") catch {};
                 var sql: [160]u8 = undefined;
                 var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&sql, "{s}select (select count(*) from t), (select count(*) - 1 from vector_store._zova_vectors)", .{start}, 0));
                 defer stmt.deinit();
@@ -2181,7 +2184,7 @@ fn deadCommitQueries(start: []const u8) ![2]usize {
         }
     }
     try std.testing.expect(rolled_back != 0);
-    std.debug.print("a query that starts with \"{f}\": {d} deaths, {d} rolled back, wrong rows: {d} reader, {d} writer\n", .{ std.zig.fmtString(start), at - 1, rolled_back, wrong[0], wrong[1] });
+    std.debug.print("a query after \"{f}\" that starts with \"{f}\": {d} deaths, {d} rolled back, wrong rows: {d} reader, {d} writer\n", .{ std.zig.fmtString(begin orelse ""), std.zig.fmtString(start), at - 1, rolled_back, wrong[0], wrong[1] });
     return wrong;
 }
 
@@ -2189,8 +2192,18 @@ test "#656: a query sees no commit that died, whatever stands before its first w
     if (!cwal_set.available) return error.SkipZigTest;
     var wrong: usize = 0;
     for ([_][]const u8{ "", "-- c\n", ";", "\xef\xbb\xbf", "\xef\xbb\xbf /* c */ ;;\n" }) |start| {
-        const counts = try deadCommitQueries(start);
+        const counts = try deadCommitQueries(null, start);
         wrong += counts[0] + counts[1];
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "#684: an SQL transaction on a writer sees no commit that died, whatever stands before its first word" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for ([_][:0]const u8{ "begin", "\xef\xbb\xbfbegin", ";/* c */savepoint s" }) |begin| {
+        const counts = try deadCommitQueries(begin, "");
+        wrong += counts[1];
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }

@@ -72,6 +72,24 @@ rule zig/autocommit-is-not-idle for zig {
   }
 }
 
+# #656: whether a statement is a query was decided from its first word, after
+# whitespace and comments only. SQLite also accepts a byte order mark and empty
+# statements there, so such a query got no read of the set. `SqlWords` skips all
+# of them.
+rule zig/sql-word-without-sqlwords for zig {
+  summary "A statement's SQL is read by hand to find its first word"
+  find code(callee, text_arg) `callee(text_arg)`
+  where text(callee) matches "\\bsqlAfterTrivia$"
+  where text(text_arg) matches "\\bsqlite3_sql\\("
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A byte order mark or a `;` before the first word hides it; read the words with `SqlWords.of`"
+    evidence "statements read by hand"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -102,4 +120,12 @@ test zig/store-copy-without-set-read "accepts a copy inside a read" {
 test zig/autocommit-is-not-idle "reports an autocommit check" {
   input "fixtures/bad.zig"
   expect findings 1
+}
+test zig/sql-word-without-sqlwords "reports a first word read by hand" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/sql-word-without-sqlwords "accepts SqlWords" {
+  input "fixtures/good.zig"
+  expect findings 0
 }

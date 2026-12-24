@@ -1257,14 +1257,10 @@ const StatementKind = enum { begin, begin_immediate, savepoint, other };
 /// What a statement in autocommit mode does to the transaction, from its
 /// leading keywords.
 fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
-    const text = sqlite.sqlAfterTrivia(std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return .other));
-    var words = std.mem.tokenizeAny(u8, text, " \t\n\r\x0b\x0c;");
-    const first = words.next() orelse return .other;
-    if (std.ascii.eqlIgnoreCase(first, "savepoint")) return .savepoint;
-    if (!std.ascii.eqlIgnoreCase(first, "begin")) return .other;
-    const second = words.next() orelse return .begin;
-    if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
-    return .begin;
+    var words = sqlite.SqlWords.of(statement);
+    if (words.skip("savepoint")) return .savepoint;
+    if (!words.skip("begin")) return .other;
+    return if (words.skip("immediate") or words.skip("exclusive")) .begin_immediate else .begin;
 }
 
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {

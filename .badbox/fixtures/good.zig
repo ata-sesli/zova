@@ -21,3 +21,8 @@ fn copyInto(self: *Database, path: [:0]const u8) Error!void {
     defer self.endRead(read_scope);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("pragma");
+}
