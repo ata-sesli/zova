@@ -431,10 +431,13 @@ test "a copy inside a transaction holds no uncommitted change, and one that only
             // A TEMP table is in no file of the set.
             try db.exec("insert into own values (1)");
             try copyWith(&db, &dir, .backup, files);
-            var copied = try Database.open(try dir.path(5, "copy.zova"));
-            defer copied.deinit();
-            try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copied, 1));
-            try std.testing.expectEqual([4]bool{ false, false, false, false }, try members(&copied, 2));
+            {
+                var copied = try Database.open(try dir.path(5, "copy.zova"));
+                defer copied.deinit();
+                try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copied, 1));
+                try std.testing.expectEqual([4]bool{ false, false, false, false }, try members(&copied, 2));
+            }
+            // Windows does not delete a file that is open.
             try std.Io.Dir.cwd().deleteFile(std.testing.io, try dir.path(5, "copy.zova"));
         }
     }
