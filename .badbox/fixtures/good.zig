@@ -21,3 +21,12 @@ fn copyInto(self: *Database, path: [:0]const u8) Error!void {
     defer self.endRead(read_scope);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    for (name) |byte| {
+        if (byte == '"') try buffer.append(allocator, '"');
+        try buffer.append(allocator, byte);
+    }
+    try buffer.append(allocator, '"');
+}

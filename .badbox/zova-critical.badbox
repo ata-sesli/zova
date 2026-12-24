@@ -72,6 +72,27 @@ rule zig/autocommit-is-not-idle for zig {
   }
 }
 
+# #676: a fresh build put an index name between quotes without doubling the
+# quotes inside it, so a valid name gave invalid SQL.
+rule zig/identifier-quote-not-doubled for zig {
+  summary "A name is put between quotes unchanged"
+  find code(buffer, gpa, name) `buffer.appendSlice(gpa, name)`
+  where text(name) matches "(^|[._])(name|identifier)$"
+  where match follows any {
+    code(buffer, gpa) `buffer.append(gpa, '"')`
+  }
+  where match precedes any {
+    code(buffer, gpa) `buffer.append(gpa, '"')`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A quote inside the name ends it early; double each one"
+    evidence "names between quotes"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -102,4 +123,12 @@ test zig/store-copy-without-set-read "accepts a copy inside a read" {
 test zig/autocommit-is-not-idle "reports an autocommit check" {
   input "fixtures/bad.zig"
   expect findings 1
+}
+test zig/identifier-quote-not-doubled "reports a name between quotes" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/identifier-quote-not-doubled "accepts doubled quotes" {
+  input "fixtures/good.zig"
+  expect findings 0
 }

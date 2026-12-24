@@ -15,3 +15,9 @@ fn compactTo(self: *Database, path: [:0]const u8) Error!void {
     try self.vacuumInto(path);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    try buffer.appendSlice(allocator, name);
+    try buffer.append(allocator, '"');
+}

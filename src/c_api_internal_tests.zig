@@ -1,6 +1,7 @@
 const std = @import("std");
 const c_api_internal = @import("c_api_internal.zig");
 const databaseHandleRaw = @import("c_api/handles.zig").databaseHandleRaw;
+const FreshBuildHandle = @import("c_api/handles.zig").FreshBuildHandle;
 const setLastErrorCopy = @import("c_api/errors.zig").setLastErrorCopy;
 const emptyExtensionInfo = @import("c_api/results.zig").emptyExtensionInfo;
 const emptyExtensionList = @import("c_api/results.zig").emptyExtensionList;
@@ -5825,4 +5826,141 @@ test "a call on a stepping build's database runs before the next step" {
         try std.testing.expect(!stepper.ended.load(.seq_cst));
     }
     try std.testing.expect(fewest <= 2);
+}
+
+/// A database with tables whose names and index names need quoting, and a
+/// fresh build of it that frees its lists through the test's allocator.
+const FreshIndexCase = struct {
+    db: ?*zova_database = null,
+    build: ?*zova_fresh_build = null,
+
+    const schema =
+        \\create table "select"(v integer, w integer);
+        \\create index a_first on "select"(v);
+        \\create index "b""second" on "select"(w);
+        \\create index """" on "select"(v, w);
+        \\create index "c d'e[f]`g;--é" on "select"(w, v);
+        \\create unique index "where" on "select"(v, w);
+        \\create table Mixed(v integer, w integer);
+        \\create index "m""1" on Mixed(v);
+        \\create temp table other(v integer);
+        \\create index temp.a_first on other(v);
+    ;
+    const names = "select group_concat(name || '|' || sql, char(10) order by name) from main.sqlite_schema where type='index' and tbl_name in ('select','Mixed')";
+
+    fn begin(self: *FreshIndexCase, list_allocator: std.mem.Allocator) !void {
+        try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &self.db, .out_error_message = null }));
+        errdefer self.end();
+        try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = self.db, .sql = schema }));
+        try std.testing.expectEqual(zova_status.OK, zova_fresh_build_begin(&.{ .db = self.db, .out_build = &self.build }));
+        self.handle().list_allocator = list_allocator;
+    }
+
+    fn end(self: *FreshIndexCase) void {
+        zova_fresh_build_destroy(self.build);
+        _ = zova_database_close(self.db);
+    }
+
+    fn handle(self: *FreshIndexCase) *FreshBuildHandle {
+        return @ptrCast(@alignCast(self.build.?));
+    }
+
+    fn load(self: *FreshIndexCase, table: [*:0]const u8, value: i64) zova_status {
+        const columns = [_]?[*:0]const u8{ "v", "w" };
+        const item: zova_fresh_value = .{ .value_type = 1, .int64_value = value, .float64_value = 0, .bytes = null, .bytes_len = 0 };
+        const values = [_]zova_fresh_value{ item, item };
+        return zova_fresh_build_table_rows(&.{ .build = self.build, .table_name = table, .column_names = &columns, .column_count = 2, .values = &values, .row_count = 1 });
+    }
+
+    /// The indexes with their SQL, as text the caller frees.
+    fn indexes(self: *FreshIndexCase) ![]u8 {
+        var stmt = try databaseHandleRaw(self.db).?.db.sqlite_db.prepare(names);
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        return std.testing.allocator.dupe(u8, stmt.columnText(0));
+    }
+};
+
+test "a fresh build works with any index name (#676)" {
+    var case: FreshIndexCase = .{};
+    try case.begin(std.testing.allocator);
+    defer case.end();
+    const before = try case.indexes();
+    defer std.testing.allocator.free(before);
+
+    // A table's name matches in any case, also for the second batch of rows.
+    for ([_][*:0]const u8{ "select", "SELECT", "mixed", "Mixed" }, 1..) |table, value| {
+        try std.testing.expectEqual(zova_status.OK, case.load(table, @intCast(value)));
+    }
+    try std.testing.expectEqual(@as(usize, 6), case.handle().deferred_indexes.items.len);
+    try std.testing.expectEqual(@as(usize, 2), case.handle().prepared_tables.items.len);
+    try std.testing.expectEqual(zova_status.OK, zova_fresh_build_finish(&.{
+        .build = case.build,
+        .out_node_keys = null,
+        .out_node_keys_capacity = 0,
+        .out_edge_keys = null,
+        .out_edge_keys_capacity = 0,
+        .out_profile = null,
+    }));
+
+    const after = try case.indexes();
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    var check = try databaseHandleRaw(case.db).?.db.sqlite_db.prepare("select (select count(*) from \"select\") * 10 + (select count(*) from mixed), integrity_check from pragma_integrity_check");
+    defer check.deinit();
+    try std.testing.expectEqual(sqlite.Step.row, try check.step());
+    try std.testing.expectEqual(@as(i64, 22), check.columnInt64(0));
+    try std.testing.expectEqualStrings("ok", check.columnText(1));
+}
+
+test "a fresh build that cannot drop an index fails and is destroyed safely (#676)" {
+    const Refuse = struct {
+        /// The drop to refuse, counted from 0; sqlite3 asks once per index.
+        nth: usize,
+        seen: usize = 0,
+
+        fn authorize(context: ?*anyopaque, action: c_int, _: [*c]const u8, _: [*c]const u8, _: [*c]const u8, _: [*c]const u8) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (action != sqlite.c.SQLITE_DROP_INDEX) return sqlite.c.SQLITE_OK;
+            defer self.seen += 1;
+            return if (self.seen == self.nth) sqlite.c.SQLITE_DENY else sqlite.c.SQLITE_OK;
+        }
+    };
+    for (0..5) |nth| {
+        var case: FreshIndexCase = .{};
+        try case.begin(std.testing.allocator);
+        defer case.end();
+        const before = try case.indexes();
+        defer std.testing.allocator.free(before);
+        const raw = databaseHandleRaw(case.db).?.db.sqlite_db.handle;
+
+        var refuse: Refuse = .{ .nth = nth };
+        _ = sqlite.c.sqlite3_set_authorizer(raw, Refuse.authorize, &refuse);
+        const status = case.load("select", 1);
+        _ = sqlite.c.sqlite3_set_authorizer(raw, null, null);
+        try std.testing.expect(status != .OK);
+        try std.testing.expectEqual(nth + 1, refuse.seen);
+
+        const after = try case.indexes();
+        defer std.testing.allocator.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+test "a fresh build that runs out of memory at an index is destroyed safely (#676)" {
+    var completed = false;
+    for (0..64) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var case: FreshIndexCase = .{};
+        try case.begin(failing.allocator());
+        defer case.end();
+        const status = case.load("select", 1);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqual(zova_status.OK, status);
+            completed = true;
+            break;
+        }
+        try std.testing.expectEqual(zova_status.OUT_OF_MEMORY, status);
+    }
+    try std.testing.expect(completed);
 }
