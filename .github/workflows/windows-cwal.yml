@@ -61,7 +61,8 @@ jobs:
         # One test of these sweeps every crash point in turn. The online index
         # suite is short.
         suite:
-          - { name: membership crash, steps: test-cwal-membership }
+          - { name: membership crash 1, steps: test-cwal-membership-1 }
+          - { name: membership crash 2, steps: test-cwal-membership-2 }
           - { name: replication crash 1, steps: test-replication-crash-1 }
           - { name: replication crash 2 and online index crash, steps: test-replication-crash-2 test-online-index-crash }
           - { name: replication crash 3, steps: test-replication-crash-3 }

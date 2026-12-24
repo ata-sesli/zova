@@ -1131,33 +1131,33 @@ impl Database {
     ///
     /// An `Err` from `f` rolls back to the savepoint and releases it. So does a
     /// release that fails, such as a commit that breaks a deferred foreign key,
-    /// whose error is returned, and a panic in `f`, which then continues.
+    /// whose error is returned, and a panic in `f`, which then continues. No
+    /// transaction this call started stays open or, after a `Conflict`, blocks
+    /// the handle; one the caller opened does.
     pub fn with_savepoint<T>(
         &mut self,
         name: &str,
         f: impl FnOnce(&mut Database) -> Result<T>,
     ) -> Result<T> {
+        let owned = !self.in_transaction()?;
         self.savepoint(name)?;
         let result = match catch_unwind(AssertUnwindSafe(|| f(self))) {
             Ok(result) => result,
             Err(panic) => {
-                let _ = self.rollback_to_savepoint(name);
-                let _ = self.release_savepoint(name);
+                let _ = self.undo_savepoint(name, owned);
                 resume_unwind(panic);
             }
         };
         match result {
             Ok(value) => {
                 if let Err(error) = self.release_savepoint(name) {
-                    let _ = self.rollback_to_savepoint(name);
-                    let _ = self.release_savepoint(name);
+                    let _ = self.undo_savepoint(name, owned);
                     return Err(error);
                 }
                 Ok(value)
             }
             Err(error) => {
-                self.rollback_to_savepoint(name)?;
-                self.release_savepoint(name)?;
+                self.undo_savepoint(name, owned)?;
                 Err(error)
             }
         }
@@ -1212,6 +1212,34 @@ impl Database {
         };
         self.status(unsafe { zova_sys::zova_database_total_changes(&request) })?;
         Ok(total_changes)
+    }
+
+    /// Whether a transaction the caller started is open, or blocks the handle
+    /// after a `Conflict` until its rollback. For the bindings built on this
+    /// crate.
+    #[doc(hidden)]
+    pub fn in_transaction(&mut self) -> Result<bool> {
+        let mut open = 0;
+        let request = zova_sys::zova_database_in_transaction_request {
+            db: self.raw_ptr(),
+            out_open: &mut open,
+        };
+        self.status(unsafe { zova_sys::zova_database_in_transaction(&request) })?;
+        Ok(open != 0)
+    }
+
+    /// Undo the savepoint `name` and everything after it. If the savepoint
+    /// started its transaction (`owned`), end that too: a write left running
+    /// blocks every release, and a `Conflict` waits for a rollback.
+    #[doc(hidden)]
+    pub fn undo_savepoint(&mut self, name: &str, owned: bool) -> Result<()> {
+        let undone = self
+            .rollback_to_savepoint(name)
+            .and_then(|()| self.release_savepoint(name));
+        if owned && self.in_transaction()? {
+            return self.rollback();
+        }
+        undone
     }
 
     /// Whether any member of this set (main and bound stores) changed since

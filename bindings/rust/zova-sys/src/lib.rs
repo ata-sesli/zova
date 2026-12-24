@@ -1264,6 +1264,12 @@ pub struct zova_database_has_changed_request {
 }
 
 #[repr(C)]
+pub struct zova_database_in_transaction_request {
+    pub db: *mut zova_database,
+    pub out_open: *mut u8,
+}
+
+#[repr(C)]
 pub struct zova_database_notify_request {
     pub db: *mut zova_database,
     pub channel: *const c_char,
@@ -3011,6 +3017,9 @@ extern "C" {
     ) -> zova_status;
     pub fn zova_database_has_changed(
         request: *const zova_database_has_changed_request,
+    ) -> zova_status;
+    pub fn zova_database_in_transaction(
+        request: *const zova_database_in_transaction_request,
     ) -> zova_status;
     pub fn zova_database_notify(request: *const zova_database_notify_request) -> zova_status;
     pub fn zova_database_listen(request: *const zova_database_listen_request) -> zova_status;

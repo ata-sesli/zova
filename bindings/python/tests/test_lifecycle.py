@@ -1,3 +1,4 @@
+import os
 import sqlite3
 
 import pytest
@@ -386,6 +387,55 @@ def test_savepoint_context_undoes_a_failed_release(tmp_path):
                 assert stmt.step() == zova.Step.ROW
                 assert stmt.column_int(0) == 1
                 assert stmt.column_int(1) == 0
+
+
+def test_savepoint_context_ends_the_transaction_it_started(tmp_path):
+    path = str(tmp_path / "owned.zova")
+    with zova.Database.create(path) as db, zova.Database.open(path) as other:
+        db.exec("create table t(v integer)")
+
+        def rows():
+            with other.prepare("select group_concat(v, '') from t") as stmt:
+                assert stmt.step() == zova.Step.ROW
+                return stmt.column_text(0)
+
+        # SQLite releases no savepoint while a write still runs.
+        for fail in (False, True):
+            with pytest.raises((zova.ZovaError, RuntimeError)):
+                with db.savepoint_context("sp"):
+                    running = db.prepare("insert into t values (7), (8) returning v")
+                    assert running.step() == zova.Step.ROW
+                    if fail:
+                        raise RuntimeError("callback")
+            running.close()
+            db.exec("insert into t values (1)")
+        assert rows() == "11"
+
+        if db.commit_protocol != "cwal":
+            assert os.environ.get("ZOVA_REQUIRE_CWAL") != "1"
+            return
+
+        def conflict():
+            with pytest.raises(zova.ZovaError) as exc:
+                with db.savepoint_context("sp"):
+                    db.exec("select count(*) from t")
+                    other.exec("insert into t values (2)")
+                    db.exec("insert into t values (100)")
+            assert exc.value.status_name == "ZOVA_CONFLICT"
+
+        conflict()
+        db.exec("insert into t values (3)")
+        assert rows() == "1123"
+
+        # The caller's transaction waits for the caller's rollback.
+        db.begin()
+        conflict()
+        with pytest.raises(zova.ZovaError) as exc:
+            db.exec("insert into t values (100)")
+        assert exc.value.status_name == "ZOVA_CONFLICT"
+        db.rollback()
+        db.exec("insert into t values (4)")
+        assert rows() == "112324"
 
 
 def test_backup_compact_and_restore(tmp_path):

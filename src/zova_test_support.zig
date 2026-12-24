@@ -353,6 +353,22 @@ pub fn expectSearchIds(results: *const vector.VectorSearchResults, expected: []c
     }
 }
 
+/// Aggregates over `column` of a join `from` that searches a virtual table
+/// once per row of `q` keep the text of an earlier search (#674): they return
+/// what the same query returns over a copy that SQLite made.
+pub fn expectAggregatesKeepText(db: anytype, comptime column: []const u8, comptime from: []const u8, largest: []const u8) !void {
+    inline for ([_][]const u8{ "select max({s})", "select min({s})", "select {s}, min(q.id)", "select {s}, max(q.id)" }, 0..) |select, i| {
+        var copied = try db.prepare(std.fmt.comptimePrint(select ++ " from {s}", .{ column ++ " || ''", from }));
+        defer copied.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try copied.step());
+        var direct = try db.prepare(std.fmt.comptimePrint(select ++ " from {s}", .{ column, from }));
+        defer direct.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try direct.step());
+        try std.testing.expectEqualStrings(copied.columnText(0), direct.columnText(0));
+        if (i == 0) try std.testing.expectEqualStrings(largest, direct.columnText(0));
+    }
+}
+
 pub fn expectSqlPrepareOrStepError(db: anytype, sql: [:0]const u8) !void {
     var stmt = db.prepare(sql) catch return;
     defer stmt.deinit();

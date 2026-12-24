@@ -1064,15 +1064,15 @@ test "online index: a timeout or a stop during a pause leaves the build as betwe
         try testing.expect(!try build.step());
         try testing.expect(build.resume_ns != 0);
         // The pause owed is 9 times the last batch's lock time, its fsyncs
-        // included: unbounded. Owe at least 100 ms, so the step still
-        // pauses once the holder has the lock, and hold the lock 400 ms
-        // past the pause and the 50 ms busy timeout.
-        const now = nowNs();
-        build.resume_ns = @max(build.resume_ns, now + 100 * std.time.ns_per_ms);
-        const owed_ms: i64 = @intCast((build.resume_ns - now) / std.time.ns_per_ms + 1);
-        var holder: LockHolder = .{ .path = path, .hold_ms = owed_ms + 50 + 400 };
+        // included: unbounded. Owe at least 100 ms from when the holder has
+        // the lock, however long it took to start, so the step still
+        // pauses, and hold the lock 400 ms past the pause and the 50 ms busy
+        // timeout.
+        const owed_ms: i64 = @intCast((build.resume_ns -| nowNs()) / std.time.ns_per_ms + 1);
+        var holder: LockHolder = .{ .path = path, .hold_ms = owed_ms + 100 + 50 + 400 };
         const thread = try std.Thread.spawn(.{}, LockHolder.run, .{&holder});
         while (!holder.held.load(.acquire)) std.atomic.spinLoopHint();
+        build.resume_ns = @max(build.resume_ns, nowNs() + 100 * std.time.ns_per_ms);
         const failed = build.step();
         thread.join();
         if (holder.err) |err| return err;

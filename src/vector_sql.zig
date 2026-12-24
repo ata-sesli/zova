@@ -549,7 +549,7 @@ fn searchColumn(cursor: ?*c.sqlite3_vtab_cursor, ctx: ?*c.sqlite3_context, colum
         .rank => c.sqlite3_result_int64(context, @intCast(search_cursor.index + 1)),
         .vector_id => {
             if (row.id) |id| {
-                c.sqlite3_result_text(context, id, @intCast(row.id_len), null);
+                sqlite.resultText(context, id[0..row.id_len]);
             } else {
                 c.sqlite3_result_null(context);
             }

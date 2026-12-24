@@ -761,6 +761,65 @@ func TestWithSavepointUndoesAFailedReleaseAndAPanic(t *testing.T) {
 	}
 }
 
+func TestWithSavepointEndsTheTransactionItStarted(t *testing.T) {
+	path := tempZovaPath(t, "savepoint-owned.zova")
+	db, err := Create(path)
+	must(t, err)
+	defer db.Close()
+	must(t, db.Exec("create table t(v integer)"))
+	other, err := Open(path)
+	must(t, err)
+	defer other.Close()
+
+	// SQLite releases no savepoint while a write still runs.
+	for _, fail := range []bool{false, true} {
+		var running *Stmt
+		err = db.WithSavepoint("sp", func(db *DB) error {
+			var err error
+			running, err = db.Prepare("insert into t values (7), (8) returning v")
+			must(t, err)
+			_, err = running.Step()
+			must(t, err)
+			if fail {
+				return newError(StatusInvalidArgument, "callback")
+			}
+			return nil
+		})
+		if err == nil {
+			t.Fatal("the release succeeded beside a running write")
+		}
+		must(t, running.Close())
+		must(t, db.Exec("insert into t values (1)"))
+	}
+	if got := scalarInt(t, other, "select group_concat(v, '') from t"); got != 11 {
+		t.Fatalf("rows = %d, want the two later writes", got)
+	}
+
+	protocol, err := db.CommitProtocol()
+	must(t, err)
+	if protocol != CommitProtocolCWAL {
+		failIfCWALRequired(t)
+		return
+	}
+	conflict := func(db *DB) error {
+		scalarInt(t, db, "select count(*) from t")
+		must(t, other.Exec("insert into t values (2)"))
+		return db.Exec("insert into t values (100)")
+	}
+	wantStatus(t, db.WithSavepoint("sp", conflict), StatusConflict, "the helper")
+	must(t, db.Exec("insert into t values (3)"))
+	if got := scalarInt(t, other, "select group_concat(v, '') from t"); got != 1123 {
+		t.Fatalf("rows = %d, want 1123", got)
+	}
+
+	// The caller's transaction waits for the caller's rollback.
+	must(t, db.Begin())
+	wantStatus(t, db.WithSavepoint("sp", conflict), StatusConflict, "the helper in a transaction")
+	wantStatus(t, db.Exec("insert into t values (100)"), StatusConflict, "a write before the rollback")
+	must(t, db.Rollback())
+	must(t, db.Exec("insert into t values (4)"))
+}
+
 func scalarInt(t *testing.T, db *DB, sql string) int64 {
 	t.Helper()
 	stmt, err := db.Prepare(sql)

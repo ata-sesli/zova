@@ -1150,6 +1150,12 @@ impl NativeDatabase {
             .map_err(zova_error)
     }
 
+    /// For the savepoint helper in `database.ts`.
+    #[napi]
+    pub fn in_transaction(&self) -> Result<bool> {
+        self.state.database()?.in_transaction().map_err(zova_error)
+    }
+
     #[napi]
     pub fn total_changes(&self) -> Result<BigInt> {
         self.state

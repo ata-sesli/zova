@@ -1102,6 +1102,19 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * "<stem>.<kind>s.<name>.zova", bound to the copied main; none of those files
  * may exist (ZOVA_DESTINATION_EXISTS). In-memory restore holds stores inline
  * and fails with ZOVA_MISUSE for such a set.
+ *
+ * Backup and compact write each file as "<its name>.<random>.unfinished" and
+ * rename it once the whole copy is complete, the main file last. After a crash
+ * such files can be deleted. When another file took a name meanwhile, the call
+ * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
+ * deleted database left a non-empty "-wal" or "-journal" file at one of the
+ * names. The message names that file, and Zova never deletes it.
+ *
+ * Backup and compact return ZOVA_BUSY and write no file while a write outside
+ * a transaction still runs on the same handle, such as an INSERT whose
+ * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a
+ * transaction with uncommitted changes in any file of the set; one that only
+ * read does not stop it.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;
@@ -1122,6 +1135,11 @@ typedef struct zova_database_compact_request {
  * Inside an open transaction zova_database_vacuum, and zova_database_compact
  * on a set without bound stores, return ZOVA_OBJECT_TRANSACTION_ACTIVE and
  * change nothing.
+ *
+ * zova_database_vacuum, and VACUUM run as SQL, return ZOVA_MISUSE and change
+ * nothing while a tracked table has neither a primary key nor an index: its
+ * changes are logged by row number, which VACUUM changes. The error message
+ * names the table. A compact copy keeps the row numbers.
  */
 typedef struct zova_database_backup_progress_request {
     zova_database *db;
@@ -2490,6 +2508,20 @@ typedef struct zova_database_has_changed_request {
     uint8_t *out_changed;
 } zova_database_has_changed_request;
 
+/*
+ * zova_database_in_transaction sets *out_open to 1 while a transaction that
+ * the caller started is open on this handle, and to 0 otherwise. It is open
+ * from a begin, or a savepoint outside a transaction, through a call or SQL
+ * text, until its commit, release or rollback. After ZOVA_CONFLICT ended it on
+ * a CWAL set, it counts as open until the rollback that the handle waits for.
+ * A running query alone is not a transaction. The call only reads the
+ * handle's state: it runs no SQL and reads no file.
+ */
+typedef struct zova_database_in_transaction_request {
+    zova_database *db;
+    uint8_t *out_open;
+} zova_database_in_transaction_request;
+
 typedef struct zova_database_notify_request {
     zova_database *db;
     const char *channel;
@@ -3756,6 +3788,7 @@ zova_status zova_database_last_insert_rowid(const zova_database_last_insert_rowi
 zova_status zova_database_changes(const zova_database_changes_request *request);
 zova_status zova_database_total_changes(const zova_database_total_changes_request *request);
 zova_status zova_database_has_changed(const zova_database_has_changed_request *request);
+zova_status zova_database_in_transaction(const zova_database_in_transaction_request *request);
 zova_status zova_database_notify(const zova_database_notify_request *request);
 zova_status zova_database_listen(const zova_database_listen_request *request);
 zova_status zova_subscription_try_receive(const zova_subscription_try_receive_request *request);
@@ -3849,6 +3882,11 @@ zova_status zova_object_assemble_from_chunks_with_options(const zova_object_asse
  * about 64 MiB are pending, and at finish, so the write size does not decide
  * the commit count. A failed commit drops the pending chunks and finish then
  * reports them missing; cancel and destroy never store pending chunks.
+ * When a bind, a split or an unbind moved the set's objects elsewhere since
+ * the writer was created, finish returns ZOVA_BOUND_STORE_NOT_FOUND and saves
+ * nothing, and write can return it too: cancel the writer and write the object
+ * again with a new one. Without CWAL only a change on the same handle is
+ * noticed.
  */
 zova_status zova_object_writer_create(const zova_object_writer_create_request *request);
 zova_status zova_object_writer_create_with_options(const zova_object_writer_create_with_options_request *request);

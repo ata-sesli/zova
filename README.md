@@ -481,7 +481,10 @@ zova split --graphs main.zova graphs.zova
 selected Zova-owned private rows into that store, clears those private rows from
 the main file, binds the new store, and verifies the result. User SQL tables and
 rows stay in `main.zova`. The destination store must be a new `.zova` path; Zova
-does not overwrite existing files. Take a backup before splitting; after a
+does not overwrite existing files. A CWAL set also accepts an existing file that
+is an empty store of the same kind and was never bound. When a process dies
+during a split, it can leave such a file while the main file still has every
+row: run the same split again. Take a backup before splitting; after a
 successful split, rollback means restoring that backup or running another
 explicit local migration.
 
@@ -591,7 +594,15 @@ the produced file is self-contained. A set with any other named store is
 copied as a set: each store goes into its own new file beside the
 destination, `<stem>.<kind>s.<name>.zova` (for example
 `app.backup.vectors.images.zova`), bound to the copied main. None of those
-files may already exist.
+files may already exist. A copy also fails, before it writes anything, when a
+deleted database left a non-empty `-wal` or `-journal` file at one of those
+names. The message names the file; Zova never deletes it.
+
+A copy gets its name when it is complete: until then each file is called
+`<its name>.<random>.unfinished`, and the main file is renamed last. After a
+crash, delete the `.unfinished` files and, if the main file is missing, the
+store files of that copy, then run the copy again. Never rename an
+`.unfinished` file yourself: it can still refer to the original's stores.
 
 Synchronous object writes, deletes, chunk writes, and assembly are
 operation-atomic and join a caller-owned transaction through an internal
@@ -781,7 +792,9 @@ zova restore app.backup.zova app.restored.zova
 
 - `backup` uses SQLite's online backup API.
 - `compact` uses SQLite `VACUUM INTO` to create a space-reclaiming copy in
-  incremental auto-vacuum mode.
+  incremental auto-vacuum mode. If another handle writes to the database
+  meanwhile, it can need more time and disk space; see
+  [Copying a bound set](docs/storage-compatibility.md#copying-a-bound-set).
 - `reclaim` releases free pages in place, in bounded steps, from files in
   incremental auto-vacuum mode; `--max-pages <n>` caps one run. Files in `none`
   mode (including migrated ones) need `compact` first. See

@@ -636,10 +636,16 @@ func (db *DB) ReleaseSavepoint(name string) error {
 // original error unless cleanup itself fails. A release that fails, such as a
 // commit that breaks a deferred foreign key, is undone in the same way, and its
 // error is returned. A panic in fn is undone too, and continues. The callback is
-// not invoked when the savepoint name is invalid.
+// not invoked when the savepoint name is invalid. No transaction this call
+// started stays open or, after StatusConflict, blocks the handle; one the caller
+// opened does.
 func (db *DB) WithSavepoint(name string, fn func(*DB) error) error {
 	if fn == nil {
 		return newError(StatusInvalidArgument, "WithSavepoint callback is nil")
+	}
+	open, err := db.inTransaction()
+	if err != nil {
+		return err
 	}
 	if err := db.Savepoint(name); err != nil {
 		return err
@@ -647,27 +653,57 @@ func (db *DB) WithSavepoint(name string, fn func(*DB) error) error {
 	returned := false
 	defer func() {
 		if !returned {
-			_ = db.RollbackToSavepoint(name)
-			_ = db.ReleaseSavepoint(name)
+			_ = db.undoSavepoint(name, !open)
 		}
 	}()
-	err := fn(db)
+	err = fn(db)
 	returned = true
 	if err != nil {
-		if rollbackErr := db.RollbackToSavepoint(name); rollbackErr != nil {
-			return rollbackErr
-		}
-		if releaseErr := db.ReleaseSavepoint(name); releaseErr != nil {
-			return releaseErr
+		if undoErr := db.undoSavepoint(name, !open); undoErr != nil {
+			return undoErr
 		}
 		return err
 	}
 	if err := db.ReleaseSavepoint(name); err != nil {
-		_ = db.RollbackToSavepoint(name)
-		_ = db.ReleaseSavepoint(name)
+		_ = db.undoSavepoint(name, !open)
 		return err
 	}
 	return nil
+}
+
+// undoSavepoint undoes the savepoint and everything after it. If the savepoint
+// started its transaction (owned), it ends that too: a write left running
+// blocks every release, and a conflict waits for a rollback.
+func (db *DB) undoSavepoint(name string, owned bool) error {
+	undoErr := db.RollbackToSavepoint(name)
+	if undoErr == nil {
+		undoErr = db.ReleaseSavepoint(name)
+	}
+	if owned {
+		open, err := db.inTransaction()
+		if err != nil {
+			return err
+		}
+		if open {
+			return db.Rollback()
+		}
+	}
+	return undoErr
+}
+
+// inTransaction reports whether a transaction the caller started is open, or
+// blocks the handle after a conflict until its rollback.
+func (db *DB) inTransaction() (bool, error) {
+	value := (*C.uint8_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.uint8_t(0)))))
+	defer C.free(unsafe.Pointer(value))
+	err := db.withLock(func() error {
+		request := C.zova_database_in_transaction_request{
+			db:       db.ptr,
+			out_open: value,
+		}
+		return statusFromDB(db, C.zova_database_in_transaction(&request))
+	})
+	return *value != 0, err
 }
 
 // Vacuum runs an explicit in-place SQLite VACUUM.

@@ -232,12 +232,17 @@ and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
 - **An immediate transaction avoids both no-wait cases.** It takes the write
   lock before reading, and Zova's own write calls already do so when no
   transaction is open.
+- **A backup or compaction can return `Busy` for a write on its own handle.**
+  It does, and writes no file, while a write outside a transaction still runs
+  there, such as an `insert` whose `returning` rows are not all read. Waiting
+  does not help: read the rows or reset the statement, then copy again. See
+  [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
 
 On a CWAL set (see below), four more errors can occur:
 
 | Error | What to do |
 | --- | --- |
-| `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write past the busy timeout. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. |
+| `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
 | `MemberOwned` | A member file belongs to another open set. Close that set first. |
@@ -310,6 +315,15 @@ when `finish` stores the object, even when that object already existed. The
 chunks it commits while it streams, and the chunks that `cancel` (or
 `deinit` of an unfinished writer) removes again, leave the epoch unchanged:
 they belong to an object that is not stored yet.
+
+An object writer saves into the store that held the set's objects when the
+writer was opened. When a bind, a split or an unbind moves the set's objects
+elsewhere before `finish` commits, on any handle of a CWAL set, `finish`
+fails with `BoundStoreNotFound` and saves nothing; `write` can fail the same
+way while it stores chunks. Cancel the writer and write the object again with
+a new one.
+`cancel` also removes the chunks that a split moved to the new store. Without
+CWAL a writer notices only a change made on its own handle.
 
 In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
 commit protocol) open does not compare the epochs, because a crash (limit 1)
@@ -533,18 +547,23 @@ begins and keeps it until the transaction ends:
 | --- | --- | --- | --- |
 | A Zova call (`putVector`, `kvPut`, `putObject`, a graph write, …) outside a transaction | Declared: it reserves exactly the members it writes, before it reads | Up to the busy timeout for those members, then `Busy` | No |
 | `beginImmediate`, `BEGIN IMMEDIATE` | Declared on every member | Up to the busy timeout for every member, then `Busy` | No |
-| `begin`, `BEGIN`, `SAVEPOINT` outside a transaction | Optimistic: it reserves nothing at `begin` and reads every member at one commit | At its first write to a member, for that member, with randomized backoff, up to the busy timeout | Yes |
+| `begin`, `BEGIN`, `SAVEPOINT` outside a transaction | Optimistic: it reserves nothing at `begin` and reads every member at one commit | At its first write, for that member, with randomized backoff, up to the busy timeout. It does not wait for a later member | Yes |
 | A SQL statement outside a transaction that writes | Optimistic for that statement, checked against the members it read | Like `begin`; `Busy` when its first member stays reserved | Yes |
 | A read-only Zova call or query | A read of every member at one commit | No | No |
 
 - **`Conflict`.** An optimistic transaction fails with `Conflict` when another
-  writer committed, to a member it read, after it began, or when a member it
-  needed to write stayed reserved past the busy timeout. The check runs at its
+  writer committed, to a member it read, after it began, or when another
+  handle holds a member it needs to write. For the first member it writes, it
+  waits up to the busy timeout before it fails; once it holds a reservation it
+  never waits for another, so a later member that is held, even briefly, fails
+  it at once. The check runs at its
   first write to each member and again at commit. After a `Conflict` the
   transaction stays open until the caller rolls it back, and every statement,
   Zova call, savepoint and commit on that handle fails with `Conflict`
   meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
+  A savepoint helper with a callback (`withSavepoint` and its like in the
+  bindings) rolls back a transaction it started itself.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
@@ -570,8 +589,8 @@ begins and keeps it until the transaction ends:
 - **The strategy never changes within a transaction.** A Zova call or a
   savepoint inside an optimistic transaction stays optimistic, and one inside
   an immediate transaction stays declared on every member.
-- **Under contention,** an optimistic writer that finds a member reserved
-  waits with randomized exponential backoff within its busy timeout: the
+- **Under contention,** an optimistic writer that finds the first member it
+  writes reserved waits with randomized exponential backoff within its busy timeout: the
   pause starts at 20 µs, or longer after earlier conflicts on that member, and
   doubles up to 4 ms. The backoff does not help at commit when the members
   it read keep changing (see "A `begin` transaction can wait indefinitely"
@@ -849,7 +868,8 @@ Notifications are in memory and never leave the process.
   first call on a handle reports a change. Inside an open transaction,
   commits by others show up after it ends. Call it to decide whether to
   re-read, instead of re-reading on a timer. The state belongs to the handle,
-  so callers that share a pool reader also share its answer.
+  so callers that share a pool reader also share its answer. On a CWAL set it
+  follows the stores that other handles bind, split or unbind.
 
 | Surface | Subscribe on a pool | Detect a change |
 | --- | --- | --- |

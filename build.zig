@@ -1079,13 +1079,22 @@ pub fn build(b: *std.Build) void {
         membership_module.addOptions("cwal_options", hooked_options);
         membership_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(membership_module, b, sqlite_lib);
-        const membership_tests = addSpawningTest(b, .{
-            .name = "test-cwal-membership",
-            .root_module = membership_module,
-            .filters = &.{ "database_cwal_membership_tests", "database_relocate_crash_tests" },
-        });
         const membership_step = b.step("test-cwal-membership", "Run CWAL live-membership tests (#295) with test hooks");
-        membership_step.dependOn(&addHookedRun(b, membership_tests).step);
+        // Two parts, one per CI job on Windows, where the whole suite could
+        // reach a job's 60 minutes (#644).
+        for ([_][]const []const u8{
+            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_copy_crash_tests" },
+            &.{"database_cwal_dead_commit_tests"},
+        }, 1..) |filters, part| {
+            const tests = addSpawningTest(b, .{
+                .name = b.fmt("test-cwal-membership-{d}", .{part}),
+                .root_module = membership_module,
+                .filters = filters,
+            });
+            const run = addHookedRun(b, tests);
+            b.step(b.fmt("test-cwal-membership-{d}", .{part}), b.fmt("Run part {d} of test-cwal-membership", .{part})).dependOn(&run.step);
+            membership_step.dependOn(&run.step);
+        }
         if (crash_suites) cwal_test_step.dependOn(membership_step);
 
         // Replication process kills (#363, #359): the same hooked sources,

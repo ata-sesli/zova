@@ -21,3 +21,41 @@ fn copyInto(self: *Database, path: [:0]const u8) Error!void {
     defer self.endRead(read_scope);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn hasChanged(self: *Database) Error!bool {
+    try self.refreshStores();
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
+
+fn copyMembers(self: *Database) Error!void {
+    const scope = try self.beginRead(null);
+    defer self.endRead(scope);
+    try self.syncStores();
+    for (self.setMembers(&self.buffer)) |member| try self.copyMember(member);
+}
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    for (name) |byte| {
+        if (byte == '"') try buffer.append(allocator, '"');
+        try buffer.append(allocator, byte);
+    }
+    try buffer.append(allocator, '"');
+}
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    sqlite.resultText(ctx, row.id);
+    c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
+}
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("pragma");
+}
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    self.refreshStores() catch {};
+}
