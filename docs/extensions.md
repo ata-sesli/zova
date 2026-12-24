@@ -355,6 +355,10 @@ zova_trgm_search
 hash, unique trigram counts, and postings. Search ranks with Jaccard similarity
 over byte trigrams and orders ties by `document_id`.
 
+`zova_trgm_put`, `zova_trgm_delete`, and `zova_trgm_drop_index` change the index
+completely or not at all. After an error, inside a transaction too, the index is
+as it was before the call.
+
 `target_namespace` and `target_ref` may be null for app-owned targets such as
 `record`, `entity`, `fact`, `concept`, and `external`. Zova-owned targets
 (`object`, `object_chunk`, `vector`, and `graph`) require enough reference data
