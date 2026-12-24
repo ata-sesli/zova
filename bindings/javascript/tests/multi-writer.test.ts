@@ -144,6 +144,39 @@ describe("several writers on a CWAL set", () => {
     }
   });
 
+  // A statement refused as busy keeps its bindings and its error, runs again
+  // from its start, and takes no later write with it (#688).
+  test("a refused statement runs again and loses no write", () => {
+    const path = cwalSet();
+    if (path === undefined) return;
+    const a = Database.open(path, { busyTimeoutMs: 50 });
+    const b = Database.open(path, { busyTimeoutMs: 50 });
+    try {
+      const refused = a.prepare("INSERT INTO t VALUES (?), (?) RETURNING x");
+      refused.bindInteger(1, 7n);
+      refused.bindInteger(2, 8n);
+      b.exec("BEGIN IMMEDIATE");
+      expect(() => refused.step()).toThrow("database is locked");
+      b.exec("COMMIT");
+      a.exec("INSERT INTO t VALUES (9)");
+      expect(count(b, "SELECT count(*) FROM t WHERE x = 9")).toBe(1n);
+      for (const want of [7n, 8n]) {
+        expect(refused.step()).toBe("row");
+        expect(refused.columnInteger(0)).toBe(want);
+      }
+      expect(refused.step()).toBe("done");
+      b.exec("BEGIN IMMEDIATE");
+      expect(codeOf(() => refused.step())).toBe("ZOVA_BUSY");
+      b.exec("COMMIT");
+      refused.reset();
+      refused.close();
+      expect(count(b, "SELECT count(*) FROM t")).toBe(3n);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
   // A write with rows left keeps its member and is saved at its end, and a
   // write beside an open query is saved at once (#657, #658).
   test("statements that overlap on a handle lose no write", () => {

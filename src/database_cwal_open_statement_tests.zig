@@ -1442,3 +1442,142 @@ test "#657: the last checks: no page of a file another handle may write, no lost
     setMutation("open-write-released,no-owner-guard");
     try std.testing.expect(!try unowned());
 }
+
+const refused_cases = [_]struct { name: []const u8, store: bool = false, steps: []const Pair.Step, want: []const u8 }{
+    .{ .name = "a write after a refused one", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "copy", "select count(*) from r where n = 9", "1" },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a transaction after a refused write", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "begin", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "commit", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a write to the other file after a Conflict and a rollback", .store = true, .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "exec", "insert into r values (7, 'b')", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into vector_store.v values (9)", ok },
+        .{ 'b', "one", "select count(*) from vector_store.v where a = 9", "1" },
+    }, .want = "1- 2- 3- 7b" },
+    .{ .name = "a write after a Conflict and a rollback", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "exec", "insert into r values (7, 'b')", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+    }, .want = "1- 2- 3- 7b 9a" },
+    .{ .name = "a refused write with rows to return", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a'), (9, 'a') returning n", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (7, 'a')", ok },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "column", "", "8" },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "column", "", "9" },
+        .{ 'a', "next", "", "done" },
+    }, .want = "1- 2- 3- 7a 8a 9a" },
+    .{ .name = "a write refused inside another statement's function", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Busy" },
+        .{ 'a', "one", "select call('a !next')", "SqliteError" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "Zova's own write calls", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "object", "", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "object", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+};
+
+test "#688: a write after a refused statement is saved, whether or not that one was reset" {
+    for (refused_cases) |case| for ([_][]const u8{ "", "reset", "drop" }) |end| {
+        errdefer std.debug.print("^ {s} {s}\n", .{ case.name, end });
+        const opened = for (case.steps) |step| {
+            if (std.mem.eql(u8, step[1], "open")) break true;
+        } else false;
+        if (end.len != 0 and !opened) continue;
+        var steps: [12]Pair.Step = undefined;
+        @memcpy(steps[0..case.steps.len], case.steps);
+        steps[case.steps.len] = .{ 'a', end, "", ok };
+        try expectPlay(case.store, steps[0 .. case.steps.len + @intFromBool(end.len != 0)], all_rows, case.want);
+    };
+}
+
+test "#688: a refused statement keeps its bindings and its error, and runs again from its start" {
+    for ([_][]const u8{ "step", "reset", "finalize" }) |end| {
+        errdefer std.debug.print("^ {s}\n", .{end});
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        var st = try pair.a.prepare("insert into r values (?, ?)");
+        try st.bindInt64(1, 8);
+        try st.bindText(2, "a");
+        try pair.b.beginImmediate();
+        const db = &pair.a.sqlite_db;
+        for (0..2) |_| {
+            try std.testing.expectError(error.Busy, st.step());
+            // SQLite's own report of the refusal is still there.
+            try std.testing.expectEqualStrings("database is locked", db.errorMessage());
+            try std.testing.expectEqual(sqlite.c.SQLITE_BUSY, sqlite.c.sqlite3_extended_errcode(db.handle));
+            try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_busy(st.handle));
+        }
+        try pair.b.commit();
+        if (std.mem.eql(u8, end, "finalize")) {
+            try st.finalize();
+        } else {
+            if (std.mem.eql(u8, end, "reset")) try st.reset();
+            try std.testing.expectEqual(.done, try st.step());
+            st.deinit();
+        }
+        try pair.finish(all_rows, if (std.mem.eql(u8, end, "finalize")) "1- 2- 3-" else "1- 2- 3- 8a");
+    }
+}
+
+test "#688: a COMMIT refused for a foreign key can run again, and its transaction stays open" {
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    try pair.a.exec("pragma foreign_keys = on; create table p(k primary key); create table f(k references p deferrable initially deferred)");
+    try pair.a.exec("begin; insert into f values (1); insert into r values (9, 'a')");
+    var st = try pair.a.prepare("commit");
+    try std.testing.expectError(error.Constraint, st.step());
+    try std.testing.expectEqualStrings("FOREIGN KEY constraint failed", pair.a.sqlite_db.errorMessage());
+    try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_busy(st.handle));
+    try pair.a.exec("insert into p values (1)");
+    try std.testing.expectEqual(.done, try st.step());
+    st.deinit();
+    try pair.finish(all_rows, "1- 2- 3- 9a");
+}
+
+test "#688: a query that fails after some rows says so until it is stepped again" {
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    defer pair.closeHandles();
+    var failure: sqlite.Failure = .{};
+    pair.a.sqlite_db.recordFailures(&failure);
+    var st = try pair.a.prepare("select abs(case n when 2 then -9223372036854775807 - 1 else n end) from r");
+    defer st.deinit();
+    try std.testing.expectEqual(.row, try st.step());
+    try std.testing.expectError(error.SqliteError, st.step());
+    try std.testing.expectEqualStrings("integer overflow", failure.buffer[0..failure.len]);
+    // SQLite ended it itself, so its error is not cleared for it.
+    try std.testing.expectError(error.SqliteError, st.reset());
+    try std.testing.expectEqual(.row, try st.step());
+    try std.testing.expectEqual(1, st.columnInt64(0));
+}

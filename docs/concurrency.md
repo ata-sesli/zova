@@ -215,6 +215,11 @@ means, depends on where it occurs:
 | Busy | Commit in rollback-journal mode while readers hold the file | Yes | Still open with its writes | Retry the commit when readers finish, or roll back |
 | BusySnapshot | WAL mode: a write inside a transaction that read, after another handle committed | No | Still open on its old view; it can read but not write | Roll back and run the transaction again |
 
+A prepared statement that is refused with one of these errors before its first
+row is already reset. Step it again to run it from its start with the same
+bindings. Resetting it first is allowed and returns ok; the step has already
+reported the error.
+
 The errors are `error.Busy` and `error.BusySnapshot` in Zig, `ZOVA_BUSY` (10)
 and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
 (`Status::Busy` and `Status::BusySnapshot` in Rust, `StatusBusy` and

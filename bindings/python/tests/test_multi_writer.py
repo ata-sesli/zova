@@ -222,3 +222,28 @@ def test_closing_a_write_early_says_why_it_was_not_saved(cwal_set, tmp_path, pro
         with db.prepare("insert into c values (null), (null) returning a") as write:
             assert write.step() == zova.Step.ROW
         assert _count(db, "select count(*) from c") == 2
+
+
+def test_a_refused_statement_runs_again_and_loses_no_write(cwal_set):
+    """A statement refused as busy keeps its bindings and its error, runs
+    again from its start, and takes no later write with it (#688)."""
+    with zova.Database.open(cwal_set, busy_timeout_ms=50) as a, zova.Database.open(cwal_set, busy_timeout_ms=50) as b:
+        with a.prepare("insert into t values (?), (?) returning x") as refused:
+            refused.bind_int(1, 7)
+            refused.bind_int(2, 8)
+            b.exec("begin immediate")
+            error = _status(refused.step)
+            assert error.status_name == "ZOVA_BUSY"
+            assert "database is locked" in str(error)
+            b.exec("commit")
+            a.exec("insert into t values (9)")
+            assert _count(b, "select count(*) from t where x = 9") == 1
+            for want in (7, 8):
+                assert refused.step() == zova.Step.ROW
+                assert refused.column_int(0) == want
+            assert refused.step() == zova.Step.DONE
+            b.exec("begin immediate")
+            assert _status(refused.step).status_name == "ZOVA_BUSY"
+            b.exec("commit")
+            refused.reset()
+        assert _count(b, "select count(*) from t") == 3

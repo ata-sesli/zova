@@ -310,3 +310,41 @@ fn statements_that_overlap_on_a_shared_handle_lose_no_write() {
     drop(query);
     assert_eq!(count(&mut b, "select count(*) from t"), 4);
 }
+
+/// A statement refused as busy keeps its bindings and its error, runs again
+/// from its start, and takes no later write with it (#688).
+#[test]
+fn a_refused_statement_runs_again_and_loses_no_write() {
+    let Some(path) = cwal_set("refused") else {
+        return;
+    };
+    let options = OpenOptions {
+        busy_timeout_ms: 50,
+        ..OpenOptions::default()
+    };
+    let a = SharedDatabase::open_with_options(&path, options).unwrap();
+    let mut b = open(&path, 50);
+    let mut refused = a
+        .prepare("insert into t values (?), (?) returning x")
+        .unwrap();
+    refused.bind_i64(1, 7).unwrap();
+    refused.bind_i64(2, 8).unwrap();
+    b.exec("begin immediate").unwrap();
+    let error = refused.step().unwrap_err();
+    assert_eq!(error.status(), Some(Status::Busy));
+    assert!(error.to_string().contains("database is locked"), "{error}");
+    b.exec("commit").unwrap();
+    a.exec("insert into t values (9)").unwrap();
+    assert_eq!(count(&mut b, "select count(*) from t where x = 9"), 1);
+    for want in [7, 8] {
+        assert_eq!(refused.step().unwrap(), Step::Row);
+        assert_eq!(refused.column_i64(0).unwrap(), want);
+    }
+    assert_eq!(refused.step().unwrap(), Step::Done);
+    b.exec("begin immediate").unwrap();
+    assert_eq!(status(refused.step()), Some(Status::Busy));
+    b.exec("commit").unwrap();
+    refused.reset().unwrap();
+    drop(refused);
+    assert_eq!(count(&mut b, "select count(*) from t"), 3);
+}

@@ -1274,6 +1274,12 @@ pub const Statement = struct {
             return .row;
         }
         var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
+        // SQLite leaves a statement that it refused as busy running, to be
+        // stepped again. No later write on the connection commits while one
+        // that writes is running, and ending it would undo that write (#688).
+        // Such a statement has returned no row: a new step starts it again,
+        // with its bindings.
+        if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
             if (rc == c.SQLITE_DONE) result = err;
         };
