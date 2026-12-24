@@ -481,7 +481,10 @@ zova split --graphs main.zova graphs.zova
 selected Zova-owned private rows into that store, clears those private rows from
 the main file, binds the new store, and verifies the result. User SQL tables and
 rows stay in `main.zova`. The destination store must be a new `.zova` path; Zova
-does not overwrite existing files. Take a backup before splitting; after a
+does not overwrite existing files. A CWAL set also accepts an existing file that
+is an empty store of the same kind and was never bound. When a process dies
+during a split, it can leave such a file while the main file still has every
+row: run the same split again. Take a backup before splitting; after a
 successful split, rollback means restoring that backup or running another
 explicit local migration.
 

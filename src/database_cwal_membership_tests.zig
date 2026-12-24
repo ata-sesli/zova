@@ -348,6 +348,64 @@ test "a split moves main's graph into a new store while a reader keeps the set o
     try expectHealthy(&r);
 }
 
+test "a split takes an existing file only when it is an unused store of its kind (#672)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const File = enum { unused, with_row, with_table, was_bound, bound_elsewhere, other_kind, plain_database, not_a_database };
+    for (std.enums.values(File)) |file| {
+        errdefer std.debug.print("existing file: {t}\n", .{file});
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        const objects = try d.path("objects.zova");
+        const elsewhere = try d.path("elsewhere.zova");
+        switch (file) {
+            .unused => try zova.createObjectStore(objects),
+            .with_table => {
+                try zova.createObjectStore(objects);
+                var store = try sqlite.Database.open(objects);
+                defer store.deinit();
+                try store.exec("create table mine(x)");
+            },
+            .with_row, .was_bound, .bound_elsewhere => {
+                try zova.createObjectStore(objects);
+                var other = try Database.createWithOptions(elsewhere, .{ .commit_protocol = .cwal });
+                defer other.deinit();
+                try other.bindObjectStore(objects);
+                if (file == .with_row) _ = try other.putObject("a row of the other set");
+                if (file != .bound_elsewhere) try other.unbindObjectStore();
+            },
+            .other_kind => try zova.createVectorStore(objects),
+            .plain_database => {
+                var plain = try sqlite.Database.open(objects);
+                defer plain.deinit();
+                try plain.exec("create table mine(x)");
+            },
+            .not_a_database => try d.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "objects.zova", .data = &@as([4096]u8, @splat('x')) }),
+        }
+
+        var a = try Database.createWithOptions(main, .{ .commit_protocol = .cwal });
+        defer a.deinit();
+        const id = try a.putObject("a row of main");
+        if (file == .unused) {
+            _ = try a.splitObjectStore(objects);
+            try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+        } else {
+            const before = try d.tmp.dir.readFileAlloc(std.testing.io, "objects.zova", gpa, .limited(16 << 20));
+            defer gpa.free(before);
+            _ = zova.takeErrorDetail(error.DestinationExists);
+            try std.testing.expectError(error.DestinationExists, a.splitObjectStore(objects));
+            const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+            try std.testing.expect(std.mem.indexOf(u8, detail, "main still has every row") != null);
+            const after = try d.tmp.dir.readFileAlloc(std.testing.io, "objects.zova", gpa, .limited(16 << 20));
+            defer gpa.free(after);
+            try std.testing.expectEqualSlices(u8, before, after);
+            try std.testing.expectEqual(@as(usize, 0), try storeCount(&a));
+        }
+        try std.testing.expect(try a.hasObject(id));
+        try expectHealthy(&a);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Child processes: crashes at each membership step, partial and whole
 // ---------------------------------------------------------------------------
@@ -554,6 +612,14 @@ fn verifyInner(case: *const Case, expect: Expect) !void {
             defer db.deinit();
             db.bindNamedStore(.vector, "extra", case.extra) catch |err| return fail("rebind after crash: {s}", .{@errorName(err)});
         }
+    }
+    // The same split can be repeated: it takes the file the first one left,
+    // if any (#672).
+    if (case.op == .split and !changed) {
+        var db = try Database.open(case.main);
+        defer db.deinit();
+        _ = db.splitNamedStore(.graph, "default", case.extra) catch |err| return fail("split again after crash: {s}", .{@errorName(err)});
+        if (!try db.hasGraphNode("g", "n1")) return fail("graph node lost by the second split", .{});
     }
 }
 
