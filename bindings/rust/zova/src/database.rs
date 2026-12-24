@@ -13,6 +13,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -1126,15 +1127,32 @@ impl Database {
         self.savepoint_call(name, zova_sys::zova_database_release_savepoint)
     }
 
+    /// Run `f` inside one named savepoint.
+    ///
+    /// An `Err` from `f` rolls back to the savepoint and releases it. So does a
+    /// release that fails, such as a commit that breaks a deferred foreign key,
+    /// whose error is returned, and a panic in `f`, which then continues.
     pub fn with_savepoint<T>(
         &mut self,
         name: &str,
         f: impl FnOnce(&mut Database) -> Result<T>,
     ) -> Result<T> {
         self.savepoint(name)?;
-        match f(self) {
+        let result = match catch_unwind(AssertUnwindSafe(|| f(self))) {
+            Ok(result) => result,
+            Err(panic) => {
+                let _ = self.rollback_to_savepoint(name);
+                let _ = self.release_savepoint(name);
+                resume_unwind(panic);
+            }
+        };
+        match result {
             Ok(value) => {
-                self.release_savepoint(name)?;
+                if let Err(error) = self.release_savepoint(name) {
+                    let _ = self.rollback_to_savepoint(name);
+                    let _ = self.release_savepoint(name);
+                    return Err(error);
+                }
                 Ok(value)
             }
             Err(error) => {

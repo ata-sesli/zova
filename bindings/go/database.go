@@ -633,8 +633,10 @@ func (db *DB) ReleaseSavepoint(name string) error {
 //
 // The helper releases the savepoint when fn succeeds. If fn returns an error,
 // the helper rolls back to the savepoint, releases it, and then returns the
-// original error unless cleanup itself fails. The callback is not invoked when
-// the savepoint name is invalid.
+// original error unless cleanup itself fails. A release that fails, such as a
+// commit that breaks a deferred foreign key, is undone in the same way, and its
+// error is returned. A panic in fn is undone too, and continues. The callback is
+// not invoked when the savepoint name is invalid.
 func (db *DB) WithSavepoint(name string, fn func(*DB) error) error {
 	if fn == nil {
 		return newError(StatusInvalidArgument, "WithSavepoint callback is nil")
@@ -642,7 +644,16 @@ func (db *DB) WithSavepoint(name string, fn func(*DB) error) error {
 	if err := db.Savepoint(name); err != nil {
 		return err
 	}
-	if err := fn(db); err != nil {
+	returned := false
+	defer func() {
+		if !returned {
+			_ = db.RollbackToSavepoint(name)
+			_ = db.ReleaseSavepoint(name)
+		}
+	}()
+	err := fn(db)
+	returned = true
+	if err != nil {
 		if rollbackErr := db.RollbackToSavepoint(name); rollbackErr != nil {
 			return rollbackErr
 		}
@@ -651,7 +662,12 @@ func (db *DB) WithSavepoint(name string, fn func(*DB) error) error {
 		}
 		return err
 	}
-	return db.ReleaseSavepoint(name)
+	if err := db.ReleaseSavepoint(name); err != nil {
+		_ = db.RollbackToSavepoint(name)
+		_ = db.ReleaseSavepoint(name)
+		return err
+	}
+	return nil
 }
 
 // Vacuum runs an explicit in-place SQLite VACUUM.

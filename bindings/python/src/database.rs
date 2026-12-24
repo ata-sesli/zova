@@ -2385,7 +2385,13 @@ impl PySavepointContext {
             database.release_savepoint(&self.name)?;
             return Ok(false);
         }
-        database.release_savepoint(&self.name)?;
+        if let Err(error) = database.release_savepoint(&self.name) {
+            // The release can be a commit, and one that fails leaves the
+            // savepoint open.
+            let _ = database.rollback_to_savepoint(&self.name);
+            let _ = database.release_savepoint(&self.name);
+            return Err(error);
+        }
         Ok(false)
     }
 }

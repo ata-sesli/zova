@@ -362,6 +362,32 @@ def test_savepoints_rollback_release_and_validate_names(tmp_path):
             assert stmt.column_int(0) == 0
 
 
+def test_savepoint_context_undoes_a_failed_release(tmp_path):
+    path = str(tmp_path / "release.zova")
+    with zova.Database.create(path) as db:
+        db.exec("pragma foreign_keys = on")
+        db.exec("create table parent(id integer primary key)")
+        db.exec(
+            "create table child(parent integer references parent(id) deferrable initially deferred)"
+        )
+
+        # The release is the commit, and the foreign key fails it.
+        with pytest.raises(zova.ZovaError) as exc:
+            with db.savepoint_context("sp"):
+                db.exec("insert into child(parent) values (99)")
+        assert exc.value.status_name == "ZOVA_CONSTRAINT"
+        db.exec("insert into parent(id) values (1)")
+
+        # Another handle sees the later write and nothing of the failed call.
+        with zova.Database.open(path) as other:
+            with other.prepare(
+                "select (select count(*) from parent), (select count(*) from child)"
+            ) as stmt:
+                assert stmt.step() == zova.Step.ROW
+                assert stmt.column_int(0) == 1
+                assert stmt.column_int(1) == 0
+
+
 def test_backup_compact_and_restore(tmp_path):
     source = tmp_path / "ops-source.zova"
     backup = tmp_path / "ops-backup.zova"
