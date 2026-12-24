@@ -7837,12 +7837,15 @@ pub const Conn = struct {
     /// Outside any transaction: read the set's member list into `out` from a
     /// snapshot of main at a cut, and the page's members under the cut's
     /// `seq`. Read outside a cut, the list could be that of a commit whose
-    /// writer died and that is then rolled back (#644). A standby's list
-    /// comes from its apply record as well, which its resolver matches
-    /// itself.
+    /// writer died and that is then rolled back (#644), on a standby one of
+    /// the applier's (#651). A standby reader's resolver also takes the
+    /// applied envelope, which can be newer than the cut: if members changed
+    /// between the two, so did the generation, and `refreshMembers` lists
+    /// again. The applier's own list reads nothing of main's.
     pub fn listMembers(conn: *Conn, out: *Listing) Error!Members {
         const resolve = conn.resolver orelse return error.ProtocolViolation;
-        if (conn.replica or fault.mutated("list-raw")) {
+        const applier = conn.replica and conn.role == .writer;
+        if (applier or fault.mutated("list-raw") or (conn.replica and fault.mutated("standby-list-raw"))) {
             const page = conn.pageMembers();
             try conn.resolveRetried(resolve, out);
             return .{ .present = page.present, .pending = page.pending, .generation = page.generation };
