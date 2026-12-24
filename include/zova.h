@@ -1103,6 +1103,13 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * may exist (ZOVA_DESTINATION_EXISTS). In-memory restore holds stores inline
  * and fails with ZOVA_MISUSE for such a set.
  *
+ * Backup and compact write each file as "<its name>.<random>.unfinished" and
+ * rename it once the whole copy is complete, the main file last. After a crash
+ * such files can be deleted. When another file took a name meanwhile, the call
+ * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
+ * deleted database left a non-empty "-wal" or "-journal" file at one of the
+ * names. The message names that file, and Zova never deletes it.
+ *
  * Backup and compact return ZOVA_BUSY and write no file while a write outside
  * a transaction still runs on the same handle, such as an INSERT whose
  * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a

@@ -233,20 +233,14 @@ test "a copy of a plain set holds each store at one state, whenever another hand
     for ([_]Interloper.Copy{ .compact, .compact_unverified, .backup }) |copy| _ = try commitSweep(.plain_wal, copy);
 }
 
-/// A failed copy left nothing at `copy.zova`, and no pages beside it. A copy
-/// that failed while it was verified leaves an empty `-wal` and a `-shm`,
-/// which this removes.
+/// A failed copy left no file, under its final name or an unfinished one.
 fn expectNoCopy(dir: *Dir) !void {
     const io = std.testing.io;
     var opened = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(try dir.path(5, "main.zova")).?, .{ .iterate = true });
     defer opened.close(io);
     var it = opened.iterate();
     while (try it.next(io)) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "copy.")) continue;
-        if (std.mem.eql(u8, entry.name, "copy.zova-wal")) {
-            try std.testing.expectEqual(@as(u64, 0), (try opened.statFile(io, entry.name, .{})).size);
-        } else try std.testing.expectEqualStrings("copy.zova-shm", entry.name);
-        try opened.deleteFile(io, entry.name);
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "copy."));
     }
 }
 
