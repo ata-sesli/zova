@@ -1407,7 +1407,9 @@ fn unowned() !bool {
     try pair.a.exec("pragma cache_size = 5");
     _ = try pair.run(&pair.a, "open", "insert into big with recursive c(i) as (values (1) union all select i + 1 from c where i < 400) select i, zeroblob(3000) from c returning a");
     try pair.a.exec("pragma main.user_version");
-    try pair.b.exec("insert into r values (20, 'b')");
+    // More frames than the write has spilled: SQLite's own checks refuse to
+    // undo a frame whose page the other handle's index no longer names.
+    try pair.b.exec("insert into r values (20, zeroblob(4000000))");
     const end = pair.run(&pair.a, "done", "");
     pair.b.exec("insert into r values (21, 'b')") catch return false;
     const kept = pair.finish("select (select count(*) from big) || ' ' || (select count(*) from r)", "0 5");
