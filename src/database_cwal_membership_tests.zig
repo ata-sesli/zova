@@ -2194,3 +2194,55 @@ test "#656: a query sees no commit that died, whatever stands before its first w
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
+
+var stop_handle: ?*sqlite.c.sqlite3 = null;
+var stop_reached = false;
+
+fn stopStatement(_: ?*anyopaque) callconv(.c) c_int {
+    return 1;
+}
+
+/// Interrupts every later statement of `stop_handle` once a bind's commit
+/// is published.
+fn stopAfterBindCommit(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "bind-committed")) return;
+    stop_reached = true;
+    sqlite.c.sqlite3_progress_handler(stop_handle, 1, stopStatement, null);
+}
+
+test "a bind or split whose store list cannot be read after the commit reports success (#677)" {
+    for ([_]bool{ false, true }) |split| {
+        errdefer std.debug.print("split: {}\n", .{split});
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        const objects = try d.path("objects.zova");
+        var a = try Database.createWithOptions(main, .{ .commit_protocol = .cwal });
+        defer a.deinit();
+        if (split) _ = try a.putObject("old") else try zova.createObjectStore(objects);
+
+        stop_handle = a.sqlite_db.handle;
+        stop_reached = false;
+        cwal.test_delay.point_hook = stopAfterBindCommit;
+        const outcome = if (split) changed: {
+            const result = a.splitObjectStore(objects) catch |err| break :changed @as(zova.Error!void, err);
+            try std.testing.expectEqual(result.copied, result.cleared);
+            break :changed @as(zova.Error!void, {});
+        } else a.bindObjectStore(objects);
+        cwal.test_delay.point_hook = null;
+        sqlite.c.sqlite3_progress_handler(stop_handle, 0, null, null);
+        try std.testing.expect(stop_reached);
+        try outcome;
+
+        // The same handle and a new one use the store.
+        try std.testing.expectEqual(split, try a.hasObject(zova.objectId("old")));
+        const id = try a.putObject("new");
+        try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+        var fresh = try Database.open(main);
+        defer fresh.deinit();
+        try std.testing.expect(try fresh.hasObject(id));
+        try std.testing.expectEqual(split, try fresh.hasObject(zova.objectId("old")));
+        try std.testing.expectEqual(@as(i64, 1), try rowCount(&fresh));
+        try expectHealthy(&a);
+    }
+}

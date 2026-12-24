@@ -21,3 +21,9 @@ fn copyInto(self: *Database, path: [:0]const u8) Error!void {
     defer self.endRead(read_scope);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    self.refreshStores() catch {};
+}
