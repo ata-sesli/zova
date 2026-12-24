@@ -381,9 +381,9 @@ fn neighborsColumn(cursor: ?*c.sqlite3_vtab_cursor, ctx: ?*c.sqlite3_context, co
     const row = neighbor_cursor.rows.?[neighbor_cursor.index];
     switch (@as(NeighborColumn, @fromBackingInt(@intCast(column_index)))) {
         .rank => c.sqlite3_result_int64(context, @intCast(neighbor_cursor.index + 1)),
-        .node_id => resultText(context, row.node_id),
-        .kind => resultText(context, row.kind),
-        .edge_type => resultText(context, row.edge_type),
+        .node_id => sqlite.resultText(context, row.node_id),
+        .kind => sqlite.resultText(context, row.kind),
+        .edge_type => sqlite.resultText(context, row.edge_type),
         else => c.sqlite3_result_null(context),
     }
     return c.SQLITE_OK;
@@ -598,11 +598,11 @@ fn walkColumn(cursor: ?*c.sqlite3_vtab_cursor, ctx: ?*c.sqlite3_context, column_
     const row = walk_cursor.rows.?[walk_cursor.index];
     switch (@as(WalkColumn, @fromBackingInt(@intCast(column_index)))) {
         .rank => c.sqlite3_result_int64(context, @intCast(walk_cursor.index + 1)),
-        .node_id => resultText(context, row.node_id),
-        .kind => resultText(context, row.kind),
+        .node_id => sqlite.resultText(context, row.node_id),
+        .kind => sqlite.resultText(context, row.kind),
         .depth => c.sqlite3_result_int64(context, @intCast(row.depth)),
-        .predecessor_node_id => if (row.predecessor_node_id) |value| resultText(context, value) else c.sqlite3_result_null(context),
-        .edge_type => if (row.edge_type) |value| resultText(context, value) else c.sqlite3_result_null(context),
+        .predecessor_node_id => if (row.predecessor_node_id) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
+        .edge_type => if (row.edge_type) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
         else => c.sqlite3_result_null(context),
     }
     return c.SQLITE_OK;
@@ -657,10 +657,6 @@ fn parseMaxDepth(value: *c.sqlite3_value) Error!u32 {
     const raw = c.sqlite3_value_int64(value);
     if (raw < 0) return error.InvalidArgument;
     return std.math.cast(u32, raw) orelse error.InvalidArgument;
-}
-
-fn resultText(ctx: *c.sqlite3_context, value: []const u8) void {
-    c.sqlite3_result_text(ctx, value.ptr, @intCast(value.len), null);
 }
 
 fn freeNeighborRows(rows_ptr: ?[*]graph.GraphNeighbor, rows_len: usize) void {

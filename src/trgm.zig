@@ -501,6 +501,9 @@ pub fn register(db: *sqlite.Database) sqlite.Error!void {
     rc = c.sqlite3_create_function_v2(db.handle, "zova_trgm_put", 6, scalar_flags, null, putFunc, null, null, null);
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
 
+    rc = c.sqlite3_create_function_v2(db.handle, write_function, 1, scalar_flags, null, writeFunc, null, null, null);
+    if (rc != c.SQLITE_OK) return mapResultCode(rc);
+
     rc = c.sqlite3_create_function_v2(db.handle, "zova_trgm_delete", 2, scalar_flags, null, deleteFunc, null, null, null);
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
 
@@ -684,6 +687,53 @@ fn deleteFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value
     c.sqlite3_result_int64(context, 1);
 }
 
+/// Run `write` completely or not at all (#673), with the caller's changes
+/// before it kept.
+///
+/// It runs inside an `insert ... select` that inserts nothing. SQLite undoes
+/// what a failed statement changed, also what its functions changed, if the
+/// statement may write several rows. A savepoint cannot do that everywhere:
+/// SQLite refuses one while a statement writes, and `insert into t values
+/// (zova_trgm_put(...))` undoes nothing of a function that failed.
+fn completely(db: *sqlite.Database, comptime write: anytype, args: anytype) Error!void {
+    const Call = struct {
+        db: *sqlite.Database,
+        args: @TypeOf(args),
+        result: Error!void = {},
+
+        fn run(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.result = @call(.auto, write, .{self.db} ++ self.args);
+            return if (self.result) |_| true else |_| false;
+        }
+    };
+    var call: Call = .{ .db = db, .args = args };
+    var nested: Nested = .{ .context = &call, .run = Call.run };
+    var stmt = try db.prepare("insert into main._zova_ext_trgm_indexes (name, created_order) select null, null where not " ++ write_function ++ "(?)");
+    defer stmt.deinit();
+    const rc = c.sqlite3_bind_pointer(stmt.handle, 1, &nested, write_function, null);
+    if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    const step = stmt.step();
+    try call.result;
+    _ = try step;
+}
+
+const write_function = "_zova_trgm_write";
+
+const Nested = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque) bool,
+};
+
+/// Only `completely` can pass the pointer; for anyone else it is an error.
+fn writeFunc(ctx: ?*c.sqlite3_context, _: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    const context = ctx orelse return;
+    const pointer = c.sqlite3_value_pointer(argv[0], write_function) orelse return resultError(context, "internal function");
+    const nested: *const Nested = @ptrCast(@alignCast(pointer));
+    if (!nested.run(nested.context)) return resultError(context, "write failed");
+    c.sqlite3_result_int64(context, 1);
+}
+
 const PutInput = struct {
     index_name: []const u8,
     document_id: []const u8,
@@ -713,7 +763,10 @@ fn dropIndex(db: *sqlite.Database, index_name: []const u8) Error!void {
     try ensureWritable(db);
     try validateIndexName(index_name);
     if (!try indexExists(db, index_name)) return error.TrgmIndexNotFound;
+    try completely(db, dropIndexRows, .{index_name});
+}
 
+fn dropIndexRows(db: *sqlite.Database, index_name: []const u8) Error!void {
     try deleteByIndex(db, "delete from _zova_ext_trgm_postings where index_name = ?", index_name);
     try deleteByIndex(db, "delete from _zova_ext_trgm_terms where index_name = ?", index_name);
     try deleteByIndex(db, "delete from _zova_ext_trgm_documents where index_name = ?", index_name);
@@ -736,7 +789,10 @@ fn putDocument(db: *sqlite.Database, input: PutInput) Error!void {
 
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(input.text, &hash, .{});
+    try completely(db, replaceDocument, .{ input, normalized.items.len, terms, hash });
+}
 
+fn replaceDocument(db: *sqlite.Database, input: PutInput, normalized_len: usize, terms: []const TermCount, hash: [32]u8) Error!void {
     try deleteDocumentRows(db, input.index_name, input.document_id);
 
     var doc = try db.prepare(
@@ -758,7 +814,7 @@ fn putDocument(db: *sqlite.Database, input: PutInput) Error!void {
     } else {
         try doc.bindNull(5);
     }
-    try doc.bindInt64(6, std.math.cast(i64, normalized.items.len) orelse return error.TrgmInvalid);
+    try doc.bindInt64(6, std.math.cast(i64, normalized_len) orelse return error.TrgmInvalid);
     try doc.bindBlob(7, &hash);
     try doc.bindInt64(8, std.math.cast(i64, terms.len) orelse return error.TrgmInvalid);
     try doc.expectDone();
@@ -786,6 +842,10 @@ fn deleteDocument(db: *sqlite.Database, index_name: []const u8, document_id: []c
     try validateIndexName(index_name);
     try validateDocumentId(document_id);
     if (!try indexExists(db, index_name)) return error.TrgmIndexNotFound;
+    try completely(db, removeDocument, .{ index_name, document_id });
+}
+
+fn removeDocument(db: *sqlite.Database, index_name: []const u8, document_id: []const u8) Error!void {
     try deleteDocumentRows(db, index_name, document_id);
     try rebuildTerms(db, index_name);
 }
@@ -1132,10 +1192,10 @@ fn searchColumn(cursor: ?*c.sqlite3_vtab_cursor, ctx: ?*c.sqlite3_context, colum
     const row = search_cursor.rows.?[search_cursor.index];
     switch (@as(SearchColumn, @fromBackingInt(@intCast(column_index)))) {
         .rank => c.sqlite3_result_int64(context, @intCast(search_cursor.index + 1)),
-        .document_id => resultText(context, row.document_id),
-        .target_type => resultText(context, row.target_type),
-        .target_namespace => if (row.target_namespace) |value| resultText(context, value) else c.sqlite3_result_null(context),
-        .target_ref => if (row.target_ref) |value| resultText(context, value) else c.sqlite3_result_null(context),
+        .document_id => sqlite.resultText(context, row.document_id),
+        .target_type => sqlite.resultText(context, row.target_type),
+        .target_namespace => if (row.target_namespace) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
+        .target_ref => if (row.target_ref) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
         .score => c.sqlite3_result_double(context, row.score),
         else => c.sqlite3_result_null(context),
     }
@@ -1492,10 +1552,6 @@ fn parseThreshold(value: *c.sqlite3_value) Error!f64 {
     if (std.math.isNan(threshold) or std.math.isInf(threshold)) return error.TrgmInvalid;
     if (threshold < 0.0 or threshold > 1.0) return error.TrgmInvalid;
     return threshold;
-}
-
-fn resultText(ctx: *c.sqlite3_context, value: []const u8) void {
-    c.sqlite3_result_text(ctx, value.ptr, @intCast(value.len), null);
 }
 
 fn resultError(ctx: *c.sqlite3_context, message: []const u8) void {

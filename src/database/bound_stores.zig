@@ -269,14 +269,15 @@ pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Dat
     };
     for (rows.items) |*row| {
         const schema = row.schema();
-        if (!isZovaPath(row.path)) return error.NotZovaPath;
+        // Only the main file of an unfinished copy lists an unfinished store.
+        if (!isZovaPath(row.path) and !@import("paths.zig").isUnfinishedCopyPath(row.path)) return error.NotZovaPath;
         try ensureStoreExists(row.kind.role(), row.name, row.path);
         if (immutable_check) |check| {
             try check(row.path);
             const uri = try filesystem.immutableUri(allocator, row.path);
             defer allocator.free(uri);
             try db.attachDatabase(uri, schema.sqliteName());
-        } else try attachStore(db, schema.sqliteName(), row.path, options.read_only);
+        } else try attachCheckedStore(db, schema.sqliteName(), row.path, options.read_only);
         attached += 1;
     }
     return rows;
@@ -372,6 +373,11 @@ fn validateAttachedIdentity(db: *sqlite.Database, row: *const BoundStoreRow, sch
 
 pub fn attachStore(db: *sqlite.Database, schema_name: []const u8, path: []const u8, read_only: bool) Error!void {
     if (!isZovaPath(path)) return error.NotZovaPath;
+    try attachCheckedStore(db, schema_name, path, read_only);
+}
+
+/// `attachStore` for a path whose name was checked.
+fn attachCheckedStore(db: *sqlite.Database, schema_name: []const u8, path: []const u8, read_only: bool) Error!void {
     try ensurePathExists(path);
     try db.attachDatabase(path, schema_name);
     errdefer db.detachDatabase(schema_name) catch {};

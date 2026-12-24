@@ -202,6 +202,8 @@ pub const FreshBuildHandle = struct {
     owns_transaction: bool,
     previous_cache_size: ?i64 = null,
     active: bool = true,
+    /// Owns the two lists below and their items; a test can replace it.
+    list_allocator: std.mem.Allocator = allocator,
     deferred_indexes: std.ArrayList(DeferredFreshIndex) = .empty,
     prepared_tables: std.ArrayList([]u8) = .empty,
     node_keys: []i64 = &.{},
@@ -213,12 +215,12 @@ pub const FreshBuildHandle = struct {
 
     pub fn deinit(self: *FreshBuildHandle) void {
         for (self.deferred_indexes.items) |item| {
-            allocator.free(item.name);
-            allocator.free(item.sql);
+            self.list_allocator.free(item.name);
+            self.list_allocator.free(item.sql);
         }
-        self.deferred_indexes.deinit(allocator);
-        for (self.prepared_tables.items) |name| allocator.free(name);
-        self.prepared_tables.deinit(allocator);
+        self.deferred_indexes.deinit(self.list_allocator);
+        for (self.prepared_tables.items) |name| self.list_allocator.free(name);
+        self.prepared_tables.deinit(self.list_allocator);
         if (self.node_keys.len != 0) allocator.free(self.node_keys);
         if (self.edge_keys.len != 0) allocator.free(self.edge_keys);
     }

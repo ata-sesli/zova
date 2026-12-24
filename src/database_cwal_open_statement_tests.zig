@@ -148,6 +148,12 @@ const Pair = struct {
             _ = try h.putObject("some bytes");
         } else if (is(what, "checkpoint")) {
             _ = try h.checkpoint(.passive);
+        } else if (is(what, "reclaim")) {
+            _ = try h.reclaimSpace(.{});
+        } else if (is(what, "vacuum")) {
+            try h.vacuum();
+        } else if (is(what, "changed")) {
+            return if (try h.hasChanged()) "yes" else "no";
         } else if (is(what, "bind")) {
             const path = try self.d.path("extra.zova");
             zova.createVectorStore(path) catch {};
@@ -158,7 +164,8 @@ const Pair = struct {
             self.copies += 1;
             var buf: [40]u8 = undefined;
             const out = try self.d.path(try std.fmt.bufPrint(&buf, "out{d}.zova", .{self.copies}));
-            if (what[0] == 'b') try h.backupTo(out, .{}) else try h.compactTo(out, .{});
+            const files = self.store != null;
+            if (what[0] == 'b') try h.backupTo(out, .{ .store_files = files }) else try h.compactTo(out, .{ .store_files = files });
         } else return error.UnknownStep;
         return "ok";
     }
@@ -258,6 +265,13 @@ const betweens = [_]Between{
     .{ .what = "bind", .got = "ObjectTransactionActive" },
     .{ .what = "unbind", .got = "ObjectTransactionActive" },
     .{ .what = "exec", .sql = "vacuum", .got = "SqliteError" },
+    .{ .what = "vacuum", .got = "Busy" },
+    .{ .what = "backup", .got = "Busy" },
+    .{ .what = "compact", .got = "Busy" },
+    .{ .what = "reclaim" },
+    .{ .what = "changed", .got = "yes" },
+    .{ .what = "exec", .sql = ";commit", .got = "SqliteError" },
+    .{ .what = "exec", .sql = "\xef\xbb\xbf/* x */ end", .got = "SqliteError" },
     // Zova's calls from a SQL function: the function returns their error.
     .{ .what = "one", .sql = "select call('a !vector')", .got = "SqliteError" },
     .{ .what = "one", .sql = "select call('a !bind')", .got = "SqliteError" },
@@ -1136,6 +1150,35 @@ test "#658: the files written beside two queries stay reserved until the second 
         if (std.mem.startsWith(u8, case.name, "two queries: ")) break case;
     } else unreachable;
     try std.testing.expect(!try play(true, case.steps, all_rows, case.want, true));
+}
+
+test "#658: maintenance calls beside an open query lose nothing and take nothing over" {
+    const Call = struct { what: []const u8, file: []const u8 = "SqliteError", set: []const u8 = "SqliteError" };
+    const calls = [_]Call{
+        .{ .what = "vacuum" },
+        .{ .what = "backup", .file = ok, .set = ok },
+        // `VACUUM INTO` runs alone; a set with files of its own copies pages.
+        .{ .what = "compact", .set = ok },
+        .{ .what = "reclaim", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
+        .{ .what = "checkpoint", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
+        .{ .what = "changed", .file = "yes", .set = "yes" },
+    };
+    for ([_]bool{ false, true }) |store| for (calls) |call| for ([_]bool{ false, true }) |wrote| {
+        const got = if (store) call.set else call.file;
+        errdefer std.debug.print("^ store {}, {s}, after a write {}\n", .{ store, call.what, wrote });
+        try expectPlay(store, &.{
+            .{ 'a', "open", "select n from r", "row" },
+            .{ 'a', "exec", if (wrote) "insert into r values (9, 'a')" else "select 1", ok },
+            .{ 'a', call.what, "", got },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "column", "", "2" },
+            .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+            .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+            .{ 'a', "done", "", ok },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+            .{ 'a', "exec", "insert into r values (11, 'a')", ok },
+        }, all_rows, if (wrote) "1- 2- 3- 9a 10a 11a 20b" else "1- 2- 3- 10a 11a 20b");
+    };
 }
 
 test "#658: a handle that closes beside its open query lets its files go" {

@@ -1265,10 +1265,11 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
 
 /// Before any other statement in autocommit mode. After `Conflict`, a
 /// `ROLLBACK` is the caller's rollback (done, with nothing to run) and any
-/// other statement fails with `Conflict`. On a writer, SQL text that starts
-/// a transaction starts it as the API would: `BEGIN` and `SAVEPOINT`
-/// optimistic, `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` declared exclusive
-/// on every member; the protocol runs it. Any other statement runs as its
+/// other statement fails with `Conflict`. SQL text that starts a transaction
+/// starts it as the API would, and the protocol runs it. On a writer,
+/// `BEGIN` and `SAVEPOINT` are optimistic, and `BEGIN IMMEDIATE` and `BEGIN
+/// EXCLUSIVE` declared exclusive on every member. On a reader, each is one
+/// read of every member (#683). Any other statement runs on a writer as its
 /// own optimistic transaction (`Conn.beginWriteStatement`), after the
 /// automatic checkpoint SQLite would run after commits.
 fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!bool {
@@ -1302,8 +1303,14 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     // transaction is open any more.
     coordination.savepoints = .{};
     coordination.preparable = false;
-    if (conn.role != .writer) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
+    if (conn.role != .writer) {
+        if (kind == .other or kind == .commit) return false;
+        conn.statement_read = null;
+        // SQLite runs `BEGIN IMMEDIATE` on a read-only file as a read.
+        conn.beginReadAs(0, if (kind == .begin_immediate) "begin" else sql) catch |err| return stepError(conn, err);
+        return true;
+    }
     switch (kind) {
         .begin, .savepoint => {
             conn.statement_read = null;
@@ -1339,15 +1346,11 @@ const StatementKind = enum { begin, begin_immediate, savepoint, commit, other };
 /// What a statement in autocommit mode does to the transaction, from its
 /// leading keywords.
 fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
-    const text = sqlite.sqlAfterTrivia(std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return .other));
-    var words = std.mem.tokenizeAny(u8, text, " \t\n\r\x0b\x0c;");
-    const first = words.next() orelse return .other;
-    if (std.ascii.eqlIgnoreCase(first, "savepoint")) return .savepoint;
-    if (std.ascii.eqlIgnoreCase(first, "commit") or std.ascii.eqlIgnoreCase(first, "end")) return .commit;
-    if (!std.ascii.eqlIgnoreCase(first, "begin")) return .other;
-    const second = words.next() orelse return .begin;
-    if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
-    return .begin;
+    var words = sqlite.SqlWords.of(statement);
+    if (words.skip("savepoint")) return .savepoint;
+    if (words.skip("commit") or words.skip("end")) return .commit;
+    if (!words.skip("begin")) return .other;
+    return if (words.skip("immediate") or words.skip("exclusive")) .begin_immediate else .begin;
 }
 
 /// The schemas were reloaded after `statement` was prepared, so SQLite would
@@ -1779,6 +1782,13 @@ pub fn beginVacuum(conn: *Conn, into: bool) Error!void {
     if (!available) unreachable;
     if (conn.role != .writer) return error.ReadOnly;
     conn.beginVacuum(!into) catch |err| return mapError(err);
+}
+
+/// Main's live wal-index header, which every commit to main changes. Null
+/// while it is not readable.
+pub fn mainHeader(conn: *Conn) ?[48]u8 {
+    if (!available) unreachable;
+    return conn.mainHeader();
 }
 
 pub fn endVacuum(conn: *Conn) void {
