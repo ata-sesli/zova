@@ -1658,3 +1658,74 @@ test "switching a CWAL set to plain WAL writes each store's epoch into main" {
     try std.testing.expectEqual(cwal_epoch + 1, try storeEpoch(&db));
     try std.testing.expectEqual(@as(i64, @intCast(cwal_epoch + 1)), try mainBindingEpoch(&db));
 }
+
+test "create beside the WAL or journal of a deleted database takes nothing from it (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "delete", "wal" }) |mode| for ([_]Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| {
+        errdefer std.debug.print("{s} {t}\n", .{ mode, protocol });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "new.zova");
+        const suffix = if (std.mem.eql(u8, mode, "wal")) "-wal" else "-journal";
+        {
+            // A database whose last commits are only in its WAL, or whose
+            // open transaction a journal would undo.
+            var sql: [64]u8 = undefined;
+            var old = try sqlite.Database.open(path);
+            defer old.deinit();
+            try old.exec(try std.fmt.bufPrintSentinel(&sql, "pragma journal_mode = {s}", .{mode}, 0));
+            try old.exec("create table old(x); insert into old values (zeroblob(9000)); pragma cache_size = 1; begin; update old set x = randomblob(900000)");
+            var name: [32]u8 = undefined;
+            try tmp.dir.copyFile(try std.fmt.bufPrint(&name, "new.zova{s}", .{suffix}), tmp.dir, "kept", std.testing.io, .{});
+        }
+        try tmp.dir.deleteFile(std.testing.io, "new.zova");
+        var name: [32]u8 = undefined;
+        const left = try std.fmt.bufPrint(&name, "new.zova{s}", .{suffix});
+        try tmp.dir.rename("kept", tmp.dir, left, std.testing.io);
+        try std.testing.expect((try tmp.dir.statFile(std.testing.io, left, .{})).size > 1024);
+
+        var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
+        defer db.deinit();
+        try std.testing.expectEqual(protocol, db.commitProtocol());
+        var stmt = try db.prepare("select (select count(*) from sqlite_schema where name = 'old'), (select quick_check from pragma_quick_check)");
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+        try std.testing.expectEqualStrings("ok", stmt.columnText(1));
+    };
+}
+
+test "create, backup and convert work with the longest file names (#687)" {
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // 255 bytes, less the longest name a CWAL set adds to it.
+    const longest = 255 - "-cwal-mgate".len;
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const source = try testingDbPath(&buffers[0], tmp.sub_path[0..], "app.db");
+    {
+        var raw = try sqlite.Database.open(source);
+        defer raw.deinit();
+        try raw.exec("create table t(x)");
+    }
+    var paths: [3][:0]const u8 = undefined;
+    for (&paths, buffers[1..], "ghi") |*path, *buffer, letter| {
+        var name: [longest]u8 = @splat(letter);
+        @memcpy(name[longest - ".zova".len ..], ".zova");
+        path.* = try testingDbPath(buffer, tmp.sub_path[0..], &name);
+    }
+    {
+        var db = try Database.create(paths[0]);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        try db.backupTo(paths[1], .{});
+    }
+    try zova.convertSqliteToZova(source, paths[2]);
+    for (paths) |path| {
+        var db = try Database.open(path);
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try db.exec("insert into t values (1)");
+    }
+}
