@@ -919,7 +919,10 @@ def competing_writers(work, n, procs, threads, seed, kill):
     for o in outs:
         m = re.search(r"^writers (.*)$", o, re.M)
         if m:
-            wst.update({k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())})
+            counts = {k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())}
+            in_a_row = max(wst["in_a_row"], counts.pop("in_a_row", 0))
+            wst.update(counts)
+            wst["in_a_row"] = in_a_row
     err, _ = ncheck(d, n, "cwal", acked, allow_gaps=True)
     if not err and any(w.proc.returncode not in (0, KILLED) for w in ws):
         err = f"writer exit codes {[w.proc.returncode for w in ws]}"
@@ -3482,7 +3485,7 @@ def main():
             for procs, threads in ((1, 8), (4, 1), (4, 4)):
                 for seed, kill in ((1, False), (2, True), (3, True)):
                     st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
-                    print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
+                    print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} in_a_row={wst['in_a_row']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
                     failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or bool(err) or wst["opens"] < 2
 
     if want("longsnap"):

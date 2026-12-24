@@ -589,11 +589,14 @@ const Rounds = struct {
     /// before it can be a dead writer's: this transaction's begin can finish
     /// a commit that the earlier read did not see.
     key_inside: bool = false,
-    /// Count of commits refused with `Conflict` because another writer
+    /// Counts commits refused with `Conflict` because another writer
     /// committed first. Such a transaction did nothing and runs again
     /// (docs/concurrency.md). Null: a conflict is a failure.
-    conflicts: ?*u64 = null,
+    conflicts: ?*Conflicts = null,
 };
+
+/// Refused commits, and the most of one transaction.
+const Conflicts = struct { total: u64 = 0, in_a_row: u64 = 0 };
 
 /// A transaction refused with `Conflict` this many times in a row is a
 /// failure.
@@ -669,7 +672,8 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                     if (how.key_inside and taken) read_key = true else if (step == 1) k = @max(k, firstKey(conn, how.n, &buf));
                 } else if (err == error.Conflict and how.conflicts != null and conflicts < max_conflicts) {
                     conflicts += 1;
-                    how.conflicts.?.* += 1;
+                    how.conflicts.?.total += 1;
+                    how.conflicts.?.in_a_row = @max(how.conflicts.?.in_a_row, conflicts);
                     sys.sleepUs(rand.uintLessThan(u32, 1000));
                 } else break result;
                 const again: u64 = if (taken) 0 else if (mode == .cwal) conn.nextTxn() else @intCast(k);
@@ -743,7 +747,7 @@ const WritersJob = struct {
     opens: u64 = 0,
     busy: u64 = 0,
     broken: u64 = 0,
-    conflicts: u64 = 0,
+    conflicts: Conflicts = .{},
 };
 
 /// One competitor: open the set as writer (WriterBusy: another thread or
@@ -796,16 +800,17 @@ fn cmdNWriters(dir: []const u8, args: Args) void {
     var opens: u64 = 0;
     var busy: u64 = 0;
     var broken: u64 = 0;
-    var conflicts: u64 = 0;
+    var conflicts: Conflicts = .{};
     for (0..threads) |i| {
         handles[i].join();
         opens += jobs[i].opens;
         busy += jobs[i].busy;
         broken += jobs[i].broken;
-        conflicts += jobs[i].conflicts;
+        conflicts.total += jobs[i].conflicts.total;
+        conflicts.in_a_row = @max(conflicts.in_a_row, jobs[i].conflicts.in_a_row);
     }
     cwal.flushPending();
-    out("writers opens={d} busy={d} broken={d} conflicts={d}\n", .{ opens, busy, broken, conflicts });
+    out("writers opens={d} busy={d} broken={d} conflicts={d} in_a_row={d}\n", .{ opens, busy, broken, conflicts.total, conflicts.in_a_row });
 }
 
 // ---------------------------------------------------------------------------
