@@ -1348,6 +1348,7 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
 /// a later one then means that it loaded a schema itself (`endStatementRead`).
 /// SQLite prepares a statement again, bindings kept, to make it an `EXPLAIN
 /// QUERY PLAN`, and then turns it back without doing so.
+// badbox-ignore zig/raw-sqlite-operation-bypass: the hook gets the raw statement, and the reset's error is an earlier step's
 fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     if (sqlite.c.sqlite3_stmt_isexplain(statement) != 0) return;
     _ = sqlite.c.sqlite3_reset(statement);
