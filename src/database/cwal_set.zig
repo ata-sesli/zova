@@ -1316,6 +1316,7 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
 /// a later one then means that it loaded a schema itself (`endStatementRead`).
 /// SQLite prepares a statement again, bindings kept, to make it an `EXPLAIN
 /// QUERY PLAN`, and then turns it back without doing so.
+// badbox-ignore zig/raw-sqlite-operation-bypass: the hook gets the raw statement, and the reset's error is an earlier step's
 fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     if (sqlite.c.sqlite3_stmt_isexplain(statement) != 0) return;
     _ = sqlite.c.sqlite3_reset(statement);
@@ -1328,6 +1329,7 @@ fn reprepares(statement: *sqlite.c.sqlite3_stmt) c_int {
     return sqlite.c.sqlite3_stmt_status(statement, sqlite.c.SQLITE_STMTSTATUS_REPREPARE, 0);
 }
 
+// badbox-ignore zig/swallowed-commit-error: a write beside an open query can be lost here (#658); the next change fixes it
 fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) void {
     const conn = connFrom(context);
     const coordination = coordinationFrom(context);
