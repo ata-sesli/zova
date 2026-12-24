@@ -440,14 +440,10 @@ fn failed(handle: *c.sqlite3, rc: c_int) Error {
 
 /// A read-only statement that reads rows: SELECT, WITH or VALUES. Not a
 /// transaction statement or a PRAGMA.
-fn isQuery(statement: *c.sqlite3_stmt) bool {
+pub fn isQuery(statement: *c.sqlite3_stmt) bool {
     if (c.sqlite3_stmt_readonly(statement) == 0) return false;
-    const sql = sqlAfterTrivia(std.mem.span(c.sqlite3_sql(statement) orelse return false));
-    const word_end = for (sql, 0..) |byte, i| {
-        if (!std.ascii.isAlphabetic(byte)) break i;
-    } else sql.len;
-    const word = sql[0..word_end];
-    return std.ascii.eqlIgnoreCase(word, "select") or std.ascii.eqlIgnoreCase(word, "with") or std.ascii.eqlIgnoreCase(word, "values");
+    var words = SqlWords.of(statement);
+    return words.skip("select") or words.skip("with") or words.skip("values");
 }
 
 /// Whether the transaction open on `handle` is only the read its commit
