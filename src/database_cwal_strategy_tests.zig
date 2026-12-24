@@ -182,6 +182,53 @@ test "SQL text ROLLBACK ends a Conflict as the API rollback does" {
     try std.testing.expectEqual(@as(i64, 2), try rows(&b));
 }
 
+test "a ROLLBACK ends a Conflict whatever stands before its first word (#656)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+
+    var a = try Database.open(paths.main);
+    defer a.deinit();
+    var b = try Database.open(paths.main);
+    defer b.deinit();
+
+    const bom = "\xef\xbb\xbf";
+    for ([_]struct { [:0]const u8, bool }{
+        .{ "rollback", true },
+        .{ bom ++ "rollback", true },
+        .{ ";rollback", true },
+        .{ bom ++ " ; -- c\n ; /* c */ Rollback Transaction;", true },
+        .{ "rollback /* to */", true },
+        .{ "rollback to s", false },
+        .{ bom ++ "rollback transaction to savepoint s", false },
+        .{ bom ++ "rollback/* c */to s", false },
+        .{ "explain rollback", false },
+        .{ bom ++ "commit", false },
+    }) |case| {
+        for ([_]bool{ false, true }) |prepared| {
+            try b.begin();
+            try std.testing.expect(try rows(&b) >= 0);
+            try a.exec("insert into t values (1)");
+            try std.testing.expectError(error.Conflict, b.exec("insert into t values (2)"));
+            const result = if (prepared) blk: {
+                var stmt = try b.sqlite_db.prepare(case[0]);
+                defer stmt.deinit();
+                break :blk if (stmt.step()) |_| {} else |err| err;
+            } else b.exec(case[0]);
+            errdefer std.debug.print("{s}\n", .{case[0]});
+            if (case[1]) {
+                try result;
+            } else {
+                try std.testing.expectError(error.Conflict, result);
+                try b.rollback();
+            }
+            _ = try rows(&b);
+        }
+    }
+}
+
 test "a commit whose snapshot another writer changed returns Conflict" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
