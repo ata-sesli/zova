@@ -1269,7 +1269,14 @@ export class Database {
       await this.releaseSavepoint(name).catch(() => undefined);
       throw error;
     }
-    await this.releaseSavepoint(name);
+    try {
+      await this.releaseSavepoint(name);
+    } catch (error) {
+      // The release can be a commit, and one that fails leaves the savepoint open.
+      await this.rollbackToSavepoint(name).catch(() => undefined);
+      await this.releaseSavepoint(name).catch(() => undefined);
+      throw error;
+    }
     return value;
   }
   releaseSavepoint(name: string): Promise<void> {

@@ -390,6 +390,56 @@ fn savepoints_rollback_release_and_validate_names() {
 }
 
 #[test]
+fn scoped_savepoint_helper_undoes_a_failed_release_and_a_panic() {
+    let path = temp_path("scoped-savepoint-release");
+    let mut db = Database::create(&path).unwrap();
+    db.exec("pragma foreign_keys = on").unwrap();
+    db.exec("create table parent(id integer primary key)")
+        .unwrap();
+    db.exec(
+        "create table child(parent integer references parent(id) deferrable initially deferred)",
+    )
+    .unwrap();
+
+    // The release is the commit, and the foreign key fails it.
+    let err = db
+        .with_savepoint("sp", |db| db.exec("insert into child(parent) values (99)"))
+        .unwrap_err();
+    assert_eq!(err.status(), Some(Status::Constraint));
+    db.exec("insert into parent(id) values (1)").unwrap();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.with_savepoint("sp", |db| -> zova::Result<()> {
+            db.exec("insert into parent(id) values (2)")?;
+            panic!("inside the savepoint");
+        })
+    }));
+    assert!(panicked.is_err());
+    db.exec("insert into parent(id) values (3)").unwrap();
+
+    // Another handle sees both later writes and nothing of the two calls.
+    let mut other = Database::open(&path).unwrap();
+    let mut rows = other
+        .prepare("select (select group_concat(id) from parent), (select count(*) from child)")
+        .unwrap();
+    assert_eq!(rows.step().unwrap(), Step::Row);
+    assert_eq!(rows.column_text(0).unwrap(), Some("1,3".to_owned()));
+    assert_eq!(rows.column_i64(1).unwrap(), 0);
+    drop(rows);
+    drop(other);
+
+    // A transaction the caller opened stays open, with its earlier write.
+    db.begin().unwrap();
+    db.exec("insert into parent(id) values (4)").unwrap();
+    let err = db
+        .with_savepoint("sp", |db| db.release_savepoint("sp"))
+        .unwrap_err();
+    assert!(err.to_string().contains("no such savepoint"));
+    db.commit().unwrap();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn scoped_savepoint_helper_releases_rolls_back_and_returns_values() {
     let path = temp_path("scoped-savepoints");
     let mut db = Database::create(&path).unwrap();

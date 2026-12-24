@@ -182,6 +182,36 @@ describe("Database and Statement", () => {
     database.close();
   });
 
+  test("savepoint callback undoes a failed release", () => {
+    const path = temporaryDatabasePath();
+    const database = Database.create(path);
+    database.exec("PRAGMA foreign_keys = ON");
+    database.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+    database.exec(
+      "CREATE TABLE child(parent INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+    );
+
+    // The release is the commit, and the foreign key fails it.
+    expect(() =>
+      database.savepoint("sp", (savepoint) => {
+        savepoint.exec("INSERT INTO child VALUES (99)");
+      }),
+    ).toThrow("FOREIGN KEY");
+    database.exec("INSERT INTO parent VALUES (1)");
+
+    // Another handle sees the later write and nothing of the failed call.
+    const other = Database.open(path);
+    const counts = other.prepare(
+      "SELECT (SELECT count(*) FROM parent), (SELECT count(*) FROM child)",
+    );
+    expect(counts.step()).toBe(Step.Row);
+    expect(counts.columnInteger(0)).toBe(1n);
+    expect(counts.columnInteger(1)).toBe(0n);
+    counts.close();
+    other.close();
+    database.close();
+  });
+
   test("read-only open preserves reads and rejects writes", () => {
     const path = temporaryDatabasePath();
     const writable = Database.create(path);
