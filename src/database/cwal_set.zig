@@ -895,6 +895,15 @@ fn reconcileOpen(conn: *Conn) Error!void {
         return conn.refreshMembers(true) catch |e| mapError(e);
     };
     defer conn.unlockGate();
+    // A commit on main that is still in progress past the wait: this handle
+    // only follows the list and the page, as when another holds the gate. It
+    // reads both at a cut and changes no slot, so nothing depends on how the
+    // commit ends; if it changes the members, the next begin lists again.
+    // The set waits for a later writer's open for its repairs.
+    conn.settleMain() catch |err| {
+        if (err != error.Busy or mutated("open-waits-or-fails")) return mapError(err);
+        return conn.refreshMembers(true) catch |e| mapError(e);
+    };
     try reconcile(conn);
 }
 

@@ -182,7 +182,10 @@ pub const fault = struct {
     /// (a member is active when the page says so), "row-no-slot-ok" (a store
     /// whose slot is missing is left out silently), "reconcile-no-slot-repair"
     /// (a writer's open does not add it), "raw-no-retry" (a failed read
-    /// outside a cut is not tried again) (all #644), "no-wal-listing" (an
+    /// outside a cut is not tried again), "list-full-cut" (the member list
+    /// always asks for main's wal-index header), "open-waits-or-fails" (a
+    /// writer's open beside a commit on main that stays in progress is
+    /// `Busy`) (all #644), "no-wal-listing" (an
     /// alone opener lists the stores from main's database file only, not
     /// through main's WAL),
     /// "generation-outside-window" (a membership commit's change is applied
@@ -2737,7 +2740,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
         {
             cn.read_touched |= slotBit(f.member);
-            if (cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) cn.rawRead();
+            if ((cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) and !cn.readsFinal(f)) cn.rawRead();
         }
     }
     return rc;
@@ -8437,7 +8440,7 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = false;
         for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
+            if (!conn.inCut(i)) continue;
             if (i != 0 and gap_us != 0) os.sleepUs(gap_us);
             var buf: [96]u8 = undefined;
             const sql = bufPrintZ(&buf, "select 1 from {s}.sqlite_schema limit 0", .{conn.schemas[i]}) catch return error.Io;
@@ -8738,7 +8741,7 @@ pub const Conn = struct {
         while (true) : (attempt += 1) {
             const loads = conn.schemaLoads();
             const result = switch (kind) {
-                .list => conn.listOnce(),
+                .list => conn.listOnce(attempt != 0),
                 .read => conn.readOnce(gap_us, start, attempt != 0),
                 .occ => conn.occOnce(start, attempt != 0),
                 .declared => conn.declaredOnce(rmask, wmask, start),
@@ -8825,20 +8828,28 @@ pub const Conn = struct {
         conn.stats.snapshot_reads += 1;
     }
 
-    /// Open a snapshot of main alone at a cut (`listMembers`).
-    fn listOnce(conn: *Conn) Error!void {
+    /// `readOnce` on main alone (`listMembers`). It asks for headers only
+    /// if it must, like any read: on a handle that cannot write the -shm,
+    /// SQLite keeps main's wal-index in its own memory (#296), and there is
+    /// no header to read.
+    fn listOnce(conn: *Conn, full: bool) Error!void {
         conn.resetTxn();
         errdefer conn.abandonBegin();
-        _ = try conn.settledCut(true);
+        const headers = try conn.settledCut(full or conn.full_cut or fault.mutated("list-full-cut"));
         try conn.execStart("begin");
         conn.txn = .read;
-        try conn.openSnapshots(0);
+        if (headers) return conn.openSnapshots(0);
+        try conn.pinMembers(0);
+        if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+        conn.stats.seq_retries += 1;
+        return error.Retry;
     }
 
     // -- Schemas read outside a cut (#644) ----------------------------------------
 
     /// SQLite reads members one by one, outside any cut, while a handle opens
-    /// or attaches a store, and may load their schemas then. A commit whose
+    /// or attaches a store, and may load their schemas then (`readsFinal`
+    /// tells the reads that are safe). A commit whose
     /// writer died half-way through its publication is visible to such a read
     /// and is rolled back later. SQLite would notice by the schema cookie,
     /// but the next schema change takes the same cookie value again: the
@@ -8847,6 +8858,19 @@ pub const Conn = struct {
     fn rawRead(conn: *Conn) void {
         if (conn.attaching and fault.mutated("attach-no-discard")) return;
         conn.schemas_raw = true;
+    }
+
+    /// SQLite just locked f's read mark, outside a cut, and next checks that
+    /// the wal-index header it read before is still the live one; otherwise
+    /// it starts again. So if f's member has no open window and no fence
+    /// now, the commit it reads is final: a commit opens its window before
+    /// it publishes, and one that is rolled back has the header put back
+    /// before its window closes. Without a mapped header SQLite reads the
+    /// WAL file itself, and nothing is known.
+    fn readsFinal(conn: *Conn, f: *File) bool {
+        if (conn.snap == null or shmOf(f) == null) return false;
+        const masks = conn.pageMasks();
+        return (masks.win | masks.fence) & slotBit(f.member) == 0;
     }
 
     /// How often the pins' statements were prepared again, which loads
