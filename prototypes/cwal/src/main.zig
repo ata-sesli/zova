@@ -780,8 +780,8 @@ fn writersThread(job: *WritersJob) void {
         job.opens += 1;
         var buf: [8192]u8 = undefined;
         // At one view of every member, like every query of Zova: a bare
-        // statement can read frames of a dead writer's commit while another
-        // writer's recovery cuts them ("disk I/O error").
+        // statement can read a dead writer's commit that another writer's
+        // recovery then rolls back.
         conn.beginRead(0) catch |err| die("writer read {s}", .{@errorName(err)});
         const next = queryInt(conn, unionSql(&buf, job.n, "select coalesce(max(k), 0) from u")) + 1;
         conn.exec("rollback") catch |err| die("writer read end {s}", .{@errorName(err)});
