@@ -299,9 +299,9 @@ const NSet = struct {
         set.n = n;
         for (0..n) |i| {
             set.names[i] = if (i == 0)
-                std.fmt.bufPrint(&set.bufs[i], "{s}/main.db", .{dir}) catch unreachable
+                std.fmt.bufPrint(&set.bufs[i], "{s}{s}main.db", .{ dir, sys.separator(dir) }) catch unreachable
             else
-                std.fmt.bufPrint(&set.bufs[i], "{s}/s{d}.db", .{ dir, i }) catch unreachable;
+                std.fmt.bufPrint(&set.bufs[i], "{s}{s}s{d}.db", .{ dir, sys.separator(dir), i }) catch unreachable;
         }
     }
 
@@ -391,7 +391,9 @@ fn cmdNExec(dir: []const u8, args: Args) void {
     }
     var it = std.mem.splitScalar(u8, input.items, '\n');
     var sql_buf: [4096]u8 = undefined;
-    while (it.next()) |line| {
+    while (it.next()) |text| {
+        // Python's text pipes end a line with "\r\n" on Windows.
+        const line = std.mem.trimEnd(u8, text, "\r");
         if (line.len == 0) continue;
         if (std.mem.eql(u8, line, "!crash")) {
             // A process crash: no close, no checkpoint; the page cache keeps

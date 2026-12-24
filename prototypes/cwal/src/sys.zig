@@ -129,6 +129,12 @@ pub fn sleepUs(us: u64) void {
     } else os.sleepUs(us);
 }
 
+/// What joins directory `dir` and a file name: "/", which Windows takes too,
+/// except in a \\?\ path, which it does not normalise.
+pub fn separator(dir: []const u8) []const u8 {
+    return if (windows and std.mem.startsWith(u8, dir, "\\\\?\\")) "\\" else "/";
+}
+
 /// End the process as a kill from outside does.
 pub fn crash() void {
     if (!windows) {
