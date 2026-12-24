@@ -217,7 +217,9 @@ thread pool.
   - `ZOVA_CONFLICT` (43): a multi-writer CWAL transaction was aborted because
     it conflicted with another writer. Later statements return it until the
     rollback, which succeeds. Retry the whole transaction; Zova never replays
-    caller code. It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
+    caller code. A begin or a write that returns it because a query of an
+    ended transaction is still open has started nothing: finish or close that
+    query, then retry (`docs/concurrency.md`). It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
   - `ZOVA_BUSY` (10) from a CWAL open: the set has no free read-write slot
     (64 read-write handles are open), or a protocol switch or repair holds
     it. Open read-only, or retry after a writer closes.
