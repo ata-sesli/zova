@@ -15,3 +15,7 @@ test "database_cwal_dead_commit_tests suite" {
 test "database_cwal_open_statement_tests suite" {
     _ = @import("database_cwal_open_statement_tests.zig");
 }
+
+test "database_cwal_temp_write_tests suite" {
+    _ = @import("database_cwal_temp_write_tests.zig");
+}
