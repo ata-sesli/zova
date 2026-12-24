@@ -2166,7 +2166,9 @@ pub const test_delay = struct {
     /// (an alone open made the cleared clean-close flag durable, #561),
     /// rebuilt-m (wal-index rebuilt outside a transaction), ckpt-m (a
     /// checkpoint of m holds R[m]), fence-begin, fence-reserved,
-    /// fence-member-m and fence-truncated-m (online fence recovery),
+    /// fence-publish-m, fence-header-m, fence-published-m, fence-truncated-m
+    /// and fence-member-m (online fence recovery: m's header about to go
+    /// back, between its two copies, back, the WAL cut, m done),
     /// attempted-m (m's nBackfillAttempted about to be lowered),
     /// slot-locked (an open holds a writer slot's byte and has not looked
     /// whether a dead writer's commit is still in it), open-sqlite (an open
@@ -4355,6 +4357,7 @@ pub const Conn = struct {
     /// `max_writers` writer slots (`WriterBusy` when none is free).
     pub fn open(paths: []const []const u8, options: Options) Error!*Conn {
         recovery_absent = 0;
+        recovery_unopened = null;
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
         if (paths.len == 0 or paths.len > max_members) return error.ProtocolViolation;
@@ -6401,7 +6404,10 @@ pub const Conn = struct {
                     }
                     var buf: [1100]u8 = undefined;
                     const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
-                    fds[i] = os.open(wal, .{ .access = .read_write }) catch return conn.refuseRecovery("no WAL", n);
+                    fds[i] = os.open(wal, .{ .access = .read_write }) catch {
+                        recovery_unopened = @intCast(i);
+                        return conn.refuseRecovery("no WAL", n);
+                    };
                     const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
                     // A commit from outside the protocol on top of the torn
                     // one: that one is not the last, and dropping it would
@@ -6462,6 +6468,7 @@ pub const Conn = struct {
             if (owners) |o| if (o[i] == null) continue;
             resetShm(conn.paths[i]) catch |err| {
                 conn.log("recover member {d}: cannot reset its -shm: {s}", .{ i, @errorName(err) });
+                if (err == error.Io) recovery_unopened = @intCast(i);
                 return err;
             };
         }
@@ -11265,11 +11272,31 @@ pub const Conn = struct {
     }
 
     /// Fence recovery, torn: put member s back at the header its window
-    /// saved, under the member's write exclusion (`walWriteLock`). Truncate the WAL to the saved
-    /// end (to its header alone if the commit restarted the WAL), then write
-    /// the saved header, or the synthetic one (the restarted WAL's salts,
-    /// mxFrame 0), into both wal-index header copies as walIndexWriteHdr
-    /// does. Readers reading past the saved end are waited for first.
+    /// saved, under the member's write exclusion (`walWriteLock`). Write the
+    /// saved header, or the synthetic one if the commit restarted the WAL
+    /// (the restarted WAL's salts, mxFrame 0), into both wal-index header
+    /// copies as walIndexWriteHdr does, then truncate the WAL to that end
+    /// (to its header alone if the commit restarted it).
+    ///
+    /// In this order, because a header that counts frames the WAL no longer
+    /// has makes every read of them fail, for as long as nobody finishes a
+    /// recovery that died in between (#305). A WAL longer than its header is
+    /// what every unpublished commit leaves. A wal-index rebuild in between
+    /// counts the frames again, which is the state recovery started from.
+    ///
+    /// Readers past the saved end are waited for before the header goes back
+    /// and again before the cut: one that read the old header may take its
+    /// read mark after the first look. SQLite reads the header again once it
+    /// has its mark, so none can follow the second look. Not covered: a
+    /// reader of the commit's frames whose mark is at or below the saved
+    /// end, which SQLite takes when it cannot raise one. It cannot be told
+    /// from a reader of the older state, and its reads of the cut frames
+    /// fail. Only a read without a cut, from outside the protocol or of a
+    /// member the set reads directly, can be one.
+    ///
+    /// The header is not written if it is already the one wanted, since a
+    /// death between its copies would count as published (`recoverFence`);
+    /// the WAL is cut even then.
     ///
     /// A WAL cut to its header proves that the set cut it, here or in
     /// `discardUnpublished`: SQLite empties a WAL to 0 bytes or deletes it.
@@ -11336,8 +11363,12 @@ pub const Conn = struct {
         defer for (1..5) |r| {
             if (readers & slotBit(r) != 0) _ = realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
         };
+        const keep = if (target_mx != 0) frameEnd(&target) else emptied_wal_size;
+        var locked = false;
+        var published = false;
         while (true) {
-            if (!exclusive or ckptLock(f)) {
+            if (!exclusive or locked or ckptLock(f)) {
+                locked = true;
                 errdefer if (exclusive) ckptUnlock(f);
                 // The commit's frames must not have been copied into the
                 // database file. Later commits reuse the frame numbers after
@@ -11354,24 +11385,44 @@ pub const Conn = struct {
                     if (mark == 0xffffffff or mark <= target_mx) continue;
                     if (realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) == c.SQLITE_OK) readers |= slotBit(r) else waiting = true;
                 }
-                if (!waiting) break;
-                if (exclusive and !fault.mutated("fence-ckpt-held")) ckptUnlock(f);
+                if (!waiting) {
+                    if (published) break;
+                    if (fault.mutated("rollback-cut-first")) try conn.cutRolledBack(s, fd, wal, size, keep);
+                    try publishRolledBack(s, f, &target, saved);
+                    published = true;
+                    if (!fault.mutated("rollback-one-look")) continue;
+                    break;
+                }
+                if (exclusive and !fault.mutated("fence-ckpt-held")) {
+                    ckptUnlock(f);
+                    locked = false;
+                }
             }
             if (monotonicNs() > deadline) return error.Busy;
             os.sleepUs(100);
         }
         defer if (exclusive) ckptUnlock(f);
-        if (fd >= 0) {
-            const keep = if (target_mx != 0) frameEnd(&target) else emptied_wal_size;
-            if (size > keep) {
-                try truncateDurably(fd, wal, keep, "fence");
-                conn.stats.discarded_bytes += @intCast(size - keep);
-            }
+        if (!fault.mutated("rollback-cut-first")) try conn.cutRolledBack(s, fd, wal, size, keep);
+    }
+
+    /// `rollBackMember`: cut member s's WAL (`fd`, -1 if it has none) from
+    /// `size` to `keep` bytes.
+    fn cutRolledBack(conn: *Conn, s: usize, fd: c_int, wal: [:0]const u8, size: i64, keep: i64) Error!void {
+        if (fd >= 0 and size > keep) {
+            try truncateDurably(fd, wal, keep, "fence");
+            conn.stats.discarded_bytes += @intCast(size - keep);
         }
         test_delay.hitm("fence-truncated-m", s);
+    }
+
+    /// `rollBackMember`: make `target` member s's wal-index header, unless
+    /// it is already.
+    fn publishRolledBack(s: usize, f: *File, target: *[48]u8, saved: *const [48]u8) Error!void {
+        const shm = shmOf(f) orelse return error.ProtocolViolation;
+        test_delay.hitm("fence-publish-m", s);
         var live: [48]u8 = undefined;
         const valid = readHeaderCopies(f, &live) orelse return error.ProtocolViolation;
-        if (valid and std.mem.eql(u8, &live, &target)) return;
+        if (valid and std.mem.eql(u8, &live, target)) return;
         // A new change counter makes every connection drop its page cache.
         // Not for an empty WAL (#485): its header is then exactly the one a
         // reader's cut seals for the same state (`takeCut`: the window's
@@ -11380,16 +11431,17 @@ pub const Conn = struct {
         // check above), so no cache is stale. A different header would make
         // SQLite open that reader's snapshot with read lock 0, which its
         // assertions forbid.
-        if (target_mx != 0 or fault.mutated("fence-empty-bump")) {
+        if (hdrMx(target) != 0 or fault.mutated("fence-empty-bump")) {
             const change = std.mem.readInt(u32, (if (valid) &live else saved)[8..12], native_endian);
             std.mem.writeInt(u32, target[8..12], change +% 1, native_endian);
         }
-        hdrSeal(&target);
+        hdrSeal(target);
         for (target, 0..) |byte, k| shm[48 + k] = byte;
         realMethods(f).xShmBarrier.?(f.real);
         test_delay.hitm("fence-header-m", s);
         for (target, 0..) |byte, k| shm[k] = byte;
         realMethods(f).xShmBarrier.?(f.real);
+        test_delay.hitm("fence-published-m", s);
     }
 
     // -- State --------------------------------------------------------------------------
@@ -11436,6 +11488,10 @@ pub var last_recovery_read_markers: bool = false;
 /// when that made this thread's last recovery refuse; else 0. An open passes
 /// over a store whose file is missing (#356), so its slot is among them.
 pub threadlocal var recovery_absent: u32 = 0;
+
+/// The slot of the member whose -shm or -wal this thread's last recovery
+/// could not open for writing, when that made it fail; else null.
+pub threadlocal var recovery_unopened: ?u8 = null;
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

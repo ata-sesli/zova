@@ -6,6 +6,8 @@ const zova = @import("zova.zig");
 const filesystem = @import("database/filesystem.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const chmod = @import("zova_test_support.zig").testingChmod;
+const setReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
+const test_child = @import("test_child.zig");
 
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
@@ -105,6 +107,136 @@ test "a main file this process cannot write opens read-only" {
         try std.testing.expect(db.isReadOnly());
         try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
         try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
+    }
+}
+
+/// A CWAL set in `tmp`, `main.zova` with a table `t` and the object store
+/// `store.zova`, and the names of the store's side files.
+const StoreSet = struct {
+    buffers: [4][std.fs.max_path_bytes]u8 = undefined,
+    main: [:0]const u8 = undefined,
+    store: [:0]const u8 = undefined,
+    wal: [:0]const u8 = undefined,
+    shm: [:0]const u8 = undefined,
+
+    fn create(set: *StoreSet, tmp: *std.testing.TmpDir) !void {
+        set.main = try testingDbPath(&set.buffers[0], tmp.sub_path[0..], "main.zova");
+        set.store = try testingDbPath(&set.buffers[1], tmp.sub_path[0..], "store.zova");
+        set.wal = try testingDbPath(&set.buffers[2], tmp.sub_path[0..], "store.zova-wal");
+        set.shm = try testingDbPath(&set.buffers[3], tmp.sub_path[0..], "store.zova-shm");
+        try zova.createObjectStore(set.store);
+        var db = try Database.createWithOptions(set.main, .{ .commit_protocol = .cwal });
+        defer db.deinit();
+        try db.bindNamedStore(.object, "default", set.store);
+        try db.exec("create table t(x)");
+        try put(&db, "first");
+    }
+
+    /// One commit that writes main and the store.
+    fn put(db: *Database, object: []const u8) !void {
+        try db.begin();
+        errdefer db.rollback() catch {};
+        try db.exec("insert into t values (1)");
+        _ = try db.putObject(object);
+        try db.commit();
+    }
+
+    /// Both opens fail with `err`, whose detail names each of `files`.
+    fn expectRefused(set: *const StoreSet, err: zova.Error, files: []const []const u8) !void {
+        for ([_]bool{ false, true }) |read_only| {
+            try std.testing.expectError(err, Database.openWithOptions(set.main, .{ .read_only = read_only }));
+            const detail = filesystem.takeDetail(err) orelse return error.TestExpectedDetail;
+            for (files) |file| try std.testing.expect(std.mem.indexOf(u8, detail, file) != null);
+            try std.testing.expect(std.mem.indexOf(u8, detail, "must be writable") != null);
+        }
+    }
+
+    /// The set opens, has `rows` rows and `objects` objects, and takes a
+    /// commit that writes both files.
+    fn expectWhole(set: *const StoreSet, rows: i64, objects: i64) !void {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try std.testing.expectEqual(rows, try rowCount(&db));
+        var stmt = try db.sqlite_db.prepare("select count(*) from object_store._zova_objects");
+        _ = try stmt.step();
+        const found = stmt.columnInt64(0);
+        stmt.deinit();
+        try std.testing.expectEqual(objects, found);
+        try put(&db, "last");
+    }
+};
+
+test "an open names the -shm that a store file's time as read-only left unwritable" {
+    if (!cwal_available) return error.SkipZigTest;
+    try skipIfRoot();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: StoreSet = .{};
+    try set.create(&tmp);
+
+    try setReadOnly(set.store, true);
+    {
+        defer setReadOnly(set.store, false) catch {};
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.exec("insert into t values (2)");
+        try std.testing.expectError(error.ReadOnly, db.putObject("refused"));
+    }
+    if (builtin.os.tag == .windows) {
+        // SQLite gives a side file the database file's permissions on POSIX
+        // only: here the store file alone is enough.
+        try set.expectWhole(2, 1);
+        return;
+    }
+    try std.testing.expect(!filesystem.isWritable(set.shm));
+    // SQLite replaces an empty -wal file, so only the -shm is in the way.
+    try set.expectRefused(error.CantOpen, &.{set.shm});
+    // The open changes no file's permissions.
+    try std.testing.expect(!filesystem.isWritable(set.shm));
+    try setReadOnly(set.shm, false);
+    try set.expectWhole(2, 1);
+}
+
+/// Commit to main and the store, then wait to be killed.
+fn commitAndWait(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try StoreSet.put(&db, "second");
+    try test_child.parent.send("r");
+    var byte: [1]u8 = undefined;
+    try test_child.parent.receive(&byte);
+}
+
+test "an open names the side files that someone made read-only" {
+    if (!cwal_available) return error.SkipZigTest;
+    try skipIfRoot();
+    // The last commit is whole, or main lost its part of it.
+    for ([_]bool{ false, true }) |torn| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var set: StoreSet = .{};
+        try set.create(&tmp);
+        var child = try test_child.spawn(commitAndWait, .{set.main}, .{});
+        var byte: [1]u8 = undefined;
+        try child.receive(&byte);
+        child.kill();
+        if (torn) {
+            const wal = try tmp.dir.openFile(std.testing.io, "main.zova-wal", .{ .mode = .read_write });
+            defer wal.close(std.testing.io);
+            try wal.setLength(std.testing.io, (try wal.stat(std.testing.io)).size - 1);
+            // Recovery drops the store's part from its WAL.
+            try setReadOnly(set.wal, true);
+            try set.expectRefused(error.CommitSetNeedsRepair, &.{set.wal});
+            try setReadOnly(set.wal, false);
+        } else {
+            try setReadOnly(set.shm, true);
+            try setReadOnly(set.wal, true);
+            try set.expectRefused(error.CantOpen, &.{ set.shm, set.wal });
+            try setReadOnly(set.shm, false);
+            try setReadOnly(set.wal, false);
+        }
+        const commits: i64 = if (torn) 1 else 2;
+        try set.expectWhole(commits, commits);
     }
 }
 
