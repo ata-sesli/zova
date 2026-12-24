@@ -2954,12 +2954,29 @@ pub const Database = struct {
     /// On a CWAL set it rebuilds main only, as one single-file commit, and
     /// fails with `ReadOnly` on a reader. `ObjectTransactionActive` inside a
     /// transaction.
+    ///
+    /// Fails with `Misuse`, and changes nothing, while a tracked table has
+    /// neither a primary key nor an index: `VACUUM` gives its rows new row
+    /// numbers, by which its changes are logged. So does the SQL statement
+    /// on this handle.
     pub fn vacuum(self: *Database) Error!void {
         try self.refuseCallerTransaction();
+        // `Statement.step` runs `vacuum_guard.check` for this one.
         const conn = self.cwal_conn orelse return self.exec("vacuum");
-        try cwal_set.beginVacuum(conn, false);
-        defer cwal_set.endVacuum(conn);
-        try self.exec("vacuum");
+        if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+        // Another handle can track a table, or drop an index, between the
+        // check and main's lock.
+        for (0..max_vacuum_checks) |_| {
+            const checked = cwal_set.mainHeader(conn);
+            try vacuum_guard.check(&self.sqlite_db);
+            if (checked == null) continue;
+            try cwal_set.beginVacuum(conn, false);
+            defer cwal_set.endVacuum(conn);
+            const locked = cwal_set.mainHeader(conn) orelse continue;
+            if (!std.mem.eql(u8, &locked, &checked.?)) continue;
+            return self.exec("vacuum");
+        }
+        return error.Busy;
     }
 
     /// Subscribe to explicit app notifications on `channel`: those published
@@ -3384,17 +3401,17 @@ pub const Database = struct {
             return self.compactToFiles(&files, options);
         }
         cwal_set.hit("copy-main-copied");
-        if (main_changed) try vacuumMainCopy(files.main.unfinished, self.extension_registry);
+        if (main_changed) try vacuumMainCopy(&files, self.extension_registry, "main changed while it was compacted, and its second copy", "; compact again while nothing else writes to main");
         try self.finishCopy(&files, options.verify, options.progress);
     }
 
     /// `VACUUM INTO` attaches its target, and a set can use every attach
     /// slot: copy each member page by page, as `backupTo` does, then vacuum
-    /// each copy on its own connection.
+    /// each copy on its own connection. Main's copy keeps its row numbers.
     fn compactToFiles(self: *Database, files: *CopyFiles, options: CompactOptions) Error!void {
         if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         try self.copySetPages(files, options.store_files, options.progress);
-        try vacuumCopy(files.main.unfinished);
+        try vacuumMainCopy(files, self.extension_registry, "the copy of main", "");
         for (files.stores[0..files.count]) |*file| try vacuumCopy(file.unfinished);
         try self.finishCopy(files, options.verify, options.progress);
     }
@@ -4923,6 +4940,10 @@ pub const Database = struct {
 /// Most members of a set: main and one per bound-store slot.
 const max_set_members = 1 + max_bound_store_slot;
 
+/// How often `vacuum` checks the tracked tables again because another handle
+/// committed before it held main's lock.
+const max_vacuum_checks = 100;
+
 /// One attached bound store of a `Database`. Heap-allocated: `Database`
 /// moves by value, and graph facades keep a pointer to `edge_types`.
 const BoundStore = struct {
@@ -4972,18 +4993,38 @@ fn vacuumCopy(path: [:0]const u8) Error!void {
     try copy.exec("vacuum");
 }
 
-/// `vacuumCopy` of a copied main, with the SQL functions of its installed
-/// extensions, which an index can use. An index on a function that only the
-/// caller's connection has fails it.
-fn vacuumMainCopy(path: [:0]const u8, registry: ExtensionRegistry) Error!void {
-    var copy = try sqlite.Database.open(path);
-    defer copy.deinit();
-    try extension_impl.registerSqlForInstalled(&copy, registry);
-    try copy.exec("pragma main.auto_vacuum = incremental");
-    copy.exec("vacuum") catch |err| {
-        filesystem.setDetail(err, "main changed while it was compacted, and its second copy could not be compacted: {s}; compact again while nothing else writes to main", .{copy.errorMessage()});
-        return err;
+/// Compact the copied main of `files`, with the SQL functions of its
+/// installed extensions, which an index can use. An index on a function that
+/// only the caller's connection has fails it. `VACUUM INTO` a second file
+/// keeps the row numbers that change tracking logged; a `VACUUM` in place
+/// would not (#667). The browser, which cannot rename that file, has no
+/// change tracking.
+fn vacuumMainCopy(files: *CopyFiles, registry: ExtensionRegistry, comptime what: []const u8, comptime advice: []const u8) Error!void {
+    var compacted: ?@import("database/copy_files.zig").File = if (@import("database/paths.zig").wasm_opfs) null else try files.main.sibling();
+    errdefer if (compacted) |*file| {
+        file.remove();
+        file.deinit();
     };
+    {
+        var copy = try sqlite.Database.open(files.main.unfinished);
+        defer copy.deinit();
+        try extension_impl.registerSqlForInstalled(&copy, registry);
+        try copy.exec("pragma main.auto_vacuum = incremental");
+        vacuumInto(&copy, if (compacted) |*file| file.unfinished else null) catch |err| {
+            filesystem.setDetail(err, what ++ " could not be compacted: {s}" ++ advice, .{copy.errorMessage()});
+            return err;
+        };
+    }
+    if (compacted) |file| files.replaceMain(file);
+}
+
+/// `VACUUM INTO` the empty file `path`, or `VACUUM` in place without one.
+fn vacuumInto(copy: *sqlite.Database, path: ?[:0]const u8) Error!void {
+    const into = path orelse return copy.exec("vacuum");
+    var stmt = try copy.prepare("vacuum into ?");
+    defer stmt.deinit();
+    try stmt.bindText(1, into);
+    try stmt.expectDone();
 }
 
 const CopyFiles = @import("database/copy_files.zig").CopyFiles;
@@ -6162,6 +6203,7 @@ fn StoreStorage(comptime kind: StoreKind) type {
 
 const isZovaPath = @import("database/paths.zig").isZovaPath;
 const filesystem = @import("database/filesystem.zig");
+const vacuum_guard = @import("vacuum_guard.zig");
 
 const isMemoryPath = @import("database/paths.zig").isMemoryPath;
 

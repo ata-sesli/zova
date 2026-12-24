@@ -9634,6 +9634,14 @@ pub const Conn = struct {
         conn.stats.fenced_failed += 1;
     }
 
+    /// Main's live wal-index header, which every commit to main changes.
+    /// Null while it is not readable, as before the first read after a crash.
+    pub fn mainHeader(conn: *Conn) ?[48]u8 {
+        var header: [48]u8 = undefined;
+        conn.liveHeader(0, &header, false) catch return null;
+        return header;
+    }
+
     /// Before `VACUUM` of one member on this writer. `sqlite3RunVacuum`
     /// commits through the b-tree layer, so the commit hook never runs: take
     /// R[s] EX on every member and open every member's window here, as the

@@ -23,7 +23,7 @@ const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
 const allocator = std.heap.c_allocator;
 const io = paths.defaultIo;
 
-const File = struct {
+pub const File = struct {
     final: [:0]u8,
     /// Where the file is until `CopyFiles.publish` renames it.
     unfinished: [:0]u8,
@@ -51,6 +51,15 @@ const File = struct {
         file.close(io());
     }
 
+    /// Create a second file for the same final name, to write another
+    /// version of this one into.
+    pub fn sibling(self: *const File) Error!File {
+        var file: File = try .init(allocator.dupeSentinel(u8, self.final, 0) catch return error.OutOfMemory);
+        errdefer file.deinit();
+        try file.create();
+        return file;
+    }
+
     fn publish(self: *File) Error!void {
         if (!paths.wasm_opfs) {
             // Every connection to the file is closed, so its WAL is empty or
@@ -62,7 +71,7 @@ const File = struct {
         self.published = true;
     }
 
-    fn remove(self: *const File) void {
+    pub fn remove(self: *const File) void {
         if (self.published or paths.wasm_opfs) return paths.deleteDestinationFile(self.final);
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         for ([_][]const u8{ "-wal", "-shm", "-journal", "" }) |suffix| {
@@ -71,7 +80,7 @@ const File = struct {
         }
     }
 
-    fn deinit(self: *File) void {
+    pub fn deinit(self: *File) void {
         allocator.free(self.final);
         allocator.free(self.unfinished);
     }
@@ -107,6 +116,13 @@ pub const CopyFiles = struct {
     pub fn create(self: *CopyFiles) Error!void {
         try self.main.create();
         for (self.stores[0..self.count]) |*store| try store.create();
+    }
+
+    /// Take `file`, a `File.sibling` of main, as main's file.
+    pub fn replaceMain(self: *CopyFiles, file: File) void {
+        self.main.remove();
+        self.main.deinit();
+        self.main = file;
     }
 
     /// Start again without any file. `create` comes next.

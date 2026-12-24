@@ -471,3 +471,134 @@ test "a copy inside a transaction holds no uncommitted change, and one that only
         }
     }
 }
+
+/// Runs `act` on another handle as soon as the check before a `VACUUM` has
+/// run, or as a `VACUUM INTO` starts.
+const VacuumRace = struct {
+    other: *Database,
+    act: *const fn (other: *Database) anyerror!void,
+    runs: usize = 0,
+    result: ?anyerror = null,
+
+    fn install(self: *VacuumRace, db: *Database) void {
+        _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT | sqlite.c.SQLITE_TRACE_PROFILE, traced, self);
+    }
+
+    fn traced(event: c_uint, context: ?*anyopaque, statement: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+        const self: *VacuumRace = @ptrCast(@alignCast(context.?));
+        const sql = std.mem.span(sqlite.c.sqlite3_sql(@ptrCast(statement.?)) orelse return 0);
+        const checked = event == sqlite.c.SQLITE_TRACE_PROFILE and std.mem.startsWith(u8, sql, "select t.tbl_name");
+        const copying = event == sqlite.c.SQLITE_TRACE_STMT and std.mem.startsWith(u8, sql, "vacuum into");
+        if ((!checked and !copying) or self.runs != 0) return 0;
+        self.runs += 1;
+        self.act(self.other) catch |err| {
+            self.result = err;
+        };
+        return 0;
+    }
+};
+
+const tracking_budgets: Database.TrackingBudgets = .{ .keys = 1000, .bytes = 1 << 20 };
+
+/// `rows` has neither a primary key nor an index, and rows 2 and 3 only.
+fn createRows(db: *Database) !void {
+    try db.exec("create table rows(v)");
+    try db.exec("insert into rows values ('a'), ('b'), ('c')");
+    try db.exec("delete from rows where v = 'a'");
+}
+
+fn trackRows(db: *Database) !void {
+    try db.trackTable("rows", tracking_budgets);
+}
+
+fn dropRowsIndex(db: *Database) !void {
+    try db.exec("drop index rows_v");
+}
+
+fn insertOther(db: *Database) !void {
+    try db.exec("insert into t values (77)");
+}
+
+test "vacuum sees a table tracked, or an index dropped, between its check and its lock (#667)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]enum { track, drop_index, insert }{ .track, .drop_index, .insert }) |change| {
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        const main = try createSet(&dir, .cwal);
+        var db = try Database.open(main);
+        defer db.deinit();
+        var other = try Database.open(main);
+        defer other.deinit();
+        try createRows(&db);
+        if (change == .drop_index) {
+            try db.exec("create index rows_v on rows(v)");
+            try trackRows(&db);
+        }
+
+        var race: VacuumRace = .{ .other = &other, .act = switch (change) {
+            .track => trackRows,
+            .drop_index => dropRowsIndex,
+            .insert => insertOther,
+        } };
+        race.install(&db);
+        const result = db.vacuum();
+        _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+        try std.testing.expectEqual(@as(usize, 1), race.runs);
+        if (race.result) |err| return err;
+        if (change == .insert) {
+            // A commit that changes no schema only makes it check again.
+            try result;
+            try std.testing.expectEqual(@as(i64, 1), try readInt(&db, "select count(*) from t where x = 77"));
+        } else {
+            try std.testing.expectError(error.Misuse, result);
+            try std.testing.expectEqual(@as(i64, 2), try readInt(&db, "select min(rowid) from rows"));
+        }
+        // The handle still commits, and so does the other one.
+        try commitAll(&db, 1);
+        try commitAll(&other, 2);
+    }
+}
+
+test "a compact copy keeps the row numbers a consumer reads by (#667)" {
+    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
+        if (protocol == .cwal and !cwal_set.available) continue;
+        for ([_]bool{ false, true }) |store_files| for ([_]bool{ false, true }) |main_changes| {
+            var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+            defer dir.tmp.cleanup();
+            const main = try createSet(&dir, protocol);
+            const out = try dir.path(4, "copy.zova");
+            {
+                var db = try Database.open(main);
+                defer db.deinit();
+                var other = try Database.open(main);
+                defer other.deinit();
+                try commitAll(&db, 1);
+                try createRows(&db);
+                try trackRows(&db);
+                _ = try db.registerTrackingConsumer("rows", "c", .{});
+                try db.exec("update rows set v = 'C' where v = 'c'");
+
+                // Main is copied a second time when it changes meanwhile.
+                var race: VacuumRace = .{ .other = &other, .act = insertOther };
+                if (main_changes) race.install(&db);
+                try db.compactTo(out, .{ .store_files = store_files });
+                _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+                if (race.result) |err| return err;
+            }
+            var copy = try Database.open(out);
+            defer copy.deinit();
+            try std.testing.expectEqual(@as(i64, 2), try readInt(&copy, "select min(rowid) from rows"));
+            var page = try copy.readTrackingPage(std.testing.allocator, "rows", "c", null, .{});
+            defer page.deinit();
+            try std.testing.expectEqual(@as(usize, 1), page.entries.len);
+            try std.testing.expectEqual(@as(i64, 3), page.entries[0].key[0].integer);
+            try std.testing.expectEqualStrings("C", page.entries[0].row.present[0].text);
+            try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copy, 1));
+            // Only the finished files are left.
+            var opened = try std.Io.Dir.cwd().openDir(std.testing.io, std.fs.path.dirname(out).?, .{ .iterate = true });
+            defer opened.close(std.testing.io);
+            var it = opened.iterate();
+            while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") == null);
+        };
+    }
+}

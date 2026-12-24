@@ -1135,6 +1135,11 @@ typedef struct zova_database_compact_request {
  * Inside an open transaction zova_database_vacuum, and zova_database_compact
  * on a set without bound stores, return ZOVA_OBJECT_TRANSACTION_ACTIVE and
  * change nothing.
+ *
+ * zova_database_vacuum, and VACUUM run as SQL, return ZOVA_MISUSE and change
+ * nothing while a tracked table has neither a primary key nor an index: its
+ * changes are logged by row number, which VACUUM changes. The error message
+ * names the table. A compact copy keeps the row numbers.
  */
 typedef struct zova_database_backup_progress_request {
     zova_database *db;

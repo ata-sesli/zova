@@ -162,6 +162,18 @@ pub const SavepointStatement = union(enum) {
     }
 };
 
+/// Whether `statement` is a `VACUUM` that rebuilds main in place:
+/// `VACUUM INTO` and one of another schema are not.
+fn vacuumsMain(statement: *c.sqlite3_stmt) bool {
+    if (c.sqlite3_stmt_readonly(statement) != 0) return false;
+    var words = SqlWords.of(statement);
+    if (!words.skip("vacuum")) return false;
+    if (words.skip("into")) return false;
+    const schema = words.next() orelse return true;
+    if (schema[0] == ';') return true;
+    return !words.skip("into") and savepointNameEql(schema, "main");
+}
+
 /// Whether two spellings name the same savepoint: quotes do not count, nor
 /// does ASCII case.
 pub fn savepointNameEql(a: []const u8, b: []const u8) bool {
@@ -570,7 +582,9 @@ pub const Database = struct {
 
     /// Execute SQL that does not need bound parameters or returned rows.
     pub fn exec(self: *Database, sql: [:0]const u8) Error!void {
-        if (self.coordinator() != null or observerOf(self.handle) != null) return self.execStatements(sql);
+        // `Statement.step` checks a `VACUUM` before it runs (vacuum_guard.zig).
+        if (self.coordinator() != null or observerOf(self.handle) != null or
+            std.ascii.findIgnoreCase(sql, "vacuum") != null) return self.execStatements(sql);
         const rc = c.sqlite3_exec(self.handle, sql.ptr, null, null, null);
         if (rc == c.SQLITE_OK) return;
         return connectionError(self.handle, rc);
@@ -1220,6 +1234,9 @@ pub const Statement = struct {
                     if (isQuery(self.handle)) {
                         try coord.begin_statement_read(coord.context, self.handle);
                     } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
+                } else if (vacuumsMain(self.handle)) {
+                    var db: Database = .{ .handle = connection_handle };
+                    try @import("vacuum_guard.zig").check(&db);
                 }
             }
             const step_rc = c.sqlite3_step(self.handle);
