@@ -1,0 +1,325 @@
+//! A copy of a CWAL set holds one committed state of the whole set, whatever
+//! another handle commits while it is made (#655).
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const sqlite = @import("sqlite.zig");
+const test_support = @import("zova_test_support.zig");
+
+const Database = zova.Database;
+
+const Dir = struct {
+    tmp: std.testing.TmpDir,
+    buffers: [8][std.fs.max_path_bytes]u8 = undefined,
+
+    fn path(self: *Dir, slot: usize, name: []const u8) ![:0]const u8 {
+        return test_support.testingDbPath(&self.buffers[slot], self.tmp.sub_path[0..], name);
+    }
+};
+
+/// Main with a table `t` and one default store of each kind, closed.
+fn createSet(dir: *Dir, protocol: Database.CommitProtocol) ![:0]const u8 {
+    const main = try dir.path(0, "main.zova");
+    const objects = try dir.path(1, "objects.zova");
+    const vectors = try dir.path(2, "vectors.zova");
+    const graphs = try dir.path(3, "graphs.zova");
+    try zova.createObjectStore(objects);
+    try zova.createVectorStore(vectors);
+    try zova.createGraphStore(graphs);
+    var db = try test_support.testingCreatePlain(main);
+    defer db.deinit();
+    try db.bindObjectStore(objects);
+    try db.bindVectorStore(vectors);
+    try db.bindGraphStore(graphs);
+    _ = try test_support.testingUseWal(&db);
+    try db.exec("create table t(x integer primary key)");
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    try db.createGraph("g");
+    try db.putGraphNode(.{ .graph_name = "g", .node_id = "root", .kind = "k" });
+    if (protocol == .cwal) try db.setCommitProtocol(.cwal);
+    return main;
+}
+
+/// One commit that writes main and every store.
+fn commitAll(db: *Database, i: u32) !void {
+    var buffer: [64]u8 = undefined;
+    try db.begin();
+    errdefer db.rollback() catch {};
+    try db.exec(try std.fmt.bufPrintSentinel(&buffer, "insert into t values ({d})", .{i}, 0));
+    const id = try std.fmt.bufPrint(&buffer, "commit-{d}", .{i});
+    _ = try db.putObject(id);
+    try db.putVector("v", id, .{ .f32 = &.{ 1, 2 } });
+    try db.putGraphNode(.{ .graph_name = "g", .node_id = id, .kind = "k" });
+    try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = "root", .edge_type = "e", .to_node_id = id });
+    try db.commit();
+}
+
+/// Undoes `commitAll(db, i)`, so the next copy takes the same steps.
+fn removeAll(db: *Database, i: u32) !void {
+    var buffer: [64]u8 = undefined;
+    try db.begin();
+    errdefer db.rollback() catch {};
+    try db.exec(try std.fmt.bufPrintSentinel(&buffer, "delete from t where x = {d}", .{i}, 0));
+    const id = try std.fmt.bufPrint(&buffer, "commit-{d}", .{i});
+    try db.deleteObject(zova.objectId(id));
+    try db.deleteVector("v", id);
+    try db.deleteGraphEdge(.{ .graph_name = "g", .from_node_id = "root", .edge_type = "e", .to_node_id = id });
+    try db.deleteGraphNode("g", id);
+    try db.commit();
+}
+
+/// Which members of `db` hold commit `i`: main, objects, vectors, graphs.
+fn members(db: *Database, i: u32) ![4]bool {
+    var buffer: [64]u8 = undefined;
+    var row = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select 1 from t where x = {d}", .{i}, 0));
+    defer row.deinit();
+    const in_main = try row.step() == .row;
+    const id = try std.fmt.bufPrint(&buffer, "commit-{d}", .{i});
+    const node = try db.hasGraphNode("g", id);
+    if (node) try std.testing.expect(try db.hasGraphEdge("g", "root", "e", id));
+    return .{ in_main, try db.hasObject(zova.objectId(id)), try db.hasVector("v", id), node };
+}
+
+/// Acts at step `at` of a copy: a statement the copying handle starts, or a
+/// progress event. The other handle's `next` commit, a cancel, or an
+/// interrupted statement.
+const Interloper = struct {
+    action: enum { commit, cancel, interrupt } = .commit,
+    db: *Database,
+    writer: *Database,
+    next: u32,
+    at: usize,
+    seen: usize = 0,
+    main_events: usize = 0,
+    done: bool = false,
+    result: ?anyerror = null,
+
+    /// A commit that finds the set locked runs at the next step instead.
+    fn step(self: *Interloper) bool {
+        defer self.seen += 1;
+        if (self.done or self.seen < self.at) return false;
+        if (self.action != .commit) {
+            self.done = true;
+            return true;
+        }
+        if (commitAll(self.writer, self.next)) {
+            self.done = true;
+        } else |err| if (err != error.Busy) {
+            self.done = true;
+            self.result = err;
+        }
+        return false;
+    }
+
+    fn traced(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+        const self: *Interloper = @ptrCast(@alignCast(context.?));
+        if (self.action != .cancel and self.step()) sqlite.c.sqlite3_interrupt(self.db.sqlite_db.handle);
+        return 0;
+    }
+
+    fn progress(context: ?*anyopaque, event: zova.Progress) zova.Error!void {
+        const self: *Interloper = @ptrCast(@alignCast(context.?));
+        if (event.phase == .copy and event.member == .main) self.main_events += 1;
+        if (self.action != .interrupt and self.step()) return error.Interrupt;
+    }
+
+    const Copy = enum { compact, compact_unverified, backup };
+
+    fn run(self: *Interloper, copy: Copy, out: [:0]const u8) !void {
+        _ = sqlite.c.sqlite3_trace_v2(self.db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT, traced, self);
+        defer _ = sqlite.c.sqlite3_trace_v2(self.db.sqlite_db.handle, 0, null, null);
+        const callback: zova.ProgressCallback = .{ .context = self, .report = progress };
+        return switch (copy) {
+            .compact => self.db.compactTo(out, .{ .progress = callback }),
+            .compact_unverified => self.db.compactTo(out, .{ .progress = callback, .verify = false }),
+            .backup => self.db.backupTo(out, .{ .progress = callback }),
+        };
+    }
+};
+
+fn pragma(db: *Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+/// Copies the set once per step of the copy, with another handle's commit
+/// forced at that step. Returns how many copies hold that commit in some
+/// members only; every copy must open and every store in it be whole.
+fn commitSweep(protocol: Database.CommitProtocol, copy: Interloper.Copy) !usize {
+    var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer dir.tmp.cleanup();
+    const main = try createSet(&dir, protocol);
+    var db = try Database.open(main);
+    defer db.deinit();
+    var writer = try Database.open(main);
+    defer writer.deinit();
+    try writer.setBusyTimeout(1);
+    try commitAll(&writer, 1);
+
+    var mixed: usize = 0;
+    var with: usize = 0;
+    var without: usize = 0;
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        const i: u32 = @intCast(at + 2);
+        var name: [32]u8 = undefined;
+        const out = try dir.path(4, try std.fmt.bufPrint(&name, "copy-{d}.zova", .{at}));
+        var interloper: Interloper = .{ .db = &db, .writer = &writer, .next = i, .at = at };
+        interloper.run(copy, out) catch |err| {
+            std.debug.print("{t} {t}: commit at step {d}: {t}\n", .{ protocol, copy, at, err });
+            return err;
+        };
+        if (interloper.result) |err| return err;
+        if (interloper.seen <= at) break;
+        if (copy != .backup) try std.testing.expectEqual(@as(usize, 2), interloper.main_events);
+        if (!interloper.done) continue;
+        try std.testing.expectEqual(@as([4]bool, @splat(true)), try members(&db, i));
+        try removeAll(&writer, i);
+
+        var check = try Database.openWithOptions(out, .{ .read_only = true });
+        defer check.deinit();
+        try std.testing.expectEqual(@as([4]bool, @splat(true)), try members(&check, 1));
+        if (copy != .backup) try std.testing.expectEqual(@as(i64, 2), try pragma(&check, "pragma main.auto_vacuum"));
+        const got = try members(&check, i);
+        // An object whose chunks are missing fails here.
+        if (got[1]) {
+            var id: [32]u8 = undefined;
+            var object = try check.getObject(std.testing.allocator, zova.objectId(try std.fmt.bufPrint(&id, "commit-{d}", .{i})));
+            object.deinit(std.testing.allocator);
+        }
+        if (std.mem.allEqual(bool, &got, true)) {
+            with += 1;
+        } else if (std.mem.allEqual(bool, &got, false)) {
+            without += 1;
+        } else {
+            mixed += 1;
+        }
+    }
+    try std.testing.expect(with != 0 and without != 0);
+    return mixed;
+}
+
+test "a compact copy of a CWAL set holds one state, whenever another handle commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), try commitSweep(.cwal, .compact));
+    try std.testing.expectEqual(@as(usize, 0), try commitSweep(.cwal, .compact_unverified));
+}
+
+test "a copy of a plain set holds each store at one state, whenever another handle commits" {
+    // Plain WAL reads each file at a point of its own, so a copy can mix
+    // files (docs/concurrency.md), but never the rows of one store.
+    for ([_]Interloper.Copy{ .compact, .compact_unverified, .backup }) |copy| _ = try commitSweep(.plain_wal, copy);
+}
+
+/// A failed copy left nothing at `copy.zova`, and no pages beside it. A copy
+/// that failed while it was verified leaves an empty `-wal` and a `-shm`,
+/// which this removes.
+fn expectNoCopy(dir: *Dir) !void {
+    const io = std.testing.io;
+    var opened = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(try dir.path(5, "main.zova")).?, .{ .iterate = true });
+    defer opened.close(io);
+    var it = opened.iterate();
+    while (try it.next(io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "copy.")) continue;
+        if (std.mem.eql(u8, entry.name, "copy.zova-wal")) {
+            try std.testing.expectEqual(@as(u64, 0), (try opened.statFile(io, entry.name, .{})).size);
+        } else try std.testing.expectEqualStrings("copy.zova-shm", entry.name);
+        try opened.deleteFile(io, entry.name);
+    }
+}
+
+test "a compact copy cancelled or failed at any step leaves no file and no read" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer dir.tmp.cleanup();
+    const main = try createSet(&dir, .cwal);
+    var db = try Database.open(main);
+    defer db.deinit();
+    var writer = try Database.open(main);
+    defer writer.deinit();
+    try commitAll(&writer, 1);
+    const out = try dir.path(4, "copy.zova");
+
+    // `main_changes`: another handle's commit while main is vacuumed, so the
+    // copy takes main a second time.
+    for ([_]bool{ false, true }) |main_changes| {
+        const Commit = struct {
+            var other: *Database = undefined;
+            var number: u32 = 2;
+            fn onVacuum(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, sql: ?*anyopaque) callconv(.c) c_int {
+                const text: [*:0]const u8 = @ptrCast(sql.?);
+                if (std.mem.startsWith(u8, std.mem.span(text), "vacuum into")) commitAll(other, number) catch @panic("commit");
+                return Interloper.traced(0, context, null, null);
+            }
+        };
+        Commit.other = &writer;
+        for ([_]@FieldType(Interloper, "action"){ .cancel, .interrupt }) |action| {
+            var failed: usize = 0;
+            var at: usize = 0;
+            while (true) : (at += 1) {
+                var interloper: Interloper = .{ .action = action, .db = &db, .writer = &writer, .next = 0, .at = at };
+                _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT, if (main_changes) Commit.onVacuum else Interloper.traced, &interloper);
+                const result = db.compactTo(out, .{ .progress = .{ .context = &interloper, .report = Interloper.progress } });
+                _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+                if (try db.hasObject(zova.objectId("commit-2"))) try removeAll(&writer, 2);
+                try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+                try std.testing.expectEqual(sqlite.c.SQLITE_TXN_NONE, sqlite.c.sqlite3_txn_state(db.sqlite_db.handle, null));
+                if (result) {
+                    try std.Io.Dir.cwd().deleteFile(std.testing.io, out);
+                    if (!interloper.done) break;
+                } else |err| {
+                    if (action == .cancel) try std.testing.expectEqual(error.Interrupt, err);
+                    failed += 1;
+                    try expectNoCopy(&dir);
+                }
+            }
+            try std.testing.expect(failed != 0);
+        }
+    }
+    try commitAll(&db, 3);
+}
+
+fn half(context: ?*sqlite.c.sqlite3_context, _: c_int, args: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+    sqlite.c.sqlite3_result_int64(context, @divTrunc(sqlite.c.sqlite3_value_int64(args[0]), 2));
+}
+
+test "a compact copy keeps an index on a registered SQL function while main does not change" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer dir.tmp.cleanup();
+    const main = try createSet(&dir, .cwal);
+    var db = try Database.open(main);
+    defer db.deinit();
+    var writer = try Database.open(main);
+    defer writer.deinit();
+    for ([_]*Database{ &db, &writer }) |handle|
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(handle.sqlite_db.handle, "half", 1, sqlite.c.SQLITE_UTF8 | sqlite.c.SQLITE_DETERMINISTIC, null, half, null, null, null));
+    try commitAll(&db, 1);
+    try db.exec("create index t_half on t(half(x))");
+
+    // The second copy of main is compacted on a connection of its own, which
+    // does not have the function: the copy fails, and leaves nothing.
+    const out = try dir.path(4, "copy.zova");
+    var interloper: Interloper = .{ .db = &db, .writer = &writer, .next = 2, .at = 0 };
+    while (true) : (interloper = .{ .db = &db, .writer = &writer, .next = interloper.next + 1, .at = interloper.at + 1 }) {
+        interloper.run(.compact, out) catch |err| {
+            try std.testing.expectEqual(error.SqliteError, err);
+            break;
+        };
+        try std.testing.expect(interloper.done);
+        try removeAll(&writer, interloper.next);
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, out);
+    }
+    try expectNoCopy(&dir);
+
+    try db.compactTo(out, .{});
+    var copy = try sqlite.Database.openWithFlags(out, .read_only);
+    defer copy.deinit();
+    var index = try copy.prepare("select count(*) from sqlite_schema where name = 't_half'");
+    defer index.deinit();
+    try std.testing.expect(try index.step() == .row);
+    try std.testing.expectEqual(@as(i64, 1), index.columnInt64(0));
+}

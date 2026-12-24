@@ -211,7 +211,8 @@ Output is throttled to whole-percent changes. Progress is reported by phase:
 
 Migration and backup copy each member in batches of 1024 pages. `compact` runs
 `VACUUM INTO` as a single statement, so its main copy reports only its start
-and end; so do the bound stores that backup and compact inline. A set with a
+and end, also when it has to copy main twice; so do the bound stores that
+backup and compact inline. A set with a
 store not named `default` is copied as a set, one file per store: `compact`
 then copies each member in batches like backup and compacts each copy
 afterwards. Verification
@@ -1012,6 +1013,23 @@ into the destination and each store into its own new file beside it,
 whose stores are all named `default` is copied into one file: each store's
 object, vector and graph storage goes into the destination's main, and the copy
 has no bound stores. `restoreBackupToMemory` always copies that way.
+
+Other handles can commit while a set is copied. A copy of a CWAL set holds one
+committed state of every member. A copy of a plain-WAL set can hold main and
+each store at different commits
+([limit 2](concurrency.md#bound-stores)), but the rows of one store never come
+from two commits.
+
+A single-file compaction holds the read it copies the stores in until they are
+all copied, so the write-ahead logs cannot be reset meanwhile and can grow when
+other handles write. `VACUUM INTO` reads main before that read starts. When
+another handle commits to main in between, the compaction copies main a second
+time, page by page, and runs `VACUUM` on that copy. That takes longer, and for
+a while needs disk space for a full copy of main, the compacted copy in
+SQLite's temporary directory, and the copy's write-ahead log. This second pass
+runs on a connection of its own: it fails with `SqliteError` when an index of
+main uses an SQL function the application registered, and then the compaction
+leaves no file. A commit that only writes to stores causes no second pass.
 
 The single-file copy holds only Zova's own storage of each store. Since 2.0.0
 it refuses a set with a table, index, view or trigger in a store file that Zova
