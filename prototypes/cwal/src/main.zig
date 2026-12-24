@@ -591,7 +591,8 @@ const Rounds = struct {
     key_inside: bool = false,
     /// Counts commits refused with `Conflict` because another writer
     /// committed first. Such a transaction did nothing and runs again
-    /// (docs/concurrency.md). Null: a conflict is a failure.
+    /// (docs/concurrency.md). Null: only a writer with `key_inside` runs
+    /// it again, `max_lone_conflicts` times.
     conflicts: ?*Conflicts = null,
 };
 
@@ -601,6 +602,8 @@ const Conflicts = struct { total: u64 = 0, in_a_row: u64 = 0 };
 /// A transaction refused with `Conflict` this many times in a row is a
 /// failure.
 const max_conflicts = 1000;
+/// The same for a writer without competitors.
+const max_lone_conflicts = 3;
 
 /// nwriter's workload from transaction k on (k, k + step, ...): odd k a single-file
 /// autocommit, even k a transaction over 2 or more of `files`, every 10th
@@ -675,6 +678,13 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                     how.conflicts.?.total += 1;
                     how.conflicts.?.in_a_row = @max(how.conflicts.?.in_a_row, conflicts);
                     sys.sleepUs(rand.uintLessThan(u32, 1000));
+                } else if (err == error.Conflict and how.conflicts == null and how.key_inside and taken and conflicts < max_lone_conflicts) {
+                    // A lone writer: a dead writer's commit that its hook
+                    // discards, or a reader's repair of a failed snapshot
+                    // open. The whole transaction runs again, key included.
+                    conflicts += 1;
+                    out("conflict {d} {d}\n", .{ k, conflicts });
+                    read_key = true;
                 } else break result;
                 const again: u64 = if (taken) 0 else if (mode == .cwal) conn.nextTxn() else @intCast(k);
                 if (taken) out("begin {d}\n", .{k}) else out("try {d} {d}\n", .{ k, again });

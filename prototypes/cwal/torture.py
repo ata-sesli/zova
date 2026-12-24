@@ -727,6 +727,9 @@ def n_restart_chain(work, n, seed, runs=15):
             w = run(["nwriter", d, "--files", n, "--rounds", 30, "--seed", seed * 1000 + i, "--ckpt", "passive", "--use-files", use, "--taken", 1], env)
             tries += nacks(w.stdout, "try")
             acked += nacks(w.stdout)
+            seq = [int(x) for x in re.findall(r"^conflict -?\d+ (\d+)$", w.stdout, re.M)]
+            stats["conflicts"] += len(seq)
+            stats["conflicts_in_a_row"] = max([stats["conflicts_in_a_row"], *seq])
             if w.returncode != 3 or time.time() > deadline:
                 break
             broken += 1
@@ -3396,9 +3399,10 @@ def main():
             rs = [r for r in res if r["n"] == n]
             agg = Counter()
             for r in rs:
-                for k in ("crashed", "open_broken", "acked", "reads", "mixed", "broken", "snapshot_reads", "ckpt_violations", "rebuild_raises", "exit_nonzero"):
+                for k in ("crashed", "open_broken", "acked", "reads", "mixed", "broken", "snapshot_reads", "ckpt_violations", "rebuild_raises", "exit_nonzero", "conflicts"):
                     agg[k] += r.get(k, 0)
             errs = [r for r in rs if r["err"]]
+            agg["conflicts_in_a_row"] = max((r.get("conflicts_in_a_row", 0) for r in rs), default=0)
             print(f"{n} files: chains={len(rs)} {dict(agg)} failures={len(errs)}")
             for r in errs[:3]:
                 print(f"     seed {r['seed']}: {r['err'][-260:]}")
