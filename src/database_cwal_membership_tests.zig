@@ -2123,3 +2123,74 @@ test "#305 mutation rollback-cut-first: a new handle cannot open the set" {
         try std.testing.expect(err != null);
     }
 }
+
+/// A commit to main and the store that dies at each CWAL event in turn, then
+/// a query through a reader and a writer that were open before. The query
+/// starts with `start` and must see the commit whole or not at all, and never
+/// one that recovery rolls back. Returns how many saw anything else, on the
+/// reader and on the writer.
+fn deadCommitQueries(start: []const u8) ![2]usize {
+    const write = struct {
+        fn write(main: [:0]const u8, at: [:0]const u8) !void {
+            var db = try Database.open(main);
+            defer db.deinit();
+            cwal_child.setHooks(&.{.{ "CWAL_CRASH_AT", at }});
+            try db.begin();
+            try db.exec("insert into t values (1)");
+            try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+            try db.commit();
+        }
+    }.write;
+    var wrong: [2]usize = @splat(0);
+    var rolled_back: usize = 0;
+    var at: u64 = 1;
+    while (true) : (at += 1) {
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try createSet(main, try d.path("store.zova"));
+        var seen: [2][2]i64 = undefined;
+        {
+            var w = try Database.open(main);
+            defer w.deinit();
+            try w.exec("create table t(x)");
+            var r = try Database.openWithOptions(main, .{ .read_only = true });
+            defer r.deinit();
+            var at_buf: [24]u8 = undefined;
+            var child = try cwal_child.spawn(write, .{ main, try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) }, .{});
+            switch (try cwal_child.outcome(&child)) {
+                .finished => break,
+                .failed => return error.TestUnexpectedResult,
+                .killed => {},
+            }
+            for ([_]*Database{ &r, &w }, &seen) |db, *rows| {
+                var sql: [160]u8 = undefined;
+                var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&sql, "{s}select (select count(*) from t), (select count(*) - 1 from vector_store._zova_vectors)", .{start}, 0));
+                defer stmt.deinit();
+                try std.testing.expect(try stmt.step() == .row);
+                rows.* = .{ stmt.columnInt64(0), stmt.columnInt64(1) };
+            }
+        }
+        var db = try Database.open(main);
+        defer db.deinit();
+        const kept: i64 = if (try db.hasVector("v", "b")) 1 else 0;
+        if (kept == 0) rolled_back += 1;
+        for (seen, &wrong) |rows, *count| {
+            // A commit durable but not yet published appears at recovery.
+            if (rows[0] != rows[1] or rows[0] > kept) count.* += 1;
+        }
+    }
+    try std.testing.expect(rolled_back != 0);
+    std.debug.print("a query that starts with \"{f}\": {d} deaths, {d} rolled back, wrong rows: {d} reader, {d} writer\n", .{ std.zig.fmtString(start), at - 1, rolled_back, wrong[0], wrong[1] });
+    return wrong;
+}
+
+test "#656: a query sees no commit that died, whatever stands before its first word" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for ([_][]const u8{ "", "-- c\n", ";", "\xef\xbb\xbf", "\xef\xbb\xbf /* c */ ;;\n" }) |start| {
+        const counts = try deadCommitQueries(start);
+        wrong += counts[0] + counts[1];
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}

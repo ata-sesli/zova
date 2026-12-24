@@ -1,5 +1,36 @@
 # Zova agent guide
 
+## Critical: Badbox
+
+Several sessions change this repository at once. Badbox keeps a known bad
+pattern from coming back. These rules apply to every session and every branch:
+
+1. **Run it before every commit that changes `src/**/*.zig`, and again before
+   you open or update a pull request:**
+
+   ```sh
+   sh .badbox/check.sh --new
+   ```
+
+   It takes a few seconds and shows only what your branch adds to the
+   merge-base with `origin/main`. It fails on a new warning.
+2. **Leave no new warning.** Fix the code. If the pattern is right there, put
+   `// badbox-ignore <rule-id>: <reason>` on the line above the function. Never
+   change a rule, its limit or the script's file list to hide a finding.
+3. **Read every new `[info]` line too,** and be able to say why the code is
+   right. An edited function shows its old findings again: that is intended.
+4. **A skipped file is a failure.** "syntax errors; file skipped" means that
+   the file was not checked at all. Say so and get it fixed.
+5. **A confirmed bug leaves a rule behind.** If its shape can be matched, its
+   fix adds a rule to `.badbox/zova-critical.badbox` with a bad and a good
+   fixture, and `badbox test` passes. If not, say so in the pull request.
+6. **Name the result in the pull request:** the last line of the output, and
+   the reason for each new `badbox-ignore`.
+
+If `badbox` is not installed, say that the check did not run. Do not skip it
+silently. No finding is not proof of correct code, and a finding is not proof
+of a bug: tests, crash suites and measurements stay required.
+
 ## What this project is
 
 Zova is an embedded, local-first data engine built in Zig on bundled SQLite. A
@@ -140,8 +171,8 @@ ABI, SQLite, and storage-format identities live in `src/version.zig`.
 - Before release work, run `scripts/check-versions.sh` and the complete
   `scripts/check-release.sh` from a clean, synchronized tree.
 - Run `git diff --check` before handing off changes.
-- Treat `.badbox/` findings as advisory structural evidence, not proof of a bug
-  or a replacement for tests and query-plan/performance checks.
+- Run Badbox before every commit that changes Zig source: see the critical
+  rules above.
 
 ## Performance work
 
