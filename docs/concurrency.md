@@ -218,7 +218,10 @@ means, depends on where it occurs:
 A prepared statement that is refused with one of these errors before its first
 row is already reset. Step it again to run it from its start with the same
 bindings. Resetting it first is allowed and returns ok; the step has already
-reported the error.
+reported the error. The same holds for a prepared `COMMIT` that fails with a
+constraint error because of a deferred foreign key: only the step returns the
+error, not a later reset or finalize. The transaction stays open. Repair the
+rows and step the `COMMIT` again, or roll back.
 
 The errors are `error.Busy` and `error.BusySnapshot` in Zig, `ZOVA_BUSY` (10)
 and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding

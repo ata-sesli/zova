@@ -155,9 +155,9 @@ describe("several writers on a CWAL set", () => {
       const refused = a.prepare("INSERT INTO t VALUES (?), (?) RETURNING x");
       refused.bindInteger(1, 7n);
       refused.bindInteger(2, 8n);
-      b.exec("BEGIN IMMEDIATE");
+      b.beginImmediate();
       expect(() => refused.step()).toThrow("database is locked");
-      b.exec("COMMIT");
+      b.commit();
       a.exec("INSERT INTO t VALUES (9)");
       expect(count(b, "SELECT count(*) FROM t WHERE x = 9")).toBe(1n);
       for (const want of [7n, 8n]) {
@@ -165,9 +165,9 @@ describe("several writers on a CWAL set", () => {
         expect(refused.columnInteger(0)).toBe(want);
       }
       expect(refused.step()).toBe("done");
-      b.exec("BEGIN IMMEDIATE");
+      b.beginImmediate();
       expect(codeOf(() => refused.step())).toBe("ZOVA_BUSY");
-      b.exec("COMMIT");
+      b.commit();
       refused.reset();
       refused.close();
       expect(count(b, "SELECT count(*) FROM t")).toBe(3n);

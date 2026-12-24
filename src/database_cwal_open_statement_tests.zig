@@ -1548,21 +1548,35 @@ test "#688: a refused statement keeps its bindings and its error, and runs again
     }
 }
 
-test "#688: a COMMIT refused for a foreign key can run again, and its transaction stays open" {
-    var pair: Pair = undefined;
-    try pair.init(false);
-    defer pair.d.deinit();
-    defer pair.seen.deinit(std.testing.allocator);
-    try pair.a.exec("pragma foreign_keys = on; create table p(k primary key); create table f(k references p deferrable initially deferred)");
-    try pair.a.exec("begin; insert into f values (1); insert into r values (9, 'a')");
-    var st = try pair.a.prepare("commit");
-    try std.testing.expectError(error.Constraint, st.step());
-    try std.testing.expectEqualStrings("FOREIGN KEY constraint failed", pair.a.sqlite_db.errorMessage());
-    try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_busy(st.handle));
-    try pair.a.exec("insert into p values (1)");
-    try std.testing.expectEqual(.done, try st.step());
-    st.deinit();
-    try pair.finish(all_rows, "1- 2- 3- 9a");
+test "#688: a prepared COMMIT that fails on a foreign key leaves its transaction open" {
+    for ([_]enum { step, reset, rollback, finalize }{ .step, .reset, .rollback, .finalize }) |end| {
+        errdefer std.debug.print("^ {s}\n", .{@tagName(end)});
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        try pair.a.exec("pragma foreign_keys = on; create table p(k primary key); create table f(k references p deferrable initially deferred)");
+        try pair.a.exec("begin; insert into f values (1); insert into r values (9, 'a')");
+        var st = try pair.a.prepare("commit");
+        try std.testing.expectError(error.Constraint, st.step());
+        try std.testing.expectEqualStrings("FOREIGN KEY constraint failed", pair.a.sqlite_db.errorMessage());
+        try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_busy(st.handle));
+        // Only the step reports it.
+        if (end == .reset) try st.reset();
+        if (end == .finalize) try st.finalize();
+        try std.testing.expectEqual(0, sqlite.c.sqlite3_get_autocommit(pair.a.sqlite_db.handle));
+        try std.testing.expectEqualStrings("3", try Pair.value(&pair.b, "select count(*) from r"));
+        if (end == .rollback) {
+            try pair.a.exec("rollback");
+        } else {
+            try pair.a.exec("insert into p values (1)");
+            if (end == .finalize) try pair.a.exec("commit") else try std.testing.expectEqual(.done, try st.step());
+        }
+        if (end != .finalize) st.deinit();
+        // The next write is saved on its own.
+        try pair.a.exec("insert into r values (10, 'a')");
+        try pair.finish(all_rows, if (end == .rollback) "1- 2- 3- 10a" else "1- 2- 3- 9a 10a");
+    }
 }
 
 test "#688: a query that fails after some rows says so until it is stepped again" {

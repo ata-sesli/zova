@@ -329,11 +329,11 @@ fn a_refused_statement_runs_again_and_loses_no_write() {
         .unwrap();
     refused.bind_i64(1, 7).unwrap();
     refused.bind_i64(2, 8).unwrap();
-    b.exec("begin immediate").unwrap();
+    b.begin_immediate().unwrap();
     let error = refused.step().unwrap_err();
     assert_eq!(error.status(), Some(Status::Busy));
     assert!(error.to_string().contains("database is locked"), "{error}");
-    b.exec("commit").unwrap();
+    b.commit().unwrap();
     a.exec("insert into t values (9)").unwrap();
     assert_eq!(count(&mut b, "select count(*) from t where x = 9"), 1);
     for want in [7, 8] {
@@ -341,9 +341,9 @@ fn a_refused_statement_runs_again_and_loses_no_write() {
         assert_eq!(refused.column_i64(0).unwrap(), want);
     }
     assert_eq!(refused.step().unwrap(), Step::Done);
-    b.exec("begin immediate").unwrap();
+    b.begin_immediate().unwrap();
     assert_eq!(status(refused.step()), Some(Status::Busy));
-    b.exec("commit").unwrap();
+    b.commit().unwrap();
     refused.reset().unwrap();
     drop(refused);
     assert_eq!(count(&mut b, "select count(*) from t"), 3);

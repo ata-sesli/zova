@@ -231,19 +231,19 @@ def test_a_refused_statement_runs_again_and_loses_no_write(cwal_set):
         with a.prepare("insert into t values (?), (?) returning x") as refused:
             refused.bind_int(1, 7)
             refused.bind_int(2, 8)
-            b.exec("begin immediate")
+            b.begin_immediate()
             error = _status(refused.step)
             assert error.status_name == "ZOVA_BUSY"
             assert "database is locked" in str(error)
-            b.exec("commit")
+            b.commit()
             a.exec("insert into t values (9)")
             assert _count(b, "select count(*) from t where x = 9") == 1
             for want in (7, 8):
                 assert refused.step() == zova.Step.ROW
                 assert refused.column_int(0) == want
             assert refused.step() == zova.Step.DONE
-            b.exec("begin immediate")
+            b.begin_immediate()
             assert _status(refused.step).status_name == "ZOVA_BUSY"
-            b.exec("commit")
+            b.commit()
             refused.reset()
         assert _count(b, "select count(*) from t") == 3

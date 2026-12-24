@@ -3795,7 +3795,9 @@ zova_status zova_database_migrate_with_progress(const zova_database_migrate_prog
  * A statement that is refused before its first row (ZOVA_BUSY,
  * ZOVA_BUSY_SNAPSHOT, ZOVA_CONFLICT) is already reset and keeps its bindings:
  * the next step runs it from its start, and zova_statement_reset returns
- * ZOVA_OK.
+ * ZOVA_OK. So is a COMMIT that fails on a deferred foreign key: only the step
+ * returns ZOVA_CONSTRAINT, not a later reset or finalize, and the transaction
+ * stays open.
  */
 zova_status zova_statement_finalize(zova_statement *statement);
 zova_status zova_statement_step(const zova_statement_step_request *request);
