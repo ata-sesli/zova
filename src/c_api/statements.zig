@@ -58,10 +58,12 @@ pub fn zova_statement_finalize(statement: ?*zova_statement) callconv(.c) zova_st
     const db_handle = handle.db;
     lockDatabaseCall(db_handle);
     defer db_handle.mutex.unlock();
-    handle.statement.deinit();
+    // Finalizing a write that has rows left commits it.
+    const finalized = handle.statement.finalize();
     std.debug.assert(db_handle.live_statements > 0);
     db_handle.live_statements -= 1;
     allocator.destroy(handle);
+    finalized catch |err| return failDb(db_handle, err);
     return okDb(db_handle);
 }
 

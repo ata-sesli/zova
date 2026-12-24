@@ -162,3 +162,23 @@ def test_a_plain_wal_pool_keeps_one_writer(tmp_path):
         assert _status(lambda: zova.Pool.open(path, writer_count=writers)).status_name == "ZOVA_INVALID_ARGUMENT"
     with zova.Pool.open(path) as pool:
         assert pool.writer_count == 1
+
+
+def test_statements_that_overlap_on_a_handle_lose_no_write(cwal_set):
+    """A write with rows left keeps its member and is saved at its end, and a
+    write beside an open query is saved at once (#657, #658)."""
+    with zova.Database.open(cwal_set, busy_timeout_ms=50) as a, zova.Database.open(cwal_set, busy_timeout_ms=50) as b:
+        with a.prepare("insert into t values (1), (2) returning x") as write:
+            assert write.step() == zova.Step.ROW
+            assert _count(a, "select count(*) from t") == 2
+            assert _status(lambda: b.exec("insert into t values (9)")).status_name == "ZOVA_BUSY"
+            assert write.step() == zova.Step.ROW
+            assert write.step() == zova.Step.DONE
+        b.exec("insert into t values (3)")
+
+        with a.prepare("select x from t") as query:
+            assert query.step() == zova.Step.ROW
+            a.exec("insert into t values (4)")
+            assert _count(b, "select count(*) from t") == 4
+            _put_vector(b, "beside")
+        assert _count(b, "select count(*) from t") == 4

@@ -235,3 +235,50 @@ func TestAPlainWALPoolKeepsOneWriter(t *testing.T) {
 		t.Fatalf("WriterCount = %d, want 1", pool.WriterCount())
 	}
 }
+
+// A write with rows left keeps its member and is saved at its end, and a
+// write beside an open query is saved at once (#657, #658).
+func TestStatementsThatOverlapOnAHandleLoseNoWrite(t *testing.T) {
+	path := cwalSet(t)
+	a := openWriter(t, path, 50)
+	b := openWriter(t, path, 50)
+	step := func(stmt *Stmt, want Step) {
+		t.Helper()
+		if got, err := stmt.Step(); err != nil || got != want {
+			t.Fatalf("Step = %v, %v; want %v", got, err, want)
+		}
+	}
+	write, err := a.Prepare("insert into t values (1), (2) returning x")
+	must(t, err)
+	step(write, StepRow)
+	if got := queryInt(t, a, "select count(*) from t"); got != 2 {
+		t.Fatalf("rows on the writing handle = %d, want 2", got)
+	}
+	wantStatus(t, b.Exec("insert into t values (9)"), StatusBusy, "a write beside another handle's open write")
+	step(write, StepRow)
+	step(write, StepDone)
+	must(t, write.Close())
+	must(t, b.Exec("insert into t values (3)"))
+
+	query, err := a.Prepare("select x from t")
+	must(t, err)
+	step(query, StepRow)
+	must(t, a.Exec("insert into t values (4)"))
+	if got := queryInt(t, b, "select count(*) from t"); got != 4 {
+		t.Fatalf("rows while the query is open = %d, want 4", got)
+	}
+	must(t, putVector(b, "beside"))
+	must(t, query.Close())
+	if got := queryInt(t, b, "select count(*) from t"); got != 4 {
+		t.Fatalf("rows = %d, want 4", got)
+	}
+
+	// Closing a write early saves it, or says that it did not.
+	write, err = a.Prepare("insert into t select count(*) from t returning x")
+	must(t, err)
+	step(write, StepRow)
+	must(t, write.Close())
+	if got := queryInt(t, b, "select count(*) from t"); got != 5 {
+		t.Fatalf("rows after an early close = %d, want 5", got)
+	}
+}

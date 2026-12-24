@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use zova::{
-    create_store, CommitProtocol, CreateOptions, Database, OpenOptions, Pool, PoolOptions, Status,
-    Step, StoreRole, VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues,
+    create_store, CommitProtocol, CreateOptions, Database, OpenOptions, Pool, PoolOptions,
+    SharedDatabase, Status, Step, StoreRole, VectorCollectionOptions, VectorElementType,
+    VectorMetric, VectorValues,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -267,4 +268,45 @@ fn a_plain_wal_pool_keeps_one_writer() {
     }
     let pool = Pool::open(&path, PoolOptions::default()).unwrap();
     assert_eq!(pool.writer_count(), 1);
+}
+
+/// A write with rows left keeps its member and is saved at its end, and a
+/// write beside an open query is saved at once (#657, #658).
+#[test]
+fn statements_that_overlap_on_a_shared_handle_lose_no_write() {
+    let Some(path) = cwal_set("overlap") else {
+        return;
+    };
+    let options = OpenOptions {
+        busy_timeout_ms: 50,
+        ..OpenOptions::default()
+    };
+    let a = SharedDatabase::open_with_options(&path, options).unwrap();
+    let mut b = open(&path, 50);
+    let shared_count = |sql: &str| {
+        let mut statement = a.prepare(sql).unwrap();
+        assert_eq!(statement.step().unwrap(), Step::Row);
+        statement.column_i64(0).unwrap()
+    };
+    let mut write = a
+        .prepare("insert into t values (1), (2) returning x")
+        .unwrap();
+    assert_eq!(write.step().unwrap(), Step::Row);
+    assert_eq!(shared_count("select count(*) from t"), 2);
+    assert_eq!(
+        status(b.exec("insert into t values (9)")),
+        Some(Status::Busy)
+    );
+    assert_eq!(write.step().unwrap(), Step::Row);
+    assert_eq!(write.step().unwrap(), Step::Done);
+    drop(write);
+    b.exec("insert into t values (3)").unwrap();
+
+    let mut query = a.prepare("select x from t").unwrap();
+    assert_eq!(query.step().unwrap(), Step::Row);
+    a.exec("insert into t values (4)").unwrap();
+    assert_eq!(count(&mut b, "select count(*) from t"), 4);
+    put_vector(&mut b, "beside").unwrap();
+    drop(query);
+    assert_eq!(count(&mut b, "select count(*) from t"), 4);
 }

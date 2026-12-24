@@ -385,9 +385,11 @@ with the calls below.
   writers. See [Several writers on a CWAL set](#several-writers-on-a-cwal-set).
 - **Queries outside a transaction.** A query stepped outside a transaction
   reads every member at one commit and keeps that read until it finishes,
-  fails, or is reset or finalized. On the same handle, a write call or a
-  savepoint made meanwhile fails with a misuse error; finish or reset the
-  query first. New in 2.0: plain WAL and Zova 1.x allow the write.
+  fails, or is reset or finalized. On the same handle, a Zova write call or a
+  savepoint call made meanwhile fails with a misuse error; finish or reset the
+  query first. New in 2.0: plain WAL and Zova 1.x allow the write. A SQL
+  statement may write meanwhile; see
+  [Statements that overlap on one handle](#statements-that-overlap-on-one-handle).
 - **Other connections at the first open.** The first handle to open a CWAL
   set, when no other handle has it open, recovers the set and resets each
   member's `-shm` file. While any other SQLite connection, in this process
@@ -582,6 +584,53 @@ begins and keeps it until the transaction ends:
 - **Pools.** A pool on a CWAL set may have up to 64 writers; see
   [Pool: writers and readers](#pool-writers-and-readers). Its writers follow
   these same rules.
+
+### Statements that overlap on one handle
+
+One handle can step a statement while another has rows left: a write inside a
+query's loop, a query between two rows of `INSERT … RETURNING`, or a statement
+that a SQL function runs. Inside a transaction, all of them belong to that
+transaction. Outside one, on any database:
+
+- **`RETURNING`.** The rows of `INSERT`, `UPDATE` or `DELETE … RETURNING`, on a
+  table of a member or a `TEMP` table, count only once the statement has ended
+  without an error: its last step reported that there are no more rows, or its
+  reset succeeded. Finalizing it early also saves it, but not every binding
+  reports an error there (C's `zova_statement_finalize` and Go's `Close` do),
+  so step it to its end or reset it first.
+- **Copies.** `backupTo` and `compactTo` fail with `Busy` while a write on the
+  same handle has rows left.
+
+On a CWAL set, also:
+
+- **While a write has rows left,** it keeps its reservations, whatever else runs
+  on the handle, so another handle that writes the same member gets `Busy`.
+  Another SQL write on the handle becomes a part of it: SQLite saves both when
+  the last of them ends. The write fails with `Conflict` at its end if another
+  handle changed something it read.
+- **A query while a write has rows left** reads each member when it reaches it,
+  not all of them at one commit. It fails with `Conflict` if another handle has
+  changed a member that was read before.
+- **`BEGIN` while a write has rows left** makes the write a part of the new
+  transaction, as in SQLite. `BEGIN IMMEDIATE` waits up to the busy timeout for
+  the other members; if it fails, the write goes on. Zova write calls and
+  savepoints fail with `Busy` there.
+- **A SQL write while a query has rows left** is saved when the write ends, as
+  in plain WAL, with one commit for each write. The query goes on and still does
+  not see other handles' commits. The write fails with `Conflict` if another
+  handle has committed to any member since the query started; the query must then
+  be started again before a write can succeed. The handle keeps the reservation
+  of each member it wrote until the query ends, so a loop that has written a
+  member can write it again, and other handles that write it get `Busy`.
+- **`COMMIT`, `ROLLBACK`, `BEGIN` and `SAVEPOINT` while a query has rows left.**
+  After a SQL write, `COMMIT` and `ROLLBACK` without a `BEGIN` fail, as in SQLite:
+  the write is already saved. `BEGIN` and `SAVEPOINT` start a transaction at the
+  query's view; rolling it back undoes only what came after it. `BEGIN IMMEDIATE`
+  fails there.
+- **A SQL function that writes** inside a query's step, such as
+  `select zova_trgm_put(…)`, saves what it wrote before the step returns its row,
+  and an error of that commit is the step's. A query that calls it for each row
+  commits once for each row; use a transaction around it to commit once.
 
 ## Prepared transactions
 

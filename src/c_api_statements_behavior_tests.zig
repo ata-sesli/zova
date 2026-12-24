@@ -370,3 +370,43 @@ test "c abi can query bundled trgm SQL surface through prepared statements" {
     try std.testing.expectEqual(zova_status.OK, zova_statement_column_text(&.{ .statement = search_stmt, .index = 0, .out_text = &document_id }));
     try std.testing.expectEqualStrings("doc:1", document_id.data.?[0..document_id.len]);
 }
+
+test "c abi finalize returns the error of the commit that it makes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/c-api-finalize.zova", .{tmp.sub_path[0..]}, 0);
+
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{
+        .db = db,
+        .sql = "pragma foreign_keys = on; create table p(a primary key); create table c(a unique references p(a) deferrable initially deferred)",
+    }));
+
+    const Case = struct { sql: [*:0]const u8, step: zova_status, finalize: zova_status };
+    for ([_]Case{
+        // Rows are left: finalizing saves the write, or says why it did not.
+        .{ .sql = "insert into c values (null), (null) returning 1", .step = .OK, .finalize = .OK },
+        .{ .sql = "insert into c values (1), (2) returning 1", .step = .OK, .finalize = .CONSTRAINT },
+        // The step reported this one already.
+        .{ .sql = "insert into p values ('x'), ('x')", .step = .CONSTRAINT, .finalize = .OK },
+    }) |case| {
+        var stmt: ?*zova_statement = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = db, .sql = case.sql, .out_statement = &stmt }));
+        var step_result: zova_step_result = undefined;
+        try std.testing.expectEqual(case.step, zova_statement_step(&.{ .statement = stmt, .out_result = &step_result }));
+        try std.testing.expectEqual(case.finalize, zova_statement_finalize(stmt));
+    }
+
+    var stmt: ?*zova_statement = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = db, .sql = "select count(*) from c", .out_statement = &stmt }));
+    var step_result: zova_step_result = undefined;
+    try std.testing.expectEqual(zova_status.OK, zova_statement_step(&.{ .statement = stmt, .out_result = &step_result }));
+    var count: i64 = 0;
+    try std.testing.expectEqual(zova_status.OK, zova_statement_column_int64(&.{ .statement = stmt, .index = 0, .out_value = &count }));
+    try std.testing.expectEqual(@as(i64, 2), count);
+    try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
+}

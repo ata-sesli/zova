@@ -277,6 +277,13 @@ pub const Authorizer = *const fn (?*anyopaque, c_int, [*c]const u8, [*c]const u8
 /// authorizer changes through it.
 pub const Coordinator = struct {
     context: *anyopaque,
+    /// `Statement.step` calls that are running on the connection, one inside
+    /// the other: a function that a statement calls steps statements of its
+    /// own.
+    depth: u32 = 0,
+    /// A statement that writes started inside a query's own read
+    /// (`join_statement`), and `commit_statements` has not run for it yet.
+    wrote: bool = false,
     /// Start a transaction; `immediate` asks for the write lock up front.
     /// `footprint` is the complete footprint of a declared transaction
     /// (database/footprint.zig), or null for an undeclared one.
@@ -307,9 +314,18 @@ pub const Coordinator = struct {
     /// statement itself (a transaction start it opens its own way), and the
     /// step reports it done without running it.
     begin_statement_write: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!bool,
+    /// Before the first step of a statement inside a query's own read
+    /// (`in_statement_read`). The caller is in autocommit mode: what the
+    /// statement writes commits with it, and a transaction it starts is the
+    /// caller's. True: the protocol ran the statement itself.
+    join_statement: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!bool,
+    /// Between two steps, while `wrote`: commit what the statements that
+    /// ended wrote inside a query's own read, which goes on.
+    commit_statements: *const fn (context: *anyopaque) Error!void,
     /// `statement` finished or was reset, also just before it is finalized:
-    /// end the read transaction it owns, if any. It is still valid.
-    end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) void,
+    /// commit what it wrote, and end the read transaction it owns, if any.
+    /// It is still valid. An error: what it wrote is not saved.
+    end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!void,
     /// The open transaction is a query's own read from
     /// `begin_statement_read`, not one the caller started.
     in_statement_read: *const fn (context: *anyopaque) bool,
@@ -342,7 +358,7 @@ pub const Coordinator = struct {
 
 const coordinator_key = "zova_commit_coordinator";
 
-fn coordinatorOf(handle: *c.sqlite3) ?*const Coordinator {
+fn coordinatorOf(handle: *c.sqlite3) ?*Coordinator {
     const value = c.sqlite3_get_clientdata(handle, coordinator_key) orelse return null;
     return @ptrCast(@alignCast(value));
 }
@@ -405,7 +421,7 @@ fn failureOf(handle: *c.sqlite3) ?*Failure {
 /// already recorded: the first failure is the cause, and later ones usually
 /// come from cleanup. Copies into the record's fixed buffer, so recording
 /// never allocates.
-fn recordFailure(handle: *c.sqlite3, err: Error) Error {
+pub fn recordFailure(handle: *c.sqlite3, err: Error) Error {
     return recordFailureText(handle, err, std.mem.span(c.sqlite3_errmsg(handle)));
 }
 
@@ -458,10 +474,10 @@ pub fn inStatementRead(handle: *c.sqlite3) bool {
     return co.in_statement_read(co.context);
 }
 
-/// End the read transaction `statement` owns, if its connection's commit
-/// protocol opened one for it.
-fn endStatementRead(handle: *c.sqlite3, statement: *c.sqlite3_stmt) void {
-    if (coordinatorOf(handle)) |co| co.end_statement_read(co.context, statement);
+/// `statement` ended: its connection's commit protocol commits what it wrote
+/// and ends the read transaction it opened for it, if any.
+fn endStatementRead(handle: *c.sqlite3, statement: *c.sqlite3_stmt) Error!void {
+    if (coordinatorOf(handle)) |co| try co.end_statement_read(co.context, statement);
 }
 
 /// Map a failed exec or step on `handle`. A commit the connection's commit
@@ -605,7 +621,8 @@ pub const Database = struct {
         // As `Statement.deinit`, without finalizing.
         defer {
             _ = c.sqlite3_reset(handle);
-            endStatementRead(self.handle, handle);
+            // It is done, or its step returned the error.
+            endStatementRead(self.handle, handle) catch {};
         }
         var stmt: Statement = .{ .db = self, .handle = handle };
         while (try stmt.step() == .row) {}
@@ -1071,14 +1088,24 @@ pub const Statement = struct {
     ///
     /// SQLite returns the previous `step` error from `sqlite3_finalize`, so
     /// cleanup intentionally ignores the result. Callers should observe
-    /// execution errors from `step`, not from deferred cleanup.
+    /// execution errors from `step`, not from deferred cleanup. A write that
+    /// still has rows to return (`RETURNING`) commits here, and the commit's
+    /// error is lost: `finalize` returns it.
     pub fn deinit(self: *Statement) void {
+        self.finalize() catch {};
+    }
+
+    /// As `deinit`, but return the error of the commit that finalizing a
+    /// write with rows left makes. The statement is finalized either way.
+    pub fn finalize(self: *Statement) Error!void {
+        defer _ = c.sqlite3_finalize(self.handle);
         const connection_handle = c.sqlite3_db_handle(self.handle).?;
+        if (c.sqlite3_stmt_busy(self.handle) != 0) return self.reset();
         // The protocol still reads the statement's counters, so the reset
-        // that finalizing would do comes first.
+        // that finalizing would do comes first. An error it returns is that
+        // of an earlier `step`.
         _ = c.sqlite3_reset(self.handle);
-        endStatementRead(connection_handle, self.handle);
-        _ = c.sqlite3_finalize(self.handle);
+        return endStatementRead(connection_handle, self.handle);
     }
 
     /// SQLite's statement classification, not a sandbox against side-effecting
@@ -1203,34 +1230,50 @@ pub const Statement = struct {
         // mode a read transaction of its own (a CWAL reader: one view of
         // every member, which SQLite's per-file lazy reads cannot promise).
         const co = coordinatorOf(connection_handle);
+        const starts = c.sqlite3_stmt_busy(self.handle) == 0;
+        // Inside a query's own read (`joins`), the caller is in autocommit
+        // mode.
         const in_transaction = c.sqlite3_get_autocommit(connection_handle) == 0;
+        const joins = if (co) |coord| in_transaction and coord.in_statement_read(coord.context) else false;
         const savepoint = if (in_transaction) SavepointStatement.of(self.handle) else null;
         if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
         // A first step in autocommit mode that SQLite refused as busy or
         // locked ran nothing the caller sees: it runs once more if the
         // protocol cleared the cause.
-        var may_retry = c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction;
+        var may_retry = starts and !in_transaction;
+        if (joins and starts) if (co) |coord| if (try coord.join_statement(coord.context, self.handle)) return .done;
         const rc = while (true) {
-            if (c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction) {
+            if (starts and !in_transaction) {
                 if (co) |coord| {
                     if (isQuery(self.handle)) {
                         try coord.begin_statement_read(coord.context, self.handle);
                     } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
                 }
             }
+            if (co) |coord| coord.depth += 1;
             const step_rc = c.sqlite3_step(self.handle);
+            if (co) |coord| coord.depth -= 1;
             if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED)) break step_rc;
             may_retry = false;
             const coord = co orelse break step_rc;
             if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;
-            endStatementRead(connection_handle, self.handle);
+            endStatementRead(connection_handle, self.handle) catch {};
             if (!coord.recover_statement(coord.context)) break step_rc;
             _ = c.sqlite3_reset(self.handle);
         };
-        if (rc == c.SQLITE_ROW) return .row;
-        const result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
-        endStatementRead(connection_handle, self.handle);
-        if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction);
+        if (rc == c.SQLITE_ROW) {
+            if (co) |coord| if (coord.wrote and coord.depth == 0) coord.commit_statements(coord.context) catch |err| {
+                _ = c.sqlite3_reset(self.handle);
+                endStatementRead(connection_handle, self.handle) catch {};
+                return err;
+            };
+            return .row;
+        }
+        var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
+        endStatementRead(connection_handle, self.handle) catch |err| {
+            if (rc == c.SQLITE_DONE) result = err;
+        };
+        if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
         if (in_transaction) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
         return result;
     }
@@ -1264,10 +1307,15 @@ pub const Statement = struct {
     /// Existing bindings are preserved, matching SQLite's behavior. Use
     /// `clearBindings` when the next execution should start unbound.
     pub fn reset(self: *Statement) Error!void {
-        const rc = c.sqlite3_reset(self.handle);
         const connection_handle = c.sqlite3_db_handle(self.handle).?;
-        endStatementRead(connection_handle, self.handle);
-        if (rc != c.SQLITE_OK) return failed(connection_handle, rc);
+        // Resetting a write that has rows left commits it, and the protocol
+        // may refuse that commit.
+        const commits = c.sqlite3_stmt_busy(self.handle) != 0 and coordinatorOf(connection_handle) != null;
+        const rc = c.sqlite3_reset(self.handle);
+        const err: ?Error = if (rc == c.SQLITE_OK) null else if (commits) connectionError(connection_handle, rc) else failed(connection_handle, rc);
+        // SQLite's own error says why the write is not saved.
+        endStatementRead(connection_handle, self.handle) catch |end| return err orelse end;
+        if (err) |e| return e;
     }
 
     /// Clear all currently bound SQL parameters on the statement.

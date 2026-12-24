@@ -110,6 +110,36 @@ describe("several writers on a CWAL set", () => {
     }
   });
 
+  // A write with rows left keeps its member and is saved at its end, and a
+  // write beside an open query is saved at once (#657, #658).
+  test("statements that overlap on a handle lose no write", () => {
+    const path = cwalSet();
+    if (path === undefined) return;
+    const a = Database.open(path, { busyTimeoutMs: 50 });
+    const b = Database.open(path, { busyTimeoutMs: 50 });
+    try {
+      const write = a.prepare("INSERT INTO t VALUES (1), (2) RETURNING x");
+      expect(write.step()).toBe("row");
+      expect(count(a, "SELECT count(*) FROM t")).toBe(2n);
+      expect(codeOf(() => b.exec("INSERT INTO t VALUES (9)"))).toBe("ZOVA_BUSY");
+      expect(write.step()).toBe("row");
+      expect(write.step()).toBe("done");
+      write.close();
+      b.exec("INSERT INTO t VALUES (3)");
+
+      const query = a.prepare("SELECT x FROM t");
+      expect(query.step()).toBe("row");
+      a.exec("INSERT INTO t VALUES (4)");
+      expect(count(b, "SELECT count(*) FROM t")).toBe(4n);
+      putVector(b, "beside");
+      query.close();
+      expect(count(b, "SELECT count(*) FROM t")).toBe(4n);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
   test("a forced conflict throws ZOVA_CONFLICT until the rollback", () => {
     const path = cwalSet();
     if (path === undefined) return;

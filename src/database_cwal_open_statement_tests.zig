@@ -1,0 +1,793 @@
+//! Statements that overlap on one CWAL handle in autocommit mode (#657,
+//! #658): a write with rows still to return (`RETURNING`) keeps its files
+//! until it ends, whatever else runs on the handle, and a write beside an
+//! open query is saved when the write itself ends. A write that reported
+//! success is there on a fresh handle, after a reopen without the `-shm`,
+//! and in a copy of the files made at any moment, as a kill would leave
+//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const membership = @import("database_cwal_membership_tests.zig");
+const sqlite = @import("sqlite.zig");
+
+const Database = zova.Database;
+const Dir = membership.Dir;
+const setMutation = membership.setMutation;
+const fail = membership.fail;
+
+var value_buf: [100]u8 = undefined;
+
+/// Main holds `r(n, w)` with rows 1 to 3; the store holds `v(a)` with rows
+/// 1 and 2, and is schema `vector_store`. Two handles, `a` and `b`.
+const Pair = struct {
+    d: Dir,
+    main: [:0]const u8,
+    store: ?[:0]const u8,
+    a: Database = undefined,
+    b: Database = undefined,
+    open: [4]?sqlite.Statement = @splat(null),
+    copies: usize = 0,
+    seen: std.ArrayList(u8) = .empty,
+
+    /// One step: a handle, what it does, and what it gets.
+    const Step = struct { u8, []const u8, [:0]const u8, []const u8 };
+
+    fn init(self: *Pair, store: bool) !void {
+        self.* = .{ .d = Dir.init(), .main = undefined, .store = null };
+        errdefer self.d.deinit();
+        self.main = try self.d.path("main.zova");
+        if (store) {
+            self.store = try self.d.path("s.zova");
+            try membership.createSet(self.main, self.store.?);
+        } else {
+            var n = try Database.create(self.main);
+            n.deinit();
+        }
+        {
+            var s = try Database.open(self.main);
+            defer s.deinit();
+            try s.exec("create table r(n, w); insert into r values (1, '-'), (2, '-'), (3, '-')");
+            if (store) try s.sqlite_db.exec("create table vector_store.v(a); insert into vector_store.v values (1), (2)");
+        }
+        self.a = try Database.openWithOptions(self.main, .{ .busy_timeout_ms = 100 });
+        errdefer self.a.deinit();
+        self.b = try Database.openWithOptions(self.main, .{ .busy_timeout_ms = 100 });
+        _ = sqlite.c.sqlite3_create_function_v2(self.a.sqlite_db.handle, "call", 1, sqlite.c.SQLITE_UTF8, self, call, null, null, null);
+    }
+
+    fn closeHandles(self: *Pair) void {
+        for (&self.open) |*slot| if (slot.*) |*st| {
+            st.deinit();
+            slot.* = null;
+        };
+        self.a.deinit();
+        self.b.deinit();
+    }
+
+    /// `call('a sql; b sql')`: the function runs each statement on the
+    /// handle its first letter names, or the step a word after `!` names,
+    /// and returns the first error's name.
+    fn call(ctx: ?*sqlite.c.sqlite3_context, _: c_int, argv: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+        const self: *Pair = @ptrCast(@alignCast(sqlite.c.sqlite3_user_data(ctx).?));
+        var parts = std.mem.splitScalar(u8, std.mem.span(sqlite.c.sqlite3_value_text(argv[0])), ';');
+        while (parts.next()) |raw| {
+            const part = std.mem.trim(u8, raw, " ");
+            var buf: [300]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&buf, "{s}", .{part[2..]}, 0) catch unreachable;
+            const h = if (part[0] == 'a') &self.a else &self.b;
+            const step = if (sql[0] == '!') sql[1..] else "exec";
+            const what: []const u8 = if (self.run(h, step, sql)) |x| x else |err| @errorName(err);
+            if (std.mem.eql(u8, what, "ok")) continue;
+            // An error of the other handle is part of the scene.
+            if (part[0] == 'b') {
+                self.seen.appendSlice(std.testing.allocator, what) catch unreachable;
+                continue;
+            }
+            return sqlite.c.sqlite3_result_error(ctx, what.ptr, @intCast(what.len));
+        }
+        sqlite.c.sqlite3_result_int(ctx, 1);
+    }
+
+    fn slotOf(what: []const u8) usize {
+        const last = what[what.len - 1];
+        return if (std.ascii.isDigit(last)) last - '0' else 0;
+    }
+
+    fn value(h: *Database, sql: [:0]const u8) ![]const u8 {
+        var st = try h.sqlite_db.prepare(sql);
+        defer st.deinit();
+        if (try st.step() != .row) return "none";
+        return std.fmt.bufPrint(&value_buf, "{s}", .{st.columnText(0)});
+    }
+
+    fn run(self: *Pair, h: *Database, what: []const u8, sql: [:0]const u8) ![]const u8 {
+        const is = struct {
+            fn is(x: []const u8, y: []const u8) bool {
+                return std.mem.startsWith(u8, x, y);
+            }
+        }.is;
+        const slot = &self.open[slotOf(what)];
+        if (is(what, "exec")) {
+            try h.exec(sql);
+        } else if (is(what, "one")) {
+            return value(h, sql);
+        } else if (is(what, "open")) {
+            if (slot.* == null) slot.* = try h.sqlite_db.prepare(sql);
+            return @tagName(try slot.*.?.step());
+        } else if (is(what, "column")) {
+            return std.fmt.bufPrint(&value_buf, "{s}", .{slot.*.?.columnText(0)});
+        } else if (is(what, "next")) {
+            return @tagName(try slot.*.?.step());
+        } else if (is(what, "done")) {
+            while (try slot.*.?.step() == .row) {}
+        } else if (is(what, "reset")) {
+            try slot.*.?.reset();
+        } else if (is(what, "drop")) {
+            slot.*.?.deinit();
+            slot.* = null;
+        } else if (is(what, "copy")) {
+            return self.afterKill(sql);
+        } else if (is(what, "begin")) {
+            try h.begin();
+        } else if (is(what, "immediate")) {
+            try h.beginImmediate();
+        } else if (is(what, "commit")) {
+            try h.commit();
+        } else if (is(what, "rollback")) {
+            try h.rollback();
+        } else if (is(what, "savepoint")) {
+            try h.savepoint("zz");
+        } else if (is(what, "release")) {
+            try h.releaseSavepoint("zz");
+        } else if (is(what, "vector")) {
+            try h.putVector("v", "k", .{ .f32 = &.{ 1, 1 } });
+        } else if (is(what, "has")) {
+            return if (try h.hasVector("v", "a")) "yes" else "no";
+        } else if (is(what, "object")) {
+            _ = try h.putObject("some bytes");
+        } else if (is(what, "checkpoint")) {
+            _ = try h.checkpoint(.passive);
+        } else if (is(what, "bind")) {
+            const path = try self.d.path("extra.zova");
+            zova.createVectorStore(path) catch {};
+            try h.bindNamedStore(.vector, "extra", path);
+        } else if (is(what, "unbind")) {
+            try h.unbindVectorStore();
+        } else if (is(what, "backup") or is(what, "compact")) {
+            self.copies += 1;
+            var buf: [40]u8 = undefined;
+            const out = try self.d.path(try std.fmt.bufPrint(&buf, "out{d}.zova", .{self.copies}));
+            if (what[0] == 'b') try h.backupTo(out, .{}) else try h.compactTo(out, .{});
+        } else return error.UnknownStep;
+        return "ok";
+    }
+
+    /// The files as a kill would leave them now, without the `-shm` and the
+    /// coordination files, opened anew.
+    fn afterKill(self: *Pair, sql: [:0]const u8) ![]const u8 {
+        self.copies += 1;
+        const dir = self.d.tmp.dir;
+        var name: [40]u8 = undefined;
+        const sub = try std.fmt.bufPrint(&name, "kill{d}", .{self.copies});
+        try dir.createDir(std.testing.io, sub, .default_dir);
+        for ([_][]const u8{ "main.zova", "main.zova-wal", "s.zova", "s.zova-wal" }) |file| {
+            var to: [60]u8 = undefined;
+            dir.copyFile(file, dir, try std.fmt.bufPrint(&to, "{s}/{s}", .{ sub, file }), std.testing.io, .{}) catch |err| {
+                if (err != error.FileNotFound) return err;
+            };
+        }
+        var path: [60]u8 = undefined;
+        const main = try self.d.path(try std.fmt.bufPrint(&path, "{s}/main.zova", .{sub}));
+        // Main names its store by its path, so only a single file opens.
+        std.debug.assert(self.store == null);
+        var f = try Database.open(main);
+        defer f.deinit();
+        try membership.expectHealthy(&f);
+        return value(&f, sql);
+    }
+
+    /// Everything closed: a fresh handle, and one without the `-shm`, both
+    /// see `want` and pass SQLite's check.
+    fn finish(self: *Pair, sql: [:0]const u8, want: []const u8) !void {
+        {
+            var f = try Database.open(self.main);
+            defer f.deinit();
+            try std.testing.expectEqualStrings(want, try value(&f, sql));
+            try membership.expectHealthy(&f);
+        }
+        self.closeHandles();
+        for ([_][]const u8{ "main.zova-shm", "s.zova-shm" }) |file| self.d.tmp.dir.deleteFile(std.testing.io, file) catch {};
+        var f = try Database.open(self.main);
+        defer f.deinit();
+        try std.testing.expectEqualStrings(want, try value(&f, sql));
+        try membership.expectHealthy(&f);
+    }
+};
+
+const all_rows = "select group_concat(n || w, ' ') from (select n, w from r order by n, w)";
+
+/// Run `steps`; null when each got what it wants and `want` is there after
+/// everything, else a description.
+fn play(store: bool, steps: []const Pair.Step, sql: [:0]const u8, want: []const u8, quiet: bool) !bool {
+    var pair: Pair = undefined;
+    try pair.init(store);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    var closed = false;
+    defer if (!closed) pair.closeHandles();
+    for (steps, 0..) |step, i| {
+        const h = if (step[0] == 'a') &pair.a else &pair.b;
+        const got: []const u8 = if (pair.run(h, step[1], step[2])) |x| x else |err| @errorName(err);
+        if (std.mem.eql(u8, got, step[3])) continue;
+        if (!quiet) std.debug.print("step {d} ({c} {s} {s}): {s}, not {s}\n", .{ i, step[0], step[1], step[2], got, step[3] });
+        return false;
+    }
+    const end = pair.finish(sql, want);
+    closed = true;
+    end catch |err| {
+        if (!quiet) std.debug.print("after {s} {s}: {s}\n", .{ steps[0][2], steps[1][2], @errorName(err) });
+        return false;
+    };
+    return true;
+}
+
+fn expectPlay(store: bool, steps: []const Pair.Step, sql: [:0]const u8, want: []const u8) !void {
+    if (!try play(store, steps, sql, want, false)) return error.TestUnexpectedResult;
+}
+
+/// What runs on `a` between two rows of its open write.
+const Between = struct { what: []const u8, sql: [:0]const u8 = "", got: []const u8 = "ok", rows: []const u8 = "" };
+
+const betweens = [_]Between{
+    .{ .what = "one", .sql = "select count(*) from r", .got = "6" },
+    .{ .what = "one", .sql = "select call('a select 1 from r')", .got = "1" },
+    .{ .what = "one", .sql = "pragma user_version", .got = "0" },
+    .{ .what = "exec", .sql = "pragma table_info(r)" },
+    .{ .what = "exec", .sql = "insert into r values (9, 'i')", .rows = " 9i" },
+    .{ .what = "one", .sql = "insert into r values (9, 'i') returning n", .got = "9", .rows = " 9i" },
+    .{ .what = "one", .sql = "select call('a insert into r values (9, ''i'')')", .got = "1", .rows = " 9i" },
+    .{ .what = "exec", .sql = "insert into r values (9)", .got = "SqliteError" },
+    .{ .what = "exec", .sql = "savepoint x", .got = "Busy" },
+    .{ .what = "exec", .sql = "commit", .got = "SqliteError" },
+    .{ .what = "exec", .sql = "rollback", .got = "SqliteError" },
+    .{ .what = "savepoint", .got = "Busy" },
+    .{ .what = "vector", .got = "Busy" },
+    .{ .what = "object", .got = "Busy" },
+    .{ .what = "checkpoint", .got = "CommitSetNeedsRepair" },
+    .{ .what = "backup", .got = "Busy" },
+    .{ .what = "compact", .got = "Busy" },
+    .{ .what = "bind", .got = "ObjectTransactionActive" },
+    .{ .what = "unbind", .got = "ObjectTransactionActive" },
+    .{ .what = "exec", .sql = "vacuum", .got = "SqliteError" },
+    // Zova's calls from a SQL function: the function returns their error.
+    .{ .what = "one", .sql = "select call('a !vector')", .got = "SqliteError" },
+    .{ .what = "one", .sql = "select call('a !bind')", .got = "SqliteError" },
+    .{ .what = "one", .sql = "select call('a !unbind')", .got = "SqliteError" },
+    .{ .what = "one", .sql = "select call('a !backup')", .got = "SqliteError" },
+};
+
+const returning = "insert into r select n + 10, 'a' from r returning n";
+
+fn between(store: bool, x: Between, end: []const u8, quiet: bool) !bool {
+    if (!store and std.mem.indexOf(u8, x.what, "unbind") != null) return true;
+    var buf: [100]u8 = undefined;
+    const want = try std.fmt.bufPrint(&buf, "1- 2- 3-{s} 11a 12a 13a 20b", .{x.rows});
+    return play(store, &.{
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', x.what, x.sql, x.got },
+        // `a` still holds main.
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', end, "", "ok" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", "ok" },
+    }, all_rows, want, quiet);
+}
+
+test "#657: a write with rows left keeps its files and is saved, whatever runs in between" {
+    for ([_]bool{ false, true }) |store| for (betweens) |x| for ([_][]const u8{ "done", "reset", "drop" }) |end| {
+        if (!try between(store, x, end, false)) {
+            std.debug.print("^ store {}, between: {s} {s}, end: {s}\n", .{ store, x.what, x.sql, end });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+const Case = struct {
+    name: []const u8,
+    /// Main alone, main with its store, or both.
+    where: enum { file, set, both } = .both,
+    steps: []const Pair.Step,
+    /// The rows of `r`, `w` after `n`, in order.
+    want: []const u8,
+};
+
+const ok = "ok";
+const both_files = "select n from r union all select 100 + count(*) from vector_store.v union all select 200 + count(*) from r";
+
+const query_cases = [_]Case{
+    .{
+        .name = "a write beside a query is saved when it ends, and the query keeps its view",
+        .steps = &.{
+            .{ 'a', "open", "select n from r union all select 200 + count(*) from r", "row" },
+            .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+            .{ 'b', "one", "select count(*) from r", "4" },
+            // The query's handle keeps the file it wrote.
+            .{ 'b', "one", "pragma wal_checkpoint", "1" },
+            .{ 'b', "exec", "create table other(x)", "Busy" },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "next", "", "row" },
+            // As in SQLite, a query sees its own connection's writes.
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "column", "", "9" },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "column", "", "204" },
+            .{ 'a', "one", "select count(*) from r", "4" },
+            .{ 'a', "done", "", ok },
+        },
+        .want = "1- 2- 3- 9a",
+    },
+    .{ .name = "a kill after the write keeps it", .where = .file, .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "copy", "select count(*) from r where n = 9", "1" },
+        .{ 'a', "exec", "insert into r values (10, 'a') returning n", ok },
+        .{ 'a', "copy", "select count(*) from r where n = 10", "1" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a 10a" },
+    .{
+        .name = "another handle's commit after the write loses neither",
+        .where = .set,
+        .steps = &.{
+            .{ 'a', "open", both_files, "row" },
+            .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+            .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "next", "", "row" },
+            // Not the other handle's: the view is the one it started with.
+            .{ 'a', "column", "", "102" },
+            .{ 'a', "done", "", ok },
+            .{ 'b', "one", "select count(*) from vector_store.v", "3" },
+        },
+        .want = "1- 2- 3- 9a",
+    },
+    .{ .name = "a write after another handle's commit to a file the query read is refused", .where = .set, .steps = &.{
+        .{ 'a', "open", both_files, "row" },
+        .{ 'a', "exec", "insert into r values (8, 'a')", ok },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+        .{ 'a', "one", "select count(*) from r", "4" },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+    }, .want = "1- 2- 3- 8a 10a" },
+    .{ .name = "a loop's writes keep their file until the query ends", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "update r set w = 'x' where n = 1", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "exec", "update r set w = 'x' where n = 2", ok },
+        .{ 'b', "one", "select count(*) from r where w = 'x'", "2" },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "exec", "update r set w = 'x' where n = 3", ok },
+        .{ 'a', "next", "", "done" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1x 2x 3x 20b" },
+    .{ .name = "a query stopped early", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "reset", "", ok },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "drop", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 10a 20b" },
+    .{ .name = "a statement that fails keeps what SQLite keeps of it", .steps = &.{
+        .{ 'a', "exec", "create unique index u on r(n)", ok },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a'), (1, 'a')", "Constraint" },
+        .{ 'a', "exec", "insert or fail into r values (11, 'a'), (1, 'a'), (12, 'a')", "Constraint" },
+        .{ 'b', "one", "select count(*) from r", "5" },
+        .{ 'a', "exec", "insert into r values (13, 'a')", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a 11a 13a" },
+    .{ .name = "a write that breaks a deferred foreign key is refused, the ones before it stay", .steps = &.{
+        .{ 'a', "exec", "pragma foreign_keys = on", ok },
+        .{ 'a', "exec", "create table child(p references parent deferrable initially deferred)", ok },
+        .{ 'a', "exec", "create table parent(p primary key)", ok },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "insert into child values (1)", "Constraint" },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "one", "select count(*) from child", "0" },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "open1", "insert into child values (1), (2) returning 1", "row" },
+        .{ 'a', "reset1", "", "Constraint" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 10a 20b" },
+    .{ .name = "a function that writes inside a query's step", .steps = &.{
+        .{ 'a', "open", "select call('a insert into r values (9, ''f''); b insert into r values (19, ''b''); a insert into r values (10, ''f'')')", "row" },
+        .{ 'b', "one", "select count(*) from r", "5" },
+        .{ 'a', "column", "", "1" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9f 10f 20b" },
+    .{ .name = "a function that writes, once per row", .steps = &.{
+        .{ 'a', "open", "select call('a insert into r values (9, ''f'')') from r limit 2", "row" },
+        .{ 'b', "one", "select count(*) from r", "4" },
+        .{ 'a', "next", "", "row" },
+        .{ 'b', "one", "select count(*) from r", "5" },
+        .{ 'a', "drop", "", ok },
+    }, .want = "1- 2- 3- 9f 9f" },
+    .{ .name = "a function's write after another handle's commit is refused by the query's step", .where = .set, .steps = &.{
+        .{ 'a', "open", "select call('b insert into vector_store.v values (3); a insert into r values (9, ''f'')'), count(*) from vector_store.v", "Conflict" },
+        .{ 'a', "one", "select count(*) from r", "3" },
+        .{ 'b', "one", "select count(*) from vector_store.v", "3" },
+    }, .want = "1- 2- 3-" },
+    .{ .name = "a function's write before another handle's commit", .where = .set, .steps = &.{
+        .{ 'a', "open", "select call('a insert into r values (9, ''f'')'), count(*) from vector_store.v", "row" },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9f" },
+    .{ .name = "commit and rollback text without a transaction", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "commit", "SqliteError" },
+        .{ 'a', "exec", "rollback", "SqliteError" },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "begin, and rollback, undo only what came after", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'b', "one", "select count(*) from r", "4" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "drop", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 20b" },
+    .{ .name = "begin text takes the query's read over", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "begin", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "one", "select count(*) from r", "4" },
+        .{ 'a', "exec", "commit", ok },
+    }, .want = "1- 2- 3- 9a 10a" },
+    .{ .name = "savepoint text beside a query starts a transaction", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "savepoint x", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "next", "", "row" },
+        .{ 'b', "one", "select count(*) from r", "4" },
+        .{ 'a', "exec", "release x", ok },
+        .{ 'b', "one", "select count(*) from r", "5" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a 10a" },
+    .{ .name = "savepoint text beside a query, rolled back", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "savepoint x", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "exec", "rollback to x", ok },
+        .{ 'a', "exec", "insert into r values (11, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "exec", "release x", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 11a 20b" },
+    .{ .name = "Zova's write calls stay refused beside a query", .where = .set, .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "vector", "", "Misuse" },
+        .{ 'a', "object", "", "Misuse" },
+        .{ 'a', "savepoint", "", "Misuse" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "an open write beside a query that ends first", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "open1", returning, "row" },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "one", "select count(*) from r", "7" },
+        .{ 'a', "done1", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9a 11a 12a 13a 20b" },
+    .{ .name = "an open write beside a query that ends last", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "open1", returning, "row" },
+        .{ 'a', "done1", "", ok },
+        .{ 'b', "one", "select count(*) from r", "6" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 11a 12a 13a" },
+    .{ .name = "an open write beside a query, and another handle's commit", .where = .set, .steps = &.{
+        .{ 'a', "open", both_files, "row" },
+        .{ 'a', "open1", returning, "row" },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "done1", "", "Conflict" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3-" },
+    .{ .name = "TEMP tables beside a query", .where = .set, .steps = &.{
+        .{ 'a', "exec", "create temp table t(x)", ok },
+        .{ 'a', "open", both_files, "row" },
+        .{ 'a', "exec", "insert into t values (1)", ok },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "exec", "insert into t values (2)", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "insert into t values (3)", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "one", "select count(*) from t", "3" },
+    }, .want = "1- 2- 3- 20b" },
+    .{ .name = "a schema change beside a query", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "create table t(x)", ok },
+        .{ 'a', "exec", "insert into t values (1)", ok },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "one", "select count(*) from t", "1" },
+    }, .want = "1- 2- 3-" },
+};
+
+const write_cases = [_]Case{
+    .{ .name = "begin joins an open write", .steps = &.{
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "one", "select count(*) from r", "3" },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 9a 11a 12a 13a" },
+    .{ .name = "begin text joins an open write, rollback undoes both", .steps = &.{
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "exec", "begin", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "exec", "rollback", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 20b" },
+    .{ .name = "begin immediate joins an open write", .steps = &.{
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "immediate", "", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 11a 12a 13a" },
+    .{ .name = "begin immediate that must wait too long leaves the write as it was", .where = .set, .steps = &.{
+        .{ 'b', "begin", "", ok },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "exec", "begin immediate", "Busy" },
+        .{ 'a', "immediate", "", "Busy" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "rollback", "", ok },
+    }, .want = "1- 2- 3- 11a 12a 13a" },
+    .{ .name = "a write whose data another handle changed is refused at its end", .where = .set, .steps = &.{
+        .{ 'a', "open", "insert into r select a + 10, 'a' from vector_store.v returning n", "row" },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "one", "pragma user_version", "0" },
+        .{ 'a', "done", "", "Conflict" },
+    }, .want = "1- 2- 3-" },
+    .{ .name = "the same, ended by a reset", .where = .set, .steps = &.{
+        .{ 'a', "open", "insert into r select a + 10, 'a' from vector_store.v returning n", "row" },
+        .{ 'b', "exec", "insert into vector_store.v values (3)", ok },
+        .{ 'a', "one", "pragma user_version", "0" },
+        .{ 'a', "reset", "", "Conflict" },
+    }, .want = "1- 2- 3-" },
+    .{ .name = "two open writes end in either order", .steps = &.{
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "open1", "insert into r values (9, 'i'), (10, 'i') returning n", "row" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "done1", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 9i 10i 11a 12a 13a 20b" },
+    .{ .name = "an open write inside the caller's transaction is the caller's", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "one", "select count(*) from r", "6" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "one", "select count(*) from r", "3" },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 11a 12a 13a" },
+    .{ .name = "a write that SQLite starts again after another handle's schema change", .steps = &.{
+        .{ 'b', "exec", "create table other(x)", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'b', "exec", "create table other2(x)", ok },
+        .{ 'a', "open", returning, "row" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a 11a 12a 13a 19a" },
+    .{ .name = "a function's writes inside a write", .steps = &.{
+        .{ 'a', "exec", "insert into r select call('a insert into r values (9, ''f''); a select 1; b insert into r values (19, ''b'')'), 'a'", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 1a 2- 3- 9f 20b" },
+};
+
+fn runCases(cases: []const Case) !void {
+    var failed: usize = 0;
+    for (cases) |case| for ([_]bool{ false, true }) |store| {
+        if (store and case.where == .file or !store and case.where == .set) continue;
+        if (try play(store, case.steps, all_rows, case.want, false)) continue;
+        std.debug.print("^ {s} ({s})\n", .{ case.name, if (store) "set" else "file" });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "#658: a write beside an open query is saved when it ends, or fails then" {
+    try runCases(&query_cases);
+}
+
+test "#658: a read-only handle's transactions beside an open query" {
+    var pair: Pair = undefined;
+    try pair.init(true);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    defer pair.closeHandles();
+    var reader = try Database.openWithOptions(pair.main, .{ .read_only = true });
+    defer reader.deinit();
+    var st = try reader.sqlite_db.prepare(both_files);
+    defer st.deinit();
+    _ = try st.step();
+    try pair.b.exec("insert into vector_store.v values (3); insert into r values (20, 'b')");
+    try std.testing.expectError(error.ReadOnly, reader.exec("insert into r values (9, 'a')"));
+    try reader.exec("savepoint x");
+    try std.testing.expectEqualStrings("3", try Pair.value(&reader, "select count(*) from r"));
+    try reader.exec("release x");
+    try reader.exec("begin");
+    var rows: usize = 1;
+    while (try st.step() == .row) rows += 1;
+    try std.testing.expectEqual(5, rows);
+    try reader.exec("commit");
+    try std.testing.expectEqualStrings("4", try Pair.value(&reader, "select count(*) from r"));
+}
+
+test "#657: a transaction or another write beside an open write" {
+    try runCases(&write_cases);
+}
+
+/// `a`'s open write has read main and the store when `b` commits to the
+/// store and then to a file the write has not read. What a statement on
+/// `a` that reads that file next gets.
+fn thirdFile(buf: []u8) ![]const u8 {
+    var pair: Pair = undefined;
+    try pair.init(true);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    defer pair.closeHandles();
+    _ = try pair.run(&pair.a, "bind", "");
+    var name_buf: [200]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "{s}", .{try Pair.value(&pair.a, "select name from pragma_database_list where file like '%extra.zova'")});
+    var sql: [500]u8 = undefined;
+    try pair.a.exec(try std.fmt.bufPrintSentinel(&sql, "create table \"{s}\".x(a)", .{name}, 0));
+    try pair.b.exec("select 1 from r");
+    var count: [300]u8 = undefined;
+    const read = try std.fmt.bufPrintSentinel(&count, "select count(*) from \"{s}\".x", .{name}, 0);
+    _ = try pair.run(&pair.a, "open", "insert into r select a + 10, 'a' from vector_store.v returning n");
+    try pair.b.exec(try std.fmt.bufPrintSentinel(&sql, "insert into vector_store.v values (3); insert into \"{s}\".x values (3)", .{name}, 0));
+    const got: []const u8 = if (Pair.value(&pair.a, read)) |x| x else |err| @errorName(err);
+    try std.testing.expectError(error.Conflict, pair.run(&pair.a, "done", ""));
+    try std.testing.expectEqualStrings("3", try Pair.value(&pair.a, "select count(*) from r"));
+    try std.testing.expectEqualStrings("1", try Pair.value(&pair.a, read));
+    return std.fmt.bufPrint(buf, "{s}", .{got});
+}
+
+test "#657: a query beside an open write never sees a commit without the ones before it" {
+    defer setMutation("");
+    var buf: [100]u8 = undefined;
+    try std.testing.expectEqualStrings("Conflict", try thirdFile(&buf));
+    setMutation("joined-read-unchecked");
+    try std.testing.expectEqualStrings("1", try thirdFile(&buf));
+}
+
+test "#658: zova_trgm_put in a query saves each row before it is handed out" {
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    try pair.a.installExtension("trgm");
+    try pair.a.exec("select zova_trgm_create_index('docs')");
+    const put = "select zova_trgm_put('docs', 'doc:' || n, 'record', 'messages', cast(n as text), 'text ' || w) from r";
+    const count = "select count(*) from _zova_ext_trgm_documents";
+    _ = try pair.run(&pair.a, "open", put);
+    try std.testing.expectEqualStrings("1", try Pair.value(&pair.b, count));
+    _ = try pair.run(&pair.a, "next", "");
+    try std.testing.expectEqualStrings("2", try Pair.value(&pair.b, count));
+    try std.testing.expectError(error.Busy, pair.b.exec("insert into r values (19, 'b')"));
+    _ = try pair.run(&pair.a, "drop", "");
+    try pair.b.exec("insert into r values (20, 'b')");
+    // Inside a transaction, all of them are the transaction's.
+    try pair.a.begin();
+    try pair.a.exec(put);
+    try pair.a.rollback();
+    try pair.finish(count, "2");
+}
+
+/// A write of `rows` pages on `a`, too large for its cache of `cache`
+/// pages (0: SQLite's own size), whose spilled pages are in the WAL while
+/// `x` runs and `b` tries to write.
+fn spill(rows: []const u8, cache: []const u8, x: Between, quiet: bool) !bool {
+    var sql: [200]u8 = undefined;
+    const write = try std.fmt.bufPrintSentinel(&sql, "insert into big with recursive c(i) as (values (1) union all select i + 1 from c where i < {s}) select i, zeroblob(3000) from c returning a", .{rows}, 0);
+    var size: [40]u8 = undefined;
+    var buf: [40]u8 = undefined;
+    const inner: usize = if (x.rows.len != 0) 1 else 0;
+    return play(false, &.{
+        .{ 'a', "exec", "create table big(a, b)", ok },
+        .{ 'a', "exec", if (cache[0] == '0') "select 1" else try std.fmt.bufPrintSentinel(&size, "pragma cache_size = {s}", .{cache}, 0), ok },
+        .{ 'a', "open", write, "row" },
+        .{ 'a', x.what, x.sql, x.got },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+    }, "select (select count(*) from big) || ' ' || (select count(*) from r)", try std.fmt.bufPrint(&buf, "{s} {d}", .{ rows, 5 + inner }), quiet);
+}
+
+const spill_betweens = [_]Between{
+    .{ .what = "exec", .sql = "pragma main.user_version" },
+    .{ .what = "exec", .sql = "insert into r values (9, 'i')", .rows = "9i" },
+    .{ .what = "one", .sql = "select call('a select 1 from r')", .got = "1" },
+    .{ .what = "one", .sql = "insert into r values (9, 'i') returning n", .got = "9", .rows = "9i" },
+};
+
+test "#657: an open write's spilled pages are never mixed with another handle's commits" {
+    for (spill_betweens) |x| {
+        try std.testing.expect(try spill("400", "5", x, false));
+        try std.testing.expect(try spill("1000", "0", x, false));
+    }
+}
+
+/// Another handle commits while the open write has lost its files, by the
+/// mutation: the guard on the WAL refuses the write's next page.
+fn unowned() !bool {
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    var closed = false;
+    defer if (!closed) pair.closeHandles();
+    try pair.a.exec("create table big(a, b)");
+    try pair.a.exec("pragma cache_size = 5");
+    _ = try pair.run(&pair.a, "open", "insert into big with recursive c(i) as (values (1) union all select i + 1 from c where i < 400) select i, zeroblob(3000) from c returning a");
+    try pair.a.exec("pragma main.user_version");
+    try pair.b.exec("insert into r values (20, 'b')");
+    const end = pair.run(&pair.a, "done", "");
+    pair.b.exec("insert into r values (21, 'b')") catch return false;
+    const kept = pair.finish("select (select count(*) from big) || ' ' || (select count(*) from r)", "0 5");
+    closed = true;
+    kept catch return false;
+    return if (end) |_| false else |_| true;
+}
+
+/// The transaction ends on the raw SQLite handle, where Zova does not see
+/// how, while a write in it is open: its last step must not say done.
+fn rolledBack() !bool {
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    defer pair.closeHandles();
+    _ = try pair.run(&pair.a, "open", returning);
+    try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_exec(pair.a.sqlite_db.handle, "begin; rollback", null, null, null));
+    const end = pair.run(&pair.a, "done", "");
+    try std.testing.expectEqualStrings("3", try Pair.value(&pair.a, "select count(*) from r"));
+    try pair.a.exec("insert into r values (9, 'a')");
+    return if (end) |_| false else |_| true;
+}
+
+test "#657: the last checks: no page of a file another handle may write, no lost write that ends as done" {
+    defer setMutation("");
+    try std.testing.expect(try rolledBack());
+    setMutation("lost-write-is-done");
+    try std.testing.expect(!try rolledBack());
+    setMutation("open-write-released");
+    try std.testing.expect(try unowned());
+    setMutation("open-write-released,no-owner-guard");
+    try std.testing.expect(!try unowned());
+}

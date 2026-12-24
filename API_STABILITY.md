@@ -18,8 +18,10 @@ below except where it breaks 1.x on purpose:
   and plugins must be rebuilt.
 - Binding a store under a kind and name that are already bound fails with
   `ZOVA_BOUND_STORE_EXISTS`; 1.x replaced the binding.
-- On a CWAL set, a write made while a query on the same handle is active outside a
-  transaction fails with `ZOVA_MISUSE`.
+- On a CWAL set, a Zova write call or a savepoint call made while a query on the
+  same handle is active outside a transaction fails with `ZOVA_MISUSE`. A SQL
+  statement that writes is allowed there, is saved when it ends, and can fail with
+  `ZOVA_CONFLICT`.
 - Databases on network filesystems are refused.
 - Intel macOS is not supported.
 - The Go module path ends in `/v2`.

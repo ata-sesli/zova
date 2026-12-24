@@ -2739,6 +2739,10 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         if (rc == c.SQLITE_OK and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
         {
+            if (cn.joined and !cn.joinRead(f.member)) {
+                _ = realMethods(f).xShmLock.?(f.real, offset, n, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
+                return cn.refusalCode();
+            }
             cn.read_touched |= slotBit(f.member);
             if ((cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) and !cn.readsFinal(f)) cn.rawRead();
         }
@@ -4139,6 +4143,8 @@ pub const Conn = struct {
     marker_stmts: [max_members]?*c.sqlite3_stmt = @splat(null),
     /// `begin`, which starts most transactions (`execStart`).
     begin_stmt: ?*c.sqlite3_stmt = null,
+    /// `commit`, for `commitInRead`.
+    commit_stmt: ?*c.sqlite3_stmt = null,
     /// The footprint the open transaction declared (#313), as slot masks,
     /// or null when it declared none (`declare`).
     declared: ?Masks = null,
@@ -4298,6 +4304,22 @@ pub const Conn = struct {
     /// The statement whose autocommit read transaction this handle started
     /// (database/cwal_set.zig), ended when that statement finishes.
     statement_read: ?*anyopaque = null,
+    /// A statement that writes in autocommit mode is between its first step
+    /// and its end (`beginWriteStatement`), or one that joined it still is:
+    /// SQLite commits them all when the last one ends. Until then nothing
+    /// else may begin, end or roll back a transaction on this handle, or
+    /// release its reservations (#657).
+    write_open: bool = false,
+    /// Another statement started while `write_open`. It reads each member as
+    /// it is when it reaches it, not at a cut (`joinRead`).
+    joined: bool = false,
+    /// `commitInRead` is committing: the transaction goes on.
+    keep_read: bool = false,
+    /// The outermost statement that writes in autocommit mode, and how often
+    /// SQLite had prepared it again when it last rolled back, or -1. It
+    /// starts such a statement again from the beginning, after a rollback.
+    writer: ?*c.sqlite3_stmt = null,
+    writer_rolled_back: c_int = -1,
     /// Snapshot opens in progress (`ckptLockShared`).
     opening: bool = false,
     /// Per member, during a snapshot open: SQLite's shared checkpoint lock
@@ -5827,6 +5849,8 @@ pub const Conn = struct {
         }
         _ = c.sqlite3_finalize(conn.begin_stmt);
         conn.begin_stmt = null;
+        _ = c.sqlite3_finalize(conn.commit_stmt);
+        conn.commit_stmt = null;
     }
 
     /// Run a transaction's first statement: `begin` through the statement
@@ -5870,7 +5894,9 @@ pub const Conn = struct {
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        if (conn.write_open and !fault.mutated("open-write-released")) return;
         if (conn.in_commit) conn.failedCommit();
+        if (conn.keep_read) return;
         if (conn.txn == .none and conn.r_ex | conn.r_sh == 0) return;
         conn.releaseAll();
         conn.resetTxn();
@@ -7372,7 +7398,8 @@ pub const Conn = struct {
 
     /// Returns false for a commit frame written outside a commit the hook
     /// (or `beginVacuum`) approved: a path that bypasses the commit hook
-    /// would publish it without a window, and from a reader handle.
+    /// would publish it without a window, and from a reader handle. And for
+    /// any write to a member this handle has not reserved.
     fn observeWalWrite(conn: *Conn, m: u8, bytes: []const u8) bool {
         if (conn.mode != .cwal) return true;
         const b = slotBit(m);
@@ -7380,6 +7407,13 @@ pub const Conn = struct {
         if (commit_frame and !conn.in_commit) {
             conn.log("refused commit frame outside a commit (member {d})", .{m});
             return fault.mutated("no-frame-guard");
+        }
+        // Two handles that append to one WAL overwrite each other's frames,
+        // spilled pages included (#657). A handle that holds the set alone
+        // needs no reservation.
+        if (conn.r_ex & b == 0 and !conn.alone_held and !fault.mutated("no-owner-guard")) {
+            conn.log("refused a WAL write without the reservation (member {d})", .{m});
+            return false;
         }
         if (conn.in_commit and conn.frame_seen & b == 0) {
             conn.frame_seen |= b;
@@ -7776,6 +7810,7 @@ pub const Conn = struct {
 
     fn resetTxn(conn: *Conn) void {
         conn.txn = .none;
+        conn.joined = false;
         conn.member_op = 0;
         conn.member_pause = null;
         conn.marker_extra = 0;
@@ -8736,6 +8771,8 @@ pub const Conn = struct {
     /// rebuild outside the transaction (N3) or fence recovery, each at most
     /// 8 times in all; a failed snapshot open until the busy timeout.
     fn beginLoop(conn: *Conn, kind: BeginKind, rmask: u32, wmask: u32, gap_us: u32, start: [:0]const u8) Error!void {
+        // SQLite would make the open write a part of this transaction.
+        if (conn.writeRunning()) return error.Busy;
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         var restarts: u32 = 0;
         var attempt: u32 = 0;
@@ -9125,6 +9162,140 @@ pub const Conn = struct {
         conn.read_touched = 0;
     }
 
+    /// Whether a write statement of this handle is open in autocommit mode
+    /// (`write_open`). After a `BEGIN` it is part of the caller's transaction.
+    pub fn writeRunning(conn: *const Conn) bool {
+        return conn.write_open and c.sqlite3_get_autocommit(conn.db) != 0;
+    }
+
+    /// Whether a statement that writes has started and not ended: SQLite
+    /// commits nothing before it has.
+    pub fn openWriter(conn: *const Conn) ?*c.sqlite3_stmt {
+        var statement = c.sqlite3_next_stmt(conn.db, null);
+        while (statement) |s| : (statement = c.sqlite3_next_stmt(conn.db, s)) {
+            if (c.sqlite3_stmt_busy(s) != 0 and c.sqlite3_stmt_readonly(s) == 0) return s;
+        }
+        return null;
+    }
+
+    /// A statement that joined an open write (`joined`) starts to read
+    /// member m, whose read mark it has just locked. The members read
+    /// before are still as they were read, and no commit of m is under way:
+    /// then what it reads of m belongs with them, and the commit validates m
+    /// from here on. Otherwise the statement would see two moments at once:
+    /// `Conflict`. The open write could no longer commit either, as it read
+    /// the member that changed.
+    fn joinRead(conn: *Conn, m: u8) bool {
+        if (fault.mutated("joined-read-unchecked")) return true;
+        const b = slotBit(m);
+        const before = conn.read_touched & conn.present & ~conn.r_ex & ~b;
+        const p = conn.snap.?;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const win = d.win;
+            const ver = d.ver[m];
+            var changed = (win | conn.cut_win) & before != 0;
+            for (0..max_members) |i| {
+                if (before & slotBit(i) != 0 and d.ver[i] != conn.cut_ver[i]) changed = true;
+            }
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) != s1) continue;
+            if (!changed and (win & b == 0 or conn.r_ex & b != 0)) {
+                conn.cut_ver[m] = ver;
+                conn.cut_win &= ~b;
+                return true;
+            }
+            if (changed or monotonicNs() > deadline) {
+                conn.stats.gate_refusals += 1;
+                conn.refused = .conflict;
+                return false;
+            }
+            os.sleepUs(100);
+        }
+    }
+
+    /// `BEGIN IMMEDIATE` while a write statement is open (`writeRunning`):
+    /// the statement becomes part of the transaction, which must not end in
+    /// `Conflict`. Take the reservations it does not hold yet, waiting up to
+    /// the busy timeout for them all together. Two handles that wait for
+    /// each other this way both give up then. What the statement has read
+    /// must not have changed. On error the reservations taken here are
+    /// released, and the statement goes on as before.
+    pub fn joinImmediate(conn: *Conn) Error!void {
+        const had = conn.r_ex;
+        errdefer for (0..max_members) |m| {
+            if ((conn.r_ex & ~had) & slotBit(m) != 0) conn.dropR(m);
+        };
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        for (0..max_members) |m| {
+            const b = slotBit(m);
+            if (conn.present & b == 0 or conn.r_ex & b != 0) continue;
+            var sleep_us: u32 = 100;
+            while (true) {
+                if (conn.acquireR(m, true, false)) |_| break else |err| if (err != error.Busy) return err;
+                if (monotonicNs() > deadline) return error.Busy;
+                os.sleepUs(sleep_us);
+                sleep_us = @min(sleep_us * 2, 10_000);
+            }
+        }
+        conn.joined = true;
+        const masks = conn.pageMasks();
+        const read = conn.read_touched & conn.present & ~had;
+        if (masks.fence & conn.present != 0) return error.Fenced;
+        for (0..max_members) |m| {
+            if (read & slotBit(m) != 0 and (conn.cut_win & slotBit(m) != 0 or conn.pageVer(m) != conn.cut_ver[m])) return error.Conflict;
+        }
+        if (conn.membershipStale(conn.pageMembers().generation)) return error.Conflict;
+        try conn.exec("begin");
+    }
+
+    /// Commit what statements of a caller in autocommit mode wrote inside a
+    /// query's own read (#658). With `reopen` the query goes on. Then call
+    /// `settleInRead`, after reading SQLite's message of an error.
+    pub fn commitInRead(conn: *Conn, reopen: bool) Error!void {
+        conn.keep_read = reopen;
+        try conn.writeMarkers();
+        defer conn.endCommit();
+        try conn.stepCached(&conn.commit_stmt, "commit", null);
+    }
+
+    /// Inside a query's own read that has written nothing: let `start` (a
+    /// `savepoint`) begin the transaction instead, on the same read. SQLite
+    /// keeps its snapshot of every member while the query is open.
+    pub fn beginInRead(conn: *Conn, start: [:0]const u8) Error!void {
+        conn.keep_read = true;
+        defer conn.keep_read = false;
+        try conn.stepCached(&conn.commit_stmt, "commit", null);
+        conn.exec(start) catch |err| {
+            conn.stepCached(&conn.begin_stmt, "begin", null) catch {};
+            return err;
+        };
+    }
+
+    /// The second half of `commitInRead`, which wrote the members `wrote` or
+    /// failed. With `reopen` the query's read goes on: SQLite keeps its
+    /// snapshot of every member while a statement reads, and this handle
+    /// keeps the reservations of the members it wrote, so they do not change
+    /// before the query ends.
+    pub fn settleInRead(conn: *Conn, wrote: u32, committed: bool, reopen: bool) void {
+        defer conn.keep_read = false;
+        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("rollback") catch {};
+        if (!reopen) return;
+        for (0..max_members) |m| {
+            const b = slotBit(m);
+            if (committed and wrote & b != 0) {
+                conn.cut_ver[m] = conn.pageVer(m);
+                conn.cut_win &= ~b;
+            } else if (conn.r_sh & b != 0 or (!committed and conn.r_ex & b != 0)) conn.dropR(m);
+        }
+        conn.stepCached(&conn.begin_stmt, "begin", null) catch {
+            conn.keep_read = false;
+            conn.statement_read = null;
+            conn.endStatement();
+        };
+    }
+
     /// The part of `takeCut` a statement's optimistic transaction needs:
     /// each member's `ver`, the open windows and the fenced members, under
     /// one unchanged `seq`.
@@ -9166,6 +9337,8 @@ pub const Conn = struct {
     /// Roll back the transaction, if a failed statement or commit has not
     /// already ended it (SQLite rolls back on I/O errors and full disks).
     pub fn rollbackOpen(conn: *Conn) void {
+        // In autocommit mode an open write is the caller's statement.
+        if (conn.writeRunning()) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("rollback") catch {};
         conn.endStatement();
     }
@@ -9545,6 +9718,7 @@ pub const Conn = struct {
 
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        if (conn.writer) |stmt| conn.writer_rolled_back = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
         if (conn.tracking) |t| t.rollback(t.ctx);
         conn.failedCommit();
     }
@@ -9644,6 +9818,7 @@ pub const Conn = struct {
     /// `endVacuum` once the statement has run.
     pub fn beginVacuum(conn: *Conn, commits: bool) Error!void {
         if (conn.role != .writer) return error.Sqlite;
+        if (conn.writeRunning()) return error.Busy;
         if (!commits) {
             // It copies each table from the root page SQLite has cached.
             if (conn.schemasStale()) try conn.settleSchemas();
@@ -9686,7 +9861,7 @@ pub const Conn = struct {
         if (conn.in_commit) {
             if (conn.any_commit_frame) conn.failedCommit() else conn.closeWindows(false);
         }
-        if (c.sqlite3_get_autocommit(conn.db) != 0) {
+        if (c.sqlite3_get_autocommit(conn.db) != 0 and !conn.write_open) {
             conn.releaseAll();
             conn.resetTxn();
         }
@@ -11414,7 +11589,7 @@ pub const Conn = struct {
     /// Crash-safe: the record stays until the last page update.
     pub fn recoverFence(conn: *Conn, m: usize) Error!void {
         if (conn.mode != .cwal) return error.ProtocolViolation;
-        if (c.sqlite3_get_autocommit(conn.db) == 0) return error.Fenced;
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.writeRunning()) return error.Fenced;
         var d0: Data = undefined;
         _ = conn.readPage(&d0);
         if (d0.fence & slotBit(m) == 0) return;
