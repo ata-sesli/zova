@@ -1527,6 +1527,13 @@ pub fn beginVacuum(conn: *Conn, into: bool) Error!void {
     conn.beginVacuum(!into) catch |err| return mapError(err);
 }
 
+/// Main's live wal-index header, which every commit to main changes. Null
+/// while it is not readable.
+pub fn mainHeader(conn: *Conn) ?[48]u8 {
+    if (!available) unreachable;
+    return conn.mainHeader();
+}
+
 pub fn endVacuum(conn: *Conn) void {
     if (!available) unreachable;
     conn.endVacuum();
