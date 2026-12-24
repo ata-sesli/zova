@@ -25,12 +25,15 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BIN = os.environ.get("CWAL_BIN") or os.path.join(HERE, "zig-out", "bin", "cwal")
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
+BIN = os.environ.get("CWAL_BIN") or os.path.join(HERE, "zig-out", "bin", "cwal" + EXE)
 ROUNDS = 20  # covers explicit, implicit, solo, spill, PASSIVE/RESTART/TRUNCATE
 
 
@@ -41,7 +44,7 @@ SPLIT_DIRS = []
 
 def _member_dir(root, d):
     """Where set d keeps its members under split root."""
-    return os.path.join(root, os.path.abspath(d).strip("/").replace("/", "_"))
+    return os.path.join(root, re.sub(r"[:/\\]+", "_", os.path.abspath(d).strip("/")))
 
 
 def copyset(src, dst):
@@ -92,13 +95,57 @@ def marker_table():
     return _marker_table
 
 
+# The exit code of a process that was killed. Windows has no signals: the
+# engine's own crash points and `kill_process` end a process with 0xC0DE
+# (`crash_code` of src/cwal/os_windows.zig).
+KILLED = 0xC0DE if WINDOWS else -9
+
+
+def crashed_rc(rc):
+    """Whether exit code rc is a kill, at a crash point or from outside."""
+    return rc == KILLED
+
+
+def died_rc(rc):
+    """Whether rc is a kill or a fault (a signal; on Windows an NTSTATUS
+    error such as an access violation)."""
+    return rc < 0 or crashed_rc(rc) or (WINDOWS and rc >= 0xC0000000)
+
+
+def kill_process(p):
+    """SIGKILL. On Windows, Popen.kill's exit code is 1, the driver's code
+    for a failed check, so end the process with the kill's own code."""
+    if not WINDOWS:
+        p.kill()
+    elif p.poll() is None:
+        import _winapi
+        try:
+            _winapi.TerminateProcess(int(p._handle), KILLED)
+        except PermissionError:
+            p.wait(timeout=30)  # it was ending by itself
+
+
+def write_text(path, text):
+    """Write text with "\n" line ends on every system: the driver splits
+    its input files at them."""
+    with open(path, "w", newline="\n") as f:
+        f.write(text)
+
+
 def run(args, env=None, timeout=60, input=None):
     e = dict(os.environ)
     for k in ("CWAL_CRASH_AT", "CWAL_POWERLOSS", "CWAL_SEED", "CWAL_TRACE"):
         e.pop(k, None)
     if env:
         e.update({k: str(v) for k, v in env.items()})
-    return subprocess.run([BIN] + [str(a) for a in args], env=e, capture_output=True, text=True, timeout=timeout, input=input)
+    try:
+        return subprocess.run([BIN] + [str(a) for a in args], env=e, capture_output=True, text=True, timeout=timeout, input=input)
+    except subprocess.TimeoutExpired as err:
+        # How far it came tells a slow process from a stuck one.
+        text = lambda b: b.decode(errors="replace") if isinstance(b, bytes) else b or ""
+        lines = text(err.stdout).splitlines()
+        print(f"TIMEOUT {timeout}s {' '.join(map(str, args))}: {len(lines)} lines, last {lines[-3:]}, stderr {text(err.stderr)[-1500:]!r}", flush=True)
+        raise
 
 
 def acks(stdout):
@@ -296,7 +343,7 @@ def surviving_readers(work, tpl, mode, trials, seed=11):
         ckpt = "passive" if t % 4 >= 2 else "all"
         w = subprocess.run([BIN, "writer", d, "--mode", mode, "--rounds", "300", "--delay-us", "300", "--ckpt", ckpt], env=e, capture_output=True, text=True)
         acked = acks(w.stdout)
-        crashed = w.returncode == -9
+        crashed = crashed_rc(w.returncode)
         # Restart a writer while the readers are still running.
         restart_broken = 0
         restarted = False
@@ -444,7 +491,7 @@ def checkpoint_reset(work, tpl, trials=5, n=None):
         stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", rout)}
         after = snap_state(d).get("ckpt_active", -1)
         err = wl.check(d, "cwal", acked)
-        if w.returncode != -9 or w2.returncode != 0 or r.returncode != 0:
+        if not crashed_rc(w.returncode) or w2.returncode != 0 or r.returncode != 0:
             err = err or f"exit codes writer={w.returncode} writer2={w2.returncode} reader={r.returncode}"
         out.append(dict(crash=t + 1, stuck=stuck, after=after, snapshot_reads=stats.get("snapshot_reads", 0), ckpt_fallbacks=stats.get("ckpt_fallbacks", 0), err=err))
         rmset(d, ignore_errors=True)
@@ -479,12 +526,10 @@ def ncheck(d, n, mode, acked, with_recovery=True, failed=(), allow_gaps=False):
     lists (k, txn) whose commit returned an error: each may be absent.
     allow_gaps drops the prefix check, for writers with disjoint keys."""
     path = d.rstrip("/") + ".acked"
-    with open(path, "w") as f:
-        f.writelines(f"{k} {t}\n" for k, t in acked)
+    write_text(path, "".join(f"{k} {t}\n" for k, t in acked))
     extra = []
     if failed:
-        with open(d.rstrip("/") + ".failed", "w") as f:
-            f.writelines(f"{k} {t}\n" for k, t in failed)
+        write_text(d.rstrip("/") + ".failed", "".join(f"{k} {t}\n" for k, t in failed))
         extra = ["--failed-file", d.rstrip("/") + ".failed"]
     if allow_gaps:
         extra += ["--allow-gaps", "1"]
@@ -597,7 +642,7 @@ def n_crash_matrix(work, n, mode, jobs, powerloss_seeds=(None,), cap=None, write
     results = parallel(one, cases, jobs, label)
     fails = [(t, s, e) for t, s, _, e, _, _, _ in results if e]
     recoveries = Counter(rec for _, _, rec, _, _, _, _ in results)
-    crashed = sum(rc == -9 for *_, rc in results)
+    crashed = sum(crashed_rc(rc) for *_, rc in results)
     snaps = [(snap, acked) for _, _, _, _, snap, acked, _ in results if snap]
     return total, len(cases), crashed, fails, recoveries, snaps
 
@@ -686,8 +731,8 @@ def n_restart_chain(work, n, seed, runs=15):
                 break
             broken += 1
             time.sleep(0.02)
-        crashed += w.returncode == -9
-        if w.returncode not in (0, -9):
+        crashed += crashed_rc(w.returncode)
+        if w.returncode not in (0, KILLED):
             reap(block=True)
             return dict(n=n, seed=seed, err=f"writer exit {w.returncode}: {(w.stdout + w.stderr).strip()[-200:]}", **stats)
     reap(block=True)
@@ -750,7 +795,7 @@ def n_dangling(work, n, jobs, max_syncs=60):
         else:
             rmset(kept, ignore_errors=True)
         rmset(d, ignore_errors=True)
-        return j, x, err, w1.returncode == -9, alive, reader_stats(rout)
+        return j, x, err, crashed_rc(w1.returncode), alive, reader_stats(rout)
 
     results = parallel(one, cases, jobs, f"{n} files dangling frames")
     stats = Counter()
@@ -859,7 +904,7 @@ def competing_writers(work, n, procs, threads, seed, kill):
     killed = 0
     if kill:
         time.sleep(rnd.uniform(0.3, 2.0))
-        ws[0].proc.kill()
+        kill_process(ws[0].proc)
         killed = 1
         ws.append(Timed(subprocess.Popen(cmd(800, seed * 100 + 99, procs), stdout=subprocess.PIPE, text=True)))
     outs = [w.finish(stop=False) for w in ws]
@@ -871,7 +916,7 @@ def competing_writers(work, n, procs, threads, seed, kill):
         if m:
             wst.update({k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())})
     err, _ = ncheck(d, n, "cwal", acked, allow_gaps=True)
-    if not err and any(w.proc.returncode not in (0, -9) for w in ws):
+    if not err and any(w.proc.returncode not in (0, KILLED) for w in ws):
         err = f"writer exit codes {[w.proc.returncode for w in ws]}"
     rmset(d, ignore_errors=True)
     return stats, wst, len(acked), killed, err
@@ -978,7 +1023,7 @@ def ckpt_kill(work, n, tag, at, fresh):
     if not err and b.returncode != 0:
         err = f"writer B exit {b.returncode}: {(b.stdout + b.stderr).strip().splitlines()[-1:]}"
     rmset(d, ignore_errors=True)
-    return dict(crashed=a.returncode == -9, stuck=stuck, after=after, stats=stats, err=err)
+    return dict(crashed=crashed_rc(a.returncode), stuck=stuck, after=after, stats=stats, err=err)
 
 
 SEM_ROUNDS = 32  # every nsem scenario twice, plus two checkpoints
@@ -1052,7 +1097,7 @@ def ioerr_run(work, n, mode, case, at, crash_at):
     # Exit 1 is the driver's own startup query failing on an injected read
     # error (it reads max(k) before the workload): an error exit, not a crash.
     driver_read = w.returncode == 1 and re.search(r"^FAIL (step|prepare) ", w.stdout + w.stderr, re.M)
-    if w.returncode not in (0, 2, 3, 4, -9) and not driver_read:
+    if w.returncode not in (0, 2, 3, 4, KILLED) and not driver_read:
         res["err"] = f"writer exit {w.returncode}: {(w.stdout + w.stderr).strip().splitlines()[-1:]}"
         rmset(d, ignore_errors=True)
         return res
@@ -1220,6 +1265,17 @@ def perm_targets(d):
     return out + [("dir", ".")]
 
 
+def set_read_only(path, kind, mode):
+    """chmod. On Windows a file's mode is its read-only attribute, which a
+    directory ignores: there an ACL entry denies everyone to create or
+    delete entries, and `mode` with the owner's write bit removes it."""
+    if not WINDOWS or kind != "dir":
+        os.chmod(path, mode)
+        return
+    how = ["/remove:d", "*S-1-1-0"] if mode & 0o200 else ["/deny", "*S-1-1-0:(WD,AD,DC)"]
+    subprocess.run(["icacls", os.path.abspath(path), *how], check=True, capture_output=True)
+
+
 def permissions(work, n, torn, kind, name):
     """Make one file read-only (0444; the directory 0555), then run a
     writer and a reader: each must fail with an error or work correctly,
@@ -1235,16 +1291,16 @@ def permissions(work, n, torn, kind, name):
         rmset(d, ignore_errors=True)
         return None
     mode0 = os.stat(path).st_mode & 0o777
-    os.chmod(path, 0o555 if kind == "dir" else 0o444)
+    set_read_only(path, kind, 0o555 if kind == "dir" else 0o444)
     try:
         w = run(["nwriter", d, "--files", n, "--rounds", 10, "--tolerate", 1])
         r = run(["nreader", d, "--files", n, "--threads", 2, "--duration-ms", 300])
     finally:
-        os.chmod(path, mode0)
+        set_read_only(path, kind, mode0)
     res = dict(writer_rc=w.returncode, acked=len(nacks(w.stdout)), failed=len(nacks(w.stdout, "fail")), reader_rc=r.returncode, stats=reader_stats(r.stdout))
     res["writer_msg"] = (w.stdout + w.stderr).strip().splitlines()[-1:] if w.returncode else []
     err = None
-    if w.returncode < 0 or r.returncode < 0:
+    if died_rc(w.returncode) or died_rc(r.returncode):
         err = f"killed by signal: writer {w.returncode} reader {r.returncode}"
     elif res["stats"]["mixed"]:
         err = f"mixed={res['stats']['mixed']}"
@@ -1280,13 +1336,13 @@ def reader_kill(work, n, seed):
         time.sleep(max(0, t0 + at - time.time()))
         p = start_readers(d, n, "cwal", 1, 2, 2400)[0]
         time.sleep(rng.uniform(0.01, 0.2))
-        p.kill()
+        kill_process(p)
         victims.append(p)
     stats = reader_total([r.communicate()[0] for r in survivors])
     t1 = time.time()
     for v in victims:
         v.communicate()
-    crashed = sum(v.returncode == -9 for v in victims)
+    crashed = sum(crashed_rc(v.returncode) for v in victims)
     wout = w.finish()
     stall = w.longest_stall(t0, t1)
     during = sum(1 for t, l in w.lines if l.startswith("ack ") and t0 <= t <= t1)
@@ -1514,11 +1570,20 @@ def enforce_live(work):
                 time.sleep(0.002)
         t = threading.Thread(target=loop)
         t.start()
-        w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200])
-        stop.set()
-        t.join()
+        t0 = time.time()
+        try:
+            # A truncating checkpoint blocks the writer, and syncs, each time.
+            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200], timeout=180 if WINDOWS and case == "truncate ckpt" else 60)
+        except subprocess.TimeoutExpired:
+            print(f"live plain {case}: plain={dict(outs)}", flush=True)
+            raise
+        finally:
+            # A thread left running would keep this process alive.
+            stop.set()
+            t.join()
+        took = time.time() - t0
         outcome, detail = enforce_reopen(d, acked + nacks(w.stdout)) if w.returncode == 0 else ("refused", w.stdout[-80:])
-        out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.returncode} plain={dict(outs)}", outcome, detail))
+        out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.returncode} {took:.1f} s plain={dict(outs)}", outcome, detail))
         rmset(d, ignore_errors=True)
     return out
 
@@ -1587,10 +1652,13 @@ def _env(extra=None):
 
 
 def _first_line(p, timeout=20):
-    """The first stdout line of process p, or '' after timeout or exit."""
-    import select
-    ready, _, _ = select.select([p.stdout], [], [], timeout)
-    return p.stdout.readline().strip() if ready else ""
+    """The first stdout line of process p, or '' after timeout or exit.
+    Read on a thread: Windows cannot select on a pipe."""
+    line = []
+    t = threading.Thread(target=lambda: line.append(p.stdout.readline()), daemon=True)
+    t.start()
+    t.join(timeout)
+    return line[0].strip() if line else ""
 
 
 def holder(d, n, extra=()):
@@ -1609,7 +1677,7 @@ def release(p):
 
 
 def kill(p):
-    p.kill()
+    kill_process(p)
     p.communicate(timeout=30)
 
 
@@ -1656,7 +1724,7 @@ def torn_under_holder(work, name, probe):
     if w0.returncode != 0 or w0.stdout.split() != ["ok"] * 5:
         return d, h, f"setup commit: {' '.join(w0.stdout.split())}"
     w1 = run(["nexec", d, "--files", 3], input=cross3(2), env={"CWAL_CRASH_TAG": probe, "CWAL_CRASH_AT": 1})
-    if w1.returncode != -9:
+    if not crashed_rc(w1.returncode):
         return d, h, f"writer not killed at {probe}: exit {w1.returncode}"
     return d, h, None
 
@@ -1737,7 +1805,7 @@ def dp_late_alone_solo(work, n):
         kill(h)
         return False, f"setup commit: {' '.join(w0.stdout.split())}"
     w1 = run(["nexec", d, "--files", n], input="insert into main.t values (2, 0, 1, 1, randomblob(300))\n", env={"CWAL_CRASH_TAG": "sync", "CWAL_CRASH_AT": 1})
-    if w1.returncode != -9:
+    if not crashed_rc(w1.returncode):
         kill(h)
         return False, f"writer not killed at its first sync: exit {w1.returncode}"
     o, pf, reached = paused(["nreader", d, "--files", n, "--threads", 1, "--duration-ms", 1500], d, extra_env={"CWAL_DEBUG": 1})
@@ -1754,10 +1822,22 @@ def dp_late_alone_solo(work, n):
     return ok, f"paused={reached} reader_exit={o.returncode} reads={reads} mixed={mixed} broken={broken} death_check_rebuild={rebuilt} check={cerr or 'ok'} recovery={rec}"
 
 
+def lose_snap_page(d):
+    """The seqlock page of the open set d is lost: the next opener finds an
+    empty one. Windows refuses to delete a file that a process has mapped, so
+    there only its bytes can go."""
+    path = os.path.join(d, "main.db-cwal-snap")
+    if not WINDOWS:
+        os.remove(path)
+        return
+    with open(path, "r+b") as f:
+        f.write(bytes(os.path.getsize(path)))
+
+
 def dp_r3(work, same_process):
     """R3. A dead writer's cross-file commit is published on main (window
     open) and an ordinary connection checkpoints it into main.db. The
-    seqlock page is then lost (deleted), so an opener is not refused by the
+    seqlock page is then lost (`lose_snap_page`), so an opener is not refused by the
     open window. The opener reads the wal-index heads, then the last other
     handle dies before SQLite maps them, so SQLite rebuilds main's wal-index
     and forgets the checkpoint. Recovery must still see it (from the heads
@@ -1782,7 +1862,7 @@ def dp_r3(work, same_process):
             "os._exit(0)\n")
     ck = subprocess.run([sys.executable, "-c", code, os.path.join(d, "main.db")], capture_output=True, text=True).stdout.split()
     st = snap_state(d)
-    os.remove(os.path.join(d, "main.db-cwal-snap"))
+    lose_snap_page(d)
     before = wal_sizes(d)
     args = ["nexec", d, "--files", 3, "--role", "reader", "--ready", 1] + (["--hold", other, "--hold-files", 2] if same_process else [])
     o, pf, reached = paused(args, d, extra_env={"CWAL_DEBUG": 1})
@@ -1830,7 +1910,7 @@ def dp_r6(work, mode):
     if w0.returncode != 0 or w0.stdout.split() != ["ok"] * 5:
         return False, f"setup commit: {' '.join(w0.stdout.split())}"
     w1 = run(["nexec", d, "--files", 3], input=cross3(2), env={"CWAL_CRASH_TAG": "commit-sync-next", "CWAL_CRASH_AT": 1})
-    if w1.returncode != -9:
+    if not crashed_rc(w1.returncode):
         return False, f"writer not killed at commit-sync-next: exit {w1.returncode}"
     before = wal_sizes(d)
     point = "recover-truncate" if mode == "truncate" else "recover-begin"
@@ -1980,10 +2060,10 @@ def ownership_one(work, da):
     return rows
 
 
-def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000):
+def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000, hold_us=500):
     """procs processes of `threads` threads open and close set 1 or set 2
     at random. Returns (overlapping intervals, opened, refused, errors)."""
-    ps = [subprocess.Popen([BIN, "nown", d1, "--files", str(n1), "--dir-b", d2, "--files-b", str(n2), "--threads", str(threads), "--duration-ms", str(ms), "--hold-us", "500", "--gap-us", "2000"],
+    ps = [subprocess.Popen([BIN, "nown", d1, "--files", str(n1), "--dir-b", d2, "--files-b", str(n2), "--threads", str(threads), "--duration-ms", str(ms), "--hold-us", str(hold_us), "--gap-us", "2000"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env()) for _ in range(procs)]
     intervals, totals, samples = [], Counter(), []
     for p in ps:
@@ -2018,7 +2098,9 @@ def ownership_tests(work):
     rows = ownership_static(work, da, db, dc)
     for label, (d1, n1, d2, n2), joins in (("race: A vs B (shared member via symlink)", (da, 3, db, 2), False),
                                            ("race: A vs A's main with 2 members (one set)", (da, 3, da, 2), True)):
-        overlaps, t, samples = ownership_race(work, d1, n1, d2, n2)
+        # Opens of one set take turns and last over 1 ms: handles that must
+        # overlap are held longer than that.
+        overlaps, t, samples = ownership_race(work, d1, n1, d2, n2, hold_us=20000 if joins else 500)
         if joins:
             ok = overlaps > 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] == 0
         else:
@@ -2029,7 +2111,7 @@ def ownership_tests(work):
         rows.append((f"{os.path.basename(d)} intact after the races", cerr is None, cerr or "check ok"))
     _unlink_links(db)
     _unlink_links(dc)
-    return rows + ownership_one(work, da) + ownership_hardlinks(work) + ownership_bind(work)
+    return rows + ownership_one(work, da) + ownership_hardlinks(work) + ownership_windows_names(work) + ownership_bind(work)
 
 
 def _hardlink_member(d, name, target):
@@ -2072,6 +2154,55 @@ def ownership_hardlinks(work):
     case("A after the link is removed", r == "ready ok", r)
     cerr, _ = ncheck(da, 3, "cwal", [])
     case("A intact afterwards", cerr is None, cerr or "check ok")
+    return rows
+
+
+def ownership_windows_names(work):
+    """T7 on Windows: a junction to A's directory, another letter case and a
+    \\\\?\\ path. Each is another name of the same files, and the engine
+    resolves it (notes/cwal-windows.md, section 2): so A opened by it joins
+    A's set, B naming A's member by it is refused, and one file under two
+    names is refused in one set."""
+    if not WINDOWS:
+        return [("Windows names: all cases", None, "SKIPPED: junctions, letter case and \\\\?\\ paths are Windows only")]
+    import _winapi
+    rows = []
+    da = dp_set(work, "names-A", 3)
+    junction = os.path.join(work, "dp-names-junction")
+    if os.path.lexists(junction):
+        os.rmdir(junction)
+    _winapi.CreateJunction(os.path.abspath(da), junction)
+    for label, name in (("junction", junction), ("letter case", da.swapcase()), ("\\\\?\\ path", "\\\\?\\" + os.path.abspath(da))):
+        def case(what, ok, detail):
+            rows.append((f"{label}: {what}", ok, detail))
+
+        dt = dp_set(work, "names-twice", 3)
+        _link_member(dt, "s1.db", os.path.join(da, "s2.db"))
+        _link_member(dt, "s2.db", os.path.join(name, "s2.db"))
+        r = own_open(dt, 3)
+        case("one file twice in one set", r == "open-error ProtocolViolation", r)
+        db = dp_set(work, "names-b", 2)
+        _link_member(db, "s1.db", os.path.join(name, "s2.db"))
+        h, line = holder(da, 3)
+        before = wal_sizes(da)
+        r = own_open(name, 3)
+        case("A by this name joins A's set, other process", line == "ready" and r == "ready ok", r)
+        for role in ("reader", "writer"):
+            r = own_open(db, 2, role)
+            case(f"B ({role}) with A's member by this name while A held", r == "open-error MemberOwned", r)
+        case("A's WAL files unchanged by the refusals", wal_sizes(da) == before, str(wal_sizes(da)))
+        release(h)
+        r = own_open(name, 3, extra=["--hold", da, "--hold-files", 3])
+        case("A by this name joins A's set, same process", r == "ready ok", r)
+        r = own_open(db, 2, extra=["--hold", da, "--hold-files", 3])
+        case("B with A's member by this name while A held, same process", r == "open-error MemberOwned", r)
+        r = own_open(name, 3, "writer")
+        case("A by this name alone", r == "ready ok", r)
+        cerr, _ = ncheck(da, 3, "cwal", [])
+        case("A intact afterwards", cerr is None, cerr or "check ok")
+        _unlink_links(dt)
+        _unlink_links(db)
+    os.rmdir(junction)
     return rows
 
 
@@ -2145,9 +2276,9 @@ def ownership_bind_child(work):
 # `zig build cwal-membership-driver`, test hooks on): the membership calls
 # live in Zova, not in the prototype's `cwal` command.
 
-MBIN = os.environ.get("MEMBERSHIP_BIN") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova-cwal-membership")
+MBIN = os.environ.get("MEMBERSHIP_BIN") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova-cwal-membership" + EXE)
 # Zova's CLI (`zig build`), for `check --deep` after each reopen.
-ZOVA_CLI = os.environ.get("ZOVA_CLI") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova")
+ZOVA_CLI = os.environ.get("ZOVA_CLI") or os.path.join(HERE, "..", "..", "zig-out", "bin", "zova" + EXE)
 # The pause points of each call (src/zova.zig; `*-window` fires in the
 # commit hook). A split runs the bind's steps.
 MPOINTS = {
@@ -2199,8 +2330,7 @@ def mcheck(d, outs):
     """Reopen and check I1-I4 with every acknowledged writer commit, then
     run `zova check --deep` on the reopened set."""
     ack_file = d + ".acks"
-    with open(ack_file, "w") as f:
-        f.write("".join(k + "\n" for k in macked(outs)))
+    write_text(ack_file, "".join(k + "\n" for k in macked(outs)))
     r = mrun(["check", d, ack_file], timeout=300)
     lines = r.stdout.strip().splitlines()
     if not (r.returncode == 0 and lines and lines[-1].startswith("ok")):
@@ -2229,7 +2359,7 @@ def mwait_acks(outs, n, timeout=30):
 def mkill_all(procs):
     for p in procs:
         if p.poll() is None:
-            p.kill()
+            kill_process(p)
     for p in procs:
         p.wait(timeout=30)
 
@@ -2581,7 +2711,7 @@ class Soak:
             return None
         p, o = entry
         if p.poll() is None:
-            p.kill()
+            kill_process(p)
         p.wait(timeout=60)
         self.scan(role, o, killed=True)
         return o
@@ -2846,9 +2976,8 @@ class Soak:
         """`check` with every acknowledged write and prepare so far; it
         commits the prepares."""
         ack_file = os.path.join(self.root, "acks")
-        with open(ack_file, "w") as f:
-            f.write("".join(k + "\n" for k in macked(self.writer_outs)))
-            f.write("".join(f"{k}\nprepared:{k}\n" for k in self.prepared))
+        write_text(ack_file, "".join(k + "\n" for k in macked(self.writer_outs))
+                   + "".join(f"{k}\nprepared:{k}\n" for k in self.prepared))
         before = len(self.violations)
         rc, out = self.driver(["check", d, ack_file], timeout=3600)
         last = out.splitlines()[-1] if out else ""
@@ -3067,7 +3196,7 @@ def kind_of(role):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--work", default=os.environ.get("CWAL_WORK", "/tmp/cwal-torture"))
+    ap.add_argument("--work", default=os.environ.get("CWAL_WORK") or os.path.join(tempfile.gettempdir(), "cwal-torture"))
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--powerloss-seeds", type=int, default=3)
@@ -3410,7 +3539,7 @@ def main():
 
     if want("permissions"):
         print("== permission errors: one file read-only (directory 0555) on a clean and a torn set", flush=True)
-        if os.geteuid() == 0:
+        if not WINDOWS and os.geteuid() == 0:
             print("skipped: root ignores file permissions")
         for n in [x for x in a.files if x in (3,)]:
             for torn in (False, True):

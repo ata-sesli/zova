@@ -591,7 +591,7 @@ jobs:
           name: gate-s-s2-m2
           path: gate-s-logs/
 
-  # T6 (#300, R6): prototypes/cwal/t6-run.sh on an integrated build of the
+  # T6 (#300, R6): prototypes/cwal/t6_run.py on an integrated build of the
   # CWAL prototype with test hooks: the delaypoints reproducers, unmutated
   # and under each listed mutation, the R6 torture sections, and the
   # protocol model (Linux ReleaseSafe only), plus test-cwal for the R6 crash
@@ -631,7 +631,7 @@ jobs:
           SKIP: ${{ matrix.skip }}
         run: |
           # getconf: macOS has no nproc.
-          JOBS="$(getconf _NPROCESSORS_ONLN)" prototypes/cwal/t6-run.sh "$LOGS" "$RUNNER_TEMP/t6-work" 2>&1 | tee "$LOGS/t6-run.log"
+          JOBS="$(getconf _NPROCESSORS_ONLN)" prototypes/cwal/t6_run.py "$LOGS" "$RUNNER_TEMP/t6-work" 2>&1 | tee "$LOGS/t6-run.log"
       - name: Manifest and the #517 check
         if: always()
         env:

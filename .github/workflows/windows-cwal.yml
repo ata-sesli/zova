@@ -129,3 +129,10 @@ jobs:
           "$memb" unbind "$d" 1
           "$memb" reader "$d" 500
           "$memb" check "$d" "$RUNNER_TEMP/acks.txt"
+      # Short sections of torture.py: its kills, aliases and file system
+      # cases on NTFS. The full set of sections belongs to the qualification
+      # runs.
+      - name: Torture sections
+        run: |
+          python -u prototypes/cwal/torture.py --work "$RUNNER_TEMP/torture" --jobs 4 --files 2 3 \
+            --only delaypoints ownership enforce readerkill ioerrreaders
