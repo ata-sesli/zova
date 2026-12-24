@@ -1,10 +1,14 @@
 name: Windows CWAL
 
-# The suites that use CWAL, on both Windows Server versions and on drafts too
-# (#304), with the process-kill suites (#305). The Windows job of ci.yml runs
-# all but the process-kill suites as well.
+# The suites that use CWAL on Windows Server 2022 (#304), and the process-kill
+# suites on 2022 and 2025 (#305). On ready pull requests the Windows jobs of
+# ci.yml run all but the process-kill suites on windows-latest, which is
+# Server 2025, so this workflow runs those on 2022 only; a manual run has both.
+# Drafts skip it.
 on:
   pull_request:
+    # ready_for_review runs it once a draft is ready.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - src/**
       - tests/**
@@ -23,39 +27,59 @@ concurrency:
 jobs:
   test:
     name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.suite.minutes || 30 }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-2022"]' || '["windows-2022", "windows-2025"]') }}
+        # The long suites have a job each: side by side on one Windows runner
+        # they took up to five times as long.
         suite:
           - { name: engine 1, steps: test-cwal-1 }
-          - { name: engine 2, steps: test-cwal-2 }
-          - { name: engine 3, steps: test-cwal-3 }
-          - { name: core, steps: test-core test-c-api test-migration test-online-index }
+          - { name: engine 2 and 3, steps: test-cwal-2 test-cwal-3 }
+          - { name: core and tools, steps: test-core test-c-api test-migration test-online-index c-abi-test check-storage-compat e2e test-cli }
           - { name: replication, steps: test-replication }
-          - { name: tools, steps: c-abi-test check-storage-compat e2e test-cli }
-          # One test of these sweeps every crash point in turn.
-          - { name: membership crash, steps: test-cwal-membership, minutes: 60, test_timeout: 30m }
-          - { name: online index crash, steps: test-online-index-crash, minutes: 60, test_timeout: 30m }
-          - { name: replication crash 1, steps: test-replication-crash-1, minutes: 60, test_timeout: 30m }
-          - { name: replication crash 2, steps: test-replication-crash-2, minutes: 60, test_timeout: 30m }
-          - { name: replication crash 3, steps: test-replication-crash-3, minutes: 60, test_timeout: 30m }
-          - { name: replication crash 4, steps: test-replication-crash-4, minutes: 60, test_timeout: 30m }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
-      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout ${{ matrix.suite.test_timeout || '5m' }}
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout 5m
+
+  crash:
+    name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        # One test of these sweeps every crash point in turn. The online index
+        # suite is short.
+        suite:
+          - { name: membership crash, steps: test-cwal-membership }
+          - { name: replication crash 1, steps: test-replication-crash-1 }
+          - { name: replication crash 2 and online index crash, steps: test-replication-crash-2 test-online-index-crash }
+          - { name: replication crash 3, steps: test-replication-crash-3 }
+          - { name: replication crash 4, steps: test-replication-crash-4 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      # A test that hangs is named instead of the job being cancelled.
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout 30m
 
   # The programs of the crash and power-loss harness (prototypes/cwal, #305):
   # that each kind of command works on Windows. The qualification runs
   # themselves are too long for a pull request.
   harness:
     name: Windows CWAL harness (${{ matrix.os }})
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
