@@ -1335,6 +1335,59 @@ test "a dead applier's published commit is not finished: readers see the applied
     try testing.expectEqual(@as(i64, 2), try boundStores(&holder));
 }
 
+/// A dead applier's commit is rolled back by the next applier, which dies at
+/// `point`. Readers that open then must see a cut, also if every handle was
+/// closed first (`closed`).
+fn dieInStandbyRollback(point: []const u8, closed: bool, mutation: []const u8) !void {
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    // As in the test before: the holder keeps every child from being alone.
+    var holder = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    var holding = true;
+    defer if (holding) holder.deinit();
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+    }
+    try killStandbyAt(fixture.main, "phase2");
+    var child = try spawnStandby(fixture.main, &.{ .{ "CWAL_KILL", point }, .{ "CWAL_MUTATE", mutation } });
+    try testing.expectEqual(Outcome.killed, try cwal_child.outcome(&child));
+
+    try testing.expectEqual(@as(i64, 1), try boundStores(&holder));
+    if (closed) {
+        holder.deinit();
+        holding = false;
+    }
+    // This open rolls back again and applies the envelope.
+    var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer reader.deinit();
+    try testing.expectEqual(@as(i64, 2), try boundStores(&reader));
+    if (!closed) try testing.expectEqual(@as(i64, 2), try boundStores(&holder));
+}
+
+test "#305: an applier that dies at any step of a dead commit's rollback leaves a standby that opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "fence-publish-m0", "fence-header-m0", "fence-published-m0", "fence-truncated-m0" }) |point| {
+        for ([_]bool{ false, true }) |closed| dieInStandbyRollback(point, closed, "") catch |err| {
+            std.debug.print("#305 standby, {s}, closed {}: {s}\n", .{ point, closed, @errorName(err) });
+            return err;
+        };
+    }
+}
+
+test "#305 mutation rollback-cut-first: a standby does not open after its applier died" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (dieInStandbyRollback("fence-truncated-m0", false, "rollback-cut-first")) |_| return error.TestUnexpectedResult else |err| {
+        std.debug.print("rollback-cut-first, standby: {s}\n", .{@errorName(err)});
+    }
+}
+
 /// `boundStores` on a new read-only handle of `main`, from a thread.
 fn openAndCount(main: [:0]const u8, out: *anyerror!i64) void {
     var reader = Database.openWithOptions(main, .{ .read_only = true }) catch |err| {

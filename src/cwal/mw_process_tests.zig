@@ -1905,8 +1905,8 @@ fn healLeft(comptime dies: bool) fn (*Scenario) anyerror!void {
     }.run;
 }
 
-/// H4: reads while another handle recovers the fence, paused after it
-/// truncated m1's WAL and again with m0 and m1 put back, and one read
+/// H4: reads while another handle recovers the fence, paused before it puts
+/// m1's header back and again with m0 and m1 put back, and one read
 /// transaction (q's) open from before the recovery until after the next
 /// commit: each sees the old cut on every member until that commit, and
 /// then the new one on every member. A read that starts at the first pause
@@ -1916,7 +1916,7 @@ fn healAcrossRecovery(s: *Scenario) !void {
     const d = try s.proc("d", .{ .wait_ms = 10_000 });
     const r = try s.proc("r", .{ .role = .reader, .wait_ms = 10_000 });
     const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
-    const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "fence-truncated-m1,fence-member-m1" }} });
+    const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "fence-publish-m1,fence-member-m1" }} });
     const before = try tearHeader(s, d, true, 7);
     expectView(s, r, "before the recovery", &before);
     const held = q.begin(30, 0, 0, null);
@@ -1924,9 +1924,9 @@ fn healAcrossRecovery(s: *Scenario) !void {
     s.note("q begin: {?s}, get m0: {s}", .{ held, m0_before.slice() });
     if (!isOk(held) or !isOk(m0_before.slice())) s.violation("HEAL q could not begin", .{});
     w.beginAsync(2, 0, 7, 'd');
-    inline for (.{ "fence-truncated-m1", "fence-member-m1" }) |point| {
+    inline for (.{ "fence-publish-m1", "fence-member-m1" }) |point| {
         if (!w.reached(point)) s.violation("HARNESS w did not reach " ++ point, .{});
-        if (comptime std.mem.eql(u8, point, "fence-truncated-m1")) {
+        if (comptime std.mem.eql(u8, point, "fence-publish-m1")) {
             r.readAsync();
             d.readAsync();
             if (!r.beginWaits() or !d.beginWaits()) s.violation("HEAL a read did not wait at " ++ point, .{});
@@ -2029,6 +2029,37 @@ fn readDuringWait(s: *Scenario) !void {
         d.abort();
         if (!eq(res, "err Busy")) s.violation("HEAL d recovered under a reader: {?s}", .{res});
         if (c.sqlite3_exec(db, "rollback", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
+    try expectRecovery(s, d, .recovers, &before, null);
+}
+
+/// F6 (#305): recovery has looked for readers past the saved end and found
+/// none, and has not put m1's header back yet: a connection outside the
+/// protocol starts to read the dead commit. Recovery must not cut the WAL
+/// under it.
+fn lateReader(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const w = try s.proc("w", .{ .wait_ms = 1500, .env = &.{.{ "CWAL_PAUSE", "fence-publish-m1" }} });
+    const before = try deadCommit(s, d, .intact);
+    const size = walSize(s, 1);
+    var buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/m1.db", .{s.dir}, 0);
+    var db: ?*c.sqlite3 = null;
+    {
+        defer _ = c.sqlite3_close(db);
+        w.beginAsync(9, 2, 1, 'd');
+        if (!w.reached("fence-publish-m1")) s.violation("HARNESS w did not reach the header", .{});
+        if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
+            c.sqlite3_exec(db, "begin; select count(*) from sqlite_schema", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+        w.go("fence-publish-m1");
+        const res = w.beginDone(15_000);
+        s.note("w begin: {?s}, m1's WAL: {d} -> {d} bytes", .{ res, size, walSize(s, 1) });
+        w.abort();
+        if (!eq(res, "err Busy")) s.violation("LATE w recovered under a reader: {?s}", .{res});
+        if (walSize(s, 1) != size) s.violation("LATE m1's WAL was cut under a reader", .{});
+        const rc = c.sqlite3_exec(db, "select count(*) from kv; rollback", null, null, null);
+        s.note("the reader's next read: {d}", .{rc});
+        if (rc != c.SQLITE_OK) s.violation("LATE the reader's next read: {d}", .{rc});
     }
     try expectRecovery(s, d, .recovers, &before, null);
 }
@@ -4002,6 +4033,7 @@ test "mw F2 fence recovery of a complete commit, 64 writer handles" {
 test "mw F3 the recovering handle dies, torn commit" {
     try directed("F3 recoverer dies at fence-begin (torn)", 3, fenceCase("write-m1", "fence-begin"), both, &.{});
     try directed("F3 recoverer dies at fence-reserved (torn)", 3, fenceCase("write-m1", "fence-reserved"), both, &.{});
+    try directed("F3 recoverer dies at fence-published-m0 (torn)", 3, fenceCase("write-m1", "fence-published-m0"), both, &.{});
     try directed("F3 recoverer dies at fence-truncated-m0 (torn)", 3, fenceCase("write-m1", "fence-truncated-m0"), both, &.{});
     try directed("F3 recoverer dies at fence-member-m0 (torn)", 3, fenceCase("write-m1", "fence-member-m0"), both, &.{});
     try directed("F3 recoverer dies at fence-truncated-m1 (torn)", 3, fenceCase("write-m1", "fence-truncated-m1"), both, &.{});
@@ -4063,6 +4095,10 @@ test "mw H4 reads across fence recovery after a healed rebuild (#416)" {
 
 test "mw H7 reads while fence recovery waits for an outside reader (#416)" {
     try directed("H7 waiting recovery", 3, readDuringWait, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-ckpt-held" }});
+}
+
+test "mw F6 a reader that starts while recovery puts a header back (#305)" {
+    try directed("F6 late reader", 3, lateReader, &.{.declared}, &.{.{ .mode = .declared, .mutate = "rollback-one-look" }});
 }
 
 test "mw N3c a live writer's header between its copies is not torn (#565)" {
@@ -4259,27 +4295,29 @@ test "mw E1 recovery dies after it emptied a restarted WAL, and again (#416)" {
         const published = comptime std.mem.eql(u8, dead[0], "published");
         const name = "E1 " ++ dead[0] ++ ", deaths at ";
         try directed(name ++ "fence-truncated-m1", 3, recoveredAgain(dead[1], &.{"fence-truncated-m1"}, true), both, forgets);
-        // A third death at each step of the second recovery.
-        inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-header-m1", "fence-member-m1" }) |third| {
-            // The unpublished part's header is already the one wanted.
-            if (comptime !published and std.mem.eql(u8, third, "fence-header-m1")) continue;
+        // A third death at each step of the second recovery. The header is
+        // already the one wanted, so that recovery does not write it.
+        inline for (.{ "fence-reserved", "fence-publish-m1", "fence-truncated-m1", "fence-member-m1" }) |third|
             try directed(name ++ "fence-truncated-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-truncated-m1", third }, true), &.{.declared}, &.{});
-        }
         if (!published) continue;
+        // The header is back and the WAL still whole.
+        try directed(name ++ "fence-published-m1", 3, recoveredAgain(dead[1], &.{"fence-published-m1"}, true), both, &.{});
+        inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-member-m1" }) |third|
+            try directed(name ++ "fence-published-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-published-m1", third }, true), &.{.declared}, &.{});
         // The second recovery finds the two header copies different, or the
-        // wal-index SQLite rebuilt from the emptied WAL.
+        // wal-index SQLite rebuilt from the whole WAL, with t1's frames.
         const edited: []const Run = if (sqliteAsserts()) &.{.{ .mode = .declared, .mutate = "empty-cut-edited" }} else &.{};
         try directed(name ++ "fence-header-m1, reads", 3, recoveredAgain(dead[1], &.{"fence-header-m1"}, true), both, edited);
         inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-header-m1", "fence-member-m1" }) |third|
             try directed(name ++ "fence-header-m1, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-header-m1", third }, false), &.{.declared}, &.{});
-        inline for (.{ "fence-reserved", "fence-truncated-m1", "fence-member-m1" }) |third|
+        inline for (.{ "fence-reserved", "fence-header-m1", "fence-published-m1", "fence-truncated-m1", "fence-member-m1" }) |third|
             try directed(name ++ "fence-header-m1, reads, " ++ third, 3, recoveredAgain(dead[1], &.{ "fence-header-m1", third }, true), &.{.declared}, &.{});
         try directed(name ++ "fence-member-m1, fence-member-m1", 3, recoveredAgain(dead[1], &.{ "fence-member-m1", "fence-member-m1" }, true), &.{.declared}, &.{});
     }
 }
 
 test "mw E1 recovery of a restarted WAL dies as it lowers nBackfillAttempted (#416)" {
-    inline for (.{ .{ "attempted-m1", "attempted-m1" }, .{ "attempted-m1", "fence-truncated-m1" }, .{ "fence-truncated-m1", "attempted-m1" } }) |deaths|
+    inline for (.{ .{ "attempted-m1", "attempted-m1" }, .{ "attempted-m1", "fence-truncated-m1" }, .{ "fence-publish-m1", "attempted-m1" } }) |deaths|
         try directed("E1 rebuilt, deaths at " ++ deaths[0] ++ ", " ++ deaths[1], 3, recoveredAgain("hdr-m1", &.{ deaths[0], deaths[1] }, false), &.{.declared}, &.{});
 }
 
