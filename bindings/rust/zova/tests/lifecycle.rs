@@ -439,6 +439,69 @@ fn scoped_savepoint_helper_undoes_a_failed_release_and_a_panic() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A conflict in a savepoint that started its transaction leaves the handle
+/// usable; one in the caller's transaction waits for the caller's rollback.
+#[test]
+fn scoped_savepoint_helpers_end_the_transaction_they_started_after_a_conflict() {
+    let path = temp_path("scoped-savepoint-conflict");
+    let mut db = Database::create(&path).unwrap();
+    if db.commit_protocol().unwrap() != zova::CommitProtocol::Cwal {
+        assert_ne!(std::env::var("ZOVA_REQUIRE_CWAL").as_deref(), Ok("1"));
+        return;
+    }
+    db.exec("create table t(v integer)").unwrap();
+    let shared = zova::SharedDatabase::open(&path).unwrap();
+    let mut other = Database::open(&path).unwrap();
+    let mut writes = 0;
+    let mut commit = || {
+        writes += 1;
+        other.exec("insert into t values (1)").unwrap();
+    };
+
+    let err = db
+        .with_savepoint("sp", |db| {
+            db.exec("select count(*) from t")?;
+            commit();
+            db.exec("insert into t values (100)")
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(Status::Conflict));
+    db.exec("insert into t values (2)").unwrap();
+
+    db.begin().unwrap();
+    let err = db
+        .with_savepoint("sp", |db| {
+            db.exec("select count(*) from t")?;
+            commit();
+            db.exec("insert into t values (100)")
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(Status::Conflict));
+    let err = db.exec("insert into t values (100)").unwrap_err();
+    assert_eq!(err.status(), Some(Status::Conflict));
+    db.rollback().unwrap();
+
+    let err = shared
+        .with_savepoint("sp", |db| {
+            db.exec("select count(*) from t")?;
+            commit();
+            db.exec("insert into t values (100)")
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(Status::Conflict));
+    shared.exec("insert into t values (2)").unwrap();
+
+    let mut rows = db
+        .prepare("select count(*), sum(v), max(v) from t")
+        .unwrap();
+    assert_eq!(rows.step().unwrap(), Step::Row);
+    assert_eq!(rows.column_i64(0).unwrap(), writes + 2);
+    assert_eq!(rows.column_i64(1).unwrap(), writes + 4);
+    assert_eq!(rows.column_i64(2).unwrap(), 2);
+    drop(rows);
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn scoped_savepoint_helper_releases_rolls_back_and_returns_values() {
     let path = temp_path("scoped-savepoints");

@@ -186,7 +186,7 @@ test("a savepoint callback whose release fails is rolled back and released", asy
   TestWorker.failing = ["release_savepoint"];
   await expect(db.savepoint("s", () => 1)).rejects.toMatchObject({ code: "ZOVA_CONSTRAINT" });
   expect(TestWorker.last.messages.slice(start).map(x => x.operation))
-    .toEqual(["savepoint", "release_savepoint", "rollback_to_savepoint", "release_savepoint"]);
+    .toEqual(["savepoint", "release_savepoint", "undo_savepoint"]);
   await db.close();
 });
 test("object ID hex helpers and object arguments validate locally", async () => {

@@ -562,6 +562,8 @@ begins and keeps it until the transaction ends:
   Zova call, savepoint and commit on that handle fails with `Conflict`
   meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
+  A savepoint helper with a callback (`withSavepoint` and its like in the
+  bindings) rolls back a transaction it started itself.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict

@@ -31,6 +31,7 @@ const lockDatabaseHandle = @import("handles.zig").lockDatabaseHandle;
 const lockParentHandle = @import("handles.zig").lockParentHandle;
 const lockFailure = @import("handles.zig").lockFailure;
 const databaseHandleRaw = @import("handles.zig").databaseHandleRaw;
+const inCallerTransaction = @import("../database/bound_stores.zig").inCallerTransaction;
 const deinitSqlFunctionRegistrations = @import("sql_functions.zig").deinitSqlFunctionRegistrations;
 const failDb = @import("errors.zig").failDb;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
@@ -95,6 +96,7 @@ const zova_database_restore_to_memory_request = @import("types.zig").zova_databa
 const zova_database_savepoint_request = @import("types.zig").zova_database_savepoint_request;
 const zova_database_simple_request = @import("types.zig").zova_database_simple_request;
 const zova_database_has_changed_request = @import("types.zig").zova_database_has_changed_request;
+const zova_database_in_transaction_request = @import("types.zig").zova_database_in_transaction_request;
 const zova_database_total_changes_request = @import("types.zig").zova_database_total_changes_request;
 const zova_format_compatibility = @import("types.zig").zova_format_compatibility;
 const zova_status = @import("types.zig").zova_status;
@@ -715,6 +717,16 @@ pub fn zova_database_has_changed(request: ?*const zova_database_has_changed_requ
     defer handle.mutex.unlock();
     const out = req.out_changed orelse return failDb(handle, error.InvalidArgument);
     out.* = @intFromBool(handle.db.hasChanged() catch |err| return failDb(handle, err));
+    return okDb(handle);
+}
+
+pub fn zova_database_in_transaction(request: ?*const zova_database_in_transaction_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
+    defer handle.mutex.unlock();
+    const out = req.out_open orelse return failDb(handle, error.InvalidArgument);
+    const db = &handle.db.sqlite_db;
+    out.* = @intFromBool(inCallerTransaction(db) or db.conflicted());
     return okDb(handle);
 }
 

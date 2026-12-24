@@ -2508,6 +2508,20 @@ typedef struct zova_database_has_changed_request {
     uint8_t *out_changed;
 } zova_database_has_changed_request;
 
+/*
+ * zova_database_in_transaction sets *out_open to 1 while a transaction that
+ * the caller started is open on this handle, and to 0 otherwise. It is open
+ * from a begin, or a savepoint outside a transaction, through a call or SQL
+ * text, until its commit, release or rollback. After ZOVA_CONFLICT ended it on
+ * a CWAL set, it counts as open until the rollback that the handle waits for.
+ * A running query alone is not a transaction. The call only reads the
+ * handle's state: it runs no SQL and reads no file.
+ */
+typedef struct zova_database_in_transaction_request {
+    zova_database *db;
+    uint8_t *out_open;
+} zova_database_in_transaction_request;
+
 typedef struct zova_database_notify_request {
     zova_database *db;
     const char *channel;
@@ -3774,6 +3788,7 @@ zova_status zova_database_last_insert_rowid(const zova_database_last_insert_rowi
 zova_status zova_database_changes(const zova_database_changes_request *request);
 zova_status zova_database_total_changes(const zova_database_total_changes_request *request);
 zova_status zova_database_has_changed(const zova_database_has_changed_request *request);
+zova_status zova_database_in_transaction(const zova_database_in_transaction_request *request);
 zova_status zova_database_notify(const zova_database_notify_request *request);
 zova_status zova_database_listen(const zova_database_listen_request *request);
 zova_status zova_subscription_try_receive(const zova_subscription_try_receive_request *request);
