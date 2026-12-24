@@ -548,6 +548,28 @@ begins and keeps it until the transaction ends:
   Zova call, savepoint and commit on that handle fails with `Conflict`
   meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
+- **`PRAGMA` outside a transaction.** These read every member at one commit,
+  like a query, so they never return what a writer that died left behind:
+  `user_version`, `application_id`, `schema_version`, `page_count`,
+  `freelist_count`, `table_info`, `table_xinfo`, `table_list`, `index_list`,
+  `index_info`, `index_xinfo`, `foreign_key_list`, `foreign_key_check`,
+  `integrity_check` and `quick_check`, with or without a schema name. Inside a
+  transaction they read what the transaction reads. The `pragma_*`
+  table-valued functions are part of a query and follow its rule. Every other
+  `PRAGMA` runs as SQLite runs it: one that sets a value is a write; one that
+  reads a connection setting (`cache_size`, `foreign_keys`) or a property that
+  a commit does not change (`encoding`) has nothing to protect;
+  `wal_checkpoint` cannot run in a transaction; and `data_version` only says
+  that something changed, and may also change for a commit that is then rolled
+  back.
+- **An open `PRAGMA` keeps its view.** Unlike a query, a listed `PRAGMA`
+  whose rows are not all read lets the handle begin a transaction and write.
+  Until its rows are read, or it is reset or closed, the handle keeps reading
+  every member as it was when the `PRAGMA` started. If another handle commits
+  to a member meanwhile, this handle does not see that commit, and its next
+  write to that member fails with `Conflict`, a Zova call included. Finish
+  or reset the `PRAGMA` before trying again, and after a `Conflict` from a
+  Zova call, call `rollback` first.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
@@ -566,10 +588,10 @@ begins and keeps it until the transaction ends:
   wait can be long while the stream lasts), or run as Zova calls or SQL
   statements outside a transaction, which count only the members they read.
 - **Choosing.** Use Zova calls outside a transaction for independent writes;
-  they never conflict. Use `beginImmediate` for a transaction that must not
-  fail with `Conflict` and may wait for every member instead. Use `begin` for
-  short transactions, and run them again on `Conflict`, when no other writer
-  commits continuously.
+  they never conflict, except beside an open `PRAGMA` (above). Use
+  `beginImmediate` for a transaction that must not fail with `Conflict` and
+  may wait for every member instead. Use `begin` for short transactions, and
+  run them again on `Conflict`, when no other writer commits continuously.
 - **The strategy never changes within a transaction.** A Zova call or a
   savepoint inside an optimistic transaction stays optimistic, and one inside
   an immediate transaction stays declared on every member.

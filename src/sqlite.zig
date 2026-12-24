@@ -298,8 +298,9 @@ pub const Coordinator = struct {
     /// Run a `savepoint` statement, `sql`, which starts a transaction when
     /// the connection is in autocommit mode.
     savepoint: *const fn (context: *anyopaque, sql: [:0]const u8) Error!void,
-    /// Before the first step of a query (`isQuery`) in autocommit mode: the
-    /// protocol may open a read transaction that `statement` owns.
+    /// Before the first step of a query (`isQuery`) or a content PRAGMA
+    /// (`isContentPragma`) in autocommit mode: the protocol may open a read
+    /// transaction that `statement` owns.
     begin_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!void,
     /// Before the first step of any other statement in autocommit mode: it
     /// may start a transaction, or write and commit on its own. An error
@@ -307,8 +308,8 @@ pub const Coordinator = struct {
     /// statement itself (a transaction start it opens its own way), and the
     /// step reports it done without running it.
     begin_statement_write: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!bool,
-    /// `statement` finished, was reset or was finalized: end the read
-    /// transaction it owns, if any.
+    /// `statement` finished, was reset or was finalized, or is a content
+    /// PRAGMA at its first row: end the read transaction it owns, if any.
     end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) void,
     /// The open transaction is a query's own read from
     /// `begin_statement_read`, not one the caller started.
@@ -448,6 +449,30 @@ fn isQuery(statement: *c.sqlite3_stmt) bool {
     } else sql.len;
     const word = sql[0..word_end];
     return std.ascii.eqlIgnoreCase(word, "select") or std.ascii.eqlIgnoreCase(word, "with") or std.ascii.eqlIgnoreCase(word, "values");
+}
+
+/// The PRAGMAs that only read what a commit can change in the database files:
+/// header values, the page counts, the schema, and the checks. Not in it:
+/// connection settings, what a commit does not change (`encoding`,
+/// `journal_mode`), `data_version`, which only says that something changed,
+/// and any that write or cannot run in a transaction (`wal_checkpoint`).
+const content_pragmas = [_][]const u8{
+    "user_version", "application_id",   "schema_version",    "page_count",      "freelist_count",
+    "table_info",   "table_xinfo",      "table_list",        "index_list",      "index_info",
+    "index_xinfo",  "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+};
+
+/// A `PRAGMA` of `content_pragmas` that does not set the value. The
+/// `pragma_*` table-valued functions run inside a query (`isQuery`).
+pub fn isContentPragma(statement: *c.sqlite3_stmt) bool {
+    if (c.sqlite3_stmt_readonly(statement) == 0) return false;
+    var words = SqlWords.of(statement);
+    if (!words.skip("pragma")) return false;
+    var name = words.next() orelse return false;
+    if (words.skip(".")) name = words.next() orelse return false;
+    return for (content_pragmas) |pragma| {
+        if (savepointNameEql(name, pragma)) break true;
+    } else false;
 }
 
 /// Whether the transaction open on `handle` is only the read its commit
@@ -1207,10 +1232,12 @@ pub const Statement = struct {
         // locked ran nothing the caller sees: it runs once more if the
         // protocol cleared the cause.
         var may_retry = c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction;
+        var pragma_read = false;
         const rc = while (true) {
             if (c.sqlite3_stmt_busy(self.handle) == 0 and !in_transaction) {
                 if (co) |coord| {
-                    if (isQuery(self.handle)) {
+                    pragma_read = isContentPragma(self.handle);
+                    if (pragma_read or isQuery(self.handle)) {
                         try coord.begin_statement_read(coord.context, self.handle);
                     } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
                 }
@@ -1224,7 +1251,13 @@ pub const Statement = struct {
             if (!coord.recover_statement(coord.context)) break step_rc;
             _ = c.sqlite3_reset(self.handle);
         };
-        if (rc == c.SQLITE_ROW) return .row;
+        if (rc == c.SQLITE_ROW) {
+            // A PRAGMA only borrows the protocol's read: the caller may start
+            // a transaction while its rows are open, as in SQLite. The
+            // statement keeps the view it has now until it ends.
+            if (pragma_read) endStatementRead(connection_handle, self.handle);
+            return .row;
+        }
         const result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
         endStatementRead(connection_handle, self.handle);
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction);

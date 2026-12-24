@@ -1218,10 +1218,11 @@ fn savepointName(sql: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "";
 }
 
-/// Before the first step of a query in autocommit mode: SQLite would start
-/// each member's read as the query reaches it, so a commit can land between
-/// them. Read every member at one point instead, in a transaction that ends
-/// with the query.
+/// Before the first step of a query or a content PRAGMA in autocommit mode:
+/// SQLite would start each member's read as the statement reaches it, so a
+/// commit can land between them, and a dead commit's is not rolled back
+/// (#653). Read every member at one point instead, in a transaction that
+/// ends with the query, or at the PRAGMA's first row.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;

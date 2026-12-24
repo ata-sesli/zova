@@ -769,3 +769,347 @@ test "#644: a read outside a cut that fails once is tried again" {
     try std.testing.expect(failed[0] < failed[1]);
     try expectHealthy(&w);
 }
+
+// -- PRAGMAs (#653) -----------------------------------------------------------
+
+/// Every PRAGMA with a read of its own, on what `writePragmaState` changes.
+const content_pragma_sql = [_][:0]const u8{
+    "pragma user_version",           "pragma main.user_version",    "pragma main.application_id",
+    "pragma main.schema_version",    "pragma main.page_count",      "pragma main.freelist_count",
+    "pragma table_info(y)",          "pragma main.table_info(z)",   "pragma table_xinfo('z')",
+    "pragma main.table_list",        "pragma index_list(b)",        "pragma index_list(z)",
+    "pragma index_info(zi)",         "pragma index_xinfo(bi)",      "pragma foreign_key_list(z)",
+    "pragma main.foreign_key_check", "pragma main.integrity_check", "pragma main.quick_check",
+};
+
+fn pragmaState(db: *Database) !void {
+    try db.exec("pragma main.user_version=3; create table b(v primary key); create table z(v references b(v)); create index zi on z(v)");
+}
+
+/// The commit that dies: it changes what every PRAGMA above returns, except
+/// the checks, and a store.
+fn writePragmaState(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.begin();
+    try db.exec("pragma main.user_version=7; pragma main.application_id=8; create table y(v); drop table z; " ++
+        "create index bi on b(v); insert into b values(zeroblob(20000)), (1)");
+    try db.putVector("v", "dead", .{ .f32 = &.{ 1, 1 } });
+    try db.commit();
+}
+
+/// Every row of `sql`, as text.
+fn rowsText(out: *std.ArrayList(u8), stmt: *sqlite.Statement) ![]const u8 {
+    out.clearRetainingCapacity();
+    try stmt.reset();
+    while (try stmt.step() == .row) {
+        for (0..@intCast(sqlite.c.sqlite3_column_count(stmt.handle))) |i| {
+            try out.appendSlice(gpa, stmt.columnText(@intCast(i)));
+            try out.append(gpa, '|');
+        }
+        try out.append(gpa, '\n');
+    }
+    return out.items;
+}
+
+/// No transaction, no reservation, and no file still read.
+fn expectNothingOpen(db: *Database) !void {
+    const conn = db.cwal_conn.?;
+    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+    try std.testing.expectEqual(sqlite.c.SQLITE_TXN_NONE, sqlite.c.sqlite3_txn_state(db.sqlite_db.handle, null));
+    try std.testing.expect(conn.txn == .none);
+    try std.testing.expectEqual(@as(u32, 0), conn.r_ex | conn.r_sh);
+    try std.testing.expect(!sqlite.inStatementRead(db.sqlite_db.handle));
+}
+
+const Statements = [content_pragma_sql.len]sqlite.Statement;
+
+fn prepareAll(db: *Database) !Statements {
+    var statements: Statements = undefined;
+    var n: usize = 0;
+    errdefer for (statements[0..n]) |*s| s.deinit();
+    while (n < statements.len) : (n += 1) statements[n] = try db.sqlite_db.prepare(content_pragma_sql[n]);
+    return statements;
+}
+
+test "#653: a PRAGMA never returns what a dead commit wrote" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var wrong: usize = 0;
+    var rolled_back: usize = 0;
+    var at: usize = 1;
+    while (at < 2000) : (at += 1) {
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try createSet(main, try d.path("store.zova"));
+        {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try pragmaState(&db);
+        }
+        var r = try Database.openWithOptions(main, .{ .read_only = true, .busy_timeout_ms = 5000 });
+        defer r.deinit();
+        var w = try openWaiting(main);
+        defer w.deinit();
+        var o = try openWaiting(main);
+        defer o.deinit();
+        // What each returns before the commit, read by statements that also
+        // run after it.
+        var want: [content_pragma_sql.len][]u8 = @splat(&.{});
+        defer for (want) |text| gpa.free(text);
+        var kept_r = try prepareAll(&r);
+        defer for (&kept_r) |*s| s.deinit();
+        var kept_w = try prepareAll(&w);
+        defer for (&kept_w) |*s| s.deinit();
+        for (&kept_r, &kept_w, &want, content_pragma_sql) |*of_r, *of_w, *text, sql| {
+            text.* = try gpa.dupe(u8, try rowsText(&out, of_r));
+            try std.testing.expectEqualStrings(text.*, try rowsText(&out, of_w));
+            if (std.mem.find(u8, sql, "(y)") == null and std.mem.find(u8, sql, "bi)") == null and std.mem.find(u8, sql, "foreign_key_check") == null)
+                try std.testing.expect(text.len != 0);
+        }
+
+        var buffer: [24]u8 = undefined;
+        const n = try std.fmt.bufPrintSentinel(&buffer, "{d}", .{at}, 0);
+        var child = try cwal_child.spawn(writePragmaState, .{main}, .{ .env = &.{.{ "CWAL_CRASH_AT", n }} });
+        switch (try cwal_child.outcome(&child)) {
+            .finished => break,
+            .failed => return error.TestUnexpectedResult,
+            .killed => {},
+        }
+        // A handle that opens beside the dead commit, and prepares before it
+        // has read at a cut.
+        var late = try Database.openWithOptions(main, .{ .read_only = true, .busy_timeout_ms = 5000 });
+        defer late.deinit();
+        var got: [6][content_pragma_sql.len][]u8 = @splat(@splat(&.{}));
+        defer for (got) |of_handle| for (of_handle) |text| gpa.free(text);
+        var new_late = try prepareAll(&late);
+        defer for (&new_late) |*s| s.deinit();
+        var new_r = try prepareAll(&r);
+        defer for (&new_r) |*s| s.deinit();
+        var new_w = try prepareAll(&w);
+        defer for (&new_w) |*s| s.deinit();
+        for ([_]*Database{ &late, &r, &r, &w, &w }, [_]*Statements{ &new_late, &kept_r, &new_r, &kept_w, &new_w }, got[0..5]) |db, statements, *of_handle| {
+            for (statements, of_handle) |*stmt, *text| text.* = try gpa.dupe(u8, try rowsText(&out, stmt));
+            try expectNothingOpen(db);
+        }
+        // A write settles the commit, kept or rolled back, perhaps after its
+        // statement has read the dead commit's schema.
+        o.exec("insert into b select v from b where 0") catch {};
+        var new_o = try prepareAll(&o);
+        defer for (&new_o) |*s| s.deinit();
+        for (&new_o, &got[5]) |*stmt, *text| text.* = try gpa.dupe(u8, try rowsText(&out, stmt));
+        try expectNothingOpen(&o);
+        if (try oneInteger(&o, "select user_version from pragma_user_version") != 3) continue;
+        rolled_back += 1;
+        for (got) |of_handle| for (of_handle, want, content_pragma_sql) |text, expected, sql| {
+            if (std.mem.eql(u8, text, expected)) continue;
+            wrong += 1;
+            if (wrong <= 10) std.debug.print("#653 at {d}, {s}: {s} not {s}\n", .{ at, sql, text, expected });
+        };
+    }
+    std.debug.print("#653: {d} points, {d} rolled back, {d} wrong\n", .{ at - 1, rolled_back, wrong });
+    try std.testing.expect(rolled_back != 0 and at < 2000);
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+fn oneInteger(db: *Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+/// A set, `h` and another writer.
+const Pair = struct {
+    d: Dir,
+    h: Database,
+    other: Database,
+
+    fn init(pair: *Pair, options: zova.OpenOptions) !void {
+        pair.d = Dir.init();
+        errdefer pair.d.deinit();
+        const main = try pair.d.path("main.zova");
+        try createSet(main, try pair.d.path("store.zova"));
+        pair.other = try openWaiting(main);
+        errdefer pair.other.deinit();
+        try pragmaState(&pair.other);
+        try pair.other.exec("create table t(v)");
+        pair.h = try Database.openWithOptions(main, options);
+    }
+
+    fn deinit(pair: *Pair) void {
+        pair.h.deinit();
+        pair.other.deinit();
+        pair.d.deinit();
+    }
+};
+
+const vector: zova.VectorValuesConst = .{ .f32 = &.{ 1, 1 } };
+
+test "#653: what a handle may do while a PRAGMA's rows are open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var pair: Pair = undefined;
+    try pair.init(.{ .busy_timeout_ms = 1000 });
+    defer pair.deinit();
+    const h = &pair.h;
+    for ([_][:0]const u8{ "pragma main.table_list", "pragma main.user_version" }) |sql| {
+        var stmt = try h.sqlite_db.prepare(sql);
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expect(sqlite.c.sqlite3_get_autocommit(h.sqlite_db.handle) != 0);
+        try std.testing.expect(!sqlite.inStatementRead(h.sqlite_db.handle));
+        try h.exec("begin");
+        try h.exec("insert into t values (1)");
+        try h.exec("commit");
+        try h.begin();
+        try h.exec("insert into t values (1)");
+        try h.commit();
+        try h.beginImmediate();
+        try h.putVector("v", "in", vector);
+        try h.commit();
+        try h.putVector("v", "own", vector);
+        try h.exec("insert into t values (1)");
+        while (try stmt.step() == .row) {}
+        try expectNothingOpen(h);
+    }
+    try expectHealthy(h);
+}
+
+test "#653: another handle's commit to a store while a PRAGMA's rows are open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |read_only| {
+        var pair: Pair = undefined;
+        try pair.init(.{ .busy_timeout_ms = 1000, .read_only = read_only });
+        defer pair.deinit();
+        const h = &pair.h;
+        for ([_][:0]const u8{ "pragma main.table_list", "pragma main.user_version" }, [_][:0]const u8{ "a1", "b1" }, [_][:0]const u8{ "a2", "b2" }) |sql, first, second| {
+            var stmt = try h.sqlite_db.prepare(sql);
+            defer stmt.deinit();
+            for ([_]bool{ false, true }, [_][:0]const u8{ first, second }) |reset, id| {
+                try std.testing.expect(try stmt.step() == .row);
+                try pair.other.putVector("v", id, vector);
+                // The handle reads every member where the PRAGMA does, and
+                // cannot write one that changed since.
+                try std.testing.expect(!try h.hasVector("v", id));
+                if (!read_only) {
+                    // As for any `Conflict`, the handle waits for a rollback.
+                    try std.testing.expectError(error.Conflict, h.putVector("v", "own", vector));
+                    try std.testing.expectError(error.Conflict, h.hasVector("v", id));
+                    try h.rollback();
+                }
+                if (reset) try stmt.reset() else while (try stmt.step() == .row) {}
+                try expectNothingOpen(h);
+                try std.testing.expect(try h.hasVector("v", id));
+                if (!read_only) try h.putVector("v", "own", vector);
+                try stmt.reset();
+            }
+        }
+        // A PRAGMA with no read of its own holds no store.
+        if (read_only) continue;
+        var list = try h.sqlite_db.prepare("pragma database_list");
+        defer list.deinit();
+        try std.testing.expect(try list.step() == .row);
+        try pair.other.putVector("v", "c", vector);
+        try std.testing.expect(try h.hasVector("v", "c"));
+        try h.putVector("v", "own", vector);
+    }
+}
+
+/// Another commit lands while the read's members are pinned.
+fn bumpSequence(name: []const u8) void {
+    if (!std.mem.startsWith(u8, name, "pin-m")) return;
+    _ = @atomicRmw(u64, &bumped.?.snap.?.seq, .Add, 2, .seq_cst);
+}
+var bumped: ?*cwal.Conn = null;
+
+test "#653: a PRAGMA that fails, is busy or has no row leaves nothing open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |read_only| {
+        var pair: Pair = undefined;
+        try pair.init(.{ .busy_timeout_ms = 0, .read_only = read_only });
+        defer pair.deinit();
+        const h = &pair.h;
+        for ([_][:0]const u8{ "pragma table_info(missing)", "pragma main.foreign_key_check", "pragma index_info(missing)" }) |sql| {
+            var stmt = try h.sqlite_db.prepare(sql);
+            defer stmt.deinit();
+            try std.testing.expect(try stmt.step() == .done);
+            try expectNothingOpen(h);
+        }
+
+        // Busy before the statement runs.
+        {
+            var stmt = try h.sqlite_db.prepare("pragma main.user_version");
+            defer stmt.deinit();
+            bumped = h.cwal_conn.?;
+            cwal.test_delay.point_hook = bumpSequence;
+            defer cwal.test_delay.point_hook = null;
+            const wait_ms = bumped.?.wait_ms;
+            bumped.?.wait_ms = 0;
+            const busy = stmt.step();
+            bumped.?.wait_ms = wait_ms;
+            cwal.test_delay.point_hook = null;
+            try std.testing.expectError(error.Busy, busy);
+            try expectNothingOpen(h);
+            try std.testing.expect(try stmt.step() == .row);
+            try std.testing.expectEqual(@as(i64, 3), stmt.columnInt64(0));
+        }
+
+        // Every read of a file fails once: in the begin, and in the
+        // statement's own first step.
+        var failed: [2]usize = @splat(0);
+        for ([_][:0]const u8{ "pragma main.user_version", "pragma main.foreign_key_check", "pragma main.table_list" }) |sql| {
+            for ([_][:0]const u8{ "read-wal", "read-db" }) |tag| {
+                var at: usize = 1;
+                while (true) : (at += 1) {
+                    // New commits, so that the handle's cached pages are stale.
+                    try pair.other.exec("insert into t values ('w')");
+                    try pair.other.putVector("v", "k", vector);
+                    var stmt = try h.sqlite_db.prepare(sql);
+                    defer stmt.deinit();
+                    var buffer: [24]u8 = undefined;
+                    cwal.fault.fail_seen = 0;
+                    setFault(tag, try std.fmt.bufPrintSentinel(&buffer, "{d}", .{at}, 0));
+                    const ended = while (true) {
+                        const step = stmt.step() catch |err| break @as(anyerror!void, err);
+                        if (step == .done) break {};
+                    };
+                    const seen = cwal.fault.fail_seen;
+                    setFault("", "");
+                    if (ended) |_| {} else |_| failed[@intFromBool(at > 1)] += 1;
+                    try expectNothingOpen(h);
+                    if (seen < at) {
+                        try ended;
+                        break;
+                    }
+                    stmt.reset() catch {};
+                    _ = try stmt.step();
+                    try stmt.reset();
+                    try expectNothingOpen(h);
+                }
+            }
+        }
+        std.debug.print("#653 failed reads: {d} at the begin, {d} later\n", .{ failed[0], failed[1] });
+        try std.testing.expect(failed[0] != 0 and failed[1] != 0);
+        if (!read_only) try h.putVector("v", "own", vector);
+        try expectIntact(h);
+    }
+}
+
+test "#653: a PRAGMA that sets a value is a write as before" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var pair: Pair = undefined;
+    try pair.init(.{ .busy_timeout_ms = 1000 });
+    defer pair.deinit();
+    for ([_][:0]const u8{ "pragma user_version = 5", "pragma main.user_version(6)" }, [_]i64{ 5, 6 }) |sql, value| {
+        try pair.h.exec(sql);
+        try expectNothingOpen(&pair.h);
+        try std.testing.expectEqual(value, try oneInteger(&pair.other, "pragma user_version"));
+    }
+    try pair.h.begin();
+    try pair.h.exec("pragma user_version = 7");
+    try std.testing.expectEqual(@as(i64, 7), try oneInteger(&pair.h, "pragma user_version"));
+    try pair.h.rollback();
+    try std.testing.expectEqual(@as(i64, 6), try oneInteger(&pair.h, "pragma user_version"));
+}
