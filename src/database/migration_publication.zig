@@ -126,7 +126,7 @@ pub const Publication = struct {
 /// A WAL-mode member leaves `-wal`/`-shm` beside its staged file when its last
 /// connection was read-only. A published member must not have pending frames:
 /// those would be missing from the final name, so they are kept as evidence.
-fn removeSidecars(stage: []const u8, published: bool) bool {
+pub fn removeSidecars(stage: []const u8, published: bool) bool {
     const cwd = std.Io.Dir.cwd();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const wal = std.fmt.bufPrint(&buffer, "{s}-wal", .{stage}) catch return false;
@@ -147,7 +147,7 @@ fn sameFile(a: []const u8, b: []const u8) bool {
     return left.kind == .file and right.kind == .file and left.nlink >= 2 and left.inode == right.inode;
 }
 
-fn hardLink(existing: []const u8, destination: []const u8) Error!void {
+pub fn hardLink(existing: []const u8, destination: []const u8) Error!void {
     if (@import("builtin").os.tag == .windows) {
         // Zig 0.16's Threaded.dirHardLink returns OperationUnsupported on
         // Windows. CreateHardLinkW provides the same no-replace semantics.

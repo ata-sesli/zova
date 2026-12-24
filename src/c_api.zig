@@ -250,6 +250,7 @@ pub const zova_database_last_insert_rowid_request = internal.zova_database_last_
 pub const zova_database_changes_request = internal.zova_database_changes_request;
 pub const zova_database_total_changes_request = internal.zova_database_total_changes_request;
 pub const zova_database_has_changed_request = internal.zova_database_has_changed_request;
+pub const zova_database_in_transaction_request = internal.zova_database_in_transaction_request;
 pub const zova_database_notify_request = internal.zova_database_notify_request;
 pub const zova_database_listen_request = internal.zova_database_listen_request;
 pub const zova_subscription_try_receive_request = internal.zova_subscription_try_receive_request;
@@ -948,6 +949,10 @@ pub fn zova_database_total_changes(request: ?*const zova_database_total_changes_
 
 pub fn zova_database_has_changed(request: ?*const zova_database_has_changed_request) callconv(.c) zova_status {
     return internal.zova_database_has_changed(request);
+}
+
+pub fn zova_database_in_transaction(request: ?*const zova_database_in_transaction_request) callconv(.c) zova_status {
+    return internal.zova_database_in_transaction(request);
 }
 
 pub fn zova_database_notify(request: ?*const zova_database_notify_request) callconv(.c) zova_status {
@@ -1673,6 +1678,7 @@ comptime {
             "zova_database_rollback_to_savepoint",
             "zova_database_changes",
             "zova_database_total_changes",
+            "zova_database_in_transaction",
             "zova_database_last_insert_rowid",
             "zova_database_set_busy_timeout",
             "zova_database_notify",

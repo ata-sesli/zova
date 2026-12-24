@@ -171,16 +171,25 @@ jobs:
       matrix:
         part: ${{ fromJSON(github.event_name == 'pull_request' && '["1 and 3", "2"]' || '["1", "2", "3"]') }}
         os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
+    # On ARM64 the suites run through a script that saves the state of a test
+    # that stops making progress: one hung there once without a trace (#694).
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: zig build ${{ matrix.part == '1' && 'test-replication-crash-1' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || matrix.part == '3' && 'test-replication-crash-3 test-replication-crash-4' || 'test-replication-crash-1 test-replication-crash-3 test-replication-crash-4' }} --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || matrix.part == '3' && 'test-replication-crash-3 test-replication-crash-4' || 'test-replication-crash-1 test-replication-crash-3 test-replication-crash-4' }} --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      - run: zig build ${{ matrix.part == '1' && 'test-replication-crash-1' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || matrix.part == '3' && 'test-replication-crash-3 test-replication-crash-4' || 'test-replication-crash-1 test-replication-crash-3 test-replication-crash-4' }} -Doptimize=ReleaseSafe --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || matrix.part == '3' && 'test-replication-crash-3 test-replication-crash-4' || 'test-replication-crash-1 test-replication-crash-3 test-replication-crash-4' }} -Doptimize=ReleaseSafe --summary all
         if: github.event_name != 'pull_request'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
+      - uses: actions/upload-artifact@v4
+        if: failure() && matrix.os == 'ubuntu-24.04-arm'
+        with:
+          name: hang-capture-${{ matrix.part }}
+          path: hang.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The ReleaseSafe pass of `zig build test` on Windows, in parts: with CWAL
   # it takes over an hour in one step there. Together the parts hold every

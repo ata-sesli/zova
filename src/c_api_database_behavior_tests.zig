@@ -14,6 +14,7 @@ const zova_database_create = @import("c_api_internal.zig").zova_database_create;
 const zova_database_create_with_extensions = @import("c_api_internal.zig").zova_database_create_with_extensions;
 const zova_database_exec = @import("c_api_internal.zig").zova_database_exec;
 const zova_database_format_info = @import("c_api_internal.zig").zova_database_format_info;
+const zova_database_in_transaction = @import("c_api_internal.zig").zova_database_in_transaction;
 const zova_database_last_error_message = @import("c_api_internal.zig").zova_database_last_error_message;
 const zova_database_migrate = @import("c_api_internal.zig").zova_database_migrate;
 const zova_database_open_request = @import("c_api_internal.zig").zova_database_open_request;
@@ -265,6 +266,76 @@ test "c abi no-handle create error can return owned message" {
     try std.testing.expect(message.data != null);
     try std.testing.expect(message.len > 0);
     zova_message_free(&message);
+}
+
+test "c abi says whether a transaction is open (#664)" {
+    const State = struct {
+        fn expect(open: u8, db: ?*zova_database) !void {
+            var value: u8 = 2;
+            try std.testing.expectEqual(zova_status.OK, zova_database_in_transaction(&.{ .db = db, .out_open = &value }));
+            try std.testing.expectEqual(open, value);
+        }
+        fn exec(db: ?*zova_database, sql: [*:0]const u8) !void {
+            try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = sql }));
+        }
+        fn step(statement: ?*zova_statement) !zova_step_result {
+            var result: zova_step_result = undefined;
+            try std.testing.expectEqual(zova_status.OK, zova_statement_step(&.{ .statement = statement, .out_result = &result }));
+            return result;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/in-transaction.zova", .{tmp.sub_path[0..]}, 0);
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    var other: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open_with_options(&.{ .path = path, .flags = 0, .busy_timeout_ms = 0, .out_db = &other, .out_error_message = null }));
+    defer _ = zova_database_close(other);
+
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, zova_database_in_transaction(null));
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, zova_database_in_transaction(&.{ .db = db, .out_open = null }));
+    try State.expect(0, db);
+    try State.exec(db, "create table t(v integer)");
+    try State.exec(db, "insert into t values (1), (2)");
+    try State.expect(0, db);
+
+    // A query between two rows is not the caller's transaction.
+    var query: ?*zova_statement = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = db, .sql = "select v from t", .out_statement = &query }));
+    try std.testing.expectEqual(zova_step_result.ROW, try State.step(query));
+    try State.expect(0, db);
+    try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(query));
+
+    for ([_][3][*:0]const u8{
+        .{ "begin", "savepoint inner_sp", "commit" },
+        .{ "begin immediate", "insert into t values (3)", "rollback" },
+        .{ "savepoint sp", "insert into t values (4)", "release sp" },
+    }) |sql| {
+        try State.exec(db, sql[0]);
+        try State.expect(1, db);
+        try State.expect(0, other);
+        try State.exec(db, sql[1]);
+        try State.expect(1, db);
+        try State.exec(db, sql[2]);
+        try State.expect(0, db);
+    }
+    try std.testing.expectEqual(zova_status.OK, zova_database_savepoint(&.{ .db = db, .name = "sp" }));
+    try State.expect(1, db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_release_savepoint(&.{ .db = db, .name = "sp" }));
+    try State.expect(0, db);
+
+    // A conflict counts as open until the rollback the handle waits for.
+    if (!@import("database/cwal_set.zig").available) return;
+    try State.exec(db, "begin");
+    try State.exec(db, "select count(*) from t");
+    try State.exec(other, "insert into t values (5)");
+    try std.testing.expectEqual(zova_status.CONFLICT, zova_database_exec(&.{ .db = db, .sql = "insert into t values (6)" }));
+    try State.expect(1, db);
+    try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = db }));
+    try State.expect(0, db);
 }
 
 test "c abi exposes savepoint helpers" {

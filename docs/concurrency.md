@@ -240,6 +240,11 @@ and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
 - **An immediate transaction avoids both no-wait cases.** It takes the write
   lock before reading, and Zova's own write calls already do so when no
   transaction is open.
+- **A backup or compaction can return `Busy` for a write on its own handle.**
+  It does, and writes no file, while a write outside a transaction still runs
+  there, such as an `insert` whose `returning` rows are not all read. Waiting
+  does not help: read the rows or reset the statement, then copy again. See
+  [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
 
 On a CWAL set (see below), four more errors can occur:
 
@@ -318,6 +323,15 @@ when `finish` stores the object, even when that object already existed. The
 chunks it commits while it streams, and the chunks that `cancel` (or
 `deinit` of an unfinished writer) removes again, leave the epoch unchanged:
 they belong to an object that is not stored yet.
+
+An object writer saves into the store that held the set's objects when the
+writer was opened. When a bind, a split or an unbind moves the set's objects
+elsewhere before `finish` commits, on any handle of a CWAL set, `finish`
+fails with `BoundStoreNotFound` and saves nothing; `write` can fail the same
+way while it stores chunks. Cancel the writer and write the object again with
+a new one.
+`cancel` also removes the chunks that a split moved to the new store. Without
+CWAL a writer notices only a change made on its own handle.
 
 In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
 commit protocol) open does not compare the epochs, because a crash (limit 1)
@@ -558,6 +572,8 @@ begins and keeps it until the transaction ends:
   Zova call, savepoint and commit on that handle fails with `Conflict`
   meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
+  A savepoint helper with a callback (`withSavepoint` and its like in the
+  bindings) rolls back a transaction it started itself.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
@@ -935,7 +951,8 @@ Notifications are in memory and never leave the process.
   first call on a handle reports a change. Inside an open transaction,
   commits by others show up after it ends. Call it to decide whether to
   re-read, instead of re-reading on a timer. The state belongs to the handle,
-  so callers that share a pool reader also share its answer.
+  so callers that share a pool reader also share its answer. On a CWAL set it
+  follows the stores that other handles bind, split or unbind.
 
 | Surface | Subscribe on a pool | Detect a change |
 | --- | --- | --- |

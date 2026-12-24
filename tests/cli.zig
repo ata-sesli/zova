@@ -3250,6 +3250,71 @@ test "cli backup compact and restore copy named stores into their own files" {
     }
 }
 
+/// A stderr that runs another handle's commit once the command reports that
+/// it copied main, before it copies the stores.
+const CommittingStderr = struct {
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    other: *zova.Database,
+    text: [4096]u8 = undefined,
+    len: usize = 0,
+    committed: bool = false,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CommittingStderr = @fieldParentPtr("writer", w);
+        var written: usize = 0;
+        for (data, 1..) |bytes, i| for (0..if (i == data.len) splat else 1) |_| {
+            if (self.len + bytes.len > self.text.len) return error.WriteFailed;
+            @memcpy(self.text[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+            written += bytes.len;
+        };
+        if (!self.committed and std.mem.indexOf(u8, self.text[0..self.len], "copy main 100%") != null) {
+            self.committed = true;
+            commit(self.other) catch return error.WriteFailed;
+        }
+        return written;
+    }
+
+    fn commit(db: *zova.Database) !void {
+        try db.begin();
+        errdefer db.rollback() catch {};
+        try db.exec("insert into t values (2)");
+        try db.putVector("docs", "b", .{ .f32 = &.{ 3, 4 } });
+        try db.commit();
+    }
+};
+
+test "cli compact beside another handle's commit copies one state of a CWAL set (#655)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "one-state.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "one-state-vectors.zova");
+    const compact_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "one-state-compact.zova");
+    try createBesideWriterFixture(main_path, store_path, .cwal, false);
+
+    var other = try zova.Database.open(main_path);
+    defer other.deinit();
+    var stderr: CommittingStderr = .{ .other = &other };
+    var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stdout.deinit();
+    const code = try cli.run(std.testing.allocator, &.{ "zova", "compact", "--progress", main_path, compact_path }, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(stderr.committed);
+
+    for ([_][:0]const u8{ main_path, compact_path }, [_]bool{ true, false }) |path, has_commit| {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        var stmt = try db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, if (has_commit) 2 else 1), stmt.columnInt64(0));
+        try std.testing.expectEqual(has_commit, try db.hasVector("docs", "b"));
+        try std.testing.expect(try db.hasVector("docs", "a"));
+    }
+}
+
 test "cli backup compact and restore refuse an all-default set with an application table in a store file without --store-files (#574)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
