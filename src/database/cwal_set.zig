@@ -1266,7 +1266,12 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
             conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
         },
         .rollback, .other => {
+            const settles = conn.stats.schema_settles;
             conn.beginWriteStatement() catch |err| return stepError(conn, err);
+            if (conn.stats.schema_settles != settles) prepareAgain(statement) catch |err| {
+                conn.endStatement();
+                return err;
+            };
             coordination.own = statement;
             coordination.own_reprepares = reprepares(statement);
             return false;
@@ -1295,6 +1300,19 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
     const second = words.next() orelse return .begin;
     if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
     return .begin;
+}
+
+/// The schemas were reloaded after `statement` was prepared, so SQLite would
+/// prepare it again as it runs. Do that now, on the schemas loaded at a cut:
+/// a later one then means that it loaded a schema itself (`endStatementRead`).
+/// SQLite prepares a statement again, bindings kept, to make it an `EXPLAIN
+/// QUERY PLAN`, and then turns it back without doing so.
+fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
+    if (sqlite.c.sqlite3_stmt_isexplain(statement) != 0) return;
+    _ = sqlite.c.sqlite3_reset(statement);
+    const rc = sqlite.c.sqlite3_stmt_explain(statement, 2);
+    const back = sqlite.c.sqlite3_stmt_explain(statement, 0);
+    if (rc != sqlite.c.SQLITE_OK or back != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
 
 fn reprepares(statement: *sqlite.c.sqlite3_stmt) c_int {

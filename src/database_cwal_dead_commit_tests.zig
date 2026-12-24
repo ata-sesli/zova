@@ -278,8 +278,10 @@ const ReusedCookie = struct {
     mutate: [:0]const u8 = "",
 
     /// When the handle reads the dead commit: as it opens, or as an open
-    /// one attaches a store bound since.
-    const How = enum { open, refresh };
+    /// one attaches a store bound since, or as the statement of an open one
+    /// that has every store writes outside a transaction. That write is
+    /// refused, or recovery kept the commit.
+    const How = enum { open, refresh, statement };
     /// The file the tables are in. The commit writes it and the next one, or
     /// a store alone. A commit publishes its files in slot order, and one
     /// that published them all is kept, so only the first is ever read with
@@ -338,6 +340,12 @@ const ReusedCookie = struct {
             _ = try stmt.step();
         }
         if (cwal.test_delay.point_hook != null) return error.PointNotReached;
+        if (how == .statement) {
+            try db.exec("select count(*) from sqlite_schema");
+            sync();
+            db.exec("insert into x values ('early')") catch {};
+            sync();
+        }
         try db.exec("insert into x values ('for-x')");
     }
 
@@ -360,6 +368,10 @@ const ReusedCookie = struct {
             try h.?.receive(&byte);
         }
         for (stores, [_][]const u8{ "extra", "last" }) |path, name| try w.bindNamedStore(.vector, name, path);
+        if (case.how == .statement) {
+            h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env });
+            try h.?.receive(&byte);
+        }
         var at_buf: [24]u8 = undefined;
         var dead = try cwal_child.spawn(die, .{ main, case.where, try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) }, .{});
         switch (try cwal_child.outcome(&dead)) {
@@ -424,7 +436,7 @@ const ReusedCookie = struct {
 
 test "#644: a handle that opens or attaches a store beside a dead schema change writes to the right table" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]ReusedCookie.How{ .open, .refresh }) |how| {
+    for ([_]ReusedCookie.How{ .open, .refresh, .statement }) |how| {
         for ([_]ReusedCookie.Where{ .main, .store, .store_alone }) |where| {
             try std.testing.expectEqual(@as(usize, 0), try (ReusedCookie{ .how = how, .where = where }).sweepAll(false));
         }
@@ -468,15 +480,18 @@ test "#644: a schema change between the schemas' discard and the next begin is s
     try w.exec("create table x(v)");
     var h = try openWaiting(main);
     defer h.deinit();
-    // As a statement of its own, and in a transaction.
-    for ([_][:0]const u8{ "insert into x values ('for-x')", "begin; insert into x values ('for-x'); commit" }) |sql| {
+    // As a statement of its own, and in a declared transaction. Any other
+    // one reloads the schemas in its own snapshot.
+    for ([_]bool{ false, true }) |declared| {
         try h.exec("select count(*) from x");
         h.cwal_conn.?.schemas_raw = true;
         settled_writer = &w;
         membership.hook_failed = null;
         cwal.test_delay.point_hook = changeSchemaAtSettled;
         defer cwal.test_delay.point_hook = null;
-        try h.exec(sql);
+        if (declared) try h.beginImmediate();
+        try h.exec("insert into x values ('for-x')");
+        if (declared) try h.commit();
         if (membership.hook_failed) |err| return err;
         try std.testing.expect(cwal.test_delay.point_hook == null);
         try std.testing.expectEqual(@as(i64, 1), try ReusedCookie.countOf(&w, .main, "x", "for-x"));
@@ -591,6 +606,34 @@ test "#644: discarding schemas keeps the caller's writable_schema and its virtua
         _ = c.sqlite3_db_config(handle, c.SQLITE_DBCONFIG_WRITABLE_SCHEMA, @as(c_int, -1), &now);
         try std.testing.expectEqual(want, now);
     }
+    // A write in autocommit mode, new or kept, reloads them once and keeps
+    // its bindings; so does `VACUUM`.
+    var insert = try db.sqlite_db.prepare("insert into f values (?1)");
+    defer insert.deinit();
+    try insert.bindText(1, "bound");
+    conn.schemas_raw = true;
+    const once = conn.stats.schema_settles;
+    for (0..3) |_| {
+        try std.testing.expect(try insert.step() == .done);
+        try insert.reset();
+        try db.exec("insert into f values ('new')");
+    }
+    try std.testing.expectEqual(once + 1, conn.stats.schema_settles);
+    try std.testing.expect(!conn.schemas_raw);
+    {
+        var bound = try db.sqlite_db.prepare("select count(*) from f where f match 'bound'");
+        defer bound.deinit();
+        try std.testing.expect(try bound.step() == .row);
+        try std.testing.expectEqual(@as(i64, 3), bound.columnInt64(0));
+    }
+    conn.schemas_raw = true;
+    try db.vacuum();
+    try std.testing.expect(!conn.schemas_raw);
+    try std.testing.expectEqual(once + 2, conn.stats.schema_settles);
+    conn.schemas_raw = true;
+    try cwal_set.beginVacuum(conn, true);
+    cwal_set.endVacuum(conn);
+    try std.testing.expect(!conn.schemas_raw);
     // Zova's vector tables, while another statement has begun and not ended.
     conn.schemas_raw = true;
     try db.begin();
@@ -620,6 +663,78 @@ test "#644 mutations: each part of the fix is needed" {
     caught = try (ReusedCookie{ .how = .refresh, .where = .store, .mutate = "attach-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation attach-no-discard: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
+}
+
+const Start = enum { query, optimistic, declared, autocommit };
+
+/// Start a transaction as `how` does, and end it.
+fn startOnce(db: *Database, how: Start) !void {
+    switch (how) {
+        .query => try db.exec("select count(*) from t"),
+        .optimistic => {
+            try db.begin();
+            try db.rollback();
+        },
+        .declared => {
+            try db.beginImmediate();
+            try db.rollback();
+        },
+        .autocommit => try db.exec("insert into t values ('h')"),
+    }
+}
+
+test "#644: a reload of the schemas that fails ends its begin, and the next one reloads them" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try createSet(main, try d.path("store.zova"));
+    var w = try openWaiting(main);
+    defer w.deinit();
+    try w.exec("create table t(v)");
+    var h = try openWaiting(main);
+    defer h.deinit();
+    const conn = h.cwal_conn.?;
+    for (std.enums.values(Start)) |how| {
+        var failed: usize = 0;
+        for ([_][:0]const u8{ "read-wal", "read-db" }) |tag| {
+            var at: usize = 1;
+            while (true) : (at += 1) {
+                // New commits, so that the handle's cached pages are stale.
+                try w.exec("insert into t values ('w')");
+                try w.putVector("v", "k", .{ .f32 = &.{ 1, 1 } });
+                try startOnce(&h, .query);
+                try w.exec("insert into t values ('w')");
+                try w.putVector("v", "k", .{ .f32 = &.{ 2, 2 } });
+                conn.schemas_raw = true;
+                const settles = conn.stats.schema_settles;
+                var buffer: [24]u8 = undefined;
+                cwal.fault.fail_seen = 0;
+                setFault(tag, try std.fmt.bufPrintSentinel(&buffer, "{d}", .{at}, 0));
+                const ended = startOnce(&h, how);
+                const seen = cwal.fault.fail_seen;
+                setFault("", "");
+                if (seen < at) {
+                    try ended;
+                    break;
+                }
+                if (ended) |_| {} else |_| if (conn.stats.schema_settles == settles) {
+                    failed += 1;
+                    try std.testing.expect(conn.schemas_raw);
+                }
+                // No transaction and no reservation is left.
+                try std.testing.expect(sqlite.c.sqlite3_get_autocommit(h.sqlite_db.handle) != 0);
+                try std.testing.expect(conn.txn == .none);
+                try std.testing.expectEqual(@as(u32, 0), conn.r_ex | conn.r_sh);
+                try startOnce(&h, how);
+                try std.testing.expect(!conn.schemas_raw);
+                try std.testing.expect(conn.stats.schema_settles > settles);
+            }
+        }
+        std.debug.print("#644 reload fails, {s}: {d}\n", .{ @tagName(how), failed });
+        try std.testing.expect(failed != 0);
+    }
+    try expectHealthy(&h);
 }
 
 /// An open beside `w` whose read or open of a WAL or database file fails

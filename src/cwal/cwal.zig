@@ -4106,10 +4106,8 @@ pub const Conn = struct {
     /// unless the page still has it.
     generation: u64 = 0,
     /// SQLite may have cached a schema it read outside a cut, from a commit
-    /// that was then rolled back (`settleSchemas`, #644).
+    /// that was then rolled back (`reloadSchemas`, #644).
     schemas_raw: bool = false,
-    /// `settleSchemas` runs its own read.
-    settling: bool = false,
     /// `attachMember` runs (test mutation "attach-no-discard").
     attaching: bool = false,
     /// The members the next cut covers: all, or main alone while
@@ -7854,7 +7852,7 @@ pub const Conn = struct {
         // The list's own tables, too, must be found through main's schema
         // at the cut. The other members' schemas load outside one here, so
         // `schemas_raw` stays set.
-        if (conn.schemas_raw and !fault.mutated("schema-no-discard")) try conn.dropSchemas();
+        if (conn.schemasStale()) try conn.dropSchemas();
         try conn.resolveRetried(resolve, out);
         try conn.exec("commit");
         return page;
@@ -8738,7 +8736,6 @@ pub const Conn = struct {
         var restarts: u32 = 0;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
-            if (kind != .list) try conn.settleSchemas();
             const loads = conn.schemaLoads();
             const result = switch (kind) {
                 .list => conn.listOnce(),
@@ -8776,7 +8773,16 @@ pub const Conn = struct {
                 },
                 else => return err,
             };
-            return;
+            if (kind == .list or !conn.schemasStale()) return;
+            if (kind != .declared) {
+                errdefer conn.abandonBegin();
+                return conn.reloadSchemas();
+            }
+            // It has only the members it declared, and no cut. Its own
+            // begin came first, so that a recovery it needs has run, or was
+            // refused with that error.
+            conn.abandonBegin();
+            try conn.settleSchemas();
         }
     }
 
@@ -8859,26 +8865,33 @@ pub const Conn = struct {
         return n;
     }
 
-    /// Before a begin, outside any transaction: if SQLite may hold a schema
-    /// it read outside a cut, drop every schema and load them again inside a
-    /// read of every member at one cut. From then on a cookie names one
-    /// schema: only commits that were kept have been seen.
-    fn settleSchemas(conn: *Conn) Error!void {
-        if (!conn.schemas_raw or conn.settling or conn.mode != .cwal or fault.mutated("schema-no-discard")) return;
-        if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return;
-        conn.settling = true;
-        defer conn.settling = false;
-        try conn.beginRead(0);
-        errdefer conn.rollbackOpen();
+    /// SQLite may hold a schema it read outside a cut (`rawRead`).
+    fn schemasStale(conn: *const Conn) bool {
+        return conn.schemas_raw and !fault.mutated("schema-no-discard");
+    }
+
+    /// Inside a transaction that has every member at one cut, before its
+    /// first statement: drop every schema and load them again. From then on
+    /// a cookie names one schema: only commits that were kept have been
+    /// seen.
+    fn reloadSchemas(conn: *Conn) Error!void {
         try conn.dropSchemas();
         // Preparing a statement that names a table loads every schema. This
         // one reads no member itself.
+        const was_internal = conn.internal;
         conn.internal = true;
-        defer conn.internal = false;
+        defer conn.internal = was_internal;
         try conn.exec("select 1 from temp.sqlite_schema limit 0");
-        try conn.exec("commit");
         conn.schemas_raw = false;
         conn.stats.schema_settles += 1;
+    }
+
+    /// Outside any transaction, for a begin that has no cut of every member:
+    /// a read that reloads the schemas (`beginLoop`) and ends.
+    fn settleSchemas(conn: *Conn) Error!void {
+        try conn.beginRead(0);
+        errdefer conn.rollbackOpen();
+        try conn.exec("commit");
         // Test point: another writer changes a schema before this handle's
         // begin. That commit follows the one read here, so its cookie is
         // another one, and SQLite loads the schema again.
@@ -9060,7 +9073,6 @@ pub const Conn = struct {
         conn.autoCheckpoint();
         var restarts: u32 = 0;
         while (true) {
-            try conn.settleSchemas();
             conn.resetTxn();
             conn.takeVersions();
             if (conn.membershipStale(conn.cut_generation)) {
@@ -9070,7 +9082,11 @@ pub const Conn = struct {
                 continue;
             }
             const fenced = conn.cut_fence & conn.present;
-            if (fenced == 0) break;
+            if (fenced == 0) {
+                if (!conn.schemasStale()) break;
+                try conn.settleSchemas();
+                continue;
+            }
             if (restarts >= 8) return error.Fenced;
             restarts += 1;
             try conn.recoverFence(@ctz(fenced));
@@ -9592,12 +9608,20 @@ pub const Conn = struct {
     pub fn beginVacuum(conn: *Conn, commits: bool) Error!void {
         if (conn.role != .writer) return error.Sqlite;
         if (!commits) {
+            // It copies each table from the root page SQLite has cached.
+            if (conn.schemasStale()) try conn.settleSchemas();
             conn.internal = true;
             return;
         }
         if (c.sqlite3_get_autocommit(conn.db) == 0) return error.Sqlite;
         conn.resetTxn();
         try conn.acquireDeclared(conn.present, conn.present);
+        if (conn.schemasStale()) {
+            conn.releaseAll();
+            try conn.settleSchemas();
+            conn.resetTxn();
+            try conn.acquireDeclared(conn.present, conn.present);
+        }
         conn.decl_w = conn.present;
         conn.txn = .declared;
         conn.internal = true;
