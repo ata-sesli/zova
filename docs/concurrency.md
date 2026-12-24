@@ -316,6 +316,15 @@ chunks it commits while it streams, and the chunks that `cancel` (or
 `deinit` of an unfinished writer) removes again, leave the epoch unchanged:
 they belong to an object that is not stored yet.
 
+An object writer saves into the store that held the set's objects when the
+writer was opened. When a bind, a split or an unbind moves the set's objects
+elsewhere before `finish` commits, on any handle of a CWAL set, `finish`
+fails with `BoundStoreNotFound` and saves nothing; `write` can fail the same
+way while it stores chunks. Cancel the writer and write the object again with
+a new one.
+`cancel` also removes the chunks that a split moved to the new store. Without
+CWAL a writer notices only a change made on its own handle.
+
 In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
 commit protocol) open does not compare the epochs, because a crash (limit 1)
 or another handle's commit between open's reads of the two files (limit 2)
@@ -857,7 +866,8 @@ Notifications are in memory and never leave the process.
   first call on a handle reports a change. Inside an open transaction,
   commits by others show up after it ends. Call it to decide whether to
   re-read, instead of re-reading on a timer. The state belongs to the handle,
-  so callers that share a pool reader also share its answer.
+  so callers that share a pool reader also share its answer. On a CWAL set it
+  follows the stores that other handles bind, split or unbind.
 
 | Surface | Subscribe on a pool | Detect a change |
 | --- | --- | --- |

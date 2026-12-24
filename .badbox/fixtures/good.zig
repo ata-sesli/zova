@@ -21,3 +21,16 @@ fn copyInto(self: *Database, path: [:0]const u8) Error!void {
     defer self.endRead(read_scope);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn hasChanged(self: *Database) Error!bool {
+    try self.refreshStores();
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
+
+fn copyMembers(self: *Database) Error!void {
+    const scope = try self.beginRead(null);
+    defer self.endRead(scope);
+    try self.syncStores();
+    for (self.setMembers(&self.buffer)) |member| try self.copyMember(member);
+}
