@@ -2058,7 +2058,7 @@ fn occAcrossMembershipChange(statement: bool) !bool {
     const b = try cwal.Conn.open(paths.slice(), writer);
     defer b.close();
 
-    if (statement) try b.beginWriteStatement() else try b.beginOcc();
+    if (statement) try b.beginWriteStatement(true) else try b.beginOcc();
     if (!statement) try b.exec("insert into m1.t values (1, 'x')");
     a.testingBumpGeneration();
     const result = if (statement) b.exec("insert into m1.t values (1, 'x')") else b.commit();
@@ -2103,7 +2103,7 @@ fn beginAfterMembershipChange(kind: enum { occ, declared, read, statement }) !bo
         .occ => try b.beginOcc(),
         .declared => try b.beginDeclared(0b10, 0b10),
         .read => try b.beginRead(0),
-        .statement => try b.beginWriteStatement(),
+        .statement => try b.beginWriteStatement(true),
     }
     const refreshed = b.generation == page_generation and b.stats.generation_restarts == 1;
     const result = if (kind == .statement) b.exec("insert into m1.t values (1, 'x')") else blk: {

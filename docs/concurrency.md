@@ -652,11 +652,13 @@ On a CWAL set, also:
 - **A query left open after its transaction ended** keeps its older view of every
   member, for the whole handle: SQLite gives no newer one before the query ends.
   A later transaction would read that view too. So once another handle has
-  committed to any member since, `begin`, `BEGIN`, `beginImmediate`, a savepoint
-  and a write outside a transaction fail with `Conflict`, and nothing has
-  started. The handle's own commits do not count. Finish or close the open query
-  first, then begin again: trying again while it is open fails the same way. A
-  query outside a transaction still runs, on the older view; it fails with
+  committed to any member since, `begin`, `BEGIN`, `beginImmediate`, a savepoint,
+  a write outside a transaction and `backupTo` fail with `Conflict`. Nothing has
+  started then, so there is nothing to roll back: `COMMIT` and `ROLLBACK` say
+  that no transaction is active. The handle's own commits do not count. Finish
+  or close the open query first, then begin again: trying again while it is open
+  fails the same way. A query outside a transaction still runs, on the older
+  view, and so does any other statement that writes nothing. A query fails with
   `Conflict` if the open query has read only some of the members, as the others
   would be newer.
 - **A SQL function that writes** inside a query's step, such as

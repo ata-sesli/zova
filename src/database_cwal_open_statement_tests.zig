@@ -1000,6 +1000,13 @@ const old_view_cases = [_]Case{
         other_commit,
         Pair.Step{ 'a', "exec", copy_store, "Conflict" },
         Pair.Step{ 'a', "begin", "", "Conflict" },
+        // Nothing has started, and what writes nothing still runs.
+        Pair.Step{ 'a', "rollback", "", "SqliteError" },
+        Pair.Step{ 'a', "commit", "", "SqliteError" },
+        Pair.Step{ 'a', "exec", "rollback", "SqliteError" },
+        Pair.Step{ 'a', "exec", "release s", "SqliteError" },
+        Pair.Step{ 'a', "one", "pragma main.user_version", "0" },
+        Pair.Step{ 'a', "exec", copy_store, "Conflict" },
     } ++ again), .want = "1- 2- 3- 103a" },
     .{ .name = "a query, a rollback, then a write that reads the store", .where = .set, .steps = &.{
         .{ 'a', "open1", old_query, "row" },
