@@ -9178,6 +9178,15 @@ pub const Conn = struct {
         return null;
     }
 
+    /// Any statement that has started and not ended.
+    pub fn openStatement(conn: *const Conn) ?*c.sqlite3_stmt {
+        var statement = c.sqlite3_next_stmt(conn.db, null);
+        while (statement) |s| : (statement = c.sqlite3_next_stmt(conn.db, s)) {
+            if (c.sqlite3_stmt_busy(s) != 0) return s;
+        }
+        return null;
+    }
+
     /// A statement that joined an open write (`joined`) starts to read
     /// member m, whose read mark it has just locked. The members read
     /// before are still as they were read, and no commit of m is under way:
@@ -9291,7 +9300,8 @@ pub const Conn = struct {
                 conn.cut_win &= ~b;
             } else if (conn.r_sh & b != 0 or (!committed and conn.r_ex & b != 0)) conn.dropR(m);
         }
-        conn.stepCached(&conn.begin_stmt, "begin", null) catch {
+        const again = if (fault.mutated("read-not-reopened")) error.Io else conn.stepCached(&conn.begin_stmt, "begin", null);
+        again catch {
             conn.keep_read = false;
             conn.statement_read = null;
             conn.endStatement();

@@ -595,11 +595,12 @@ transaction. Outside one, on any database:
 - **`RETURNING`.** The rows of `INSERT`, `UPDATE` or `DELETE … RETURNING`, on a
   table of a member or a `TEMP` table, count only once the statement has ended
   without an error: its last step reported that there are no more rows, or its
-  reset succeeded. Finalizing it early also saves it, but not every binding
-  reports an error there (C's `zova_statement_finalize` and Go's `Close` do),
-  so step it to its end or reset it first.
-- **Copies.** `backupTo` and `compactTo` fail with `Busy` while a write on the
-  same handle has rows left.
+  reset succeeded. Closing it early also saves it, or returns the error:
+  `zova_statement_finalize` in C, `Close` in Go, `close` in Python and
+  JavaScript, `finalize` in the browser package. The statement is freed either
+  way. Zig's `deinit`, dropping a statement in Rust, closing the database, and
+  leaving a browser `iterate()` loop early do not return that error, so step it
+  to its end or reset it first there.
 
 On a CWAL set, also:
 
@@ -617,11 +618,16 @@ On a CWAL set, also:
   savepoints fail with `Busy` there.
 - **A SQL write while a query has rows left** is saved when the write ends, as
   in plain WAL, with one commit for each write. The query goes on and still does
-  not see other handles' commits. The write fails with `Conflict` if another
-  handle has committed to any member since the query started; the query must then
-  be started again before a write can succeed. The handle keeps the reservation
-  of each member it wrote until the query ends, so a loop that has written a
-  member can write it again, and other handles that write it get `Busy`.
+  not see other handles' commits. The query reads every member at one commit, so
+  the write depends on all of them, also on those that the SQL does not name. It
+  fails with `Conflict` if another handle has committed to any member since the
+  query started. Reading on does not help then: end the query and start it again,
+  or run the loop inside a transaction. The handle keeps the reservation
+  of each member it wrote until its last open query ends, so a loop that has
+  written a member can write it again. Until then, other handles that write that
+  member get `Busy`, and so does `BEGIN IMMEDIATE`, each after the busy timeout.
+  A write beside a query on another handle also fails, with `Busy` or `Conflict`,
+  while this handle keeps any member. Do not leave a query open after a write.
 - **`COMMIT`, `ROLLBACK`, `BEGIN` and `SAVEPOINT` while a query has rows left.**
   After a SQL write, `COMMIT` and `ROLLBACK` without a `BEGIN` fail, as in SQLite:
   the write is already saved. `BEGIN` and `SAVEPOINT` start a transaction at the

@@ -1492,7 +1492,13 @@ fn endQueryRead(coordination: *Coordination) sqlite.Error!void {
         return;
     };
     coordination.coordinator.wrote = false;
-    if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) return commitInRead(coordination, false);
+    // SQLite keeps its snapshots for every query that is still open, so the
+    // files written beside them stay this handle's until the last one ends
+    // (#658).
+    if (coordination.query_wrote and !mutated("first-query-ends-read")) conn.statement_read = conn.openStatement();
+    const goes_on = conn.statement_read != null;
+    if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) return commitInRead(coordination, goes_on);
+    if (goes_on) return;
     // It only read: a failed commit loses nothing.
     conn.exec("commit") catch conn.rollbackOpen();
 }
