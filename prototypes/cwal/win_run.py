@@ -40,11 +40,14 @@ ENV = {"guardcrash": {"CWAL_GUARD": "on", "CWAL_RESET": "pending", "CWAL_RESET_R
 
 # A mutation and the torture.py sections and options that catch it, in at most
 # 3 tries: some need a race (no-open-gate was missed in 1 of 5 runs).
-# no-ckpt-validate is caught only together with ckpt-past-cut (#416).
+# no-ckpt-validate is caught only together with ckpt-past-cut (#416), and
+# the root page's check hides the two mutations of the wal-index heads.
 # t6_run.py runs the mutations of recovery's repair lock.
 MUTATIONS = [
     ("no-late-alone", ["delaypoints"], []),
     ("no-backfill-check", ["delaypoints"], []),
+    ("no-early-heads,no-root-check", ["delaypoints"], []),
+    ("heads-process-wide,no-root-check", ["delaypoints"], []),
     ("no-ownership", ["ownership"], []),
     ("path-keyed-ownership", ["ownership"], []),
     ("no-ckpt-reset", ["ckptreset"], []),

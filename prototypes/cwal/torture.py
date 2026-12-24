@@ -1857,7 +1857,7 @@ def lose_snap_page(d):
         f.write(bytes(os.path.getsize(path)))
 
 
-def dp_r3(work, same_process):
+def dp_r3(work, same_process, keep_page=False):
     """R3. A dead writer's cross-file commit is published on main (window
     open) and an ordinary connection checkpoints it into main.db. The
     seqlock page is then lost (`lose_snap_page`), so an opener is not refused by the
@@ -1872,8 +1872,9 @@ def dp_r3(work, same_process):
     the late alone path is not reachable this way (dp_late_alone covers it).
     The opener must refuse at once, and the next opener, alone once the
     holder died, must see the checkpointed torn commit and refuse; neither
-    changes a WAL."""
-    name = "r3-proc" if same_process else "r3"
+    changes a WAL. With keep_page, that engine keeps its page, so the opener
+    does take the late alone path."""
+    name = ("r3-proc" if same_process else "r3") + ("-kept" if keep_page else "")
     d, h, err = torn_under_holder(work, name, "commit-sync-next")
     if err:
         kill(h)
@@ -1885,7 +1886,9 @@ def dp_r3(work, same_process):
             "os._exit(0)\n")
     ck = subprocess.run([sys.executable, "-c", code, os.path.join(d, "main.db")], capture_output=True, text=True).stdout.split()
     st = snap_state(d)
-    lose_snap_page(d)
+    keep_page = keep_page and multi_writer(st)
+    if not keep_page:
+        lose_snap_page(d)
     before = wal_sizes(d)
     args = ["nexec", d, "--files", 3, "--role", "reader", "--ready", 1] + (["--hold", other, "--hold-files", 2] if same_process else [])
     o, pf, reached = paused(args, d, extra_env={"CWAL_DEBUG": 1})
@@ -1897,7 +1900,7 @@ def dp_r3(work, same_process):
     late = "alone after mapping" in log
     seen = "torn commit already checkpointed" in log
     ckpt_ok = len(ck) == 3 and ck[0] == "0" and int(ck[2]) > 0 and ck[1] == ck[2]
-    if multi_writer(st):
+    if multi_writer(st) and not keep_page:
         refused = "shared page layout 0" in log and not seen
         o2 = run(args, {"CWAL_DEBUG": 1}, input="")
         alone_out = o2.stdout + o2.stderr
@@ -1977,6 +1980,8 @@ def delay_point_tests(work):
             ("no-late-alone: dead single-member commit, 3 files", *dp_late_alone_solo(work, 3)),
             ("R3: foreign checkpoint + late alone", *dp_r3(work, False)),
             ("R3: same, opener holds another set", *dp_r3(work, True)),
+            ("R3: the shared page kept", *dp_r3(work, False, True)),
+            ("R3: page kept, opener holds another set", *dp_r3(work, True, True)),
             ("R6: foreign ckpt during recovery, outsider dies", *dp_r6(work, "dies")),
             ("R6: same, outsider stays open", *dp_r6(work, "open")),
             ("R6: foreign ckpt attempt before truncation", *dp_r6(work, "truncate"))]
