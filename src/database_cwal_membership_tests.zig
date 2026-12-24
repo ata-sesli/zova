@@ -2198,12 +2198,12 @@ test "#656: a query sees no commit that died, whatever stands before its first w
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
-test "#684: an SQL transaction on a writer sees no commit that died, whatever stands before its first word" {
+test "#683, #684: an SQL transaction sees no commit that died, whatever stands before its first word" {
     if (!cwal_set.available) return error.SkipZigTest;
     var wrong: usize = 0;
     for ([_][:0]const u8{ "begin", "\xef\xbb\xbfbegin", ";/* c */savepoint s" }) |begin| {
         const counts = try deadCommitQueries(begin, "");
-        wrong += counts[1];
+        wrong += counts[0] + counts[1];
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }

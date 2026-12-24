@@ -1213,10 +1213,11 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
 
 /// Before any other statement in autocommit mode. After `Conflict`, a
 /// `ROLLBACK` is the caller's rollback (done, with nothing to run) and any
-/// other statement fails with `Conflict`. On a writer, SQL text that starts
-/// a transaction starts it as the API would: `BEGIN` and `SAVEPOINT`
-/// optimistic, `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE` declared exclusive
-/// on every member; the protocol runs it. Any other statement runs as its
+/// other statement fails with `Conflict`. SQL text that starts a transaction
+/// starts it as the API would, and the protocol runs it. On a writer,
+/// `BEGIN` and `SAVEPOINT` are optimistic, and `BEGIN IMMEDIATE` and `BEGIN
+/// EXCLUSIVE` declared exclusive on every member. On a reader, each is one
+/// read of every member (#683). Any other statement runs on a writer as its
 /// own optimistic transaction (`Conn.beginWriteStatement`), after the
 /// automatic checkpoint SQLite would run after commits.
 fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!bool {
@@ -1232,9 +1233,16 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
         return true;
     }
     coordination.preparable = false;
-    if (conn.role != .writer) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
-    switch (statementKind(statement)) {
+    const kind = statementKind(statement);
+    if (conn.role != .writer) {
+        if (kind == .other) return false;
+        conn.statement_read = null;
+        // SQLite runs `BEGIN IMMEDIATE` on a read-only file as a read.
+        conn.beginReadAs(0, if (kind == .begin_immediate) "begin" else sql) catch |err| return stepError(conn, err);
+        return true;
+    }
+    switch (kind) {
         .begin, .savepoint => {
             conn.statement_read = null;
             conn.beginOccAs(sql) catch |err| return stepError(conn, err);
