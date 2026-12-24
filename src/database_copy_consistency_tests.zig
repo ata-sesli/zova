@@ -342,3 +342,53 @@ test "a compact copy keeps an index on a registered SQL function while main does
     try std.testing.expect(try index.step() == .row);
     try std.testing.expectEqual(@as(i64, 1), index.columnInt64(0));
 }
+
+fn copyWith(db: *Database, dir: *Dir, copy: Interloper.Copy, files: bool) !void {
+    const path = try dir.path(5, "copy.zova");
+    return switch (copy) {
+        .backup => db.backupTo(path, .{ .store_files = files }),
+        .compact => db.compactTo(path, .{ .store_files = files }),
+        .compact_unverified => db.compactTo(path, .{ .store_files = files, .verify = false }),
+    };
+}
+
+test "a copy beside an unfinished RETURNING write is refused and the write keeps its rows (#662)" {
+    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| for ([_]bool{ false, true }) |stores| {
+        if (protocol == .cwal and !cwal_set.available) continue;
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        var db = if (stores)
+            try Database.open(try createSet(&dir, protocol))
+        else
+            try Database.createWithOptions(try dir.path(0, "main.zova"), .{ .commit_protocol = protocol });
+        defer db.deinit();
+        try db.exec("create table r(n integer primary key, id)");
+        try db.exec("create temp table own(n integer primary key, id)");
+
+        var count: i64 = 0;
+        for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
+            for ([_][:0]const u8{
+                "insert into r(id) values ('a'), ('b') returning n",
+                // A copy that began and rolled back a transaction of its own
+                // undid a write to a TEMP table as well.
+                "insert into own(id) values ('a'), ('b') returning n",
+            }) |sql| {
+                var write = try db.prepare(sql);
+                defer write.deinit();
+                try std.testing.expectEqual(.row, try write.step());
+                try std.testing.expectError(error.Busy, copyWith(&db, &dir, copy, files));
+                try expectNoCopy(&dir);
+                try std.testing.expectEqual(.row, try write.step());
+                try std.testing.expectEqual(.done, try write.step());
+            }
+            count += 2;
+            try std.testing.expectEqual(count, try readInt(&db, "select count(*) from r"));
+            try std.testing.expectEqual(count, try readInt(&db, "select count(*) from own"));
+        };
+        // The rows are committed, and nothing of the refused calls stays open.
+        try copyWith(&db, &dir, .backup, false);
+        var copied = try Database.open(try dir.path(5, "copy.zova"));
+        defer copied.deinit();
+        try std.testing.expectEqual(count, try readInt(&copied, "select count(*) from r"));
+    };
+}

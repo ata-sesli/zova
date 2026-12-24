@@ -3163,7 +3163,12 @@ pub const Database = struct {
     /// own new file beside the destination, `<stem>.<kind>s.<name>.zova`
     /// (for example `copy.vectors.images.zova`), bound to the copied main.
     /// None of those files may exist either.
+    ///
+    /// Fails with `Busy`, before it touches a file, while a write outside a
+    /// transaction still runs on this handle, such as an `insert` whose
+    /// `returning` rows are not all read.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
+        try self.refuseRunningWrite();
         try reserveDestinationZovaFile(destination_path);
         errdefer deleteDestinationFile(destination_path);
         var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
@@ -3242,8 +3247,10 @@ pub const Database = struct {
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
-    /// each into its own compacted file beside the destination.
+    /// each into its own compacted file beside the destination. A write that
+    /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
+        try self.refuseRunningWrite();
         try ensureDestinationZovaPathAvailable(destination_path);
         errdefer deleteDestinationFile(destination_path);
         var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
@@ -4093,6 +4100,16 @@ pub const Database = struct {
     /// set holds a read transaction open for one.
     fn refuseCallerTransaction(self: *Database) Error!void {
         if (inCallerTransaction(&self.sqlite_db)) return transactionActive(&self.sqlite_db);
+    }
+
+    /// Refuse a copy while a write outside a transaction still runs on this
+    /// handle. SQLite reports autocommit meanwhile, so the transaction the
+    /// copy begins would take the write in, and its end undo it (#662).
+    fn refuseRunningWrite(self: *Database) Error!void {
+        if (inCallerTransaction(&self.sqlite_db)) return;
+        if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) != sqlite.c.SQLITE_TXN_WRITE) return;
+        filesystem.setDetail(error.Busy, "a write is still running on this handle; read all its rows, or reset it, then copy", .{});
+        return error.Busy;
     }
 
     /// A copy of a CWAL set holds every store inline, so it is a plain
