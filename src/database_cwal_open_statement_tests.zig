@@ -552,6 +552,16 @@ const query_cases = [_]Case{
         .{ 'a', "next", "", "row" },
         .{ 'a', "done", "", ok },
     }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a refused write keeps no file from others", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'b', "exec", "insert into r values (19, 'b')", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+        .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+    }, .want = "1- 2- 3- 10a 19b 20b 21b" },
     .{ .name = "begin, and rollback, undo only what came after", .steps = &.{
         .{ 'a', "open", "select n from r", "row" },
         .{ 'a', "exec", "insert into r values (9, 'a')", ok },
