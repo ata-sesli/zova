@@ -190,8 +190,8 @@ def test_closing_a_write_early_says_why_it_was_not_saved(cwal_set, tmp_path, pro
     path = cwal_set
     if protocol == "plain_wal":
         path = tmp_path / "plain.zova"
-        zova.Database.create(path, commit_protocol="plain_wal").close()
-    with zova.Database.open(path) as db:
+        zova.Database.create(str(path), commit_protocol="plain_wal").close()
+    with zova.Database.open(str(path)) as db:
         db.exec(
             "pragma foreign_keys = on; create table p(a primary key);"
             " create table c(a references p deferrable initially deferred)"
