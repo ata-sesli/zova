@@ -31,3 +31,8 @@ fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
     c.sqlite3_result_text(ctx, row.id.ptr, @intCast(row.id.len), null);
     c.sqlite3_result_blob64(ctx, row.key.ptr, row.key.len, null);
 }
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    const text = sqlAfterTrivia(std.mem.span(c.sqlite3_sql(statement) orelse return false));
+    return std.ascii.startsWithIgnoreCase(text, "pragma");
+}

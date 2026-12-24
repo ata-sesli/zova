@@ -48,3 +48,8 @@ fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
     sqlite.resultText(ctx, row.id);
     c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
 }
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("pragma");
+}

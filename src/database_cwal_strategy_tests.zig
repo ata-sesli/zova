@@ -229,6 +229,42 @@ test "a ROLLBACK ends a Conflict whatever stands before its first word (#656)" {
     }
 }
 
+/// Everything SQLite accepts before the first word of a statement.
+const sql_starts = [_][]const u8{ "", ";", "-- c\n", "/* c */", "\xef\xbb\xbf", ";/* c */", "\xef\xbb\xbf ; -- c\n ;" };
+
+test "SQL that starts a transaction does so whatever stands before its first word (#684)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+    var a = try Database.open(paths.main);
+    defer a.deinit();
+    var b = try Database.open(paths.main);
+    defer b.deinit();
+
+    const Case = struct { words: []const u8, immediate: bool = false };
+    for (sql_starts) |start| for ([_]Case{
+        .{ .words = "begin" },
+        .{ .words = "Begin/**/deferred" },
+        .{ .words = "savepoint s" },
+        .{ .words = "begin immediate", .immediate = true },
+        .{ .words = "BEGIN/* c */EXCLUSIVE", .immediate = true },
+    }) |case| {
+        var buffer: [64]u8 = undefined;
+        const sql = try std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ start, case.words }, 0);
+        errdefer std.debug.print("\"{f}\"\n", .{std.zig.fmtString(sql)});
+        try b.exec(sql);
+        try std.testing.expectEqualStrings(if (case.immediate) "declared" else "occ", strategy(&b));
+        if (!case.immediate) {
+            _ = try rows(&b);
+            try a.exec("insert into t values (1)");
+            try std.testing.expectError(error.Conflict, b.exec("insert into t values (2)"));
+        }
+        try b.exec("rollback");
+    };
+}
+
 test "a commit whose snapshot another writer changed returns Conflict" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

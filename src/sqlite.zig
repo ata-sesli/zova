@@ -86,12 +86,12 @@ pub fn sqlAfterTrivia(sql: []const u8) []const u8 {
 
 /// The words of one SQL statement, comments skipped: an identifier or
 /// keyword, a quoted name with its quotes, or any other byte.
-const SqlWords = struct {
+pub const SqlWords = struct {
     rest: []const u8,
 
     /// The words of `statement` from its first keyword: SQLite accepts empty
     /// statements before it.
-    fn of(statement: *c.sqlite3_stmt) SqlWords {
+    pub fn of(statement: *c.sqlite3_stmt) SqlWords {
         var words: SqlWords = .{ .rest = std.mem.span(c.sqlite3_sql(statement) orelse return .{ .rest = "" }) };
         while (true) {
             const before = words;
@@ -120,7 +120,7 @@ const SqlWords = struct {
     }
 
     /// Skip the next word if it is `keyword`.
-    fn skip(self: *SqlWords, keyword: []const u8) bool {
+    pub fn skip(self: *SqlWords, keyword: []const u8) bool {
         var after = self.*;
         if (!std.ascii.eqlIgnoreCase(after.next() orelse return false, keyword)) return false;
         self.* = after;
