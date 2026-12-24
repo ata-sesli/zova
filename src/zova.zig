@@ -3642,7 +3642,11 @@ pub const Database = struct {
     }
 
     /// Move main's own data of `kind` into a new store file at `path`, bound
-    /// as `name`. No store of `kind` may be bound yet (`BoundStoreExists`).
+    /// as `name`. No store of `kind` may be bound yet (`BoundStoreExists`), and
+    /// `path` must not exist (`DestinationExists`). A split of a CWAL set also
+    /// takes an existing file that is an empty store of `kind` and was never
+    /// bound, such as the one an interrupted split leaves, so the same split
+    /// can be repeated.
     pub fn splitNamedStore(self: *Database, kind: StoreKind, name: []const u8, path: [:0]const u8) Error!SplitStoreResult {
         return switch (kind) {
             .object => .{ .object = try self.splitStore(.object, name, path) },
@@ -4539,6 +4543,39 @@ pub const Database = struct {
 
     const CwalBind = enum { bind, split };
 
+    /// Fail with `DestinationExists` unless `store` is a store of `kind` as
+    /// `create` leaves it: no row, never bound, and nothing Zova does not
+    /// own. A CWAL split that stopped before its commit leaves such a file.
+    fn expectUnusedStore(kind: StoreKind, store: *sqlite.Database) Error!void {
+        const unused = isUnusedStore(kind, store) catch |err| switch (err) {
+            error.Busy, error.Locked, error.Interrupt, error.OutOfMemory => return err,
+            else => false,
+        };
+        if (!unused) return error.DestinationExists;
+    }
+
+    fn isUnusedStore(kind: StoreKind, store: *sqlite.Database) Error!bool {
+        std.heap.c_allocator.free(try kind.validateStandaloneAlloc(std.heap.c_allocator, store));
+        if (try metadataValueAlloc(std.heap.c_allocator, store, "bound_set_id")) |value| {
+            std.heap.c_allocator.free(value);
+            return false;
+        }
+        switch (kind) {
+            inline else => |k| {
+                const counts = try StoreStorage(k).counts(store, .main);
+                if (!std.meta.eql(counts, std.mem.zeroes(@TypeOf(counts)))) return false;
+            },
+        }
+        var foreign = try store.prepare("select 1 from sqlite_schema where name not like '\\_zova\\_%' escape '\\' and name not like 'sqlite\\_%' escape '\\' limit 1");
+        defer foreign.deinit();
+        return try foreign.step() == .done;
+    }
+
+    fn splitDestinationInUse(path: [:0]const u8) Error {
+        filesystem.setDetail(error.DestinationExists, "{s} already exists and is not an empty store that was never bound, so the split moved nothing and main still has every row", .{path});
+        return error.DestinationExists;
+    }
+
     /// A CWAL bind's check, on the plain connection `cwal_set.prepareStore`
     /// opens to the file before changing it, that the file is a store of
     /// `kind` the set does not bind yet: the checks step 8 repeats in the
@@ -4546,8 +4583,11 @@ pub const Database = struct {
     const StoreIdentityCheck = struct {
         db: *Database,
         kind: StoreKind,
+        /// A split into a file that already existed: it must be unused.
+        unused: bool,
 
         pub fn check(self: StoreIdentityCheck, store: *sqlite.Database) Error!void {
+            if (self.unused) try expectUnusedStore(self.kind, store);
             const store_id = try self.kind.validateStandaloneAlloc(std.heap.c_allocator, store);
             defer std.heap.c_allocator.free(store_id);
             const read_scope = try self.db.beginRead(Footprint.readOf(0));
@@ -4596,21 +4636,35 @@ pub const Database = struct {
         const schema = kind.schema(name, slot);
 
         // Step 5.
+        var created = false;
         if (mode == .split) {
-            try storage.create(path);
-            cwal_set.createdOutside(path);
+            if (storage.create(path)) |_| {
+                created = true;
+                cwal_set.createdOutside(path);
+            } else |err| {
+                if (err != error.DestinationExists) return err;
+                if (try cwal_set.isProtected(path)) return splitDestinationInUse(path);
+            }
         }
         var key_written = false;
         var grown = false;
         var undo = true;
         errdefer if (undo) {
             cwal_set.undoBind(conn, &self.sqlite_db, slot, if (replicated) path else null, key_written, grown);
-            if (mode == .split and !key_written) deleteDestinationFile(path);
+            if (created and !key_written) deleteDestinationFile(path);
             self.syncStores() catch {};
         };
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
-        try cwal_set.prepareStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind });
+        const existing = mode == .split and !created;
+        cwal_set.prepareStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind, .unused = existing }) catch |err| {
+            // Of an existing file, only an unused store is taken.
+            if (existing) switch (err) {
+                error.DestinationExists, error.MemberOwned, error.BoundStoreExists => return splitDestinationInUse(path),
+                else => {},
+            };
+            return err;
+        };
         cwal_set.hit("bind-prepared");
 
         // Step 6.
