@@ -2194,3 +2194,177 @@ test "#656: a query sees no commit that died, whatever stands before its first w
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
+
+/// A commit of main and the store by another process that dies or pauses on
+/// the way, started before a copy or when the copy's `VACUUM INTO` starts,
+/// which is after the copy's earlier reads of the set.
+const CommitBesideCopy = struct {
+    main: [:0]const u8,
+    dir: [:0]const u8,
+    /// `CWAL_CRASH_AT` or `CWAL_PAUSE`, and its value.
+    hook: [2][:0]const u8,
+    child: ?test_child.Child = null,
+    ended: ?Outcome = null,
+    failed: ?anyerror = null,
+
+    const Copy = struct {
+        compact: bool = false,
+        files: bool = false,
+        at_vacuum: bool = false,
+
+        const all = [_]Copy{
+            .{},
+            .{ .files = true },
+            .{ .compact = true },
+            .{ .compact = true, .files = true },
+            // A copy into store files runs no `VACUUM INTO` on the set.
+            .{ .compact = true, .at_vacuum = true },
+        };
+    };
+
+    fn commit(main: [:0]const u8, hook: [:0]const u8, value: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        cwal_child.setHooks(&.{.{ hook, value }});
+        try db.begin();
+        try db.exec("insert into t values (1)");
+        try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+        try db.commit();
+    }
+
+    /// Returns once the process has ended, or paused.
+    fn start(self: *CommitBesideCopy) !void {
+        self.child = try cwal_child.spawn(commit, .{ self.main, self.hook[0], self.hook[1] }, .{ .env = &.{ .{ "CWAL_PAUSE_DIR", self.dir }, .{ "CWAL_LABEL", "w" } } });
+        if (std.mem.eql(u8, self.hook[0], "CWAL_CRASH_AT")) {
+            self.ended = try cwal_child.outcome(&self.child.?);
+            return;
+        }
+        var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const reached = try std.fmt.bufPrintSentinel(&buffer, "{s}/w.{s}.reached", .{ self.dir, self.hook[1] }, 0);
+        var waited: usize = 0;
+        while (!os.exists(reached)) : (waited += 1) {
+            if (waited > 15_000) return error.Timeout;
+            sleepMs(1);
+        }
+    }
+
+    fn deinit(self: *CommitBesideCopy) void {
+        if (self.child) |*child| child.kill();
+    }
+
+    /// Let a paused process finish its commit.
+    fn finish(self: *CommitBesideCopy) !void {
+        var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const go = try std.fmt.bufPrintSentinel(&buffer, "{s}/w.{s}.go", .{ self.dir, self.hook[1] }, 0);
+        os.close(try os.open(go, .{ .access = .write, .create = true }));
+        try std.testing.expectEqual(Outcome.finished, try cwal_child.outcome(&self.child.?));
+    }
+
+    fn onStatement(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, sql: ?*anyopaque) callconv(.c) c_int {
+        const self: *CommitBesideCopy = @ptrCast(@alignCast(context.?));
+        const text: [*:0]const u8 = @ptrCast(sql.?);
+        if (self.child == null and self.failed == null and std.mem.startsWith(u8, std.mem.span(text), "vacuum into"))
+            self.start() catch |err| {
+                self.failed = err;
+            };
+        return 0;
+    }
+
+    /// Copy `db`, which was open before the other process started. Returns
+    /// which members of the copy hold the commit: main, the store.
+    fn run(self: *CommitBesideCopy, db: *Database, copy: Copy, out: [:0]const u8) ![2]bool {
+        if (copy.at_vacuum) {
+            _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT, onStatement, self);
+        } else try self.start();
+        const copied = if (copy.compact)
+            db.compactTo(out, .{ .verify = false, .store_files = copy.files })
+        else
+            db.backupTo(out, .{ .verify = false, .store_files = copy.files });
+        _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+        if (self.failed) |err| return err;
+        try std.testing.expect(self.child != null);
+        try copied;
+        var check = try Database.open(out);
+        defer check.deinit();
+        try std.testing.expect(try check.hasVector("v", "a"));
+        return holds(&check);
+    }
+
+    fn holds(db: *Database) ![2]bool {
+        var stmt = try db.sqlite_db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        return .{ stmt.columnInt64(0) == 1, try db.hasVector("v", "b") };
+    }
+};
+
+test "a copy holds no commit that died, whichever step it died at (#655)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (CommitBesideCopy.Copy.all) |copy| {
+        var wrong: usize = 0;
+        var rolled_back: usize = 0;
+        var at: u64 = 1;
+        while (true) : (at += 1) {
+            var d = Dir.init();
+            defer d.deinit();
+            const main = try d.path("main.zova");
+            try createSet(main, try d.path("store.zova"));
+            var at_buf: [24]u8 = undefined;
+            var beside: CommitBesideCopy = .{ .main = main, .dir = ".", .hook = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) } };
+            defer beside.deinit();
+            const copied = copied: {
+                var db = try Database.open(main);
+                defer db.deinit();
+                try db.exec("create table t(x)");
+                break :copied beside.run(&db, copy, try d.path("copy.zova")) catch |err| {
+                    std.debug.print("{any}: death at event {d}: {t}\n", .{ copy, at, err });
+                    return err;
+                };
+            };
+            switch (beside.ended.?) {
+                .finished => break,
+                .failed => return error.TestUnexpectedResult,
+                .killed => {},
+            }
+            var db = try Database.open(main);
+            defer db.deinit();
+            const kept = try CommitBesideCopy.holds(&db);
+            try std.testing.expectEqual(kept[0], kept[1]);
+            if (!kept[0]) rolled_back += 1;
+            // A commit durable but not yet published appears at recovery.
+            if (copied[0] != copied[1] or (copied[0] and !kept[0])) wrong += 1;
+        }
+        std.debug.print("{any}: {d} deaths, {d} rolled back, {d} wrong copies\n", .{ copy, at - 1, rolled_back, wrong });
+        try std.testing.expect(rolled_back != 0);
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+    }
+}
+
+test "a copy holds nothing of a commit that has published main but not the set (#655)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // sync-m1: main is published and the store is not. phase2: both are, and
+    // the commit does not count for the set yet.
+    for ([_][:0]const u8{ "sync-m1", "phase2" }) |point| for (CommitBesideCopy.Copy.all) |copy| {
+        // Compacting starts with a write to the set, which waits for the
+        // other commit to end.
+        if (copy.compact and !copy.files and !copy.at_vacuum) continue;
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try createSet(main, try d.path("store.zova"));
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try std.fmt.bufPrintSentinel(&dir_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path[0..]}, 0);
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        var beside: CommitBesideCopy = .{ .main = main, .dir = dir, .hook = .{ "CWAL_PAUSE", point } };
+        defer beside.deinit();
+        const copied = beside.run(&db, copy, try d.path("copy.zova")) catch |err| {
+            std.debug.print("{any}: writer paused at {s}: {t}\n", .{ copy, point, err });
+            return err;
+        };
+        try std.testing.expectEqual([2]bool{ false, false }, copied);
+        try beside.finish();
+        try std.testing.expectEqual([2]bool{ true, true }, try CommitBesideCopy.holds(&db));
+    };
+}

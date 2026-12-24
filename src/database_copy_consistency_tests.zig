@@ -393,6 +393,41 @@ test "a copy beside an unfinished RETURNING write is refused and the write keeps
     };
 }
 
+test "a copy is refused beside a write that a rollback left open, and holds what the original has once it is closed (#662)" {
+    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
+        if (protocol == .cwal and !cwal_set.available) continue;
+        for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
+            var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+            defer dir.tmp.cleanup();
+            const main = try createSet(&dir, protocol);
+            var db = try Database.open(main);
+            defer db.deinit();
+            try db.begin();
+            {
+                var write = try db.prepare("insert into t values (1), (2) returning x");
+                defer write.deinit();
+                try std.testing.expectEqual(.row, try write.step());
+                try db.rollback();
+                // SQLite commits this one only when `write` ends too.
+                try db.exec("insert into graph_store._zova_graph_nodes(graph_key, node_id, kind, target_type, created_order) select graph_key, 'late', 'k', 'none', 100 from graph_store._zova_graphs");
+                try std.testing.expectError(error.Busy, copyWith(&db, &dir, copy, files));
+                try expectNoCopy(&dir);
+            }
+            try copyWith(&db, &dir, copy, files);
+            // Whether the late row is saved is for #657 and #658: the copy
+            // must hold what another handle finds in the original.
+            var original = try Database.open(main);
+            defer original.deinit();
+            var copied = try Database.open(try dir.path(5, "copy.zova"));
+            defer copied.deinit();
+            try std.testing.expectEqual(@as(i64, 0), try readInt(&original, "select count(*) from t"));
+            try std.testing.expectEqual(@as(i64, 0), try readInt(&copied, "select count(*) from t"));
+            const kept = try original.hasGraphNode("g", "late");
+            try std.testing.expectEqual(kept, try copied.hasGraphNode("g", "late"));
+        };
+    }
+}
+
 test "a copy inside a transaction holds no uncommitted change, and one that only read still copies (#665)" {
     for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
         if (protocol == .cwal and !cwal_set.available) continue;

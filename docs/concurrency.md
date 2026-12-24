@@ -232,6 +232,11 @@ and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
 - **An immediate transaction avoids both no-wait cases.** It takes the write
   lock before reading, and Zova's own write calls already do so when no
   transaction is open.
+- **A backup or compaction can return `Busy` for a write on its own handle.**
+  It does, and writes no file, while a write outside a transaction still runs
+  there, such as an `insert` whose `returning` rows are not all read. Waiting
+  does not help: read the rows or reset the statement, then copy again. See
+  [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
 
 On a CWAL set (see below), four more errors can occur:
 
