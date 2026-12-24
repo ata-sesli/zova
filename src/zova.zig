@@ -2890,7 +2890,8 @@ pub const Database = struct {
     /// returns the callback error unless cleanup itself fails. A release that
     /// fails, such as a commit that breaks a deferred foreign key, is undone in
     /// the same way, and its error is returned. No transaction this call
-    /// started stays open; one the caller opened does.
+    /// started stays open or, after a `Conflict`, blocks the handle; one the
+    /// caller opened does.
     pub fn withSavepoint(
         self: *Database,
         name: []const u8,
@@ -2900,8 +2901,9 @@ pub const Database = struct {
         const owned = !inCallerTransaction(&self.sqlite_db);
         try self.savepoint(name);
         // A write the callback left running blocks every release, so only a
-        // rollback ends the transaction then.
-        defer if (owned and inCallerTransaction(&self.sqlite_db)) self.rollback() catch {};
+        // rollback ends the transaction then. After a `Conflict` on a CWAL
+        // set, only a rollback makes the handle usable again.
+        defer if (owned and (inCallerTransaction(&self.sqlite_db) or self.sqlite_db.conflicted())) self.rollback() catch {};
         callback(context) catch |callback_err| {
             self.rollbackToSavepoint(name) catch |cleanup_err| return cleanup_err;
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;

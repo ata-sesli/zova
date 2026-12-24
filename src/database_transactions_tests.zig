@@ -256,3 +256,48 @@ test "a savepoint helper whose release fails leaves no transaction of its own op
         try std.testing.expectEqual(@as(i64, 3), try testingCount(&other, "select count(*) from parent"));
     }
 }
+
+test "a savepoint helper that ends in a conflict blocks only the caller's own transaction (#664)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Ctx = struct {
+        db: *Database,
+        other: *Database,
+        ignore: bool = false,
+
+        fn conflict(self: *@This()) Error!void {
+            _ = testingCount(self.db, "select count(*) from t") catch return error.Misuse;
+            self.other.exec("insert into t values (1)") catch return error.Misuse;
+            self.db.exec("insert into t values (100)") catch |err| {
+                if (!self.ignore) return err;
+            };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "savepoint-conflict.zova");
+    var db = try Database.createWithOptions(path, .{ .commit_protocol = .cwal });
+    defer db.deinit();
+    try db.exec("create table t(v integer)");
+    var other = try Database.open(path);
+    defer other.deinit();
+
+    // `ignore`: the callback hides the error, so the release meets it.
+    for ([_]bool{ false, true }, 1..) |ignore, round| {
+        var ctx: Ctx = .{ .db = &db, .other = &other, .ignore = ignore };
+        try std.testing.expectError(error.Conflict, db.withSavepoint("sp", &ctx, Ctx.conflict));
+        try db.exec("insert into t values (10)");
+        try std.testing.expectEqual(@as(i64, @intCast(round)), try testingCount(&other, "select count(*) from t where v = 10"));
+
+        // The caller's transaction waits for the caller's rollback, also when
+        // the helper runs again.
+        try db.begin();
+        try std.testing.expectError(error.Conflict, db.withSavepoint("sp", &ctx, Ctx.conflict));
+        try std.testing.expectError(error.Conflict, db.withSavepoint("sp", &ctx, Ctx.conflict));
+        try std.testing.expectError(error.Conflict, db.exec("insert into t values (100)"));
+        try std.testing.expectError(error.Conflict, db.commit());
+        try db.rollback();
+        try db.exec("insert into t values (20)");
+    }
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&other, "select count(*) from t where v = 100"));
+}
