@@ -4182,6 +4182,7 @@ pub const Database = struct {
     /// Refuse a copy inside a transaction that wrote a file of the set.
     /// SQLite's page copy refuses a file with uncommitted changes, but a
     /// store copied with SQL would bring them along (#665).
+    // badbox-ignore zig/stale-store-list: every caller has updated the list
     fn refuseUncommittedSetWrite(self: *Database) Error!void {
         var buffer: [max_set_members]wal_mode.Member = undefined;
         for (self.setMembers(&buffer)) |member| {
@@ -4227,6 +4228,7 @@ pub const Database = struct {
     /// share one transaction, so another handle's commit cannot leave the
     /// copy of one store with rows of two commits (#655).
     // badbox-ignore zig/autocommit-is-not-idle: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else
+    // badbox-ignore zig/stale-store-list: every caller has updated the list
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
         if (!self.copiesInline()) return error.Misuse;

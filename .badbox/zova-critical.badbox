@@ -72,6 +72,27 @@ rule zig/autocommit-is-not-idle for zig {
   }
 }
 
+# #668: a copy, a checkpoint and `hasChanged` listed the set's members as this
+# handle last saw them, and missed a store that another handle had bound since.
+# A helper whose caller has updated the list is right, so this one is only a
+# reminder.
+rule zig/stale-store-list for zig {
+  summary "The set's members are listed without updating the list first"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\.setMembers$"
+  where group lacks any {
+    code(db) `db.refreshStores()`
+    code(db) `db.syncStores()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity info
+    message "Another handle can have bound, split or unbound a store; call `refreshStores`, or `syncStores` inside the read, first"
+    evidence "uses of the store list"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -102,4 +123,12 @@ test zig/store-copy-without-set-read "accepts a copy inside a read" {
 test zig/autocommit-is-not-idle "reports an autocommit check" {
   input "fixtures/bad.zig"
   expect findings 1
+}
+test zig/stale-store-list "reports members listed without an update" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/stale-store-list "accepts members listed after an update" {
+  input "fixtures/good.zig"
+  expect findings 0
 }

@@ -15,3 +15,8 @@ fn compactTo(self: *Database, path: [:0]const u8) Error!void {
     try self.vacuumInto(path);
     try self.inlineBoundStoresIntoDestination(path, null);
 }
+
+fn hasChanged(self: *Database) Error!bool {
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
