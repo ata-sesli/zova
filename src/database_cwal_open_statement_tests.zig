@@ -1013,6 +1013,19 @@ const old_view_cases = [_]Case{
         } ++ again),
         .want = "1- 2- 3- 103a",
     },
+    .{
+        .name = "a function that writes inside a statement that only reads",
+        .where = .set,
+        .steps = &(.{
+            Pair.Step{ 'a', "exec", "pragma ignore_check_constraints = on; create temp table chk(x check(call('a insert into r select 100 + count(*), ''a'' from vector_store.v'))); insert into chk values (1); pragma ignore_check_constraints = off", ok },
+        } ++ left_open ++ .{
+            other_commit,
+            // Its integrity check calls the function; the error is the function's.
+            Pair.Step{ 'a', "one", "pragma temp.integrity_check", "SqliteError" },
+            Pair.Step{ 'a', "one", "select count(*) from r where n > 100", "0" },
+        } ++ again),
+        .want = "1- 2- 3- 103a",
+    },
     .{ .name = "a query, a rollback, then a write that reads the store", .where = .set, .steps = &.{
         .{ 'a', "open1", old_query, "row" },
         .{ 'a', "begin", "", ok },
