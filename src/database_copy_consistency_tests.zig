@@ -81,6 +81,24 @@ fn members(db: *Database, i: u32) ![4]bool {
     return .{ in_main, try db.hasObject(zova.objectId(id)), try db.hasVector("v", id), node };
 }
 
+/// Every table of each store in the copy `db` is from the same commit: each
+/// commit adds one row to each of them, and `createSet` one more node.
+fn expectWholeStores(db: *Database) !void {
+    const Table = struct { []const u8, i64 };
+    for ([_][]const Table{
+        &.{ .{ "objects", 0 }, .{ "chunks", 0 }, .{ "object_chunks", 0 } },
+        &.{ .{ "graph_edges", 0 }, .{ "graph_nodes", 1 } },
+    }) |tables| {
+        var first: ?i64 = null;
+        for (tables) |table| {
+            var buffer: [64]u8 = undefined;
+            const count = try readInt(db, try std.fmt.bufPrintSentinel(&buffer, "select count(*) from _zova_{s}", .{table[0]}, 0)) - table[1];
+            try std.testing.expectEqual(first orelse count, count);
+            first = count;
+        }
+    }
+}
+
 /// Acts at step `at` of a copy: a statement the copying handle starts, or a
 /// progress event. The other handle's `next` commit, a cancel, or an
 /// interrupted statement.
@@ -138,7 +156,7 @@ const Interloper = struct {
     }
 };
 
-fn pragma(db: *Database, sql: [:0]const u8) !i64 {
+fn readInt(db: *Database, sql: [:0]const u8) !i64 {
     var stmt = try db.sqlite_db.prepare(sql);
     defer stmt.deinit();
     try std.testing.expect(try stmt.step() == .row);
@@ -182,7 +200,8 @@ fn commitSweep(protocol: Database.CommitProtocol, copy: Interloper.Copy) !usize 
         var check = try Database.openWithOptions(out, .{ .read_only = true });
         defer check.deinit();
         try std.testing.expectEqual(@as([4]bool, @splat(true)), try members(&check, 1));
-        if (copy != .backup) try std.testing.expectEqual(@as(i64, 2), try pragma(&check, "pragma main.auto_vacuum"));
+        if (copy != .backup) try std.testing.expectEqual(@as(i64, 2), try readInt(&check, "pragma main.auto_vacuum"));
+        try expectWholeStores(&check);
         const got = try members(&check, i);
         // An object whose chunks are missing fails here.
         if (got[1]) {
@@ -202,10 +221,10 @@ fn commitSweep(protocol: Database.CommitProtocol, copy: Interloper.Copy) !usize 
     return mixed;
 }
 
-test "a compact copy of a CWAL set holds one state, whenever another handle commits" {
+test "a copy of a CWAL set holds one state, whenever another handle commits" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(usize, 0), try commitSweep(.cwal, .compact));
-    try std.testing.expectEqual(@as(usize, 0), try commitSweep(.cwal, .compact_unverified));
+    for ([_]Interloper.Copy{ .compact, .compact_unverified, .backup }) |copy|
+        try std.testing.expectEqual(@as(usize, 0), try commitSweep(.cwal, copy));
 }
 
 test "a copy of a plain set holds each store at one state, whenever another handle commits" {
