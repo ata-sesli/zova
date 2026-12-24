@@ -34,13 +34,15 @@ pub const File = struct {
     name: []const u8 = "",
 
     /// Fails with `DestinationExists` when a file has the final name, or a
-    /// deleted database left its WAL or journal there. Writes nothing.
+    /// deleted database left its WAL, journal or commits there
+    /// (`refuseLeftCommits`). Writes nothing.
     /// Takes `final`, also when it fails.
-    fn init(final: [:0]u8) Error!File {
+    fn init(final: [:0]u8, member: Member) Error!File {
         errdefer allocator.free(final);
         try paths.ensureDestinationZovaPathAvailable(final);
         if (paths.wasm_opfs) return .{ .final = final, .unfinished = allocator.dupeSentinel(u8, final, 0) catch return error.OutOfMemory };
         try refuseLeftWal(final);
+        try refuseLeftCommits(final, member);
         var random: [8]u8 = undefined;
         sqlite.c.sqlite3_randomness(random.len, &random);
         return .{ .final = final, .unfinished = std.fmt.allocPrintSentinel(allocator, "{s}.{x}" ++ paths.unfinished_suffix, .{ final, &random }, 0) catch return error.OutOfMemory };
@@ -55,7 +57,7 @@ pub const File = struct {
     /// Create a second file for the same final name, to write another
     /// version of this one into.
     pub fn sibling(self: *const File) Error!File {
-        var file: File = try .init(allocator.dupeSentinel(u8, self.final, 0) catch return error.OutOfMemory);
+        var file: File = try .init(allocator.dupeSentinel(u8, self.final, 0) catch return error.OutOfMemory, .main);
         errdefer file.deinit();
         try file.create();
         return file;
@@ -67,6 +69,7 @@ pub const File = struct {
             // gone. A WAL with pages would stay behind under the old name.
             if (!publication.removeSidecars(self.unfinished, true)) return error.CantOpen;
             try refuseLeftWal(self.final);
+            try refuseLeftCommits(self.final, if (self.name.len == 0) .main else .store);
             try renameNew(self.unfinished, self.final);
         }
         self.published = true;
@@ -95,7 +98,7 @@ pub const CopyFiles = struct {
 
     /// Check the name of a copy at `path`. `create` makes the files.
     pub fn init(path: [:0]const u8) Error!CopyFiles {
-        return .{ .main = try .init(allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory) };
+        return .{ .main = try .init(allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory, .main) };
     }
 
     /// Delete every file of a copy that did not complete.
@@ -137,7 +140,7 @@ pub const CopyFiles = struct {
     pub fn addStore(self: *CopyFiles, kind: bound_stores.StoreKind, name: []const u8) Error!void {
         const stem = self.main.final[0 .. self.main.final.len - ".zova".len];
         const store = &self.stores[self.count];
-        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory);
+        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory, .store);
         store.kind = kind;
         store.name = store.final[store.final.len - ".zova".len - name.len ..][0..name.len];
         self.count += 1;
@@ -206,6 +209,31 @@ fn refuseLeftWal(final: []const u8) Error!void {
         };
         if (stat.size == 0) continue;
         filesystem.setDetail(error.DestinationExists, "{s} holds pages of a database that was at {s}; delete it, or copy to another name", .{ path, final });
+        return error.DestinationExists;
+    }
+}
+
+/// Whether a file is the main database of its set.
+pub const Member = enum { main, store };
+
+/// Fails with `DestinationExists` when a deleted database left prepared
+/// transactions or a replication WAL with commits at `final` (#687), which
+/// Zova never deletes. Beside the prepares no writable open accepts a main
+/// file; a store's are never read. Beside the WAL replication cannot be
+/// enabled, and a set where that failed opens no more. A directory without
+/// a live prepare, or a WAL without a frame, does not count. Writes nothing.
+pub fn refuseLeftCommits(final: []const u8, member: Member) Error!void {
+    if (comptime !cwal_set.available) return;
+    const prepared = if (member == .store) 0 else cwal_set.leftPrepares(final) catch |err| {
+        filesystem.setDetail(err, "{s}-prep cannot be read, so Zova cannot tell whether it holds prepared transactions; delete it, or use another name", .{final});
+        return err;
+    };
+    if (prepared != 0) {
+        filesystem.setDetail(error.DestinationExists, "{s}-prep holds {d} prepared transaction(s) of a database that was at {s}; delete it, or use another name", .{ final, prepared, final });
+        return error.DestinationExists;
+    }
+    if (try cwal_set.leftReplicationWal(final)) {
+        filesystem.setDetail(error.DestinationExists, "{s}" ++ cwal_set.hidden_wal_suffix ++ " holds commits of a replicating database that was at {s}; delete it, or use another name", .{ final, final });
         return error.DestinationExists;
     }
 }

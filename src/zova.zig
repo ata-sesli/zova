@@ -636,7 +636,13 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// it is a CWAL set, and its `application_id` is the protocol's, not the
 /// source's. Source schema objects with `_zova_` names are rejected because
 /// that namespace is reserved for Zova-owned metadata inside `.zova` files.
+///
+/// Fails with `DestinationExists`, before it writes anything, when a deleted
+/// database left a `-prep` directory with an unresolved prepared transaction
+/// or a `-zwal` with commits at `dest_path`, as `Database.backupTo` does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
+    try @import("database/paths.zig").ensureDestinationZovaPathAvailable(dest_path);
+    try @import("database/copy_files.zig").refuseLeftCommits(dest_path, .main);
     try reserveDestinationZovaFile(dest_path);
     errdefer deleteDestinationFile(dest_path);
 
@@ -3238,8 +3244,10 @@ pub const Database = struct {
     /// files, which can be deleted, and store files without a main. When
     /// another file took a name meanwhile, the copy fails with
     /// `DestinationExists`. It fails the same way, before it writes anything,
-    /// when a deleted database left a non-empty `-wal` or `-journal` at one
-    /// of the names; the message names that file, which Zova never deletes.
+    /// when a deleted database left a non-empty `-wal` or `-journal`, or a
+    /// `-zwal` with commits, at one of the names, or a `-prep` directory
+    /// with an unresolved prepared transaction at `destination_path`; the
+    /// message names it, and Zova never deletes it.
     ///
     /// Fails with `Busy`, before it touches a file, while a write outside a
     /// transaction still runs on this handle, such as an `insert` whose

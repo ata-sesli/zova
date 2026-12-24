@@ -1081,7 +1081,12 @@ typedef struct zova_extension_bundle_untrust_request {
     zova_message *out_error_message;
 } zova_extension_bundle_untrust_request;
 
-/* Conversion never mutates the source and never overwrites the destination. */
+/*
+ * Conversion never mutates the source and never overwrites the destination. It
+ * returns ZOVA_DESTINATION_EXISTS before it writes anything when a deleted
+ * database left a "-prep" directory with an unresolved prepared transaction or
+ * a "-zwal" file with commits at the destination's name.
+ */
 typedef struct zova_convert_sqlite_to_zova_request {
     const char *source_path;
     const char *dest_path;
@@ -1107,8 +1112,10 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * rename it once the whole copy is complete, the main file last. After a crash
  * such files can be deleted. When another file took a name meanwhile, the call
  * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
- * deleted database left a non-empty "-wal" or "-journal" file at one of the
- * names. The message names that file, and Zova never deletes it.
+ * deleted database left a non-empty "-wal" or "-journal" file, or a "-zwal"
+ * file with commits, at one of the names, or a "-prep" directory with an
+ * unresolved prepared transaction at the destination's name. The message names
+ * it, and Zova never deletes it.
  *
  * Backup and compact return ZOVA_BUSY and write no file while a write outside
  * a transaction still runs on the same handle, such as an INSERT whose

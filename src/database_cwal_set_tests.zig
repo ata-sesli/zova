@@ -1264,6 +1264,178 @@ test "a copy takes nothing over from the coordination files a deleted database l
     }
 }
 
+/// What a deleted database can leave at the name of a copy (#687).
+const LeftSet = enum {
+    prepared,
+    replication_wal,
+    // Nothing outstanding.
+    empty_prep_dir,
+    finished_prepares,
+    empty_replication_wal,
+    replication_wal_header,
+
+    fn refused(self: LeftSet) bool {
+        return self == .prepared or self == .replication_wal;
+    }
+
+    /// The leftover's own name, as the detail of a refusal gives it.
+    fn suffix(self: LeftSet) []const u8 {
+        return switch (self) {
+            .prepared, .empty_prep_dir, .finished_prepares => "-prep",
+            else => cwal_set.hidden_wal_suffix,
+        };
+    }
+
+    /// Leave it at `path`: of a real database for the two with contents.
+    fn leave(self: LeftSet, path: [:0]const u8) !void {
+        const io = std.testing.io;
+        const cwd = std.Io.Dir.cwd();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const left = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, self.suffix() });
+        switch (self) {
+            .prepared => {
+                var old = try Database.create(path);
+                defer old.deinit();
+                try old.exec("create table t(x)");
+                try old.beginPreparable(.{ .writes = &.{.main} });
+                try old.exec("insert into t values (1)");
+                _ = try old.prepareTransaction(@splat(7));
+            },
+            .replication_wal => {
+                var wal: []u8 = undefined;
+                {
+                    var old = try Database.create(path);
+                    defer old.deinit();
+                    try old.exec("create table t(x)");
+                    try old.enableReplication(.{});
+                    try old.exec("insert into t values (1)");
+                    wal = try cwd.readFileAlloc(io, left, std.testing.allocator, .limited(1 << 24));
+                }
+                defer std.testing.allocator.free(wal);
+                try std.testing.expect(wal.len > 32);
+                try cwd.writeFile(io, .{ .sub_path = left, .data = wal });
+            },
+            .empty_prep_dir, .finished_prepares => {
+                try cwd.createDir(io, left, .default_dir);
+                if (self == .empty_prep_dir) return;
+                var dir = try cwd.openDir(io, left, .{});
+                defer dir.close(io);
+                for ([_][]const u8{ ".zprep-retired", ".zprep.tmp" }) |ext| {
+                    var name: [64]u8 = undefined;
+                    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}{s}", .{ &@as([32]u8, @splat('a')), ext }), .data = "x" });
+                }
+                return;
+            },
+            .empty_replication_wal => return cwd.writeFile(io, .{ .sub_path = left, .data = "" }),
+            .replication_wal_header => return cwd.writeFile(io, .{ .sub_path = left, .data = &@as([32]u8, @splat(1)) }),
+        }
+        // The rest of the database is gone.
+        var parent = try cwd.openDir(io, std.fs.path.dirname(path).?, .{ .iterate = true });
+        defer parent.close(io);
+        var it = parent.iterate();
+        while (try it.next(io)) |entry| {
+            if (std.mem.eql(u8, entry.name, std.fs.path.basename(left))) continue;
+            try parent.deleteTree(io, entry.name);
+            it = parent.iterate();
+        }
+    }
+};
+
+/// The name and contents of every file under `dir`.
+fn directoryState(dir: std.Io.Dir) !u64 {
+    var walker = try dir.walk(std.testing.allocator);
+    defer walker.deinit();
+    var state: u64 = 0;
+    while (try walker.next(std.testing.io)) |entry| {
+        var hash: std.hash.Wyhash = .init(0);
+        hash.update(entry.path);
+        if (entry.kind == .file) {
+            const bytes = try dir.readFileAlloc(std.testing.io, entry.path, std.testing.allocator, .limited(1 << 24));
+            defer std.testing.allocator.free(bytes);
+            hash.update(bytes);
+        }
+        // The order of a directory's entries does not count.
+        state +%= hash.final();
+    }
+    return state;
+}
+
+test "a copy or conversion to a name with outstanding commits of a deleted database fails before it writes (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Entry = enum {
+        backup,
+        backup_files,
+        backup_unverified,
+        compact,
+        compact_files,
+        restore,
+        restore_files,
+        convert,
+
+        fn hasFiles(self: @This()) bool {
+            return self == .backup_files or self == .compact_files or self == .restore_files;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "store.zova");
+    const sqlite_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "app.db");
+    const out = try testingDbPath(&buffers[3], tmp.sub_path[0..], "out/copy.zova");
+    const out_store = try testingDbPath(&buffers[4], tmp.sub_path[0..], "out/copy.vectors.default.zova");
+    try zova.createVectorStore(store_path);
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindVectorStore(store_path);
+    try db.exec("create table t(x); insert into t values (1)");
+    {
+        var raw = try sqlite.Database.open(sqlite_path);
+        defer raw.deinit();
+        try raw.exec("create table t(x); insert into t values (1)");
+    }
+    for (std.enums.values(LeftSet)) |left| for ([_][:0]const u8{ out, out_store }) |at| for (std.enums.values(Entry)) |entry| {
+        if (at.ptr == out_store.ptr and !entry.hasFiles()) continue;
+        errdefer std.debug.print("{t} at {s}: {t}\n", .{ left, at, entry });
+        try tmp.dir.deleteTree(std.testing.io, "out");
+        try tmp.dir.createDir(std.testing.io, "out", .default_dir);
+        try left.leave(at);
+        var dir = try tmp.dir.openDir(std.testing.io, "out", .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        const before = try directoryState(dir);
+
+        _ = zova.takeErrorDetail(error.DestinationExists);
+        const result = switch (entry) {
+            .backup => db.backupTo(out, .{}),
+            .backup_files => db.backupTo(out, .{ .store_files = true }),
+            .backup_unverified => db.backupTo(out, .{ .verify = false }),
+            .compact => db.compactTo(out, .{}),
+            .compact_files => db.compactTo(out, .{ .store_files = true }),
+            .restore => zova.restoreBackup(main_path, out, .{}),
+            .restore_files => zova.restoreBackup(main_path, out, .{ .store_files = true }),
+            .convert => zova.convertSqliteToZova(sqlite_path, out),
+        };
+        // Nothing reads the prepares at a store's name.
+        if (left.refused() and !(left == .prepared and at.ptr == out_store.ptr)) {
+            try std.testing.expectError(error.DestinationExists, result);
+            const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+            errdefer std.debug.print("detail: {s}\n", .{detail});
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buffer, "zova: {s}{s} holds ", .{ at, left.suffix() });
+            try std.testing.expect(std.mem.startsWith(u8, detail, name));
+            try std.testing.expectEqual(before, try directoryState(dir));
+            continue;
+        }
+        try result;
+        for (0..2) |_| {
+            var copy = try Database.open(out);
+            defer copy.deinit();
+            try copy.exec("insert into t values (2)");
+            if (!copy.replicationEnabled()) try copy.enableReplication(.{});
+        }
+    };
+}
+
 test "compactTo on the writer writes a standalone CWAL copy" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
