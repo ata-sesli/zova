@@ -2744,6 +2744,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
                 return cn.refusalCode();
             }
             cn.read_touched |= slotBit(f.member);
+            cn.noteView(f.member);
             if (hooks) test_delay.hitm("read-m", f.member);
             if ((cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) and !cn.readsFinal(f)) cn.rawRead();
         }
@@ -4151,6 +4152,9 @@ pub const Conn = struct {
     declared: ?Masks = null,
     /// The members this handle took a WAL read lock on since `declare`.
     read_touched: u32 = 0,
+    /// The version of each member that SQLite reads (`noteView`), as long as
+    /// it holds a read of the member. `unknown_view` equals no version.
+    view_ver: [max_members]u64 = @splat(0),
     /// The member of the last `footprint` refusal (`takeFootprintRefusal`).
     footprint_refused: ?u8 = null,
     alive_fd: c_int = -1,
@@ -4321,6 +4325,8 @@ pub const Conn = struct {
     /// starts such a statement again from the beginning, after a rollback.
     writer: ?*c.sqlite3_stmt = null,
     writer_rolled_back: c_int = -1,
+    /// SQLite rolled back since the last statement ended (`endStatement`).
+    rolled_back: bool = false,
     /// Snapshot opens in progress (`ckptLockShared`).
     opening: bool = false,
     /// Per member, during a snapshot open: SQLite's shared checkpoint lock
@@ -5895,6 +5901,10 @@ pub const Conn = struct {
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        if (conn.rolled_back) {
+            conn.rolled_back = false;
+            if (conn.role == .writer and conn.openWriter() != null and !fault.mutated("rollback-ends-write")) conn.keepOpenWrite();
+        }
         if (conn.write_open and !fault.mutated("open-write-released")) return;
         if (conn.in_commit) conn.failedCommit();
         if (conn.keep_read) return;
@@ -8853,6 +8863,10 @@ pub const Conn = struct {
         errdefer conn.abandonBegin();
         const headers = try conn.settledCut(full or conn.full_cut);
         if (conn.membershipStale(conn.cut_generation)) return error.Stale;
+        // The query may read the older view, which a write that joins it is
+        // checked against. But if it holds only some members, the others
+        // would be newer.
+        if (conn.keepViews(conn.present) and conn.present & ~conn.membersRead() != 0) return error.Conflict;
         try conn.execStart(start);
         conn.txn = .read;
         if (!headers) {
@@ -9004,6 +9018,7 @@ pub const Conn = struct {
             conn.fenced_member = @intCast(@ctz(conn.cut_fence & conn.present));
             return error.Fenced;
         }
+        if (conn.keepViews(conn.present)) return error.Conflict;
         if (!headers) {
             try conn.execStart(start);
             conn.txn = .occ;
@@ -9053,6 +9068,11 @@ pub const Conn = struct {
         // these members waits for them (#295), so the footprint, computed
         // at this handle's generation, stays valid to the commit.
         if (conn.membershipStale(@atomicLoad(u64, &conn.snap.?.generation, .seq_cst))) return error.Stale;
+        // Nobody else changes these members now.
+        for (0..max_members) |m| {
+            if ((conn.r_ex | conn.r_sh) & slotBit(m) != 0) conn.cut_ver[m] = conn.pageVer(m);
+        }
+        if (conn.keepViews(conn.r_ex | conn.r_sh)) return error.Conflict;
         conn.txn = .declared;
         try conn.execStart(start);
     }
@@ -9158,9 +9178,12 @@ pub const Conn = struct {
             restarts += 1;
             try conn.recoverFence(@ctz(fenced));
         }
+        if (conn.keepViews(conn.present)) return error.Conflict;
         conn.txn = .occ;
         conn.stmt_occ = true;
-        conn.read_touched = 0;
+        // SQLite locks no read mark again for a member it holds, so the
+        // statement may read these unseen.
+        conn.read_touched = if (fault.mutated("held-view-unchecked")) 0 else conn.membersRead();
     }
 
     /// Whether a write statement of this handle is open in autocommit mode
@@ -9177,6 +9200,97 @@ pub const Conn = struct {
             if (c.sqlite3_stmt_busy(s) != 0 and c.sqlite3_stmt_readonly(s) == 0) return s;
         }
         return null;
+    }
+
+    /// Any statement that has started and not ended.
+    pub fn openStatement(conn: *const Conn) ?*c.sqlite3_stmt {
+        var statement = c.sqlite3_next_stmt(conn.db, null);
+        while (statement) |s| : (statement = c.sqlite3_next_stmt(conn.db, s)) {
+            if (c.sqlite3_stmt_busy(s) != 0) return s;
+        }
+        return null;
+    }
+
+    const unknown_view = std.math.maxInt(u64);
+
+    /// SQLite just locked member m's read mark. Note the version it reads
+    /// from here on: the cut's, or outside a cut the current one. A commit
+    /// changes the version after it has published, and SQLite next checks
+    /// that the header it read is still the live one, so the version is never
+    /// newer than what SQLite reads. While a commit is under way, which of
+    /// the two SQLite reads is not known.
+    fn noteView(conn: *Conn, m: u8) void {
+        const b = slotBit(m);
+        if ((conn.txn == .read or conn.txn == .occ) and !conn.stmt_occ and conn.cut_mask & b != 0) {
+            conn.view_ver[m] = conn.cut_ver[m];
+            return;
+        }
+        const p = conn.snap orelse {
+            conn.view_ver[m] = unknown_view;
+            return;
+        };
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const ver = d.ver[m];
+            const publishing = d.win & b != 0 and conn.r_ex & b == 0;
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) != s1) continue;
+            conn.view_ver[m] = if (publishing) unknown_view else ver;
+            return;
+        }
+    }
+
+    /// A transaction or a statement of its own begins, with the versions of
+    /// this moment noted (`cut_ver`), while a statement of an earlier
+    /// transaction may still be open. SQLite then goes on reading each member
+    /// in `mask` that it holds as it was (#679). Note those versions instead;
+    /// returns whether one of them is not the current one.
+    fn keepViews(conn: *Conn, mask: u32) bool {
+        if (fault.mutated("held-view-unchecked")) return false;
+        const read = conn.membersRead() & mask;
+        var changed = false;
+        for (0..max_members) |m| {
+            if (read & slotBit(m) == 0 or conn.cut_ver[m] == conn.view_ver[m]) continue;
+            conn.cut_ver[m] = conn.view_ver[m];
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// SQLite rolled back while a statement that writes is still open. What
+    /// that wrote is gone, but SQLite commits nothing before it has ended,
+    /// so it goes on as an open write (`write_open`), which later statements
+    /// join, whether it started before the caller's transaction or in it.
+    /// It keeps its reservations. SQLite goes on reading every member that the
+    /// transaction had read, as it was then, while any statement is open: this
+    /// one is enough. After `begin` those are all members, because the begin
+    /// reads each (`pinMembers`, `openSnapshots`). What is written from here
+    /// on is validated against the versions SQLite reads (`view_ver`).
+    fn keepOpenWrite(conn: *Conn) void {
+        // A declared transaction has no cut.
+        if (conn.txn == .declared) conn.cut_win = 0;
+        for (0..max_members) |m| if (conn.r_sh & slotBit(m) != 0) conn.dropR(m);
+        conn.endCommit();
+        conn.decl_r = 0;
+        conn.decl_w = 0;
+        conn.txn = .occ;
+        conn.stmt_occ = true;
+        conn.write_open = true;
+        conn.joined = true;
+        conn.read_touched = conn.membersRead();
+        for (0..max_members) |m| {
+            if (conn.read_touched & slotBit(m) != 0) conn.cut_ver[m] = conn.view_ver[m];
+        }
+    }
+
+    /// The members SQLite holds a read or write transaction on.
+    fn membersRead(conn: *const Conn) u32 {
+        if (c.sqlite3_txn_state(conn.db, null) <= c.SQLITE_TXN_NONE) return 0;
+        var mask: u32 = 0;
+        for (0..max_members) |m| {
+            if (conn.has(m) and c.sqlite3_txn_state(conn.db, conn.schemas[m].ptr) > c.SQLITE_TXN_NONE) mask |= slotBit(m);
+        }
+        return mask;
     }
 
     /// A statement that joined an open write (`joined`) starts to read
@@ -9306,7 +9420,8 @@ pub const Conn = struct {
                 conn.cut_win &= ~b;
             } else if (conn.r_sh & b != 0 or (!committed and conn.r_ex & b != 0)) conn.dropR(m);
         }
-        conn.stepCached(&conn.begin_stmt, "begin", null) catch {
+        const again = if (fault.mutated("read-not-reopened")) error.Io else conn.stepCached(&conn.begin_stmt, "begin", null);
+        again catch {
             conn.keep_read = false;
             conn.statement_read = null;
             conn.endStatement();
@@ -9702,7 +9817,11 @@ pub const Conn = struct {
         const d = conn.pageBegin();
         for (0..max_members) |m| {
             if (w & slotBit(m) == 0) continue;
-            if (bump) d.ver[m] += 1;
+            if (bump) {
+                d.ver[m] += 1;
+                // SQLite reads its own commit from here on.
+                conn.view_ver[m] = d.ver[m];
+            }
             d.win &= ~slotBit(m);
         }
         // The commit's membership change becomes visible with it (#295).
@@ -9735,6 +9854,7 @@ pub const Conn = struct {
 
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        conn.rolled_back = true;
         if (conn.writer) |stmt| conn.writer_rolled_back = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
         if (conn.tracking) |t| t.rollback(t.ctx);
         conn.failedCommit();
@@ -10738,6 +10858,11 @@ pub const Conn = struct {
         const foot = w | conn.hook_ro;
         const xid = conn.prep_xid.?;
         const gpa = std.heap.c_allocator;
+        // A query that is still open goes on reading what was prepared, whatever
+        // is decided.
+        for (0..max_members) |m| {
+            if (w & slotBit(m) != 0) conn.view_ver[m] = unknown_view;
+        }
         var saved: [max_members][48]u8 = undefined;
         var idx: ?usize = null;
         conn.pageLock();

@@ -110,6 +110,40 @@ describe("several writers on a CWAL set", () => {
     }
   });
 
+  // Closing a write with rows left commits it, and that can fail (#666).
+  test.each(["cwal", "plain_wal"])("closing a write early says why it was not saved (%s)", (protocol) => {
+    let path = cwalSet();
+    if (path === undefined) return;
+    if (protocol === "plain_wal") {
+      path = join(directory(), "plain.zova");
+      Database.createWithOptions(path, { commitProtocol: "plain_wal" }).close();
+    }
+    const db = Database.open(path);
+    try {
+      db.exec("PRAGMA foreign_keys = ON; CREATE TABLE p(a PRIMARY KEY); CREATE TABLE c(a REFERENCES p DEFERRABLE INITIALLY DEFERRED)");
+      const broken = "INSERT INTO c VALUES (1), (2) RETURNING a";
+      const write = db.prepare(broken);
+      expect(write.step()).toBe("row");
+      expect(codeOf(() => write.close())).toBe("ZOVA_CONSTRAINT");
+      expect(write.closed).toBe(true);
+      write.close();
+      // An error that a step or a reset returned is not thrown again.
+      for (const end of ["step", "reset"] as const) {
+        const again = db.prepare(broken);
+        again.step();
+        if (end === "step") again.step();
+        expect(codeOf(() => again[end]())).toBe("ZOVA_CONSTRAINT");
+        again.close();
+      }
+      const saved = db.prepare("INSERT INTO c VALUES (NULL), (NULL) RETURNING a");
+      expect(saved.step()).toBe("row");
+      saved.close();
+      expect(count(db, "SELECT count(*) FROM c")).toBe(2n);
+    } finally {
+      db.close();
+    }
+  });
+
   // A write with rows left keeps its member and is saved at its end, and a
   // write beside an open query is saved at once (#657, #658).
   test("statements that overlap on a handle lose no write", () => {

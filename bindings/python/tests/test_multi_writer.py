@@ -182,3 +182,43 @@ def test_statements_that_overlap_on_a_handle_lose_no_write(cwal_set):
             assert _count(b, "select count(*) from t") == 4
             _put_vector(b, "beside")
         assert _count(b, "select count(*) from t") == 4
+
+
+@pytest.mark.parametrize("protocol", ["cwal", "plain_wal"])
+def test_closing_a_write_early_says_why_it_was_not_saved(cwal_set, tmp_path, protocol):
+    """Closing a write with rows left commits it, and that can fail (#666)."""
+    path = cwal_set
+    if protocol == "plain_wal":
+        path = tmp_path / "plain.zova"
+        zova.Database.create(str(path), commit_protocol="plain_wal").close()
+    with zova.Database.open(str(path)) as db:
+        db.exec(
+            "pragma foreign_keys = on; create table p(a primary key);"
+            " create table c(a references p deferrable initially deferred)"
+        )
+        broken = "insert into c values (1), (2) returning a"
+        write = db.prepare(broken)
+        assert write.step() == zova.Step.ROW
+        assert _status(write.close).status_name == "ZOVA_CONSTRAINT"
+        write.close()
+
+        def leave_the_block():
+            with db.prepare(broken) as write:
+                write.step()
+
+        assert _status(leave_the_block).status_name == "ZOVA_CONSTRAINT"
+        with pytest.raises(KeyError):
+            with db.prepare(broken) as write:
+                write.step()
+                raise KeyError
+        # An error that a step or a reset returned is not raised again.
+        for end in ("step", "reset"):
+            write = db.prepare(broken)
+            write.step()
+            if end == "step":
+                write.step()
+            assert _status(getattr(write, end)).status_name == "ZOVA_CONSTRAINT"
+            write.close()
+        with db.prepare("insert into c values (null), (null) returning a") as write:
+            assert write.step() == zova.Step.ROW
+        assert _count(db, "select count(*) from c") == 2

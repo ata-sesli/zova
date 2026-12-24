@@ -281,4 +281,16 @@ func TestStatementsThatOverlapOnAHandleLoseNoWrite(t *testing.T) {
 	if got := queryInt(t, b, "select count(*) from t"); got != 5 {
 		t.Fatalf("rows after an early close = %d, want 5", got)
 	}
+
+	must(t, a.Exec("pragma foreign_keys = on; create table p(a primary key); create table c(a references p deferrable initially deferred)"))
+	write, err = a.Prepare("insert into c values (1), (2) returning a")
+	must(t, err)
+	step(write, StepRow)
+	wantStatus(t, write.Close(), StatusConstraint, "closing a write that breaks a foreign key")
+	if err := write.Close(); err == nil {
+		t.Fatal("the statement is still open after a failed close")
+	}
+	if got := queryInt(t, a, "select count(*) from c"); got != 0 {
+		t.Fatalf("rows = %d, want 0", got)
+	}
 }

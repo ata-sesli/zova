@@ -1187,6 +1187,8 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
         // not end in `Conflict` cannot adopt it.
         if (immediate) return error.Misuse;
         _ = adoptStatementRead(conn);
+        // From here on the caller decides whether an open write is kept.
+        conn.writer = null;
         if (conn.role == .writer) conn.declare(declared);
         return;
     }
@@ -1277,11 +1279,23 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
     forgetEndedRead(conn);
+    // Before anything else: an open write may have outlived the caller's
+    // transaction, and nothing may join it before the caller's rollback.
+    if (coordination.conflicted) {
+        if (!sqlite.isRollback(statement)) return error.Conflict;
+        coordination.savepoints = .{};
+        coordination.conflicted = false;
+        coordination.preparable = false;
+        return true;
+    }
     const kind = statementKind(statement);
     if (conn.writeRunning()) {
         const text = sqlite.c.sqlite3_sql(statement) orelse return false;
         // SQLite runs every other statement as a part of the open write.
         if (kind != .begin and kind != .begin_immediate) {
+            // The open write was rolled back with the caller's transaction,
+            // and commits this one when it ends.
+            if (conn.writer == null) if (conn.openWriter()) |writer| startWriter(conn, writer);
             conn.joined = true;
             return false;
         }
@@ -1291,12 +1305,6 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     // A statement in autocommit mode: no savepoint of an earlier
     // transaction is open any more.
     coordination.savepoints = .{};
-    if (coordination.conflicted) {
-        if (kind != .rollback) return error.Conflict;
-        coordination.conflicted = false;
-        coordination.preparable = false;
-        return true;
-    }
     coordination.preparable = false;
     if (conn.role != .writer) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
@@ -1309,7 +1317,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
             conn.statement_read = null;
             conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
         },
-        .commit, .rollback, .other => {
+        .commit, .other => {
             if (copiesToTemp(statement)) {
                 // Its commit validates nothing, as it writes no member. It
                 // reads as a query does, in one read of every member (#654).
@@ -1338,7 +1346,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     return true;
 }
 
-const StatementKind = enum { begin, begin_immediate, savepoint, commit, rollback, other };
+const StatementKind = enum { begin, begin_immediate, savepoint, commit, other };
 
 /// What a statement in autocommit mode does to the transaction, from its
 /// leading keywords.
@@ -1348,12 +1356,6 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
     const first = words.next() orelse return .other;
     if (std.ascii.eqlIgnoreCase(first, "savepoint")) return .savepoint;
     if (std.ascii.eqlIgnoreCase(first, "commit") or std.ascii.eqlIgnoreCase(first, "end")) return .commit;
-    if (std.ascii.eqlIgnoreCase(first, "rollback")) {
-        while (words.next()) |word| {
-            if (std.ascii.eqlIgnoreCase(word, "to")) return .other;
-        }
-        return .rollback;
-    }
     if (!std.ascii.eqlIgnoreCase(first, "begin")) return .other;
     const second = words.next() orelse return .begin;
     if (std.ascii.eqlIgnoreCase(second, "immediate") or std.ascii.eqlIgnoreCase(second, "exclusive")) return .begin_immediate;
@@ -1436,7 +1438,7 @@ fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.
         coordination.query_wrote = true;
         return false;
     }
-    if ((kind == .commit or kind == .rollback) and coordination.query_wrote) {
+    if ((kind == .commit or sqlite.isRollback(statement)) and coordination.query_wrote) {
         // As SQLite says in autocommit mode: the write is already saved.
         const text = if (kind == .commit) "cannot commit - no transaction is active" else "cannot rollback - no transaction is active";
         _ = sqlite.c.sqlite3_set_errmsg(conn.db, sqlite.c.SQLITE_ERROR, text);
@@ -1525,7 +1527,13 @@ fn endQueryRead(coordination: *Coordination) sqlite.Error!void {
         return;
     };
     coordination.coordinator.wrote = false;
-    if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) return commitInRead(coordination, false);
+    // SQLite keeps its snapshots for every query that is still open, so the
+    // files written beside them stay this handle's until the last one ends
+    // (#658).
+    if (coordination.query_wrote and !mutated("first-query-ends-read")) conn.statement_read = conn.openStatement();
+    const goes_on = conn.statement_read != null;
+    if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) return commitInRead(coordination, goes_on);
+    if (goes_on) return;
     // It only read: a failed commit loses nothing.
     conn.exec("commit") catch conn.rollbackOpen();
 }

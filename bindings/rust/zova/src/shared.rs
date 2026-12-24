@@ -102,6 +102,10 @@ pub struct SharedDatabase {
 }
 
 /// Owned prepared statement tied to a [`SharedDatabase`].
+///
+/// Dropping it while a write still has rows to return (`RETURNING`) commits
+/// that write, and an error of the commit is lost. Step it until
+/// [`crate::Step::Done`], or call `reset`, to see the error.
 pub struct SharedStatement {
     raw: Option<NonNull<zova_sys::zova_statement>>,
     database: Arc<SharedDatabaseInner>,
@@ -150,6 +154,10 @@ pub struct SharedDatabaseGuard<'db> {
 }
 
 /// Prepared statement that borrows an exclusive shared-database guard.
+///
+/// Dropping it while a write still has rows to return (`RETURNING`) commits
+/// that write, and an error of the commit is lost. Step it until
+/// [`crate::Step::Done`], or call `reset`, to see the error.
 pub struct SharedGuardStatement<'db> {
     raw: Option<NonNull<zova_sys::zova_statement>>,
     inner: &'db SharedDatabaseInner,
