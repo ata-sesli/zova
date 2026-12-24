@@ -589,15 +589,21 @@ const Rounds = struct {
     /// before it can be a dead writer's: this transaction's begin can finish
     /// a commit that the earlier read did not see.
     key_inside: bool = false,
-    /// Count of commits refused with `Conflict` because another writer
+    /// Counts commits refused with `Conflict` because another writer
     /// committed first. Such a transaction did nothing and runs again
-    /// (docs/concurrency.md). Null: a conflict is a failure.
-    conflicts: ?*u64 = null,
+    /// (docs/concurrency.md). Null: only a writer with `key_inside` runs
+    /// it again, `max_lone_conflicts` times.
+    conflicts: ?*Conflicts = null,
 };
+
+/// Refused commits, and the most of one transaction.
+const Conflicts = struct { total: u64 = 0, in_a_row: u64 = 0 };
 
 /// A transaction refused with `Conflict` this many times in a row is a
 /// failure.
 const max_conflicts = 1000;
+/// The same for a writer without competitors.
+const max_lone_conflicts = 3;
 
 /// nwriter's workload from transaction k on (k, k + step, ...): odd k a single-file
 /// autocommit, even k a transaction over 2 or more of `files`, every 10th
@@ -669,8 +675,16 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
                     if (how.key_inside and taken) read_key = true else if (step == 1) k = @max(k, firstKey(conn, how.n, &buf));
                 } else if (err == error.Conflict and how.conflicts != null and conflicts < max_conflicts) {
                     conflicts += 1;
-                    how.conflicts.?.* += 1;
+                    how.conflicts.?.total += 1;
+                    how.conflicts.?.in_a_row = @max(how.conflicts.?.in_a_row, conflicts);
                     sys.sleepUs(rand.uintLessThan(u32, 1000));
+                } else if (err == error.Conflict and how.conflicts == null and how.key_inside and taken and conflicts < max_lone_conflicts) {
+                    // A lone writer: a dead writer's commit that its hook
+                    // discards, or a reader's repair of a failed snapshot
+                    // open. The whole transaction runs again, key included.
+                    conflicts += 1;
+                    out("conflict {d} {d}\n", .{ k, conflicts });
+                    read_key = true;
                 } else break result;
                 const again: u64 = if (taken) 0 else if (mode == .cwal) conn.nextTxn() else @intCast(k);
                 if (taken) out("begin {d}\n", .{k}) else out("try {d} {d}\n", .{ k, again });
@@ -743,7 +757,7 @@ const WritersJob = struct {
     opens: u64 = 0,
     busy: u64 = 0,
     broken: u64 = 0,
-    conflicts: u64 = 0,
+    conflicts: Conflicts = .{},
 };
 
 /// One competitor: open the set as writer (WriterBusy: another thread or
@@ -766,8 +780,8 @@ fn writersThread(job: *WritersJob) void {
         job.opens += 1;
         var buf: [8192]u8 = undefined;
         // At one view of every member, like every query of Zova: a bare
-        // statement can read frames of a dead writer's commit while another
-        // writer's recovery cuts them ("disk I/O error").
+        // statement can read a dead writer's commit that another writer's
+        // recovery then rolls back.
         conn.beginRead(0) catch |err| die("writer read {s}", .{@errorName(err)});
         const next = queryInt(conn, unionSql(&buf, job.n, "select coalesce(max(k), 0) from u")) + 1;
         conn.exec("rollback") catch |err| die("writer read end {s}", .{@errorName(err)});
@@ -796,16 +810,17 @@ fn cmdNWriters(dir: []const u8, args: Args) void {
     var opens: u64 = 0;
     var busy: u64 = 0;
     var broken: u64 = 0;
-    var conflicts: u64 = 0;
+    var conflicts: Conflicts = .{};
     for (0..threads) |i| {
         handles[i].join();
         opens += jobs[i].opens;
         busy += jobs[i].busy;
         broken += jobs[i].broken;
-        conflicts += jobs[i].conflicts;
+        conflicts.total += jobs[i].conflicts.total;
+        conflicts.in_a_row = @max(conflicts.in_a_row, jobs[i].conflicts.in_a_row);
     }
     cwal.flushPending();
-    out("writers opens={d} busy={d} broken={d} conflicts={d}\n", .{ opens, busy, broken, conflicts });
+    out("writers opens={d} busy={d} broken={d} conflicts={d} in_a_row={d}\n", .{ opens, busy, broken, conflicts.total, conflicts.in_a_row });
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,9 +1556,28 @@ fn committedAs(conn: *const Conn) u64 {
     return @atomicLoad(u64, &conn.snap.?.ctr, .seq_cst);
 }
 
-/// During a read for which `snapshotIntact` is false: whether a checkpoint
-/// copied a frame past the snapshot into a database file. The value that
-/// check reads, nBackfillAttempted, is what a checkpoint sets before it
+/// nBackfillAttempted of each member, 0 for one that is not mapped.
+const Attempted = [cwal.max_members]u32;
+
+/// `Conn.snapshotIntact`, but with the values it compared, or null if the
+/// snapshot is intact: a value can be lowered before `copiedPastSnapshot`
+/// looks at it.
+fn raisedPastSnapshot(conn: *Conn) ?Attempted {
+    if (!conn.snapshot_open) return null;
+    var seen: Attempted = @splat(0);
+    var raised = false;
+    for (0..cwal.max_members) |m| {
+        const f = conn.member_db[m] orelse continue;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
+        seen[m] = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 128))), .seq_cst);
+        if (seen[m] > conn.snapshot_mx[m]) raised = true;
+    }
+    return if (raised) seen else null;
+}
+
+/// During a read for which `raisedPastSnapshot` gave `seen`: whether a
+/// checkpoint copied a frame past the snapshot into a database file. The
+/// value in `seen`, nBackfillAttempted, is what a checkpoint sets before it
 /// copies, but SQLite's wal-index rebuild sets it to the last frame too, and
 /// copies nothing (walIndexRecover).
 ///
@@ -1554,16 +1588,17 @@ fn committedAs(conn: *const Conn) u64 {
 /// which a finished checkpoint sets, or if a page in the database file is
 /// the one of a later frame, which also shows a checkpoint that was killed
 /// or whose nBackfill a rebuild set back to 0. A page that no frame changed
-/// counts as copied, and so does a lock or a file this cannot get.
-fn copiedPastSnapshot(conn: *Conn) bool {
+/// counts as copied, and so does whatever cannot be checked: a lock or a
+/// file this cannot get, a database file that ends inside the page, and any
+/// member whose value recovery lowered since `seen`, whose frames may be gone.
+fn copiedPastSnapshot(conn: *Conn, seen: *const Attempted) bool {
     for (0..cwal.max_members) |m| {
-        const f = conn.member_db[m] orelse continue;
-        const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
+        const end = conn.snapshot_mx[m];
+        if (seen[m] <= end) continue;
+        const f = conn.member_db[m] orelse return true;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse return true);
         const backfill: *u32 = @ptrCast(@alignCast(shm + 96));
         const attempted: *u32 = @ptrCast(@alignCast(shm + 128));
-        const end = conn.snapshot_mx[m];
-        const seen = @atomicLoad(u32, attempted, .seq_cst);
-        if (seen <= end) continue;
         const db = walFile(conn, m, c.SQLITE_FCNTL_FILE_POINTER) orelse return true;
         const wal = walFile(conn, m, c.SQLITE_FCNTL_JOURNAL_POINTER) orelse return true;
         const lock = db.*.pMethods.*.xShmLock.?;
@@ -1574,9 +1609,11 @@ fn copiedPastSnapshot(conn: *Conn) bool {
             sys.sleepUs(100);
         }
         _ = lock(db, ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
-        const last = @max(seen, @atomicLoad(u32, attempted, .seq_cst));
-        const copied = @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last);
-        out("{s} member {d}: snapshot at frame {d}, nBackfillAttempted {d}, nBackfill {d}\n", .{ if (copied) "COPIED" else "raised", m, end, last, @atomicLoad(u32, backfill, .seq_cst) });
+        const last = @atomicLoad(u32, attempted, .seq_cst);
+        const copied = last < seen[m] or @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last) or
+            // Lowered while the frames were read.
+            @atomicLoad(u32, attempted, .seq_cst) < last;
+        out("{s} member {d}: snapshot at frame {d}, nBackfillAttempted {d} then {d}, nBackfill {d}\n", .{ if (copied) "COPIED" else "raised", m, end, seen[m], last, @atomicLoad(u32, backfill, .seq_cst) });
         if (copied) return true;
     }
     return false;
@@ -1615,6 +1652,8 @@ fn pageOfLaterFrame(db: *c.sqlite3_file, wal: *c.sqlite3_file, end: u32, last: u
     if (wal.pMethods.*.xRead.?(wal, &header, 32, 0) != c.SQLITE_OK) return true;
     const size = std.mem.readInt(u32, header[8..12], .big);
     if (size < 512 or size > 65536) return true;
+    var db_size: i64 = 0;
+    if (db.pMethods.*.xFileSize.?(db, &db_size) != c.SQLITE_OK or @mod(db_size, size) != 0) return true;
     later: for (end + 1..last + 1) |n| {
         if (!later.read(wal, @intCast(n), size)) return true;
         const pgno = std.mem.readInt(u32, later.header[0..4], .big);
@@ -1685,8 +1724,8 @@ fn readerThread(job: *ReaderJob) void {
             if (mixed and job.stats.mixed < 3) out("MIXED pairs {d}/{d} bulk {d}/{d} solo {d}/{d}\n", .{ a, b, ba, bb, sa, sb });
         }
         if (job.hold_us != 0 and job.nfiles == 0) sys.sleepUs(job.hold_us);
-        if (!conn.snapshotIntact()) {
-            if (copiedPastSnapshot(conn)) job.stats.ckpt_violations += 1 else job.stats.rebuild_raises += 1;
+        if (raisedPastSnapshot(conn)) |seen| {
+            if (copiedPastSnapshot(conn, &seen)) job.stats.ckpt_violations += 1 else job.stats.rebuild_raises += 1;
         }
         conn.exec("rollback") catch {};
         job.stats.reads += 1;

@@ -91,7 +91,7 @@ These sweeps already run in `test-replication-crash`, through CI's
 | Source state slot (#493) | `#493 source state: power lost after a handle relied on an unsynced state slot…` | 16 seed sets |
 | Enable over prepares | `power loss at each step of an enable over prepares…` (`src/replicated_prepare_reenable_tests.zig`) | 1 |
 | Prepare directory sync | `prepare: a dead prepare's sidecar is a vote only once its directory is synced`, `prepare: a prepare in a directory another process left unsynced survives a power loss (8 cases)` | per case |
-| Membership | `a bind, a split and an unbind crashed with power loss keep I3 and atomicity`; `torture.py` sections `churn`, `dirsync` (#302), `powerloss`, `nfiles`, `allevents` | `torture.py --powerloss-seeds` (default 3; `t1-native.sh` uses 1) |
+| Membership | `a bind, a split and an unbind crashed with power loss keep I3 and atomicity`; `torture.py` sections `churn`, `dirsync` (#302), `powerloss`, `nfiles`, `allevents` | `torture.py --powerloss-seeds` (default 3; `t1_native.py` uses 1) |
 | CWAL core with several writers | `mw V1`, `mw C3 failed sync` and the torn-commit cases in `src/cwal/mw_process_tests.zig` | per case |
 
 **What "A2's bounds" are, concretely:**

@@ -729,6 +729,9 @@ def n_restart_chain(work, n, seed, runs=15):
             w = run(["nwriter", d, "--files", n, "--rounds", 30, "--seed", seed * 1000 + i, "--ckpt", "passive", "--use-files", use, "--taken", 1], env)
             tries += nacks(w.stdout, "try")
             acked += nacks(w.stdout)
+            seq = [int(x) for x in re.findall(r"^conflict -?\d+ (\d+)$", w.stdout, re.M)]
+            stats["conflicts"] += len(seq)
+            stats["conflicts_in_a_row"] = max([stats["conflicts_in_a_row"], *seq])
             if w.returncode != 3 or time.time() > deadline:
                 break
             broken += 1
@@ -921,7 +924,10 @@ def competing_writers(work, n, procs, threads, seed, kill):
     for o in outs:
         m = re.search(r"^writers (.*)$", o, re.M)
         if m:
-            wst.update({k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())})
+            counts = {k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())}
+            in_a_row = max(wst["in_a_row"], counts.pop("in_a_row", 0))
+            wst.update(counts)
+            wst["in_a_row"] = in_a_row
     err, _ = ncheck(d, n, "cwal", acked, allow_gaps=True)
     if not err and any(w.proc.returncode not in (0, KILLED) for w in ws):
         err = f"writer exit codes {[w.proc.returncode for w in ws]}"
@@ -1590,7 +1596,7 @@ def enforce_live(work):
         t0 = time.time()
         try:
             # A truncating checkpoint blocks the writer, and syncs, each time.
-            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200], timeout=180 if case == "truncate ckpt" else 60)
+            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200], timeout=180 if WINDOWS and case == "truncate ckpt" else 60)
         except subprocess.TimeoutExpired:
             print(f"live plain {case}: plain={dict(outs)}", flush=True)
             raise
@@ -3395,9 +3401,10 @@ def main():
             rs = [r for r in res if r["n"] == n]
             agg = Counter()
             for r in rs:
-                for k in ("crashed", "open_broken", "acked", "reads", "mixed", "broken", "snapshot_reads", "ckpt_violations", "rebuild_raises", "exit_nonzero"):
+                for k in ("crashed", "open_broken", "acked", "reads", "mixed", "broken", "snapshot_reads", "ckpt_violations", "rebuild_raises", "exit_nonzero", "conflicts"):
                     agg[k] += r.get(k, 0)
             errs = [r for r in rs if r["err"]]
+            agg["conflicts_in_a_row"] = max((r.get("conflicts_in_a_row", 0) for r in rs), default=0)
             print(f"{n} files: chains={len(rs)} {dict(agg)} failures={len(errs)}")
             for r in errs[:3]:
                 print(f"     seed {r['seed']}: {r['err'][-260:]}")
@@ -3484,7 +3491,7 @@ def main():
             for procs, threads in ((1, 8), (4, 1), (4, 4)):
                 for seed, kill in ((1, False), (2, True), (3, True)):
                     st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
-                    print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
+                    print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} in_a_row={wst['in_a_row']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
                     failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or bool(err) or wst["opens"] < 2
 
     if want("longsnap"):
