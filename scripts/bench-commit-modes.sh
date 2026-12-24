@@ -12,8 +12,13 @@
 # point, prefixed with fs= and rep=) and OUT_DIR/summary.md.
 #
 # Environment: REPS (default 5), SECONDS_PER_POINT (default 3), ONLY
-# (commit|readers|recovery, default all three), ZIG (default zig).
+# (commit|readers|recovery, default all three), STORES (the store counts of the
+# commit points, default "0 1 3 8 30"), ZIG (default zig).
 # On Linux the fsync counter bench/commit_modes_syncs.c is preloaded.
+#
+# A single-file commit only, as #687 needs it before the plain-WAL option goes:
+#   STORES=0 ONLY=commit REPS=9 SECONDS_PER_POINT=5 \
+#     scripts/bench-commit-modes.sh OUT_DIR btrfs=DIR tmpfs=DIR
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +28,10 @@ shift
 reps="${REPS:-5}"
 seconds="${SECONDS_PER_POINT:-3}"
 only="${ONLY:-commit readers recovery}"
+commit_stores="${STORES:-0 1 3 8 30}"
+for stores in $commit_stores; do
+    [[ "$stores" =~ ^[0-9]+$ && "$stores" -le 30 ]] || { echo "STORES holds store counts from 0 to 30, not: $stores" >&2; exit 2; }
+done
 zig="${ZIG:-zig}"
 mkdir -p "$out"
 results="$out/results.txt"
@@ -50,7 +59,7 @@ shapes_for() {
 
 points=()
 case " $only " in *" commit "*)
-    for stores in 0 1 3 8 30; do
+    for stores in $commit_stores; do
         for shape in $(shapes_for "$stores"); do points+=("stores=$stores shape=$shape"); done
     done ;;
 esac
