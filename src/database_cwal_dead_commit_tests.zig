@@ -678,12 +678,11 @@ test "#644: discarding schemas keeps the caller's writable_schema and its virtua
     try createSet(main, try d.path("store.zova"));
     var db = try openWaiting(main);
     defer db.deinit();
-    try db.exec("create virtual table f using fts5(body)");
-    try db.exec("insert into f values ('one')");
     const conn = db.cwal_conn.?;
     const handle = db.sqlite_db.handle;
     const c = sqlite.c;
-    // Nor does an open or a refresh beside no unfinished commit.
+    // An open or a refresh beside no unfinished commit reloads nothing.
+    try std.testing.expect(!conn.schemas_raw);
     try std.testing.expectEqual(@as(u64, 0), conn.stats.schema_settles);
     {
         const extra = try d.path("extra.zova");
@@ -699,6 +698,8 @@ test "#644: discarding schemas keeps the caller's writable_schema and its virtua
             try std.testing.expectEqual(@as(u64, 0), h.cwal_conn.?.stats.schema_settles);
         }
     }
+    try db.exec("create virtual table f using fts5(body)");
+    try db.exec("insert into f values ('one')");
     const settles = conn.stats.schema_settles;
     for (0..5) |_| try db.exec("insert into f values ('steady')");
     try std.testing.expectEqual(settles, conn.stats.schema_settles);

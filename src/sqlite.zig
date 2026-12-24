@@ -307,8 +307,8 @@ pub const Coordinator = struct {
     /// statement itself (a transaction start it opens its own way), and the
     /// step reports it done without running it.
     begin_statement_write: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) Error!bool,
-    /// `statement` finished, was reset or was finalized: end the read
-    /// transaction it owns, if any.
+    /// `statement` finished or was reset, also just before it is finalized:
+    /// end the read transaction it owns, if any. It is still valid.
     end_statement_read: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt) void,
     /// The open transaction is a query's own read from
     /// `begin_statement_read`, not one the caller started.
@@ -1074,8 +1074,11 @@ pub const Statement = struct {
     /// execution errors from `step`, not from deferred cleanup.
     pub fn deinit(self: *Statement) void {
         const connection_handle = c.sqlite3_db_handle(self.handle).?;
-        _ = c.sqlite3_finalize(self.handle);
+        // The protocol still reads the statement's counters, so the reset
+        // that finalizing would do comes first.
+        _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle);
+        _ = c.sqlite3_finalize(self.handle);
     }
 
     /// SQLite's statement classification, not a sandbox against side-effecting
