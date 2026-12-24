@@ -28,6 +28,9 @@ const File = struct {
     /// Where the file is until `CopyFiles.publish` renames it.
     unfinished: [:0]u8,
     published: bool = false,
+    /// Which store this is, unset for main. The name is part of `final`.
+    kind: bound_stores.StoreKind = undefined,
+    name: []const u8 = "",
 
     /// Fails with `DestinationExists` when a file has the final name, or a
     /// deleted database left its WAL or journal there. Writes nothing.
@@ -116,8 +119,31 @@ pub const CopyFiles = struct {
     /// `<main's stem>.<kind>s.<name>.zova`.
     pub fn addStore(self: *CopyFiles, kind: bound_stores.StoreKind, name: []const u8) Error!void {
         const stem = self.main.final[0 .. self.main.final.len - ".zova".len];
-        self.stores[self.count] = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory);
+        const store = &self.stores[self.count];
+        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory);
+        store.kind = kind;
+        store.name = store.final[store.final.len - ".zova".len - name.len ..][0..name.len];
         self.count += 1;
+    }
+
+    /// Record in the copied main where its copied stores are, or will be.
+    pub fn setStorePaths(self: *const CopyFiles, comptime which: enum { unfinished, final }) Error!void {
+        if (self.count == 0) return;
+        var main = try sqlite.Database.open(self.main.unfinished);
+        defer main.deinit();
+        try main.begin();
+        {
+            var update = try main.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");
+            defer update.deinit();
+            for (self.stores[0..self.count]) |*store| {
+                try update.bindTextBorrowed(1, @field(store, @tagName(which)));
+                try update.bindTextBorrowed(2, store.kind.role());
+                try update.bindTextBorrowed(3, store.name);
+                try update.expectDone();
+                try update.reset();
+            }
+        }
+        try main.commit();
     }
 
     /// Give every file its final name: the stores, then main, which is the

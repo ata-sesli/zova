@@ -4312,7 +4312,7 @@ pub const Database = struct {
     /// give its files their final names. Until it is verified, main lists
     /// the stores' unfinished files.
     fn finishCopy(self: *Database, files: *CopyFiles, verify: bool, progress: ?ProgressCallback) Error!void {
-        try self.setCopyPaths(files, .unfinished);
+        try files.setStorePaths(.unfinished);
         if (self.cwal_conn != null) {
             for (files.stores[0..files.count]) |*file| {
                 var store_copy = try sqlite.Database.open(file.unfinished);
@@ -4342,28 +4342,9 @@ pub const Database = struct {
             try verifyCurrentDatabase(&copy, progress);
         }
         cwal_set.hit("copy-verified");
-        try self.setCopyPaths(files, .final);
+        try files.setStorePaths(.final);
         cwal_set.hit("copy-finished");
         try files.publish();
-    }
-
-    /// Record in the copied main where the copied stores are, or will be.
-    fn setCopyPaths(self: *Database, files: *const CopyFiles, comptime which: enum { unfinished, final }) Error!void {
-        if (files.count == 0) return;
-        var dest = try sqlite.Database.open(files.main.unfinished);
-        defer dest.deinit();
-        try dest.begin();
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        for (self.setMembers(&buffer)[1..], files.stores[0..files.count]) |member, *file| {
-            const store = self.stores[member.slot - 1].?;
-            var update = try dest.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");
-            defer update.deinit();
-            try update.bindText(1, @field(file, @tagName(which)));
-            try update.bindText(2, store.kind.role());
-            try update.bindText(3, store.name());
-            try update.expectDone();
-        }
-        try dest.commit();
     }
 
     /// Start a store-management call: no CWAL set (it changes members only
