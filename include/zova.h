@@ -1102,6 +1102,12 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * "<stem>.<kind>s.<name>.zova", bound to the copied main; none of those files
  * may exist (ZOVA_DESTINATION_EXISTS). In-memory restore holds stores inline
  * and fails with ZOVA_MISUSE for such a set.
+ *
+ * Backup and compact return ZOVA_BUSY and write no file while a write outside
+ * a transaction still runs on the same handle, such as an INSERT whose
+ * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a
+ * transaction with uncommitted changes in any file of the set; one that only
+ * read does not stop it.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;

@@ -3177,7 +3177,14 @@ pub const Database = struct {
     /// own new file beside the destination, `<stem>.<kind>s.<name>.zova`
     /// (for example `copy.vectors.images.zova`), bound to the copied main.
     /// None of those files may exist either.
+    ///
+    /// Fails with `Busy`, before it touches a file, while a write outside a
+    /// transaction still runs on this handle, such as an `insert` whose
+    /// `returning` rows are not all read. Fails with `Busy` as well inside a
+    /// transaction with uncommitted changes in any file of the set; one that
+    /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
+        try self.refuseRunningWrite();
         try reserveDestinationZovaFile(destination_path);
         errdefer deleteDestinationFile(destination_path);
         var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
@@ -3195,6 +3202,7 @@ pub const Database = struct {
     fn copySetPages(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies, progress: ?ProgressCallback) Error!void {
         // A CWAL set: one read of every member at one commit, held from the
         // main copy through the store copies.
+        try self.refuseUncommittedSetWrite();
         const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
         defer self.endRead(read_scope);
         {
@@ -3256,8 +3264,10 @@ pub const Database = struct {
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
-    /// each into its own compacted file beside the destination.
+    /// each into its own compacted file beside the destination. A write that
+    /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
+        try self.refuseRunningWrite();
         try ensureDestinationZovaPathAvailable(destination_path);
         errdefer deleteDestinationFile(destination_path);
         var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
@@ -4109,6 +4119,28 @@ pub const Database = struct {
         if (inCallerTransaction(&self.sqlite_db)) return transactionActive(&self.sqlite_db);
     }
 
+    /// Refuse a copy while a write outside a transaction still runs on this
+    /// handle. SQLite reports autocommit meanwhile, so the transaction the
+    /// copy begins would take the write in, and its end undo it (#662).
+    fn refuseRunningWrite(self: *Database) Error!void {
+        if (inCallerTransaction(&self.sqlite_db)) return;
+        if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) != sqlite.c.SQLITE_TXN_WRITE) return;
+        filesystem.setDetail(error.Busy, "a write is still running on this handle; read all its rows, or reset it, then copy", .{});
+        return error.Busy;
+    }
+
+    /// Refuse a copy inside a transaction that wrote a file of the set.
+    /// SQLite's page copy refuses a file with uncommitted changes, but a
+    /// store copied with SQL would bring them along (#665).
+    fn refuseUncommittedSetWrite(self: *Database) Error!void {
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)) |member| {
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_WRITE) continue;
+            filesystem.setDetail(error.Busy, "the open transaction has uncommitted changes; commit or roll back, then copy", .{});
+            return error.Busy;
+        }
+    }
+
     /// A copy of a CWAL set holds every store inline, so it is a plain
     /// standalone file: clear the flag and the markers it copied from main.
     fn clearCommitProtocol(copy: *sqlite.Database) Error!void {
@@ -4144,6 +4176,7 @@ pub const Database = struct {
     /// reports only the start and end, in the store's pages. The statements
     /// share one transaction, so another handle's commit cannot leave the
     /// copy of one store with rows of two commits (#655).
+    // badbox-ignore zig/autocommit-is-not-idle: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
         if (!self.copiesInline()) return error.Misuse;
