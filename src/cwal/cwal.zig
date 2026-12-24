@@ -9241,7 +9241,9 @@ pub const Conn = struct {
         }
         conn.joined = true;
         const masks = conn.pageMasks();
-        const read = conn.read_touched & conn.present & ~had;
+        // A member reserved before counts too: the write that asked for it
+        // may have been refused because it had changed.
+        const read = conn.read_touched & conn.present & ~(if (fault.mutated("join-skips-reserved")) had else 0);
         if (masks.fence & conn.present != 0) return error.Fenced;
         for (0..max_members) |m| {
             if (read & slotBit(m) != 0 and (conn.cut_win & slotBit(m) != 0 or conn.pageVer(m) != conn.cut_ver[m])) return error.Conflict;
