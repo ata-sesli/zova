@@ -1541,9 +1541,28 @@ fn committedAs(conn: *const Conn) u64 {
     return @atomicLoad(u64, &conn.snap.?.ctr, .seq_cst);
 }
 
-/// During a read for which `snapshotIntact` is false: whether a checkpoint
-/// copied a frame past the snapshot into a database file. The value that
-/// check reads, nBackfillAttempted, is what a checkpoint sets before it
+/// nBackfillAttempted of each member, 0 for one that is not mapped.
+const Attempted = [cwal.max_members]u32;
+
+/// `Conn.snapshotIntact`, but with the values it compared, or null if the
+/// snapshot is intact: a value can be lowered before `copiedPastSnapshot`
+/// looks at it.
+fn raisedPastSnapshot(conn: *Conn) ?Attempted {
+    if (!conn.snapshot_open) return null;
+    var seen: Attempted = @splat(0);
+    var raised = false;
+    for (0..cwal.max_members) |m| {
+        const f = conn.member_db[m] orelse continue;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
+        seen[m] = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 128))), .seq_cst);
+        if (seen[m] > conn.snapshot_mx[m]) raised = true;
+    }
+    return if (raised) seen else null;
+}
+
+/// During a read for which `raisedPastSnapshot` gave `seen`: whether a
+/// checkpoint copied a frame past the snapshot into a database file. The
+/// value in `seen`, nBackfillAttempted, is what a checkpoint sets before it
 /// copies, but SQLite's wal-index rebuild sets it to the last frame too, and
 /// copies nothing (walIndexRecover).
 ///
@@ -1555,20 +1574,16 @@ fn committedAs(conn: *const Conn) u64 {
 /// the one of a later frame, which also shows a checkpoint that was killed
 /// or whose nBackfill a rebuild set back to 0. A page that no frame changed
 /// counts as copied, and so does whatever cannot be checked: a lock or a
-/// file this cannot get, a database file that ends inside the page, and a
-/// value that recovery lowered since `snapshotIntact` saw it, whose frames
-/// may be gone.
-fn copiedPastSnapshot(conn: *Conn) bool {
-    var raised = false;
+/// file this cannot get, a database file that ends inside the page, and any
+/// member whose value recovery lowered since `seen`, whose frames may be gone.
+fn copiedPastSnapshot(conn: *Conn, seen: *const Attempted) bool {
     for (0..cwal.max_members) |m| {
-        const f = conn.member_db[m] orelse continue;
-        const shm: [*]u8 = @ptrCast(f.shm0 orelse continue);
+        const end = conn.snapshot_mx[m];
+        if (seen[m] <= end) continue;
+        const f = conn.member_db[m] orelse return true;
+        const shm: [*]u8 = @ptrCast(f.shm0 orelse return true);
         const backfill: *u32 = @ptrCast(@alignCast(shm + 96));
         const attempted: *u32 = @ptrCast(@alignCast(shm + 128));
-        const end = conn.snapshot_mx[m];
-        const seen = @atomicLoad(u32, attempted, .seq_cst);
-        if (seen <= end) continue;
-        raised = true;
         const db = walFile(conn, m, c.SQLITE_FCNTL_FILE_POINTER) orelse return true;
         const wal = walFile(conn, m, c.SQLITE_FCNTL_JOURNAL_POINTER) orelse return true;
         const lock = db.*.pMethods.*.xShmLock.?;
@@ -1580,12 +1595,13 @@ fn copiedPastSnapshot(conn: *Conn) bool {
         }
         _ = lock(db, ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
         const last = @atomicLoad(u32, attempted, .seq_cst);
-        const copied = last < seen or @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last);
-        out("{s} member {d}: snapshot at frame {d}, nBackfillAttempted {d}, nBackfill {d}\n", .{ if (copied) "COPIED" else "raised", m, end, last, @atomicLoad(u32, backfill, .seq_cst) });
+        const copied = last < seen[m] or @atomicLoad(u32, backfill, .seq_cst) > end or pageOfLaterFrame(db, wal, end, last) or
+            // Lowered while the frames were read.
+            @atomicLoad(u32, attempted, .seq_cst) < last;
+        out("{s} member {d}: snapshot at frame {d}, nBackfillAttempted {d} then {d}, nBackfill {d}\n", .{ if (copied) "COPIED" else "raised", m, end, seen[m], last, @atomicLoad(u32, backfill, .seq_cst) });
         if (copied) return true;
     }
-    if (!raised) out("COPIED unknown: nBackfillAttempted was lowered before it could be checked\n", .{});
-    return !raised;
+    return false;
 }
 
 /// The member's database or WAL file as SQLite has it open. Opening it again
@@ -1693,8 +1709,8 @@ fn readerThread(job: *ReaderJob) void {
             if (mixed and job.stats.mixed < 3) out("MIXED pairs {d}/{d} bulk {d}/{d} solo {d}/{d}\n", .{ a, b, ba, bb, sa, sb });
         }
         if (job.hold_us != 0 and job.nfiles == 0) sys.sleepUs(job.hold_us);
-        if (!conn.snapshotIntact()) {
-            if (copiedPastSnapshot(conn)) job.stats.ckpt_violations += 1 else job.stats.rebuild_raises += 1;
+        if (raisedPastSnapshot(conn)) |seen| {
+            if (copiedPastSnapshot(conn, &seen)) job.stats.ckpt_violations += 1 else job.stats.rebuild_raises += 1;
         }
         conn.exec("rollback") catch {};
         job.stats.reads += 1;
