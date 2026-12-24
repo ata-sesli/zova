@@ -8,6 +8,7 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const sqlite = @import("sqlite.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
 const history_fx = @import("replication_history_tests.zig");
 pub const Set = @import("database_moved_store_tests.zig").Set;
@@ -81,12 +82,36 @@ fn expectRefused(set: *Set, err: zova.Error, text: ?[]const u8, moves: []const S
     try before.expectSame(set);
 }
 
+/// A copy whose modification time is its own. Windows' clock moves every
+/// 15.6 ms: without the waits, the copy, the last commit before it and the
+/// next one can get the same time, and an older copy then has the stamp of
+/// the newest file.
 fn copy(set: *Set, from: []const u8, to: []const u8) !void {
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
     try set.tmp.dir.copyFile(from, set.tmp.dir, to, testing.io, .{});
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
 }
 
 fn delete(set: *Set, name: []const u8) !void {
     try set.tmp.dir.deleteFile(testing.io, name);
+}
+
+/// Set the file's modification time to one long past.
+fn makeOld(set: *Set, name: []const u8) !void {
+    const file = try set.tmp.dir.openFile(testing.io, name, .{ .mode = .read_write });
+    defer file.close(testing.io);
+    try file.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+}
+
+/// The stamp the last close recorded for the file that has `now`.
+fn recordedStamp(set: *Set, now: cwal.FileStamp) !cwal.FileStamp {
+    const bytes = try set.tmp.dir.readFileAlloc(testing.io, "main.zova-cwal-snap", a, .limited(1 << 20));
+    defer a.free(bytes);
+    const page = try a.create(cwal.SnapPage);
+    defer a.destroy(page);
+    @memcpy(std.mem.asBytes(page), bytes[0..@sizeOf(cwal.SnapPage)]);
+    for (page.stamps) |stamp| if (stamp.ino == now.ino) return stamp;
+    return error.TestUnexpectedResult;
 }
 
 fn exec(set: *Set, sql: [:0]const u8) !void {
@@ -359,14 +384,24 @@ test "relocateStores and an older copy: refused where the markers or the last bi
     { // Only a commit of the store alone followed it.
         var set = try Set.init(.cwal);
         defer set.deinit();
+        // One old time for both: the last commit moves the store's, however
+        // long a clock tick is. A stamp that missed the commit would match.
+        try makeOld(&set, "stores/images.zova");
         try copy(&set, "stores/images.zova", "old.zova");
+        try makeOld(&set, "old.zova");
         {
             var db = try Database.open(set.main);
             defer db.deinit();
             try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
         }
-        try delete(&set, "stores/images.zova");
         const old: StoreMove = .{ .kind = .vector, .name = "images", .path = try set.path("old.zova") };
+        const older = cwal.os.fileStamp((try set.path("old.zova")).ptr).?;
+        const newest = cwal.os.fileStamp(set.images.ptr).?;
+        // The size cannot tell them apart.
+        try testing.expectEqual(newest.size, older.size);
+        const recorded = try recordedStamp(&set, newest);
+        errdefer std.debug.print("older copy: {any}\nnewest file: {any}\nrecorded at the last close: {any}\n", .{ older, newest, recorded });
+        try delete(&set, "stores/images.zova");
         try testing.expectEqual(@as(u32, 2), try relocate(&set, &.{ .{ .kind = .object, .path = set.objects }, old }));
         try expectSet(&set, set.objects, old.path, 1);
     }

@@ -528,7 +528,10 @@ database no longer opens until it has their new paths:
   recognize an older copy when only commits of that one store followed; then
   it prints `proven=false` and a warning for that file, as it does for any file
   whose size or modification time differs from the last clean close, or whose
-  WAL file still held commits after it.
+  WAL file still held commits after it. An older copy that has the size and the
+  modification time of the newest file prints `proven=true`: one made within the
+  same clock tick (15.6 ms on some Windows versions) as the last write, or one
+  whose modification time was set to match.
 
   While a prepared transaction holds the main database, the command fails with
   `Busy` and changes nothing. Then put a symbolic link to each moved file at its

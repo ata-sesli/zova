@@ -468,15 +468,27 @@ close of other handles is needed.
 4. Complete: in one page update, clear the write members' `win`, bump their
    `ver`, clear the footprint's `fence` bits and the record.
 5. Torn: for each write member, under SQLite's WAL write lock:
-   - under SQLite's checkpoint lock, held until the header is back, refuse
+   - under SQLite's checkpoint lock, held until the WAL is cut, refuse
      (`ProtocolViolation`) if a checkpoint from outside the protocol may
      have copied the commit's frames (`undoAttempted`, N2 above);
-   - durably truncate the WAL to the saved header's end (or to its own
-     32-byte header if the commit restarted the WAL);
+   - wait for readers past the saved header's end;
    - if the live header differs from the saved one, write the saved header
      (or the synthetic one: live salts, mxFrame 0, the saved `nPage`, new
      checksum) into both wal-index header copies, copy 1 first, with a
-     barrier between, as `walIndexWriteHdr` does.
+     barrier between, as `walIndexWriteHdr` does;
+   - wait again for readers past that end: one that read the old header may
+     have taken its read mark since the first look (mw F6);
+   - durably truncate the WAL to the saved header's end (or to its own
+     32-byte header if the commit restarted the WAL).
+
+   The header goes back before the WAL is cut (#305). Up to 2.0.0-alpha.1 it
+   was the other way round, and a recovery that died in between left a header
+   that counted frames the WAL no longer had: every new open failed with a
+   disk I/O error until an open writer recovered or every handle closed. Not
+   covered: a connection that reads the commit's frames under a read mark at
+   or below the saved end, which SQLite takes when it cannot raise one. It
+   looks like a reader of the older state, and its next read of a cut frame
+   fails. A read at a cut is never one.
 
    Then, in one page update, clear `win`, the footprint's `fence` bits and
    the record. `ver` is unchanged: the members are as they were before the
@@ -494,8 +506,9 @@ close of other handles is needed.
 - **Atomicity.** Readers see the commit on all members or on none: the
   windows close in one page update, after every member is either published
   (complete) or rolled back (torn).
-- **Crash during recovery.** Every step is idempotent: truncating to the
-  saved end, writing the saved header, and deciding again. A commit that
+- **Crash during recovery.** Every step is idempotent: writing the saved
+  header, truncating to the saved end, and deciding again. A header that is
+  already back is not written again, but the WAL is still cut. A commit that
   restarted the WAL left none of the saved frames, so its WAL is cut to the
   32-byte header, not to 0 bytes. SQLite empties a WAL to 0 bytes or deletes
   it, so the header alone proves that the set cut it, and the next recovery
