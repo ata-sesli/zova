@@ -1157,6 +1157,44 @@ test "#658: a handle that closes beside its open query lets its files go" {
     try std.testing.expectEqualStrings("1- 2- 3- 9h 20b", try Pair.value(&pair.b, all_rows));
 }
 
+// A caller of `sqlite_db` can open a blob for writing. SQLite runs it as a
+// statement that writes, and ends it without the protocol.
+test "#657: a write statement that raw SQLite calls end is forgotten" {
+    const c = sqlite.c;
+    var p: Pair = undefined;
+    try p.init(true);
+    defer p.d.deinit();
+    defer p.closeHandles();
+    const db = p.a.sqlite_db.handle;
+    try p.a.begin();
+    var blob: ?*c.sqlite3_blob = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_blob_open(db, "main", "r", "w", 1, 1, &blob));
+    try p.a.rollback();
+    // The blob is still open, and SQLite commits this when it is closed.
+    try p.a.exec("insert into r values (9, 'i')");
+    try std.testing.expectError(error.Busy, p.b.exec("insert into r values (19, 'b')"));
+    const conn = p.a.cwal_conn.?;
+    try std.testing.expect(conn.writer != null);
+    var fails: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "insert into r select 20, 'x' union all select abs(-9223372036854775807 - 1), 'x'", -1, &fails, null));
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_blob_close(blob));
+    // No protocol call since: a rollback must not look at the blob's
+    // statement. This one was prepared before, so it is not at its address.
+    try std.testing.expect(c.sqlite3_step(fails) != c.SQLITE_DONE);
+    _ = c.sqlite3_finalize(fails);
+    try std.testing.expectEqual(-1, conn.writer_rolled_back);
+    // The handle keeps its files until its next call.
+    try std.testing.expectEqualStrings("1- 2- 3- 9i", try Pair.value(&p.a, all_rows));
+    try std.testing.expectEqual(null, conn.writer);
+    try p.b.exec("insert into r values (19, 'b')");
+    try p.a.begin();
+    try std.testing.expectEqualStrings("5", try Pair.value(&p.a, "select count(*) from r"));
+    try p.a.exec("insert into r values (10, 'i')");
+    try p.a.commit();
+    try p.b.exec("insert into r values (20, 'b')");
+    try std.testing.expectEqualStrings("7", try Pair.value(&p.a, "select count(*) from r"));
+}
+
 test "#658: a write is saved, and the query keeps its view, when its read cannot go on" {
     defer setMutation("");
     // Zova's own read cannot begin again after the write's commit.
