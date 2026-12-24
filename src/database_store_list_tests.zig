@@ -166,10 +166,9 @@ test "a copy opens without the original files whenever another handle changes th
                 defer Interloper.unwatch(&db);
                 copy.run(&db, try set.copyPath()) catch |err| {
                     // Compacting writes to main first, and a change during
-                    // that write refuses it. An unbind that the handle first
-                    // sees in its `VACUUM INTO` fails that statement.
+                    // that write refuses it.
                     const compacting = copy == .compact or copy == .compact_files;
-                    if (!compacting or (err != error.Conflict and (err != error.SqliteError or change != .unbind))) return err;
+                    if (!compacting or err != error.Conflict) return err;
                     copied = false;
                 };
             }

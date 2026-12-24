@@ -4837,8 +4837,9 @@ pub const Conn = struct {
     /// Run `sql` with the authorizer's marker-table checks suspended, for a
     /// caller that maintains the marker tables itself (disabling CWAL).
     pub fn execInternal(conn: *Conn, sql: [:0]const u8) Error!void {
+        const was_internal = conn.internal;
         conn.internal = true;
-        defer conn.internal = false;
+        defer conn.internal = was_internal;
         try conn.exec(sql);
     }
 
@@ -8438,8 +8439,9 @@ pub const Conn = struct {
     /// protocol's statement, not the caller's: the caller's authorizer
     /// does not see it.
     fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
+        const was_internal = conn.internal;
         conn.internal = true;
-        defer conn.internal = false;
+        defer conn.internal = was_internal;
         for (0..max_members) |i| {
             if (!conn.inCut(i)) continue;
             if (i != 0 and gap_us != 0) os.sleepUs(gap_us);
