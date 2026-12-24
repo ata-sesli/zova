@@ -4204,7 +4204,8 @@ pub const Conn = struct {
 
     // Reservations held, EX and SH. Of the EX ones: taken by the gate for
     // SQLite's own wal-index rebuild (`temp_r`), and for a write outside a
-    // transaction of this module (`stmt_r`).
+    // transaction of this module or beside a query, until its commit
+    // (`stmt_r`).
     r_ex: u32 = 0,
     r_sh: u32 = 0,
     temp_r: u32 = 0,
@@ -7241,6 +7242,7 @@ pub const Conn = struct {
     fn firstWrite(conn: *Conn, m: u8) bool {
         const b = slotBit(m);
         const first = conn.r_ex | conn.r_sh == 0;
+        const held = conn.r_ex & b != 0;
         if (conn.stmt_occ) return conn.statementOccWrite(m, first);
         (if (first) conn.acquireFirst(m) else conn.acquireR(m, true, false)) catch |err| {
             conn.stats.gate_refusals += 1;
@@ -7272,6 +7274,9 @@ pub const Conn = struct {
             return false;
         }
         conn.occ_fails[m] = 0;
+        // Inside a query's own read. If SQLite refuses the write, the
+        // reservation goes with its write lock, not at the query's end.
+        if (conn.statement_read != null and !held) conn.stmt_r |= b;
         return true;
     }
 
@@ -9373,6 +9378,8 @@ pub const Conn = struct {
     /// `settleInRead`, after reading SQLite's message of an error.
     pub fn commitInRead(conn: *Conn, reopen: bool) Error!void {
         conn.keep_read = reopen;
+        // What this commits stays reserved until the query ends.
+        conn.stmt_r = 0;
         try conn.writeMarkers();
         defer conn.endCommit();
         try conn.stepCached(&conn.commit_stmt, "commit", null);
