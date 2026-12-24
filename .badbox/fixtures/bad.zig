@@ -43,3 +43,7 @@ fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
     try cwal_set.refresh(conn);
     try self.syncStores();
 }
+
+fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
+    if (self.cwal_conn != null) try clearCommitProtocol(copy);
+}

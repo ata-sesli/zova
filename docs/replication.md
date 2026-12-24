@@ -333,7 +333,7 @@ and the `<main>-repl/` and `<main>-prep/` directories. Without `<main>-prep/`
 the copy silently loses its outstanding prepared transactions; with it, a
 read-write open of the copy is refused while any is outstanding
 ([Copies of a set with prepared transactions](concurrency.md#copies-of-a-set-with-prepared-transactions-fail-closed)).
-`zova backup` and `zova compact` write an ordinary set with no history.
+`zova backup` and `zova compact` write an ordinary CWAL set with no history.
 [Storage compatibility](storage-compatibility.md) describes the layout and the
 enable and disable steps in detail.
 

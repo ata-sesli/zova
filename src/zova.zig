@@ -632,10 +632,10 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// Convert an existing SQLite database file into a new `.zova` database.
 ///
 /// The source is opened as plain SQLite and is never mutated. The destination
-/// must use the `.zova` extension and must not already exist, and is written
-/// in WAL mode. Source schema objects with `_zova_` names are rejected
-/// because that namespace is reserved for Zova-owned metadata inside `.zova`
-/// files.
+/// must use the `.zova` extension and must not already exist. On native builds
+/// it is a CWAL set, and its `application_id` is the protocol's, not the
+/// source's. Source schema objects with `_zova_` names are rejected because
+/// that namespace is reserved for Zova-owned metadata inside `.zova` files.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
     try reserveDestinationZovaFile(dest_path);
     errdefer deleteDestinationFile(dest_path);
@@ -658,8 +658,12 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
         if (!@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.convert_skips_wal)) try wal_mode.enable(&dest, "main");
     }
 
-    var validated = try Database.open(dest_path);
-    validated.deinit();
+    {
+        var validated = try Database.open(dest_path);
+        defer validated.deinit();
+    }
+    // Last, so that no coordination file is written here.
+    if (comptime cwal_set.available) try cwal_set.enableStaged(dest_path, &.{});
 }
 
 /// Restore a backup `.zova` file into a new destination `.zova` file.
@@ -3224,6 +3228,11 @@ pub const Database = struct {
     /// (for example `copy.vectors.images.zova`), bound to the copied main.
     /// None of those files may exist either.
     ///
+    /// On native builds the copy is a CWAL set of its own, whatever this
+    /// database's protocol. It takes over no commit marker, prepared
+    /// transaction or replication history, and its `application_id` is the
+    /// protocol's.
+    ///
     /// Every file is written as `<its name>.<random>.unfinished` and renamed
     /// once the whole copy is complete, main last. A crash can leave such
     /// files, which can be deleted, and store files without a main. When
@@ -3304,7 +3313,7 @@ pub const Database = struct {
             try @import("vector_maintenance.zig").register(&raw);
             try self.inlineBoundStoresIntoDatabase(&raw, null);
         }
-        if (self.cwal_conn != null) try clearCommitProtocol(&raw);
+        if (self.commitProtocol() == .cwal) try clearCommitProtocol(&raw);
         try enableForeignKeys(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -3320,8 +3329,7 @@ pub const Database = struct {
     /// This is the explicit space-reclaiming copy path. The source database is
     /// not replaced, and the destination must not already exist. The copy uses
     /// `auto_vacuum = incremental`, so `reclaimSpace` works on it. On a CWAL
-    /// set the copy is a plain standalone file; it needs a writer handle and
-    /// fails with `ReadOnly` on a reader.
+    /// set it needs a writer handle and fails with `ReadOnly` on a reader.
     ///
     /// Other handles may commit meanwhile. A copy of a CWAL set holds one
     /// committed state of every member. When main changed while
@@ -4237,8 +4245,9 @@ pub const Database = struct {
         }
     }
 
-    /// A copy of a CWAL set holds every store inline, so it is a plain
-    /// standalone file: clear the flag and the markers it copied from main.
+    /// Clear from a copied main what belongs to its source alone: the flag,
+    /// the markers, the outcomes of prepared transactions, and the keys of
+    /// a replication history and of unfinished binds.
     fn clearCommitProtocol(copy: *sqlite.Database) Error!void {
         try copy.exec("pragma main.application_id = 0");
         try commit_protocol.removeLeftovers(copy, &.{"main"});
@@ -4342,13 +4351,16 @@ pub const Database = struct {
     }
 
     /// Finish the copy in `files`: bind the copied main to the copied store
-    /// files, make a CWAL set's copy a plain set by clearing the protocol
-    /// from each member, put every member in WAL mode, verify the copy, and
-    /// give its files their final names. Until it is verified, main lists
-    /// the stores' unfinished files.
+    /// files, clear what a CWAL set's copy took over from its source, put
+    /// every member in WAL mode, verify the copy, make it a CWAL set of its
+    /// own, and give its files their final names. Until it is verified,
+    /// main lists the stores' unfinished files.
     fn finishCopy(self: *Database, files: *CopyFiles, verify: bool, progress: ?ProgressCallback) Error!void {
         try files.setStorePaths(.unfinished);
-        if (self.cwal_conn != null) {
+        // Whatever this handle's protocol: a set on read-only media opens
+        // without a CWAL connection, and a stopped switch leaves markers in
+        // a set that opens as a plain one.
+        if (comptime cwal_set.available) {
             for (files.stores[0..files.count]) |*file| {
                 var store_copy = try sqlite.Database.open(file.unfinished);
                 defer store_copy.deinit();
@@ -4378,6 +4390,7 @@ pub const Database = struct {
         }
         cwal_set.hit("copy-verified");
         try files.setStorePaths(.final);
+        try files.enableCwal();
         cwal_set.hit("copy-finished");
         try files.publish();
     }

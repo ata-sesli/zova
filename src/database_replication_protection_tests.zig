@@ -403,7 +403,7 @@ test "a file of a replication-enabled set is refused as a bound store with nothi
     try std.testing.expect(!try cwal_set.isProtected(extra));
 }
 
-test "backupTo copies a replication-enabled set as a plain set without a history" {
+test "backupTo copies a replication-enabled set as a CWAL set without a history" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -421,7 +421,7 @@ test "backupTo copies a replication-enabled set as a plain set without a history
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(backup));
     var copy = try Database.open(backup);
     defer copy.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, copy.commitProtocol());
+    try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
     try std.testing.expect(!copy.replicationEnabled());
     try std.testing.expect(try replication_identity.read(&copy.sqlite_db) == null);
     try std.testing.expectEqual(@as(i64, 4), try queryCount(&copy, "select count(*) from t"));

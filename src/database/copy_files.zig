@@ -16,6 +16,7 @@ const cwal_set = @import("cwal_set.zig");
 const filesystem = @import("filesystem.zig");
 const paths = @import("paths.zig");
 const publication = @import("migration_publication.zig");
+const Schema = @import("../store_schema.zig").Schema;
 const sqlite = @import("../sqlite.zig");
 const Error = @import("types.zig").Error;
 const max_bound_store_slot = @import("types.zig").max_bound_store_slot;
@@ -160,6 +161,19 @@ pub const CopyFiles = struct {
             }
         }
         try main.commit();
+    }
+
+    /// Make the complete copy a CWAL set of its own, like every native
+    /// database (#687). The browser has no CWAL.
+    pub fn enableCwal(self: *const CopyFiles) Error!void {
+        if (comptime !cwal_set.available) return;
+        var schemas: [max_bound_store_slot]Schema = undefined;
+        var stores: [max_bound_store_slot]cwal_set.StagedStore = undefined;
+        for (self.stores[0..self.count], schemas[0..self.count], stores[0..self.count]) |*file, *schema, *store| {
+            schema.* = file.kind.schema(file.name, 0);
+            store.* = .{ .path = file.unfinished, .schema = schema.sqliteName() };
+        }
+        try cwal_set.enableStaged(self.main.unfinished, stores[0..self.count]);
     }
 
     /// Give every file its final name: the stores, then main, which is the

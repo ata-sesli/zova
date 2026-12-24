@@ -800,6 +800,8 @@ zova restore app.backup.zova app.restored.zova
   mode (including migrated ones) need `compact` first. See
   [Free-page reclamation](docs/storage-compatibility.md#free-page-reclamation-format-13).
 - `restore` copies a backup into a new destination file.
+- Each of these copies is a CWAL set, like a new database. If you move a copy
+  that has store files, run `zova relocate-stores` before you open it.
 
 A set whose bound stores are all named `default` is copied into one file, which
 holds only Zova's own storage of each store. If a store file also holds a table

@@ -2443,6 +2443,30 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
     try checkpointTruncate(db, "main");
 }
 
+/// One store file of a set no handle can have open yet: a staged migration
+/// or an unfinished copy.
+pub const StagedStore = struct {
+    path: [:0]const u8,
+    /// The store's schema name (`memberSchemaName`).
+    schema: [:0]const u8,
+};
+
+/// `enable` the set of `main_path` and `stores`, finished WAL files that no
+/// other connection has open. Plain SQLite only: this writes no coordination
+/// file and nothing about the files' place, which the first open adds.
+pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!void {
+    if (comptime !available) return error.UnsupportedZovaVersion;
+    var db = try sqlite.Database.open(main_path);
+    defer db.deinit();
+    var schemas: [cwal.max_members][:0]const u8 = undefined;
+    schemas[0] = "main";
+    for (stores, 1..) |store, index| {
+        try db.attachDatabase(store.path, store.schema);
+        schemas[index] = store.schema;
+    }
+    try enable(&db, schemas[0 .. stores.len + 1]);
+}
+
 /// Finish an enable that committed `application_id` but crashed before
 /// checkpointing it (raw flag clear, SQLite flag set). No handle has opened
 /// the set as CWAL, and every member was checkpointed with its marker

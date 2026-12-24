@@ -981,7 +981,290 @@ test "vacuum on the writer rebuilds main as one single-file commit" {
     try expectIntegrity(&db);
 }
 
-test "compactTo on the writer writes a standalone plain copy" {
+/// `path`, which no Zova handle has opened yet, is a CWAL set of its own
+/// (#687): the flag in main's header, a marker table without a commit in
+/// every member, WAL mode with no WAL left, and no coordination file.
+/// `stores` are the copied store files, as `<kind>s.<name>`.
+fn expectFreshCwalCopy(path: [:0]const u8, stores: []const []const u8) !void {
+    try std.testing.expect(try commit_protocol.rawFlagSet(path));
+    const dir_path = std.fs.path.dirname(path).?;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..stores.len + 1) |index| {
+        const file = if (index == 0) path else try std.fmt.bufPrintSentinel(&buffer, "{s}.{s}.zova", .{ path[0 .. path.len - ".zova".len], stores[index - 1] }, 0);
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, dir_path, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var it = dir.iterate();
+        while (try it.next(std.testing.io)) |entry| {
+            const name = std.fs.path.basename(file);
+            if (std.mem.startsWith(u8, entry.name, name)) try std.testing.expectEqualStrings(name, entry.name);
+        }
+        var db = try sqlite.Database.openWithFlags(file, .read_only);
+        defer db.deinit();
+        if (index == 0) try commit_protocol.validateMember(&db, "main");
+        var stmt = try db.prepare("select (select journal_mode from pragma_journal_mode), (select count(*) from _zova_cwal_marker where txn <> 0 or mask <> 0), (select count(*) from _zova_cwal_marker), (select count(*) from _zova_cwal_outcome)");
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        try std.testing.expectEqualStrings("wal", stmt.columnText(0));
+        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(1));
+        try std.testing.expectEqual(@as(i64, if (index == 0) 2 else 1), stmt.columnInt64(2));
+        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(3));
+    }
+}
+
+test "every way to copy or convert a file writes a CWAL set (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Source = enum { cwal, plain, memory };
+    for (std.enums.values(Source)) |source| {
+        errdefer std.debug.print("source: {t}\n", .{source});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const backup_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "backup.zova");
+        const compact_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "compact.zova");
+        const restored_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "restored.zova");
+        const unverified_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "unverified.zova");
+        {
+            var db = switch (source) {
+                .cwal => try Database.create(main_path),
+                .plain => try testingCreatePlain(main_path),
+                .memory => try Database.createMemory(),
+            };
+            defer db.deinit();
+            try db.exec("create table t(x); insert into t values (1)");
+            // An application's own value gives way to the protocol's.
+            if (source != .cwal) try db.exec("pragma application_id = 42");
+            try db.backupTo(backup_path, .{});
+            try db.backupTo(unverified_path, .{ .verify = false });
+            // `VACUUM INTO` copies an in-memory database too.
+            try db.compactTo(compact_path, .{});
+        }
+        try zova.restoreBackup(backup_path, restored_path, .{});
+        for ([_][:0]const u8{ backup_path, unverified_path, compact_path }) |path| {
+            errdefer std.debug.print("copy: {s}\n", .{path});
+            // `restoreBackup` opened the backup, which a reader does not
+            // change apart from its coordination files.
+            if (path.ptr != backup_path.ptr) try expectFreshCwalCopy(path, &.{});
+        }
+        try expectFreshCwalCopy(restored_path, &.{});
+        for ([_][:0]const u8{ backup_path, unverified_path, compact_path, restored_path }) |path| {
+            errdefer std.debug.print("copy: {s}\n", .{path});
+            var copy = try Database.open(path);
+            defer copy.deinit();
+            try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+            try copy.exec("insert into t values (2)");
+            try std.testing.expectEqual(@as(i64, 2), try queryCount(&copy, "select count(*) from t"));
+        }
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const sqlite_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "app.db");
+    const converted_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "converted.zova");
+    {
+        var raw = try sqlite.Database.open(sqlite_path);
+        defer raw.deinit();
+        try raw.exec("create table t(x); insert into t values (1); pragma application_id = 42");
+    }
+    try zova.convertSqliteToZova(sqlite_path, converted_path);
+    try std.testing.expect(try commit_protocol.rawFlagSet(converted_path));
+    var converted = try Database.open(converted_path);
+    defer converted.deinit();
+    try std.testing.expectEqual(Database.CommitProtocol.cwal, converted.commitProtocol());
+    try std.testing.expectEqual(@as(i64, 1), try queryCount(&converted, "select count(*) from t"));
+}
+
+test "a copy keeps no marker of a set whose switch to plain WAL stopped (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try crossCommit(&db, 1);
+        cwal_set.test_stop = .disable_flag_checkpoint;
+        try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.plain_wal));
+    }
+    // A reader finishes nothing, so its set still holds the markers.
+    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
+    defer reader.deinit();
+    try std.testing.expect(try queryCount(&reader, "select sum(txn) from main._zova_cwal_marker") != 0);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try testingDbPath(&buffer, tmp.sub_path[0..], "copy.zova");
+    try reader.backupTo(out, .{ .store_files = true });
+    try expectFreshCwalCopy(out, &.{"vectors.default"});
+    var copy = try Database.open(out);
+    defer copy.deinit();
+    try std.testing.expect(try expectWhole(&copy, 1));
+}
+
+test "a copy moved before its first open needs its stores relocated only when it has store files (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const one = try testingDbPath(&buffers[0], tmp.sub_path[0..], "one.zova");
+    const files = try testingDbPath(&buffers[1], tmp.sub_path[0..], "files.zova");
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try crossCommit(&db, 1);
+        try db.backupTo(one, .{});
+        try db.backupTo(files, .{ .store_files = true });
+    }
+    try tmp.dir.createDir(std.testing.io, "moved", .default_dir);
+    for ([_][]const u8{ "one.zova", "files.zova", "files.vectors.default.zova" }) |name| {
+        var buffer: [64]u8 = undefined;
+        try tmp.dir.rename(name, tmp.dir, try std.fmt.bufPrint(&buffer, "moved/{s}", .{name}), std.testing.io);
+    }
+    const moved_one = try testingDbPath(&buffers[2], tmp.sub_path[0..], "moved/one.zova");
+    const moved_files = try testingDbPath(&buffers[3], tmp.sub_path[0..], "moved/files.zova");
+    const moved_store = try testingDbPath(&buffers[4], tmp.sub_path[0..], "moved/files.vectors.default.zova");
+    {
+        var copy = try Database.open(moved_one);
+        defer copy.deinit();
+        try std.testing.expect(try expectWhole(&copy, 1));
+    }
+    if (Database.open(moved_files)) |opened| {
+        var db = opened;
+        db.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const relocated = try Database.relocateStores(moved_files, &.{.{ .kind = .vector, .name = "default", .path = moved_store }}, .{});
+    // The set was never open, so no close recorded which file is the newest.
+    try std.testing.expectEqual(@as(u32, 1), relocated.unproven);
+    var copy = try Database.open(moved_files);
+    defer copy.deinit();
+    try std.testing.expect(try expectWhole(&copy, 1));
+    try crossCommit(&copy, 2);
+}
+
+test "a copy with the most stores a set can have is a CWAL set of 31 files (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const count = 30;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const backup_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "backup.zova");
+    const compact_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "compact.zova");
+    const kinds = [_]zova.StoreKind{ .object, .vector, .graph };
+    var name_buffers: [count][16]u8 = undefined;
+    var names: [count][]const u8 = undefined;
+    {
+        var db = try Database.create(main_path);
+        defer db.deinit();
+        for (&names, 0..) |*name, i| {
+            const kind = kinds[i % kinds.len];
+            name.* = try std.fmt.bufPrint(&name_buffers[i], "{t}s.n{d}", .{ kind, i });
+            const store = try testingDbPath(&buffers[3], tmp.sub_path[0..], name.*);
+            var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const store_path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}.zova", .{store}, 0);
+            switch (kind) {
+                .object => try zova.createObjectStore(store_path),
+                .vector => try zova.createVectorStore(store_path),
+                .graph => try zova.createGraphStore(store_path),
+            }
+            try db.bindNamedStore(kind, name.*[std.mem.indexOfScalar(u8, name.*, '.').? + 1 ..], store_path);
+        }
+        try db.backupTo(backup_path, .{ .store_files = true });
+        try db.compactTo(compact_path, .{ .store_files = true });
+    }
+    for ([_][:0]const u8{ backup_path, compact_path }) |path| {
+        try expectFreshCwalCopy(path, &names);
+        var copy = try Database.open(path);
+        defer copy.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+        try std.testing.expectEqual(@as(i64, count), try queryCount(&copy, "select count(*) from _zova_bound_stores"));
+    }
+}
+
+test "a copy takes nothing over from the coordination files a deleted database left at its name (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const out = try testingDbPath(&buffers[1], tmp.sub_path[0..], "copy.zova");
+    const out_store = try testingDbPath(&buffers[2], tmp.sub_path[0..], "copy.vectors.default.zova");
+    const Deleted = enum { closed, died, replicating };
+    for (std.enums.values(Deleted)) |deleted| {
+        errdefer std.debug.print("deleted database: {t}\n", .{deleted});
+        // An older database at the copy's names, with commits of its own.
+        {
+            var old = try Database.create(out);
+            var open = true;
+            defer if (open) old.deinit();
+            try zova.createVectorStore(out_store);
+            try old.bindNamedStore(.vector, "default", out_store);
+            try old.createVectorCollection("old", .{ .dimensions = 2, .metric = .l2 });
+            try old.exec("create table old(x)");
+            for (0..5) |i| {
+                try old.begin();
+                try old.exec("insert into old values (1)");
+                var id: [8]u8 = undefined;
+                try old.putVector("old", try std.fmt.bufPrint(&id, "{d}", .{i}), .{ .f32 = &.{ 1, 2 } });
+                try old.commit();
+            }
+            if (deleted == .replicating) try old.enableReplication(.{});
+            old.deinit();
+            open = false;
+        }
+        if (deleted == .died) {
+            // What a dead process leaves: the clean-close flag clear, here
+            // with a page update it did not finish (`seq` odd).
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            var snap = try std.Io.Dir.cwd().openFile(std.testing.io, try std.fmt.bufPrint(&buffer, "{s}-cwal-snap", .{out}), .{ .mode = .read_write });
+            defer snap.close(std.testing.io);
+            try snap.writePositionalAll(std.testing.io, &@as([4]u8, @splat(0)), 48);
+            try snap.writePositionalAll(std.testing.io, &.{1}, 0);
+        }
+        for ([_][:0]const u8{ out, out_store }) |path| try std.Io.Dir.cwd().deleteFile(std.testing.io, path);
+        for ([_][:0]const u8{ out, out_store }) |path| for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, suffix })) catch {};
+        };
+
+        std.Io.Dir.cwd().deleteFile(std.testing.io, main_path) catch {};
+        {
+            var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const store = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.{t}.vectors.zova", .{ main_path, deleted }, 0);
+            var db = try Database.create(main_path);
+            defer db.deinit();
+            try zova.createVectorStore(store);
+            try db.bindNamedStore(.vector, "default", store);
+            try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+            try db.exec("create table t(x)");
+            try db.backupTo(out, .{ .store_files = true });
+        }
+        for (0..2) |_| {
+            var copy = try Database.open(out);
+            defer copy.deinit();
+            try std.testing.expect(!copy.replicationEnabled());
+            try std.testing.expect(!try copy.hasVectorCollection("old"));
+            try copy.begin();
+            try copy.exec("insert into t values (1)");
+            try copy.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+            try copy.commit();
+            var reader = try Database.openWithOptions(out, .{ .read_only = true });
+            defer reader.deinit();
+            try std.testing.expect(try reader.hasVector("v", "a"));
+        }
+        try tmp.dir.deleteFile(std.testing.io, "copy.zova");
+        try tmp.dir.deleteFile(std.testing.io, "copy.vectors.default.zova");
+    }
+}
+
+test "compactTo on the writer writes a standalone CWAL copy" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1009,19 +1292,17 @@ test "compactTo on the writer writes a standalone plain copy" {
         try crossCommit(&db, 3);
     }
     try expectCwal(&paths);
-    try std.testing.expect(!try commit_protocol.rawFlagSet(out));
+    try expectFreshCwalCopy(out, &.{});
     var copy = try Database.open(out);
     defer copy.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, copy.commitProtocol());
-    try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&copy.sqlite_db));
-    try std.testing.expectEqual(@as(i64, 0), try queryCount(&copy, "select count(*) from sqlite_schema where name = '_zova_cwal_marker'"));
+    try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
     try std.testing.expectEqual(@as(i64, 2), try queryCount(&copy, "select count(*) from t"));
     try std.testing.expect(try copy.hasVector("v", "1"));
     try std.testing.expect(try copy.hasVector("v", "2"));
     try std.testing.expect(!try copy.hasVector("v", "3"));
 }
 
-test "backupTo and compactTo copy a CWAL set with named stores as a plain set" {
+test "backupTo and compactTo copy a CWAL set with named stores as a CWAL set of its own" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1059,14 +1340,10 @@ test "backupTo and compactTo copy a CWAL set with named stores as a plain set" {
         try db.compactTo(compact_path, .{ .verify = true });
     }
     for ([_][:0]const u8{ backup_path, compact_path }) |copy_path| {
-        try std.testing.expect(!try commit_protocol.rawFlagSet(copy_path));
+        try expectFreshCwalCopy(copy_path, &.{ "vectors.images", "vectors.text" });
         var copy = try Database.open(copy_path);
         defer copy.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.plain_wal, copy.commitProtocol());
-        try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&copy.sqlite_db));
-        try std.testing.expectEqual(@as(i64, 0), try queryCount(&copy, "select count(*) from main.sqlite_schema where name = '_zova_cwal_marker'") +
-            try queryCount(&copy, "select count(*) from vector_store_images.sqlite_schema where name = '_zova_cwal_marker'") +
-            try queryCount(&copy, "select count(*) from vector_store_text.sqlite_schema where name = '_zova_cwal_marker'"));
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
         try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
         try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
     }

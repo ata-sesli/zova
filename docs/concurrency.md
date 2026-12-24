@@ -444,12 +444,15 @@ databases.
 - **NTFS only.** On any other file system (exFAT, FAT32, ReFS) create,
   migrate, bind, a switch to CWAL and an open fail with
   `ZOVA_UNSUPPORTED_FILESYSTEM`. Because new databases are CWAL sets, a
-  create or `zova migrate` there needs the plain WAL option above.
+  create or `zova migrate` there needs the plain WAL option above. A backup,
+  compact copy or restored file can be written there, but opens only once it
+  is on NTFS.
 - **Path length.** The full path of a CWAL set's main file can have at most
   203 characters, and that of a store file 248, because Zova adds longer
   names beside them and Windows allows 260. A longer path fails with
   `ZOVA_CANT_OPEN` before anything is written, and the message names the
-  limit.
+  limit. A backup, compact copy or restore does not check it; the copy opens
+  once its path is short enough.
 - **Recreated files.** Prepared transactions and standbys recognise the
   installation they belong to by the main file's volume, file index and
   creation time. On NTFS a file index can come back once its file record

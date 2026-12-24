@@ -59,3 +59,7 @@ fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
     _ = cwal_set.checkpointMainFull(conn);
     self.refreshStores() catch {};
 }
+
+fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
+    if (self.commitProtocol() == .cwal) try clearCommitProtocol(copy);
+}
