@@ -1093,6 +1093,34 @@ any as a set even when every store is named `default`, and counts them per
 store in its report (`store_user_sql`), with rows it could not copy as
 skipped. Earlier releases' salvage dropped them.
 
+### Names a deleted database used
+
+A database that was deleted without its companion files can leave commits at
+its name. `backupTo`, `compactTo` and `restoreBackup` fail with
+`DestinationExists` (`ZOVA_DESTINATION_EXISTS`) before they write anything when
+one of these is there:
+
+- a non-empty `-wal` or `-journal` at the name of any new file,
+- a `-zwal` with commits, the WAL of a replicating database, at the name of any
+  new file, or
+- a `-prep/` directory with a prepared transaction that was neither committed
+  nor rolled back (`<id>.zprep`), at the name of the new main file.
+
+`convertSqliteToZova` fails in the same way for the last two. The message names
+the file or directory, and Zova never changes or deletes it. Delete it if you no
+longer need what it holds, or use another name.
+
+A `-prep/` directory that is empty or holds only finished prepares, and a
+`-zwal` file that is empty or has only its 32-byte header, are not refused. A
+`-zwal` file with commits always is, also when the deleted database file already
+held them: without that file Zova cannot tell. A `-prep/` directory that Zova
+cannot read fails with `CantOpen`.
+
+`Database.create` does not make these two checks. Beside unresolved prepared
+transactions it fails with `CommitSetNeedsRepair`. Beside a `-zwal` with
+commits it succeeds, but replication cannot be enabled on that database, and
+after a failed attempt it opens again only once the leftover file is deleted.
+
 ## What a migration preserves
 
 A migration preserves the logical database. User SQLite schema and rows are

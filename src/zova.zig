@@ -637,8 +637,12 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// source's. Source schema objects with `_zova_` names are rejected because
 /// that namespace is reserved for Zova-owned metadata inside `.zova` files.
 /// The destination gets its name once it is complete, as `backupTo` describes.
+///
+/// Fails with `DestinationExists`, before it writes anything, when a deleted
+/// database left a `-prep` directory with an unresolved prepared transaction
+/// or a `-zwal` with commits at `dest_path`, as `Database.backupTo` does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
-    var files: CopyFiles = try .init(dest_path, .refuse);
+    var files: CopyFiles = try .init(dest_path, .convert);
     defer files.deinit();
 
     try ensureSourcePathExists(source_path);
@@ -1275,7 +1279,7 @@ pub const Database = struct {
     /// It is in WAL mode, and by default a one-member CWAL set (#293); a
     /// build without CWAL creates plain WAL either way.
     fn createNative(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
-        var files: CopyFiles = try .init(path, .delete);
+        var files: CopyFiles = try .init(path, .create);
         defer files.deinit();
         try files.create();
         {
@@ -3244,8 +3248,10 @@ pub const Database = struct {
     /// files, which can be deleted, and store files without a main. When
     /// another file took a name meanwhile, the copy fails with
     /// `DestinationExists`. It fails the same way, before it writes anything,
-    /// when a deleted database left a non-empty `-wal` or `-journal` at one
-    /// of the names; the message names that file, which Zova never deletes.
+    /// when a deleted database left a non-empty `-wal` or `-journal`, or a
+    /// `-zwal` with commits, at one of the names, or a `-prep` directory
+    /// with an unresolved prepared transaction at `destination_path`; the
+    /// message names it, and Zova never deletes it.
     ///
     /// Fails with `Busy`, before it touches a file, while a write outside a
     /// transaction still runs on this handle, such as an `insert` whose
@@ -3254,7 +3260,7 @@ pub const Database = struct {
     /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
-        var files: CopyFiles = try .init(destination_path, .refuse);
+        var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
         try self.copySetPages(&files, options.store_files, options.progress);
         try self.finishCopy(&files, options.verify, options.progress);
@@ -3350,7 +3356,7 @@ pub const Database = struct {
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refreshStores();
-        var files: CopyFiles = try .init(destination_path, .refuse);
+        var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
         if (self.copiesToFiles(options.store_files)) return self.compactToFiles(&files, options);
         {

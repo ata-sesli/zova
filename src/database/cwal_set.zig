@@ -2208,6 +2208,18 @@ pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
     return n - resolved;
 }
 
+/// How many prepared transactions a deleted database left at `path`, where
+/// no database is (`copy_files.refuseLeftCommits`). Unlike `listPrepared`,
+/// also those of a standby: any of them stops an open.
+pub fn leftPrepares(path: []const u8) Error!usize {
+    return cwal.Conn.liveSidecars(path, &.{}, false) catch |err| mapError(err);
+}
+
+/// Whether a deleted replicating database left a WAL with frames at `path`.
+pub fn leftReplicationWal(path: []const u8) Error!bool {
+    return protect.leftFrames(path) catch |err| mapProtectError(err);
+}
+
 /// Retired prepared resources (#410, #411): ids with a `.zprep.tmp`
 /// leftover or a `.zprep-retired` file, each once; never a live sidecar.
 /// Diagnostic only (`cwal.Conn.retiredSidecars`).
