@@ -781,7 +781,9 @@ zova restore app.backup.zova app.restored.zova
 
 - `backup` uses SQLite's online backup API.
 - `compact` uses SQLite `VACUUM INTO` to create a space-reclaiming copy in
-  incremental auto-vacuum mode.
+  incremental auto-vacuum mode. If another handle writes to the database
+  meanwhile, it can need more time and disk space; see
+  [Copying a bound set](docs/storage-compatibility.md#copying-a-bound-set).
 - `reclaim` releases free pages in place, in bounded steps, from files in
   incremental auto-vacuum mode; `--max-pages <n>` caps one run. Files in `none`
   mode (including migrated ones) need `compact` first. See

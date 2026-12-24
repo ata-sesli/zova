@@ -3245,9 +3245,14 @@ pub const Database = struct {
     /// This is the explicit space-reclaiming copy path. The source database is
     /// not replaced, and the destination must not already exist. The copy uses
     /// `auto_vacuum = incremental`, so `reclaimSpace` works on it. On a CWAL
-    /// set the copy is a plain standalone file; it needs the writer, the one
-    /// handle no other commit can interleave with, and fails with `ReadOnly`
-    /// on a reader.
+    /// set the copy is a plain standalone file; it needs a writer handle and
+    /// fails with `ReadOnly` on a reader.
+    ///
+    /// Other handles may commit meanwhile. A copy of a CWAL set holds one
+    /// committed state of every member. When main changed while
+    /// `VACUUM INTO` ran, an inline copy takes main again, page by page, and
+    /// compacts that copy, which needs more time and disk space, and fails
+    /// when an index of main uses an SQL function the caller registered.
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
@@ -3286,14 +3291,33 @@ pub const Database = struct {
         defer vacuum_stmt.deinit();
 
         try vacuum_stmt.bindText(1, destination_path);
+        // `VACUUM INTO` reads main outside any transaction, so another handle
+        // can commit to main and a store before the stores are read (#655).
+        const shares_read = self.cwal_conn != null and self.hasBoundStores();
+        const vacuumed_version = if (shares_read) try self.dataVersion("main") else 0;
         {
             if (self.cwal_conn) |conn| try cwal_set.beginVacuum(conn, true);
             defer if (self.cwal_conn) |conn| cwal_set.endVacuum(conn);
             try vacuum_stmt.expectDone();
         }
-        try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
-
-        try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+        var main_changed = false;
+        {
+            // One read of every member at one commit, held through the store
+            // copies: main as vacuumed belongs to it unless main changed.
+            const read_scope = if (shares_read) try self.beginRead(null) else false;
+            defer self.endRead(read_scope);
+            main_changed = shares_read and try self.dataVersion("main") != vacuumed_version;
+            if (main_changed) {
+                deleteDestinationFile(destination_path);
+                try reserveDestinationZovaFile(destination_path);
+                var dest = try sqlite.Database.open(destination_path);
+                defer dest.deinit();
+                try backupMainDatabase(&self.sqlite_db, &dest);
+            }
+            try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
+            try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+        }
+        if (main_changed) try vacuumMainCopy(destination_path, self.extension_registry);
         try self.finishCopy(destination_path, &copies);
         if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
     }
@@ -4117,10 +4141,15 @@ pub const Database = struct {
     /// (`refuseForeignStoreObjects`).
     ///
     /// Each store is copied with SQL, so `copy` progress for its member
-    /// reports only the start and end, in the store's pages.
+    /// reports only the start and end, in the store's pages. The statements
+    /// share one transaction, so another handle's commit cannot leave the
+    /// copy of one store with rows of two commits (#655).
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
         if (!self.copiesInline()) return error.Misuse;
+        const owns_read = sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) != 0;
+        if (owns_read) try self.sqlite_db.begin();
+        defer self.endRead(owns_read);
         try self.refuseForeignStoreObjects();
         try @import("vector_maintenance.zig").register(destination);
 
@@ -4826,6 +4855,20 @@ fn vacuumCopy(path: [:0]const u8) Error!void {
     defer copy.deinit();
     try copy.exec("pragma main.auto_vacuum = incremental");
     try copy.exec("vacuum");
+}
+
+/// `vacuumCopy` of a copied main, with the SQL functions of its installed
+/// extensions, which an index can use. An index on a function that only the
+/// caller's connection has fails it.
+fn vacuumMainCopy(path: [:0]const u8, registry: ExtensionRegistry) Error!void {
+    var copy = try sqlite.Database.open(path);
+    defer copy.deinit();
+    try extension_impl.registerSqlForInstalled(&copy, registry);
+    try copy.exec("pragma main.auto_vacuum = incremental");
+    copy.exec("vacuum") catch |err| {
+        filesystem.setDetail(err, "main changed while it was compacted, and its second copy could not be compacted: {s}; compact again while nothing else writes to main", .{copy.errorMessage()});
+        return err;
+    };
 }
 
 /// The store files of a copy of a set that does not hold its stores inline
@@ -6528,6 +6571,7 @@ comptime {
         _ = @import("database_read_consistency_tests.zig");
         _ = @import("database_commit_protocol_tests.zig");
         _ = @import("database_cwal_set_tests.zig");
+        _ = @import("database_copy_consistency_tests.zig");
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
         _ = @import("database_cwal_strategy_tests.zig");
