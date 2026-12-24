@@ -286,8 +286,12 @@ const ReusedCookie = struct {
     /// a schema that is rolled back.
     const Where = enum { main, store, store_alone };
 
+    /// A refresh reads main's schema for the list, and a store's as it
+    /// attaches it.
+    var pause_name: []const u8 = "refresh-resolved";
+
     fn pause(name: []const u8) void {
-        if (!std.mem.eql(u8, name, "refresh-resolved")) return;
+        if (!std.mem.eql(u8, name, pause_name)) return;
         cwal.test_delay.point_hook = null;
         sync();
     }
@@ -319,7 +323,8 @@ const ReusedCookie = struct {
         try create(&db, .{ "x", "y" }, where);
     }
 
-    fn handle(main: [:0]const u8, how: How) !void {
+    fn handle(main: [:0]const u8, how: How, where: Where) !void {
+        if (how == .refresh and where != .main) pause_name = "refresh-attached";
         if (how == .open) cwal.test_delay.point_hook = pause;
         var db = try openWaiting(main);
         defer db.deinit();
@@ -351,7 +356,7 @@ const ReusedCookie = struct {
         var h: ?test_child.Child = null;
         defer if (h) |*c| c.kill();
         if (case.how == .refresh) {
-            h = try cwal_child.spawn(handle, .{ main, case.how }, .{ .env = env });
+            h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env });
             try h.?.receive(&byte);
         }
         for (stores, [_][]const u8{ "extra", "last" }) |path, name| try w.bindNamedStore(.vector, name, path);
@@ -362,7 +367,7 @@ const ReusedCookie = struct {
             .failed => return error.DdlFailed,
             .killed => {},
         }
-        if (case.how == .open) h = try cwal_child.spawn(handle, .{ main, case.how }, .{ .env = env }) else try h.?.send("g");
+        if (case.how == .open) h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env }) else try h.?.send("g");
         try h.?.receive(&byte);
         // Unless recovery kept the dead commit. A transaction that first
         // meets the dead commit is refused: its write rolls that commit back
@@ -607,10 +612,12 @@ test "#644 mutations: each part of the fix is needed" {
     caught = try DeadChange.sweepAll(.bind, &.{.writer}, null, "reconcile-unresolved", true);
     std.debug.print("#644 mutation reconcile-unresolved: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
-    caught = try (ReusedCookie{ .how = .open, .mutate = "schema-no-discard" }).sweepAll(true);
+    // Schemas read outside a cut, in a store: main's are dropped as the list
+    // is read, too.
+    caught = try (ReusedCookie{ .how = .open, .where = .store, .mutate = "schema-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation schema-no-discard: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
-    caught = try (ReusedCookie{ .how = .refresh, .mutate = "attach-no-discard" }).sweepAll(true);
+    caught = try (ReusedCookie{ .how = .refresh, .where = .store, .mutate = "attach-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation attach-no-discard: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
 }

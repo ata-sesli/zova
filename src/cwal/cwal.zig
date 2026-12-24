@@ -7991,6 +7991,9 @@ pub const Conn = struct {
                     return err;
                 };
             }
+            // Test point: the stores are attached and their schemas read,
+            // outside a cut.
+            test_delay.hit("refresh-attached");
             if (conn.pageMembers().generation == listed.generation) {
                 conn.generation = listed.generation;
                 conn.pending = conn.present & (if (conn.replica or fault.mutated("route-by-page")) listed.pending else listing.pending);
