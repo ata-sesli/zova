@@ -3855,6 +3855,11 @@ zova_status zova_object_assemble_from_chunks_with_options(const zova_object_asse
  * about 64 MiB are pending, and at finish, so the write size does not decide
  * the commit count. A failed commit drops the pending chunks and finish then
  * reports them missing; cancel and destroy never store pending chunks.
+ * When a bind, a split or an unbind moved the set's objects elsewhere since
+ * the writer was created, finish returns ZOVA_BOUND_STORE_NOT_FOUND and saves
+ * nothing, and write can return it too: cancel the writer and write the object
+ * again with a new one. Without CWAL only a change on the same handle is
+ * noticed.
  */
 zova_status zova_object_writer_create(const zova_object_writer_create_request *request);
 zova_status zova_object_writer_create_with_options(const zova_object_writer_create_with_options_request *request);

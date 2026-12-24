@@ -342,35 +342,59 @@ pub const ObjectSeekableReader = object_impl.ObjectSeekableReader;
 
 pub const ObjectWriter = struct {
     inner: object_impl.ObjectWriter,
-    sqlite_db: *sqlite.Database,
-    /// The bound object store the writer writes, or null for main.
-    bound: ?object_impl.StorageSchema,
+    /// Where the writer saves: a bound object store, or main.
+    view: ObjectStoreView,
 
     pub fn write(self: *ObjectWriter, bytes: []const u8) Error!void {
         return self.inner.write(bytes);
     }
 
+    /// Save the object and return its id. Fails with `BoundStoreNotFound`,
+    /// and saves nothing, when a bind, a split or an unbind moved the set's
+    /// objects elsewhere since the writer was opened (#663): cancel it and
+    /// write the object again with a new writer. `write` can fail the same
+    /// way when it stores chunks. Without CWAL only a change made on this
+    /// handle is noticed.
     pub fn finish(self: *ObjectWriter) Error!ObjectId {
-        const schema = self.bound orelse return self.inner.finish();
+        if (self.view.slot == 0) return self.inner.finish();
+        const schema = self.inner.storage_schema;
 
-        const owns_transaction = !hasActiveTransaction(self.sqlite_db);
+        const sqlite_db = &self.view.db.sqlite_db;
+        const owns_transaction = !hasActiveTransaction(sqlite_db);
         var committed = false;
-        if (owns_transaction) try self.sqlite_db.beginDeclared(.member(schema.slot));
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
+        if (owns_transaction) try sqlite_db.beginDeclared(.member(schema.slot));
+        errdefer if (owns_transaction and !committed) sqlite_db.rollback() catch {};
 
         const id = try self.inner.finish();
-        try incrementBoundEpoch(self.sqlite_db, .object, &schema);
+        try incrementBoundEpoch(sqlite_db, .object, &schema);
 
-        if (owns_transaction) try self.sqlite_db.commit();
+        if (owns_transaction) try sqlite_db.commit();
         committed = true;
         return id;
     }
 
+    /// Cancel an unfinished writer and remove the chunks it stored that no
+    /// object uses, also from the store a split moved them to.
     pub fn cancel(self: *ObjectWriter) Error!void {
-        return self.inner.cancel();
+        self.inner.cancel() catch |err| {
+            if (err != error.BoundStoreNotFound) return err;
+            // The file of an unbound store is not the set's to change, and
+            // only a set's first object store can come from a split.
+            const db = self.view.db;
+            const moved_to = if (self.view.slot == 0) db.onlyObjectStore() else null;
+            if (moved_to) |view| {
+                self.view = view;
+                self.inner.storage_schema = (try view.store()).?.schema;
+                self.inner.allow_active_transactions = true;
+                self.inner.guard = view.writerGuard();
+                return self.inner.cancel();
+            }
+            self.inner.closed = true;
+        };
     }
 
     pub fn deinit(self: *ObjectWriter) void {
+        if (!self.inner.closed) self.cancel() catch {};
         self.inner.deinit();
     }
 };
@@ -3173,36 +3197,49 @@ pub const Database = struct {
         try self.refuseRunningWrite();
         try reserveDestinationZovaFile(destination_path);
         errdefer deleteDestinationFile(destination_path);
-        var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
+        var copies = try self.copySetPages(destination_path, options.store_files, options.progress);
         defer copies.deinit();
         errdefer copies.remove();
 
-        try self.copySetPages(destination_path, &copies, options.progress);
         try self.finishCopy(destination_path, &copies);
         if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
     }
 
     /// Copy main into `destination_path` page by page, then each store:
-    /// inline into the copied main when `copies` is empty, else into its
-    /// file of `copies`.
-    fn copySetPages(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies, progress: ?ProgressCallback) Error!void {
+    /// inline into the copied main, or into the new file beside it that the
+    /// result lists.
+    fn copySetPages(self: *Database, destination_path: [:0]const u8, store_files: bool, progress: ?ProgressCallback) Error!StoreCopies {
         // A CWAL set: one read of every member at one commit, held from the
-        // main copy through the store copies.
+        // choice of files through the store copies, so a store another
+        // handle binds or unbinds is copied or left out whole (#668).
+        try self.refreshStores();
         try self.refuseUncommittedSetWrite();
         const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
         defer self.endRead(read_scope);
+        try self.syncStores();
+        var copies = try StoreCopies.reserve(self, destination_path, store_files);
+        errdefer copies.remove();
         {
             var dest = try sqlite.Database.open(destination_path);
             defer dest.deinit();
             try backupMainDatabaseReporting(&self.sqlite_db, &dest, progress, .main, 0);
         }
-        if (copies.count == 0) return self.inlineBoundStoresIntoDestination(destination_path, progress);
+        if (copies.count == 0) {
+            try self.inlineBoundStoresIntoDestination(destination_path, progress);
+            return copies;
+        }
         var buffer: [max_set_members]wal_mode.Member = undefined;
         for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
             var dest = try sqlite.Database.open(path);
             defer dest.deinit();
             try backupSchemaReporting(&self.sqlite_db, member.schema, &dest, progress, member.member, member.slot);
         }
+        return copies;
+    }
+
+    /// Whether a copy puts the stores into files of their own.
+    fn copiesToFiles(self: *const Database, store_files: bool) bool {
+        return self.hasBoundStores() and (store_files or !self.copiesInline());
     }
 
     /// Copy this database's main schema and data into a new in-memory database
@@ -3219,6 +3256,7 @@ pub const Database = struct {
             // See `backupTo`.
             const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
             defer self.endRead(read_scope);
+            try self.syncStores();
             try backupMainDatabase(&self.sqlite_db, &raw);
             try @import("vector_maintenance.zig").register(&raw);
             try self.inlineBoundStoresIntoDatabase(&raw, null);
@@ -3254,23 +3292,15 @@ pub const Database = struct {
     /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
+        try self.refreshStores();
         try ensureDestinationZovaPathAvailable(destination_path);
         errdefer deleteDestinationFile(destination_path);
-        var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
-        defer copies.deinit();
-        errdefer copies.remove();
-
-        if (copies.count != 0) {
-            // `VACUUM INTO` attaches its target, and a set can use every
-            // attach slot: copy each member page by page, as `backupTo`
-            // does, then vacuum each copy on its own connection.
-            if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
-            try self.copySetPages(destination_path, &copies, options.progress);
-            try vacuumCopy(destination_path);
-            for (copies.paths[0..copies.count]) |path| try vacuumCopy(path);
-            try self.finishCopy(destination_path, &copies);
-            if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
-            return;
+        if (self.copiesToFiles(options.store_files)) return self.compactToFiles(destination_path, options);
+        {
+            const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
+            defer self.endRead(read_scope);
+            try self.syncStores();
+            try self.refuseForeignStoreObjects();
         }
 
         try self.refuseCallerTransaction();
@@ -3289,31 +3319,58 @@ pub const Database = struct {
         try vacuum_stmt.bindText(1, destination_path);
         // `VACUUM INTO` reads main outside any transaction, so another handle
         // can commit to main and a store before the stores are read (#655).
-        const shares_read = self.cwal_conn != null and self.hasBoundStores();
+        const shares_read = self.cwal_conn != null;
         const vacuumed_version = if (shares_read) try self.dataVersion("main") else 0;
+        const vacuumed_stores = self.stores_generation;
         {
             if (self.cwal_conn) |conn| try cwal_set.beginVacuum(conn, true);
             defer if (self.cwal_conn) |conn| cwal_set.endVacuum(conn);
             try vacuum_stmt.expectDone();
         }
         var main_changed = false;
+        var needs_files = false;
         {
             // One read of every member at one commit, held through the store
             // copies: main as vacuumed belongs to it unless main changed.
             const read_scope = if (shares_read) try self.beginRead(null) else false;
             defer self.endRead(read_scope);
-            main_changed = shares_read and try self.dataVersion("main") != vacuumed_version;
-            if (main_changed) {
+            try self.syncStores();
+            needs_files = self.copiesToFiles(options.store_files);
+            // A set without stores, then and now, is main as vacuumed.
+            const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
+            main_changed = shares_read and has_stores and try self.dataVersion("main") != vacuumed_version;
+            if (main_changed and !needs_files) {
                 deleteDestinationFile(destination_path);
                 try reserveDestinationZovaFile(destination_path);
                 var dest = try sqlite.Database.open(destination_path);
                 defer dest.deinit();
                 try backupMainDatabase(&self.sqlite_db, &dest);
             }
-            try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
-            try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+            if (!needs_files) {
+                try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
+                try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
+            }
+        }
+        // Another handle bound a store meanwhile that needs its own file.
+        if (needs_files) {
+            deleteDestinationFile(destination_path);
+            return self.compactToFiles(destination_path, options);
         }
         if (main_changed) try vacuumMainCopy(destination_path, self.extension_registry);
+        try self.finishCopy(destination_path, &.{});
+        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+    }
+
+    /// `VACUUM INTO` attaches its target, and a set can use every attach
+    /// slot: copy each member page by page, as `backupTo` does, then vacuum
+    /// each copy on its own connection.
+    fn compactToFiles(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
+        if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+        var copies = try self.copySetPages(destination_path, options.store_files, options.progress);
+        defer copies.deinit();
+        errdefer copies.remove();
+        try vacuumCopy(destination_path);
+        for (copies.paths[0..copies.count]) |path| try vacuumCopy(path);
         try self.finishCopy(destination_path, &copies);
         if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
     }
@@ -3330,9 +3387,11 @@ pub const Database = struct {
     /// mode the file shrinks at the next checkpoint. Fails with
     /// `error.ObjectTransactionActive` inside a caller transaction, because the
     /// call owns its step boundaries.
+    // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
     pub fn reclaimSpace(self: *Database, options: ReclaimOptions) Error!ReclaimResult {
         if (options.step_pages == 0) return error.InvalidArgument;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
+        try self.refreshStores();
 
         const reclaim = @import("database/reclaim.zig");
         var budget = reclaim.Budget.init(options.max_pages);
@@ -3351,8 +3410,10 @@ pub const Database = struct {
     /// checkpoint could not finish because another handle held a lock reports
     /// `busy` instead of failing the call. Fails with
     /// `ObjectTransactionActive` inside a transaction.
+    // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
+        try self.refreshStores();
         var buffer: [max_set_members]wal_mode.Member = undefined;
         var result: CheckpointResult = .{};
         // A CWAL writer checkpoints through the engine; a CWAL reader's
@@ -3370,7 +3431,10 @@ pub const Database = struct {
     /// another process. The first call on a handle reports true. Inside a
     /// transaction, commits by others show up after it ends. Each call costs
     /// one `pragma data_version` per member and touches no table.
+    /// On a CWAL set it follows stores that other handles bind, split or
+    /// unbind.
     pub fn hasChanged(self: *Database) Error!bool {
+        try self.refreshStores();
         var buffer: [max_set_members]wal_mode.Member = undefined;
         const members = self.setMembers(&buffer);
         var versions: [max_set_members]u32 = undefined;
@@ -4783,6 +4847,16 @@ pub const Database = struct {
         return .{ .db = self, .slot = 0, .generation = 0 };
     }
 
+    /// The set's object store while it has exactly one.
+    fn onlyObjectStore(self: *Database) ?ObjectStoreView {
+        if (self.boundStoreCount(.object) != 1) return null;
+        for (self.stores) |entry| {
+            const bound = entry orelse continue;
+            if (bound.kind == .object) return .{ .db = self, .slot = bound.schema.slot, .generation = bound.generation };
+        }
+        return null;
+    }
+
     fn defaultObjects(self: *Database) Error!ObjectStoreView {
         return self.defaultView(ObjectStoreView, .object);
     }
@@ -5068,6 +5142,18 @@ pub const ObjectStoreView = struct {
         return if (try self.store()) |bound| bound.schema else null;
     }
 
+    fn writerGuard(self: ObjectStoreView) object_impl.ObjectWriter.Guard {
+        return .{ .context = self.db, .slot = self.slot, .generation = self.generation, .check = checkWriter };
+    }
+
+    /// Runs inside the writer's transaction, so on a CWAL set no other
+    /// handle can move the objects between this check and the commit. Without
+    /// CWAL a handle knows only the changes it made itself (#660).
+    fn checkWriter(guard: object_impl.ObjectWriter.Guard) Error!void {
+        const db: *Database = @ptrCast(@alignCast(guard.context));
+        _ = try db.resolveStore(.object, guard.slot, guard.generation);
+    }
+
     /// Each object mutation runs as one transaction, or one savepoint in a
     /// caller transaction, bound or not (#313).
     fn beginObjectMutation(self: ObjectStoreView) Error!BatchMutationScope {
@@ -5076,11 +5162,9 @@ pub const ObjectStoreView = struct {
     /// Create an incremental object writer for this database connection.
     pub fn objectWriter(self: ObjectStoreView, allocator: std.mem.Allocator) Error!ObjectWriter {
         var objects = try self.objectDatabase();
-        return .{
-            .inner = try objects.objectWriter(allocator),
-            .sqlite_db = &self.db.sqlite_db,
-            .bound = try self.epochSchema(),
-        };
+        var inner = try objects.objectWriter(allocator);
+        inner.guard = self.writerGuard();
+        return .{ .inner = inner, .view = self };
     }
 
     /// Create an object writer using an explicitly selected storage profile.
@@ -5088,11 +5172,9 @@ pub const ObjectStoreView = struct {
     /// object store supports the fixed-1MiB representation.
     pub fn objectWriterWithOptions(self: ObjectStoreView, allocator: std.mem.Allocator, options: ObjectPutOptions) Error!ObjectWriter {
         var objects = try self.objectDatabase();
-        return .{
-            .inner = try objects.objectWriterWithOptions(allocator, options),
-            .sqlite_db = &self.db.sqlite_db,
-            .bound = try self.epochSchema(),
-        };
+        var inner = try objects.objectWriterWithOptions(allocator, options);
+        inner.guard = self.writerGuard();
+        return .{ .inner = inner, .view = self };
     }
 
     /// Open a sequential reader over one stored object and pin its snapshot.
@@ -6591,6 +6673,7 @@ comptime {
         _ = @import("database_commit_protocol_tests.zig");
         _ = @import("database_cwal_set_tests.zig");
         _ = @import("database_copy_consistency_tests.zig");
+        _ = @import("database_store_list_tests.zig");
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
         _ = @import("database_cwal_strategy_tests.zig");

@@ -830,6 +830,8 @@ pub const ObjectWriter = struct {
     size_bytes: u64 = 0,
     chunks: std.ArrayList(ObjectChunk) = .empty,
     seen_chunks: std.ArrayList(ObjectChunkId) = .empty,
+    /// Runs in every transaction of the writer, before it writes.
+    guard: ?Guard = null,
     /// Hashed chunks not yet stored, in stream order, and their total size.
     /// Their bytes live in `slabs`, which are kept across commits so later
     /// batches reuse memory instead of faulting fresh pages in.
@@ -839,6 +841,19 @@ pub const ObjectWriter = struct {
     slab_index: usize = 0,
     slab_used: usize = 0,
     closed: bool = false,
+
+    /// Fails once the set keeps its objects elsewhere than at `slot`, where
+    /// the writer was opened (#663).
+    pub const Guard = struct {
+        context: *anyopaque,
+        slot: u8,
+        generation: u64,
+        check: *const fn (Guard) Error!void,
+    };
+
+    fn checkGuard(self: *const ObjectWriter) Error!void {
+        if (self.guard) |guard| try guard.check(guard);
+    }
 
     const PendingChunk = struct {
         hash: ObjectChunkId,
@@ -953,7 +968,7 @@ pub const ObjectWriter = struct {
         // After a successful assembly the new manifest references every chunk
         // this writer stored, so loose-chunk cleanup is only needed when an
         // existing object (possibly chunked under another policy) wins.
-        db.assembleWriterObject(id, self.size_bytes, self.chunks.items, self.policy) catch |err| switch (err) {
+        db.assembleWriterObject(self, id) catch |err| switch (err) {
             error.ObjectAlreadyExists => {
                 try self.ensureExistingObjectIsValid(id);
                 try self.deleteUnreferencedSeenChunks();
@@ -1011,7 +1026,10 @@ pub const ObjectWriter = struct {
 
     fn chunkBatchInsert(self: *ObjectWriter, batch: *ChunkBatch) Error!*sqlite.Statement {
         if (batch.insert) |*stmt| return stmt;
-        if (batch.scope == null) batch.scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
+        if (batch.scope == null) {
+            batch.scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
+            try self.checkGuard();
+        }
         batch.insert = try prepareSchemaSql(self.sqlite_db,
             \\insert into {s}_zova_chunks (chunk_hash, size_bytes, data, encoding)
             \\values (?, ?, ?, ?)
@@ -1141,6 +1159,7 @@ pub const ObjectWriter = struct {
         const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
+        try self.checkGuard();
 
         try deleteUnreferencedCandidateChunks(self.sqlite_db, self.storage_schema, self.seen_chunks.items);
 
@@ -1954,16 +1973,14 @@ pub const Database = struct {
     /// `write` and `finish`. An existing object returns
     /// `error.ObjectAlreadyExists` without being verified here; the writer
     /// verifies it.
-    fn assembleWriterObject(
-        self: *Database,
-        id: ObjectId,
-        size_bytes: u64,
-        chunks: []const ObjectChunk,
-        policy: ChunkingPolicy,
-    ) Error!void {
+    fn assembleWriterObject(self: *Database, writer: *const ObjectWriter, id: ObjectId) Error!void {
+        const size_bytes = writer.size_bytes;
+        const chunks = writer.chunks.items;
+        const policy = writer.policy;
         const scope = try beginObjectMutation(self.sqlite_db, self.storage_schema);
         var committed = false;
         errdefer if (!committed) rollbackObjectMutation(self.sqlite_db, scope);
+        try writer.checkGuard();
 
         if (try objectRowExists(self.statement_cache, self.sqlite_db, self.storage_schema, id)) {
             return error.ObjectAlreadyExists;
