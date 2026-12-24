@@ -30,3 +30,8 @@ fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
     }
     try buffer.append(allocator, '"');
 }
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    sqlite.resultText(ctx, row.id);
+    c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
+}

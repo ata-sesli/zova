@@ -33,6 +33,7 @@ const object_chunks_schema_sql = object_impl.object_chunks_schema_sql;
 
 const TestingTrackingAllocator = test_support.TestingTrackingAllocator;
 const expectSearchIds = test_support.expectSearchIds;
+const expectAggregatesKeepText = test_support.expectAggregatesKeepText;
 const expectSqlPrepareOrStepError = test_support.expectSqlPrepareOrStepError;
 const testingCount = test_support.testingCount;
 const testingDbPath = test_support.testingDbPath;
@@ -520,4 +521,14 @@ test "sql vector integration supports all metrics and threshold-only searches" {
     try expectSqlPrepareOrStepError(&db, "select zova_vector_distance('missing', 'id', x'0000803f00000000')");
     try expectSqlPrepareOrStepError(&db, "select zova_vector_distance('dot', 'missing', x'0000803f00000000')");
     try expectSqlPrepareOrStepError(&db, "select zova_vector_distance_by_id('dot', 'weak', 'missing')");
+}
+
+test "an aggregate over several vector searches keeps the right text (#674)" {
+    var db = try Database.create(":memory:");
+    defer db.deinit();
+    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+    const ids = [_][]const u8{ "vector-number-1-of-four", "vector-number-2-of-four", "vector-number-3-of-four", "vector-number-4-of-four" };
+    for (ids, [_]f32{ 0, 1, 9, 10 }) |id, x| try db.putVector("c", id, .{ .f32 = &.{ x, 0 } });
+    try db.exec("create table sources(id integer primary key, vector_id); insert into sources(vector_id) values ('vector-number-3-of-four'), ('vector-number-1-of-four'), ('vector-number-2-of-four')");
+    try expectAggregatesKeepText(&db, "s.vector_id", "sources q, zova_vector_search s where s.collection = 'c' and s.source_vector_id = q.vector_id and s.top_k = 1", ids[3]);
 }
