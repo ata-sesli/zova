@@ -29,7 +29,8 @@ import (
 // coordinator decides. Ending the local transaction never means that no
 // durable prepare exists.
 //
-// While a prepared transaction holds a member:
+// A prepared transaction holds every member it declared, for reading or
+// writing. While it holds a member:
 //   - A prepared-member write refusal returns ZOVA_BUSY immediately,
 //     regardless of the configured busy timeout.
 //   - The transaction remains open and may continue operating on other

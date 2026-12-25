@@ -2784,10 +2784,10 @@ pub const Database = struct {
     /// Prepare the open preparable transaction (`beginPreparable`) as
     /// `xid` (#410). The transaction ends whatever the result.
     ///
-    /// On success its changes are durable but invisible, and the members
-    /// it wrote are held until `resolvePrepared` commits or aborts it, from
-    /// any writer handle of the set, in this process or another, also after
-    /// a crash. Its notifications are discarded: a prepared transaction's
+    /// On success its changes are durable but invisible, and every member
+    /// in its `scope`, read or written, is held until `resolvePrepared`
+    /// commits or aborts it, from any writer handle of the set, in this
+    /// process or another, also after a crash: a write to one is `Busy`. Its notifications are discarded: a prepared transaction's
     /// commit delivers no notifications, in this process or any other. Its
     /// durable effects (change tracking included) apply with its commit.
     ///

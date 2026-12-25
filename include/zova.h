@@ -1682,9 +1682,10 @@ typedef struct zova_replication_token {
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
  * coordinator, unique and never all zero. The transaction ends whatever
- * the result. On ZOVA_OK its changes are durable but invisible, and the
- * members it wrote are held until zova_database_resolve_prepared commits
- * or aborts it from any writer handle, in any process, also after a crash.
+ * the result. On ZOVA_OK its changes are durable but invisible, and every
+ * member it declared, for reading or writing, is held until
+ * zova_database_resolve_prepared commits or aborts it from any writer
+ * handle, in any process, also after a crash.
  * Its notifications are discarded: a prepared transaction's commit
  * delivers no notifications. Its durable effects, change tracking
  * included, apply with its commit.
@@ -1707,7 +1708,7 @@ typedef struct zova_replication_token {
  * it: repeating an uncertain prepare returns ZOVA_MISUSE, since no
  * transaction is open, although the first call may have prepared xid.
  *
- * While a prepared transaction holds a member:
+ * While a prepared transaction holds a member, also one that it only read:
  * - A prepared-member write refusal returns ZOVA_BUSY immediately,
  *   regardless of the configured busy timeout.
  * - The transaction remains open and may continue operating on other
