@@ -100,8 +100,8 @@ pub const bundled_extensions = [_]extension_impl.Extension{
 };
 
 /// Format-16 binding table. `slot` is the store's CWAL member slot (main is
-/// slot 0 and has no row); `epoch` is plain WAL's mirror of the store's own
-/// `<kind>_epoch`.
+/// slot 0 and has no row). `epoch` is unused under CWAL, where the store's own
+/// `<kind>_epoch` counts; a set without CWAL kept a copy of it here.
 pub const bound_stores_schema_sql =
     \\create table _zova_bound_stores (
     \\  role text not null check (role in ('object_store', 'vector_store', 'graph_store')),

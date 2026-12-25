@@ -43,9 +43,8 @@ const qualified = switch (builtin.os.tag) {
 pub const available = qualified and !paths.wasm_opfs;
 
 comptime {
-    // The browser build keeps its own path. No other target falls back to
-    // plain WAL: its default crash guarantees would differ from every other
-    // build's.
+    // The browser build keeps its own path. No other target builds without
+    // CWAL: every native database uses it (#687).
     if (!qualified and !paths.wasm_opfs) {
         @compileError(std.fmt.comptimePrint("CWAL is not qualified on {s}-{s}; it is qualified on Linux and macOS, x86_64 and aarch64, and on Windows x86_64", .{
             @tagName(builtin.cpu.arch), @tagName(builtin.os.tag),
@@ -1173,8 +1172,7 @@ fn connFrom(context: *anyopaque) *Conn {
 /// Instrumentation (#417): the total time `db`'s writing begins spent in
 /// CWAL's automatic checkpoint (`Conn.autoCheckpoint`), which runs under
 /// the member's write reservation before the begin takes its locks. 0 for
-/// a connection without a CWAL coordinator (plain WAL, where SQLite
-/// checkpoints inside the commit).
+/// a connection without a CWAL coordinator (an in-memory database).
 pub fn autoCheckpointNs(db: *const sqlite.Database) u64 {
     if (!available) return 0;
     const co = db.coordinator() orelse return 0;
@@ -2745,10 +2743,6 @@ pub const Step = enum {
     enable_markers,
     enable_checkpoints,
     enable_flag_commit,
-    disable_checkpoints,
-    disable_flag_commit,
-    disable_flag_checkpoint,
-    disable_markers,
     // Replication (#359, `enableReplication` and `disableReplication`).
     repl_enable_switch,
     repl_enable_checkpoints,
@@ -2773,17 +2767,6 @@ pub const Step = enum {
 
 /// Test builds only: stop the next transition after this step.
 pub var test_stop: ?Step = null;
-
-/// `Misuse`, with a detail naming how many, while the set has a prepared
-/// transaction outstanding: a hold or a live sidecar (#401).
-pub fn refuseOutstandingPrepares(conn: *Conn, comptime what: []const u8) Error!void {
-    // Only CWAL prepares.
-    if (!available) return;
-    const count = conn.preparedOutstanding() catch |err| return mapError(err);
-    if (count == 0) return;
-    filesystem.setDetail(error.Misuse, what ++ " while {d} prepared transaction(s) are outstanding; resolve them first", .{count});
-    return error.Misuse;
-}
 
 /// A prepared transaction outstanding on a set, from its live sidecar
 /// (#407): its id, and whether it was prepared on main's installation as
@@ -3105,72 +3088,6 @@ pub fn finishEnable(db: *sqlite.Database) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     try syncFully(db);
     try checkpointTruncate(db, "main");
-}
-
-/// Disable CWAL through the set's writer handle while no other handle has
-/// the set open. The caller then opens the set again; it takes the plain
-/// path. Steps (§7, decision 9):
-///
-/// 1. Hold `-alive` exclusively (`Busy` while another handle is open), and
-///    run a full TRUNCATE checkpoint of every member. The writer handle
-///    holds the writer lock, so no other handle can leave a torn commit.
-/// 2. Clear `application_id` (one commit), then checkpoint main: the raw
-///    flag is clear. This is the commit point.
-/// 3. Drop every marker and outcome table, then clear `commit_protocol`.
-///
-/// Refused (`Misuse`) while a prepared transaction is outstanding (#401):
-/// its hold and outcomes would be lost.
-///
-/// A crash before step 2's checkpoint leaves a CWAL set; the next writer
-/// open that finds the SQLite flag clear finishes the disable.
-pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
-    if (!available) return error.UnsupportedZovaVersion;
-    if (conn.role != .writer) return error.ReadOnly;
-    // Before the commit point only: a disable that cleared the flag was
-    // refused nothing, and no prepare runs on the set since. Checked before
-    // `holdAlone`, which a prepared transaction's hold refuses with Busy.
-    if (try commit_protocol.sqliteFlagSet(db)) try refuseOutstandingPrepares(conn, "CWAL cannot be disabled");
-    if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
-    defer conn.releaseAlone() catch {};
-    if (try commit_protocol.sqliteFlagSet(db)) {
-        // Plain WAL keeps the epoch in main's binding rows; CWAL kept it in
-        // each store only (#310). A disable that stops later repeats this.
-        try db.begin();
-        errdefer db.rollback() catch {};
-        try bound_stores.mirrorStoreEpochs(db);
-        try db.commit();
-    }
-    var schema_buffer: [max_set_members][:0]const u8 = undefined;
-    var count: usize = 0;
-    for (0..cwal.max_members) |slot| {
-        if (!conn.has(slot)) continue;
-        schema_buffer[count] = conn.schemas[slot];
-        count += 1;
-    }
-    const schemas = schema_buffer[0..count];
-    for (schemas) |schema| try checkpointTruncate(db, schema);
-    try stopAfter(db, .disable_checkpoints);
-
-    if (try commit_protocol.sqliteFlagSet(db)) {
-        // `authorize` refuses this to every other statement (#713).
-        const was_internal = conn.internal;
-        conn.internal = true;
-        defer conn.internal = was_internal;
-        try db.exec("pragma main.application_id = 0");
-    }
-    try stopAfter(db, .disable_flag_commit);
-    try checkpointTruncate(db, "main");
-    try stopAfter(db, .disable_flag_checkpoint);
-
-    for (schemas) |schema| {
-        for (commit_protocol.member_tables) |table| {
-            var buffer: [128]u8 = undefined;
-            const sql = std.fmt.bufPrintSentinel(&buffer, "drop table if exists {s}.{s}", .{ schema, table.name }, 0) catch return error.Misuse;
-            conn.execInternal(sql) catch |err| return mapError(err);
-        }
-    }
-    try stopAfter(db, .disable_markers);
-    try db.exec("delete from main._zova_meta where key = 'commit_protocol'");
 }
 
 // ---------------------------------------------------------------------------
