@@ -1798,6 +1798,7 @@ comptime {
         }
         @export(&internal.wasmSqliteHandle, .{ .name = "zova_wasm_sqlite_handle" });
         @export(&internal.wasmVerifyCopy, .{ .name = "zova_wasm_verify_copy" });
+        @export(&internal.wasmImportCopy, .{ .name = "zova_wasm_import_copy" });
     } else {
         for (@typeInfo(@This()).@"struct".decl_names) |name| {
             if (!@import("std").mem.startsWith(u8, name, "zova_")) continue;
