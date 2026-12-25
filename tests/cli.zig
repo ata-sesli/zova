@@ -9864,7 +9864,8 @@ test "cli salvage of a healthy database copies everything that the report does n
         try objects.putObjectChunk(zova.objectChunkId("loose chunk"), "loose chunk");
         const large_chunk = try std.testing.allocator.alloc(u8, 1024 * 1024);
         defer std.testing.allocator.free(large_chunk);
-        var chunk_random = std.Random.DefaultPrng.init(712);
+        // Another seed than for `big`, whose first chunk this would be.
+        var chunk_random = std.Random.DefaultPrng.init(718);
         chunk_random.random().bytes(large_chunk);
         try objects.putObjectChunkWithOptions(zova.objectChunkId(large_chunk), large_chunk, .{ .profile = .streaming });
         source.setObjectCompression(.lz4);
