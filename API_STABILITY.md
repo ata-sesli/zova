@@ -18,8 +18,10 @@ below except where it breaks 1.x on purpose:
   and plugins must be rebuilt.
 - Binding a store under a kind and name that are already bound fails with
   `ZOVA_BOUND_STORE_EXISTS`; 1.x replaced the binding.
-- On a CWAL set, a write made while a query on the same handle is active outside a
-  transaction fails with `ZOVA_MISUSE`.
+- On a CWAL set, a Zova write call or a savepoint call made while a query on the
+  same handle is active outside a transaction fails with `ZOVA_MISUSE`. A SQL
+  statement that writes is allowed there, is saved when it ends, and can fail with
+  `ZOVA_CONFLICT`.
 - Databases on network filesystems are refused.
 - Intel macOS is not supported.
 - The Go module path ends in `/v2`.
@@ -215,7 +217,9 @@ thread pool.
   - `ZOVA_CONFLICT` (43): a multi-writer CWAL transaction was aborted because
     it conflicted with another writer. Later statements return it until the
     rollback, which succeeds. Retry the whole transaction; Zova never replays
-    caller code. It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
+    caller code. A begin or a write that returns it because a query of an
+    ended transaction is still open has started nothing: finish or close that
+    query, then retry (`docs/concurrency.md`). It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
   - `ZOVA_BUSY` (10) from a CWAL open: the set has no free read-write slot
     (64 read-write handles are open), or a protocol switch or repair holds
     it. Open read-only, or retry after a writer closes.

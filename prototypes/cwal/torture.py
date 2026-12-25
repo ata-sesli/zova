@@ -502,6 +502,8 @@ def checkpoint_reset(work, tpl, trials=5, n=None):
 # N-file sets (nseed/nwriter/nreader/ncheck)
 # ---------------------------------------------------------------------------
 
+# The integrated engine allows 31 files (#291): --files 31 gets the sections
+# and cases of 32 there.
 NFILES = (1, 2, 3, 4, 8, 16, 32)
 # Every participating file's commit boundary: frame writes, WAL fsyncs,
 # wal-index publication (barriers), and the protocol's own steps.
@@ -684,9 +686,9 @@ def n_restart_chain(work, n, seed, runs=15):
     recovery. Every fifth writer waits until the readers have ended and
     opens the set alone, so recovery runs over what earlier writers left.
     Checkpoints are PASSIVE only: RESTART and TRUNCATE would reset the WAL
-    and hide frames a dead writer left behind. Afterwards: every attempted
-    marker number was used once, every acknowledged k once, and every
-    acknowledged commit survived."""
+    and hide frames a dead writer left behind. Afterwards: no two commits
+    took one marker number, every acknowledged k was acknowledged once, and
+    every acknowledged commit survived."""
     rng = random.Random(seed)
     d = os.path.join(work, f"nr-{n}-{seed}")
     rmset(d, ignore_errors=True)
@@ -724,9 +726,12 @@ def n_restart_chain(work, n, seed, runs=15):
             env = {"CWAL_CRASH_TAG": NTAGS, "CWAL_CRASH_AT": rng.randint(1, 30 * n)}
         deadline = time.time() + 10
         while True:
-            w = run(["nwriter", d, "--files", n, "--rounds", 30, "--seed", seed * 1000 + i, "--ckpt", "passive", "--use-files", use], env)
+            w = run(["nwriter", d, "--files", n, "--rounds", 30, "--seed", seed * 1000 + i, "--ckpt", "passive", "--use-files", use, "--taken", 1], env)
             tries += nacks(w.stdout, "try")
             acked += nacks(w.stdout)
+            seq = [int(x) for x in re.findall(r"^conflict -?\d+ (\d+)$", w.stdout, re.M)]
+            stats["conflicts"] += len(seq)
+            stats["conflicts_in_a_row"] = max([stats["conflicts_in_a_row"], *seq])
             if w.returncode != 3 or time.time() > deadline:
                 break
             broken += 1
@@ -734,7 +739,11 @@ def n_restart_chain(work, n, seed, runs=15):
         crashed += crashed_rc(w.returncode)
         if w.returncode not in (0, KILLED):
             reap(block=True)
-            return dict(n=n, seed=seed, err=f"writer exit {w.returncode}: {(w.stdout + w.stderr).strip()[-200:]}", **stats)
+            # The chain failed; its set must still hold every acknowledged
+            # commit.
+            err, _ = ncheck(d, n, "cwal", acked)
+            rmset(d, ignore_errors=True)
+            return dict(n=n, seed=seed, err=f"writer exit {w.returncode}: {(w.stdout + w.stderr).strip()[-200:]}; set {err or 'ok'}", crashed=crashed, open_broken=broken, acked=len(acked), **stats)
     reap(block=True)
     err, _ = ncheck(d, n, "cwal", acked)
     multi = [t for _, t in tries if t > 0]
@@ -742,7 +751,7 @@ def n_restart_chain(work, n, seed, runs=15):
     ks = [k for k, _ in acked]
     dup_k = len(ks) - len(set(ks))
     if not err and dup_txn:
-        err = f"{dup_txn} marker numbers attempted twice"
+        err = f"{dup_txn} marker numbers taken twice"
     if not err and dup_k:
         err = f"{dup_k} acknowledged k values reused"
     if not err and reader_fails:
@@ -891,7 +900,8 @@ def competing_writers(work, n, procs, threads, seed, kill):
     """procs writer processes x threads writer threads contend for the
     writer lock for 3 s, each winner running 1-12 rounds and closing; 2
     reader processes x 2 threads read throughout. With kill, one writer
-    process is SIGKILLed at a random time and replaced."""
+    process is SIGKILLed at a random time and replaced. A commit refused with
+    Conflict, because another writer committed first, runs again."""
     d = os.path.join(work, f"cw-{n}-{procs}x{threads}-{seed}-{kill}")
     rmset(d, ignore_errors=True)
     copyset(ntemplate(work, n), d)
@@ -914,7 +924,10 @@ def competing_writers(work, n, procs, threads, seed, kill):
     for o in outs:
         m = re.search(r"^writers (.*)$", o, re.M)
         if m:
-            wst.update({k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())})
+            counts = {k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())}
+            in_a_row = max(wst["in_a_row"], counts.pop("in_a_row", 0))
+            wst.update(counts)
+            wst["in_a_row"] = in_a_row
     err, _ = ncheck(d, n, "cwal", acked, allow_gaps=True)
     if not err and any(w.proc.returncode not in (0, KILLED) for w in ws):
         err = f"writer exit codes {[w.proc.returncode for w in ws]}"
@@ -1280,7 +1293,7 @@ def permissions(work, n, torn, kind, name):
     """Make one file read-only (0444; the directory 0555), then run a
     writer and a reader: each must fail with an error or work correctly,
     never crash or commit a torn transaction. After the permissions are
-    restored, every acknowledged commit must be there."""
+    restored (a member's with its -wal's and -shm's), every acknowledged commit must be there."""
     d = os.path.join(work, f"perm-{n}-{torn}-{kind}")
     rmset(d, ignore_errors=True)
     copyset(ntemplate(work, n), d)
@@ -1291,12 +1304,22 @@ def permissions(work, n, torn, kind, name):
         rmset(d, ignore_errors=True)
         return None
     mode0 = os.stat(path).st_mode & 0o777
+    # SQLite gives a -wal or -shm it creates its database's mode, so the
+    # read-only member's own files can be read-only too.
+    beside = [path + "-wal", path + "-shm"] if kind == "db" else []
+    modes = {p: os.stat(p).st_mode & 0o777 for p in beside if os.path.exists(p)}
     set_read_only(path, kind, 0o555 if kind == "dir" else 0o444)
     try:
         w = run(["nwriter", d, "--files", n, "--rounds", 10, "--tolerate", 1])
-        r = run(["nreader", d, "--files", n, "--threads", 2, "--duration-ms", 300])
+        # The reader, like ncheck, lets the failed commits' keys be missing.
+        write_text(d + ".failed", "".join(f"{k} {t}\n" for k, t in nacks(w.stdout, "fail")))
+        r = run(["nreader", d, "--files", n, "--threads", 2, "--duration-ms", 300, "--failed-file", d + ".failed"])
+        os.unlink(d + ".failed")
     finally:
         set_read_only(path, kind, mode0)
+        for p in beside:
+            if os.path.exists(p):
+                os.chmod(p, modes.get(p, mode0))
     res = dict(writer_rc=w.returncode, acked=len(nacks(w.stdout)), failed=len(nacks(w.stdout, "fail")), reader_rc=r.returncode, stats=reader_stats(r.stdout))
     res["writer_msg"] = (w.stdout + w.stderr).strip().splitlines()[-1:] if w.returncode else []
     err = None
@@ -1834,7 +1857,7 @@ def lose_snap_page(d):
         f.write(bytes(os.path.getsize(path)))
 
 
-def dp_r3(work, same_process):
+def dp_r3(work, same_process, keep_page=False):
     """R3. A dead writer's cross-file commit is published on main (window
     open) and an ordinary connection checkpoints it into main.db. The
     seqlock page is then lost (`lose_snap_page`), so an opener is not refused by the
@@ -1849,8 +1872,9 @@ def dp_r3(work, same_process):
     the late alone path is not reachable this way (dp_late_alone covers it).
     The opener must refuse at once, and the next opener, alone once the
     holder died, must see the checkpointed torn commit and refuse; neither
-    changes a WAL."""
-    name = "r3-proc" if same_process else "r3"
+    changes a WAL. With keep_page, that engine keeps its page, so the opener
+    does take the late alone path."""
+    name = ("r3-proc" if same_process else "r3") + ("-kept" if keep_page else "")
     d, h, err = torn_under_holder(work, name, "commit-sync-next")
     if err:
         kill(h)
@@ -1862,7 +1886,9 @@ def dp_r3(work, same_process):
             "os._exit(0)\n")
     ck = subprocess.run([sys.executable, "-c", code, os.path.join(d, "main.db")], capture_output=True, text=True).stdout.split()
     st = snap_state(d)
-    lose_snap_page(d)
+    keep_page = keep_page and multi_writer(st)
+    if not keep_page:
+        lose_snap_page(d)
     before = wal_sizes(d)
     args = ["nexec", d, "--files", 3, "--role", "reader", "--ready", 1] + (["--hold", other, "--hold-files", 2] if same_process else [])
     o, pf, reached = paused(args, d, extra_env={"CWAL_DEBUG": 1})
@@ -1874,7 +1900,7 @@ def dp_r3(work, same_process):
     late = "alone after mapping" in log
     seen = "torn commit already checkpointed" in log
     ckpt_ok = len(ck) == 3 and ck[0] == "0" and int(ck[2]) > 0 and ck[1] == ck[2]
-    if multi_writer(st):
+    if multi_writer(st) and not keep_page:
         refused = "shared page layout 0" in log and not seen
         o2 = run(args, {"CWAL_DEBUG": 1}, input="")
         alone_out = o2.stdout + o2.stderr
@@ -1954,6 +1980,8 @@ def delay_point_tests(work):
             ("no-late-alone: dead single-member commit, 3 files", *dp_late_alone_solo(work, 3)),
             ("R3: foreign checkpoint + late alone", *dp_r3(work, False)),
             ("R3: same, opener holds another set", *dp_r3(work, True)),
+            ("R3: the shared page kept", *dp_r3(work, False, True)),
+            ("R3: page kept, opener holds another set", *dp_r3(work, True, True)),
             ("R6: foreign ckpt during recovery, outsider dies", *dp_r6(work, "dies")),
             ("R6: same, outsider stays open", *dp_r6(work, "open")),
             ("R6: foreign ckpt attempt before truncation", *dp_r6(work, "truncate"))]
@@ -3353,7 +3381,7 @@ def main():
                 for r, cnt in Counter(reason(e) for _, _, e in fails).most_common(3):
                     print(f"    {cnt:5d}  {r}")
                 failed |= mode == "cwal" and (bool(fails) or crashed != runs)
-                if mode == "cwal" and n in (1, 3, 8, 32) and snaps:
+                if mode == "cwal" and n in (1, 3, 8, 31, 32) and snaps:
                     nt, total_r, rfails = recovery_crash(a.work, snaps, a.jobs, cap=8, files=n)
                     print(f"{n} files cwal recovery crash: torn states={nt} runs={total_r} failures={len(rfails)}")
                     for f in rfails[:3]:
@@ -3361,7 +3389,7 @@ def main():
                     failed |= bool(rfails)
                 drop_snaps(snaps)
         print("== N files: power loss at every commit-boundary event (sampled)", flush=True)
-        for n in [x for x in a.files if x in (1, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 3, 8, 31, 32)]:
             for mode in ("plain", "cwal"):
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, pl, cap=a.ncap)
                 drop_snaps(snaps)
@@ -3378,12 +3406,13 @@ def main():
             rs = [r for r in res if r["n"] == n]
             agg = Counter()
             for r in rs:
-                for k in ("crashed", "open_broken", "acked", "reads", "mixed", "broken", "snapshot_reads", "ckpt_violations", "exit_nonzero"):
+                for k in ("crashed", "open_broken", "acked", "reads", "mixed", "broken", "snapshot_reads", "ckpt_violations", "rebuild_raises", "exit_nonzero", "conflicts"):
                     agg[k] += r.get(k, 0)
             errs = [r for r in rs if r["err"]]
+            agg["conflicts_in_a_row"] = max((r.get("conflicts_in_a_row", 0) for r in rs), default=0)
             print(f"{n} files: chains={len(rs)} {dict(agg)} failures={len(errs)}")
             for r in errs[:3]:
-                print(f"     seed {r['seed']}: {r['err'][:160]}")
+                print(f"     seed {r['seed']}: {r['err'][-260:]}")
             failed |= bool(errs) or agg["mixed"] != 0 or agg["ckpt_violations"] != 0
 
     if want("ndangle"):
@@ -3424,7 +3453,7 @@ def main():
     if want("nsemcrash"):
         sem = ("nsem", SEM_ROUNDS)
         print(f"== N files: nsem process crash at every commit-boundary event ({NTAGS})", flush=True)
-        for n in [x for x in a.files if x in (2, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (2, 3, 8, 31, 32)]:
             for mode in ("plain", "cwal"):
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, mode, a.jobs, cap=a.ncap, writer=sem)
                 print(f"{n} files {mode}: events={total} runs={runs} crashed={crashed} failures={len(fails)} recoveries={dict(recoveries)}")
@@ -3450,7 +3479,7 @@ def main():
 
     if want("scale"):
         print("== readers 1/4/8/16/32 (processes x threads) with a saturating writer", flush=True)
-        for n in [x for x in a.files if x in (3, 8, 32)]:
+        for n in [x for x in a.files if x in (3, 8, 31, 32)]:
             for ckpt in ("passive", "all"):
                 for mode in ("plain", "cwal"):
                     for readers in READER_SPLIT:
@@ -3460,16 +3489,26 @@ def main():
 
     if want("writers"):
         print("== competing writers: processes x threads contend for the writer lock, readers running", flush=True)
-        for n in [x for x in a.files if x in (1, 2, 3, 8, 32)]:
+        # Always 8 files too: with 2 or 3, two writers seldom take a marker
+        # number at the same time, and the mutation marker-number-race
+        # passes.
+        for n in sorted({x for x in a.files if x in (1, 2, 3, 8, 31, 32)} | {8}):
             for procs, threads in ((1, 8), (4, 1), (4, 4)):
                 for seed, kill in ((1, False), (2, True), (3, True)):
-                    st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
-                    print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
-                    failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or bool(err) or wst["opens"] < 2
+                    # Readers that read nothing checked nothing: the case runs
+                    # once more, and must read something then.
+                    for again in (False, True):
+                        st, wst, nack, killed, err = competing_writers(a.work, n, procs, threads, seed, kill)
+                        print(f"{n} files {procs}x{threads} seed={seed} kill={killed}: writer_opens={wst['opens']} busy={wst['busy']} broken={wst['broken']} conflicts={wst['conflicts']} in_a_row={wst['in_a_row']} acked={nack} reads={st['reads']} min_per_thread={st['min_reads']} mixed={st['mixed']} violations={st['ckpt_violations']} reader_broken={st['broken']} check={'ok' if not err else err}", flush=True)
+                        failed |= st["mixed"] != 0 or st["ckpt_violations"] != 0 or bool(err) or wst["opens"] < 2
+                        if st["reads"]:
+                            break
+                        print(f"  {n} files {procs}x{threads} seed={seed}: the readers read nothing " + ("again: FAIL" if again else "- runs once more on a fresh set"), flush=True)
+                        failed |= again
 
     if want("longsnap"):
         print("== long-lived snapshot (1.5 s) under a saturating writer", flush=True)
-        for n in [x for x in a.files if x in (1, 3, 32)]:
+        for n in [x for x in a.files if x in (1, 3, 31, 32)]:
             for ckpt in ("passive", "all"):
                 for mode in ("plain", "cwal"):
                     h, st, err, rate, stall, peak, final = long_snapshot(a.work, n, mode, ckpt)
@@ -3575,7 +3614,7 @@ def main():
 
     if want("allevents"):
         print("== N files: crash at every event of any kind (open, checkpoint, WAL create/delete, close), sampled", flush=True)
-        for n in [x for x in a.files if x in (3, 8, 32)]:
+        for n in [x for x in a.files if x in (3, 8, 31, 32)]:
             for seeds, label in (((None,), "crash"), (pl, "powerloss")):
                 PL_TOTALS.clear()
                 total, runs, crashed, fails, recoveries, snaps = n_crash_matrix(a.work, n, "cwal", a.jobs, seeds, cap=a.allcap, tags=None)
@@ -3602,7 +3641,7 @@ def main():
 
     if want("readerkill"):
         print("== reader processes killed (at random events and by SIGKILL) while a writer and other readers run", flush=True)
-        for n in [x for x in a.files if x in (1, 2, 3, 8, 32)]:
+        for n in [x for x in a.files if x in (1, 2, 3, 8, 31, 32)]:
             for seed in (1, 2, 3):
                 r = reader_kill(a.work, n, seed)
                 st = r["stats"]

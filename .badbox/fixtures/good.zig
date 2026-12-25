@@ -1,0 +1,61 @@
+// The accepted forms of the shapes in bad.zig, for `badbox test`. Not compiled.
+
+fn commit(self: *Database) Error!void {
+    self.db.commit() catch |err| {
+        self.db.rollback() catch {};
+        return err;
+    };
+    errdefer {
+        self.db.rollbackToSavepoint("copy") catch {};
+        self.db.releaseSavepoint("copy") catch {};
+    }
+}
+
+fn holders(self: *Database) Error!u32 {
+    const conn = self.cwal_conn orelse return error.Misuse;
+    return conn.holders();
+}
+
+fn copyInto(self: *Database, path: [:0]const u8) Error!void {
+    const read_scope = try self.beginRead(null);
+    defer self.endRead(read_scope);
+    try self.inlineBoundStoresIntoDestination(path, null);
+}
+
+fn hasChanged(self: *Database) Error!bool {
+    try self.refreshStores();
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
+
+fn copyMembers(self: *Database) Error!void {
+    const scope = try self.beginRead(null);
+    defer self.endRead(scope);
+    try self.syncStores();
+    for (self.setMembers(&self.buffer)) |member| try self.copyMember(member);
+}
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    for (name) |byte| {
+        if (byte == '"') try buffer.append(allocator, '"');
+        try buffer.append(allocator, byte);
+    }
+    try buffer.append(allocator, '"');
+}
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    sqlite.resultText(ctx, row.id);
+    c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
+}
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("pragma");
+}
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    self.refreshStores() catch {};
+}

@@ -4,6 +4,7 @@ const test_support = @import("zova_test_support.zig");
 const trgm = @import("trgm.zig");
 const zova = @import("zova.zig");
 
+const expectAggregatesKeepText = test_support.expectAggregatesKeepText;
 const testingDbPath = test_support.testingDbPath;
 
 test "bundled trgm installs checks searches drops and reinstalls" {
@@ -816,4 +817,152 @@ test "trgm module exports extension manifest" {
     const bundled = trgm.extension();
     try std.testing.expectEqualStrings("trgm", bundled.manifest.name);
     try std.testing.expectEqualStrings("_zova_ext_trgm_", bundled.manifest.storage_prefix);
+}
+
+/// Fails, or acts as a kill at, the `at`-th write to a trigram table.
+const Trip = struct {
+    at: usize,
+    count: usize = 0,
+    /// Copy the files there, as a kill would leave them, instead of failing.
+    copy: ?std.Io.Dir = null,
+
+    fn hit(ctx: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+        const self: *Trip = @ptrCast(@alignCast(sqlite.c.sqlite3_user_data(ctx).?));
+        self.count += 1;
+        var fails = self.count == self.at;
+        if (fails) if (self.copy) |dir| {
+            fails = false;
+            for ([_][2][]const u8{ .{ "t.zova", "k.zova" }, .{ "t.zova-wal", "k.zova-wal" } }) |names| {
+                dir.copyFile(names[0], dir, names[1], std.testing.io, .{}) catch {
+                    fails = true;
+                };
+            }
+        };
+        sqlite.c.sqlite3_result_int(ctx, @intFromBool(fails));
+    }
+};
+
+const trgm_rows =
+    \\select (select group_concat(name, ' ') from _zova_ext_trgm_indexes) || '; '
+    \\  || coalesce((select group_concat(document_id || term_count, ' ' order by document_id) from _zova_ext_trgm_documents), '') || '; '
+    \\  || coalesce((select group_concat(document_id || hex(term) || count, ' ' order by document_id, term) from _zova_ext_trgm_postings), '') || '; '
+    \\  || coalesce((select group_concat(hex(term) || document_count, ' ' order by term) from _zova_ext_trgm_terms), '')
+;
+
+fn textAlloc(db: *zova.Database, sql: [:0]const u8) ![]u8 {
+    var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+    return std.testing.allocator.dupe(u8, stmt.columnText(0));
+}
+
+const TrgmCall = enum { select, trigger, insert_select, values, update };
+
+/// `call` with its `at`-th write failing. True when it had fewer writes.
+/// Whatever happens, the trigram tables are as before or as after it, and
+/// the database opens.
+fn tripTrgm(protocol: zova.Database.CommitProtocol, call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, at: usize) !bool {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "t.zova");
+    var trip: Trip = .{ .at = at, .copy = if (kill) tmp.dir else null };
+    var before: []u8 = undefined;
+    var now: []u8 = undefined;
+    var failed = false;
+    {
+        var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = protocol });
+        defer db.deinit();
+        try db.installExtension("trgm");
+        try db.sqlite_db.exec(
+            \\select zova_trgm_create_index('x'), zova_trgm_create_index('y');
+            \\select zova_trgm_put('x', 'a', 'record', 'm', '1', 'abcd');
+            \\select zova_trgm_put('x', 'b', 'record', 'm', '2', 'bcd');
+            \\create table src(n);
+            \\insert into src values (0);
+            \\create table log(n);
+        );
+        before = try textAlloc(&db, trgm_rows);
+        errdefer std.testing.allocator.free(before);
+        _ = sqlite.c.sqlite3_create_function_v2(db.sqlite_db.handle, "trip", 0, sqlite.c.SQLITE_UTF8, &trip, Trip.hit, null, null, null);
+        var buf: [500]u8 = undefined;
+        for ([_][]const u8{ "indexes", "documents", "postings", "terms" }) |table| for ([_][]const u8{ "insert", "delete" }) |change| {
+            try db.sqlite_db.exec(try std.fmt.bufPrintSentinel(&buf, "create temp trigger {s}_{s} before {s} on main._zova_ext_trgm_{s} when trip() begin select raise(abort, 'trip'); end", .{ change, table, change, table }, 0));
+        };
+        if (by == .trigger) try db.sqlite_db.exec(try std.fmt.bufPrintSentinel(&buf, "create temp trigger on_src after insert on main.src begin select {s}; end", .{call}, 0));
+        if (in_transaction) {
+            try db.begin();
+            try db.sqlite_db.exec("insert into log values (1)");
+        }
+        db.sqlite_db.exec(switch (by) {
+            .select => try std.fmt.bufPrintSentinel(&buf, "select {s}", .{call}, 0),
+            .trigger => "insert into src values (1)",
+            .values => try std.fmt.bufPrintSentinel(&buf, "insert into log values ({s})", .{call}, 0),
+            .update => try std.fmt.bufPrintSentinel(&buf, "update src set n = {s}", .{call}, 0),
+            .insert_select => try std.fmt.bufPrintSentinel(&buf, "insert into log select 2 where {s}", .{call}, 0),
+        }) catch {
+            failed = true;
+        };
+        if (in_transaction) try db.commit();
+        now = try textAlloc(&db, trgm_rows);
+    }
+    defer std.testing.allocator.free(before);
+    defer std.testing.allocator.free(now);
+    if (failed) try std.testing.expectEqualStrings(before, now);
+    try std.testing.expectEqual(!kill and trip.count >= at, failed);
+    if (trip.count < at) try std.testing.expect(!std.mem.eql(u8, before, now));
+    var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][:0]const u8{ path, try testingDbPath(&copy_buffer, tmp.sub_path[0..], "k.zova") }) |file| {
+        if (file.ptr != path.ptr and (!kill or trip.count < at)) continue;
+        var db = try zova.Database.open(file);
+        defer db.deinit();
+        try db.checkExtension("trgm");
+        const got = try textAlloc(&db, trgm_rows);
+        defer std.testing.allocator.free(got);
+        if (!std.mem.eql(u8, got, before)) try std.testing.expectEqualStrings(now, got);
+    }
+    return trip.count < at;
+}
+
+test "#673: a trigram put, delete or index drop happens completely or not at all" {
+    var wrong: usize = 0;
+    for ([_]zova.Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| for ([_][:0]const u8{
+        "zova_trgm_put('x', 'a', 'record', 'm', '1', 'bcxyz')",
+        "zova_trgm_delete('x', 'a')",
+        "zova_trgm_drop_index('x')",
+    }) |call| for ([_]TrgmCall{ .select, .trigger, .insert_select, .values, .update }) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
+        var at: usize = 1;
+        var bad: usize = 0;
+        while (true) : (at += 1) {
+            if (tripTrgm(protocol, call, by, in_transaction, kill, at)) |over| {
+                if (over) break;
+            } else |err| {
+                bad += 1;
+                if (bad == 1) std.debug.print("{t} {s} by {t}, transaction {}, kill {}, write {d}: {t}\n", .{ protocol, call[0..16], by, in_transaction, kill, at, err });
+            }
+            try std.testing.expect(at < 100);
+        }
+        try std.testing.expect(at > 5);
+        wrong += bad;
+    };
+    try std.testing.expectEqual(0, wrong);
+}
+
+test "an aggregate over several trgm searches keeps the right text (#674)" {
+    var db = try zova.Database.create(":memory:");
+    defer db.deinit();
+    try db.installExtension("trgm");
+    try db.exec(
+        \\select zova_trgm_create_index('x');
+        \\select zova_trgm_put('x', 'document-number-1-of-three', 'record', 'namespace-number-1', 'reference-number-1', 'attachment upload failed');
+        \\select zova_trgm_put('x', 'document-number-2-of-three', 'record', 'namespace-number-2', 'reference-number-2', 'database opened well');
+        \\select zova_trgm_put('x', 'document-number-3-of-three', 'record', 'namespace-number-3', 'reference-number-3', 'receipt processor');
+        \\create table searches(id integer primary key, text);
+        \\insert into searches(text) values ('receipt processor'), ('database opened well'), ('attachment upload failed'), ('nothing like it zzz');
+    );
+    const from = "searches q, zova_trgm_search s where s.index_name = 'x' and s.query = q.text";
+    try expectAggregatesKeepText(&db, "s.document_id", from, "document-number-3-of-three");
+    try expectAggregatesKeepText(&db, "s.target_type", from, "record");
+    try expectAggregatesKeepText(&db, "s.target_namespace", from, "namespace-number-3");
+    try expectAggregatesKeepText(&db, "s.target_ref", from, "reference-number-3");
 }

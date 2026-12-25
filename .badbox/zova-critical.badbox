@@ -1,0 +1,241 @@
+#badbox 1
+
+# Each rule here has the shape of a confirmed Zova bug. Its fixtures hold that
+# shape and an accepted one: run `badbox test` after a change.
+
+# #658: a query's own transaction was committed at its end, and a refused commit
+# was rolled back without an error. A write had joined it: it was lost, and its
+# caller had already seen success.
+rule zig/swallowed-commit-error for zig {
+  summary "A failed commit is dropped or rolled back without an error"
+  find code(attempt, handler) `attempt catch handler`
+  where text(attempt) matches "(?i)(\\bcommit[a-z]*\\(|\"\\s*(commit|end)\\b)"
+  where text(handler) matches "^(\\{\\s*\\}|[A-Za-z_.]*rollback[A-Za-z]*\\()"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A failed commit does not reach the caller; return its error, or show that nothing was written"
+    evidence "commits whose error is dropped"
+  }
+}
+
+# #660: the store list was refreshed only on a CWAL set. On other databases the
+# function returned at once, and a handle went on using tables that had moved.
+rule zig/silent-return-without-cwal for zig {
+  summary "A function does nothing, without an error, when the set is not CWAL"
+  find code(conn, handler) `conn orelse handler`
+  where text(conn) matches "\\bcwal_conn$"
+  where text(handler) matches "^return$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Nothing happens without CWAL; handle plain WAL and rollback-journal databases, or return an error"
+    evidence "silent returns without a CWAL connection"
+  }
+}
+
+# #655: `compactTo` copied main and then each store with no read held over all
+# of them, so the copy could hold half of another handle's commit.
+rule zig/store-copy-without-set-read for zig {
+  summary "Stores are copied without one read of the whole set"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\binlineBoundStoresIntoDestination$"
+  where group lacks any {
+    # `declared...`: a single capture does not match a literal `null`.
+    code(db, declared...) `db.beginRead(declared)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Members are copied without one read of the set; hold `beginRead` over every copy"
+    evidence "store copies outside a set read"
+  }
+}
+
+# #657: SQLite reports autocommit while an autocommit write still runs (a
+# RETURNING write between two rows, a function inside a write). Code that took
+# it for "nothing is open" ended or undid that write. Many checks are right, so
+# this one is only a reminder.
+rule zig/autocommit-is-not-idle for zig {
+  summary "sqlite3_get_autocommit decides whether something is running"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\bsqlite3_get_autocommit$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity info
+    message "Autocommit does not mean idle: an autocommit write can still be running on this connection"
+    evidence "autocommit checks"
+  }
+}
+
+# #668: a copy, a checkpoint and `hasChanged` listed the set's members as this
+# handle last saw them, and missed a store that another handle had bound since.
+# A helper whose caller has updated the list is right, so this one is only a
+# reminder.
+rule zig/stale-store-list for zig {
+  summary "The set's members are listed without updating the list first"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\.setMembers$"
+  where group lacks any {
+    code(db) `db.refreshStores()`
+    code(db) `db.syncStores()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity info
+    message "Another handle can have bound, split or unbound a store; call `refreshStores`, or `syncStores` inside the read, first"
+    evidence "uses of the store list"
+  }
+}
+
+# #674: the search tables gave SQLite a pointer to their own text. An aggregate
+# kept it, the cursor's next search freed it, and `max` returned freed memory.
+rule zig/borrowed-sql-result for zig {
+  summary "SQLite gets text or a blob without a copy"
+  find code(callee, ctx, bytes, len) `callee(ctx, bytes, len, null)`
+  where text(callee) matches "\\bsqlite3_result_(text|blob|blob64)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "SQLite can keep the pointer past the cursor's next search; return a copy with `sqlite.resultText` or `sqlite.resultBlob`"
+    evidence "results without a copy"
+  }
+}
+
+# #676: a fresh build put an index name between quotes without doubling the
+# quotes inside it, so a valid name gave invalid SQL.
+rule zig/identifier-quote-not-doubled for zig {
+  summary "A name is put between quotes unchanged"
+  find code(buffer, gpa, name) `buffer.appendSlice(gpa, name)`
+  where text(name) matches "(^|[._])(name|identifier)$"
+  where match follows any {
+    code(buffer, gpa) `buffer.append(gpa, '"')`
+  }
+  where match precedes any {
+    code(buffer, gpa) `buffer.append(gpa, '"')`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A quote inside the name ends it early; double each one"
+    evidence "names between quotes"
+  }
+}
+
+# #656: whether a statement is a query was decided from its first word, after
+# whitespace and comments only. SQLite also accepts a byte order mark and empty
+# statements there, so such a query got no read of the set. `SqlWords` skips all
+# of them.
+rule zig/sql-word-without-sqlwords for zig {
+  summary "A statement's SQL is read by hand to find its first word"
+  find code(callee, text_arg) `callee(text_arg)`
+  where text(callee) matches "\\bsqlAfterTrivia$"
+  where text(text_arg) matches "\\bsqlite3_sql\\("
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A byte order mark or a `;` before the first word hides it; read the words with `SqlWords.of`"
+    evidence "statements read by hand"
+  }
+}
+
+# #677: a bind had committed, and then an error from reading the store list
+# again was returned as if the bind had failed.
+rule zig/error-after-membership-commit for zig {
+  summary "A membership change that committed can still return an error"
+  find code(callee, args...) `try callee(args)`
+  where text(callee) matches "\\b(cwal_set\\.refresh|refreshStores)$"
+  where group has any {
+    code(rest...) `cwal_set.checkpointMainFull(rest)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The change is committed here; report success, the handle reads the list before its next use"
+    evidence "list reads that can fail the call"
+  }
+}
+
+test zig/swallowed-commit-error "reports commits whose error is dropped" {
+  input "fixtures/bad.zig"
+  expect {
+    findings 1
+    count 3
+  }
+}
+test zig/swallowed-commit-error "accepts a returned error and savepoint cleanup" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/silent-return-without-cwal "reports a silent return" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/silent-return-without-cwal "accepts an error or a value" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/store-copy-without-set-read "reports a copy without a read" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/store-copy-without-set-read "accepts a copy inside a read" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/autocommit-is-not-idle "reports an autocommit check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/stale-store-list "reports members listed without an update" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/stale-store-list "accepts members listed after an update" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/borrowed-sql-result "reports text and blobs without a copy" {
+  input "fixtures/bad.zig"
+  expect {
+    findings 1
+    count 2
+  }
+}
+test zig/borrowed-sql-result "accepts copies" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/identifier-quote-not-doubled "reports a name between quotes" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/identifier-quote-not-doubled "accepts doubled quotes" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/sql-word-without-sqlwords "reports a first word read by hand" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/sql-word-without-sqlwords "accepts SqlWords" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/error-after-membership-commit "reports an error after the commit" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/error-after-membership-commit "accepts a list read whose error is not the change's" {
+  input "fixtures/good.zig"
+  expect findings 0
+}

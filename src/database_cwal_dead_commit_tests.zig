@@ -278,9 +278,10 @@ const ReusedCookie = struct {
     where: Where = .main,
     mutate: [:0]const u8 = "",
 
-    /// When the handle reads the dead commit: as it opens, or as an open
-    /// one attaches a store bound since.
-    const How = enum { open, refresh };
+    /// When the handle reads the dead commit: as it opens, as an open one
+    /// attaches a store bound since, or as one that was open all along, with
+    /// every store, prepares a statement.
+    const How = enum { open, refresh, prepare };
     /// The file the tables are in. The commit writes it and the next one, or
     /// a store alone. A commit publishes its files in slot order, and one
     /// that published them all is kept, so only the first is ever read with
@@ -329,6 +330,18 @@ const ReusedCookie = struct {
         if (how == .open) cwal.test_delay.point_hook = pause;
         var db = try openWaiting(main);
         defer db.deinit();
+        if (how == .prepare) {
+            sync();
+            // Preparing finds no `x` in the schemas it has and loads them
+            // again; that fails unless the dead commit is visible.
+            var insert: ?sqlite.Statement = db.sqlite_db.prepare("insert into x values ('for-x')") catch null;
+            defer if (insert) |*stmt| stmt.deinit();
+            sync();
+            if (insert) |*stmt| {
+                if (try stmt.step() != .done) return error.TestUnexpectedResult;
+                return;
+            }
+        }
         if (how == .refresh) {
             sync();
             cwal.test_delay.point_hook = pause;
@@ -361,6 +374,10 @@ const ReusedCookie = struct {
             try h.?.receive(&byte);
         }
         for (stores, [_][]const u8{ "extra", "last" }) |path, name| try w.bindNamedStore(.vector, name, path);
+        if (case.how == .prepare) {
+            h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env });
+            try h.?.receive(&byte);
+        }
         var at_buf: [24]u8 = undefined;
         var dead = try cwal_child.spawn(die, .{ main, case.where, try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) }, .{});
         switch (try cwal_child.outcome(&dead)) {
@@ -426,9 +443,9 @@ const ReusedCookie = struct {
     }
 };
 
-test "#644: a handle that opens or attaches a store beside a dead schema change writes to the right table" {
+test "#644: a handle that opens, attaches a store or prepares beside a dead schema change writes to the right table" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]ReusedCookie.How{ .open, .refresh }) |how| {
+    for ([_]ReusedCookie.How{ .open, .refresh, .prepare }) |how| {
         for ([_]ReusedCookie.Where{ .main, .store, .store_alone }) |where| {
             try std.testing.expectEqual(@as(usize, 0), try (ReusedCookie{ .how = how, .where = where }).sweepAll(false));
         }
@@ -771,6 +788,10 @@ test "#644 mutations: each part of the fix is needed" {
     // main's schema again by itself.
     caught = try (ReusedCookie{ .how = .open, .where = .store, .mutate = "schema-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation schema-no-discard: {d}\n", .{caught});
+    try std.testing.expect(caught != 0);
+    // A handle open all along reads no list, so in main it shows too.
+    caught = try (ReusedCookie{ .how = .prepare, .mutate = "schema-no-discard" }).sweepAll(true);
+    std.debug.print("#644 mutation schema-no-discard, prepare: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
     caught = try (ReusedCookie{ .how = .refresh, .where = .store, .mutate = "attach-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation attach-no-discard: {d}\n", .{caught});

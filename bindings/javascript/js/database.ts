@@ -194,6 +194,7 @@ export class Database {
     name: string,
     callback?: (database: Database) => T,
   ): T | void {
+    const owned = callback !== undefined && !callNative(() => this.#native.inTransaction());
     callNative(() => this.#native.savepoint(name));
     if (callback === undefined) {
       return;
@@ -215,6 +216,15 @@ export class Database {
         this.releaseSavepoint(name);
       } catch {
         // Preserve the error that caused the savepoint to fail.
+      }
+      try {
+        // End the transaction the savepoint started: a write left running
+        // blocks its release, and a conflict waits for a rollback.
+        if (owned && this.#native.inTransaction()) {
+          this.#native.rollback();
+        }
+      } catch {
+        // As above.
       }
       throw normalizeNativeError(error);
     }

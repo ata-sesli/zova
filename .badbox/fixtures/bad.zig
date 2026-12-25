@@ -1,0 +1,45 @@
+// The shapes of confirmed bugs, for `badbox test`. Not compiled.
+
+fn endStatementRead(conn: *Conn) void {
+    if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("commit") catch conn.rollbackOpen();
+    conn.db.commit() catch {};
+    conn.exec("END") catch {};
+}
+
+fn refreshStores(self: *Database) Error!void {
+    const conn = self.cwal_conn orelse return;
+    try refresh(conn);
+}
+
+fn compactTo(self: *Database, path: [:0]const u8) Error!void {
+    try self.vacuumInto(path);
+    try self.inlineBoundStoresIntoDestination(path, null);
+}
+
+fn hasChanged(self: *Database) Error!bool {
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    try buffer.appendSlice(allocator, name);
+    try buffer.append(allocator, '"');
+}
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    c.sqlite3_result_text(ctx, row.id.ptr, @intCast(row.id.len), null);
+    c.sqlite3_result_blob64(ctx, row.key.ptr, row.key.len, null);
+}
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    const text = sqlAfterTrivia(std.mem.span(c.sqlite3_sql(statement) orelse return false));
+    return std.ascii.startsWithIgnoreCase(text, "pragma");
+}
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    try cwal_set.refresh(conn);
+    try self.syncStores();
+}

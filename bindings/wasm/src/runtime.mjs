@@ -454,7 +454,17 @@ export function serveWorker(createModule, port = globalThis) {
     kv_delete_many: a => void call(52, request().bytes(a.namespace).each(a.keys, writeKey)),
     kv_count: a => unsigned(53, request().bytes(a.namespace)),
     kv_clear_namespace: a => void call(54, request().bytes(a.namespace)),
-    savepoint: a => void call(55, request().str(a.name)),
+    // Returns whether the savepoint started its transaction.
+    savepoint: a => { const owned = !flag(69); call(55, request().str(a.name)); return owned; },
+    // Undoes the savepoint and everything after it. If the savepoint started
+    // its transaction, ends that too: a statement left running blocks every
+    // release, and a conflict waits for a rollback.
+    undo_savepoint: a => {
+      let failure;
+      try { call(57, request().str(a.name)); call(56, request().str(a.name)); } catch (error) { failure = error; }
+      if (a.owned && flag(69)) return check(module._zw_transaction(2));
+      if (failure) throw failure;
+    },
     release_savepoint: a => void call(56, request().str(a.name)),
     rollback_to_savepoint: a => void call(57, request().str(a.name)),
     changes: () => signed(58),

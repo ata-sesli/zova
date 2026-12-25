@@ -69,13 +69,16 @@ fn validateFreshIdentifier(name: []const u8, reject_private: bool) error{Invalid
 
 fn appendFreshQuotedIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
     try buffer.append(allocator, '"');
-    try buffer.appendSlice(allocator, name);
+    for (name) |byte| {
+        if (byte == '"') try buffer.append(allocator, '"');
+        try buffer.append(allocator, byte);
+    }
     try buffer.append(allocator, '"');
 }
 
 fn freshBuildPrepareTable(build: *FreshBuildHandle, table_name: []const u8) !void {
     try validateFreshIdentifier(table_name, true);
-    for (build.prepared_tables.items) |existing| if (std.mem.eql(u8, existing, table_name)) return;
+    for (build.prepared_tables.items) |existing| if (std.ascii.eqlIgnoreCase(existing, table_name)) return;
 
     var count_sql: std.ArrayList(u8) = .empty;
     defer count_sql.deinit(allocator);
@@ -88,34 +91,32 @@ fn freshBuildPrepareTable(build: *FreshBuildHandle, table_name: []const u8) !voi
         if ((try count.step()) != .row or count.columnInt64(0) != 0) return error.InvalidArgument;
     }
 
-    var captured: std.ArrayList(DeferredFreshIndex) = .empty;
-    defer captured.deinit(allocator);
-    errdefer for (captured.items) |item| {
-        allocator.free(item.name);
-        allocator.free(item.sql);
-    };
+    // The build owns each index as soon as it is read. When a step here fails,
+    // the caller rolls the whole build back, so none is created again.
+    const first = build.deferred_indexes.items.len;
     {
-        var indexes = try build.database.db.prepare("select name,sql from sqlite_schema where type='index' and tbl_name=?1 and sql is not null order by name");
+        var indexes = try build.database.db.prepare("select name,sql from main.sqlite_schema where type='index' and tbl_name=?1 collate nocase and sql is not null order by name");
         defer indexes.deinit();
         try indexes.bindText(1, table_name);
         while ((try indexes.step()) == .row) {
-            const name = try allocator.dupeSentinel(u8, indexes.columnText(0), 0);
-            errdefer allocator.free(name);
-            const sql = try allocator.dupeSentinel(u8, indexes.columnText(1), 0);
-            try captured.append(allocator, .{ .name = name, .sql = sql });
+            const name = try build.list_allocator.dupeSentinel(u8, indexes.columnText(0), 0);
+            errdefer build.list_allocator.free(name);
+            const sql = try build.list_allocator.dupeSentinel(u8, indexes.columnText(1), 0);
+            errdefer build.list_allocator.free(sql);
+            try build.deferred_indexes.append(build.list_allocator, .{ .name = name, .sql = sql });
         }
     }
-    for (captured.items) |item| {
+    for (build.deferred_indexes.items[first..]) |item| {
         var drop_sql: std.ArrayList(u8) = .empty;
         defer drop_sql.deinit(allocator);
-        try drop_sql.appendSlice(allocator, "drop index ");
+        try drop_sql.appendSlice(allocator, "drop index main.");
         try appendFreshQuotedIdentifier(&drop_sql, item.name);
         try drop_sql.append(allocator, 0);
         try build.database.db.exec(drop_sql.items[0 .. drop_sql.items.len - 1 :0]);
-        try build.deferred_indexes.append(allocator, item);
     }
-    captured.clearRetainingCapacity();
-    try build.prepared_tables.append(allocator, try allocator.dupe(u8, table_name));
+    const prepared = try build.list_allocator.dupe(u8, table_name);
+    errdefer build.list_allocator.free(prepared);
+    try build.prepared_tables.append(build.list_allocator, prepared);
 }
 
 fn freshBuildLoadRows(build: *FreshBuildHandle, request: *const zova_fresh_build_rows_request, fts: bool) !void {

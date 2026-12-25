@@ -1,0 +1,119 @@
+name: CWAL Windows qualification
+
+# Manual only (#305): the crash, power-loss and concurrency sections of the
+# CWAL harness (prototypes/cwal/torture.py) on native Windows and NTFS, with
+# the T1 and T6 runs and the mutations the sections must catch. The power
+# loss is the harness's model: hosted runners cannot cut the power. It never
+# runs on push or pull request; windows-cwal.yml runs the CWAL tests there.
+#
+# Each job runs one group of prototypes/cwal/win_run.py (or t1_native.py,
+# t6_run.py). It fails when a section reports no runs or a mutation is not
+# caught, prints the number of runs and uploads every log.
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Group to run (one job each)
+        type: choice
+        options:
+          - all
+          - t1
+          - t6
+          - core
+          - readers
+          - writers
+          - failures
+          - nfiles-small
+          - nfiles-31
+          - nsem-2
+          - nsem-3
+          - nsem-8
+          - allevents-3
+          - allevents-8
+          - allevents-31
+          - membership
+          - mutations
+        default: all
+
+permissions:
+  contents: read
+
+# One run at a time on any branch: the runners are shared with pull-request
+# CI, and at most 8 jobs run at once.
+concurrency:
+  group: cwal-windows
+  cancel-in-progress: false
+
+jobs:
+  torture:
+    name: CWAL Windows ${{ matrix.group }}
+    runs-on: windows-2025
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        group: ${{ fromJSON(inputs.group == 'all' && '["t1","t6","core","readers","writers","failures","nfiles-small","nfiles-31","nsem-2","nsem-3","nsem-8","allevents-3","allevents-8","allevents-31","membership","mutations"]' || format('["{0}"]', inputs.group)) }}
+    env:
+      GROUP: ${{ matrix.group }}
+      LOGS: ${{ github.workspace }}\cwal-windows-logs
+    defaults:
+      run:
+        # Explicit bash adds -o pipefail, so a failure piped into tee fails.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Record host and filesystem
+        run: |
+          mkdir -p "$LOGS"
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "image: $ImageOS $ImageVersion, cpus: $NUMBER_OF_PROCESSORS"
+            echo "zig: $(zig version), $(python --version)"
+            echo "work directory: $RUNNER_TEMP"
+            powershell -NoProfile -Command "Get-Volume | Format-Table DriveLetter, FileSystem, DriveType, SizeRemaining, Size"
+          } | tee "$LOGS/host.txt"
+      - name: Build the integrated harness with test hooks
+        working-directory: prototypes/cwal
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dimpl=integrated -Dtest-hooks=true --summary all 2>&1 | tee "$LOGS/build.log"
+          sha256sum zig-out/bin/cwal.exe | tee "$LOGS/binary.sha256"
+      - name: Build the membership driver and the CLI
+        if: matrix.group == 'membership'
+        run: |
+          zig build install cwal-membership-driver -Doptimize=ReleaseSafe --summary all 2>&1 | tee "$LOGS/driver-build.log"
+          test -f zig-out/bin/zova-cwal-membership.exe
+          test -f zig-out/bin/zova.exe
+      # Its limit is below the job's, so that a step that hits it still
+      # uploads its logs.
+      - name: Run the group
+        timeout-minutes: 160
+        env:
+          CWAL_BIN: ${{ github.workspace }}\prototypes\cwal\zig-out\bin\cwal.exe
+          SECTION_TIMEOUT: "9000"
+        run: |
+          cd prototypes/cwal
+          case "$GROUP" in
+            t1) set -- t1_native.py ;;
+            t6) set -- t6_run.py ;;
+            *) set -- win_run.py "$GROUP" ;;
+          esac
+          python -u "$@" "$LOGS" "$RUNNER_TEMP/cwal-windows" 2>&1 | tee "$LOGS/run.log"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### $GROUP"
+            echo '```'
+            grep -E '^==|   (rc=|caught: |FAILED|[a-z]+: [0-9]+ runs)|^RUNS|^RESULT' "$LOGS/run.log" || echo "no results"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cwal-windows-${{ matrix.group }}
+          path: cwal-windows-logs/
+          if-no-files-found: error

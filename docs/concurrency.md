@@ -215,6 +215,14 @@ means, depends on where it occurs:
 | Busy | Commit in rollback-journal mode while readers hold the file | Yes | Still open with its writes | Retry the commit when readers finish, or roll back |
 | BusySnapshot | WAL mode: a write inside a transaction that read, after another handle committed | No | Still open on its old view; it can read but not write | Roll back and run the transaction again |
 
+A prepared statement that is refused with one of these errors before its first
+row is already reset. Step it again to run it from its start with the same
+bindings. Resetting it first is allowed and returns ok; the step has already
+reported the error. The same holds for a prepared `COMMIT` that fails with a
+constraint error because of a deferred foreign key: only the step returns the
+error, not a later reset or finalize. The transaction stays open. Repair the
+rows and step the `COMMIT` again, or roll back.
+
 The errors are `error.Busy` and `error.BusySnapshot` in Zig, `ZOVA_BUSY` (10)
 and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
 (`Status::Busy` and `Status::BusySnapshot` in Rust, `StatusBusy` and
@@ -232,12 +240,17 @@ and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
 - **An immediate transaction avoids both no-wait cases.** It takes the write
   lock before reading, and Zova's own write calls already do so when no
   transaction is open.
+- **A backup or compaction can return `Busy` for a write on its own handle.**
+  It does, and writes no file, while a write outside a transaction still runs
+  there, such as an `insert` whose `returning` rows are not all read. Waiting
+  does not help: read the rows or reset the statement, then copy again. See
+  [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
 
 On a CWAL set (see below), four more errors can occur:
 
 | Error | What to do |
 | --- | --- |
-| `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. |
+| `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. If a query of an ended transaction is still open, finish or close it first ([overlapping statements](#statements-that-overlap-on-one-handle)). |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
 | `MemberOwned` | A member file belongs to another open set. Close that set first. |
@@ -310,6 +323,15 @@ when `finish` stores the object, even when that object already existed. The
 chunks it commits while it streams, and the chunks that `cancel` (or
 `deinit` of an unfinished writer) removes again, leave the epoch unchanged:
 they belong to an object that is not stored yet.
+
+An object writer saves into the store that held the set's objects when the
+writer was opened. When a bind, a split or an unbind moves the set's objects
+elsewhere before `finish` commits, on any handle of a CWAL set, `finish`
+fails with `BoundStoreNotFound` and saves nothing; `write` can fail the same
+way while it stores chunks. Cancel the writer and write the object again with
+a new one.
+`cancel` also removes the chunks that a split moved to the new store. Without
+CWAL a writer notices only a change made on its own handle.
 
 In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
 commit protocol) open does not compare the epochs, because a crash (limit 1)
@@ -385,9 +407,11 @@ with the calls below.
   writers. See [Several writers on a CWAL set](#several-writers-on-a-cwal-set).
 - **Queries outside a transaction.** A query stepped outside a transaction
   reads every member at one commit and keeps that read until it finishes,
-  fails, or is reset or finalized. On the same handle, a write call or a
-  savepoint made meanwhile fails with a misuse error; finish or reset the
-  query first. New in 2.0: plain WAL and Zova 1.x allow the write.
+  fails, or is reset or finalized. On the same handle, a Zova write call or a
+  savepoint call made meanwhile fails with a misuse error; finish or reset the
+  query first. New in 2.0: plain WAL and Zova 1.x allow the write. A SQL
+  statement may write meanwhile; see
+  [Statements that overlap on one handle](#statements-that-overlap-on-one-handle).
 - **Other connections at the first open.** The first handle to open a CWAL
   set, when no other handle has it open, recovers the set and resets each
   member's `-shm` file. While any other SQLite connection, in this process
@@ -548,6 +572,8 @@ begins and keeps it until the transaction ends:
   Zova call, savepoint and commit on that handle fails with `Conflict`
   meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
+  A savepoint helper with a callback (`withSavepoint` and its like in the
+  bindings) rolls back a transaction it started itself.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
@@ -582,6 +608,79 @@ begins and keeps it until the transaction ends:
 - **Pools.** A pool on a CWAL set may have up to 64 writers; see
   [Pool: writers and readers](#pool-writers-and-readers). Its writers follow
   these same rules.
+
+### Statements that overlap on one handle
+
+One handle can step a statement while another has rows left: a write inside a
+query's loop, a query between two rows of `INSERT … RETURNING`, or a statement
+that a SQL function runs. Inside a transaction, all of them belong to that
+transaction. Outside one, on any database:
+
+- **`RETURNING`.** The rows of `INSERT`, `UPDATE` or `DELETE … RETURNING`, on a
+  table of a member or a `TEMP` table, count only once the statement has ended
+  without an error: its last step reported that there are no more rows, or its
+  reset succeeded. Closing it early also saves it, or returns the error:
+  `zova_statement_finalize` in C, `Close` in Go, `close` in Python and
+  JavaScript, `finalize` in the browser package. The statement is freed either
+  way. Zig's `deinit`, dropping a statement in Rust, closing the database, and
+  leaving a browser `iterate()` loop early do not return that error, so step it
+  to its end or reset it first there.
+
+On a CWAL set, also:
+
+- **While a write has rows left,** it keeps its reservations, whatever else runs
+  on the handle, so another handle that writes the same member gets `Busy`.
+  Another SQL write on the handle becomes a part of it: SQLite saves both when
+  the last of them ends. The write fails with `Conflict` at its end if another
+  handle changed something it read.
+- **A query while a write has rows left** reads each member when it reaches it,
+  not all of them at one commit. It fails with `Conflict` if another handle has
+  changed a member that was read before.
+- **`BEGIN` while a write has rows left** makes the write a part of the new
+  transaction, as in SQLite. `BEGIN IMMEDIATE` waits up to the busy timeout for
+  the other members; if it fails, the write goes on. Zova write calls and
+  savepoints fail with `Busy` there.
+- **A rollback while a write has rows left** undoes that write, but the statement
+  stays open: also after a `Conflict` ended the transaction, and whether the
+  write started before or after `BEGIN`. The handle keeps its reservations, a
+  later write becomes a part of the open one, and it is saved when the last of
+  them ends. That end fails with `Conflict` if another handle has committed to a
+  member that the rolled-back transaction had read, and `begin` reads all of
+  them. End or close the statement before you roll back, or right after, to
+  avoid both.
+- **A SQL write while a query has rows left** is saved when the write ends, as
+  in plain WAL, with one commit for each write. The query goes on and still does
+  not see other handles' commits. The query reads every member at one commit, so
+  the write depends on all of them, also on those that the SQL does not name. It
+  fails with `Conflict` if another handle has committed to any member since the
+  query started. Reading on does not help then: end the query and start it again,
+  or run the loop inside a transaction. The handle keeps the reservation
+  of each member it wrote until its last open query ends, so a loop that has
+  written a member can write it again. Until then, other handles that write that
+  member get `Busy`, and so does `BEGIN IMMEDIATE`, each after the busy timeout.
+  A write beside a query on another handle also fails, with `Busy` or `Conflict`,
+  while this handle keeps any member. Do not leave a query open after a write.
+- **`COMMIT`, `ROLLBACK`, `BEGIN` and `SAVEPOINT` while a query has rows left.**
+  After a SQL write, `COMMIT` and `ROLLBACK` without a `BEGIN` fail, as in SQLite:
+  the write is already saved. `BEGIN` and `SAVEPOINT` start a transaction at the
+  query's view; rolling it back undoes only what came after it. `BEGIN IMMEDIATE`
+  fails there.
+- **A query left open after its transaction ended** keeps its older view of every
+  member, for the whole handle: SQLite gives no newer one before the query ends.
+  A later transaction would read that view too. So once another handle has
+  committed to any member since, `begin`, `BEGIN`, `beginImmediate`, a savepoint,
+  a write outside a transaction and `backupTo` fail with `Conflict`. Nothing has
+  started then, so there is nothing to roll back: `COMMIT` and `ROLLBACK` say
+  that no transaction is active. The handle's own commits do not count. Finish
+  or close the open query first, then begin again: trying again while it is open
+  fails the same way. A query outside a transaction still runs, on the older
+  view, and so does any other statement that writes nothing. A query fails with
+  `Conflict` if the open query has read only some of the members, as the others
+  would be newer.
+- **A SQL function that writes** inside a query's step, such as
+  `select zova_trgm_put(…)`, saves what it wrote before the step returns its row,
+  and an error of that commit is the step's. A query that calls it for each row
+  commits once for each row; use a transaction around it to commit once.
 
 ## Prepared transactions
 
@@ -852,7 +951,8 @@ Notifications are in memory and never leave the process.
   first call on a handle reports a change. Inside an open transaction,
   commits by others show up after it ends. Call it to decide whether to
   re-read, instead of re-reading on a timer. The state belongs to the handle,
-  so callers that share a pool reader also share its answer.
+  so callers that share a pool reader also share its answer. On a CWAL set it
+  follows the stores that other handles bind, split or unbind.
 
 | Surface | Subscribe on a pool | Detect a change |
 | --- | --- | --- |

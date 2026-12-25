@@ -455,6 +455,7 @@ pub const zova_database_changes_request = @import("c_api/types.zig").zova_databa
 
 pub const zova_database_total_changes_request = @import("c_api/types.zig").zova_database_total_changes_request;
 pub const zova_database_has_changed_request = @import("c_api/types.zig").zova_database_has_changed_request;
+pub const zova_database_in_transaction_request = @import("c_api/types.zig").zova_database_in_transaction_request;
 
 pub const zova_database_notify_request = @import("c_api/types.zig").zova_database_notify_request;
 
@@ -921,6 +922,7 @@ pub const zova_database_changes = @import("c_api/database.zig").zova_database_ch
 
 pub const zova_database_total_changes = @import("c_api/database.zig").zova_database_total_changes;
 pub const zova_database_has_changed = @import("c_api/database.zig").zova_database_has_changed;
+pub const zova_database_in_transaction = @import("c_api/database.zig").zova_database_in_transaction;
 
 pub const zova_database_notify = @import("c_api/notifications.zig").zova_database_notify;
 

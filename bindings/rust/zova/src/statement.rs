@@ -42,12 +42,22 @@ impl ColumnType {
     }
 }
 
+/// A prepared statement.
+///
+/// Dropping it while a write still has rows to return (`RETURNING`) commits
+/// that write, and an error of the commit is lost. Step it until
+/// [`Step::Done`], or call `reset`, to see the error.
 pub struct Statement<'db> {
     inner: RawStatement,
     _database: PhantomData<&'db mut crate::Database>,
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
+/// A prepared statement that keeps its database open.
+///
+/// Dropping it while a write still has rows to return (`RETURNING`) commits
+/// that write, and an error of the commit is lost. Step it until
+/// [`Step::Done`], or call `reset`, to see the error.
 pub struct OwnedStatement {
     inner: RawStatement,
     _database: Rc<DatabaseInner>,

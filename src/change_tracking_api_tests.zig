@@ -9,6 +9,7 @@ const test_support = @import("zova_test_support.zig");
 const tracking = @import("change_tracking.zig");
 const maintenance = @import("vector_maintenance.zig");
 const api = @import("extension_plugin_api.zig");
+const filesystem = @import("database/filesystem.zig");
 
 const testing = std.testing;
 const big: zova.Database.TrackingBudgets = .{ .keys = 1_000_000, .bytes = 1_000_000_000 };
@@ -360,6 +361,91 @@ const VectorRows = struct {
         return 0;
     }
 };
+
+fn rowNumbers(db: *zova.Database, table: []const u8, expected: []const i64) !void {
+    var buffer: [128]u8 = undefined;
+    var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select rowid from {s} order by rowid", .{table}, 0));
+    defer stmt.deinit();
+    for (expected) |number| {
+        try testing.expectEqual(.row, try stmt.step());
+        try testing.expectEqual(number, stmt.columnInt64(0));
+    }
+    try testing.expectEqual(.done, try stmt.step());
+}
+
+fn expectVacuumRefused(result: anyerror!void, table: []const u8) !void {
+    try testing.expectError(error.Misuse, result);
+    const detail = filesystem.takeDetail(error.Misuse) orelse return error.TestExpectedDetail;
+    try testing.expect(std.mem.indexOf(u8, detail, table) != null);
+}
+
+test "vacuum refuses while a tracked table has neither a primary key nor an index (#667)" {
+    var db = try zova.Database.createMemory();
+    defer db.deinit();
+    try db.exec("create table \"my rows\"(v)");
+    try db.exec("insert into \"my rows\" values ('a'), ('b'), ('c')");
+    try db.exec("delete from \"my rows\" where v = 'a'");
+    try db.trackTable("my rows", big);
+
+    try expectVacuumRefused(db.vacuum(), "\"my rows\"");
+    // Every way to write it: nothing SQLite accepts before the keyword or
+    // as the schema's name hides it.
+    for ([_][:0]const u8{
+        "vacuum",
+        "VACUUM main",
+        "/* why */ Vacuum \"main\";",
+        "\xef\xbb\xbf; ; -- x\nvacuum",
+        "select 1; vacuum [main]",
+    }) |sql| {
+        try expectVacuumRefused(db.exec(sql), "\"my rows\"");
+        try rowNumbers(&db, "\"my rows\"", &.{ 2, 3 });
+    }
+    {
+        var stmt = try db.prepare("vacuum");
+        defer stmt.deinit();
+        try expectVacuumRefused(stmt.expectDone(), "\"my rows\"");
+        // The same statement runs once the table has an index, and the rows
+        // keep their numbers.
+        try db.exec("create index by_v on \"my rows\"(v)");
+        try stmt.reset();
+        try stmt.expectDone();
+    }
+    try rowNumbers(&db, "\"my rows\"", &.{ 2, 3 });
+    try db.exec("drop index by_v");
+    try expectVacuumRefused(db.vacuum(), "\"my rows\"");
+    // Neither statement rebuilds main in place.
+    try db.exec("explain vacuum");
+    try db.exec("vacuum temp");
+
+    // An untracked table is the application's own concern.
+    try db.untrackTable("my rows");
+    try db.vacuum();
+}
+
+test "vacuum keeps the logged keys of tracked tables with a key or an index (#667)" {
+    for ([_][:0]const u8{
+        "create table t(id integer primary key, v)",
+        "create table t(id text not null primary key, v)",
+        "create table t(id text not null primary key, v) without rowid",
+        "create table t(id, v unique)",
+    }) |schema| {
+        var db = try tracked(schema);
+        defer db.deinit();
+        _ = try db.registerTrackingConsumer("t", "c", .{});
+        try db.exec("insert into t(id, v) values (1, 'a'), (2, 'b'), (3, 'c')");
+        try db.exec("delete from t where v = 'a'");
+        try db.vacuum();
+        try db.exec("vacuum");
+        var page = try read(&db, "c", null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 3), page.entries.len);
+        var deleted: usize = 0;
+        for (page.entries) |entry| if (entry.row == .deleted) {
+            deleted += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), deleted);
+    }
+}
 
 test "vector history keeps its contract beside a tracked table" {
     var db = try tracked("create table t(id integer primary key, v)");

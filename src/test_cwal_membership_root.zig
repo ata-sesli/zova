@@ -11,3 +11,11 @@ test "database_relocate_crash_tests suite" {
 test "database_cwal_dead_commit_tests suite" {
     _ = @import("database_cwal_dead_commit_tests.zig");
 }
+
+test "database_cwal_open_statement_tests suite" {
+    _ = @import("database_cwal_open_statement_tests.zig");
+}
+
+test "database_copy_crash_tests suite" {
+    _ = @import("database_copy_crash_tests.zig");
+}
