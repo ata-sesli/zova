@@ -598,7 +598,7 @@ files may already exist. A copy also fails, before it writes anything, when a
 deleted database left a non-empty `-wal` or `-journal` file at one of those
 names. The message names the file; Zova never deletes it. A copy, and
 `convert`, fail the same way when a deleted database left prepared transactions
-or commits of a replicating database there
+there, or commits or files of its replication
 ([details](docs/storage-compatibility.md#names-a-deleted-database-used)).
 
 A copy gets its name when it is complete: until then each file is called

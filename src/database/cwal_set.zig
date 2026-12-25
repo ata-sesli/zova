@@ -2691,6 +2691,17 @@ pub fn leftReplicationWal(path: []const u8) Error!bool {
     return protect.leftFrames(path) catch |err| mapProtectError(err);
 }
 
+pub const owner_record_len = 1300;
+
+/// The database that a deleted store at `path` belonged to by its
+/// `-cwal-own`, null if there is none or it is the one at `main_path`.
+/// `buffer` holds the result.
+pub fn leftOwner(path: []const u8, main_path: []const u8, buffer: *[owner_record_len]u8) Error!?[]const u8 {
+    if (!available) return null;
+    const owner = (cwal.Conn.recordedOwner(path, buffer) catch |err| return mapError(err)) orelse return null;
+    return if (cwal.sameName(owner, main_path) catch |err| return mapError(err)) null else owner;
+}
+
 /// Retired prepared resources (#410, #411): ids with a `.zprep.tmp`
 /// leftover or a `.zprep-retired` file, each once; never a live sidecar.
 /// Diagnostic only (`cwal.Conn.retiredSidecars`).

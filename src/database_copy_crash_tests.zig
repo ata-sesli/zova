@@ -81,6 +81,12 @@ const Fixture = struct {
         if (finished) {
             // A copy at its final name is a CWAL set of its own (#687).
             try testing.expect(try zova.probeCommitProtocol(try self.out()) == .cwal);
+            // Its first open can be read-only.
+            {
+                var reader = try Database.openWithOptions(try self.out(), .{ .read_only = true });
+                defer reader.deinit();
+                try testing.expect(try reader.hasObject(zova.objectId(saved)));
+            }
             var copy = try Database.open(try self.out());
             defer copy.deinit();
             try testing.expect(try copy.hasObject(zova.objectId(saved)));
