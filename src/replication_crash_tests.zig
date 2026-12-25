@@ -1546,13 +1546,20 @@ test "a dead applier's published commit is not finished: readers see the applied
 
 /// A dead applier's commit is rolled back by the next applier, which dies at
 /// `point`. Readers that open then must see a cut, also if every handle was
-/// closed first (`closed`).
+/// closed first (`closed`). The commit also changes main's schema, which an
+/// open reads outside any cut: it fails if main's header counts frames that
+/// its WAL does not have.
 fn dieInStandbyRollback(point: []const u8, closed: bool, mutation: []const u8) !void {
     const a = testing.allocator;
     var fixture: fixtures.ZovaStandby = undefined;
     try fixture.init(false);
     defer fixture.deinit();
     try fixture.source.bind("two");
+    {
+        var db = try Database.open(fixture.source.main);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+    }
     const bytes = try fixture.source.cut();
     defer a.free(bytes);
     // As in the test before: the holder keeps every child from being alone.
@@ -1568,7 +1575,11 @@ fn dieInStandbyRollback(point: []const u8, closed: bool, mutation: []const u8) !
     var child = try spawnStandby(fixture.main, &.{ .{ "CWAL_KILL", point }, .{ "CWAL_MUTATE", mutation } });
     try testing.expectEqual(Outcome.killed, try cwal_child.outcome(&child));
 
-    try testing.expectEqual(@as(i64, 1), try boundStores(&holder));
+    const held = boundStores(&holder) catch |err| {
+        std.debug.print("{s}: a handle open since before the commit cannot read: {s}\n", .{ point, @errorName(err) });
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(@as(i64, 1), held);
     if (closed) {
         holder.deinit();
         holding = false;
@@ -1592,9 +1603,7 @@ test "#305: an applier that dies at any step of a dead commit's rollback leaves 
 
 test "#305 mutation rollback-cut-first: a standby does not open after its applier died" {
     if (!cwal_set.available) return error.SkipZigTest;
-    if (dieInStandbyRollback("fence-truncated-m0", false, "rollback-cut-first")) |_| return error.TestUnexpectedResult else |err| {
-        std.debug.print("rollback-cut-first, standby: {s}\n", .{@errorName(err)});
-    }
+    try testing.expectError(error.SqliteError, dieInStandbyRollback("fence-truncated-m0", false, "rollback-cut-first"));
 }
 
 /// `boundStores` on a new read-only handle of `main`, from a thread.
