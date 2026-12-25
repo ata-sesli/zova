@@ -1102,7 +1102,10 @@ store in its report (`store_user_sql`), with rows it could not copy as
 skipped. Earlier releases' salvage dropped them. They also dropped every
 key-value entry, the payloads of graph edges, `PRAGMA user_version` and the
 `AUTOINCREMENT` counters without a word in the report; those are now copied, in
-main and in each store file.
+main and in each store file. They skipped every row of a table with a generated
+column and rows that refer to a later one, gave new rowids to tables without an
+`INTEGER PRIMARY KEY` and new keys to graph nodes and edges, and could leave an
+FTS5 table without its index.
 
 ### Names a deleted database used
 
