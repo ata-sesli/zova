@@ -2728,11 +2728,13 @@ pub fn listPrepared(path: []const u8, out: []PreparedTransaction) Error!usize {
 /// no database is (`copy_files.refuseLeftCommits`). Unlike `listPrepared`,
 /// also those of a standby: any of them stops an open.
 pub fn leftPrepares(path: []const u8) Error!usize {
+    if (!available) return 0;
     return cwal.Conn.liveSidecars(path, &.{}, false) catch |err| mapError(err);
 }
 
 /// Whether a deleted replicating database left a WAL with frames at `path`.
 pub fn leftReplicationWal(path: []const u8) Error!bool {
+    if (!available) return false;
     return protect.leftFrames(path) catch |err| mapProtectError(err);
 }
 
@@ -4205,6 +4207,7 @@ fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
 /// a dead bind left protected passes: `prepareStore` decides, with the store
 /// claimed (`repairOrphan`).
 pub fn refuseProtectedBind(conn: ?*Conn, path: []const u8) Error!void {
+    if (!available) return;
     if (try isProtected(path)) {
         if (conn) |own| if (own.maybeOrphan(path) catch |err| return mapError(err)) return;
         filesystem.setDetail(error.BoundStoreInvalid, "{s} belongs to a replication-enabled set and cannot be bound into another set", .{path});
