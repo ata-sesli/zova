@@ -6155,6 +6155,8 @@ test "#716 a closed database that another program wrote, its store's marker rese
         const j = s.job(s.b);
         const env = [_][2][:0]const u8{ .{ "CWAL_MUTATE", "bind-over-listed" }, .{ "CWAL_KILL", "bind-prepared" } };
         if (!before_bind) try testing.expectEqual(Outcome.killed, runChild(&env, &j));
+        // Not in the same tick of the file system clock as the close (`FileStamp`).
+        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
         {
             // One commit over both files, of which only this one's part is
             // there, as a program that died in it leaves them.
