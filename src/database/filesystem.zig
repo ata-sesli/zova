@@ -146,6 +146,15 @@ pub fn networkError(dir: []const u8, name: []const u8) Error {
     return error.UnsupportedFilesystem;
 }
 
+/// `Busy`: the call can't begin beside a write that runs outside a
+/// transaction on the same handle. SQLite would let it begin but not commit,
+/// and its rollback would undo the running write, whose remaining steps still
+/// return rows as if they were saved (#662, #685, #772).
+pub fn writeRunning() error{Busy} {
+    setDetail(error.Busy, "a write is still running on this handle; read all its rows, or reset it, then try again", .{});
+    return error.Busy;
+}
+
 /// Detail for this thread's last refusal here, and the error it goes with.
 threadlocal var detail: ?anyerror = null;
 threadlocal var detail_buffer: [1200]u8 = undefined;

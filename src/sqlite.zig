@@ -809,9 +809,13 @@ pub const Database = struct {
     /// Start a Zova-owned transaction declared with its complete footprint
     /// (database/footprint.zig). It is immediate when the footprint writes
     /// a member and deferred otherwise; without a commit protocol it is a
-    /// plain `begin immediate` or `begin`.
+    /// plain `begin immediate` or `begin`. Fails with `Busy` while a
+    /// statement that writes outside a transaction still runs.
+    // badbox-ignore zig/autocommit-is-not-idle: the check finds the write that still runs
     pub fn beginDeclared(self: *Database, footprint: Footprint) Error!void {
         if (self.coordinator()) |co| return co.begin(co.context, footprint.write != 0, footprint);
+        if (c.sqlite3_get_autocommit(self.handle) != 0 and c.sqlite3_txn_state(self.handle, null) == c.SQLITE_TXN_WRITE)
+            return @import("database/filesystem.zig").writeRunning();
         try self.exec(if (footprint.write != 0) "begin immediate" else "begin");
     }
 
