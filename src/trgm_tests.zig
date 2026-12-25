@@ -240,6 +240,52 @@ test "trgm validates object and vector targets routed through bound stores" {
     }
 }
 
+test "#709: a database opens after a store with trigram targets is unbound, and after a split into a named store" {
+    for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| for ([_]bool{ false, true }) |unbind| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("#709: {t}, unbind {}, replicated {}\n", .{ kind, unbind, replicated });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "store.zova");
+        const backup_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "backup.zova");
+        {
+            var db = try zova.Database.create(path);
+            defer db.deinit();
+            try db.installExtension("trgm");
+            try execSql(&db, "select zova_trgm_create_index('i')");
+            if (replicated) try db.enableReplication(.{});
+            var hex_buffer: [64]u8 = undefined;
+            switch (kind) {
+                .object => try putWithBoundArgs(&db, "i", "doc", "object", null, try hexObjectId(&hex_buffer, try db.putObject("attachment bytes")), "attachment upload failed"),
+                .vector => {
+                    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .cosine });
+                    try db.putVector("c", "v", .{ .f32 = &.{ 1.0, 0.0 } });
+                    try putWithBoundArgs(&db, "i", "doc", "vector", "c", "v", "attachment upload failed");
+                },
+                .graph => {
+                    try db.createGraph("g");
+                    try db.putGraphNode(.{ .graph_name = "g", .node_id = "n", .kind = "message" });
+                    try putWithBoundArgs(&db, "i", "doc", "graph", "g", "n", "attachment upload failed");
+                },
+            }
+            const name = if (unbind) "default" else "archive";
+            _ = try db.splitNamedStore(kind, name, store_path);
+            if (unbind) try db.unbindNamedStore(kind, name);
+            try db.checkExtension("trgm");
+        }
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try zova.Database.openWithOptions(path, .{ .read_only = read_only });
+            defer db.deinit();
+            try expectSearchIds(&db, "i", "attachment", 5, 0.2, &.{"doc"});
+            if (!read_only) try db.backupTo(backup_path, .{});
+        }
+        var backup = try zova.Database.open(backup_path);
+        defer backup.deinit();
+        try expectSearchIds(&backup, "i", "attachment", 5, 0.2, &.{"doc"});
+    };
+}
+
 const DeletedTarget = enum { object, object_chunk, vector, vector_collection, graph_node, whole_graph };
 
 test "#709: a database opens after the target of a trigram document is deleted" {

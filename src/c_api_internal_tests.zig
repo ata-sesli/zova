@@ -4247,6 +4247,30 @@ test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its m
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "30 stores") != null);
 }
 
+test "c api says why a CWAL database refuses to change application_id (#713)" {
+    if (!@import("database/cwal_set.zig").available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/marked.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        var setup = try zova.Database.create(db_path);
+        setup.deinit();
+    }
+    var db: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &db, .out_error_message = null }));
+    defer _ = zova_database_close(db);
+    const reason = "application_id cannot be changed: Zova marks a CWAL database with it";
+    const refused = zova_database_exec(&.{ .db = db, .sql = "pragma journal_mode = delete" });
+    try std.testing.expectEqualStrings("not authorized", std.mem.span(zova_database_last_error_message(db)));
+    try std.testing.expectEqual(refused, zova_database_exec(&.{ .db = db, .sql = "pragma application_id = 1234" }));
+    try std.testing.expectEqualStrings(reason, std.mem.span(zova_database_last_error_message(db)));
+    try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "pragma application_id" }));
+    var stmt: ?*zova_statement = null;
+    try std.testing.expectEqual(refused, zova_database_prepare(&.{ .db = db, .sql = "pragma application_id = 1234", .out_statement = &stmt }));
+    try std.testing.expectEqualStrings(reason, std.mem.span(zova_database_last_error_message(db)));
+}
+
 test "c api reports a write from a stale WAL view as BUSY_SNAPSHOT" {
     try std.testing.expectEqual(@as(c_int, 19), @backingInt(zova_status.BUSY_SNAPSHOT));
     try std.testing.expectEqualStrings("ZOVA_BUSY_SNAPSHOT", std.mem.span(zova_status_name(19)));
