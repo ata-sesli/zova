@@ -2231,7 +2231,7 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     // still has that binding's id, so only the record can tell.
     const unbound = !found.frames and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
     if (!unbound) {
-        filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
+        if (found.ours and found.frames) filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) }) else filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
         return error.BoundStoreInvalid;
     }
     {
@@ -2390,23 +2390,36 @@ pub fn refuseUnfinishedUnbind(conn: *Conn, path: [:0]const u8) Error!void {
     const pending = PendingUnbind.parse(value) orelse return error.BoundStoreInvalid;
     const node = try store_routing.nodeOf(conn.db.?);
     if (!pending.ownedBy(if (node) |*n| n else null)) return;
-    if (!(cwal.sameName(pending.path, path) catch |err| return mapError(err))) return;
+    // A folder that cannot be searched resolves no name: the names as given
+    // then, so that a bind of another store goes on.
+    if (!(cwal.sameName(pending.path, path) catch std.mem.eql(u8, pending.path, path))) return;
     if (!departedDeleted(pending.path)) return unfinishedUnbind(pending.path);
     try deletePendingUnbind(&db);
 }
 
-/// Whether the store a pending unbind lists was deleted: its folder is
-/// there, and neither the store nor its hidden WAL is in it. A drive that
-/// is not mounted has no folder.
+/// Whether the store a pending unbind lists was deleted: its folder can be
+/// read, and has neither the store nor a WAL of either layout. Anything else
+/// counts as a store that is still there. A store at the top of a drive that
+/// is not mounted looks deleted, though: its folder is the mount point.
 fn departedDeleted(path: []const u8) bool {
+    const io = paths.defaultIo();
+    const suffixes = [_][]const u8{ "", hidden_wal_suffix, "-wal" };
+    var dir = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    const name = std.fs.path.basename(path);
+    var it = dir.iterate();
+    // The names, so that a link to a file that is not there counts.
+    while (it.next(io) catch return false) |entry| {
+        if (!std.ascii.startsWithIgnoreCase(entry.name, name)) continue;
+        for (suffixes) |suffix| if (std.ascii.eqlIgnoreCase(entry.name[name.len..], suffix)) return false;
+    }
+    // The file system decides which names are one file's.
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "", hidden_wal_suffix }) |suffix| {
+    for (suffixes) |suffix| {
         const file = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return false;
-        // A file this process may not look for can still be there.
         if (cwal.os.access(file)) |_| return false else |err| if (err != error.NotFound) return false;
     }
-    const folder = std.fmt.bufPrintSentinel(&buffer, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return false;
-    return protect.exists(folder.ptr);
+    return true;
 }
 
 fn unfinishedUnbind(path: []const u8) Error {

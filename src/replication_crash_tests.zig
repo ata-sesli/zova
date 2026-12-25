@@ -52,6 +52,7 @@ const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig"
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
+const testingChmod = @import("zova_test_support.zig").testingChmod;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
@@ -6824,6 +6825,140 @@ test "#730 a deleted unbound store does not stand in the way of the next unbind 
         try testing.expect(!try unbind_fx.pendingUnbind(&db));
         try testing.expectEqual(op == .split, try cwal_set.isProtected(s.store));
         if (op == .unbind) try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "t"));
+    }
+}
+
+/// `s.store` in a folder of its own, `drive`, bound to `a`, whose unbind of
+/// it dies at `point`.
+fn unbindOnDrive(s: *OwnerScenario, buffers: *[2][std.Io.Dir.max_path_bytes]u8, point: [:0]const u8) ![]const u8 {
+    const drive = try std.fmt.bufPrint(&buffers[0], "{s}/drive", .{s.cell.dir});
+    try std.Io.Dir.cwd().createDirPath(testing.io, drive);
+    s.store = try testingDbPath(&buffers[1], s.cell.tmp.sub_path[0..], "drive/img.zova");
+    try zova.createVectorStore(s.store);
+    try s.addPair(true);
+    const j: Job = .{ .kind = .write_unbind, .main = s.a, .progress = s.cell.progress };
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &j));
+    return drive;
+}
+
+/// What makes it uncertain that the store was deleted.
+const Uncertain = enum { hidden_wal, plain_wal, link, no_listing, no_search, no_access };
+
+test "#730 an unbound store counts as deleted only if its folder can be read and has none of its files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cwd = std.Io.Dir.cwd();
+    var s: OwnerScenario = undefined;
+    try s.init(true, false);
+    defer s.deinit();
+    var buffers: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const drive = try unbindOnDrive(&s, &buffers, "unbind-committed");
+    try deleteDatabase(s.store);
+    const windows = @import("builtin").os.tag == .windows;
+    for (std.enums.values(Uncertain)) |uncertain| {
+        errdefer std.debug.print("#730 uncertain, {t}\n", .{uncertain});
+        // Links need a privilege on Windows, and folders have no mode there.
+        // An administrator reads every folder.
+        const mode = uncertain == .no_listing or uncertain == .no_search or uncertain == .no_access;
+        if (windows and (mode or uncertain == .link)) continue;
+        if (!windows and mode and std.c.geteuid() == 0) continue;
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const file = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ s.store, switch (uncertain) {
+            .hidden_wal => cwal_set.hidden_wal_suffix,
+            .plain_wal => "-wal",
+            else => "",
+        } });
+        switch (uncertain) {
+            .hidden_wal, .plain_wal => try cwd.writeFile(testing.io, .{ .sub_path = file, .data = "" }),
+            .link => try cwd.symLink(testing.io, "not-mounted/img.zova", file, .{}),
+            .no_listing => try testingChmod(drive, 0o300),
+            .no_search => try testingChmod(drive, 0o600),
+            .no_access => try testingChmod(drive, 0),
+        }
+        defer if (mode) testingChmod(drive, 0o755) catch {};
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            _ = try export_tests.cut(&db);
+            for ([_]bool{ true, false }) |unbind| {
+                _ = zova.takeErrorDetail(error.Busy);
+                if (!unbind and (uncertain == .no_search or uncertain == .no_access)) {
+                    // The split itself cannot reach the folder.
+                    try testing.expectError(error.CantOpen, db.splitObjectStore(s.store));
+                    continue;
+                }
+                try testing.expectError(error.Busy, if (unbind) db.unbindNamedStore(.vector, "t") else if (db.splitObjectStore(s.store)) |_| {} else |err| err);
+                try expectDetail(error.Busy, &.{s.store});
+            }
+            // A bind of another store does not need it.
+            if (uncertain == .no_access) try db.bindNamedStore(.object, "spare", s.spare);
+            try testing.expect(try unbind_fx.pendingUnbind(&db));
+        }
+        if (!mode) try cwd.deleteFile(testing.io, file);
+    }
+    var db = try export_tests.open(s.a);
+    defer db.deinit();
+    _ = try export_tests.cut(&db);
+    try db.unbindNamedStore(.vector, "t");
+    try testing.expect(!try unbind_fx.pendingUnbind(&db));
+}
+
+test "#730 an unbound store at a mount point comes back after another unbind took its place" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cwd = std.Io.Dir.cwd();
+    // With commits in its WAL, and without.
+    for ([_][:0]const u8{ "unbind-committed", "unbind-departed-checkpointed" }) |point| {
+        errdefer std.debug.print("#730 back, killed at {s}\n", .{point});
+        var s: OwnerScenario = undefined;
+        try s.init(true, false);
+        defer s.deinit();
+        var buffers: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+        const drive = try unbindOnDrive(&s, &buffers, point);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const away = try std.fmt.bufPrint(&buffer, "{s}/away", .{s.cell.dir});
+        try cwd.rename(drive, cwd, away, testing.io);
+        try cwd.createDirPath(testing.io, drive);
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            _ = try export_tests.cut(&db);
+            try db.unbindNamedStore(.vector, "t");
+            _ = try export_tests.cut(&db);
+        }
+        try cwd.deleteDir(testing.io, drive);
+        try cwd.rename(away, cwd, drive, testing.io);
+        const before = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(before);
+        const commits = std.mem.eql(u8, point, "unbind-committed");
+        {
+            // Another database refuses it either way.
+            var b = try export_tests.open(s.b);
+            defer b.deinit();
+            _ = zova.takeErrorDetail(error.BoundStoreInvalid);
+            try testing.expectError(error.BoundStoreInvalid, b.bindNamedStore(.vector, "img", s.store));
+            try expectDetail(error.BoundStoreInvalid, &.{s.store});
+        }
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            _ = zova.takeErrorDetail(error.BoundStoreInvalid);
+            const bound = db.bindNamedStore(.vector, "img", s.store);
+            if (commits) {
+                try testing.expectError(error.BoundStoreInvalid, bound);
+                try expectDetail(error.BoundStoreInvalid, &.{ s.store, cwal_set.hidden_wal_suffix, "was a store of this database", "nothing was changed" });
+                const after = try storeFiles(testing.allocator, s.store);
+                defer testing.allocator.free(after);
+                try testing.expectEqualStrings(before, after);
+                continue;
+            }
+            // The way back: bind it here, and unbind it again.
+            try bound;
+            try testing.expect(try (try (try db.storeView(.vector, "img")).vectors()).hasVector("mine", "last"));
+            _ = try export_tests.cut(&db);
+            try db.unbindNamedStore(.vector, "img");
+        }
+        var b = (try s.bindB(.open)).?;
+        defer b.deinit();
+        try testing.expect(try (try (try b.storeView(.vector, "img")).vectors()).hasVector("mine", "last"));
     }
 }
 

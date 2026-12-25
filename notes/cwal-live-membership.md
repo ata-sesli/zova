@@ -173,6 +173,17 @@ With A, step 3 is a main-only commit that deletes the row. `R[S]` is still exclu
 
 After step 3, a handle that still has S attached sees `generation` change at its next begin. It refreshes and detaches S, and its Zova routing returns `BoundStoreNotFound` for S's views. An OCC transaction that started before the removal and writes S fails at commit (#315, section 6.5).
 
+**The store file is not there when the unbind has to be finished (#730).** On a replicating set, `cwal_pending_unbind` lists the store until its file has the plain layout again. The key holds one store. A store that is missing, damaged or read-only keeps the key, the open goes on without it, and an unbind, or a bind or split at that path, is refused with the store's name. The key is given up only for a deleted store: its folder can be read, and has neither the file nor a WAL of either layout (`-zwal`, `-wal`). Every other result, such as no permission or an I/O error, counts as "still there". `-prep/` and `-repl/` belong to main and say nothing about a store.
+
+**Limit: a store at the root of a mount that is away.** The mount point is then an empty folder, so the store counts as deleted, and the next unbind replaces its key. The path is all that the key has, so telling the two apart would need a format change. When the store comes back, its header is still protected:
+
+| Its `-zwal` | Bind to the same database | Bind to another database | Open by itself, `zova salvage` |
+|---|---|---|---|
+| no frames | works, and an unbind then finishes it with every commit | `BoundStoreInvalid`, names the store | `NotZovaDatabase` |
+| commits | `BoundStoreInvalid`, says that it was this database's store and names the `-zwal`; nothing is changed | `BoundStoreInvalid`, names the store | `NotZovaDatabase` |
+
+The commits are all in the two files, but no command reads them today.
+
 The store file keeps its marker table. `validateStandaloneStore` already accepts it. A later bind resets row 0 (section 3.2).
 
 ### 4.6 Undo of a failed bind
