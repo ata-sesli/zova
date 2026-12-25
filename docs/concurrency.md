@@ -646,6 +646,15 @@ On a CWAL set, also:
   transaction, as in SQLite. `BEGIN IMMEDIATE` waits up to the busy timeout for
   the other members; if it fails, the write goes on. Zova write calls and
   savepoints fail with `Busy` there.
+- **A write to `TEMP` tables only** that reads the set, such as
+  `create temp table … as select …`, reads every member at one commit, as a query
+  does, and other handles can go on writing. With `RETURNING`, it keeps that view
+  until it ends: a SQL write on the handle, or `BEGIN IMMEDIATE`, fails with
+  `Conflict` if another handle has committed to a member it needs since the
+  statement started. A SQL write that succeeds becomes a part of the statement,
+  which then fails with `Conflict` at its end if another handle changed any
+  member. Zova calls that write, and savepoints, fail with `Busy` there. To
+  avoid all of this, read the rows to the end before you write.
 - **A rollback while a write has rows left** undoes that write, but the statement
   stays open: also after a `Conflict` ended the transaction, and whether the
   write started before or after `BEGIN`. The handle keeps its reservations, a

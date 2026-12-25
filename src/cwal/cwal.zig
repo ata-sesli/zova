@@ -2745,6 +2745,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             }
             cn.read_touched |= slotBit(f.member);
             cn.noteView(f.member);
+            if (hooks) test_delay.hitm("read-m", f.member);
             if ((cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) and !cn.readsFinal(f)) cn.rawRead();
         }
     }
@@ -9363,9 +9364,25 @@ pub const Conn = struct {
     /// released, and the statement goes on as before.
     pub fn joinImmediate(conn: *Conn) Error!void {
         const had = conn.r_ex;
-        errdefer for (0..max_members) |m| {
+        try conn.reserveAll(false);
+        errdefer conn.dropTaken(had);
+        conn.joined = true;
+        try conn.exec("begin");
+    }
+
+    fn dropTaken(conn: *Conn, had: u32) void {
+        for (0..max_members) |m| {
             if ((conn.r_ex & ~had) & slotBit(m) != 0) conn.dropR(m);
-        };
+        }
+    }
+
+    /// Reserve every member for the transaction a write is running in, and
+    /// check that what it read is unchanged: in a query's own read
+    /// (`in_read`), that is every member. A failure leaves the reservations
+    /// as they were.
+    pub fn reserveAll(conn: *Conn, in_read: bool) Error!void {
+        const had = conn.r_ex;
+        errdefer conn.dropTaken(had);
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         for (0..max_members) |m| {
             const b = slotBit(m);
@@ -9378,17 +9395,15 @@ pub const Conn = struct {
                 sleep_us = @min(sleep_us * 2, 10_000);
             }
         }
-        conn.joined = true;
         const masks = conn.pageMasks();
         // A member reserved before counts too: the write that asked for it
         // may have been refused because it had changed.
-        const read = conn.read_touched & conn.present & ~(if (fault.mutated("join-skips-reserved")) had else 0);
+        const read = conn.present & (if (in_read) conn.present else conn.read_touched) & ~(if (fault.mutated("join-skips-reserved")) had else 0);
         if (masks.fence & conn.present != 0) return error.Fenced;
         for (0..max_members) |m| {
             if (read & slotBit(m) != 0 and (conn.cut_win & slotBit(m) != 0 or conn.pageVer(m) != conn.cut_ver[m])) return error.Conflict;
         }
         if (conn.membershipStale(conn.pageMembers().generation)) return error.Conflict;
-        try conn.exec("begin");
     }
 
     /// Commit what statements of a caller in autocommit mode wrote inside a

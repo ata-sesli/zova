@@ -10,8 +10,9 @@ bootstrap export uses (#357, #363; design F3 approach (b), F13 and
 feasibility B4.1-B4.3 in `notes/zova-2.0-replication-design.md`), and
 read-only views of the parsed schema for change capture (#408:
 `zova_schema_cookies`, `zova_trigger_table`, `zova_triggers_first`,
-`zova_table_key`). The browser
-package keeps compiling stock `sqlite3.c` (decision O2).
+`zova_table_key`), and what a compiled statement does with TEMP and with the
+other databases (#654: `zova_temp_write_reads`, `zova_prepare_again`). The
+browser package keeps compiling stock `sqlite3.c` (decision O2).
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
 qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
@@ -38,6 +39,7 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3StrICmp` | 36804 | change capture: table names, as `sqlite3TriggerList` compares them |
 | `sqlite3GetToken` | 186355 | online index builds (#412): `zova_sql_token`, SQLite's own tokens of a CREATE INDEX statement |
 | `sqlite3IsIdChar` | 186272 | online index builds: tells a keyword token from an operator |
+| `sqlite3Reprepare` | 148792 | `zova_prepare_again` (#654): prepare a statement again, bindings kept |
 
 `pageReinit` (75707), which `sqlite_dbpage` uses through the pager's reinit
 callback, is not called: the module never refreshes decoded b-tree pages (see
@@ -62,6 +64,10 @@ authoritative after writes past the end.
 | `IsOrdinaryTable`, `HasRowid` | 19525 | change capture: table kind |
 | `struct Trigger` fields `zName`, `table`, `pTabSchema`, `bReturning`, `pNext` | 21110 | change capture: trigger order |
 | `struct Index` fields `aiColumn`, `nKeyCol`, `idxType`, `pNext`; `IsPrimaryKeyIndex` | 19806 | change capture: key columns |
+| `struct Vdbe` fields `db`, `aOp`, `nOp`, `expired`, `eVdbeState`, `pProgram`; `VDBE_READY_STATE` | 24730 | TEMP writes (#654): a statement's program |
+| `struct VdbeOp` fields `opcode`, `p4type`, `p1`, `p2`, `p4`; `P4_FUNCDEF`, `P4_FUNCCTX` | 17550 | TEMP writes: what the program does |
+| `struct SubProgram` fields `aOp`, `nOp`, `pNext` | 17596 | TEMP writes: the triggers' programs |
+| `struct sqlite3_context` field `pFunc`; `struct FuncDef` field `funcFlags`; `SQLITE_FUNC_BUILTIN` | 24667, 18984 | TEMP writes: functions that are not SQLite's own |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -148,6 +154,21 @@ S1 functions.
     `TK_VARIABLE` for parameters; and `TK_ILLEGAL` for an unterminated
     quote. The tokens are the ones `sqlite3RunParser` (186687) parses, so
     `zova_sql_token` splits a statement exactly where SQLite does.
+16. `sqlite3FinishCoding` (126683) codes one `OP_Transaction` (100708) in the
+    statement's own program for every database the statement or one of its
+    triggers uses: `p1` is the database, 1 for TEMP, and `p2` is 0 only if
+    the statement does not write it. A virtual table's use is `OP_VOpen`,
+    `OP_VBegin`, `OP_VUpdate`, `OP_VCreate` or `OP_VDestroy`. No other
+    opcode of a program that writes TEMP starts to use a database.
+17. A function call holds its `FuncDef` in P4, as `P4_FUNCDEF` or in an
+    `sqlite3_context` (`P4_FUNCCTX`). `SQLITE_FUNC_BUILTIN` marks SQLite's
+    own functions, which run no statements; `sqlite3CreateFunc` never sets
+    it. `sqlite3VdbeLinkSubProgram` (89331) lists every trigger's program,
+    nested ones included, in the statement's `pProgram`.
+18. `sqlite3Reprepare` (148792) compiles a statement again on the schemas as
+    the connection has them, keeps its bindings and leaves it ready to run.
+    `sqlite3_step` calls it when the statement has `expired` or its first
+    `OP_Transaction` finds another schema.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
@@ -170,7 +191,8 @@ The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
   `sqlite3PagerTruncateImage`, `sqlite3BtreeBeginTrans`,
   `sqlite3WalBeginWriteTransaction`, `walFrames`, `pageReinit`,
   `btreeInitPage`, `struct MemPage`, `walRestartLog`, `walCheckpoint`,
-  `struct WalIndexHdr`, and the `sqlite_dbpage` write path) and compares them
+  `struct WalIndexHdr`, `sqlite3FinishCoding`, `sqlite3VdbeLinkSubProgram`,
+  and the `sqlite_dbpage` write path) and compares them
   with `src/zova_sqlite_fingerprints.txt`. CI runs it in the repository job.
   Run it with `--sqlite <new sqlite3.c>` to list what changed.
 - **Q3, review.** For every changed item, a written review that S1-S4 still
