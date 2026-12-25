@@ -299,6 +299,10 @@ pub const Coordinator = struct {
     /// A statement that writes started inside a query's own read
     /// (`join_statement`), and `commit_statements` has not run for it yet.
     wrote: bool = false,
+    /// A `RELEASE` that should have ended the open transaction failed, and
+    /// SQLite rolled back what the transaction wrote but left it open: no
+    /// commit or release may succeed before a rollback (#732).
+    lost: bool = false,
     /// Start a transaction; `immediate` asks for the write lock up front.
     /// `footprint` is the complete footprint of a declared transaction
     /// (database/footprint.zig), or null for an undeclared one.
@@ -306,7 +310,9 @@ pub const Coordinator = struct {
     /// Before a statement that may commit: `COMMIT`, or with `release`
     /// the `RELEASE` of that savepoint, which commits only when it ends
     /// the transaction.
-    prepare_commit: *const fn (context: *anyopaque, release: ?[]const u8) Error!void,
+    prepare_commit: *const fn (context: *anyopaque, release: ?[:0]const u8) Error!void,
+    /// Whether the innermost open savepoint started the transaction.
+    at_start: *const fn (context: *anyopaque) bool,
     /// After that statement, whether or not it committed.
     end_commit: *const fn (context: *anyopaque) void,
     /// The error for a commit the protocol's commit hook refused.
@@ -491,6 +497,13 @@ pub fn isQuery(statement: *c.sqlite3_stmt) bool {
 pub fn isRollback(statement: *c.sqlite3_stmt) bool {
     var words = SqlWords.of(statement);
     return words.skip("rollback") and SavepointStatement.of(statement) == null;
+}
+
+/// A COMMIT, END or RELEASE, of any savepoint.
+fn commitsOrReleases(statement: *c.sqlite3_stmt, savepoint: ?SavepointStatement) bool {
+    if (savepoint) |nested| return nested == .release;
+    var words = SqlWords.of(statement);
+    return words.skip("commit") or words.skip("end");
 }
 
 /// Whether the transaction open on `handle` is only the read its commit
@@ -679,7 +692,7 @@ pub const Database = struct {
 
     /// Run `sql`, which may commit, through the connection's commit
     /// protocol: `COMMIT`, or the `RELEASE` of savepoint `release`.
-    fn execCommitting(self: *Database, sql: [:0]const u8, release: ?[]const u8) Error!void {
+    fn execCommitting(self: *Database, sql: [:0]const u8, release: ?[:0]const u8) Error!void {
         const co = self.coordinator() orelse return self.exec(sql);
         co.prepare_commit(co.context, release) catch |err| {
             // A conflict ended the transaction before the statement ran.
@@ -806,7 +819,7 @@ pub const Database = struct {
         try validateSavepointName(name);
         var sql_buffer: [96]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&sql_buffer, prefix ++ " {s}", .{name}, 0) catch unreachable;
-        if (comptime std.mem.eql(u8, prefix, "release")) return self.execCommitting(sql, name);
+        if (comptime std.mem.eql(u8, prefix, "release")) return self.execCommitting(sql, sql[prefix.len + 1 ..]);
         if (comptime std.mem.eql(u8, prefix, "savepoint")) if (self.coordinator()) |co| return co.savepoint(co.context, sql);
         try self.execKept(sql);
     }
@@ -1265,7 +1278,13 @@ pub const Statement = struct {
         const in_transaction = c.sqlite3_get_autocommit(connection_handle) == 0;
         const joins = if (co) |coord| in_transaction and coord.in_statement_read(coord.context) else false;
         const savepoint = if (in_transaction) SavepointStatement.of(self.handle) else null;
+        if (co) |coord| if (coord.lost and in_transaction and starts and commitsOrReleases(self.handle, savepoint)) {
+            _ = c.sqlite3_set_errmsg(connection_handle, c.SQLITE_ERROR, "a release failed and rolled this transaction back: roll it back before you go on");
+            return recordFailure(connection_handle, error.SqliteError);
+        };
         if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
+        // What a release that commits may lose (`Coordinator.lost`).
+        const at_stake = if (savepoint) |statement| statement == .release and co != null and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;
         // A first step in autocommit mode that SQLite refused as busy or
         // locked ran nothing the caller sees: it runs once more if the
         // protocol cleared the cause.
@@ -1312,7 +1331,17 @@ pub const Statement = struct {
             if (rc == c.SQLITE_DONE) result = err;
         };
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
-        if (in_transaction) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
+        if (in_transaction) {
+            if (co) |coord| coord.lost = switch (c.sqlite3_get_autocommit(connection_handle)) {
+                0 => if (rc != c.SQLITE_DONE)
+                    coord.lost or (at_stake and c.sqlite3_txn_state(connection_handle, null) != c.SQLITE_TXN_WRITE)
+                else
+                    // Rolled back to its start, it goes on without what is gone.
+                    coord.lost and !(savepoint != null and savepoint.? == .rollback_to and coord.at_start(coord.context)),
+                else => false,
+            };
+            self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
+        }
         return result;
     }
 

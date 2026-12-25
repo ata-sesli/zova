@@ -376,3 +376,17 @@ pub fn expectSqlPrepareOrStepError(db: anytype, sql: [:0]const u8) !void {
     _ = stmt.step() catch return;
     try std.testing.expect(false);
 }
+
+/// Whether the error detail `detail` has `part`. On Windows a detail has the
+/// full path with `\`, and the tests' paths have `/`: both count as the same.
+pub fn testingDetailHas(detail: []const u8, part: []const u8) bool {
+    if (@import("builtin").os.tag != .windows) return std.mem.indexOf(u8, detail, part) != null;
+    if (part.len > detail.len) return false;
+    next: for (0..detail.len - part.len + 1) |at| {
+        for (detail[at..][0..part.len], part) |a, b| {
+            if ((if (a == '\\') '/' else a) != (if (b == '\\') '/' else b)) continue :next;
+        }
+        return true;
+    }
+    return false;
+}

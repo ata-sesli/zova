@@ -242,10 +242,23 @@ pub fn fileId(path: [*:0]const u8) Error!FileId {
     return .{ .dev = @bitCast(@as(i64, st.dev)), .ino = @intCast(st.ino), .links = @intCast(st.nlink), .btime = btime };
 }
 
-/// A birth time as nanoseconds since the epoch; 0 (unknown) for none.
+/// A file time as nanoseconds since the epoch; 0 (unknown) for none.
 fn birthStamp(sec: anytype, nsec: anytype) u64 {
     if (sec <= 0) return 0;
     return @as(u64, @intCast(sec)) *% std.time.ns_per_s +% @as(u64, @intCast(nsec));
+}
+
+/// When an open file was last written, as `FileId.btime`; null if that
+/// fails.
+pub fn writtenNs(fd: c_int) ?u64 {
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, .{ .MTIME = true }, &stx) != 0) return null;
+        return birthStamp(stx.mtime.sec, stx.mtime.nsec);
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return null;
+    return birthStamp(st.mtime().sec, st.mtime().nsec);
 }
 
 /// stat(2) of a path, following symlinks; null if it fails.

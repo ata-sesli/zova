@@ -1,39 +1,38 @@
 name: Windows CWAL
 
 # The suites that use CWAL on Windows Server 2022 (#304), and the process-kill
-# suites on 2022 and 2025 (#305). On ready pull requests the Windows jobs of
-# ci.yml run all but the process-kill suites on windows-latest, which is
-# Server 2025, so this workflow runs those on 2022 only; a manual run has both.
-# Drafts skip it.
+# suites on 2022 and 2025 (#305). Part of the full run of ci.yml, whose own
+# Windows jobs run all but the process-kill suites on Server 2025. Alone:
+# gh workflow run windows-cwal.yml --ref <branch>
 on:
-  pull_request:
-    # ready_for_review runs it once a draft is ready.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - src/**
-      - tests/**
-      - build.zig
-      - prototypes/cwal/**
-      - .github/workflows/windows-cwal.yml
+  workflow_call:
+    inputs:
+      suites-on:
+        type: string
+        required: true
   workflow_dispatch:
+    inputs:
+      suites-on:
+        description: "Systems for the suites without process kills"
+        type: string
+        default: '["windows-2022", "windows-2025"]'
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-cwal-${{ github.ref }}
+  group: windows-cwal-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
   test:
     name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-2022"]' || '["windows-2022", "windows-2025"]') }}
+        os: ${{ fromJSON(inputs.suites-on) }}
         # The long suites have a job each: side by side on one Windows runner
         # they took up to five times as long.
         suite:
@@ -51,7 +50,6 @@ jobs:
 
   crash:
     name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -77,10 +75,9 @@ jobs:
 
   # The programs of the crash and power-loss harness (prototypes/cwal, #305):
   # that each kind of command works on Windows. The qualification runs
-  # themselves are too long for a pull request.
+  # themselves are too long for this workflow.
   harness:
     name: Windows CWAL harness (${{ matrix.os }})
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:

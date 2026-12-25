@@ -111,7 +111,7 @@ test "a store file opened alone never carries a history id" {
     try std.testing.expectError(error.NotZovaDatabase, validation.validateVectorStoreDatabaseExpected(&raw, format_version));
 }
 
-test "a pending unbind's key must be well formed; one naming a missing file is dropped by a writer's open" {
+test "a pending unbind's key must be well formed; one naming a missing file does not stop an open and stays" {
     if (!cwal_available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -127,8 +127,9 @@ test "a pending unbind's key must be well formed; one naming a missing file is d
         try std.testing.expectError(error.BoundStoreInvalid, Database.open(path));
         try std.testing.expectError(error.BoundStoreInvalid, Database.openWithOptions(path, .{ .read_only = true }));
     }
-    // Without node state an untagged key is this node's: the file is gone,
-    // so the open only deletes the key.
+    // Without node state an untagged key is this node's. The unbind cannot be
+    // finished without the file, and a folder that is missing does not show
+    // that the store was deleted (#730): the open goes on and keeps the key.
     try execRaw(path, "update _zova_meta set value = '2 /nonexistent/x.zova' where key = 'cwal_pending_unbind'; pragma wal_checkpoint(truncate)");
     {
         var reader = try Database.openWithOptions(path, .{ .read_only = true });
@@ -139,5 +140,5 @@ test "a pending unbind's key must be well formed; one naming a missing file is d
     var stmt = try db.sqlite_db.prepare("select count(*) from main._zova_meta where key = 'cwal_pending_unbind'");
     defer stmt.deinit();
     try std.testing.expect(try stmt.step() == .row);
-    try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+    try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(0));
 }

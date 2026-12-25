@@ -56,4 +56,9 @@ int zova_temp_write_reads(sqlite3_stmt *statement);
 ** bindings kept. SQLITE_BUSY while it runs; else the prepare's result. */
 int zova_prepare_again(sqlite3_stmt *statement);
 
+/* Savepoints (#732): 1 if `RELEASE name` would end the transaction: that
+** savepoint is the outermost one and started it. NULL for the innermost
+** savepoint. */
+int zova_release_ends(sqlite3 *db, const char *name);
+
 #endif

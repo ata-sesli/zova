@@ -1081,7 +1081,13 @@ typedef struct zova_extension_bundle_untrust_request {
     zova_message *out_error_message;
 } zova_extension_bundle_untrust_request;
 
-/* Conversion never mutates the source and never overwrites the destination. */
+/*
+ * Conversion never mutates the source and never overwrites the destination. It
+ * returns ZOVA_DESTINATION_EXISTS before it writes anything when a deleted
+ * database left a "-prep" directory with an unresolved prepared transaction, a
+ * "-zwal" file with commits, or the "-node", "-repl" or "-standby" of a
+ * replicating database or standby at the destination's name.
+ */
 typedef struct zova_convert_sqlite_to_zova_request {
     const char *source_path;
     const char *dest_path;
@@ -1107,8 +1113,12 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * rename it once the whole copy is complete, the main file last. After a crash
  * such files can be deleted. When another file took a name meanwhile, the call
  * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
- * deleted database left a non-empty "-wal" or "-journal" file at one of the
- * names. The message names that file, and Zova never deletes it.
+ * deleted database left a non-empty "-wal" or "-journal" file, or a "-zwal"
+ * file with commits, at one of the names, or a "-prep" directory with an
+ * unresolved prepared transaction or the "-node", "-repl" or "-standby" of a
+ * replicating database or standby at the destination's name, or a "-cwal-own"
+ * naming another database at a store's name. The message names it, and Zova
+ * never deletes it.
  *
  * Backup and compact return ZOVA_BUSY and write no file while a write outside
  * a transaction still runs on the same handle, such as an INSERT whose
@@ -1326,8 +1336,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_MISUSE (enable CWAL first). Outstanding prepared transactions stay
  * prepared and held, and resolve in the new history; if the members of one
  * are no longer what it prepared, the call returns
- * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. On an enabled set it
- * does nothing.
+ * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. If a deleted database
+ * left a "-zwal" file with commits at the name of a file of the set, the call
+ * returns ZOVA_COMMIT_SET_NEEDS_REPAIR, names that file in the message and
+ * changes nothing. On an enabled set it does nothing.
  * options NULL selects every default. options->policy is a
  * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is

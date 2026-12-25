@@ -272,7 +272,9 @@ thread pool.
   explicit terminal operations. A pointer is invalid after successful terminal
   cleanup.
 - Opaque graph keys are database-local identities. They are not portable public
-  IDs and remain valid only for the lifetime of their underlying row.
+  IDs and remain valid only for the lifetime of their underlying row. A split,
+  a backup, a compact and a restore keep them. `zova salvage` does not: it
+  inserts the rows again, so read the keys anew from a salvaged database.
 - High-level bindings copy native diagnostics and owned results before another
   serialized call can replace native scratch storage.
 
