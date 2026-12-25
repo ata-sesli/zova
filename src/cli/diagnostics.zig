@@ -477,7 +477,7 @@ pub fn addLeftOutDocumentsIssue(allocator: std.mem.Allocator, source: *zova.Data
     var detail: std.Io.Writer.Allocating = .init(allocator);
     defer detail.deinit();
     const writer = &detail.writer;
-    try writer.print("{d} trigram document(s) are left out, because they are incomplete or their target is missing; put their text again:", .{count});
+    try writer.print("{d} trigram document(s) are left out, because they are incomplete or malformed; put their text again:", .{count});
 
     var documents = try source.prepare("select index_name, document_id from _zova_ext_trgm_documents order by index_name, document_id");
     defer documents.deinit();

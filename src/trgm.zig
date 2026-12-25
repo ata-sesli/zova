@@ -367,10 +367,9 @@ fn isSalvageDocumentValid(db: *sqlite.Database, row: *sqlite.Statement) extensio
     const target_type = parseTargetType(row.columnText(2)) catch return false;
     const target_namespace = if (row.columnType(3) == .null) null else row.columnText(3);
     const target_ref = if (row.columnType(4) == .null) null else row.columnText(4);
-    validateTarget(db, target_type, target_namespace, target_ref) catch |err| switch (err) {
-        error.TrgmInvalid, error.TrgmIndexNotFound, error.TrgmDocumentNotFound, error.ExtensionInvalid => return false,
-        else => return salvageOperationalError(err),
-    };
+    // Whether the target still exists doesn't matter: a normal open and a
+    // backup keep such a document too (#708, #709).
+    validateTargetForm(target_type, target_namespace, target_ref) catch return false;
 
     if (row.columnType(5) != .integer or row.columnInt64(5) < 0) return false;
     if (row.columnType(6) != .blob or row.columnBlob(6).len != 32) return false;

@@ -718,7 +718,8 @@ test "trgm salvage copies valid subset when one document is unrecoverable" {
         try db.installExtension("trgm");
         try execSql(&db, "select zova_trgm_create_index('docs')");
         try execSql(&db, "select zova_trgm_put('docs', 'doc:good', 'record', 'messages', 'good', 'alpha attachment receipt')");
-        try execSql(&db, "select zova_trgm_put('docs', 'doc:bad', 'record', 'messages', 'bad', 'zzzzzyyyyyxxxxx')");
+        try execSql(&db, "select zova_trgm_put('docs', 'doc:gone', 'record', 'messages', 'gone', 'zzzzzyyyyyxxxxx')");
+        try execSql(&db, "select zova_trgm_put('docs', 'doc:bad', 'record', 'messages', 'bad', 'wwwwwvvvvvuuuuu')");
     }
     {
         var raw = try sqlite.Database.open(source_path);
@@ -728,8 +729,10 @@ test "trgm salvage copies valid subset when one document is unrecoverable" {
             \\set target_type = 'vector',
             \\    target_namespace = 'missing',
             \\    target_ref = 'missing'
-            \\where document_id = 'doc:bad'
+            \\where document_id = 'doc:gone'
         );
+        // A vector reference without a vector id is malformed.
+        try raw.exec("update _zova_ext_trgm_documents set target_type = 'vector', target_namespace = 'missing', target_ref = null where document_id = 'doc:bad'");
     }
 
     try copyTrgmSalvage(source_path, destination_path, 1, 0);
@@ -737,9 +740,10 @@ test "trgm salvage copies valid subset when one document is unrecoverable" {
     var destination = try zova.Database.open(destination_path);
     defer destination.deinit();
     try destination.checkExtension("trgm");
-    try std.testing.expectEqual(@as(i64, 1), try countSqlRows(&destination.sqlite_db, "select count(*) from _zova_ext_trgm_documents"));
+    try std.testing.expectEqual(@as(i64, 2), try countSqlRows(&destination.sqlite_db, "select count(*) from _zova_ext_trgm_documents"));
     try expectSearchIds(&destination, "docs", "alpha attachment", 1, 0.0, &.{"doc:good"});
-    try expectSearchIds(&destination, "docs", "zzzzzyyyyyxxxxx", 1, 0.80, &.{});
+    try expectSearchIds(&destination, "docs", "zzzzzyyyyyxxxxx", 1, 0.80, &.{"doc:gone"});
+    try expectSearchIds(&destination, "docs", "wwwwwvvvvvuuuuu", 1, 0.80, &.{});
 }
 
 test "#708: salvage leaves out a trigram document that lost trigrams" {

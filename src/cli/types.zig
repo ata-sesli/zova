@@ -661,6 +661,7 @@ pub const SalvageCounts = struct {
     extensions: u64 = 0,
     extension_private_objects: u64 = 0,
     extension_documents: u64 = 0,
+    kv_entries: u64 = 0,
     graphs: u64 = 0,
     graph_nodes: u64 = 0,
     graph_edges: u64 = 0,
@@ -680,11 +681,35 @@ pub const SalvagePlan = struct {
     /// or triggers (#574), with what salvage copies (or, in a dry run,
     /// would copy) and skips of them. Owned.
     store_user_sql: []StoreUserSql = &.{},
+    /// What the source has and salvage leaves out on purpose (#712).
+    left_out: std.EnumSet(SalvageLeftOut) = .empty,
 
     pub fn deinit(self: *SalvagePlan, allocator: std.mem.Allocator) void {
         self.report.deinit(allocator);
         freeStoreUserSql(allocator, self.store_user_sql);
         self.store_user_sql = &.{};
+    }
+};
+
+/// Healthy state that a salvaged database starts without (#712). It is
+/// reported, and does not make the source partially recoverable.
+pub const SalvageLeftOut = enum {
+    replication,
+    change_tracking,
+    unfinished_index_builds,
+    planner_statistics,
+    application_id,
+    objects_on_private_tables,
+
+    pub fn detail(self: SalvageLeftOut) []const u8 {
+        return switch (self) {
+            .replication => "the replication history and its settings; enable replication again and create new standbys",
+            .change_tracking => "tracked tables' histories and consumers; track the tables again",
+            .unfinished_index_builds => "online index builds that had not finished; build the indexes again",
+            .planner_statistics => "the query planner's statistics; run analyze",
+            .application_id => "the application_id of a file",
+            .objects_on_private_tables => "application indexes and triggers on Zova's own tables",
+        };
     }
 };
 
@@ -718,6 +743,8 @@ pub const UserSqlCopyResult = struct {
     skipped_schema_objects: u64 = 0,
     copied_rows: u64 = 0,
     skipped_rows: u64 = 0,
+    /// The file's `user_version`, which salvage keeps (#712).
+    user_version: i64 = 0,
 };
 
 pub const UserSqlRowCopyResult = struct {

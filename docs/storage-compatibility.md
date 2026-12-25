@@ -950,8 +950,8 @@ Lifecycle:
 - Resetting a table's history starts a new incarnation: every consumer must
   register again.
 - Backups and file copies carry the objects; the copy keeps tracking.
-  `zova salvage` copies no `_zova_` object, so salvaged tables come out
-  untracked, without history.
+  `zova salvage` does not copy them, so salvaged tables come out untracked,
+  without history; its report names that under `left_out`.
 - Migration from formats 9 through 15 never meets them (they did not exist).
 - A connection must attach a tracker before writing a tracked table. Without
   one the capture triggers refuse the write (their functions are missing or
@@ -1070,7 +1070,10 @@ indexes, views and triggers an application created in each store file into the
 salvaged store of the same kind and name, writes a set whose store files hold
 any as a set even when every store is named `default`, and counts them per
 store in its report (`store_user_sql`), with rows it could not copy as
-skipped. Earlier releases' salvage dropped them.
+skipped. Earlier releases' salvage dropped them. They also dropped every
+key-value entry, the payloads of graph edges, `PRAGMA user_version` and the
+`AUTOINCREMENT` counters without a word in the report; those are now copied, in
+main and in each store file.
 
 ## What a migration preserves
 
