@@ -41,6 +41,14 @@ ROUNDS = 20  # covers explicit, implicit, solo, spill, PASSIVE/RESTART/TRUNCATE
 # directory and these directories (other filesystems), linked by symlinks.
 SPLIT_DIRS = []
 
+# --shard I/N as (I - 1, N): N runs together test every crash point that one
+# run without it does (N-file crash matrices, bind, unbind and split).
+SHARD = [0, 1]
+
+
+def shard(cases):
+    return cases[SHARD[0]::SHARD[1]]
+
 
 def _member_dir(root, d):
     """Where set d keeps its members under split root."""
@@ -611,6 +619,7 @@ def n_crash_matrix(work, n, mode, jobs, powerloss_seeds=(None,), cap=None, write
     cases = [(t, seed) for seed in powerloss_seeds for t in range(1, total + 1)]
     if cap and len(cases) > cap:
         cases = sorted(random.Random(n).sample(cases, cap))
+    cases = shard(cases)
 
     def one(case):
         t, seed = case
@@ -2485,14 +2494,14 @@ def membership_section(work, op, jobs, powerloss_seeds, plcap):
     loss at sampled events of the call alone. Returns whether it failed."""
     failed = False
     for files, bound in MSIZES[op]:
-        items = [(files, bound, pt) for pt in MPOINTS[op]]
+        items = shard([(files, bound, pt) for pt in MPOINTS[op]])
         rows = parallel(lambda it: membership_point(work, op, *it), items, max(1, jobs // 4), f"{op} kill points ({files} files)")
         for r in rows:
             print(f"{op} {files} files kill at {r['point']:20} progress={r.get('progress')} mixed={len(r.get('mixed', []))} check={r.get('check') or 'ok'} {'FAIL ' + r['err'] if r.get('err') else 'ok'}", flush=True)
             failed |= bool(r.get("err"))
         n = membership_events(work, op, files, bound)
         stride = max(1, n // plcap)
-        pts = [(s, at) for s in powerloss_seeds for at in range(1, n + 1, stride)]
+        pts = shard([(s, at) for s in powerloss_seeds for at in range(1, n + 1, stride)])
         rows = parallel(lambda it: membership_powerloss(work, op, files, bound, *it), pts, jobs, f"{op} power loss ({files} files, {n} events)")
         fails = [r for r in rows if r["err"]]
         print(f"{op} {files} files power loss: events={n} stride={stride} runs={len(rows)} finished={sum(r['finished'] for r in rows)} failures={len(fails)}", flush=True)
@@ -3234,6 +3243,7 @@ def main():
     ap.add_argument("--restart-seeds", type=int, default=4)
     ap.add_argument("--io-positions", type=int, default=12, help="failure points per I/O error case")
     ap.add_argument("--allcap", type=int, default=4000, help="max crash points per all-event matrix")
+    ap.add_argument("--shard", default="1/1", metavar="I/N", help="run only part I of N of the N-file crash points and of bind, unbind and split")
     ap.add_argument("--split-dirs", nargs="*", default=[], help="put N-file set members on these directories too (other filesystems)")
     ap.add_argument("--membership-plcap", type=int, default=150, help="max power-loss crash points per membership call and set size")
     ap.add_argument("--dircap", type=int, default=1500, help="max crash points per dirsync matrix")
@@ -3262,6 +3272,10 @@ def main():
         ownership_bind_child(a.work)
         return
     SPLIT_DIRS.extend(os.path.abspath(x) for x in a.split_dirs)
+    part = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", a.shard)
+    if not part or int(part[1]) > int(part[2]):
+        ap.error("--shard is I/N with 1 <= I <= N")
+    SHARD[:] = int(part[1]) - 1, int(part[2])
     if a.scale == "large":
         # Every writer the sections start inherits it (`run` and the
         # environments built on `os.environ`).
