@@ -6427,13 +6427,16 @@ test "#716 a store's marker of 0 without another database's record: the set stay
         try s.init(false, false);
         defer s.deinit();
         try ListedEnd.prepare(.closed, &s);
+        // The close recorded the files' times. A file system's clock may
+        // stand still for some milliseconds, and an edit in that time goes
+        // unseen (`FileStamp`).
+        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
         // As a store that lost its WAL before its first commit was copied.
         {
             var db = try @import("sqlite.zig").Database.openWithFlags(s.store, .read_write);
             defer db.deinit();
             try db.exec("update _zova_cwal_marker set txn = 0 where k = 0");
         }
-        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
         cwal_child.setHooks(&.{.{ "CWAL_MUTATE", mutation }});
         defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
         if (Database.open(s.a)) |opened| {
