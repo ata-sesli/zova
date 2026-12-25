@@ -1,6 +1,7 @@
 //! The files of a copy (`Database.backupTo`, `Database.compactTo`), a new
 //! database (`Database.create`) or a converted one: main, and one file per
-//! bound store when a copy keeps its stores in files.
+//! bound store when a copy keeps its stores in files. A new store file
+//! (`createObjectStore` and its like) is a main without stores here.
 //! Each is written as `<final name>.<random hex>.unfinished` and gets its
 //! final name once the whole copy is complete, so a file at a final name is
 //! never part of a stopped copy (#675). Zova opens no main file of the
@@ -208,7 +209,7 @@ pub fn storePath(gpa: std.mem.Allocator, main_path: []const u8, kind: bound_stor
 }
 
 /// What a file is for, which decides what a deleted database may have left
-/// at its final name. `create` and `convert` delete a WAL or journal, as
+/// at its final name. All but the copies delete a WAL or journal, as
 /// SQLite does with one beside an empty database file.
 pub const Use = union(enum) {
     copy,
@@ -216,9 +217,12 @@ pub const Use = union(enum) {
     copied_store: []const u8,
     convert,
     create,
+    /// A store that no database lists yet. It goes beside everything: the
+    /// bind checks what a deleted store left there.
+    create_store,
 
     fn deletesLeftWal(self: Use) bool {
-        return self == .convert or self == .create;
+        return self == .convert or self == .create or self == .create_store;
     }
 };
 
@@ -310,6 +314,7 @@ fn leftWal(final: []const u8, buffer: []u8) Error!?[]const u8 {
 /// a set that had the copy's own names stays, and so does any beside main.
 fn refuseLeftCommits(final: []const u8, use: Use) Error!void {
     if (comptime !cwal_set.available) return;
+    if (use == .create_store) return;
     const prepared = if (use == .copied_store) 0 else cwal_set.leftPrepares(final) catch |err| {
         filesystem.setDetail(err, "{s}-prep cannot be read, so Zova cannot tell whether it holds prepared transactions; delete it, or use another name", .{final});
         return err;

@@ -1675,6 +1675,33 @@ test "a create refused beside what a deleted database left leaves no file, and w
     }
 }
 
+test "a store file is created beside whatever a deleted database left, and takes nothing from it (#760)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try testingDbPath(&buffer, tmp.sub_path[0..], "out/copy.zova");
+    for (std.enums.values(LeftSet)) |left| for (std.enums.values(zova.StoreKind)) |kind| {
+        errdefer std.debug.print("{t}, {t}\n", .{ left, kind });
+        try tmp.dir.deleteTree(std.testing.io, "out");
+        try tmp.dir.createDir(std.testing.io, "out", .default_dir);
+        try left.leave(out);
+        switch (kind) {
+            .object => try zova.createObjectStore(out),
+            .vector => try zova.createVectorStore(out),
+            .graph => try zova.createGraphStore(out),
+        }
+        var raw = try sqlite.Database.open(out);
+        defer raw.deinit();
+        var stmt = try raw.prepare("select (select value from _zova_meta where key = 'store_role'), (select count(*) from sqlite_schema where name in ('t', 'left_behind')), (select integrity_check from pragma_integrity_check)");
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        try std.testing.expectEqualStrings(kind.role(), stmt.columnText(0));
+        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(1));
+        try std.testing.expectEqualStrings("ok", stmt.columnText(2));
+    };
+}
+
 test "a create beside any of the files a killed replicating database left opens, or fails and writes nothing (#740)" {
     if (!cwal_set.available) return error.SkipZigTest;
     const io = std.testing.io;

@@ -1622,10 +1622,9 @@ pub const raw_file = struct {
         if (fault.powerLoss()) overlay.opCreated(modelPath(path, &buf));
     }
 
-    /// A file created outside the CWAL VFS by a plain SQLite connection
-    /// whose first rollback journal synced the file's directory before the
-    /// connection returned: a new store file (`createStore`, #302). Its
-    /// entry is as durable as SQLite's directory sync makes it.
+    /// A file created outside the CWAL VFS, whose directory was synced
+    /// before the call returned: a new store file (`createStore`, #302). Its
+    /// entry is as durable as that sync makes it.
     pub fn createdBySqlite(path: [:0]const u8) void {
         var buf: PathBuf = undefined;
         if (!fault.powerLoss()) return;

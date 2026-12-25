@@ -1271,10 +1271,11 @@ pub const Database = struct {
     /// file is created, and the database is reclaimed when its lifetime ends.
     /// Prefer the idiomatic `createMemory` family for that mode.
     ///
-    /// Fails with `DestinationExists`, and leaves no file, when a deleted
-    /// database left something at `path` beside which the new one would not
-    /// open: a `-prep` directory with an unresolved prepared transaction, a
-    /// `-standby`, or a `-repl` without its `-node`. The message names it.
+    /// Fails with `DestinationExists`, and writes nothing, when a deleted
+    /// database left one of these at `path`: a `-prep` directory with an
+    /// unresolved prepared transaction, a `-standby`, a `-repl`, or a `-node`
+    /// together with a `-zwal` that holds commits. The message names it.
+    // badbox-ignore zig/new-file-under-final-name: only in memory or in the browser, which cannot rename a file
     pub fn createWithOptionsAndExtensions(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
         try registry.validate();
         try validateCreateOptions(options);
