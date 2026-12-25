@@ -1084,8 +1084,9 @@ typedef struct zova_extension_bundle_untrust_request {
 /*
  * Conversion never mutates the source and never overwrites the destination. It
  * returns ZOVA_DESTINATION_EXISTS before it writes anything when a deleted
- * database left a "-prep" directory with an unresolved prepared transaction or
- * a "-zwal" file with commits at the destination's name.
+ * database left a "-prep" directory with an unresolved prepared transaction, a
+ * "-zwal" file with commits, or the "-node", "-repl" or "-standby" of a
+ * replicating database or standby at the destination's name.
  */
 typedef struct zova_convert_sqlite_to_zova_request {
     const char *source_path;
@@ -1114,8 +1115,10 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
  * deleted database left a non-empty "-wal" or "-journal" file, or a "-zwal"
  * file with commits, at one of the names, or a "-prep" directory with an
- * unresolved prepared transaction at the destination's name. The message names
- * it, and Zova never deletes it.
+ * unresolved prepared transaction or the "-node", "-repl" or "-standby" of a
+ * replicating database or standby at the destination's name, or a "-cwal-own"
+ * naming another database at a store's name. The message names it, and Zova
+ * never deletes it.
  *
  * Backup and compact return ZOVA_BUSY and write no file while a write outside
  * a transaction still runs on the same handle, such as an INSERT whose

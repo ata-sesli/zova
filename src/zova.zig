@@ -638,11 +638,13 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// that namespace is reserved for Zova-owned metadata inside `.zova` files.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
-/// database left a `-prep` directory with an unresolved prepared transaction
-/// or a `-zwal` with commits at `dest_path`, as `Database.backupTo` does.
+/// database left a `-prep` directory with an unresolved prepared transaction,
+/// a `-zwal` with commits, or the `-node`, `-repl` or `-standby` of a
+/// replicating database or standby at `dest_path`, as `Database.backupTo`
+/// does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
     try @import("database/paths.zig").ensureDestinationZovaPathAvailable(dest_path);
-    try @import("database/copy_files.zig").refuseLeftCommits(dest_path, .main);
+    try @import("database/copy_files.zig").refuseLeftCommits(dest_path, null);
     try reserveDestinationZovaFile(dest_path);
     errdefer deleteDestinationFile(dest_path);
 
@@ -3281,8 +3283,10 @@ pub const Database = struct {
     /// `DestinationExists`. It fails the same way, before it writes anything,
     /// when a deleted database left a non-empty `-wal` or `-journal`, or a
     /// `-zwal` with commits, at one of the names, or a `-prep` directory
-    /// with an unresolved prepared transaction at `destination_path`; the
-    /// message names it, and Zova never deletes it.
+    /// with an unresolved prepared transaction or the `-node`, `-repl` or
+    /// `-standby` of a replicating database or standby at
+    /// `destination_path`, or at a store's name a `-cwal-own` that names
+    /// another database; the message names it, and Zova never deletes it.
     ///
     /// Fails with `Busy`, before it touches a file, while a write outside a
     /// transaction still runs on this handle, such as an `insert` whose
