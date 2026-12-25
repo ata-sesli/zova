@@ -7205,6 +7205,384 @@ test "#753 mutation: an enable that keeps a dead bind is caught" {
     return error.SweepTooLong;
 }
 
+/// A set with a dead bind of the store and prepared transactions that hold
+/// main (#755).
+const HeldBind = struct {
+    s: OwnerScenario = undefined,
+    replicated: bool,
+    b_replicated: bool = false,
+    backup_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
+
+    const first: zova.PreparedXid = @splat(7);
+    const second: zova.PreparedXid = @splat(8);
+
+    fn init(t: *HeldBind, point: [:0]const u8) !void {
+        try t.s.init(t.replicated, t.b_replicated);
+        errdefer t.s.deinit();
+        if (t.b_replicated) try t.s.advance(t.s.b);
+        var db = try export_tests.open(t.s.a);
+        defer db.deinit();
+        try db.exec("create table p(x)");
+        try db.bindNamedStore(.object, "spare", t.s.spare);
+        if (t.replicated) _ = try export_tests.cut(&db);
+        try t.s.kill(t.s.a, point);
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec("insert into p values (1)");
+        _ = try db.prepareTransaction(first);
+    }
+    fn deinit(t: *HeldBind) void {
+        t.s.deinit();
+    }
+
+    fn count(db: *Database, sql: [:0]const u8) !i64 {
+        var stmt = try db.prepare(sql);
+        defer stmt.deinit();
+        _ = try stmt.step();
+        return stmt.columnInt64(0);
+    }
+    fn hasKey(db: *Database) !bool {
+        return try count(db, "select count(*) from _zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'") != 0;
+    }
+    fn spare(db: *Database) !zova.ObjectStoreView {
+        return (try db.storeView(.object, "spare")).objects();
+    }
+
+    /// The set reads as before the prepared transaction, read-only.
+    fn readOnly(t: *const HeldBind, rows: i64) !void {
+        var db = try Database.openWithOptions(t.s.a, .{ .read_only = true });
+        defer db.deinit();
+        try testing.expectEqual(rows, try count(&db, "select count(*) from p"));
+        try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+    }
+
+    /// What works while main is held, and what is refused and changes
+    /// nothing.
+    fn use(t: *HeldBind, db: *Database, round: u8) !void {
+        try testing.expectEqual(@as(i64, 0), try count(db, "select count(*) from p"));
+        try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+        _ = try (try spare(db)).putObject(&.{ 'u', round });
+        try testing.expectError(error.Busy, db.exec("insert into p values (9)"));
+        try testing.expectEqualStrings("ok", blk: {
+            var stmt = try db.prepare("pragma main.integrity_check");
+            defer stmt.deinit();
+            _ = try stmt.step();
+            break :blk if (std.mem.eql(u8, stmt.columnText(0), "ok")) "ok" else "damaged";
+        });
+        var name: [16]u8 = undefined;
+        const backup = try testingDbPath(&t.backup_buffer, t.s.cell.tmp.sub_path[0..], try std.fmt.bufPrint(&name, "backup{d}.zova", .{round}));
+        try db.backupTo(backup, .{});
+        {
+            var copy = try Database.open(backup);
+            defer copy.deinit();
+            try testing.expectEqual(@as(i64, 0), try count(&copy, "select count(*) from p"));
+            try testing.expect(!try hasKey(&copy));
+        }
+
+        const members = db.cwal_conn.?.pageMembers();
+        const before = try storeFiles(testing.allocator, t.s.store);
+        defer testing.allocator.free(before);
+        var holder: [32]u8 = undefined;
+        _ = try std.fmt.bufPrint(&holder, "{x}", .{&first});
+        for (0..6) |call| {
+            errdefer std.debug.print("#755 refused call {d}\n", .{call});
+            _ = zova.takeErrorDetail(error.Busy);
+            switch (call) {
+                0 => try testing.expectError(error.Busy, db.bindNamedStore(.vector, "img", t.s.store)),
+                1 => try testing.expectError(error.Busy, db.unbindNamedStore(.object, "spare")),
+                2 => try testing.expectError(error.Busy, db.splitNamedStore(.vector, "img", t.s.store)),
+                3 => if (t.replicated) continue else try testing.expectError(error.Busy, db.enableReplication(.{})),
+                4 => {
+                    if (!t.replicated) continue;
+                    if (db.disableReplication()) |_| return error.DisabledOverPrepare else |_| continue;
+                },
+                else => {
+                    if (db.setCommitProtocol(.plain_wal)) |_| return error.SwitchedOverPrepare else |_| continue;
+                },
+            }
+            // In round 1 the enable is refused for the other open handle.
+            if (call != 3 or round == 0) try expectDetail(error.Busy, &.{ t.s.store, &holder });
+        }
+        const after = try storeFiles(testing.allocator, t.s.store);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(before, after);
+        try testing.expectEqual(members.present, db.cwal_conn.?.pageMembers().present);
+        try testing.expectEqual(members.pending, db.cwal_conn.?.pageMembers().pending);
+        try testing.expect(try hasKey(db));
+    }
+
+    const After = enum { bind_here, bind_elsewhere, die_first };
+
+    /// The prepares are resolved: the next reconcile undoes the bind.
+    fn finish(t: *HeldBind, after: After, rows: i64) !void {
+        if (after == .die_first) {
+            // Every death of that reconcile, one after another on this set.
+            const job: Job = .{ .kind = .open, .main = t.s.a, .progress = t.s.cell.progress };
+            for (1..max_runs) |at| {
+                errdefer std.debug.print("#755 the open that undoes the bind, killed at event {d}\n", .{at});
+                var at_buffer: [24]u8 = undefined;
+                switch (runChild(&.{ .{ "CWAL_CRASH_TAG", bind_loss_tags }, try crashAtEnv(&at_buffer, at) }, &job)) {
+                    .killed => try t.readOnly(rows),
+                    .finished => break,
+                    .failed => return error.ChildFailed,
+                }
+            } else return error.SweepTooLong;
+        }
+        {
+            var db = try export_tests.open(t.s.a);
+            defer db.deinit();
+            try testing.expect(!try hasKey(&db));
+            try testing.expectEqual(@as(u32, 0), db.cwal_conn.?.pageMembers().pending);
+            try testing.expect(!try cwal_set.isProtected(t.s.store));
+            try testing.expectEqual(rows, try count(&db, "select count(*) from p"));
+            try db.exec("insert into p values (3)");
+            if (after == .bind_here) {
+                try db.bindNamedStore(.vector, "img", t.s.store);
+                try (try (try db.storeView(.vector, "img")).vectors()).createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+                try testing.expectEqual(t.replicated, try cwal_set.isProtected(t.s.store));
+            }
+            if (t.replicated) _ = try export_tests.cut(&db);
+        }
+        if (after != .bind_here) {
+            _ = try t.s.bindB(.closed);
+            try t.s.checkB(.closed, null);
+            try t.readOnly(rows + 1);
+        }
+    }
+};
+
+test "#755 a set with a dead bind opens while a prepared transaction holds main, and the bind is undone once it is resolved" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "bind-pending", "bind-protected", "bind-attached" }) |point| for ([_]bool{ false, true }) |replicated| {
+        if (!replicated and std.mem.eql(u8, point, "bind-protected")) continue;
+        for ([_]zova.PreparedDecision{ .commit, .abort }) |decision| for ([_]HeldBind.After{ .bind_here, .bind_elsewhere, .die_first }) |after| {
+            // The sweep is slow, and only the replicated undo differs.
+            if (after == .die_first and (decision == .abort or !std.mem.eql(u8, point, "bind-attached"))) continue;
+            errdefer std.debug.print("#755 bind dies at {s}, replicated={}, {t}, then {t}\n", .{ point, replicated, decision, after });
+            var t: HeldBind = .{ .replicated = replicated };
+            try t.init(point);
+            defer t.deinit();
+            try t.readOnly(0);
+            {
+                var db = try export_tests.open(t.s.a);
+                defer db.deinit();
+                try t.use(&db, 0);
+                // A second prepared transaction, on a store.
+                try db.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .object, .name = "spare" } }} });
+                _ = try (try HeldBind.spare(&db)).putObject("prepared");
+                _ = try db.prepareTransaction(HeldBind.second);
+            }
+            {
+                // Beside a second handle, which opens over both.
+                var db = try export_tests.open(t.s.a);
+                defer db.deinit();
+                var other = try export_tests.open(t.s.a);
+                defer other.deinit();
+                try testing.expectError(error.Busy, (try HeldBind.spare(&db)).putObject("held"));
+                _ = try other.resolvePrepared(HeldBind.second, decision);
+                try t.use(&db, 1);
+                _ = try db.resolvePrepared(HeldBind.first, decision);
+                try db.exec("insert into p values (2)");
+            }
+            try t.finish(after, if (decision == .commit) 2 else 1);
+        };
+    };
+}
+
+/// `b` binds the store while `a`, closed, still has the key of its dead bind
+/// and a prepared transaction that holds main. `a` never touches the store.
+fn heldBindThenOther(t: *HeldBind, point: [:0]const u8, end: OwnerScenario.End) !void {
+    try t.init(point);
+    defer t.deinit();
+    var live = try t.s.bindB(end);
+    defer if (live) |*db| db.deinit();
+    const before = try storeFiles(testing.allocator, t.s.store);
+    defer testing.allocator.free(before);
+    for (0..3) |round| {
+        var db = try export_tests.open(t.s.a);
+        defer db.deinit();
+        try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+        _ = try (try HeldBind.spare(&db)).putObject(&.{ 'o', @intCast(round) });
+        // The key goes with the first open after the resolve.
+        try testing.expectEqual(round < 2, try HeldBind.hasKey(&db));
+        if (round == 1) _ = try db.resolvePrepared(HeldBind.first, .commit);
+        if (round == 2) try db.exec("insert into p values (2)");
+    }
+    const after = try storeFiles(testing.allocator, t.s.store);
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.eql(u8, before, after));
+    try t.s.checkB(end, if (live) |*db| db else null);
+}
+
+test "#755 a store bound to another database while a prepared transaction keeps the dead bind's key is left alone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |b_replicated| for ([_][:0]const u8{ "bind-pending", "bind-attached" }) |point| {
+        // A replicating database protected the store by then.
+        if (replicated and !std.mem.eql(u8, point, "bind-pending")) continue;
+        for (all_ends) |end| {
+            errdefer std.debug.print("#755 a replicates={} b replicates={} a dies at {s}, b {t}\n", .{ replicated, b_replicated, point, end });
+            var t: HeldBind = .{ .replicated = replicated, .b_replicated = b_replicated };
+            try heldBindThenOther(&t, point, end);
+        }
+    };
+}
+
+/// Prepare a transaction on main at a named point of another handle.
+const PrepareAt = struct {
+    var db: ?*Database = null;
+    var point: []const u8 = "";
+    var failed: ?anyerror = null;
+
+    fn arm(handle: *Database, at: []const u8) void {
+        db = handle;
+        point = at;
+        failed = null;
+        cwal.test_delay.point_hook = run;
+    }
+    fn run(name: []const u8) void {
+        if (!std.mem.eql(u8, name, point)) return;
+        cwal.test_delay.point_hook = null;
+        prepare() catch |err| {
+            failed = err;
+        };
+    }
+    fn prepare() !void {
+        try db.?.beginPreparable(.{ .writes = &.{.main} });
+        try db.?.exec("insert into p values (1)");
+        _ = try db.?.prepareTransaction(HeldBind.first);
+    }
+    fn done() !void {
+        const reached = cwal.test_delay.point_hook == null;
+        cwal.test_delay.point_hook = null;
+        if (failed) |err| return err;
+        if (!reached) return error.PointNotReached;
+    }
+};
+
+/// Another handle prepares a transaction on main while a bind is undone:
+/// by a later open (`undo`), or by the bind itself, whose activation the
+/// transaction refuses.
+fn prepareDuringUndo(replicated: bool, undo: bool) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(replicated, false);
+    defer s.deinit();
+    {
+        var holder = try export_tests.open(s.a);
+        defer holder.deinit();
+        try holder.exec("create table p(x)");
+        if (undo) {
+            try s.kill(s.a, "bind-attached");
+            PrepareAt.arm(&holder, "undo-main-free");
+            var db = export_tests.open(s.a);
+            if (db) |*opened| opened.deinit() else |_| {}
+            try PrepareAt.done();
+            _ = try db;
+        } else {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            PrepareAt.arm(&holder, "bind-attached");
+            const bound = db.bindNamedStore(.vector, "img", s.store);
+            try PrepareAt.done();
+            try testing.expectError(error.Busy, bound);
+        }
+        // As the bind left it: the key lists it, and it is protected.
+        try testing.expect(try HeldBind.hasKey(&holder));
+        try testing.expectEqual(replicated, try cwal_set.isProtected(s.store));
+    }
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        _ = try db.resolvePrepared(HeldBind.first, .commit);
+        try db.bindNamedStore(.vector, "img", s.store);
+        try db.unbindNamedStore(.vector, "img");
+        if (replicated) _ = try export_tests.cut(&db);
+        try testing.expect(!try HeldBind.hasKey(&db));
+    }
+    _ = try s.bindB(.closed);
+    try s.checkB(.closed, null);
+}
+
+test "#755 a transaction prepared on main while a bind is undone leaves the store and its key as they were" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |undo| {
+        errdefer std.debug.print("#755 prepare during the undo, replicated={}, by a later open={}\n", .{ replicated, undo });
+        try prepareDuringUndo(replicated, undo);
+    };
+}
+
+/// A handle prepares on main after an unbind died with the store's file
+/// still its own to give back; then the set is opened, and the store bound
+/// elsewhere, before or after the transaction is resolved.
+fn unbindThenPrepare(replicated: bool, point: [:0]const u8, early: bool) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(replicated, false);
+    defer s.deinit();
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try db.exec("create table p(x)");
+        try db.bindNamedStore(.vector, "img", s.store);
+        if (replicated) _ = try export_tests.cut(&db);
+    }
+    {
+        var holder = try export_tests.open(s.a);
+        defer holder.deinit();
+        const j: Job = .{ .kind = .unbind_cycle, .main = s.a, .store = s.store, .progress = s.cell.progress };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &j));
+        PrepareAt.db = &holder;
+        try PrepareAt.prepare();
+    }
+    for (0..2) |_| {
+        // Every open gives the file back; a replicating set's key is deleted
+        // once main is free.
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+        try testing.expect(!try cwal_set.isProtected(s.store));
+        try testing.expectEqual(@as(i64, @intFromBool(replicated)), try HeldBind.count(&db, unbind_key_count));
+    }
+    if (early) _ = try s.bindB(.closed);
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        _ = try db.resolvePrepared(HeldBind.first, .commit);
+    }
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try testing.expectEqual(@as(i64, 0), try HeldBind.count(&db, unbind_key_count));
+        try testing.expectEqual(@as(i64, 1), try HeldBind.count(&db, "select count(*) from p"));
+    }
+    if (!early) _ = try s.bindB(.closed);
+    try s.checkB(.closed, null);
+}
+
+const unbind_key_count = "select count(*) from _zova_meta where key = '" ++ cwal_set.pending_unbind_key ++ "'";
+
+test "#755 a set with a dead unbind opens while a prepared transaction holds main, and the store can be bound elsewhere" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_][:0]const u8{ "unbind-committed", "unbind-checkpointed" }) |point| for ([_]bool{ false, true }) |early| {
+        errdefer std.debug.print("#755 unbind dies at {s}, replicated={}, bound elsewhere before the resolve={}\n", .{ point, replicated, early });
+        try unbindThenPrepare(replicated, point, early);
+    };
+}
+
+test "#755 mutations: an open that a held bind refuses, and an undo that changes the store first, are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    {
+        var t: HeldBind = .{ .replicated = false };
+        try t.init("bind-attached");
+        defer t.deinit();
+        cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "open-refuses-held-bind" }});
+        try testing.expectError(error.Busy, export_tests.open(t.s.a));
+        try expectDetail(error.Busy, &.{t.s.store});
+    }
+    // The same without a crash: a prepare refused a live bind.
+    try testing.expectError(error.Busy, prepareDuringUndo(false, false));
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "undo-store-first" }});
+    if (prepareDuringUndo(true, false)) |_| return error.MutationNotCaught else |_| {}
+}
+
 test "#706 and #707 mutations: a bind that ignores a left WAL and a disable that keeps a dead bind are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     {
