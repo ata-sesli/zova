@@ -126,11 +126,13 @@ pub const CopyFiles = struct {
         for (self.stores[0..self.count]) |*store| try store.create();
     }
 
-    /// Take `file`, a `File.sibling` of main, as main's file.
+    /// Take `file`, a `File.sibling` of main, as main's file. Main's `final`
+    /// stays: every store's `use` points into it (#756).
     pub fn replaceMain(self: *CopyFiles, file: File) void {
         self.main.remove();
-        self.main.deinit();
-        self.main = file;
+        allocator.free(self.main.unfinished);
+        self.main.unfinished = file.unfinished;
+        allocator.free(file.final);
     }
 
     /// Start again without any file. `create` comes next.

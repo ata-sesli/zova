@@ -116,3 +116,15 @@ fn reserveNames(publication: *Publication, main: [:0]const u8) Error!void {
     try copy_files.checkName(main, null);
     try publication.reserve(0, main);
 }
+
+fn replaceMain(self: *CopyFiles, file: File) void {
+    self.main.remove();
+    allocator.free(self.main.unfinished);
+    self.main.unfinished = file.unfinished;
+    allocator.free(file.final);
+}
+
+fn endCopy(self: *CopyFiles) void {
+    self.main.deinit();
+    self.dropStores();
+}

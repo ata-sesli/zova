@@ -1675,6 +1675,39 @@ test "a create refused beside what a deleted database left leaves no file, and w
     }
 }
 
+test "a second copy with store files to the name of a deleted one succeeds (#756)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "store.zova");
+    const out = try testingDbPath(&buffers[2], tmp.sub_path[0..], "copy.zova");
+    try zova.createVectorStore(store_path);
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindVectorStore(store_path);
+    try db.exec("create table t(x); insert into t values (1)");
+    for ([_]enum { backup, compact, restore }{ .backup, .compact, .restore }) |entry| for (0..3) |round| {
+        errdefer std.debug.print("{t}, round {d}\n", .{ entry, round });
+        switch (entry) {
+            .backup => try db.backupTo(out, .{ .store_files = true }),
+            .compact => try db.compactTo(out, .{ .store_files = true }),
+            .restore => try zova.restoreBackup(main_path, out, .{ .store_files = true }),
+        }
+        {
+            var copy = try Database.open(out);
+            defer copy.deinit();
+            try copy.exec("insert into t values (2)");
+        }
+        // The files that name the copy's stores' owner stay behind.
+        try tmp.dir.access(io, "copy.vectors.default.zova-cwal-own", .{});
+        try tmp.dir.deleteFile(io, "copy.zova");
+        try tmp.dir.deleteFile(io, "copy.vectors.default.zova");
+    };
+}
+
 test "compactTo on the writer writes a standalone CWAL copy" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

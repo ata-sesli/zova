@@ -93,3 +93,9 @@ fn installRows(db: *sqlite.Database) Error!void {
 fn reserveNames(publication: *Publication, main: [:0]const u8) Error!void {
     try publication.reserve(0, main);
 }
+
+fn replaceMain(self: *CopyFiles, file: File) void {
+    self.main.remove();
+    self.main.deinit();
+    self.main = file;
+}
