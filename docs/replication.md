@@ -72,7 +72,11 @@ nothing.
 
 `disable` discards the history, removes the protection and returns the set to
 ordinary CWAL, with the same preconditions. Existing standbys cannot follow
-the set after that.
+the set after that. If another process died in the middle of binding a store,
+`disable` first undoes that bind, which returns the store file to the ordinary
+layout. If another program has the store file open, or it cannot be written,
+`disable` returns `ZOVA_BUSY` with a message that names the file, and
+replication stays enabled.
 
 A bind or a split on a replication-enabled set fails with
 `ZOVA_COMMIT_SET_NEEDS_REPAIR`, and changes nothing, when a deleted database

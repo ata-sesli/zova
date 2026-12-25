@@ -1012,11 +1012,13 @@ pub fn reconcile(conn: *Conn) Error!void {
             // The store may be another set's by now (#710).
             const ours = conn.has(slot) or !cwal.os.exists(path) or blk: {
                 claim = conn.claimDeadBind(path) catch |err| {
+                    if (err == error.Busy) deadBindDetail(path);
                     return mapError(err);
                 };
                 break :blk claim != null;
             };
             if (ours and !unprotectCandidate(conn, slot, path)) {
+                deadBindDetail(path);
                 return error.Busy;
             }
         }
@@ -2349,6 +2351,11 @@ pub fn protectCandidate(path: [:0]const u8) Error!void {
     protect.protect(path, null) catch |err| return mapProtectError(err);
 }
 
+/// The detail of a dead bind that could not be undone now (#707).
+fn deadBindDetail(path: []const u8) void {
+    filesystem.setDetail(error.Busy, "a bind of {s} was interrupted, and undoing it needs that file, which another program has open or this process cannot change; close the other program or make the file writable, and try again", .{path});
+}
+
 /// The undo of `protectCandidate`, for a bind that never activated: a
 /// TRUNCATE checkpoint of the candidate if this handle has it attached (a
 /// dead activation's dropped frames), then the plain layout. False if it
@@ -2360,10 +2367,7 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     // Never protected: the frames of the hidden name are a deleted
     // database's (#706). A candidate has none there while its header is plain.
     if ((leftReplicationWal(path) catch return false) and !(isProtected(path) catch return false) and !mutated("undo-stops-at-left-wal")) return true;
-    protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch |err| {
-        if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
-        return false;
-    };
+    protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch return false;
     if (conn.has(slot)) cwal.setFileProtection(conn, slot, false);
     return true;
 }
@@ -3982,12 +3986,22 @@ pub fn commitToken(conn: *Conn) Error!HistoryPosition {
 /// other handle has it open and no prepared transaction is outstanding
 /// (`Busy` otherwise): `rollBackReplication` under `-alive` held
 /// exclusively. Nothing to do on a disabled set.
+///
+/// A bind that died left its store protected, and only a set that still
+/// replicates undoes that (#707), so the disable does it first: `Busy`, with
+/// replication on and the store named, if it cannot now.
 pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    if (try replicationLayout(conn, db) == .disabled) return;
+    const layout = try replicationLayout(conn, db);
+    if (layout == .disabled) return;
+    if (layout == .enabled and !mutated("disable-keeps-dead-bind")) {
+        try lockGate(conn);
+        defer unlockGate(conn);
+        try reconcile(conn);
+    }
     try rollBackReplication(conn, db);
     // No history is left to need them (#411).
     cwal.Conn.removeRetired(conn.paths[0]);

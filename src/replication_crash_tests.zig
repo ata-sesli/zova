@@ -6469,7 +6469,63 @@ test "#706 a database that an earlier version left with a dead bind beside such 
     try db.bindNamedStore(.vector, "img", s.store);
 }
 
-test "#706 mutation: a bind that ignores a left WAL is caught" {
+test "#707 a disable after another handle's bind died: the store is plain again and can be bound" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: BindScenario.Context = .{};
+    var killed: usize = 0;
+    for (1..max_runs) |at| {
+        var s: BindScenario = undefined;
+        try s.init(&context);
+        defer s.deinit();
+        errdefer std.debug.print("#707 bind, then a disable, kill at event {d}\n", .{at});
+        const job = s.job();
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", bind_loss_tags }, try crashAtEnv(&at_buffer, at) }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        try db.disableReplication();
+        try testing.expect(!try cwal_set.isProtected(s.store));
+        if (db.storeView(.vector, "img")) |_| {} else |err| {
+            if (err != error.BoundStoreNotFound) return err;
+            try db.bindNamedStore(.vector, "img", s.store);
+        }
+        if (outcome == .finished) return testing.expect(killed > 0);
+        killed += 1;
+    }
+    return error.SweepTooLong;
+}
+
+test "#707 a disable that cannot undo a dead bind now fails with Busy, names the store and leaves replication on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: BindScenario.Context = .{};
+    var s: BindScenario = undefined;
+    try s.init(&context);
+    defer s.deinit();
+    var db = try export_tests.open(s.set.main);
+    defer db.deinit();
+    const job = s.job();
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "bind-protected" }}, &job));
+    {
+        // Another program holds the store, as a bind of another database
+        // does while it looks at it.
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const own = try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-own", .{s.store}, 0);
+        const fd = try cwal.os.open(own, .{ .access = .read_write });
+        defer cwal.os.close(fd);
+        try cwal.os.lockFile(fd, .exclusive, .no_wait);
+        _ = zova.takeErrorDetail(error.Busy);
+        try testing.expectError(error.Busy, db.disableReplication());
+        try expectDetail(error.Busy, &.{s.store});
+    }
+    try testing.expect(db.replicationEnabled());
+    try db.exec("insert into t values (999, 'still on')");
+    _ = try export_tests.cut(&db);
+    try db.disableReplication();
+    try testing.expect(!try cwal_set.isProtected(s.store));
+}
+
+test "#706 and #707 mutations: a bind that ignores a left WAL and a disable that keeps a dead bind are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     {
         var s: OwnerScenario = undefined;
@@ -6484,6 +6540,21 @@ test "#706 mutation: a bind that ignores a left WAL is caught" {
         defer testing.allocator.free(after);
         try testing.expect(!std.mem.eql(u8, before, after));
     }
+    const context: BindScenario.Context = .{};
+    var s: BindScenario = undefined;
+    try s.init(&context);
+    defer s.deinit();
+    var db = try export_tests.open(s.set.main);
+    defer db.deinit();
+    const job = s.job();
+    try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "bind-protected" }}, &job));
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "disable-keeps-dead-bind" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    try db.disableReplication();
+    try testing.expect(try cwal_set.isProtected(s.store));
+    // As a version before #707 left it: the bind repairs the store.
+    try db.bindNamedStore(.vector, "img", s.store);
+    try testing.expect(!try cwal_set.isProtected(s.store));
 }
 
 test "#575 mutations: a candidate left protected by an undo or by the reconcile of an abandoned bind, a store bound unprotected and a cut that skips the new store are caught" {
