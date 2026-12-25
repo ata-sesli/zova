@@ -9535,6 +9535,10 @@ pub const Conn = struct {
         {
             conn.internal = true;
             defer conn.internal = false;
+            // The application asks how many rows its own writes changed.
+            const changes = c.sqlite3_changes64(conn.db);
+            const total_changes = c.sqlite3_total_changes64(conn.db);
+            defer zova_set_changes(conn.db, changes, total_changes);
             for (0..max_members) |m| {
                 if (mask & slotBit(m) == 0) continue;
                 var buf: [160]u8 = undefined;
@@ -12148,6 +12152,9 @@ pub const Conn = struct {
 /// through which a resolution applies a prepare's images (#401).
 extern fn zova_page_apply_register(db: ?*c.sqlite3) c_int;
 extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, out: ?*anyopaque, out_len: c_int) c_int;
+
+/// SQLite helper (`zova_sqlite.c`).
+extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

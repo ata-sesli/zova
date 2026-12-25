@@ -855,6 +855,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
         .context = coordination,
         .begin = begin,
         .prepare_commit = prepareCommit,
+        .at_start = atStart,
         .end_commit = endCommit,
         .commit_refused = commitRefused,
         .footprint_violation = footprintViolation,
@@ -991,12 +992,10 @@ pub fn reconcile(conn: *Conn) Error!void {
 // `beginImmediate`, `commit`, `savepoint`, `releaseSavepoint`,
 // `setAuthorizer` and the start and end of every query here.
 
-/// The coordinator a CWAL handle installs on its connection, and the
-/// savepoints `savepoint` started in its open transaction.
+/// The coordinator a CWAL handle installs on its connection.
 const Coordination = struct {
     coordinator: sqlite.Coordinator,
     conn: *Conn,
-    savepoints: Savepoints = .{},
     /// `loadSchemas`'s statement, once prepared.
     schemas: ?*sqlite.c.sqlite3_stmt = null,
     /// The statements `keptStatement` keeps, replaced in turn.
@@ -1050,48 +1049,6 @@ fn keptStatement(context: *anyopaque, sql: [:0]const u8) ?*?*sqlite.c.sqlite3_st
     }
     return null;
 }
-
-/// The savepoints of the open transaction that came through `savepoint`,
-/// outermost first, to tell a `RELEASE` that commits (of the outermost
-/// savepoint, when it started the transaction) from one that does not and
-/// so needs no commit markers (#303). A `ROLLBACK TO` keeps the savepoints
-/// inside it here; a later release still finds the right one, as it
-/// searches from the innermost. A savepoint that SQL text started is not
-/// here, and its release is taken as one that may commit.
-const Savepoints = struct {
-    const capacity = 32;
-    names: [capacity][64]u8 = undefined,
-    lens: [capacity]u8 = undefined,
-    len: usize = 0,
-    /// The outermost savepoint started the transaction.
-    started: bool = false,
-    /// One could not be recorded: every release may commit.
-    overflow: bool = false,
-
-    fn push(self: *Savepoints, name: []const u8, starts: bool) void {
-        if (self.len == 0) self.started = starts;
-        if (self.len == capacity or name.len == 0 or name.len > self.names[0].len) {
-            self.overflow = true;
-            return;
-        }
-        @memcpy(self.names[self.len][0..name.len], name);
-        self.lens[self.len] = @intCast(name.len);
-        self.len += 1;
-    }
-
-    /// Whether releasing `name` may commit. Forgets it and the savepoints
-    /// inside it. Names compare as SQLite compares them, ignoring ASCII case.
-    fn release(self: *Savepoints, name: []const u8) bool {
-        var index = self.len;
-        while (index > 0) {
-            index -= 1;
-            if (!std.ascii.eqlIgnoreCase(self.names[index][0..self.lens[index]], name)) continue;
-            self.len = index;
-            return self.overflow or (index == 0 and self.started);
-        }
-        return true;
-    }
-};
 
 fn coordinationFrom(context: *anyopaque) *Coordination {
     return @ptrCast(@alignCast(context));
@@ -1179,7 +1136,7 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
     // do so before anything changes: the protocol's begins end a transaction
     // they find open when they fail, which would be the caller's (#496).
     if (!inQueryRead(conn) and sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return db.exec("begin");
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     const declared: ?Conn.Masks = if (footprint) |f| .{ .read = f.read, .write = f.write } else null;
     if (inQueryRead(conn)) {
@@ -1231,15 +1188,13 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
             if (inStatement(coordination)) return db.execKept(sql);
             return if (writeInRead(conn)) error.Busy else error.Misuse;
         }
-        try db.execKept(sql);
-        coordination.savepoints.push(savepointName(sql), false);
-        return;
+        return db.execKept(sql);
     }
     forgetEnded(conn);
     // SQLite refuses it (`Busy`).
     if (conn.writeRunning()) return db.execKept(sql);
     conn.statement_read = null;
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     if (conn.role != .writer) {
         conn.beginReadAs(0, sql) catch |err| return stepError(conn, err);
@@ -1248,12 +1203,6 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     conn.beginOccAs(sql) catch |err| return stepError(conn, err);
     // A transaction a savepoint starts declares no footprint.
     conn.declare(null);
-    coordination.savepoints.push(savepointName(sql), true);
-}
-
-fn savepointName(sql: []const u8) []const u8 {
-    const prefix = "savepoint ";
-    return if (std.mem.startsWith(u8, sql, prefix)) sql[prefix.len..] else "";
 }
 
 /// Before the first step of a query in autocommit mode: SQLite would start
@@ -1269,7 +1218,7 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
         conn.joined = true;
         return;
     }
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
@@ -1293,7 +1242,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     // transaction, and nothing may join it before the caller's rollback.
     if (coordination.conflicted) {
         if (!sqlite.isRollback(statement)) return error.Conflict;
-        coordination.savepoints = .{};
+        coordination.coordinator.lost = false;
         coordination.conflicted = false;
         coordination.preparable = false;
         return true;
@@ -1312,9 +1261,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
         try joinWrite(coordination, kind, std.mem.span(text));
         return true;
     }
-    // A statement in autocommit mode: no savepoint of an earlier
-    // transaction is open any more.
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
     if (conn.role != .writer) {
@@ -1388,6 +1335,7 @@ fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
 /// SQLite helpers (`zova_sqlite.c`).
 extern fn zova_temp_write_reads(statement: *sqlite.c.sqlite3_stmt) c_int;
 extern fn zova_prepare_again(statement: *sqlite.c.sqlite3_stmt) c_int;
+extern fn zova_release_ends(db: *sqlite.c.sqlite3, name: ?[*:0]const u8) c_int;
 
 /// Whether `statement` writes only TEMP tables and may read a member. One
 /// that SQLite prepares again before it runs, because a schema changed, is
@@ -1417,7 +1365,7 @@ fn joinWrite(coordination: *Coordination, kind: StatementKind, sql: [:0]const u8
     conn.joined = true;
     // The caller's commit writes markers of its own.
     conn.endCommit();
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     // From here on the caller decides whether the write is kept.
     conn.writer = null;
@@ -1474,7 +1422,7 @@ fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.
     }
     _ = adoptStatementRead(conn);
     conn.declare(null);
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     return true;
 }
@@ -1596,7 +1544,7 @@ fn adoptWrite(coordination: *Coordination, immediate: bool) sqlite.Error!void {
     if (immediate) conn.reserveAll(true) catch |err| return stepError(conn, err);
     _ = adoptStatementRead(conn);
     coordination.coordinator.wrote = false;
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     coordination.preparable = false;
     conn.writer = null;
 }
@@ -1615,7 +1563,7 @@ fn adoptStatementRead(conn: *Conn) bool {
     return sqlite.c.sqlite3_get_autocommit(conn.db) == 0;
 }
 
-fn prepareCommit(context: *anyopaque, release: ?[]const u8) sqlite.Error!void {
+fn prepareCommit(context: *anyopaque, release: ?[:0]const u8) sqlite.Error!void {
     const conn = connFrom(context);
     if (coordinationFrom(context).conflicted) return error.Conflict;
     // The open transaction is a query's own read, not the caller's: as
@@ -1625,10 +1573,15 @@ fn prepareCommit(context: *anyopaque, release: ?[]const u8) sqlite.Error!void {
     if (inQueryRead(conn)) return if (release != null and inStatement(coordinationFrom(context))) {} else error.SqliteError;
     if (conn.role != .writer) return;
     // A release inside the transaction commits nothing: its markers would
-    // be rewritten by the commit that ends it.
-    const commits = if (release) |name| coordinationFrom(context).savepoints.release(name) else true;
+    // be rewritten by the commit that ends it (#303). SQLite's own list of
+    // savepoints tells which one ends it (#732).
+    const commits = if (release) |name| zova_release_ends(conn.db.?, name.ptr) != 0 else true;
     if (commits) conn.writeMarkers() catch |err| return stepError(conn, err);
     checkFootprint(conn);
+}
+
+fn atStart(context: *anyopaque) bool {
+    return zova_release_ends(connFrom(context).db.?, null) != 0;
 }
 
 /// Load every schema SQLite has not loaded: preparing a statement that
@@ -1727,7 +1680,7 @@ fn onConflict(context: *anyopaque, in_transaction: bool) void {
     if (!in_transaction) return;
     conn.statement_read = null;
     conn.rollbackOpen();
-    coordination.savepoints = .{};
+    coordination.coordinator.lost = false;
     conn.endCommit();
     coordination.conflicted = true;
 }

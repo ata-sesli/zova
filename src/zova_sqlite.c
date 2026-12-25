@@ -599,3 +599,30 @@ int zova_prepare_again(sqlite3_stmt *pStmt){
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
+
+/* Savepoints (#732): 1 if `RELEASE zName` would end the transaction, as
+** OP_Savepoint decides it (S4 item 19): the savepoint is the outermost one
+** and started the transaction. `zName` is the name without quotes; NULL
+** takes the innermost savepoint. */
+int zova_release_ends(sqlite3 *db, const char *zName){
+  const Savepoint *p;
+  int ends;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.pSavepoint, isTransactionSavepoint; struct Savepoint. */
+  p = db->pSavepoint;
+  if( zName ) while( p && sqlite3StrICmp(p->zName, zName) ) p = p->pNext;
+  ends = p && p->pNext==0 && db->isTransactionSavepoint;
+  sqlite3_mutex_leave(db->mutex);
+  return ends;
+}
+
+/* Commit markers (#659): what sqlite3_changes64 and sqlite3_total_changes64
+** return from now on, so that an update which the application did not make
+** leaves its counts alone. */
+void zova_set_changes(sqlite3 *db, sqlite3_int64 nChange, sqlite3_int64 nTotalChange){
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.nChange, nTotalChange. */
+  db->nChange = nChange;
+  db->nTotalChange = nTotalChange;
+  sqlite3_mutex_leave(db->mutex);
+}
