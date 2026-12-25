@@ -111,8 +111,9 @@ A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
 
 `enableReplication` runs on a CWAL writer with the set alone. If a deleted
 database left a `-zwal` file with commits at the name of a file of the set, it
-fails with `CommitSetNeedsRepair` and changes nothing. Otherwise it goes on in
-this order:
+fails with `CommitSetNeedsRepair` and changes nothing. If the process cannot
+write a file or directory of the set, it fails with `ReadOnly` and changes
+nothing. Otherwise it goes on in this order:
 
 1. Remove any leftover `<main>-repl/` directory.
 2. Write the node state `<main>-node` with role `enabling` and a new history
@@ -132,11 +133,13 @@ then the node state accepts main's id if it is `current` or `base`.
 A bind or a split on a replication-enabled set makes the same check for the
 store's file before it creates or writes anything.
 
-`disableReplication` first undoes a bind that died (its store is protected and
-listed only by the pending key), or fails with `Busy` and leaves replication
-on. Then it writes role `disabling`, removes `<main>-repl/` (the
-history ends there), checkpoints every member, removes the protection of each
-store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
+`enableReplication` first undoes a bind that died (its store is listed only by
+the pending key), or fails with `Busy` and leaves replication off.
+
+`disableReplication` does the same (the store is then protected as well), or
+fails with `Busy` and leaves replication on. Then it writes role `disabling`,
+removes `<main>-repl/` (the history ends there), checkpoints every member,
+removes the protection of each store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
 sync the file, rename `-zwal` to `-wal`, sync the directory), and writes
 role `disabled`. The `-zwal` file is synced before the header because the
 checkpoint truncated it without a sync. Earlier 2.0 pre-releases wrote the

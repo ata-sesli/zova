@@ -1026,7 +1026,11 @@ pub fn reconcile(conn: *Conn) Error!void {
             }
         }
         var db = connection(conn);
-        try deletePendingKey(&db);
+        deletePendingKey(&db) catch |err| {
+            // Main is written, and a prepared transaction may hold it.
+            if (err == error.Busy) filesystem.setDetail(error.Busy, "a bind of {s} was interrupted, and undoing it writes the main database, which a prepared transaction holds or another writer is using; resolve that transaction, or try again", .{listing.paths[@ctz(abandoned)].?});
+            return err;
+        };
         change.remove |= abandoned & page.present;
     }
     if (change.grow | change.remove | change.activate != 0) {
@@ -2033,6 +2037,63 @@ fn slotBit(slot: i64) Error!u32 {
     return @as(u32, 1) << @intCast(slot);
 }
 
+/// Before bind step 5: refuse a file at `path` that is not the store the
+/// bind expects while the refusal still leaves no trace (#754). The claim
+/// creates lock files beside the path, and SQLite's open creates a missing
+/// database: an empty file where another database's store is missing makes
+/// that database fail as a damaged set. Changes no file. A store that was
+/// claimed before has its lock files, so `prepareStore` checks it instead,
+/// with the store claimed; so it does with one that another connection
+/// keeps busy.
+pub fn refuseOtherFile(path: [:0]const u8, identity: anytype) Error!void {
+    if (mutated("bind-claims-any-file")) return;
+    const magic = "SQLite format 3\x00";
+    var header: [magic.len]u8 = undefined;
+    switch (try readDatabaseBytes(path, &header, 0)) {
+        .missing => {
+            // `CantOpen` where the directory is missing too.
+            const err = if (paths.ensurePathExists(path)) |_| error.NotZovaDatabase else |err| err;
+            filesystem.setDetail(err, "there is no file at {s}; nothing was bound and nothing was changed", .{path});
+            return err;
+        },
+        .short => return otherFile(path),
+        .full => if (!std.mem.eql(u8, &header, magic)) return otherFile(path),
+    }
+    if (try isProtected(path) or cwal.wasClaimed(path)) return;
+    while (true) {
+        const frames = cwal.hasFrames(path) catch |err| return mapError(err);
+        checkQuietly(path, identity) catch |err| switch (err) {
+            error.Busy, error.Locked => return,
+            else => {
+                // Without frames the file was read without locks. Another
+                // connection may have begun to write it meanwhile.
+                if (!frames and cwal.hasFrames(path) catch false) continue;
+                return err;
+            },
+        };
+        break;
+    }
+    if (filesystem.isWritable(path)) return;
+    filesystem.setDetail(error.ReadOnly, "{s} is not writable; nothing was bound and nothing was changed", .{path});
+    return error.ReadOnly;
+}
+
+fn checkQuietly(path: [:0]const u8, identity: anytype) Error!void {
+    var store = try openQuietly(path);
+    defer store.deinit();
+    try checkIdentity(&store, path, identity);
+}
+
+/// `identity.check`, naming the file it refuses.
+fn checkIdentity(store: *sqlite.Database, path: []const u8, identity: anytype) Error!void {
+    identity.check(store) catch |err| return if (err == error.NotZovaDatabase) otherFile(path) else err;
+}
+
+fn otherFile(path: []const u8) Error {
+    filesystem.setDetail(error.NotZovaDatabase, "{s} is not a Zova store of the kind to bind; nothing was bound", .{path});
+    return error.NotZovaDatabase;
+}
+
 /// Bind step 5 (section 4.3): claim the store file at `path` for `slot`
 /// (`MemberOwned` when another set owns it), then, through a plain
 /// connection outside the set, put it in WAL mode with an empty WAL and its
@@ -2050,7 +2111,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     if (try isProtected(path)) try repairOrphan(conn, slot, path, identity) else try refuseListedStore(conn, slot, path);
     var store = try sqlite.Database.open(path);
     defer store.deinit();
-    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try identity.check(&store);
+    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try checkIdentity(&store, path, identity);
     conn.recordClaim(slot, path) catch |err| return mapError(err);
     try syncFully(&store);
     if (mutated("no-prepare-truncate")) return;
@@ -2201,7 +2262,7 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     {
         var store = try openImmutable(path);
         defer store.deinit();
-        try identity.check(&store);
+        try checkIdentity(&store, path, identity);
     }
     conn.recordClaim(slot, path) catch |err| return mapError(err);
     protect.unprotect(path, null) catch |err| return mapProtectError(err);
@@ -2245,6 +2306,19 @@ pub fn refuseBindDuringExport(conn: *Conn) Error!void {
     if (conn.replExportRunning() catch |err| return mapError(err)) {
         filesystem.setDetail(error.Busy, "a bootstrap export is copying the set; bind the store after it ends", .{});
         return error.Busy;
+    }
+}
+
+/// A bind reads every member under reservations, which a member with a
+/// read-only wal-index refuses however often it is tried (#751): `ReadOnly`,
+/// its detail naming the file. One that became read-only after this handle
+/// opened it does not mind.
+pub fn refuseBindBesideReadOnly(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot) or !conn.indexReadOnly(slot)) continue;
+        filesystem.setDetail(error.ReadOnly, "{s} was not writable when this handle opened the set; no store was bound and nothing was changed; make it, its -wal and its -shm writable, then open the set again", .{conn.paths[slot]});
+        return error.ReadOnly;
     }
 }
 
@@ -3153,9 +3227,12 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// it adopts the new history later (`adopt`). Steps, each durable before
 /// the next:
 ///
-/// 1. Hold `-alive` exclusively (`Conn.holdAloneOverPrepares`); undo an
-///    interrupted transition (`rollBackReplication`); refuse a hidden WAL a
-///    deleted database left (`refuseLeftReplicationWals`); check every
+/// 1. Hold `-alive` exclusively (`Conn.holdAloneOverPrepares`); undo a bind
+///    that died (`undoDeadBind`), as any open does, so what follows sees only
+///    members; refuse a set with a file this process cannot write
+///    (`requireTransitionFiles`); undo an interrupted transition
+///    (`rollBackReplication`); refuse a hidden WAL a deleted database left
+///    (`refuseLeftReplicationWals`); check every
 ///    outstanding prepare (`checkOutstandingPrepares`, #416), which the
 ///    enable carries along with its hold; remove a `<main>-repl/` a crashed
 ///    enable or disable left, never reusing it.
@@ -3185,11 +3262,11 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     // Writes no held member, and a write of one is still refused.
     if (!(conn.holdAloneOverPrepares() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    switch (try replicationLayout(conn, db)) {
-        .enabled => return,
-        .interrupted => try rollBackReplication(conn, db),
-        .disabled => {},
-    }
+    const layout = try replicationLayout(conn, db);
+    if (layout == .enabled) return;
+    if (layout == .disabled and !mutated("enable-keeps-dead-bind")) try undoDeadBind(conn);
+    try requireTransitionFiles(conn, .enable);
+    if (layout == .interrupted) try rollBackReplication(conn, db);
     try refuseLeftReplicationWals(conn, left_wal);
     try checkOutstandingPrepares(conn, .enable);
     // Retired sidecars of an earlier history (#411).
@@ -3226,6 +3303,17 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     };
 }
 
+/// Before an enable or a disable of replication, for a handle that has the
+/// set alone: finish or undo the membership change of a process that died
+/// (`reconcile`). The page still lists the store of a dead bind, so an
+/// enable would protect it (#753) and a disable would leave it protected
+/// (#707), and no other database could bind it.
+fn undoDeadBind(conn: *Conn) Error!void {
+    try lockGate(conn);
+    defer unlockGate(conn);
+    try reconcile(conn);
+}
+
 /// Fails with `CommitSetNeedsRepair` when a deleted replicating database
 /// left its WAL, with commits, at the name of a member (#705). `protect`
 /// refuses that file, and so does the rollback of the enable, so an enable
@@ -3249,6 +3337,72 @@ pub fn refuseLeftStoreWal(path: []const u8) Error!void {
     if (mutated("bind-ignores-left-wal") or !try leftReplicationWal(path) or try isProtected(path)) return;
     filesystem.setDetail(error.CommitSetNeedsRepair, "{s}" ++ hidden_wal_suffix ++ " holds commits of another replicating database, probably a deleted one that was at {s}; the store was not bound and nothing was changed; move that file away, or delete it if you do not need its commits, then bind the store again", .{ path, path });
     return error.CommitSetNeedsRepair;
+}
+
+/// Fails with `ReadOnly`, its detail naming the file, unless this process can
+/// write everything an enable or a disable of replication writes by name
+/// (#751). One that began and then met such a file could not undo what it
+/// did either, and left a set no open accepts until the file was writable.
+/// Writes nothing.
+fn requireTransitionFiles(conn: *Conn, comptime what: enum { enable, disable }) Error!void {
+    var buffer: [max_path_bytes]u8 = undefined;
+    const file = try unwritableTransitionFile(conn, &buffer) orelse return;
+    filesystem.setDetail(error.ReadOnly, "{s} is not writable; replication was not " ++ @tagName(what) ++ "d and nothing was changed", .{file});
+    return error.ReadOnly;
+}
+
+/// Set the detail of `err`, an open refused because it could not undo an
+/// interrupted enable or disable of replication: the file this process
+/// cannot write. False, and no detail, when it can write all of them.
+pub fn unwritableTransitionDetail(conn: *Conn, err: Error) bool {
+    if (!available) unreachable;
+    var buffer: [max_path_bytes]u8 = undefined;
+    const file = (unwritableTransitionFile(conn, &buffer) catch return false) orelse return false;
+    filesystem.setDetail(err, "an enable or disable of replication was interrupted, and rolling it back needs {s} to be writable, which it is not; make it writable, then open the set read-write once, with no other handle open", .{file});
+    return true;
+}
+
+/// The first file or directory that an enable or a disable of replication,
+/// or its undo, writes, renames or removes and this process cannot: a
+/// member's directory, database file or WAL (its `-shm` stays as it is), and
+/// the replication state directory. Windows does not replace or remove a
+/// file with the read-only attribute either: there also the node state and
+/// what is in that directory. Clears this thread's detail.
+fn unwritableTransitionFile(conn: *Conn, buffer: *[max_path_bytes]u8) Error!?[]const u8 {
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        const path = conn.paths[slot];
+        if (try filesystem.classifyParent(path) != .local_writable) return std.fs.path.dirname(path) orelse ".";
+        for ([_][]const u8{ "", "-wal", hidden_wal_suffix }) |suffix| {
+            if (try unwritable(buffer, path, suffix)) |file| return file;
+        }
+    }
+    const on_windows = builtin.os.tag == .windows;
+    if (on_windows) if (try unwritable(buffer, conn.paths[0], node_state.suffix)) |file| return file;
+    const dir = std.fmt.bufPrint(buffer, "{s}" ++ repl_state.dir_suffix, .{conn.paths[0]}) catch return error.CantOpen;
+    if (!filesystem.canAccess(dir, .{})) return null;
+    if (try filesystem.classify(dir) != .local_writable) return dir;
+    if (on_windows) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return error.CantOpen;
+        defer handle.close(io);
+        var entries = handle.iterate();
+        while (entries.next(io) catch return error.CantOpen) |entry| {
+            var name: [max_path_bytes]u8 = undefined;
+            const file = std.fmt.bufPrint(&name, "{s}/{s}", .{ dir, entry.name }) catch return error.CantOpen;
+            if (filesystem.isWritable(file)) continue;
+            @memcpy(buffer[0..file.len], file);
+            return buffer[0..file.len];
+        }
+    }
+    return null;
+}
+
+/// `path` with `suffix`, in `buffer`, if that file exists and this process
+/// cannot write it.
+fn unwritable(buffer: *[max_path_bytes]u8, path: []const u8, suffix: []const u8) Error!?[]const u8 {
+    const file = std.fmt.bufPrint(buffer, "{s}{s}", .{ path, suffix }) catch return error.CantOpen;
+    return if (filesystem.canAccess(file, .{}) and !filesystem.isWritable(file)) file else null;
 }
 
 /// Steps 4 to 6 of `enableReplication`.
@@ -4087,6 +4241,9 @@ pub fn commitToken(conn: *Conn) Error!HistoryPosition {
 /// A bind that died left its store protected, and only a set that still
 /// replicates undoes that (#707), so the disable does it first: `Busy`, with
 /// replication on and the store named, if it cannot now.
+///
+/// `ReadOnly`, with replication on, if this process cannot write a file the
+/// disable writes (`requireTransitionFiles`).
 pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
@@ -4094,11 +4251,8 @@ pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     defer conn.releaseAlone() catch {};
     const layout = try replicationLayout(conn, db);
     if (layout == .disabled) return;
-    if (layout == .enabled and !mutated("disable-keeps-dead-bind")) {
-        try lockGate(conn);
-        defer unlockGate(conn);
-        try reconcile(conn);
-    }
+    if (layout == .enabled and !mutated("disable-keeps-dead-bind")) try undoDeadBind(conn);
+    try requireTransitionFiles(conn, .disable);
     try rollBackReplication(conn, db);
     // No history is left to need them (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
@@ -4126,7 +4280,10 @@ pub fn finishReplicationTransition(conn: *Conn, db: *sqlite.Database) Error!void
     if (!((if (unfinished) conn.holdAloneOverPrepares() else conn.holdAlone()) catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     if (try replicationLayout(conn, db) != .interrupted) return;
-    try rollBackReplication(conn, db);
+    rollBackReplication(conn, db) catch |err| {
+        if (err == error.CantOpen) _ = unwritableTransitionDetail(conn, err);
+        return err;
+    };
 }
 
 /// Return the set to the disabled layout, in the reverse order of

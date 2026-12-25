@@ -3257,6 +3257,14 @@ pub fn hasFrames(path: []const u8) Error!bool {
     return @max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size;
 }
 
+/// Whether a set ever claimed the store at `path`: a claim creates its
+/// owner file, which stays.
+pub fn wasClaimed(path: []const u8) bool {
+    var buf: [1100]u8 = undefined;
+    const own = bufPrintZ(&buf, "{s}-cwal-own", .{path}) catch return false;
+    return os.exists(own);
+}
+
 /// A connection to a database that no handle has open, which sees its WAL
 /// and changes no file (`ownMember`). Busy if another connection has it open.
 pub fn readAlone(path: [:0]const u8) Error!*c.sqlite3 {
@@ -7395,6 +7403,18 @@ pub const Conn = struct {
             if (tries > 100_000) return error.ProtocolViolation;
             os.sleepUs(10);
         }
+    }
+
+    /// Whether this handle can only read the wal-index of member `m`, as
+    /// for a file that was read-only when SQLite made its `-shm`. A declared
+    /// transaction that reads the member then ends in `Busy`: `shmOf` does
+    /// not take a wal-index it cannot write.
+    pub fn indexReadOnly(conn: *Conn, m: usize) bool {
+        const f = conn.member_db[m] orelse return false;
+        if (f.shm0 != null) return false;
+        var region: ?*volatile anyopaque = null;
+        // Or its extended code READONLY_CANTINIT, when no other process has it.
+        return realMethods(f).xShmMap.?(f.real, 0, shm_region_size, 0, &region) & 0xff == c.SQLITE_READONLY;
     }
 
     fn needRebuild(conn: *Conn, m: usize) Error {

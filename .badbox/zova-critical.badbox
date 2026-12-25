@@ -228,6 +228,63 @@ rule zig/bind-without-left-wal-check for zig {
   }
 }
 
+# #751: an enable and a disable of replication recorded that they had begun, then
+# met a member file they could not write. The undo met it too, and no open could
+# go on until the file was writable.
+rule zig/transition-without-writable-check for zig {
+  summary "A replication transition starts without looking for files it cannot write"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\brollBackReplication$"
+  where group lacks any {
+    code(conn, what) `requireTransitionFiles(conn, what)`
+    code(conn, err) `unwritableTransitionDetail(conn, err)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `requireTransitionFiles` before the node state is written; an undo at open names the file with `unwritableTransitionDetail`"
+    evidence "transitions without the check"
+  }
+}
+
+# #707, #753: an enable or a disable of replication went by the set's member page
+# while it still listed the store of a bind that died. That store ended up
+# protected, listed by no database, and no other database could bind it.
+rule zig/transition-keeps-dead-bind for zig {
+  summary "A replication transition starts without undoing a dead bind"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\brequireTransitionFiles$"
+  where group lacks any {
+    code(conn) `undoDeadBind(conn)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `undoDeadBind` first; the member page can still list the store of a bind that died"
+    evidence "transitions without the undo"
+  }
+}
+
+# #754: a bind claimed whatever was at the path. A missing file was created empty,
+# where another database's store belonged, and that database then failed.
+rule zig/claim-without-file-check for zig {
+  summary "A bind claims a store file before looking at what is there"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)prepareStore$"
+  where group lacks any {
+    code(path, identity) `cwal_set.refuseOtherFile(path, identity)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `refuseOtherFile` first; the claim and SQLite's open create files at the path"
+    evidence "claims without the check"
+  }
+}
+
 # #716: a bind put the commit marker of a store that another set still listed back
 # to 0. The bind died, and that set's recovery dropped part of a commit.
 rule zig/marker-reset-without-list-check for zig {
@@ -451,6 +508,30 @@ test zig/bind-without-left-wal-check "reports a bind without the check" {
   expect findings 1
 }
 test zig/bind-without-left-wal-check "accepts a bind that checks first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/transition-without-writable-check "reports a transition without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/transition-without-writable-check "accepts a check first, and an undo that names the file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/transition-keeps-dead-bind "reports a transition without the undo" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/transition-keeps-dead-bind "accepts an undo first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/claim-without-file-check "reports a claim without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/claim-without-file-check "accepts a check first" {
   input "fixtures/good.zig"
   expect findings 0
 }

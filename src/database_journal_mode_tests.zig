@@ -284,6 +284,12 @@ test "journal mode: bind refuses a foreign store before it changes the store's j
         const objects = try paths.path(1, "objects.zova");
         const vectors = try paths.path(2, "vectors.zova");
         const copy = try paths.path(3, "objects-copy.zova");
+        // Claimed before, so a CWAL bind checks them once it has claimed
+        // them; the #754 tests cover the check before the claim.
+        inline for (.{ "vectors", "objects-copy" }) |name| {
+            const own = try paths.path(4, name ++ ".zova-cwal-own");
+            try std.Io.Dir.cwd().writeFile(@import("database/paths.zig").defaultIo(), .{ .sub_path = own, .data = "" });
+        }
 
         var db = try Database.createWithOptions(main_path, .{ .commit_protocol = protocol });
         defer db.deinit();

@@ -74,8 +74,23 @@ fn acquireMember(conn: *Conn, path: []const u8, id: []const u8) Error!c_int {
 
 fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
     try cwal_set.refuseLeftStoreWal(path);
+    try cwal_set.refuseOtherFile(path, identity);
     try cwal_set.prepareStore(conn, path);
     try cwal_set.writePendingKey(&self.sqlite_db, path);
+}
+
+fn endReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (try replicationLayout(conn, db) == .disabled) return;
+    try undoDeadBind(conn);
+    try requireTransitionFiles(conn, .disable);
+    try rollBackReplication(conn, db);
+}
+
+fn undoReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    rollBackReplication(conn, db) catch |err| {
+        _ = unwritableTransitionDetail(conn, err);
+        return err;
+    };
 }
 
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {

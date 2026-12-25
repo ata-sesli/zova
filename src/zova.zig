@@ -1801,7 +1801,7 @@ pub const Database = struct {
         // the sidecar's (#363): the layout does not apply to it.
         if (!cwal_set.isStandby(conn) and try cwal_set.replicationLayout(conn, &raw) == .interrupted) {
             if (!cwal_set.isWriter(conn)) {
-                filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
+                if (!cwal_set.unwritableTransitionDetail(conn, error.CommitSetNeedsRepair)) filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
                 return error.CommitSetNeedsRepair;
             }
             if (cwal_set.mutated("reenable-before-rollback")) try cwal_set.translatePrepares(conn);
@@ -2134,7 +2134,11 @@ pub const Database = struct {
     /// or repair the set. A `<file>-zwal` with commits that a deleted
     /// database left at the name of a member also fails it before anything
     /// changes (`CommitSetNeedsRepair`, with a detail naming the file): move
-    /// that file away. Nothing to do on an enabled set. A crash at any step is rolled back by the
+    /// that file away. So does a file or directory of the set that this
+    /// process cannot write (`ReadOnly`, with a detail naming it), and so does
+    /// a bind that died and cannot be undone now, because a prepared
+    /// transaction holds main (`Busy`, with a detail naming the store).
+    /// Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         // First: once the transition has begun, the handle has no tracker.
@@ -2145,7 +2149,7 @@ pub const Database = struct {
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &left_wal) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged or left_wal;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.ReadOnly or left_wal;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -2157,7 +2161,9 @@ pub const Database = struct {
     /// every file, and return main to `commit_protocol = 'cwal-2'`; then
     /// open the set again through this handle. Preconditions as
     /// `enableReplication`, and `Busy` while a prepared transaction is
-    /// outstanding. Nothing to do on a set without replication.
+    /// outstanding. A file or directory of the set that this process cannot
+    /// write fails it before anything changes (`ReadOnly`, with a detail
+    /// naming it). Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
@@ -2166,7 +2172,8 @@ pub const Database = struct {
         cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
             // `Busy` after the disable began (Windows, a file another program
             // keeps open): the next read-write open finishes it.
-            if (err == error.Busy and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
+            const refused = err == error.Busy or err == error.ReadOnly;
+            if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);
@@ -3771,9 +3778,12 @@ pub const Database = struct {
     /// moves it instead). Fails with `InvalidArgument` for a name outside
     /// `[a-z][a-z0-9_]{0,31}`, `BoundStoreExists` when `(kind, name)` is
     /// bound or the file is already bound to this database, and
-    /// `BoundStoreLimit` when every slot is taken. The store is attached as
-    /// schema `<kind>_store` for `default` and `<kind>_store_<name>`
-    /// otherwise.
+    /// `BoundStoreLimit` when every slot is taken. A path without a file, or
+    /// with one that is no store of `kind`, fails with `NotZovaDatabase` and
+    /// is left as it was. The store is attached as schema `<kind>_store` for `default` and `<kind>_store_<name>`
+    /// otherwise. On a CWAL set a bound store that was not writable when this
+    /// handle opened the set can fail a bind and a split with `ReadOnly`, the
+    /// store named and nothing changed.
     pub fn bindNamedStore(self: *Database, kind: StoreKind, name: []const u8, path: [:0]const u8) Error!void {
         return switch (kind) {
             inline else => |k| self.bindStore(k, name, path),
@@ -4746,6 +4756,13 @@ pub const Database = struct {
         }
     };
 
+    /// Step 5 of `bindStoreCwal`. A file this call did not create is checked
+    /// before anything is created beside it (#754).
+    fn takeStore(conn: anytype, slot: u8, path: [:0]const u8, identity: StoreIdentityCheck, created: bool) Error!void {
+        if (!created) try cwal_set.refuseOtherFile(path, identity);
+        try cwal_set.prepareStore(conn, slot, path, identity);
+    }
+
     /// Bind (`.bind`) or split out (`.split`) a store of a CWAL set while
     /// other handles keep the set open and writing (#295,
     /// notes/cwal-live-membership.md sections 4.3, 4.4 and 4.6). The named
@@ -4784,6 +4801,7 @@ pub const Database = struct {
         // A slot whose store was unbound since the last durable cut keeps
         // its stream until a cut ends it (#594).
         if (replicated) try cwal_set.refuseBindIntoDepartedSlot(conn, slot);
+        try cwal_set.refuseBindBesideReadOnly(conn);
         const schema = kind.schema(name, slot);
 
         // Step 5.
@@ -4809,10 +4827,10 @@ pub const Database = struct {
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
         const existing = mode == .split and !created;
-        cwal_set.prepareStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind, .unused = existing }) catch |err| {
+        takeStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind, .unused = existing }, created) catch |err| {
             // Of an existing file, only an unused store is taken.
             if (existing) switch (err) {
-                error.DestinationExists, error.MemberOwned, error.BoundStoreExists => return splitDestinationInUse(path),
+                error.DestinationExists, error.MemberOwned, error.BoundStoreExists, error.NotZovaDatabase => return splitDestinationInUse(path),
                 else => {},
             };
             return err;

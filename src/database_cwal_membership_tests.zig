@@ -2484,6 +2484,23 @@ fn stopAfterBindCommit(name: []const u8) void {
     sqlite.c.sqlite3_progress_handler(stop_handle, 1, stopStatement, null);
 }
 
+test "#754: a bind of a path without a file creates nothing there, and the mutation that claims it first does" {
+    for ([_]bool{ false, true }) |mutation| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const missing = try testingDbPath(&buffers[1], tmp.sub_path[0..], "missing.zova");
+        var db = try Database.create(main);
+        defer db.deinit();
+        try db.setCommitProtocol(.cwal);
+        if (mutation) cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "bind-claims-any-file" }});
+        defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+        try std.testing.expectError(error.NotZovaDatabase, db.bindVectorStore(missing));
+        try std.testing.expectEqual(mutation, os.exists(missing));
+    }
+}
+
 test "a bind or split whose store list cannot be read after the commit reports success (#677)" {
     for ([_]bool{ false, true }) |split| {
         errdefer std.debug.print("split: {}\n", .{split});

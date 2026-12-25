@@ -60,6 +60,11 @@ fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Erro
     try cwal_set.writePendingKey(&self.sqlite_db, path);
 }
 
+fn endReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (try replicationLayout(conn, db) == .disabled) return;
+    try rollBackReplication(conn, db);
+}
+
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
     try conn.claimMember(slot, path);
     try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
@@ -104,4 +109,10 @@ fn copyVectors(source: *sqlite.Database, destination: *sqlite.Database) Error!vo
     const started = try source.startSavepoint(copy_name);
     errdefer source.undoSavepoint(copy_name, started);
     try copyRows(source, destination);
+}
+
+fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    const layout = try replicationLayout(conn, db);
+    if (layout == .disabled) return;
+    try requireTransitionFiles(conn, .disable);
 }
