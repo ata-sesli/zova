@@ -642,6 +642,13 @@ begins and keeps it until the transaction ends:
   nothing to roll back. Meanwhile no handle can empty a member's WAL, which
   grows with every commit. Read the rows to the end, or reset or close the
   `PRAGMA`, before you go on.
+- **A `PRAGMA` whose `CHECK` constraint writes.** `integrity_check` and
+  `quick_check` evaluate `CHECK` constraints. When one calls an application
+  function that writes on the same handle, that write follows the rules for a
+  write inside a query: if a statement left open keeps an older view and
+  another handle has committed since, the `PRAGMA` fails with `Conflict`, and
+  the function has written nothing. Earlier releases returned a generic SQLite
+  error.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
