@@ -11,6 +11,8 @@ use crate::error::{invalid_argument_error, misuse_error, zova_error};
 pub struct NativeStatement {
     statement: Option<zova::SharedStatement>,
     database: Arc<DatabaseState>,
+    /// The last step returned a row, so closing a write commits it.
+    rows_left: bool,
 }
 
 impl NativeStatement {
@@ -18,6 +20,7 @@ impl NativeStatement {
         Self {
             statement: Some(statement),
             database,
+            rows_left: false,
         }
     }
 
@@ -37,8 +40,14 @@ impl NativeStatement {
 #[napi]
 impl NativeStatement {
     #[napi]
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Result<()> {
+        // Dropping it cannot report the error of the commit that it makes.
+        let closed = match self.statement.as_mut() {
+            Some(statement) if self.rows_left => statement.reset().map_err(zova_error),
+            _ => Ok(()),
+        };
         self.close_inner();
+        closed
     }
 
     #[napi(getter)]
@@ -107,14 +116,19 @@ impl NativeStatement {
 
     #[napi]
     pub fn step(&mut self) -> Result<&'static str> {
+        self.rows_left = false;
         match self.statement()?.step().map_err(zova_error)? {
-            zova::Step::Row => Ok("row"),
+            zova::Step::Row => {
+                self.rows_left = true;
+                Ok("row")
+            }
             zova::Step::Done => Ok("done"),
         }
     }
 
     #[napi]
     pub fn reset(&mut self) -> Result<()> {
+        self.rows_left = false;
         self.statement()?.reset().map_err(zova_error)
     }
 
