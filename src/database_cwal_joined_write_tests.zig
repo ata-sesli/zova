@@ -47,10 +47,12 @@ fn endingWith(comptime end: []const u8, quiet: bool) !bool {
             .steps = &.{
                 .{ 'a', "open", in_main, "row" },
                 .{ 'a', "exec", "insert into vector_store.v values (9)", ok },
+                .{ 'a', "one", "select changes()", "1" },
                 // Not saved before the open write has ended, and both reserved.
                 .{ 'b', "one", both, "1- 2- 3- | 1 2" },
                 .{ 'b', "exec", "insert into vector_store.v values (8)", "Busy" },
                 .{ 'a', end, "", ok },
+                .{ 'a', "one", "select changes()", "3" },
                 .{ 'b', "one", both, "1- 2- 3- 11a 12a 13a | 1 2 9" },
                 .{ 'b', "exec", "update r set w = w; update vector_store.v set a = a", ok },
             },
@@ -58,6 +60,8 @@ fn endingWith(comptime end: []const u8, quiet: bool) !bool {
         .{ .want = "1- 2- 3- 7a 8a | 1 2 11 12", .steps = &.{
             .{ 'a', "open", in_store, "row" },
             .{ 'a', "exec", "insert into r values (7, 'a'); insert into r values (8, 'a')", ok },
+            .{ 'a', "exec", "update r set w = w", ok },
+            .{ 'a', "one", "select changes()", "5" },
             .{ 'a', end, "", ok },
         } },
         // Two open writes, whichever ends first.
