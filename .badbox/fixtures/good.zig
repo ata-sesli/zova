@@ -126,3 +126,11 @@ fn installRows(db: *sqlite.Database) Error!void {
 fn callerSavepoint(self: *Database, name: []const u8) Error!void {
     try self.sqlite_db.savepoint(name);
 }
+
+fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, path: []const u8) Error!void {
+    try db.beginDeclared(Footprint.main);
+    errdefer db.rollback() catch {};
+    if (!unprotectCandidate(conn, slot, path)) return error.Busy;
+    try db.exec("delete from main._zova_meta where key = 'cwal_pending_bind'");
+    try db.commit();
+}

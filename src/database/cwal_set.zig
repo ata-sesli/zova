@@ -939,7 +939,7 @@ fn reconcileOpen(conn: *Conn) Error!void {
         if (err != error.Busy or mutated("open-waits-or-fails")) return mapError(err);
         return conn.refreshMembers(true) catch |e| mapError(e);
     };
-    try reconcile(conn);
+    try reconcileHeld(conn, .leave);
 }
 
 /// The open left out stores that main's database file lists but another
@@ -978,7 +978,78 @@ fn ownedElsewhereDetail(path: []const u8) void {
 /// bind recovery then keeps, or have one it drops. A row whose slot the page
 /// lacks, as an earlier version left it after reading such a list, gets its
 /// slot back. No row is ever deleted here.
+///
+/// Undoing an abandoned bind writes main. While a prepared transaction
+/// holds main, this fails with `Busy` and changes nothing.
 pub fn reconcile(conn: *Conn) Error!void {
+    return reconcileHeld(conn, .refuse);
+}
+
+/// What `reconcileHeld` does about an abandoned bind while a prepared
+/// transaction holds main: fail with `Busy`, or leave its key and slot as
+/// they are for a later reconcile. Only an open leaves it (#755): only a
+/// read-write handle can resolve that transaction, so an open that failed
+/// would lock the set for good. The store stays pending, as while a bind
+/// runs, so nothing reads or writes it.
+const HeldMain = enum { refuse, leave };
+
+/// Undo the abandoned bind of `path`, which the pending key lists in
+/// `slot`. False, with nothing changed, if a prepared transaction holds
+/// main.
+fn undoAbandoned(conn: *Conn, slot: u8, path: [:0]const u8) Error!bool {
+    // Before the store is touched, and before a `Busy` of the store's own.
+    if (conn.preparedHolder(0) != null) return false;
+    // A replication-enabled set protected the candidate (#575).
+    var claim: ?c_int = null;
+    defer if (claim) |fd| cwal.os.close(fd);
+    var protected = false;
+    if (replicationEnabled(conn) and !mutated("reconcile-keeps-protection")) {
+        // The store may be another set's by now (#710).
+        protected = conn.has(slot) or !cwal.os.exists(path) or blk: {
+            claim = conn.claimDeadBind(path) catch |err| {
+                if (err == error.Busy) deadBindDetail(path);
+                return mapError(err);
+            };
+            break :blk claim != null;
+        };
+    }
+    switch (try undoPendingBind(conn, slot, path, protected)) {
+        .undone => return true,
+        .held => return false,
+        .store_busy => deadBindDetail(path),
+        .main_busy => filesystem.setDetail(error.Busy, "a bind of {s} was interrupted, and undoing it writes the main database, which another writer is using; try again", .{path}),
+    }
+    return error.Busy;
+}
+
+const Undo = enum { undone, held, main_busy, store_busy };
+
+/// Delete the key of a bind that never activated, and first, if
+/// `protected`, undo `protectCandidate` while the key still lists the
+/// store: a key deleted before would leave a protected file that nothing
+/// lists. Main is reserved before the store changes, so a prepared
+/// transaction that holds main leaves both as they are: `held` (#755).
+fn undoPendingBind(conn: *Conn, slot: u8, path: []const u8, protected: bool) Error!Undo {
+    if (protected and !emptyCandidateWal(conn, slot)) return .store_busy;
+    hit("undo-main-free");
+    const early = mutated("undo-store-first");
+    if (protected and early and !unprotectCandidate(conn, slot, path)) return .store_busy;
+    var db = connection(conn);
+    db.beginDeclared(Footprint.main) catch |err| {
+        if (err != error.Busy) return err;
+        return if (conn.preparedHolder(0) != null) .held else .main_busy;
+    };
+    errdefer db.rollback() catch {};
+    if (protected and !early and !unprotectCandidate(conn, slot, path)) {
+        try db.rollback();
+        return .store_busy;
+    }
+    try db.exec("delete from main._zova_meta where key = '" ++ pending_bind_key ++ "'");
+    try db.commit();
+    return .undone;
+}
+
+fn reconcileHeld(conn: *Conn, held: HeldMain) Error!void {
     if (!available) unreachable;
     conn.settleMain() catch |err| return mapError(err);
     conn.refreshMembers(true) catch |err| return mapError(err);
@@ -1005,33 +1076,14 @@ pub fn reconcile(conn: *Conn) Error!void {
         } else if (!key) change.remove |= bit;
     }
     if (abandoned != 0 and conn.role == .writer) {
-        // A replication-enabled set protected the candidate (#575): undo
-        // that first, while the key still lists it.
-        var claim: ?c_int = null;
-        defer if (claim) |fd| cwal.os.close(fd);
-        if (replicationEnabled(conn) and !mutated("reconcile-keeps-protection")) {
-            const slot: u8 = @intCast(@ctz(abandoned));
-            const path = listing.paths[slot].?;
-            // The store may be another set's by now (#710).
-            const ours = conn.has(slot) or !cwal.os.exists(path) or blk: {
-                claim = conn.claimDeadBind(path) catch |err| {
-                    if (err == error.Busy) deadBindDetail(path);
-                    return mapError(err);
-                };
-                break :blk claim != null;
-            };
-            if (ours and !unprotectCandidate(conn, slot, path)) {
-                deadBindDetail(path);
-                return error.Busy;
-            }
+        const slot: u8 = @intCast(@ctz(abandoned));
+        const path = listing.paths[slot].?;
+        if (try undoAbandoned(conn, slot, path)) {
+            change.remove |= abandoned & page.present;
+        } else if (held == .refuse or mutated("open-refuses-held-bind")) {
+            heldBindDetail(conn, path);
+            return error.Busy;
         }
-        var db = connection(conn);
-        deletePendingKey(&db) catch |err| {
-            // Main is written, and a prepared transaction may hold it.
-            if (err == error.Busy) filesystem.setDetail(error.Busy, "a bind of {s} was interrupted, and undoing it writes the main database, which a prepared transaction holds or another writer is using; resolve that transaction, or try again", .{listing.paths[@ctz(abandoned)].?});
-            return err;
-        };
-        change.remove |= abandoned & page.present;
     }
     if (change.grow | change.remove | change.activate != 0) {
         conn.changeMembers(change);
@@ -2287,13 +2339,6 @@ pub fn writePendingKey(db: *sqlite.Database, pending: PendingBind) Error!void {
     try db.commit();
 }
 
-fn deletePendingKey(db: *sqlite.Database) Error!void {
-    try db.beginDeclared(Footprint.main);
-    errdefer db.rollback() catch {};
-    try db.exec("delete from main._zova_meta where key = '" ++ pending_bind_key ++ "'");
-    try db.commit();
-}
-
 /// A bind on a replication-enabled set (#575): `Busy` while a bootstrap
 /// export copies. An export that begins during the bind is unaffected: its
 /// cut has the new store active, with its first entry, or not at all.
@@ -2504,14 +2549,26 @@ fn deadBindDetail(path: []const u8) void {
     filesystem.setDetail(error.Busy, "a bind of {s} was interrupted, and undoing it needs that file, which another program has open or this process cannot change; close the other program or make the file writable, and try again", .{path});
 }
 
-/// The undo of `protectCandidate`, for a bind that never activated: a
-/// TRUNCATE checkpoint of the candidate if this handle has it attached (a
-/// dead activation's dropped frames), then the plain layout. False if it
-/// could not.
+/// The detail of a dead bind that a prepared transaction on main keeps
+/// from being undone (#755).
+fn heldBindDetail(conn: *Conn, path: []const u8) void {
+    const format = "a bind of {s} was interrupted, and undoing it writes the main database, which ";
+    if (conn.preparedHolder(0)) |xid| {
+        filesystem.setDetail(error.Busy, format ++ "prepared transaction {x} holds; nothing was changed; resolve that transaction, then try again", .{ path, &xid });
+    } else filesystem.setDetail(error.Busy, format ++ "a prepared transaction held; try again", .{path});
+}
+
+/// Before `unprotectCandidate`, outside a transaction: a TRUNCATE
+/// checkpoint of the candidate if this handle has it attached (a dead
+/// activation's dropped frames). False if it could not.
+fn emptyCandidateWal(conn: *Conn, slot: u8) bool {
+    if (!conn.has(slot)) return true;
+    return conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch false;
+}
+
+/// The undo of `protectCandidate`, for a bind that never activated: the
+/// plain layout. False if it could not.
 fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
-    if (conn.has(slot)) {
-        if (!(conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch false)) return false;
-    }
     // Never protected: the frames of the hidden name are a deleted
     // database's (#706). A candidate has none there while its header is plain.
     if ((leftReplicationWal(path) catch return false) and !(isProtected(path) catch return false) and !mutated("undo-stops-at-left-wal")) return true;
@@ -2532,20 +2589,14 @@ pub fn grow(conn: *Conn, slot: u8) Error!void {
 /// a transaction (section 4.6). Best effort: what it cannot undo, the next
 /// reconcile does.
 ///
-/// On a replication-enabled set (`protected_path`, #575), the candidate is
-/// unprotected first, while the key still lists it: a key deleted before
-/// would leave a protected file that nothing lists. If that fails, the key
-/// stays for the next reconcile.
-pub fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, protected_path: ?[:0]const u8, key_written: bool, grown: bool) void {
+/// `replicated`: the set replicates, so the candidate may be protected
+/// (#575). The key stays for the next reconcile if that cannot be undone,
+/// or if another handle prepared a transaction on main since the bind wrote
+/// the key (`undoPendingBind`).
+pub fn undoBind(conn: *Conn, slot: u8, path: [:0]const u8, replicated: bool, key_written: bool, grown: bool) void {
     if (!available) unreachable;
-    var deleted = !key_written;
-    const keep = mutated("bind-undo-keeps-protection");
-    const unprotected = if (key_written and !keep) if (protected_path) |path| unprotectCandidate(conn, slot, path) else true else true;
-    if (key_written and unprotected) {
-        if (deletePendingKey(db)) |_| {
-            deleted = true;
-        } else |_| {}
-    }
+    const protected = replicated and !mutated("bind-undo-keeps-protection");
+    const deleted = !key_written or (undoPendingBind(conn, slot, path, protected) catch .main_busy) == .undone;
     // Shrink the set only after the undo commit. A handle's begin detaches
     // a slot the page no longer lists and retains the store from main's
     // commit at that point; before the undo commit, that commit still

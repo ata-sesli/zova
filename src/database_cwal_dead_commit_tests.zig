@@ -687,6 +687,45 @@ fn slotStates(mutation: [:0]const u8) !void {
     try expectHealthy(&w);
 }
 
+// A slot repair writes the page, not main, so a prepared transaction that
+// holds main does not stop it (#755).
+test "#755: an open repairs a store's slot while a prepared transaction holds main" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |pending| {
+        errdefer std.debug.print("#755 slot repair, slot pending={}\n", .{pending});
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        const extra = try d.path("extra.zova");
+        try createSet(main, try d.path("store.zova"));
+        try zova.createGraphStore(extra);
+        const xid: zova.PreparedXid = @splat(7);
+        var w = try openWaiting(main);
+        defer w.deinit();
+        try w.exec("create table p(x)");
+        try w.bindNamedStore(.graph, "default", extra);
+        try w.createGraph("g");
+        const slot: u32 = @as(u32, 1) << @intCast((try w.storeView(.graph, "default")).slot);
+        try w.beginPreparable(.{ .writes = &.{.main} });
+        try w.exec("insert into p values (1)");
+        _ = try w.prepareTransaction(xid);
+        try changeSlot(&w, .{ .remove = slot });
+        if (pending) try changeSlot(&w, .{ .grow = slot });
+        {
+            var other = try openWaiting(main);
+            defer other.deinit();
+            const page = other.cwal_conn.?.pageMembers();
+            try std.testing.expect(page.present & slot != 0 and page.pending & slot == 0);
+            try other.putGraphNode(.{ .graph_name = "g", .node_id = "n", .kind = "k" });
+            try std.testing.expectError(error.Busy, other.exec("insert into p values (2)"));
+            _ = try other.resolvePrepared(xid, .commit);
+            try expectHealthy(&other);
+        }
+        try std.testing.expect(try w.hasGraphNode("g", "n"));
+        try expectHealthy(&w);
+    }
+}
+
 test "#644: discarding schemas keeps the caller's writable_schema and its virtual tables, and happens once" {
     if (!cwal_set.available) return error.SkipZigTest;
     var d = Dir.init();

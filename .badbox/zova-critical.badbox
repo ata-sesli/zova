@@ -267,6 +267,25 @@ rule zig/transition-keeps-dead-bind for zig {
   }
 }
 
+# #755: the undo of a dead bind took a store's protection away and then could not
+# delete the bind's key, since a prepared transaction held main. The key still
+# listed a store that was plain again, and no open could go on.
+rule zig/unprotect-before-main-reserved for zig {
+  summary "A listed store is unprotected before the main database is reserved"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\bunprotectCandidate$"
+  where group lacks any {
+    code(db) `db.beginDeclared(Footprint.main)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Begin the transaction that deletes the key first; a prepared transaction can hold the main database"
+    evidence "stores unprotected first"
+  }
+}
+
 # #754: a bind claimed whatever was at the path. A missing file was created empty,
 # where another database's store belonged, and that database then failed.
 rule zig/claim-without-file-check for zig {
@@ -469,6 +488,14 @@ test zig/transition-keeps-dead-bind "reports a transition without the undo" {
   expect findings 1
 }
 test zig/transition-keeps-dead-bind "accepts an undo first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unprotect-before-main-reserved "reports an undo that changes the store first" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/unprotect-before-main-reserved "accepts an undo inside main's transaction" {
   input "fixtures/good.zig"
   expect findings 0
 }
