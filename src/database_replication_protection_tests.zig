@@ -15,6 +15,7 @@ const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
+const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 
 const Database = zova.Database;
 
@@ -332,7 +333,7 @@ test "enable beside the replication WAL of a deleted database fails and changes 
                     const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
                     errdefer std.debug.print("detail: {s}\n", .{detail});
                     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-                    try std.testing.expect(std.mem.indexOf(u8, detail, try std.fmt.bufPrint(&buffer, "{s} holds commits of another", .{hidden})) != null);
+                    try std.testing.expect(testingDetailHas(detail, try std.fmt.bufPrint(&buffer, "{s} holds commits of another", .{hidden})));
                     try std.testing.expect(!db.replicationEnabled());
                     try std.testing.expect(!exists(paths.state_dir));
                     // The handle tracks its changes again.
@@ -413,7 +414,7 @@ test "a set stuck in an enable beside the WAL of a deleted database names both c
     const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
     for ([_][]const u8{ paths.main_hidden, "a replication disable", "a deleted database" }) |part| {
         errdefer std.debug.print("no \"{s}\" in: {s}\n", .{ part, detail });
-        try std.testing.expect(std.mem.indexOf(u8, detail, part) != null);
+        try std.testing.expect(testingDetailHas(detail, part));
     }
     try cwd.deleteFile(std.testing.io, paths.main_hidden);
     try expectDisabled(&paths, 3);

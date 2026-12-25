@@ -5788,7 +5788,7 @@ fn deleteLeftWal(path: []const u8) !void {
 
 fn expectDetail(err: anyerror, parts: []const []const u8) !void {
     const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
-    for (parts) |part| if (std.mem.indexOf(u8, detail, part) == null) {
+    for (parts) |part| if (!@import("zova_test_support.zig").testingDetailHas(detail, part)) {
         std.debug.print("no \"{s}\" in: {s}\n", .{ part, detail });
         return error.TestUnexpectedResult;
     };
