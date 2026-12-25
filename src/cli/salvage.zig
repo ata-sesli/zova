@@ -321,6 +321,8 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         plan.skipped.vector_collections,
         plan.skipped.vectors,
     });
+    try writeGraphCountsText(writer, "recoverable", plan.recoverable);
+    try writeGraphCountsText(writer, "skipped", plan.skipped);
     try writer.print(
         \\issue_count: {d}
         \\sqlite_issues: {d}
@@ -481,6 +483,8 @@ fn writeSalvageExecutionText(
         result.plan.report.issues_truncated,
     });
 
+    try writeGraphCountsText(writer, "copied", result.copied);
+    try writeGraphCountsText(writer, "skipped", result.plan.skipped);
     try writeStoreUserSqlText(writer, result.plan.store_user_sql, "copied");
     try writeLeftOutText(writer, result.plan.left_out);
     try writer.writeAll("issues:\n");
@@ -603,6 +607,10 @@ fn writeStoreUserSqlJson(writer: *std.Io.Writer, stores: []const StoreUserSql, l
         );
     }
     try writer.writeAll(if (stores.len == 0) "]" else "\n  ]");
+}
+
+fn writeGraphCountsText(writer: *std.Io.Writer, label: []const u8, counts: SalvageCounts) !void {
+    try writer.print("{s}_graphs: {d}\n{s}_graph_nodes: {d}\n{s}_graph_edges: {d}\n", .{ label, counts.graphs, label, counts.graph_nodes, label, counts.graph_edges });
 }
 
 fn writeLeftOutText(writer: *std.Io.Writer, left_out: std.EnumSet(SalvageLeftOut)) !void {
@@ -798,6 +806,12 @@ fn executeSalvage(
     for (source_graphs) |*place| {
         const target = try destinationView(zova.GraphStoreView, &destination, place);
         try copyValidGraphs(allocator, source, place, target, destination_objects, destination_vectors, &copied);
+    }
+    // What the plan called recoverable and the destination refused is skipped.
+    inline for (.{ "objects", "loose_chunks", "vector_collections", "vectors", "graphs", "graph_nodes", "graph_edges" }) |kind| {
+        const refused = @field(plan.recoverable, kind) -| @field(copied, kind);
+        @field(result_plan.skipped, kind) += refused;
+        @field(result_plan.recoverable, kind) -= refused;
     }
     const extension_result = try zova.salvageInstalledExtensions(allocator, &source.sqlite_db, &destination.sqlite_db, registry, .copy);
     copied.extensions += extension_result.copied_extensions;
@@ -1499,15 +1513,20 @@ fn copyValidGraphs(
         if (!isValidGraphNodeId(from_node_id)) continue;
         if (!isValidGraphAsciiName(edge_type, 128)) continue;
         if (!isValidGraphNodeId(to_node_id)) continue;
-        var edge_key: [1]i64 = undefined;
-        destination.putGraphEdgesKeyed(&.{.{
+        const edge: zova.GraphEdgeInput = .{
             .graph_name = graph_name,
             .from_node_id = from_node_id,
             .edge_type = edge_type,
             .to_node_id = to_node_id,
-        }}, &edge_key) catch continue;
+        };
+        var edge_key: [1]i64 = undefined;
+        destination.putGraphEdgesKeyed(&.{edge}, &edge_key) catch continue;
         const payload = edges.columnBlob(4);
-        if (payload.len != 0) try destination.replaceGraphEdgePayloads(graph_name, &.{.{ .edge_key = edge_key[0], .payload = payload }});
+        if (payload.len != 0) destination.replaceGraphEdgePayloads(graph_name, &.{.{ .edge_key = edge_key[0], .payload = payload }}) catch {
+            // An edge without its payload would pass for a copied one.
+            try destination.deleteGraphEdge(edge);
+            continue;
+        };
         copied.graph_edges += 1;
     }
 }

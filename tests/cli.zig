@@ -9782,3 +9782,45 @@ test "cli salvage keeps the trigram documents whose target is gone or in a named
     try std.testing.expectEqual(zova.sqlite.Step.row, try found.step());
     try std.testing.expectEqualStrings("gone named", found.columnText(0));
 }
+
+test "cli salvage copies the edge payloads of a named graph store (#712)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "payloads.zova");
+    const destination_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "payloads-salvaged.zova");
+    const large = try std.testing.allocator.alloc(u8, 3 * 1024 * 1024);
+    defer std.testing.allocator.free(large);
+    var random: std.Random.DefaultPrng = .init(712);
+    random.random().bytes(large);
+    const types = [_][]const u8{ "empty", "small", "large" };
+    const payloads = [_][]const u8{ "", "a\x00b", large };
+    {
+        var db = try zova.Database.create(source_path);
+        defer db.deinit();
+        try db.createGraph("g");
+        for ([_][]const u8{ "a", "b" }) |id| try db.putGraphNode(.{ .graph_name = "g", .node_id = id, .kind = "note" });
+        for (types, payloads) |edge_type, payload| {
+            var key: [1]i64 = undefined;
+            try db.putGraphEdgesKeyed(&.{.{ .graph_name = "g", .from_node_id = "a", .edge_type = edge_type, .to_node_id = "b" }}, &key);
+            try db.replaceGraphEdgePayloads("g", &.{.{ .edge_key = key[0], .payload = payload }});
+        }
+        _ = try db.splitNamedStore(.graph, "archive", try testingDbPath(&buffers[2], tmp.sub_path[0..], "archive.zova"));
+    }
+    var salvage = try runCli(&.{ "zova", "salvage", source_path, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    try expectContains(salvage.stdout, "\nrecoverability: recoverable\n");
+    try expectContains(salvage.stdout, "\ncopied_graph_edges: 3\n");
+    try expectContains(salvage.stdout, "\nskipped_graph_edges: 0\n");
+
+    var copy = try zova.Database.open(destination_path);
+    defer copy.deinit();
+    var found = try copy.prepare("select t.name, e.payload from graph_store_archive._zova_graph_edges e join graph_store_archive._zova_graph_edge_types t using (graph_key, edge_type_key) order by e.created_order");
+    defer found.deinit();
+    for (types, payloads) |edge_type, payload| {
+        try std.testing.expectEqual(zova.sqlite.Step.row, try found.step());
+        try std.testing.expectEqualStrings(edge_type, found.columnText(0));
+        try std.testing.expect(std.mem.eql(u8, payload, found.columnBlob(1)));
+    }
+}
