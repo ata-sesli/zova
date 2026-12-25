@@ -371,6 +371,11 @@ search can still return such a document. To remove it, call `zova_trgm_delete`.
 Object and vector targets may live in bound object/vector stores. `trgm` follows
 normal Zova target validation through the opened database, while the extension
 registry and `_zova_ext_trgm_*` index tables remain in the main database.
+`zova_trgm_put` has no parameter for a store's name, so it looks a Zova-owned
+target up in the `default` store of its kind only, and refuses a target in a
+store of another name. A document that was put before its target was split into
+such a store stays searchable, but it cannot be put again while the target is
+there. Use an application-owned target type such as `external` for these.
 
 Use `trgm` for fuzzy target lookup:
 

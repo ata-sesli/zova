@@ -6662,6 +6662,17 @@ pub const Conn = struct {
         return seen.marker.txn == 0 and seen.binding == null;
     }
 
+    /// The main database that the record beside `path` names (`buf` holds it),
+    /// null without a record. Creates and locks nothing.
+    pub fn recordedOwner(path: []const u8, buf: *[1300]u8) Error!?[]const u8 {
+        var name_buf: [1100]u8 = undefined;
+        const own = bufPrintZ(&name_buf, "{s}-cwal-own", .{path}) catch return error.Io;
+        const fd = os.open(own, .{ .access = .read }) catch |err| return if (err == error.NotFound) null else error.Io;
+        defer os.close(fd);
+        const text = (try readRecord(fd, buf)) orelse return null;
+        return if (OwnerRecord.parse(text)) |record| record.path else null;
+    }
+
     /// Under the gate: claim the store of a dead bind's key, for the undo of
     /// its protection, unless this handle has it already. Null if another set
     /// claimed it since. `os.close` releases it.
@@ -9586,7 +9597,7 @@ pub const Conn = struct {
     /// virtual table is being connected, SQLite would only mark the schemas:
     /// no constructor begins a transaction, and this checks that they are
     /// gone.
-    fn dropSchemas(conn: *Conn) Error!void {
+    pub fn dropSchemas(conn: *Conn) Error!void {
         const was_internal = conn.internal;
         conn.internal = true;
         defer conn.internal = was_internal;

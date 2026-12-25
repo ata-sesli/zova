@@ -101,6 +101,9 @@ ITEMS = [
     ("opcode", "OP_Transaction", "S4.16"),
     ("function", "sqlite3VdbeLinkSubProgram", "S4.17"),
     ("function", "sqlite3CreateFunc", "S4.17"),
+    # Savepoints (#732): whether a RELEASE ends the transaction.
+    ("struct", "Savepoint", "S2: zName, pNext"),
+    ("opcode", "OP_Savepoint", "S4.19"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

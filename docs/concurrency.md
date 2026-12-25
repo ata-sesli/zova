@@ -609,6 +609,13 @@ begins and keeps it until the transaction ends:
   `ROLLBACK`, or handing a pool handle back) always succeeds.
   A savepoint helper with a callback (`withSavepoint` and its like in the
   bindings) rolls back a transaction it started itself.
+- **A refused release.** Releasing the savepoint that started the transaction
+  commits it, and that commit can be refused, for example with `Busy`,
+  `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign
+  key or a statement that is still writing leaves everything in place, and the
+  release can be tried again. After any other refusal the writes are gone and
+  the transaction is still open: every commit and release fails, until you roll
+  back the transaction, or roll back to the savepoint that started it.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
@@ -1087,8 +1094,8 @@ database is written only through its own worker connection.
 - Checkpoint modes are `passive` (the default), `full`, `restart` and
   `truncate`. Members not in WAL mode report zero frames. A member whose
   checkpoint another handle kept from finishing reports `busy` instead of
-  failing the call. A checkpoint fails inside a transaction
-  (`ObjectTransactionActive`).
+  failing the call. A checkpoint fails inside a transaction, and while a query
+  on the same handle is running (`ObjectTransactionActive`).
 - The browser package keeps every writable database in `delete` mode and does
   not offer these calls.
 
