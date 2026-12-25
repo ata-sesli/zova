@@ -1196,7 +1196,7 @@ fn zovaRefusals(mutation: online.Mutation) !bool {
     const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/v.zova", .{tmp.sub_path[0..]}, 0);
     var reserved = true;
     {
-        var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(path);
         defer db.deinit();
         try db.exec("create table t(id integer primary key, a)");
         try db.trackTable("t", .{ .keys = 1 << 20, .bytes = 1 << 30 });

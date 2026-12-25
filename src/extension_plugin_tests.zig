@@ -355,8 +355,7 @@ test "extension_plugin live source cursors reject interleaved graph writes" {
         defer a.free(main);
         const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph.zova", .{tmp.sub_path}, 0);
         defer a.free(store);
-        // Binding a store needs plain WAL until #295.
-        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(main);
         defer db.deinit();
         if (bound) {
             try zova.createGraphStore(store);
@@ -625,8 +624,7 @@ test "extension_plugin operation registration preserves query-only bound-store p
     const ext = try plugin.validate(&d);
     const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
     {
-        // Binding a store needs plain WAL until #295.
-        var db = try zova.Database.createWithOptionsAndExtensions(main, .{ .commit_protocol = .plain_wal }, registry);
+        var db = try zova.Database.createWithOptionsAndExtensions(main, .{}, registry);
         defer db.deinit();
         try db.bindGraphStore(graphs);
         try db.createGraph("source");
@@ -670,17 +668,11 @@ test "extension_plugin operation registration on a CWAL reader" {
     const ext = try plugin.validate(&d);
     const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
     {
-        // Binding a store needs plain WAL until #295.
-        var db = try zova.Database.createWithOptionsAndExtensions(main, .{ .commit_protocol = .plain_wal }, registry);
+        var db = try zova.Database.createWithOptionsAndExtensions(main, .{}, registry);
         defer db.deinit();
         try db.bindGraphStore(graphs);
         try db.createGraph("source");
         try db.installExtension("c_test");
-    }
-    {
-        var db = try zova.Database.openWithOptionsAndExtensions(main, .{}, registry);
-        defer db.deinit();
-        try db.setCommitProtocol(.cwal);
     }
     var db = try zova.Database.openWithOptionsAndExtensions(main, .{}, registry);
     defer db.deinit();
@@ -1683,8 +1675,7 @@ test "extension_plugin source access follows bound stores and read only reopen" 
     var d = descriptor();
     d.check = dataHook;
     {
-        // Binding a store needs plain WAL until #295.
-        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(main);
         defer db.deinit();
         try db.bindGraphStore(graphs);
         try db.bindVectorStore(vectors);
@@ -2358,8 +2349,7 @@ test "extension_plugin recovery preserves bound data backup restore and read-onl
     try zova.createGraphStore(paths[1]);
     try zova.createVectorStore(paths[2]);
     {
-        // Binding a store needs plain WAL until #295.
-        var db = try zova.Database.createWithOptionsAndExtensions(paths[0], .{ .commit_protocol = .plain_wal }, registry);
+        var db = try zova.Database.createWithOptionsAndExtensions(paths[0], .{}, registry);
         defer db.deinit();
         try db.bindGraphStore(paths[1]);
         try db.bindVectorStore(paths[2]);

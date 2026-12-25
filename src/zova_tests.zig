@@ -425,7 +425,7 @@ test "restoreBackupToMemory inlines bound object vector and graph stores with so
     const loose_bytes = "bound loose chunk inline restored into memory";
 
     const object_id = blk: {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         try db.bindObjectStore(objects_path);
         try db.bindVectorStore(vectors_path);
@@ -577,6 +577,8 @@ test "bound graph epochs participate in transactions and skip empty batches" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "graph-epoch-store.zova");
     try createGraphStore(store_path);
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
@@ -638,11 +640,11 @@ test "read only graph store management rejects bind replacement and unbind witho
     try createGraphStore(store_path);
     try createGraphStore(replacement_path);
     {
-        var empty = try testingCreatePlain(empty_path);
+        var empty = try Database.create(empty_path);
         empty.deinit();
     }
     {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         try db.bindGraphStore(store_path);
         try db.createGraph("visible");
@@ -679,7 +681,7 @@ test "open validates configured graph store identity role and format" {
     var expected_store_id: [64]u8 = undefined;
     var expected_bound_set_id: [64]u8 = undefined;
     {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         try db.bindGraphStore(store_path);
         var info = (try db.boundGraphStore(std.testing.allocator)).?;
@@ -735,6 +737,7 @@ test "configured graph store attaches routes graph APIs and reopens" {
 
     try createGraphStore(store_path);
     {
+        // Plain WAL: it attaches a store by hand, which a CWAL handle refuses.
         var db = try testingCreatePlain(main_path);
         defer db.deinit();
 
@@ -1822,21 +1825,21 @@ test "older main graph and vector fixtures are rejected without mutation" {
             .graph => {
                 var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const main_path = try std.fmt.bufPrintSentinel(&main_buffer, ".zig-cache/tmp/{s}/format-11-main-graph-{d}.zova", .{ tmp.sub_path[0..], index }, 0);
-                var db = try testingCreatePlain(main_path);
+                var db = try Database.create(main_path);
                 defer db.deinit();
                 try std.testing.expectError(error.UnsupportedZovaVersion, db.bindGraphStore(copy_path));
             },
             .object => {
                 var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const main_path = try std.fmt.bufPrintSentinel(&main_buffer, ".zig-cache/tmp/{s}/format-11-main-object-{d}.zova", .{ tmp.sub_path[0..], index }, 0);
-                var db = try testingCreatePlain(main_path);
+                var db = try Database.create(main_path);
                 defer db.deinit();
                 try std.testing.expectError(error.UnsupportedZovaVersion, db.bindObjectStore(copy_path));
             },
             .vector => {
                 var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const main_path = try std.fmt.bufPrintSentinel(&main_buffer, ".zig-cache/tmp/{s}/format-11-main-vector-{d}.zova", .{ tmp.sub_path[0..], index }, 0);
-                var db = try testingCreatePlain(main_path);
+                var db = try Database.create(main_path);
                 defer db.deinit();
                 try std.testing.expectError(error.UnsupportedZovaVersion, db.bindVectorStore(copy_path));
             },
@@ -1977,7 +1980,7 @@ test "optional bound object store routes object APIs after reopen" {
     try createObjectStore(store_path);
 
     const id = stored: {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
 
         try std.testing.expectEqual(@as(?BoundObjectStoreInfo, null), try db.boundObjectStore(std.testing.allocator));
@@ -2040,6 +2043,8 @@ test "bound object store initializes and advances consistency markers" {
 
     try createObjectStore(store_path);
 
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
@@ -2081,6 +2086,8 @@ test "bound object store marker changes roll back with transactions and savepoin
 
     try createObjectStore(store_path);
 
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
@@ -2123,7 +2130,7 @@ test "operational copies inline bound object store data into single-file destina
 
     try createObjectStore(store_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -2170,7 +2177,7 @@ test "split graph store and operational copies preserve graph storage and traver
     var restore_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const restore_path = try testingDbPath(&restore_buffer, tmp.sub_path[0..], "split-graph-restore.zova");
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.createGraph("alpha");
     try db.createGraph("beta");
@@ -2398,6 +2405,8 @@ test "failed graph split removes destination and keeps main graph storage" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "split-graph-failure-store.zova");
 
+    // Plain WAL: a failed split removes its new store file. A CWAL split
+    // leaves an empty one, which the same split takes again.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.createGraph("broken");
@@ -2426,7 +2435,7 @@ test "split object store moves existing object storage into a bound store" {
     var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], "split-object-backup.zova");
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.exec("create table documents (object_id blob not null, title text not null)");
 
@@ -2531,7 +2540,7 @@ test "optional bound vector store routes vector APIs and sql native search after
     try createVectorStore(store_path);
 
     {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
 
         try std.testing.expectEqual(@as(?BoundVectorStoreInfo, null), try db.boundVectorStore(std.testing.allocator));
@@ -2608,6 +2617,8 @@ test "bound vector store markers roll back with transactions and savepoints" {
 
     try createVectorStore(store_path);
 
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
@@ -2671,7 +2682,7 @@ test "operational copies inline bound vector store data into single-file destina
 
     try createVectorStore(store_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
 
@@ -2740,6 +2751,8 @@ test "split vector store moves existing vector storage into a bound store" {
     var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], "split-vector-backup.zova");
 
+    // Plain WAL: under CWAL the backup beside the open `SELECT` fails
+    // with `Misuse`, which is a bug.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.exec("create table documents (vector_id text not null, title text not null)");
@@ -2825,6 +2838,8 @@ test "open rejects bound object store id mismatch" {
     try createObjectStore(store_two_path);
 
     {
+        // Plain WAL: a CWAL open notices the wrong store file earlier, with
+        // `CommitSetNeedsRepair`.
         var db = try testingCreatePlain(main_path);
         defer db.deinit();
         try db.bindObjectStore(store_one_path);
@@ -2854,7 +2869,7 @@ test "bound object store participates in main transactions and savepoints" {
 
     try createObjectStore(store_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
     try db.exec(

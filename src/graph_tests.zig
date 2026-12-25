@@ -818,8 +818,7 @@ test "fresh keyed graph build routes to a bound graph store" {
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "fresh-bound-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "fresh-bound-store.zova");
-    // Binding a store needs plain WAL until #295.
-    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main_path);
     defer db.deinit();
     try zova.createGraphStore(store_path);
     try db.bindGraphStore(store_path);
@@ -841,8 +840,7 @@ test "integer walk keys route through a bound store and caller rollback" {
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "walk-bound-main.zova");
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "walk-bound-store.zova");
-    // Binding a store needs plain WAL until #295.
-    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main_path);
     defer db.deinit();
     try zova.createGraphStore(store_path);
     try db.bindGraphStore(store_path);
@@ -2256,8 +2254,7 @@ test "bound graph store rebind recreates indexes in the new store only" {
     try zova.createGraphStore(old_store_path);
     try zova.createGraphStore(new_store_path);
 
-    // Binding a store needs plain WAL until #295.
-    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(old_store_path);
     try db.createGraph("app");
