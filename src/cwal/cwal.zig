@@ -331,7 +331,7 @@ pub const fault = struct {
     /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
     /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
-    /// is all marker updates of a commit (#659).
+    /// is the marker update of one member (#659).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -9530,13 +9530,13 @@ pub const Conn = struct {
         // A prepare's markers go to one member too (#401): resolution
         // commits its images under its own marker number.
         if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
-        if (fault.shouldFail("write-marker")) return error.Io;
         const n = if (fault.mutated("marker-number-race")) conn.racedNumber() else @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
             conn.internal = true;
             defer conn.internal = false;
             for (0..max_members) |m| {
                 if (mask & slotBit(m) == 0) continue;
+                if (fault.shouldFail("write-marker")) return error.Io;
                 var buf: [160]u8 = undefined;
                 const sql = bufPrintZ(&buf, "update {s}." ++ marker_table ++ " set txn = ?1, mask = ?2 where k = 0", .{conn.schemas[m]}) catch return error.Io;
                 try conn.stepCached(&conn.marker_stmts[m], sql, .{ @bitCast(n), mask });
