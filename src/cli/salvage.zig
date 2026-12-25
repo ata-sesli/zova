@@ -10,6 +10,7 @@ const ExitCode = @import("common.zig").ExitCode;
 const OutputFormat = @import("types.zig").OutputFormat;
 const SalvageCounts = @import("types.zig").SalvageCounts;
 const SalvageExecutionResult = @import("types.zig").SalvageExecutionResult;
+const SalvageLeftOut = @import("types.zig").SalvageLeftOut;
 const SalvagePlan = @import("types.zig").SalvagePlan;
 const SalvageRecoverability = @import("types.zig").SalvageRecoverability;
 const UserSqlCopyResult = @import("types.zig").UserSqlCopyResult;
@@ -19,6 +20,7 @@ const freeStoreUserSql = @import("types.zig").freeStoreUserSql;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const buildInsertAllSql = @import("common.zig").buildInsertAllSql;
 const cli_json_version = @import("common.zig").cli_json_version;
+const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
@@ -49,6 +51,10 @@ const writeDiagnosticSeverityCountsJson = @import("render.zig").writeDiagnosticS
 const writeErrorLine = @import("render.zig").writeErrorLine;
 const writeJsonErrorDetail = @import("render.zig").writeJsonErrorDetail;
 const writeJsonString = @import("render.zig").writeJsonString;
+
+/// Zova's own mark in the header of a CWAL set's main file, not an
+/// application's (`database/commit_protocol.zig`).
+const cwal_application_id = 0x5A435731;
 
 const ObjectPlace = StorePlace(zova.ObjectStoreView);
 const VectorPlace = StorePlace(zova.VectorStoreView);
@@ -148,6 +154,10 @@ pub fn salvageCommand(
         plan.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
+    plan.left_out = leftOut(allocator, &db, summary) catch |err| {
+        plan.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
     applyExtensionSalvagePlan(allocator, &db, ctx.registry, &plan) catch |err| {
         plan.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
@@ -156,7 +166,7 @@ pub fn salvageCommand(
     if (!parsed.dry_run) {
         const destination = try allocator.dupeSentinel(u8, parsed.destination_path.?, 0);
         defer allocator.free(destination);
-        var result = executeSalvage(allocator, &db, destination, plan, ctx.registry) catch |err| {
+        var result = executeSalvage(allocator, &db, destination, &plan, ctx.registry) catch |err| {
             plan.deinit(allocator);
             return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path.?, err);
         };
@@ -262,6 +272,8 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         \\recoverable_user_rows: {d}
         \\recoverable_extensions: {d}
         \\recoverable_extension_private_objects: {d}
+        \\recoverable_extension_documents: {d}
+        \\recoverable_kv_entries: {d}
         \\recoverable_objects: {d}
         \\recoverable_chunks: {d}
         \\recoverable_loose_chunks: {d}
@@ -272,11 +284,44 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         \\skipped_user_rows: {d}
         \\skipped_extensions: {d}
         \\skipped_extension_private_objects: {d}
+        \\skipped_extension_documents: {d}
+        \\skipped_kv_entries: {d}
         \\skipped_objects: {d}
         \\skipped_chunks: {d}
         \\skipped_loose_chunks: {d}
         \\skipped_vector_collections: {d}
         \\skipped_vectors: {d}
+        \\
+    , .{
+        source_path,
+        if (has_issues) "needs_attention" else "ok",
+        salvageRecoverabilityText(plan.recoverability),
+        plan.recoverable.user_tables,
+        plan.recoverable.user_schema_objects,
+        plan.recoverable.user_rows,
+        plan.recoverable.extensions,
+        plan.recoverable.extension_private_objects,
+        plan.recoverable.extension_documents,
+        plan.recoverable.kv_entries,
+        plan.recoverable.objects,
+        plan.recoverable.chunks,
+        plan.recoverable.loose_chunks,
+        plan.recoverable.vector_collections,
+        plan.recoverable.vectors,
+        plan.skipped.user_tables,
+        plan.skipped.user_schema_objects,
+        plan.skipped.user_rows,
+        plan.skipped.extensions,
+        plan.skipped.extension_private_objects,
+        plan.skipped.extension_documents,
+        plan.skipped.kv_entries,
+        plan.skipped.objects,
+        plan.skipped.chunks,
+        plan.skipped.loose_chunks,
+        plan.skipped.vector_collections,
+        plan.skipped.vectors,
+    });
+    try writer.print(
         \\issue_count: {d}
         \\sqlite_issues: {d}
         \\bound_store_issues: {d}
@@ -288,29 +333,6 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         \\issues_truncated: {}
         \\
     , .{
-        source_path,
-        if (has_issues) "needs_attention" else "ok",
-        salvageRecoverabilityText(plan.recoverability),
-        plan.recoverable.user_tables,
-        plan.recoverable.user_schema_objects,
-        plan.recoverable.user_rows,
-        plan.recoverable.extensions,
-        plan.recoverable.extension_private_objects,
-        plan.recoverable.objects,
-        plan.recoverable.chunks,
-        plan.recoverable.loose_chunks,
-        plan.recoverable.vector_collections,
-        plan.recoverable.vectors,
-        plan.skipped.user_tables,
-        plan.skipped.user_schema_objects,
-        plan.skipped.user_rows,
-        plan.skipped.extensions,
-        plan.skipped.extension_private_objects,
-        plan.skipped.objects,
-        plan.skipped.chunks,
-        plan.skipped.loose_chunks,
-        plan.skipped.vector_collections,
-        plan.skipped.vectors,
         plan.report.issue_count,
         plan.report.issue_counts.sqlite,
         plan.report.issue_counts.bound_store,
@@ -323,6 +345,7 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
     });
 
     try writeStoreUserSqlText(writer, plan.store_user_sql, "recoverable");
+    try writeLeftOutText(writer, plan.left_out);
     try writer.writeAll("issues:\n");
     if (plan.report.issues.len == 0) {
         if (plan.report.issue_count == 0) {
@@ -369,6 +392,7 @@ fn writeSalvageDryRunJson(writer: *std.Io.Writer, source_path: []const u8, plan:
     try writeSalvageCountsJson(writer, plan.skipped);
     try writer.writeAll(",\n  \"store_user_sql\": ");
     try writeStoreUserSqlJson(writer, plan.store_user_sql, "recoverable");
+    try writeLeftOutJson(writer, plan.left_out);
     try writer.print(",\n  \"issue_count\": {d},\n", .{plan.report.issue_count});
     try writer.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(writer, plan.report.issue_counts);
@@ -401,6 +425,8 @@ fn writeSalvageExecutionText(
         \\copied_user_rows: {d}
         \\copied_extensions: {d}
         \\copied_extension_private_objects: {d}
+        \\copied_extension_documents: {d}
+        \\copied_kv_entries: {d}
         \\copied_objects: {d}
         \\copied_chunks: {d}
         \\copied_loose_chunks: {d}
@@ -411,6 +437,8 @@ fn writeSalvageExecutionText(
         \\skipped_user_rows: {d}
         \\skipped_extensions: {d}
         \\skipped_extension_private_objects: {d}
+        \\skipped_extension_documents: {d}
+        \\skipped_kv_entries: {d}
         \\skipped_objects: {d}
         \\skipped_chunks: {d}
         \\skipped_loose_chunks: {d}
@@ -430,6 +458,8 @@ fn writeSalvageExecutionText(
         result.copied.user_rows,
         result.copied.extensions,
         result.copied.extension_private_objects,
+        result.copied.extension_documents,
+        result.copied.kv_entries,
         result.copied.objects,
         result.copied.chunks,
         result.copied.loose_chunks,
@@ -440,6 +470,8 @@ fn writeSalvageExecutionText(
         result.plan.skipped.user_rows,
         result.plan.skipped.extensions,
         result.plan.skipped.extension_private_objects,
+        result.plan.skipped.extension_documents,
+        result.plan.skipped.kv_entries,
         result.plan.skipped.objects,
         result.plan.skipped.chunks,
         result.plan.skipped.loose_chunks,
@@ -450,6 +482,7 @@ fn writeSalvageExecutionText(
     });
 
     try writeStoreUserSqlText(writer, result.plan.store_user_sql, "copied");
+    try writeLeftOutText(writer, result.plan.left_out);
     try writer.writeAll("issues:\n");
     if (result.plan.report.issues.len == 0) {
         if (result.plan.report.issue_count == 0) {
@@ -510,6 +543,7 @@ fn writeSalvageExecutionJson(
     try writeSalvageCountsJson(writer, result.plan.skipped);
     try writer.writeAll(",\n  \"store_user_sql\": ");
     try writeStoreUserSqlJson(writer, result.plan.store_user_sql, "copied");
+    try writeLeftOutJson(writer, result.plan.left_out);
     try writer.print(",\n  \"issue_count\": {d},\n", .{result.plan.report.issue_count});
     try writer.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(writer, result.plan.report.issue_counts);
@@ -540,14 +574,14 @@ fn writeStoreUserSqlText(writer: *std.Io.Writer, stores: []const StoreUserSql, l
     if (stores.len == 0) return writer.writeAll("  none\n");
     for (stores) |store| {
         try writer.print(
-            "  store={s}:{s} {s}_user_tables={d} {s}_user_schema_objects={d} {s}_user_rows={d} skipped_user_tables={d} skipped_user_schema_objects={d} skipped_user_rows={d}\n",
+            "  store={s}:{s} {s}_user_tables={d} {s}_user_schema_objects={d} {s}_user_rows={d} skipped_user_tables={d} skipped_user_schema_objects={d} skipped_user_rows={d} user_version={d}\n",
             .{
                 @tagName(store.kind),        store.name,
                 label,                       store.counts.copied_tables,
                 label,                       store.counts.copied_schema_objects,
                 label,                       store.counts.copied_rows,
                 store.counts.skipped_tables, store.counts.skipped_schema_objects,
-                store.counts.skipped_rows,
+                store.counts.skipped_rows,   store.counts.user_version,
             },
         );
     }
@@ -564,11 +598,26 @@ fn writeStoreUserSqlJson(writer: *std.Io.Writer, stores: []const StoreUserSql, l
             .{ label, store.counts.copied_tables, store.counts.copied_schema_objects, store.counts.copied_rows },
         );
         try writer.print(
-            ",\n      \"skipped\": {{ \"user_tables\": {d}, \"user_schema_objects\": {d}, \"user_rows\": {d} }}\n    }}",
-            .{ store.counts.skipped_tables, store.counts.skipped_schema_objects, store.counts.skipped_rows },
+            ",\n      \"skipped\": {{ \"user_tables\": {d}, \"user_schema_objects\": {d}, \"user_rows\": {d} }},\n      \"user_version\": {d}\n    }}",
+            .{ store.counts.skipped_tables, store.counts.skipped_schema_objects, store.counts.skipped_rows, store.counts.user_version },
         );
     }
     try writer.writeAll(if (stores.len == 0) "]" else "\n  ]");
+}
+
+fn writeLeftOutText(writer: *std.Io.Writer, left_out: std.EnumSet(SalvageLeftOut)) !void {
+    try writer.writeAll("left_out:\n");
+    if (left_out.count() == 0) return writer.writeAll("  none\n");
+    var items = left_out.iterator();
+    while (items.next()) |item| try writer.print("  {t}: {s}\n", .{ item, item.detail() });
+}
+
+fn writeLeftOutJson(writer: *std.Io.Writer, left_out: std.EnumSet(SalvageLeftOut)) !void {
+    try writer.writeAll(",\n  \"left_out\": [");
+    var items = left_out.iterator();
+    var first = true;
+    while (items.next()) |item| : (first = false) try writer.print("{s}\"{t}\"", .{ if (first) "" else ", ", item });
+    try writer.writeAll("]");
 }
 
 fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
@@ -579,6 +628,8 @@ fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
         \\    "user_rows": {d},
         \\    "extensions": {d},
         \\    "extension_private_objects": {d},
+        \\    "extension_documents": {d},
+        \\    "kv_entries": {d},
         \\    "graphs": {d},
         \\    "graph_nodes": {d},
         \\    "graph_edges": {d},
@@ -594,6 +645,8 @@ fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
         counts.user_rows,
         counts.extensions,
         counts.extension_private_objects,
+        counts.extension_documents,
+        counts.kv_entries,
         counts.graphs,
         counts.graph_nodes,
         counts.graph_edges,
@@ -654,6 +707,7 @@ fn buildSalvagePlan(summary: DatabaseSummary, report: DiagnosticReport) SalvageP
         .loose_chunks = summary.loose_chunk_count,
         .vector_collections = summary.vector_collection_count,
         .vectors = summary.vector_count,
+        .kv_entries = summary.kv_entry_count,
         .graphs = report.stats.graphs,
         .graph_nodes = report.stats.graph_nodes,
         .graph_edges = report.stats.graph_edges,
@@ -691,7 +745,7 @@ fn executeSalvage(
     allocator: std.mem.Allocator,
     source: *zova.Database,
     destination_path: [:0]const u8,
-    plan: SalvagePlan,
+    plan: *SalvagePlan,
     registry: zova.ExtensionRegistry,
 ) !SalvageExecutionResult {
     if (plan.report.issue_counts.sqlite != 0) return error.Corrupt;
@@ -705,7 +759,7 @@ fn executeSalvage(
     defer destination.deinit();
     if (store_files) try bindDestinationStores(allocator, source, &destination, destination_path);
 
-    var result_plan = plan;
+    var result_plan = plan.*;
     var copied = SalvageCounts{};
     const user_sql = try copyUserSql(allocator, source, &destination, "");
     copied.user_tables = user_sql.copied_tables;
@@ -717,6 +771,10 @@ fn executeSalvage(
     result_plan.recoverable.user_tables = copied.user_tables;
     result_plan.recoverable.user_schema_objects = copied.user_schema_objects;
     result_plan.recoverable.user_rows = copied.user_rows;
+    const kv_rows = try copyKvRows(allocator, source, &destination, plan.recoverable.kv_entries);
+    copied.kv_entries = kv_rows.copied_rows;
+    result_plan.skipped.kv_entries = kv_rows.skipped_rows;
+    result_plan.recoverable.kv_entries = kv_rows.copied_rows;
     const store_user_sql = try storeUserSql(allocator, source, &destination);
     errdefer freeStoreUserSql(allocator, store_user_sql);
     var source_objects_buffer: [zova.max_bound_store_slot]ObjectPlace = undefined;
@@ -746,6 +804,9 @@ fn executeSalvage(
     copied.extension_private_objects += extension_result.copied_private_objects;
     result_plan.skipped.extensions = extension_result.skipped_extensions;
     result_plan.skipped.extension_private_objects = extension_result.skipped_private_objects;
+    copied.extension_documents += extension_result.copied_documents;
+    result_plan.skipped.extension_documents = extension_result.skipped_documents;
+    result_plan.recoverable.extension_documents = copied.extension_documents;
     result_plan.recoverable.extensions = copied.extensions;
     result_plan.recoverable.extension_private_objects = copied.extension_private_objects;
     for (destination_objects) |*place| {
@@ -755,6 +816,10 @@ fn executeSalvage(
     }
 
     const destination_verified = try verifySalvageDestination(allocator, &destination);
+    if (extension_result.skipped_documents != 0) {
+        try addLeftOutDocumentsIssue(allocator, source, &destination, extension_result.skipped_documents, &plan.report);
+        result_plan.report = plan.report;
+    }
     // The plan's dry-run counts give way to what was copied; nothing fails
     // past this point, so the caller frees either the plan or the result.
     freeStoreUserSql(allocator, result_plan.store_user_sql);
@@ -835,6 +900,8 @@ fn applyExtensionSalvagePlan(
     const result = try zova.salvageInstalledExtensions(allocator, &source.sqlite_db, null, registry, .plan);
     plan.recoverable.extensions += result.copied_extensions;
     plan.recoverable.extension_private_objects += result.copied_private_objects;
+    plan.recoverable.extension_documents += result.copied_documents;
+    plan.skipped.extension_documents += result.skipped_documents;
     plan.skipped.extensions += result.skipped_extensions;
     plan.skipped.extension_private_objects += result.skipped_private_objects;
     refreshSalvageRecoverability(plan);
@@ -908,10 +975,130 @@ fn copyUserSql(allocator: std.mem.Allocator, source: *zova.Database, destination
         result.copied_tables += 1;
     }
 
+    try copySequences(allocator, source, destination, prefix);
+    result.user_version = try copyUserVersion(allocator, source, destination, prefix);
+
     const schema_objects = try copyUserSchemaObjects(allocator, source, destination, prefix);
     result.copied_schema_objects = schema_objects.copied_schema_objects;
     result.skipped_schema_objects = schema_objects.skipped_schema_objects;
     return result;
+}
+
+/// Carry the AUTOINCREMENT counters of the copied tables over (#712). The
+/// rows alone leave a counter at the highest id that still exists, so the
+/// copy would use the ids of deleted rows again.
+fn copySequences(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, prefix: []const u8) !void {
+    if (!try hasTable(allocator, source, prefix, "sqlite_sequence")) return;
+    // Without it, no table that counts could be created.
+    if (!try hasTable(allocator, destination, prefix, "sqlite_sequence")) return;
+    const read_sql = try std.fmt.allocPrintSentinel(allocator, "select name, seq from {s}sqlite_sequence where lower(substr(name, 1, 6)) != '_zova_'", .{prefix}, 0);
+    defer allocator.free(read_sql);
+    var counters = try source.prepare(read_sql);
+    defer counters.deinit();
+    const delete_sql = try std.fmt.allocPrintSentinel(allocator, "delete from {s}sqlite_sequence where name = ?1", .{prefix}, 0);
+    defer allocator.free(delete_sql);
+    var delete = try destination.prepare(delete_sql);
+    defer delete.deinit();
+    const insert_sql = try std.fmt.allocPrintSentinel(allocator, "insert into {s}sqlite_sequence(name, seq) values (?1, ?2)", .{prefix}, 0);
+    defer allocator.free(insert_sql);
+    var insert = try destination.prepare(insert_sql);
+    defer insert.deinit();
+    while (try counters.step() == .row) {
+        const name = try allocator.dupe(u8, counters.columnText(0));
+        defer allocator.free(name);
+        // A table that could not be created is reported as skipped.
+        if (!try hasTable(allocator, destination, prefix, name)) continue;
+        try delete.reset();
+        try delete.bindText(1, name);
+        try delete.expectDone();
+        try insert.reset();
+        try insert.bindText(1, name);
+        try insert.bindInt64(2, counters.columnInt64(1));
+        try insert.expectDone();
+    }
+}
+
+fn hasTable(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, name: []const u8) !bool {
+    const sql = try std.fmt.allocPrintSentinel(allocator, "select 1 from {s}sqlite_schema where type = 'table' and name = ?1 collate nocase", .{prefix}, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try stmt.bindText(1, name);
+    return try stmt.step() == .row;
+}
+
+fn readUserVersion(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8) !i64 {
+    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}user_version", .{prefix}, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return 0;
+    return stmt.columnInt64(0);
+}
+
+fn copyUserVersion(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, prefix: []const u8) !i64 {
+    const version = try readUserVersion(allocator, source, prefix);
+    if (version == 0) return 0;
+    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}user_version = {d}", .{ prefix, version }, 0);
+    defer allocator.free(sql);
+    try destination.exec(sql);
+    return version;
+}
+
+/// Copy the key-value entries one by one, in one transaction (#712).
+fn copyKvRows(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, source_row_count: u64) !UserSqlRowCopyResult {
+    try destination.begin();
+    errdefer destination.rollback() catch {};
+    const result = try copyUserTableRows(allocator, source, destination, "", "_zova_kv", source_row_count);
+    try destination.commit();
+    return result;
+}
+
+/// The condition that keeps the placeholder of an unfinished online index
+/// build, `create index ... where 0`, from passing for the index (#712).
+fn finishedIndexes(allocator: std.mem.Allocator, source: *zova.Database, prefix: []const u8) ![]const u8 {
+    if (prefix.len != 0 or !try hasTable(allocator, source, "", "_zova_index_builds")) return "";
+    return "\n  and (type != 'index' or name collate nocase not in (select name from _zova_index_builds))";
+}
+
+/// What the source has that salvage leaves out on purpose (#712).
+fn leftOut(allocator: std.mem.Allocator, source: *zova.Database, summary: DatabaseSummary) !std.EnumSet(SalvageLeftOut) {
+    var result: std.EnumSet(SalvageLeftOut) = .empty;
+    if (summary.replication != null) result.insert(.replication);
+    inline for (.{
+        .{ "_zova_ct_state", SalvageLeftOut.change_tracking },
+        .{ "_zova_index_builds", SalvageLeftOut.unfinished_index_builds },
+    }) |entry| {
+        if (try hasTable(allocator, source, "", entry[0]) and try scalarU64(source, "select count(*) from " ++ entry[0]) != 0) result.insert(entry[1]);
+    }
+    try leftOutOfFile(allocator, source, "", &result);
+    inline for (.{ zova.ObjectStoreView, zova.VectorStoreView, zova.GraphStoreView }) |View| {
+        var buffer: [zova.max_bound_store_slot]StorePlace(View) = undefined;
+        for (try storePlaces(View, source, &buffer)) |*place| {
+            if (place.name() != null) try leftOutOfFile(allocator, source, place.prefix(), &result);
+        }
+    }
+    return result;
+}
+
+fn leftOutOfFile(allocator: std.mem.Allocator, source: *zova.Database, prefix: []const u8, result: *std.EnumSet(SalvageLeftOut)) !void {
+    if (try hasTable(allocator, source, prefix, "sqlite_stat1")) result.insert(.planner_statistics);
+    const objects = try std.fmt.allocPrintSentinel(allocator,
+        \\select count(*) from {s}sqlite_schema
+        \\where type in ('index', 'trigger')
+        \\  and sql is not null
+        \\  and lower(substr(name, 1, 6)) != '_zova_'
+        \\  and lower(substr(tbl_name, 1, 6)) = '_zova_'
+    , .{prefix}, 0);
+    defer allocator.free(objects);
+    if (try scalarU64(source, objects) != 0) result.insert(.objects_on_private_tables);
+    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}application_id", .{prefix}, 0);
+    defer allocator.free(sql);
+    var stmt = try source.prepare(sql);
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return;
+    const id = stmt.columnInt64(0);
+    if (id != 0 and id != cwal_application_id) result.insert(.application_id);
 }
 
 fn copyUserSchemaObjects(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, prefix: []const u8) !UserSqlCopyResult {
@@ -923,11 +1110,11 @@ fn copyUserSchemaObjects(allocator: std.mem.Allocator, source: *zova.Database, d
         \\  and lower(substr(name, 1, 6)) != '_zova_'
         \\  and lower(substr(name, 1, 7)) != 'sqlite_'
         \\  and lower(substr(tbl_name, 1, 6)) != '_zova_'
-        \\  and lower(substr(tbl_name, 1, 7)) != 'sqlite_'
+        \\  and lower(substr(tbl_name, 1, 7)) != 'sqlite_'{s}
         \\order by
         \\  case type when 'index' then 0 when 'view' then 1 else 2 end,
         \\  name asc
-    , .{prefix}, 0);
+    , .{ prefix, try finishedIndexes(allocator, source, prefix) }, 0);
     defer allocator.free(objects_sql);
     var objects = try source.prepare(objects_sql);
     defer objects.deinit();
@@ -970,8 +1157,8 @@ fn countUserSchemaObjects(allocator: std.mem.Allocator, db: *zova.Database, pref
         \\  and lower(substr(name, 1, 6)) != '_zova_'
         \\  and lower(substr(name, 1, 7)) != 'sqlite_'
         \\  and lower(substr(tbl_name, 1, 6)) != '_zova_'
-        \\  and lower(substr(tbl_name, 1, 7)) != 'sqlite_'
-    , .{prefix}, 0);
+        \\  and lower(substr(tbl_name, 1, 7)) != 'sqlite_'{s}
+    , .{ prefix, try finishedIndexes(allocator, db, prefix) }, 0);
     defer allocator.free(sql);
     return try scalarU64(db, sql);
 }
@@ -1016,6 +1203,7 @@ fn countUserSql(allocator: std.mem.Allocator, db: *zova.Database, prefix: []cons
         .copied_tables = try countUserTables(allocator, db, prefix),
         .copied_schema_objects = countUserSchemaObjects(allocator, db, prefix) catch 0,
         .copied_rows = countUserRows(allocator, db, prefix) catch 0,
+        .user_version = try readUserVersion(allocator, db, prefix),
     };
 }
 
@@ -1042,7 +1230,7 @@ fn storeUserSql(allocator: std.mem.Allocator, source: *zova.Database, destinatio
                 try copyUserSql(allocator, source, target, place.prefix())
             else
                 try countUserSql(allocator, source, place.prefix());
-            if (counts.copied_tables + counts.skipped_tables + counts.copied_schema_objects + counts.skipped_schema_objects == 0) continue;
+            if (counts.copied_tables + counts.skipped_tables + counts.copied_schema_objects + counts.skipped_schema_objects == 0 and counts.user_version == 0) continue;
             const owned_name = try allocator.dupe(u8, name);
             errdefer allocator.free(owned_name);
             try stores.append(allocator, .{ .kind = entry[1], .name = owned_name, .counts = counts });
@@ -1114,7 +1302,7 @@ fn copyUserTableRows(
 fn copyValidObjects(allocator: std.mem.Allocator, source: *zova.Database, place: *const ObjectPlace, destination: zova.ObjectStoreView) !u64 {
     // The private tables of a bound store are in its attached schema; the
     // reads below go through the store's view.
-    const sql = try std.fmt.allocPrintSentinel(allocator, "select object_id from {s}_zova_objects order by hex(object_id)", .{place.prefix()}, 0);
+    const sql = try std.fmt.allocPrintSentinel(allocator, "select object_id, chunker from {s}_zova_objects order by hex(object_id)", .{place.prefix()}, 0);
     defer allocator.free(sql);
     var objects = try source.prepare(sql);
     defer objects.deinit();
@@ -1128,14 +1316,23 @@ fn copyValidObjects(allocator: std.mem.Allocator, source: *zova.Database, place:
         @memcpy(&id, raw_id);
         var object = place.view.getObject(allocator, id) catch continue;
 
-        const copied_id = destination.putObject(object.bytes) catch {
-            object.deinit(allocator);
-            continue;
-        };
-        object.deinit(allocator);
+        defer object.deinit(allocator);
+
+        // The same chunks as in the source: a graph node or a trigram
+        // document can point at one (#712).
+        const profile: zova.ObjectStorageProfile = if (std.mem.eql(u8, objects.columnText(1), "fixed-1m-v1")) .streaming else .deduplication;
+        const copied_id = putObjectAs(allocator, destination, object.bytes, profile) catch continue;
         if (std.mem.eql(u8, copied_id[0..], id[0..])) copied += 1;
     }
     return copied;
+}
+
+fn putObjectAs(allocator: std.mem.Allocator, destination: zova.ObjectStoreView, bytes: []const u8, profile: zova.ObjectStorageProfile) !zova.ObjectId {
+    if (profile == .deduplication) return destination.putObject(bytes);
+    var writer = try destination.objectWriterWithOptions(allocator, .{ .profile = profile });
+    defer writer.deinit();
+    try writer.write(bytes);
+    return writer.finish();
 }
 
 fn copyValidLooseChunks(allocator: std.mem.Allocator, source: *zova.Database, place: *const ObjectPlace, destination: zova.ObjectStoreView) !u64 {
@@ -1282,7 +1479,7 @@ fn copyValidGraphs(
     }
 
     const edges_sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select g.name, from_node.node_id, et.name, to_node.node_id
+        \\select g.name, from_node.node_id, et.name, to_node.node_id, e.payload
         \\from {s}_zova_graph_edges e
         \\join {s}_zova_graphs g on g.graph_key = e.graph_key
         \\join {s}_zova_graph_edge_types et on et.graph_key=e.graph_key and et.edge_type_key=e.edge_type_key
@@ -1302,12 +1499,15 @@ fn copyValidGraphs(
         if (!isValidGraphNodeId(from_node_id)) continue;
         if (!isValidGraphAsciiName(edge_type, 128)) continue;
         if (!isValidGraphNodeId(to_node_id)) continue;
-        destination.putGraphEdge(.{
+        var edge_key: [1]i64 = undefined;
+        destination.putGraphEdgesKeyed(&.{.{
             .graph_name = graph_name,
             .from_node_id = from_node_id,
             .edge_type = edge_type,
             .to_node_id = to_node_id,
-        }) catch continue;
+        }}, &edge_key) catch continue;
+        const payload = edges.columnBlob(4);
+        if (payload.len != 0) try destination.replaceGraphEdgePayloads(graph_name, &.{.{ .edge_key = edge_key[0], .payload = payload }});
         copied.graph_edges += 1;
     }
 }
@@ -1372,6 +1572,8 @@ fn hasRecoverableData(counts: SalvageCounts) bool {
         counts.user_rows != 0 or
         counts.extensions != 0 or
         counts.extension_private_objects != 0 or
+        counts.extension_documents != 0 or
+        counts.kv_entries != 0 or
         counts.graphs != 0 or
         counts.graph_nodes != 0 or
         counts.graph_edges != 0 or
@@ -1402,6 +1604,8 @@ fn hasSkippedData(counts: SalvageCounts) bool {
         counts.user_rows != 0 or
         counts.extensions != 0 or
         counts.extension_private_objects != 0 or
+        counts.extension_documents != 0 or
+        counts.kv_entries != 0 or
         counts.graphs != 0 or
         counts.graph_nodes != 0 or
         counts.graph_edges != 0 or
