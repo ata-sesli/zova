@@ -6782,6 +6782,11 @@ fn unfinishable(fault_kind: Unfinishable, listed: bool, disable: bool) !void {
         _ = try export_tests.cut(&db);
         for ([_]bool{ true, false }) |unbind| {
             _ = zova.takeErrorDetail(error.Busy);
+            if (builtin.os.tag == .windows and !unbind and fault_kind == .folder_missing) {
+                // On Windows, a bind first looks at the folder's file system.
+                try testing.expectError(error.CantOpen, db.bindNamedStore(.vector, "again", s.store));
+                continue;
+            }
             try testing.expectError(error.Busy, if (unbind) db.unbindNamedStore(.vector, "t") else db.bindNamedStore(.vector, "again", s.store));
             try expectDetail(error.Busy, &.{s.store});
         }
