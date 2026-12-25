@@ -20,7 +20,7 @@ var value_buf: [100]u8 = undefined;
 
 /// Main holds `r(n, w)` with rows 1 to 3; the store holds `v(a)` with rows
 /// 1 and 2, and is schema `vector_store`. Two handles, `a` and `b`.
-const Pair = struct {
+pub const Pair = struct {
     d: Dir,
     main: [:0]const u8,
     store: ?[:0]const u8,
@@ -31,9 +31,9 @@ const Pair = struct {
     seen: std.ArrayList(u8) = .empty,
 
     /// One step: a handle, what it does, and what it gets.
-    const Step = struct { u8, []const u8, [:0]const u8, []const u8 };
+    pub const Step = struct { u8, []const u8, [:0]const u8, []const u8 };
 
-    fn init(self: *Pair, store: bool) !void {
+    pub fn init(self: *Pair, store: bool) !void {
         self.* = .{ .d = Dir.init(), .main = undefined, .store = null };
         errdefer self.d.deinit();
         self.main = try self.d.path("main.zova");
@@ -56,7 +56,7 @@ const Pair = struct {
         _ = sqlite.c.sqlite3_create_function_v2(self.a.sqlite_db.handle, "call", 1, sqlite.c.SQLITE_UTF8, self, call, null, null, null);
     }
 
-    fn closeHandles(self: *Pair) void {
+    pub fn closeHandles(self: *Pair) void {
         for (&self.open) |*slot| if (slot.*) |*st| {
             st.deinit();
             slot.* = null;
@@ -94,14 +94,14 @@ const Pair = struct {
         return if (std.ascii.isDigit(last)) last - '0' else 0;
     }
 
-    fn value(h: *Database, sql: [:0]const u8) ![]const u8 {
+    pub fn value(h: *Database, sql: [:0]const u8) ![]const u8 {
         var st = try h.sqlite_db.prepare(sql);
         defer st.deinit();
         if (try st.step() != .row) return "none";
         return std.fmt.bufPrint(&value_buf, "{s}", .{st.columnText(0)});
     }
 
-    fn run(self: *Pair, h: *Database, what: []const u8, sql: [:0]const u8) ![]const u8 {
+    pub fn run(self: *Pair, h: *Database, what: []const u8, sql: [:0]const u8) ![]const u8 {
         const is = struct {
             fn is(x: []const u8, y: []const u8) bool {
                 return std.mem.startsWith(u8, x, y);
@@ -212,11 +212,11 @@ const Pair = struct {
     }
 };
 
-const all_rows = "select group_concat(n || w, ' ') from (select n, w from r order by n, w)";
+pub const all_rows = "select group_concat(n || w, ' ') from (select n, w from r order by n, w)";
 
 /// Run `steps`; null when each got what it wants and `want` is there after
 /// everything, else a description.
-fn play(store: bool, steps: []const Pair.Step, sql: [:0]const u8, want: []const u8, quiet: bool) !bool {
+pub fn play(store: bool, steps: []const Pair.Step, sql: [:0]const u8, want: []const u8, quiet: bool) !bool {
     var pair: Pair = undefined;
     try pair.init(store);
     defer pair.d.deinit();

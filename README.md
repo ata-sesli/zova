@@ -1207,7 +1207,12 @@ tables, rows, indexes, views and triggers an application created in a store
 file, into the salvaged store of the same kind and name; a set whose store
 files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. Since v1.0.0, salvage is
+copy as skipped. Key-value entries are copied one by one and counted
+(`kv_entries`), and `PRAGMA user_version` and the `AUTOINCREMENT` counters come
+along. What salvage leaves out on purpose is named under `left_out`:
+replication, change tracking, unfinished index builds, planner statistics
+(`ANALYZE`), an application's `application_id`, and an application's indexes and
+triggers on Zova's own tables. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
@@ -1223,7 +1228,7 @@ hook, Zova lets that extension copy, rebuild, or skip its own storage. If the
 extension code is unavailable or the extension has no salvage hook, extension
 storage is skipped and reported. Since v1.0.0, bundled `trgm` salvage recovers a
 valid subset of trgm private storage, rebuilds derived term rows from copied
-postings, and still never prints indexed text or private schema SQL.
+postings, keeps documents whose target is gone, and still never prints indexed text or private schema SQL.
 
 ## CLI
 
@@ -1534,7 +1539,8 @@ Zova does not hide SQLite. SQL remains SQLite SQL, and PRAGMAs remain applicatio
 policy, with one exception: `journal_mode`. Native databases use WAL mode, and
 Zova refuses to open one with a file in any other mode. A plain-WAL database keeps
 SQLite's locking; a CWAL set, the default, adds locks of its own so that several
-writers can commit at once.
+writers can commit at once. A CWAL set also refuses PRAGMAs that would take a file
+out of its protocol, such as a change of `application_id`, which marks the set.
 
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11
 private graph and vector cascades remain enforced. Files Zova creates use
