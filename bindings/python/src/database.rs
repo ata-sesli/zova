@@ -72,6 +72,8 @@ pub(crate) struct PySavepointContext {
     database: Py<PyDatabase>,
     name: String,
     active: bool,
+    /// Whether the savepoint started its transaction.
+    owned: bool,
 }
 
 #[pymethods]
@@ -258,6 +260,7 @@ impl PyDatabase {
             database: slf,
             name: name.to_owned(),
             active: false,
+            owned: false,
         }
     }
 
@@ -2351,6 +2354,13 @@ impl PyDatabase {
         }
     }
 
+    /// See `Database::undo_savepoint`.
+    fn undo_savepoint(&mut self, name: &str, owned: bool) -> PyResult<()> {
+        self.db_mut()?
+            .undo_savepoint(name, owned)
+            .map_err(zova_error)
+    }
+
     pub(crate) fn db_mut(&mut self) -> PyResult<&mut zova_rust::Database> {
         self.inner.as_mut().ok_or_else(|| closed_error("database"))
     }
@@ -2359,10 +2369,10 @@ impl PyDatabase {
 #[pymethods]
 impl PySavepointContext {
     pub(crate) fn __enter__(&mut self, py: Python<'_>) -> PyResult<Py<PyDatabase>> {
-        self.database
-            .borrow_mut(py)
-            .savepoint(&self.name)
-            .map_err(|err| err)?;
+        let mut database = self.database.borrow_mut(py);
+        self.owned = !database.db_mut()?.in_transaction().map_err(zova_error)?;
+        database.savepoint(&self.name)?;
+        drop(database);
         self.active = true;
         Ok(self.database.clone_ref(py))
     }
@@ -2381,11 +2391,15 @@ impl PySavepointContext {
 
         let mut database = self.database.borrow_mut(py);
         if exc_type.is_some() {
-            database.rollback_to_savepoint(&self.name)?;
-            database.release_savepoint(&self.name)?;
+            database.undo_savepoint(&self.name, self.owned)?;
             return Ok(false);
         }
-        database.release_savepoint(&self.name)?;
+        if let Err(error) = database.release_savepoint(&self.name) {
+            // The release can be a commit, and one that fails leaves the
+            // savepoint open.
+            let _ = database.undo_savepoint(&self.name, self.owned);
+            return Err(error);
+        }
         Ok(false)
     }
 }

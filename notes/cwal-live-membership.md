@@ -42,7 +42,7 @@ Related:
   - it refuses `markers disagree` when holders of one number have different masks;
   - it refuses `marker outside its member set` when `mask & ~present != 0`;
   - otherwise it rolls back the holders' last commit if a mask member lacks it.
-- **Ownership:** `-cwal-own` under `-cwal-mgate` (`acquireMember`). The file records the set's identity, and holders keep a shared `flock`. It is lock-only: when no handle holds the lock, any set may claim the file and overwrite the identity.
+- **Ownership:** `-cwal-own` under `-cwal-mgate` (`acquireMember`). The file records the set's identity, and holders keep a shared `flock`. When no handle holds the lock, the file names the set that claimed the store last. A bind claims such a store unless the set it names still lists it (section 9.5, #716). An opener or a refresh reads the record first and claims a store that names another set only by the rules of section 9.4 (#710).
 - **Retained list:** a store whose ownership a handle keeps after detaching it, stored as `(slot, file, removing commit)`. See section 4.7.
 
 ## 3. The counterexample and the two related defects
@@ -173,6 +173,17 @@ With A, step 3 is a main-only commit that deletes the row. `R[S]` is still exclu
 
 After step 3, a handle that still has S attached sees `generation` change at its next begin. It refreshes and detaches S, and its Zova routing returns `BoundStoreNotFound` for S's views. An OCC transaction that started before the removal and writes S fails at commit (#315, section 6.5).
 
+**The store file is not there when the unbind has to be finished (#730).** On a replicating set, `cwal_pending_unbind` lists the store until its file has the plain layout again. The key holds one store. A store that is missing, damaged or read-only keeps the key, the open goes on without it, and an unbind, or a bind or split at that path, is refused with the store's name. The key is given up only for a deleted store: its folder can be read, and has neither the file nor a WAL of either layout (`-zwal`, `-wal`). Every other result, such as no permission or an I/O error, counts as "still there". `-prep/` and `-repl/` belong to main and say nothing about a store.
+
+**Limit: a store at the root of a mount that is away.** The mount point is then an empty folder, so the store counts as deleted, and the next unbind replaces its key. The path is all that the key has, so telling the two apart would need a format change. When the store comes back, its header is still protected:
+
+| Its `-zwal` | Bind to the same database | Bind to another database | Open by itself, `zova salvage` |
+|---|---|---|---|
+| no frames | works, and an unbind then finishes it with every commit | `BoundStoreInvalid`, names the store | `NotZovaDatabase` |
+| commits | `BoundStoreInvalid`, says that it was this database's store and names the `-zwal`; nothing is changed | `BoundStoreInvalid`, names the store | `NotZovaDatabase` |
+
+The commits are all in the two files, but no command reads them today.
+
 The store file keeps its marker table. `validateStandaloneStore` already accepts it. A later bind resets row 0 (section 3.2).
 
 ### 4.6 Undo of a failed bind
@@ -223,14 +234,14 @@ While a handle opens, or attaches a store bound since, SQLite reads the files on
 
 The rules:
 
-1. **Resolve first.** A writer's open, under the gate, finishes or rolls back an unresolved commit on main before it reads the list (`settleMain`). A dead commit on a store alone does not matter here, since the list is main's; rule 6 and the next begin cover the store. It waits for a live one, and gets `Busy` at the busy timeout. An open does not wait for a transaction that has no commit in progress. A snapshot alone is not enough: a dead bind that recovery then keeps is still only a pending key in the old list, and the reconcile would remove the store.
-2. **The list is read at a cut.** `listMembers` opens a snapshot of main at a cut and takes the page's slots under the cut's `seq`, so the two belong together. It serves the reconcile and every refresh. (A standby matches its own list with its apply record.)
+1. **Resolve first.** A writer's open, under the gate, finishes or rolls back an unresolved commit on main before it reads the list (`settleMain`). A dead commit on a store alone does not matter here, since the list is main's; rule 6 and the next begin cover the store. It waits for a live one, up to the busy timeout. If that commit is still in progress then, the open does not fail: it reconciles nothing and only refreshes its own attachments, as it does when another handle holds the gate. That is safe. A bind, split or unbind holds the gate until it ends, and this open has the gate, so a live commit cannot be changing the list. The list and the slots are read together at a cut (rule 2), and no slot is changed, so nothing has to be undone if the writer dies later: the next begin settles its commit and lists again if the members changed. Slots an earlier version left wrong wait for a later writer's open. An open does not wait for a transaction that has no commit in progress. A snapshot alone is not enough: a dead bind that recovery then keeps is still only a pending key in the old list, and the reconcile would remove the store.
+2. **The list is read at a cut.** `listMembers` reads main at a cut, like any read (a handle that cannot write the -shm has no wal-index header to open a snapshot from, #296), and takes the page's slots under the cut's `seq`, so the two belong together. It serves the reconcile and every refresh. (A standby matches its own list with its apply record.)
 3. **A reader never changes the slots.** Its open only refreshes its own attachments.
 4. **A row routes, the slot does not.** A store is active for a handle when the list has its row, even while the page still has the slot pending: a reader may not activate it, and must still read it. With only the pending key it is attached and not routed to, whatever the page says.
 5. **A row without a slot is an error.** Once a handle is open, a refresh that finds one fails with `CommitSetNeedsRepair`, and so does every begin after it, instead of using main's own tables for the store's data.
-6. **Schemas are loaded at a cut.** A read outside a cut sets `schemas_raw`. The next read or optimistic transaction has every member at one cut: before its first statement it drops every schema and loads them again there (`reloadSchemas`). The caller's `writable_schema` is kept. In the steady state nothing sets the flag.
+6. **Schemas are loaded at a cut.** A read outside a cut sets `schemas_raw`, unless its member has neither an open window nor a fence once SQLite holds the read mark (`readsFinal`). Such a read sees only commits that stay: a commit opens its window before it publishes, a rollback puts the header back before it closes the window, and SQLite starts the read again if the header changed before it had the mark. So an open or a refresh reloads only beside an unfinished commit. The next read or optimistic transaction has every member at one cut: before its first statement it drops every schema and loads them again there (`reloadSchemas`). The caller's `writable_schema` is kept. In the steady state nothing sets the flag.
 
-   A declared transaction has only the members it declared, and a write statement in autocommit mode has no cut. For these two, `settleSchemas` runs a short read that reloads the schemas, and then they begin again. It runs only after their own begin found no fence and no needed rebuild, and before they open a transaction, so no rollback hook runs, so a recovery, and its refusal, come first as they did before. The write statement was prepared before the reload, so it is prepared again on the reloaded schemas before it runs: SQLite preparing it once more after that means that it loaded a schema itself, and sets the flag. `VACUUM` and `VACUUM INTO` copy each table from its cached root page, so they reload first as well.
+   A declared transaction has only the members it declared, and a write statement in autocommit mode has no cut. For these two, `settleSchemas` runs a short read that reloads the schemas, and then they begin again. It runs only after their own begin found no fence and no needed rebuild: a recovery, and its refusal, come first as they did before. It also runs before they open a transaction, so a caller's rollback hook does not run. The write statement was prepared before the reload, so it is prepared again on the reloaded schemas before it runs: SQLite preparing it once more after that means that it loaded a schema itself, and sets the flag. `VACUUM` and `VACUUM INTO` copy each table from its cached root page, so they reload first as well.
 
    That short read ends before the begin it serves, and another writer can change a schema in between. That is safe: the schemas loaded at the cut come from commits that were kept, every later commit follows those, and a schema change raises the cookie. So the cookie in the begin's snapshot differs from the cached one, and SQLite loads the schema again inside that snapshot. A commit that dies in between can still be read by a begin whose attempt then fails; an attempt that failed after it loaded a schema sets the flag again.
 7. **A failed read is tried again**, at most six times in about 60 ms: one that meets the rollback itself can find a header whose frames are already cut. `SQLITE_BUSY`, `SQLITE_LOCKED` and no memory are not retried, and an error that stays is reported.
@@ -423,6 +434,44 @@ These are the model's limits and the open item they hide:
 - **W2's own snapshot does not block checkpoints.** Only R's snapshot does.
 - **Split** is modelled as a bind whose activation also moves the data.
 - **`no-prepare-truncate`** merges the WAL truncate and the marker reset into one step at this level of abstraction.
+
+### 9.4 The owner record decides who may claim (#710)
+
+Ownership was lock-only until #710: whoever found the lock free claimed the store and overwrote the record. A bind that died left its key, another database bound the store and closed, and the first database's next open claimed the store, "recovered" it and undid "its" bind: the second database lost its commits, or its store. The list from main's database file has the same effect after an unbind that was not checkpointed.
+
+**The bind writes the record durably.** `claimMember` takes the lock exclusively and changes nothing. Once the store passed the identity check, `recordClaim` writes the record, syncs it, syncs the directory, and only then shares the lock; all of that comes before the bind changes the store and before the pending key (test point `bind-recorded`). So a refused bind leaves the record as it was, and a key that survived a power loss never belongs to a bind whose record did not. An open rewrites the record without a sync, as before: it names the set the file already belonged to.
+
+**Every other claim reads the record first**, under `-cwal-mgate`, before it writes (`mayTake`). It counts as this set's when it names main's path, a path that is the same file, or main's inode after a rename. Otherwise:
+
+| Listed by | Record names a database that exists | Record's database is gone |
+|---|---|---|
+| Pending key | Left alone. A writer deletes the key and nothing else. | Decided by the store, read without changing it. Marker number not 0 and no WAL frames: another set committed since; left alone. No frames, marker 0, and plain or never bound: claimed, and the bind is undone. Otherwise the open fails with `CommitSetNeedsRepair`, names the store and changes nothing. |
+| Row in main's database file | Decided by main's current list, with its WAL | the same |
+| Row in main's current list | Claimed if the store's `bound_set_id` is the row's (a copy of the database, or a bind elsewhere that was refused after its record). Otherwise `MemberOwned`. | the same |
+
+A store with no record is claimed, except that a pending key still leaves a store alone whose marker shows another set's commit.
+
+**An activation that only main's WAL has, of a store another set took**, is dropped by recovery like a torn commit: the store lost its part to the later bind's checkpoint, or never had it. That needs a set without replication; on a replicating set the store is protected by then, so no other set can bind it, and the commit may be archived. Fence recovery of a surviving handle does the same.
+
+**A torn unbind.** The unbind writes main and every store whose marker names the store it removes, so it can be torn when such a store exists. Main's WAL then ends in a list without the removed store, while an older commit that recovery keeps still names it. Another set can have bound the store since: nobody held it, and a set without replication does not protect it. So `recover` does not judge by that list. When a commit names a store the open lacks and main's newest commit has just been found torn, with every check of the rollback passed, it drops the torn commits found so far and lists and checks the members again (`recoverOnce`). The second list comes from commits that recovery keeps. It has the store, which is then claimed by the rules above, or the open is refused with `MemberOwned` and the store's name. A refusal after that has already dropped the set's own torn commit, and nothing else. On a replicating set the store stays protected until the unbind is final, so another database's bind is refused with `BoundStoreInvalid`.
+
+**A protected store that nothing lists** (the database was moved together with the store, or an earlier version disabled replication after a dead bind, #707) is given the plain layout by the next bind of it, if its record names this database, or if the record's database is gone and the store has marker 0, no frames and no `bound_set_id`. A store that was bound before keeps its `bound_set_id` after an unbind; if its database is gone too, the bind is refused with `BoundStoreInvalid`.
+
+A relocation (`relocateStores`) claims the stores the caller names without this check: it compares the bindings itself and reports a store that is not this set's.
+
+### 9.5 A bind of a store that another set lists (#716)
+
+Until #716 the later bind won. `prepareStore` puts the store's marker back to 0 before the pending key. If the bind then died or failed, the store kept the first set's binding with marker 0, and the first set's recovery took its newest commit for a torn one: it dropped main's part of an acknowledged commit, or refused the set.
+
+**The bind asks first** (`refuseListedStore`), after `claimMember` and before it changes anything, the ownership record included. The record names the set that claimed the store last. If that database exists at its path, the bind reads its current list, WAL included, through a connection that changes no file, under that set's open/close gate (`cwal.Visit`). A row with the store's `bound_set_id` whose file is this one, or is missing, refuses the bind with `MemberOwned`. If no row lists it, no handle has the set open and the newest commit of main did not reach every other store it names, a rollback could bring the store back (section 9.4, torn unbind): refused too, and the message says to open that database once. No record, or a record whose database is gone: the bind goes ahead, so a moved database, or one on a disk that is not mounted, is not protected.
+
+**Recovery of a store that an earlier release reset** (`markerReset`). A marker was reset by such a bind if its number is 0, the store's `bound_set_id` is the one of main's row, and the store's record names another set. Then:
+- **The set was closed cleanly:** the sidecar's clean-close flag is set and every other member has its recorded stamp and no WAL frames. No commit is torn, so `restoreReset` gives the store the newest marker that names it back and writes the record. It does so before `recoverAlone` clears the flag, so a death in between leaves the next open the same evidence (test points `recover-restore-marker` and `recover-marker-restored`).
+- **Otherwise** the open fails with `CommitSetNeedsRepair`, names the store and changes nothing. The store can have held a torn commit that no other member has. The bind checkpointed it into the store's file and removed the only marker that showed it, so a whole older commit in main proves nothing.
+
+Without the foreign record nothing changes: marker 0 with this set's own record is what a torn first commit or a lost WAL leaves. So that a second open still sees the foreign record, a claim during an open keeps it until recovery succeeded (`Conn.unrecorded`, `recordRecovered`).
+
+**Salvage** opens a set refused with `MemberOwned` too, if a listed store is bound to another set. It leaves that store out and names it. It reads main and the stores through the CWAL VFS, because a dead bind of a replicating set can leave the store protected. A protected main is refused as before.
 
 ## 10. Tests and torture (unchanged from the issue, plus)
 

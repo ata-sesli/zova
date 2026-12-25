@@ -8,6 +8,8 @@ pub(crate) struct PyStatement {
     inner: Option<zova_rust::OwnedStatement>,
     /// Release the GIL while stepping; set for statements of pool handles.
     release_gil: bool,
+    /// The last step returned a row, so closing a write commits it.
+    rows_left: bool,
 }
 
 impl PyStatement {
@@ -15,6 +17,7 @@ impl PyStatement {
         Self {
             inner: Some(statement),
             release_gil,
+            rows_left: false,
         }
     }
 
@@ -25,8 +28,15 @@ impl PyStatement {
 
 #[pymethods]
 impl PyStatement {
-    pub(crate) fn close(&mut self) {
-        self.inner.take();
+    pub(crate) fn close(&mut self) -> PyResult<()> {
+        let Some(mut statement) = self.inner.take() else {
+            return Ok(());
+        };
+        // Dropping it cannot report the error of the commit that it makes.
+        if self.rows_left {
+            statement.reset().map_err(zova_error)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn parameter_count(&mut self) -> PyResult<usize> {
@@ -69,6 +79,7 @@ impl PyStatement {
 
     pub(crate) fn step(&mut self, py: Python<'_>) -> PyResult<i32> {
         let release_gil = self.release_gil;
+        self.rows_left = false;
         let statement = self.statement_mut()?;
         let step = if release_gil {
             without_gil(py, || statement.step())
@@ -76,6 +87,7 @@ impl PyStatement {
             statement.step()
         }
         .map_err(zova_error)?;
+        self.rows_left = matches!(step, zova_rust::Step::Row);
         Ok(match step {
             zova_rust::Step::Row => 1,
             zova_rust::Step::Done => 2,
@@ -83,6 +95,7 @@ impl PyStatement {
     }
 
     pub(crate) fn reset(&mut self) -> PyResult<()> {
+        self.rows_left = false;
         self.statement_mut()?.reset().map_err(zova_error)
     }
 
@@ -142,11 +155,15 @@ impl PyStatement {
 
     pub(crate) fn __exit__(
         &mut self,
-        _exc_type: Option<&Bound<'_, PyAny>>,
+        exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        self.close();
-        false
+    ) -> PyResult<bool> {
+        let closed = self.close();
+        // The exception that ended the block says more.
+        if exc_type.is_none() {
+            closed?;
+        }
+        Ok(false)
     }
 }

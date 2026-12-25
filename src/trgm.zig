@@ -203,15 +203,20 @@ fn salvage(context: extension_impl.SalvageContext, manifest: extension_impl.Mani
     }
 
     switch (context.mode) {
-        .plan => return .{
-            .copied_extensions = 1,
-            .copied_private_objects = private_objects,
+        .plan => {
+            const documents = try salvageDocuments(context.source, null);
+            return .{
+                .copied_extensions = 1,
+                .copied_private_objects = private_objects,
+                .copied_documents = documents.copied,
+                .skipped_documents = documents.skipped,
+            };
         },
         .copy => {
             const destination = context.destination orelse return error.ExtensionInvalid;
             try install(destination, manifest);
             try copySalvageIndexes(context.source, destination);
-            try copySalvageDocuments(context.source, destination);
+            const documents = try salvageDocuments(context.source, destination);
             try copySalvagePostings(context.source, destination);
             try refreshCopiedDocumentTermCounts(destination);
             try rebuildCopiedTerms(destination);
@@ -219,6 +224,8 @@ fn salvage(context: extension_impl.SalvageContext, manifest: extension_impl.Mani
             return .{
                 .copied_extensions = 1,
                 .copied_private_objects = private_objects,
+                .copied_documents = documents.copied,
+                .skipped_documents = documents.skipped,
                 .installed_in_destination = true,
             };
         },
@@ -276,16 +283,38 @@ fn copySalvageIndexes(source: *sqlite.Database, destination: *sqlite.Database) e
     }
 }
 
-fn copySalvageDocuments(source: *sqlite.Database, destination: *sqlite.Database) extension_impl.Error!void {
+const SalvagedDocuments = struct { copied: u64 = 0, skipped: u64 = 0 };
+
+/// Copy the valid documents of `source`, without their postings, or only
+/// count them when there is no destination.
+// badbox-ignore zig/copying-text-binds-inside-loop: salvage runs once, and each row binds its own five texts
+fn salvageDocuments(source: *sqlite.Database, destination: ?*sqlite.Database) extension_impl.Error!SalvagedDocuments {
+    // Only postings that copySalvagePostings copies count here. sum() would
+    // fail when damaged counts overflow it.
     var source_rows = try source.prepare(
-        \\select index_name, document_id, target_type, target_namespace, target_ref,
-        \\       normalized_len, text_hash, term_count, updated_at_unix
-        \\from _zova_ext_trgm_documents
-        \\order by index_name, document_id
+        \\select d.index_name, d.document_id, d.target_type, d.target_namespace, d.target_ref,
+        \\       d.normalized_len, d.text_hash, d.term_count, d.updated_at_unix,
+        \\       coalesce(p.terms, 0), coalesce(p.trigrams, 0)
+        \\from _zova_ext_trgm_documents d
+        \\left join (
+        \\  select index_name, document_id, count(*) as terms, cast(total(count) as integer) as trigrams
+        \\  from _zova_ext_trgm_postings
+        \\  where typeof(term) = 'blob' and length(term) = 3 and typeof(count) = 'integer' and count > 0
+        \\  group by index_name, document_id
+        \\) p on p.index_name = d.index_name and p.document_id = d.document_id
+        \\order by d.index_name, d.document_id
     );
     defer source_rows.deinit();
 
-    var insert = try destination.prepare(
+    var documents: SalvagedDocuments = .{};
+    if (destination == null) {
+        while (try source_rows.step() == .row) {
+            if (try isSalvageDocumentValid(source, &source_rows)) documents.copied += 1 else documents.skipped += 1;
+        }
+        return documents;
+    }
+
+    var insert = try destination.?.prepare(
         \\insert into _zova_ext_trgm_documents
         \\  (index_name, document_id, target_type, target_namespace, target_ref,
         \\   normalized_len, text_hash, term_count, updated_at_unix)
@@ -294,13 +323,13 @@ fn copySalvageDocuments(source: *sqlite.Database, destination: *sqlite.Database)
     defer insert.deinit();
 
     while (try source_rows.step() == .row) {
+        documents.skipped += 1;
+        if (!try isSalvageDocumentValid(destination.?, &source_rows)) continue;
         const index_name = source_rows.columnText(0);
         const document_id = source_rows.columnText(1);
         const target_type_text = source_rows.columnText(2);
         const target_namespace = if (source_rows.columnType(3) == .null) null else source_rows.columnText(3);
         const target_ref = if (source_rows.columnType(4) == .null) null else source_rows.columnText(4);
-        if (!try isSalvageDocumentValid(destination, index_name, document_id, target_type_text, target_namespace, target_ref, &source_rows)) continue;
-
         const normalized_len = source_rows.columnInt64(5);
         const text_hash = source_rows.columnBlob(6);
         const updated_at_unix = source_rows.columnInt64(8);
@@ -322,33 +351,38 @@ fn copySalvageDocuments(source: *sqlite.Database, destination: *sqlite.Database)
         try insert.bindBlob(7, text_hash);
         try insert.bindInt64(8, updated_at_unix);
         if (!try stepInsertOrSkip(&insert)) continue;
+        documents.skipped -= 1;
+        documents.copied += 1;
     }
+    return documents;
 }
 
-fn isSalvageDocumentValid(
-    destination: *sqlite.Database,
-    index_name: []const u8,
-    document_id: []const u8,
-    target_type_text: []const u8,
-    target_namespace: ?[]const u8,
-    target_ref: ?[]const u8,
-    row: *sqlite.Statement,
-) extension_impl.Error!bool {
+/// `db` holds the indexes and targets the document needs.
+fn isSalvageDocumentValid(db: *sqlite.Database, row: *sqlite.Statement) extension_impl.Error!bool {
+    const index_name = row.columnText(0);
     validateIndexName(index_name) catch return false;
-    validateDocumentId(document_id) catch return false;
-    if (!try salvageIndexExists(destination, index_name)) return false;
+    validateDocumentId(row.columnText(1)) catch return false;
+    if (!try salvageIndexExists(db, index_name)) return false;
 
-    const target_type = parseTargetType(target_type_text) catch return false;
-    validateTarget(destination, target_type, target_namespace, target_ref) catch |err| switch (err) {
-        error.TrgmInvalid, error.TrgmIndexNotFound, error.TrgmDocumentNotFound, error.ExtensionInvalid => return false,
-        else => return salvageOperationalError(err),
-    };
+    const target_type = parseTargetType(row.columnText(2)) catch return false;
+    const target_namespace = if (row.columnType(3) == .null) null else row.columnText(3);
+    const target_ref = if (row.columnType(4) == .null) null else row.columnText(4);
+    // Whether the target still exists doesn't matter: a normal open and a
+    // backup keep such a document too (#708, #709).
+    validateTargetForm(target_type, target_namespace, target_ref) catch return false;
 
     if (row.columnType(5) != .integer or row.columnInt64(5) < 0) return false;
     if (row.columnType(6) != .blob or row.columnBlob(6).len != 32) return false;
     if (row.columnType(7) != .integer or row.columnInt64(7) < 0) return false;
     if (row.columnType(8) != .integer or row.columnInt64(8) < 0) return false;
-    return true;
+    // A document that lost trigrams scores wrong in every search (#708).
+    // term_count alone cannot tell: an earlier salvage may have lowered it to
+    // the trigrams left. But extractTermCounts takes `normalized_len + 2`
+    // trigrams, repeated ones included, from every text that is not empty.
+    if (row.columnInt64(7) != row.columnInt64(9)) return false;
+    const normalized_len = row.columnInt64(5);
+    const trigrams: i64 = if (normalized_len == 0) 0 else normalized_len +| 2;
+    return row.columnInt64(10) == trigrams;
 }
 
 fn copySalvagePostings(source: *sqlite.Database, destination: *sqlite.Database) extension_impl.Error!void {
@@ -501,6 +535,9 @@ pub fn register(db: *sqlite.Database) sqlite.Error!void {
     rc = c.sqlite3_create_function_v2(db.handle, "zova_trgm_put", 6, scalar_flags, null, putFunc, null, null, null);
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
 
+    rc = c.sqlite3_create_function_v2(db.handle, write_function, 1, scalar_flags, null, writeFunc, null, null, null);
+    if (rc != c.SQLITE_OK) return mapResultCode(rc);
+
     rc = c.sqlite3_create_function_v2(db.handle, "zova_trgm_delete", 2, scalar_flags, null, deleteFunc, null, null, null);
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
 
@@ -545,7 +582,7 @@ fn checkInternal(db: *sqlite.Database, manifest: extension_impl.Manifest) Error!
         const target_type = try parseTargetType(documents.columnText(2));
         const target_namespace = if (documents.columnType(3) == .null) null else documents.columnText(3);
         const target_ref = if (documents.columnType(4) == .null) null else documents.columnText(4);
-        try validateTarget(db, target_type, target_namespace, target_ref);
+        try validateTargetForm(target_type, target_namespace, target_ref);
         if (documents.columnInt64(5) < 0) return error.ExtensionInvalid;
         if (documents.columnInt64(6) != documents.columnInt64(5)) return error.ExtensionInvalid;
     }
@@ -684,6 +721,53 @@ fn deleteFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value
     c.sqlite3_result_int64(context, 1);
 }
 
+/// Run `write` completely or not at all (#673), with the caller's changes
+/// before it kept.
+///
+/// It runs inside an `insert ... select` that inserts nothing. SQLite undoes
+/// what a failed statement changed, also what its functions changed, if the
+/// statement may write several rows. A savepoint cannot do that everywhere:
+/// SQLite refuses one while a statement writes, and `insert into t values
+/// (zova_trgm_put(...))` undoes nothing of a function that failed.
+fn completely(db: *sqlite.Database, comptime write: anytype, args: anytype) Error!void {
+    const Call = struct {
+        db: *sqlite.Database,
+        args: @TypeOf(args),
+        result: Error!void = {},
+
+        fn run(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.result = @call(.auto, write, .{self.db} ++ self.args);
+            return if (self.result) |_| true else |_| false;
+        }
+    };
+    var call: Call = .{ .db = db, .args = args };
+    var nested: Nested = .{ .context = &call, .run = Call.run };
+    var stmt = try db.prepare("insert into main._zova_ext_trgm_indexes (name, created_order) select null, null where not " ++ write_function ++ "(?)");
+    defer stmt.deinit();
+    const rc = c.sqlite3_bind_pointer(stmt.handle, 1, &nested, write_function, null);
+    if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    const step = stmt.step();
+    try call.result;
+    _ = try step;
+}
+
+const write_function = "_zova_trgm_write";
+
+const Nested = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque) bool,
+};
+
+/// Only `completely` can pass the pointer; for anyone else it is an error.
+fn writeFunc(ctx: ?*c.sqlite3_context, _: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    const context = ctx orelse return;
+    const pointer = c.sqlite3_value_pointer(argv[0], write_function) orelse return resultError(context, "internal function");
+    const nested: *const Nested = @ptrCast(@alignCast(pointer));
+    if (!nested.run(nested.context)) return resultError(context, "write failed");
+    c.sqlite3_result_int64(context, 1);
+}
+
 const PutInput = struct {
     index_name: []const u8,
     document_id: []const u8,
@@ -713,7 +797,10 @@ fn dropIndex(db: *sqlite.Database, index_name: []const u8) Error!void {
     try ensureWritable(db);
     try validateIndexName(index_name);
     if (!try indexExists(db, index_name)) return error.TrgmIndexNotFound;
+    try completely(db, dropIndexRows, .{index_name});
+}
 
+fn dropIndexRows(db: *sqlite.Database, index_name: []const u8) Error!void {
     try deleteByIndex(db, "delete from _zova_ext_trgm_postings where index_name = ?", index_name);
     try deleteByIndex(db, "delete from _zova_ext_trgm_terms where index_name = ?", index_name);
     try deleteByIndex(db, "delete from _zova_ext_trgm_documents where index_name = ?", index_name);
@@ -736,7 +823,10 @@ fn putDocument(db: *sqlite.Database, input: PutInput) Error!void {
 
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(input.text, &hash, .{});
+    try completely(db, replaceDocument, .{ input, normalized.items.len, terms, hash });
+}
 
+fn replaceDocument(db: *sqlite.Database, input: PutInput, normalized_len: usize, terms: []const TermCount, hash: [32]u8) Error!void {
     try deleteDocumentRows(db, input.index_name, input.document_id);
 
     var doc = try db.prepare(
@@ -758,7 +848,7 @@ fn putDocument(db: *sqlite.Database, input: PutInput) Error!void {
     } else {
         try doc.bindNull(5);
     }
-    try doc.bindInt64(6, std.math.cast(i64, normalized.items.len) orelse return error.TrgmInvalid);
+    try doc.bindInt64(6, std.math.cast(i64, normalized_len) orelse return error.TrgmInvalid);
     try doc.bindBlob(7, &hash);
     try doc.bindInt64(8, std.math.cast(i64, terms.len) orelse return error.TrgmInvalid);
     try doc.expectDone();
@@ -786,6 +876,10 @@ fn deleteDocument(db: *sqlite.Database, index_name: []const u8, document_id: []c
     try validateIndexName(index_name);
     try validateDocumentId(document_id);
     if (!try indexExists(db, index_name)) return error.TrgmIndexNotFound;
+    try completely(db, removeDocument, .{ index_name, document_id });
+}
+
+fn removeDocument(db: *sqlite.Database, index_name: []const u8, document_id: []const u8) Error!void {
     try deleteDocumentRows(db, index_name, document_id);
     try rebuildTerms(db, index_name);
 }
@@ -1132,10 +1226,10 @@ fn searchColumn(cursor: ?*c.sqlite3_vtab_cursor, ctx: ?*c.sqlite3_context, colum
     const row = search_cursor.rows.?[search_cursor.index];
     switch (@as(SearchColumn, @fromBackingInt(@intCast(column_index)))) {
         .rank => c.sqlite3_result_int64(context, @intCast(search_cursor.index + 1)),
-        .document_id => resultText(context, row.document_id),
-        .target_type => resultText(context, row.target_type),
-        .target_namespace => if (row.target_namespace) |value| resultText(context, value) else c.sqlite3_result_null(context),
-        .target_ref => if (row.target_ref) |value| resultText(context, value) else c.sqlite3_result_null(context),
+        .document_id => sqlite.resultText(context, row.document_id),
+        .target_type => sqlite.resultText(context, row.target_type),
+        .target_namespace => if (row.target_namespace) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
+        .target_ref => if (row.target_ref) |value| sqlite.resultText(context, value) else c.sqlite3_result_null(context),
         .score => c.sqlite3_result_double(context, row.score),
         else => c.sqlite3_result_null(context),
     }
@@ -1305,22 +1399,36 @@ fn parseTargetType(value: []const u8) Error!TargetType {
     return error.TrgmInvalid;
 }
 
+/// The target must exist. A put requires it; the check does not (#709),
+/// because deleting a target leaves its document in the index.
 fn validateTarget(db: *sqlite.Database, target_type: TargetType, target_namespace: ?[]const u8, target_ref: ?[]const u8) Error!void {
+    try validateTargetForm(target_type, target_namespace, target_ref);
+    switch (target_type) {
+        .record, .entity, .fact, .concept, .external => {},
+        .object => try validateObjectTarget(db, target_ref.?, "_zova_objects"),
+        .object_chunk => try validateObjectTarget(db, target_ref.?, "_zova_chunks"),
+        .vector => try validateVectorTarget(db, target_namespace.?, target_ref.?),
+        .graph => try validateGraphTarget(db, target_namespace orelse graph.default_graph_name, target_ref.?),
+    }
+}
+
+/// A reference that no target of its type can have is malformed, whether or
+/// not a target exists.
+fn validateTargetForm(target_type: TargetType, target_namespace: ?[]const u8, target_ref: ?[]const u8) Error!void {
     if (target_namespace) |value| try validateOptionalText(value);
 
     switch (target_type) {
         .record, .entity, .fact, .concept, .external => {
             if (target_ref) |ref| try validateOptionalText(ref);
         },
-        .object => try validateObjectTarget(db, try requiredTargetRef(target_ref), "_zova_objects"),
-        .object_chunk => try validateObjectTarget(db, try requiredTargetRef(target_ref), "_zova_chunks"),
+        .object, .object_chunk => _ = try decodeHex32(try requiredTargetRef(target_ref)),
         .vector => {
-            const collection = target_namespace orelse return error.TrgmInvalid;
-            try validateVectorTarget(db, collection, try requiredTargetRef(target_ref));
+            _ = try requiredTargetRef(target_namespace);
+            _ = try requiredTargetRef(target_ref);
         },
         .graph => {
-            const graph_name = target_namespace orelse graph.default_graph_name;
-            try validateGraphTarget(db, graph_name, try requiredTargetRef(target_ref));
+            if (target_namespace) |value| _ = try requiredTargetRef(value);
+            _ = try requiredTargetRef(target_ref);
         },
     }
 }
@@ -1492,10 +1600,6 @@ fn parseThreshold(value: *c.sqlite3_value) Error!f64 {
     if (std.math.isNan(threshold) or std.math.isInf(threshold)) return error.TrgmInvalid;
     if (threshold < 0.0 or threshold > 1.0) return error.TrgmInvalid;
     return threshold;
-}
-
-fn resultText(ctx: *c.sqlite3_context, value: []const u8) void {
-    c.sqlite3_result_text(ctx, value.ptr, @intCast(value.len), null);
 }
 
 fn resultError(ctx: *c.sqlite3_context, message: []const u8) void {

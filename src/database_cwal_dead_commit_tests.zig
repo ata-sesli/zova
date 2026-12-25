@@ -13,6 +13,7 @@ const membership = @import("database_cwal_membership_tests.zig");
 const sqlite = @import("sqlite.zig");
 const test_child = @import("test_child.zig");
 
+const chmod = @import("zova_test_support.zig").testingChmod;
 const Database = zova.Database;
 const gpa = std.testing.allocator;
 const Dir = membership.Dir;
@@ -277,9 +278,10 @@ const ReusedCookie = struct {
     where: Where = .main,
     mutate: [:0]const u8 = "",
 
-    /// When the handle reads the dead commit: as it opens, or as an open
-    /// one attaches a store bound since.
-    const How = enum { open, refresh };
+    /// When the handle reads the dead commit: as it opens, as an open one
+    /// attaches a store bound since, or as one that was open all along, with
+    /// every store, prepares a statement.
+    const How = enum { open, refresh, prepare };
     /// The file the tables are in. The commit writes it and the next one, or
     /// a store alone. A commit publishes its files in slot order, and one
     /// that published them all is kept, so only the first is ever read with
@@ -328,6 +330,18 @@ const ReusedCookie = struct {
         if (how == .open) cwal.test_delay.point_hook = pause;
         var db = try openWaiting(main);
         defer db.deinit();
+        if (how == .prepare) {
+            sync();
+            // Preparing finds no `x` in the schemas it has and loads them
+            // again; that fails unless the dead commit is visible.
+            var insert: ?sqlite.Statement = db.sqlite_db.prepare("insert into x values ('for-x')") catch null;
+            defer if (insert) |*stmt| stmt.deinit();
+            sync();
+            if (insert) |*stmt| {
+                if (try stmt.step() != .done) return error.TestUnexpectedResult;
+                return;
+            }
+        }
         if (how == .refresh) {
             sync();
             cwal.test_delay.point_hook = pause;
@@ -360,6 +374,10 @@ const ReusedCookie = struct {
             try h.?.receive(&byte);
         }
         for (stores, [_][]const u8{ "extra", "last" }) |path, name| try w.bindNamedStore(.vector, name, path);
+        if (case.how == .prepare) {
+            h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env });
+            try h.?.receive(&byte);
+        }
         var at_buf: [24]u8 = undefined;
         var dead = try cwal_child.spawn(die, .{ main, case.where, try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) }, .{});
         switch (try cwal_child.outcome(&dead)) {
@@ -369,14 +387,17 @@ const ReusedCookie = struct {
         }
         if (case.how == .open) h = try cwal_child.spawn(handle, .{ main, case.how, case.where }, .{ .env = env }) else try h.?.send("g");
         try h.?.receive(&byte);
-        // Unless recovery kept the dead commit. A transaction that first
+        // Unless recovery kept the dead commit, and its tables. A transaction that first
         // meets the dead commit is refused: its write rolls that commit back
         // (`Conflict`), or the next begin does (`Busy`).
         var tries: usize = 0;
         while (true) : (tries += 1) {
             create(&w, .{ "y", "x" }, case.where) catch |err| {
                 if (tries < 2 and (err == error.Conflict or err == error.Busy)) continue;
-                if (try countOf(&w, case.where, "x", "for-x") != 0) return err;
+                if (err != error.SqliteError) return err;
+                for ([_][]const u8{ "x", "y" }) |table| {
+                    _ = countOf(&w, case.where, table, "for-x") catch return err;
+                }
             };
             break;
         }
@@ -422,9 +443,9 @@ const ReusedCookie = struct {
     }
 };
 
-test "#644: a handle that opens or attaches a store beside a dead schema change writes to the right table" {
+test "#644: a handle that opens, attaches a store or prepares beside a dead schema change writes to the right table" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]ReusedCookie.How{ .open, .refresh }) |how| {
+    for ([_]ReusedCookie.How{ .open, .refresh, .prepare }) |how| {
         for ([_]ReusedCookie.Where{ .main, .store, .store_alone }) |where| {
             try std.testing.expectEqual(@as(usize, 0), try (ReusedCookie{ .how = how, .where = where }).sweepAll(false));
         }
@@ -445,6 +466,108 @@ test "#644: a long write transaction on main does not make a writer's open wait"
     var b = try Database.openWithOptions(main, .{ .busy_timeout_ms = 100 });
     b.deinit();
     try a.commit();
+}
+
+/// A commit on main and a store that stops in its window, its reservations
+/// held.
+const LiveWindow = struct {
+    fn pause(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "phase2")) return;
+        cwal.test_delay.point_hook = null;
+        ReusedCookie.sync();
+    }
+
+    fn child(main: [:0]const u8) !void {
+        var db = try openWaiting(main);
+        defer db.deinit();
+        try db.begin();
+        try db.exec("insert into t values ('window')");
+        try db.putVector("v", "window", .{ .f32 = &.{ 1, 1 } });
+        cwal.test_delay.point_hook = pause;
+        try db.commit();
+        if (cwal.test_delay.point_hook != null) return error.PointNotReached;
+    }
+
+    /// Handles that open in the window, whose writer then dies or goes on:
+    /// both open, and then see its commit as a whole or not at all (recovery
+    /// keeps a dead one that is complete), and the new writer's writes stay.
+    fn run(dies: bool) !void {
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try createSet(main, try d.path("store.zova"));
+        {
+            var db = try openWaiting(main);
+            defer db.deinit();
+            try db.exec("create table t(v)");
+        }
+        var byte: [1]u8 = undefined;
+        var c = try cwal_child.spawn(child, .{main}, .{});
+        var running = true;
+        defer if (running) c.kill();
+        try c.receive(&byte);
+        var kept = false;
+        {
+            var w = try Database.openWithOptions(main, .{ .busy_timeout_ms = 200 });
+            defer w.deinit();
+            var r = try Database.openWithOptions(main, .{ .busy_timeout_ms = 200, .read_only = true });
+            defer r.deinit();
+            for ([_]*Database{ &w, &r }) |db| {
+                try std.testing.expect(try db.hasVector("v", "a"));
+                try std.testing.expect(!try db.hasVector("v", "window"));
+            }
+            running = false;
+            if (dies) c.kill() else {
+                try c.send("g");
+                if (try cwal_child.outcome(&c) != .finished) return error.WindowFailed;
+            }
+            try w.putVector("v", "w", .{ .f32 = &.{ 2, 2 } });
+            kept = try w.hasVector("v", "window");
+            if (!dies) try std.testing.expect(kept);
+            for ([_]*Database{ &w, &r }) |db| {
+                try std.testing.expectEqual(kept, try db.hasVector("v", "window"));
+                try std.testing.expect(try db.hasVector("v", "w"));
+                try expectHealthy(db);
+            }
+        }
+        var z = try openWaiting(main);
+        defer z.deinit();
+        try std.testing.expect(try z.hasVector("v", "w"));
+        try std.testing.expectEqual(kept, try z.hasVector("v", "window"));
+        var stmt = try z.sqlite_db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        try std.testing.expectEqual(@as(i64, @intFromBool(kept)), stmt.columnInt64(0));
+        try expectHealthy(&z);
+    }
+};
+
+test "#644: an open beside a commit that is still in progress succeeds, whether its writer then dies or goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |dies| try LiveWindow.run(dies);
+    setMutation("open-waits-or-fails");
+    defer setMutation("");
+    try std.testing.expectError(error.Busy, LiveWindow.run(false));
+}
+
+test "#644: a read-write open of a main file this process cannot write reads the list without a header" {
+    // The other builds have the open itself (database_filesystem_tests.zig).
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    var db = try Database.create(main);
+    db.deinit();
+    try chmod(main, 0o444);
+    defer chmod(main, 0o644) catch {};
+    setMutation("list-full-cut");
+    defer setMutation("");
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.open(main));
+    setMutation("");
+    db = try Database.open(main);
+    defer db.deinit();
+    try std.testing.expect(db.isReadOnly());
 }
 
 var settled_writer: ?*Database = null;
@@ -572,11 +695,28 @@ test "#644: discarding schemas keeps the caller's writable_schema and its virtua
     try createSet(main, try d.path("store.zova"));
     var db = try openWaiting(main);
     defer db.deinit();
-    try db.exec("create virtual table f using fts5(body)");
-    try db.exec("insert into f values ('one')");
     const conn = db.cwal_conn.?;
     const handle = db.sqlite_db.handle;
     const c = sqlite.c;
+    // An open or a refresh beside no unfinished commit reloads nothing.
+    try std.testing.expect(!conn.schemas_raw);
+    try std.testing.expectEqual(@as(u64, 0), conn.stats.schema_settles);
+    {
+        const extra = try d.path("extra.zova");
+        try zova.createVectorStore(extra);
+        var other = try openWaiting(main);
+        defer other.deinit();
+        try other.bindNamedStore(.vector, "extra", extra);
+        const attaches = conn.stats.attaches;
+        try std.testing.expect(!try db.hasVector("v", "none"));
+        try std.testing.expectEqual(attaches + 1, conn.stats.attaches);
+        for ([_]*Database{ &db, &other }) |h| {
+            try std.testing.expect(!h.cwal_conn.?.schemas_raw);
+            try std.testing.expectEqual(@as(u64, 0), h.cwal_conn.?.stats.schema_settles);
+        }
+    }
+    try db.exec("create virtual table f using fts5(body)");
+    try db.exec("insert into f values ('one')");
     const settles = conn.stats.schema_settles;
     for (0..5) |_| try db.exec("insert into f values ('steady')");
     try std.testing.expectEqual(settles, conn.stats.schema_settles);
@@ -643,10 +783,15 @@ test "#644 mutations: each part of the fix is needed" {
     caught = try DeadChange.sweepAll(.bind, &.{.writer}, null, "reconcile-unresolved", true);
     std.debug.print("#644 mutation reconcile-unresolved: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
-    // Schemas read outside a cut, in a store: main's are dropped as the list
-    // is read, too.
+    // Schemas read outside a cut, in a store. In main it shows nothing: the
+    // list's read of main at a cut meets another cookie, so SQLite loads
+    // main's schema again by itself.
     caught = try (ReusedCookie{ .how = .open, .where = .store, .mutate = "schema-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation schema-no-discard: {d}\n", .{caught});
+    try std.testing.expect(caught != 0);
+    // A handle open all along reads no list, so in main it shows too.
+    caught = try (ReusedCookie{ .how = .prepare, .mutate = "schema-no-discard" }).sweepAll(true);
+    std.debug.print("#644 mutation schema-no-discard, prepare: {d}\n", .{caught});
     try std.testing.expect(caught != 0);
     caught = try (ReusedCookie{ .how = .refresh, .where = .store, .mutate = "attach-no-discard" }).sweepAll(true);
     std.debug.print("#644 mutation attach-no-discard: {d}\n", .{caught});
@@ -786,13 +931,14 @@ fn pragmaState(db: *Database) !void {
     try db.exec("pragma main.user_version=3; create table b(v primary key); create table z(v references b(v)); create index zi on z(v)");
 }
 
-/// The commit that dies: it changes what every PRAGMA above returns, except
-/// the checks, and a store.
+/// The commit that dies: it changes a store and what every PRAGMA above
+/// returns, except the checks and `application_id`, which a handle cannot
+/// set (#713).
 fn writePragmaState(main: [:0]const u8) !void {
     var db = try Database.open(main);
     defer db.deinit();
     try db.begin();
-    try db.exec("pragma main.user_version=7; pragma main.application_id=8; create table y(v); drop table z; " ++
+    try db.exec("pragma main.user_version=7; create table y(v); drop table z; " ++
         "create index bi on b(v); insert into b values(zeroblob(20000)), (1)");
     try db.putVector("v", "dead", .{ .f32 = &.{ 1, 1 } });
     try db.commit();
@@ -977,6 +1123,35 @@ test "#653: what a handle may do while a PRAGMA's rows are open" {
     try expectHealthy(h);
 }
 
+test "#653: a PRAGMA beside an open write or query" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var pair: Pair = undefined;
+    try pair.init(.{ .busy_timeout_ms = 1000 });
+    defer pair.deinit();
+    try pair.other.setBusyTimeout(0);
+    const h = &pair.h;
+    for ([_][:0]const u8{ "insert into t values (1), (2) returning v", "select v from t union all select 1 union all select 2" }, 0..) |sql, i| {
+        for ([_]bool{ false, true }) |pragma_ends_first| {
+            var open = try h.sqlite_db.prepare(sql);
+            defer open.deinit();
+            try std.testing.expect(try open.step() == .row);
+            // Beside the query: it keeps main until the last statement ends.
+            if (i == 1) try h.exec("insert into t values (3)");
+            var stmt = try h.sqlite_db.prepare("pragma main.table_list");
+            defer stmt.deinit();
+            try std.testing.expect(try stmt.step() == .row);
+            try std.testing.expectError(error.Busy, pair.other.exec("insert into t values (9)"));
+            for ([_]*sqlite.Statement{ if (pragma_ends_first) &stmt else &open, if (pragma_ends_first) &open else &stmt }) |s| {
+                while (try s.step() == .row) {}
+            }
+            try expectNothingOpen(h);
+            try pair.other.exec("insert into t values (4)");
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 4 + 2 + 4), try oneInteger(&pair.other, "select count(*) from t"));
+    try expectHealthy(h);
+}
+
 test "#653: another handle's commit to a store while a PRAGMA's rows are open" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |read_only| {
@@ -990,14 +1165,23 @@ test "#653: another handle's commit to a store while a PRAGMA's rows are open" {
             for ([_]bool{ false, true }, [_][:0]const u8{ first, second }) |reset, id| {
                 try std.testing.expect(try stmt.step() == .row);
                 try pair.other.putVector("v", id, vector);
-                // The handle reads every member where the PRAGMA does, and
-                // cannot write one that changed since.
+                // The handle reads every member where the PRAGMA does. As
+                // beside a query left open (#679), nothing may start on that
+                // older view that could write.
                 try std.testing.expect(!try h.hasVector("v", id));
-                if (!read_only) {
-                    // As for any `Conflict`, the handle waits for a rollback.
-                    try std.testing.expectError(error.Conflict, h.putVector("v", "own", vector));
-                    try std.testing.expectError(error.Conflict, h.hasVector("v", id));
+                if (read_only) {
+                    try h.begin();
+                    try std.testing.expect(!try h.hasVector("v", id));
                     try h.rollback();
+                } else {
+                    try std.testing.expectError(error.Conflict, h.begin());
+                    try std.testing.expectError(error.Conflict, h.beginImmediate());
+                    try std.testing.expectError(error.Conflict, h.exec("savepoint s"));
+                    try std.testing.expectError(error.Conflict, h.putVector("v", "own", vector));
+                    try std.testing.expectError(error.Conflict, h.exec("insert into t values (1)"));
+                    try std.testing.expectError(error.Conflict, h.backupTo(try pair.d.path("b.zova"), .{}));
+                    try std.testing.expect(sqlite.c.sqlite3_get_autocommit(h.sqlite_db.handle) != 0);
+                    try std.testing.expect(!try h.hasVector("v", id));
                 }
                 if (reset) try stmt.reset() else while (try stmt.step() == .row) {}
                 try expectNothingOpen(h);

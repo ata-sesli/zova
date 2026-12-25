@@ -211,12 +211,25 @@ database.
   has already expired, which reports `ZOVA_TRACKING_EXPIRED` first. The status
   reports no table name. Only `untrackTable`, called with the name the table
   had, removes the history. A new table with that name is not tracked.
+- **Vacuum**: a table without a primary key is logged by row number
+  (`rowid`), and SQLite's `VACUUM` gives its rows new numbers unless the table
+  has an index. A consumer would then take a logged key for another row. So
+  `vacuum`, and `VACUUM` run as SQL through Zova, fail with `ZOVA_MISUSE` and
+  change nothing while a tracked table has neither a primary key nor an
+  index. The message names the table. To go on, give the table a primary key
+  or an index, stop tracking it, or use a compact copy, which keeps the row
+  numbers, as `VACUUM INTO` does. This includes a table that only an online
+  index build tracks: wait for the build to end. Zova cannot stop a `VACUUM`
+  that another SQLite program runs on the file. Do not run one there while
+  such a table is tracked. If it happened, call `resetTracking`, register the
+  consumers again, and let each of them read the whole table once.
 - **Reset** (`resetTracking`): drops the history and starts a new incarnation
   at the current head. Consumers stay registered but are marked stale. Their
   reads fail with `ZOVA_TRACKING_INCARNATION_CHANGED`, with or without a
   cursor, until they are registered again.
 - **Backup and restore** copy the history with the database. `zova salvage`
-  copies user objects only, so a salvaged database has no tracking.
+  does not copy it, so a salvaged database has no tracking; the report names
+  `change_tracking` under `left_out`.
 - **Replication**: a standby applies the source's history with its pages.
   Every tracking call on one fails with `ZOVA_REPLICATION_STANDBY`: read the
   history on the source.

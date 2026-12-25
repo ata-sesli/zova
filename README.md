@@ -481,7 +481,10 @@ zova split --graphs main.zova graphs.zova
 selected Zova-owned private rows into that store, clears those private rows from
 the main file, binds the new store, and verifies the result. User SQL tables and
 rows stay in `main.zova`. The destination store must be a new `.zova` path; Zova
-does not overwrite existing files. Take a backup before splitting; after a
+does not overwrite existing files. A CWAL set also accepts an existing file that
+is an empty store of the same kind and was never bound. When a process dies
+during a split, it can leave such a file while the main file still has every
+row: run the same split again. Take a backup before splitting; after a
 successful split, rollback means restoring that backup or running another
 explicit local migration.
 
@@ -591,7 +594,18 @@ the produced file is self-contained. A set with any other named store is
 copied as a set: each store goes into its own new file beside the
 destination, `<stem>.<kind>s.<name>.zova` (for example
 `app.backup.vectors.images.zova`), bound to the copied main. None of those
-files may already exist.
+files may already exist. A copy also fails, before it writes anything, when a
+deleted database left a non-empty `-wal` or `-journal` file at one of those
+names. The message names the file; Zova never deletes it. A copy, and
+`convert`, fail the same way when a deleted database left prepared transactions
+there, or commits or files of its replication
+([details](docs/storage-compatibility.md#names-a-deleted-database-used)).
+
+A copy gets its name when it is complete: until then each file is called
+`<its name>.<random>.unfinished`, and the main file is renamed last. After a
+crash, delete the `.unfinished` files and, if the main file is missing, the
+store files of that copy, then run the copy again. Never rename an
+`.unfinished` file yourself: it can still refer to the original's stores.
 
 Synchronous object writes, deletes, chunk writes, and assembly are
 operation-atomic and join a caller-owned transaction through an internal
@@ -781,12 +795,16 @@ zova restore app.backup.zova app.restored.zova
 
 - `backup` uses SQLite's online backup API.
 - `compact` uses SQLite `VACUUM INTO` to create a space-reclaiming copy in
-  incremental auto-vacuum mode.
+  incremental auto-vacuum mode. If another handle writes to the database
+  meanwhile, it can need more time and disk space; see
+  [Copying a bound set](docs/storage-compatibility.md#copying-a-bound-set).
 - `reclaim` releases free pages in place, in bounded steps, from files in
   incremental auto-vacuum mode; `--max-pages <n>` caps one run. Files in `none`
   mode (including migrated ones) need `compact` first. See
   [Free-page reclamation](docs/storage-compatibility.md#free-page-reclamation-format-13).
 - `restore` copies a backup into a new destination file.
+- Each of these copies is a CWAL set, like a new database. If you move a copy
+  that has store files, run `zova relocate-stores` before you open it.
 
 A set whose bound stores are all named `default` is copied into one file, which
 holds only Zova's own storage of each store. If a store file also holds a table
@@ -1194,10 +1212,36 @@ tables, rows, indexes, views and triggers an application created in a store
 file, into the salvaged store of the same kind and name; a set whose store
 files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. Since v1.0.0, salvage is
+copy as skipped. A listed store that is bound to another database now is not
+copied, and the report names it (`store_of_another_database`).
+
+An application's rows keep their rowids, graph nodes and edges keep their keys,
+and FTS5 and R-Tree tables are copied with their index; the internal tables of
+such a table are not counted. Key-value entries are copied one by one and
+counted (`kv_entries`), and `PRAGMA user_version`, the `AUTOINCREMENT` counters
+and main's page size come along. The report names, with the store they are in:
+
+- `lost_user_sql`: every table that lost rows, with their number, and every
+  table, index, view and trigger that could not be created. The number is
+  missing (`null` in JSON) when nothing could be counted.
+- `foreign_key_violations`: every table with rows that refer to a row that the
+  copy does not have. Those rows are kept. The number is `unknown` (`null` in
+  JSON) for a table that SQLite cannot check, because a foreign key of it names
+  columns that are not unique in the parent table.
+- `unfinished_indexes`: the name and SQL of each index whose online build had
+  not finished, to create it again.
+
+What salvage leaves out on purpose is named under `left_out`: replication,
+change tracking, unfinished index builds, planner statistics (`ANALYZE`), an
+application's `application_id`, an application's indexes and triggers on Zova's
+own tables, a store file's page size, and a text encoding other than UTF-8. As
+after `compact`, `auto_vacuum` is `incremental` in the copy. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
+
+A split, a backup, a compact and a restore keep the keys of graph nodes and
+edges too.
 
 Diagnostics also include extension health. Unknown `_zova_ext_*` storage and
 corrupt `trgm` private tables are
@@ -1210,7 +1254,7 @@ hook, Zova lets that extension copy, rebuild, or skip its own storage. If the
 extension code is unavailable or the extension has no salvage hook, extension
 storage is skipped and reported. Since v1.0.0, bundled `trgm` salvage recovers a
 valid subset of trgm private storage, rebuilds derived term rows from copied
-postings, and still never prints indexed text or private schema SQL.
+postings, keeps documents whose target is gone, and still never prints indexed text or private schema SQL.
 
 ## CLI
 
@@ -1521,7 +1565,8 @@ Zova does not hide SQLite. SQL remains SQLite SQL, and PRAGMAs remain applicatio
 policy, with one exception: `journal_mode`. Native databases use WAL mode, and
 Zova refuses to open one with a file in any other mode. A plain-WAL database keeps
 SQLite's locking; a CWAL set, the default, adds locks of its own so that several
-writers can commit at once.
+writers can commit at once. A CWAL set also refuses PRAGMAs that would take a file
+out of its protocol, such as a change of `application_id`, which marks the set.
 
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11
 private graph and vector cascades remain enforced. Files Zova creates use

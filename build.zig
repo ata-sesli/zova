@@ -1083,8 +1083,8 @@ pub fn build(b: *std.Build) void {
         // Two parts, one per CI job on Windows, where the whole suite could
         // reach a job's 60 minutes (#644).
         for ([_][]const []const u8{
-            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests" },
-            &.{"database_cwal_dead_commit_tests"},
+            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_copy_crash_tests" },
+            &.{ "database_cwal_dead_commit_tests", "database_cwal_open_statement_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{
                 .name = b.fmt("test-cwal-membership-{d}", .{part}),
@@ -1110,15 +1110,10 @@ pub fn build(b: *std.Build) void {
         repl_crash_module.addOptions("cwal_options", hooked_options);
         repl_crash_module.addOptions("plugin_fixture_options", plugin_fixture_options);
         addSqlite(repl_crash_module, b, sqlite_lib);
-        const repl_crash_tests = addSpawningTest(b, .{
-            .name = "test-replication-crash",
-            .root_module = repl_crash_module,
-            .filters = &.{"replication_crash_tests"},
-        });
         const repl_crash_step = b.step("test-replication-crash", "Run replication standby and transition process-kill tests (#363, #359) with test hooks");
-        repl_crash_step.dependOn(&addHookedRun(b, repl_crash_tests).step);
         if (crash_suites) replication_test_step.dependOn(repl_crash_step);
-        // The same tests in parts, which CI spreads over its jobs.
+        // In parts, so that they run beside each other here and CI can
+        // spread them over its jobs. One process runs its tests in turn.
         for (0..replication_crash_parts) |part| {
             const part_tests = addSpawningTest(b, .{
                 .name = b.fmt("test-replication-crash-{d}", .{part + 1}),
@@ -1126,7 +1121,9 @@ pub fn build(b: *std.Build) void {
                 .filters = replicationCrashPart(b, part),
             });
             const part_step = b.step(b.fmt("test-replication-crash-{d}", .{part + 1}), b.fmt("Run part {d} of {d} of test-replication-crash", .{ part + 1, replication_crash_parts }));
-            part_step.dependOn(&addHookedRun(b, part_tests).step);
+            const run = addHookedRun(b, part_tests);
+            part_step.dependOn(&run.step);
+            repl_crash_step.dependOn(&run.step);
         }
 
         // Prepared transactions on a replication-enabled set (#416), with

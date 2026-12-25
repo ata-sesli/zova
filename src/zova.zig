@@ -342,35 +342,59 @@ pub const ObjectSeekableReader = object_impl.ObjectSeekableReader;
 
 pub const ObjectWriter = struct {
     inner: object_impl.ObjectWriter,
-    sqlite_db: *sqlite.Database,
-    /// The bound object store the writer writes, or null for main.
-    bound: ?object_impl.StorageSchema,
+    /// Where the writer saves: a bound object store, or main.
+    view: ObjectStoreView,
 
     pub fn write(self: *ObjectWriter, bytes: []const u8) Error!void {
         return self.inner.write(bytes);
     }
 
+    /// Save the object and return its id. Fails with `BoundStoreNotFound`,
+    /// and saves nothing, when a bind, a split or an unbind moved the set's
+    /// objects elsewhere since the writer was opened (#663): cancel it and
+    /// write the object again with a new writer. `write` can fail the same
+    /// way when it stores chunks. Without CWAL only a change made on this
+    /// handle is noticed.
     pub fn finish(self: *ObjectWriter) Error!ObjectId {
-        const schema = self.bound orelse return self.inner.finish();
+        if (self.view.slot == 0) return self.inner.finish();
+        const schema = self.inner.storage_schema;
 
-        const owns_transaction = !hasActiveTransaction(self.sqlite_db);
+        const sqlite_db = &self.view.db.sqlite_db;
+        const owns_transaction = !hasActiveTransaction(sqlite_db);
         var committed = false;
-        if (owns_transaction) try self.sqlite_db.beginDeclared(.member(schema.slot));
-        errdefer if (owns_transaction and !committed) self.sqlite_db.rollback() catch {};
+        if (owns_transaction) try sqlite_db.beginDeclared(.member(schema.slot));
+        errdefer if (owns_transaction and !committed) sqlite_db.rollback() catch {};
 
         const id = try self.inner.finish();
-        try incrementBoundEpoch(self.sqlite_db, .object, &schema);
+        try incrementBoundEpoch(sqlite_db, .object, &schema);
 
-        if (owns_transaction) try self.sqlite_db.commit();
+        if (owns_transaction) try sqlite_db.commit();
         committed = true;
         return id;
     }
 
+    /// Cancel an unfinished writer and remove the chunks it stored that no
+    /// object uses, also from the store a split moved them to.
     pub fn cancel(self: *ObjectWriter) Error!void {
-        return self.inner.cancel();
+        self.inner.cancel() catch |err| {
+            if (err != error.BoundStoreNotFound) return err;
+            // The file of an unbound store is not the set's to change, and
+            // only a set's first object store can come from a split.
+            const db = self.view.db;
+            const moved_to = if (self.view.slot == 0) db.onlyObjectStore() else null;
+            if (moved_to) |view| {
+                self.view = view;
+                self.inner.storage_schema = (try view.store()).?.schema;
+                self.inner.allow_active_transactions = true;
+                self.inner.guard = view.writerGuard();
+                return self.inner.cancel();
+            }
+            self.inner.closed = true;
+        };
     }
 
     pub fn deinit(self: *ObjectWriter) void {
+        if (!self.inner.closed) self.cancel() catch {};
         self.inner.deinit();
     }
 };
@@ -608,11 +632,19 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// Convert an existing SQLite database file into a new `.zova` database.
 ///
 /// The source is opened as plain SQLite and is never mutated. The destination
-/// must use the `.zova` extension and must not already exist, and is written
-/// in WAL mode. Source schema objects with `_zova_` names are rejected
-/// because that namespace is reserved for Zova-owned metadata inside `.zova`
-/// files.
+/// must use the `.zova` extension and must not already exist. On native builds
+/// it is a CWAL set, and its `application_id` is the protocol's, not the
+/// source's. Source schema objects with `_zova_` names are rejected because
+/// that namespace is reserved for Zova-owned metadata inside `.zova` files.
+///
+/// Fails with `DestinationExists`, before it writes anything, when a deleted
+/// database left a `-prep` directory with an unresolved prepared transaction,
+/// a `-zwal` with commits, or the `-node`, `-repl` or `-standby` of a
+/// replicating database or standby at `dest_path`, as `Database.backupTo`
+/// does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
+    try @import("database/paths.zig").ensureDestinationZovaPathAvailable(dest_path);
+    try @import("database/copy_files.zig").refuseLeftCommits(dest_path, null);
     try reserveDestinationZovaFile(dest_path);
     errdefer deleteDestinationFile(dest_path);
 
@@ -634,8 +666,12 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
         if (!@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.convert_skips_wal)) try wal_mode.enable(&dest, "main");
     }
 
-    var validated = try Database.open(dest_path);
-    validated.deinit();
+    {
+        var validated = try Database.open(dest_path);
+        defer validated.deinit();
+    }
+    // Last, so that no coordination file is written here.
+    if (comptime cwal_set.available) try cwal_set.enableStaged(dest_path, &.{});
 }
 
 /// Restore a backup `.zova` file into a new destination `.zova` file.
@@ -1157,6 +1193,8 @@ pub const Database = struct {
     /// A CWAL set opened with `immutable=1` on read-only media, outside the
     /// CWAL engine (#296). `cwal_conn` is null on such a handle.
     immutable_cwal: bool = false,
+    /// `openRefusedCwalSetForSalvageWithExtensions` opened this handle.
+    salvage: bool = false,
     /// The change tracker this handle attached at open (#413): a
     /// connection that writes a tracked table needs one. Null on a standby,
     /// in a build without tracking, after `detachTracker`, or when the
@@ -1365,6 +1403,11 @@ pub const Database = struct {
         filesystem.clearDetail();
         try registry.validate();
         if (!isZovaPath(path)) return error.NotZovaPath;
+        return openPath(path, requested, load_bound_stores, registry, extension_mode);
+    }
+
+    /// `openInternal` for a path of any name, such as an unfinished copy's.
+    fn openPath(path: [:0]const u8, requested: OpenOptions, load_bound_stores: bool, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode) Error!Database {
         try ensurePathExists(path);
         if (!requested.read_only) try refuseWritableStandby(path);
         // Where main lives decides how it opens (#296): never on a network
@@ -1517,7 +1560,10 @@ pub const Database = struct {
     }
 
     /// Experimental: open a CWAL set whose open was refused with
-    /// `CommitSetNeedsRepair`, for salvage only. Every member is opened
+    /// `CommitSetNeedsRepair`, or with `MemberOwned` because a store that it
+    /// lists is bound to another database, for salvage only. Such a store is
+    /// left out: `listStores` and the store views do not have it (#716).
+    /// Every other member is opened
     /// read-only through plain SQLite, outside the protocol: no recovery,
     /// no checkpoint, extension hooks not run (as
     /// `openForExtensionInspection`). Each member is read as its file and
@@ -1533,14 +1579,31 @@ pub const Database = struct {
         return openPlain(path, .{ .read_only = true }, true, registry, .inspect, .salvage);
     }
 
-    /// Salvage reads members through plain SQLite, which refuses a file of
-    /// a replication-enabled set as not a database (#359). A set refused
-    /// for an interrupted enable or disable is repaired by a read-write
-    /// open; an enabled set needs replication disabled first.
+    /// Salvage does not read the main file of a replication-enabled set
+    /// (#359): a set refused for an interrupted enable or disable is
+    /// repaired by a read-write open; an enabled set needs replication
+    /// disabled first.
     fn refuseProtectedSalvage(member: []const u8) Error!void {
         if (!try cwal_set.isProtected(member)) return;
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s} is a file of a replication-enabled set, which salvage does not read; open the set read-write once, with no other handle open, or disable replication, then salvage", .{member});
         return error.CommitSetNeedsRepair;
+    }
+
+    /// Attach the stores of a refused set, without those that are another
+    /// database's now, and return the rows of the rest.
+    fn attachSalvagedStores(raw: *sqlite.Database, options: OpenOptions) Error!BoundStoreRows {
+        const allocator = std.heap.c_allocator;
+        var rows = try loadBoundStoreRows(allocator, raw);
+        errdefer rows.deinit(allocator);
+        var keep: [max_bound_store_slot]bool = @splat(true);
+        for (rows.items, 0..) |*row, index| {
+            try ensureStoreExists(row.kind.role(), row.name, row.path);
+            // A store too damaged to say is attached, which checks it again.
+            keep[index] = !(cwal_set.takenStore(row.path, row.bound_set_id) catch false);
+        }
+        try rows.retain(allocator, keep[0..rows.items.len]);
+        try attachRows(allocator, raw, &rows, options, null);
+        return rows;
     }
 
     const PlainOpenMode = enum {
@@ -1557,7 +1620,11 @@ pub const Database = struct {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
         // `immutable=1` ignores the WAL, so every member's must be empty.
         if (mode == .immutable) try requireRecovered(path);
-        var raw = if (mode == .immutable) try filesystem.openImmutable(path) else try sqlite.Database.openWithFlags(path, flags);
+        var raw = switch (mode) {
+            .immutable => try filesystem.openImmutable(path),
+            .salvage => try cwal_set.openForSalvage(path),
+            .detect => try sqlite.Database.openWithFlags(path, flags),
+        };
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -1590,13 +1657,17 @@ pub const Database = struct {
         try @import("vector_maintenance.zig").register(&raw);
         // Attach every bound store before validating any, so validation
         // sees whether each member is in WAL mode.
-        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options, if (mode == .immutable) immutableMember else null) else .{};
+        var rows: BoundStoreRows = if (!load_bound_stores)
+            .{}
+        else if (mode == .salvage)
+            try attachSalvagedStores(&raw, options)
+        else
+            try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options, if (mode == .immutable) immutableMember else null);
         defer rows.deinit(std.heap.c_allocator);
         errdefer for (rows.items) |*row| {
             const schema = row.schema();
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
-        if (mode == .salvage) for (rows.items) |*row| try refuseProtectedSalvage(row.path);
         // A native set with any member out of WAL mode is refused, never
         // converted (#292, #293). `immutable=1` reports no WAL mode, and
         // salvage reads whatever a refused set holds.
@@ -1633,6 +1704,7 @@ pub const Database = struct {
             .reopen = if (load_bound_stores and mode == .detect) .{ .options = options, .extension_mode = extension_mode } else null,
             .read_only = options.read_only,
             .immutable_cwal = immutable_cwal,
+            .salvage = mode == .salvage,
         };
         errdefer db.removeBoundStores();
         for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
@@ -1815,6 +1887,7 @@ pub const Database = struct {
     /// (#292, #293), and the switch leaves it there.
     /// Settings of the old handle other than object compression are not
     /// kept (notes/cwal-integration-260.md §7).
+    // badbox-ignore zig/autocommit-is-not-idle, zig/stale-store-list: `releaseStatements` refuses a write that is still running; a change needs the only handle on the set, so no other one can have changed its stores
     pub fn setCommitProtocol(self: *Database, protocol: CommitProtocol) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (protocol == self.commitProtocol()) return;
@@ -1826,16 +1899,8 @@ pub const Database = struct {
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
-        self.kv_statements.deinit();
-        self.kv_statements = .{};
-        self.idle_statements.deinit();
-        self.idle_statements = .{};
-        cwal_set.releaseStatements(&self.sqlite_db);
-        // The tracker's cached statements go with it; the reopened handle
-        // attaches its own.
-        self.detachTracker();
         errdefer self.attachTracker();
-        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
+        try self.releaseStatements();
         const main_path = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, "main") orelse return error.Misuse;
         const path = try std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);
         defer std.heap.c_allocator.free(path);
@@ -2004,17 +2069,21 @@ pub const Database = struct {
     /// prepared and held, and resolve in the new history. One whose members
     /// are no longer what it prepared fails the enable before anything
     /// changes (`PreparedMemberChanged`, with a detail naming it): abort it
-    /// or repair the set. Nothing to do on an enabled set. A crash at any step is rolled back by the
+    /// or repair the set. A `<file>-zwal` with commits that a deleted
+    /// database left at the name of a member also fails it before anything
+    /// changes (`CommitSetNeedsRepair`, with a detail naming the file): move
+    /// that file away. Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
-        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
+        var left_wal = false;
+        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &left_wal) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or left_wal;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -2452,6 +2521,7 @@ pub const Database = struct {
         return online_index.describeAll(allocator, &self.sqlite_db) catch |err| index_build_api.mapError(err);
     }
 
+    // badbox-ignore zig/autocommit-is-not-idle: `releaseStatements` refuses a write that is still running
     fn beginReplicationTransition(self: *Database) Error!Reopen {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const reopen = self.reopen orelse return error.Misuse;
@@ -2461,17 +2531,34 @@ pub const Database = struct {
             return error.Misuse;
         }
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
+        errdefer self.attachTracker();
+        try self.releaseStatements();
+        return reopen;
+    }
+
+    /// Finalize every statement that Zova and SQLite keep on this handle,
+    /// before it is closed and opened again: the caches, the tracker's (the
+    /// reopened handle attaches its own) and those of FTS5 and R-Tree tables.
+    /// `Misuse` if one is left, which is the caller's.
+    fn releaseStatements(self: *Database) Error!void {
         self.kv_statements.deinit();
         self.kv_statements = .{};
         self.idle_statements.deinit();
         self.idle_statements = .{};
         cwal_set.releaseStatements(&self.sqlite_db);
         self.detachTracker();
-        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) {
-            self.attachTracker();
-            return error.Misuse;
+        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) == null) return;
+        // A used virtual table keeps its statements prepared until it is
+        // disconnected, and SQLite does that when it forgets the schema
+        // (#719). Not beside a running statement, which is the caller's.
+        if (!hasBusyStatement(&self.sqlite_db)) {
+            if (self.cwal_conn) |conn| {
+                conn.dropSchemas() catch |err| return cwal_set.mapError(err);
+            } else try self.sqlite_db.exec("pragma writable_schema = reset");
+            if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) == null) return;
         }
-        return reopen;
+        filesystem.setDetail(error.Misuse, "a statement of this handle is still open; finalize it first", .{});
+        return error.Misuse;
     }
 
     fn mainPathAlloc(self: *Database) Error![:0]u8 {
@@ -2879,7 +2966,11 @@ pub const Database = struct {
         try self.sqlite_db.rollbackToSavepoint(name);
     }
 
-    /// Release a named SQLite savepoint.
+    /// Release a named SQLite savepoint. Releasing the one that started the
+    /// transaction commits it. When that commit is refused, either what it
+    /// wrote is still there and the release can be tried again, or it is
+    /// gone: then `commit` and `releaseSavepoint` fail until `rollback`, or
+    /// `rollbackToSavepoint` of that same savepoint.
     pub fn releaseSavepoint(self: *Database, name: []const u8) Error!void {
         try self.sqlite_db.releaseSavepoint(name);
     }
@@ -2888,20 +2979,33 @@ pub const Database = struct {
     ///
     /// The savepoint is released when the callback succeeds. If the callback
     /// returns an error, Zova rolls back to the savepoint, releases it, and then
-    /// returns the callback error unless cleanup itself fails.
+    /// returns the callback error unless cleanup itself fails. A release that
+    /// fails, such as a commit that breaks a deferred foreign key, is undone in
+    /// the same way, and its error is returned. No transaction this call
+    /// started stays open or, after a `Conflict`, blocks the handle; one the
+    /// caller opened does.
     pub fn withSavepoint(
         self: *Database,
         name: []const u8,
         context: anytype,
         comptime callback: fn (@TypeOf(context)) Error!void,
     ) Error!void {
+        const owned = !inCallerTransaction(&self.sqlite_db);
         try self.savepoint(name);
+        // A write the callback left running blocks every release, so only a
+        // rollback ends the transaction then. After a `Conflict` on a CWAL
+        // set, only a rollback makes the handle usable again.
+        defer if (owned and (inCallerTransaction(&self.sqlite_db) or self.sqlite_db.conflicted())) self.rollback() catch {};
         callback(context) catch |callback_err| {
             self.rollbackToSavepoint(name) catch |cleanup_err| return cleanup_err;
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;
             return callback_err;
         };
-        try self.releaseSavepoint(name);
+        self.releaseSavepoint(name) catch |release_err| {
+            self.rollbackToSavepoint(name) catch return release_err;
+            self.releaseSavepoint(name) catch {};
+            return release_err;
+        };
     }
 
     /// Reclaim SQLite free pages with an explicit in-place `VACUUM`.
@@ -2912,12 +3016,29 @@ pub const Database = struct {
     /// On a CWAL set it rebuilds main only, as one single-file commit, and
     /// fails with `ReadOnly` on a reader. `ObjectTransactionActive` inside a
     /// transaction.
+    ///
+    /// Fails with `Misuse`, and changes nothing, while a tracked table has
+    /// neither a primary key nor an index: `VACUUM` gives its rows new row
+    /// numbers, by which its changes are logged. So does the SQL statement
+    /// on this handle.
     pub fn vacuum(self: *Database) Error!void {
         try self.refuseCallerTransaction();
+        // `Statement.step` runs `vacuum_guard.check` for this one.
         const conn = self.cwal_conn orelse return self.exec("vacuum");
-        try cwal_set.beginVacuum(conn, false);
-        defer cwal_set.endVacuum(conn);
-        try self.exec("vacuum");
+        if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+        // Another handle can track a table, or drop an index, between the
+        // check and main's lock.
+        for (0..max_vacuum_checks) |_| {
+            const checked = cwal_set.mainHeader(conn);
+            try vacuum_guard.check(&self.sqlite_db);
+            if (checked == null) continue;
+            try cwal_set.beginVacuum(conn, false);
+            defer cwal_set.endVacuum(conn);
+            const locked = cwal_set.mainHeader(conn) orelse continue;
+            if (!std.mem.eql(u8, &locked, &checked.?)) continue;
+            return self.exec("vacuum");
+        }
+        return error.Busy;
     }
 
     /// Subscribe to explicit app notifications on `channel`: those published
@@ -3164,38 +3285,75 @@ pub const Database = struct {
     /// own new file beside the destination, `<stem>.<kind>s.<name>.zova`
     /// (for example `copy.vectors.images.zova`), bound to the copied main.
     /// None of those files may exist either.
+    ///
+    /// On native builds the copy is a CWAL set of its own, whatever this
+    /// database's protocol. It takes over no commit marker, prepared
+    /// transaction or replication history, and its `application_id` is the
+    /// protocol's.
+    ///
+    /// Every file is written as `<its name>.<random>.unfinished` and renamed
+    /// once the whole copy is complete, main last. A crash can leave such
+    /// files, which can be deleted, and store files without a main. When
+    /// another file took a name meanwhile, the copy fails with
+    /// `DestinationExists`. It fails the same way, before it writes anything,
+    /// when a deleted database left a non-empty `-wal` or `-journal`, or a
+    /// `-zwal` with commits, at one of the names, or a `-prep` directory
+    /// with an unresolved prepared transaction or the `-node`, `-repl` or
+    /// `-standby` of a replicating database or standby at
+    /// `destination_path`, or at a store's name a `-cwal-own` that names
+    /// another database; the message names it, and Zova never deletes it.
+    ///
+    /// Fails with `Busy`, before it touches a file, while a write outside a
+    /// transaction still runs on this handle, such as an `insert` whose
+    /// `returning` rows are not all read. Fails with `Busy` as well inside a
+    /// transaction with uncommitted changes in any file of the set; one that
+    /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
-        try reserveDestinationZovaFile(destination_path);
-        errdefer deleteDestinationFile(destination_path);
-        var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
-        defer copies.deinit();
-        errdefer copies.remove();
-
-        try self.copySetPages(destination_path, &copies, options.progress);
-        try self.finishCopy(destination_path, &copies);
-        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+        try self.refuseRunningWrite();
+        var files: CopyFiles = try .init(destination_path);
+        defer files.deinit();
+        try self.copySetPages(&files, options.store_files, options.progress);
+        try self.finishCopy(&files, options.verify, options.progress);
     }
 
-    /// Copy main into `destination_path` page by page, then each store:
-    /// inline into the copied main when `copies` is empty, else into its
-    /// file of `copies`.
-    fn copySetPages(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies, progress: ?ProgressCallback) Error!void {
+    /// Copy main into its file of `files` page by page, then each store:
+    /// inline into the copied main, or into a file this adds to `files`.
+    fn copySetPages(self: *Database, files: *CopyFiles, store_files: bool, progress: ?ProgressCallback) Error!void {
         // A CWAL set: one read of every member at one commit, held from the
-        // main copy through the store copies.
+        // choice of files through the store copies, so a store another
+        // handle binds or unbinds is copied or left out whole (#668).
+        try self.refreshStores();
+        try self.refuseUncommittedSetWrite();
         const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
         defer self.endRead(read_scope);
+        try self.syncStores();
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        const stores = self.setMembers(&buffer)[1..];
+        if (self.copiesToFiles(store_files)) {
+            for (stores) |member| {
+                const store = self.stores[member.slot - 1].?;
+                try files.addStore(store.kind, store.name());
+            }
+        } else try self.refuseForeignStoreObjects();
+        try files.create();
         {
-            var dest = try sqlite.Database.open(destination_path);
+            var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
             try backupMainDatabaseReporting(&self.sqlite_db, &dest, progress, .main, 0);
         }
-        if (copies.count == 0) return self.inlineBoundStoresIntoDestination(destination_path, progress);
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
-            var dest = try sqlite.Database.open(path);
+        cwal_set.hit("copy-main-copied");
+        if (files.count == 0) return self.inlineBoundStoresIntoDestination(files.main.unfinished, progress);
+        for (stores, files.stores[0..files.count]) |member, *file| {
+            var dest = try sqlite.Database.open(file.unfinished);
             defer dest.deinit();
             try backupSchemaReporting(&self.sqlite_db, member.schema, &dest, progress, member.member, member.slot);
         }
+        cwal_set.hit("copy-stores-copied");
+    }
+
+    /// Whether a copy puts the stores into files of their own.
+    fn copiesToFiles(self: *const Database, store_files: bool) bool {
+        return self.hasBoundStores() and (store_files or !self.copiesInline());
     }
 
     /// Copy this database's main schema and data into a new in-memory database
@@ -3212,11 +3370,12 @@ pub const Database = struct {
             // See `backupTo`.
             const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
             defer self.endRead(read_scope);
+            try self.syncStores();
             try backupMainDatabase(&self.sqlite_db, &raw);
             try @import("vector_maintenance.zig").register(&raw);
             try self.inlineBoundStoresIntoDatabase(&raw, null);
         }
-        if (self.cwal_conn != null) try clearCommitProtocol(&raw);
+        if (self.commitProtocol() == .cwal) try clearCommitProtocol(&raw);
         try enableForeignKeys(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -3232,31 +3391,29 @@ pub const Database = struct {
     /// This is the explicit space-reclaiming copy path. The source database is
     /// not replaced, and the destination must not already exist. The copy uses
     /// `auto_vacuum = incremental`, so `reclaimSpace` works on it. On a CWAL
-    /// set the copy is a plain standalone file; it needs the writer, the one
-    /// handle no other commit can interleave with, and fails with `ReadOnly`
-    /// on a reader.
+    /// set it needs a writer handle and fails with `ReadOnly` on a reader.
+    ///
+    /// Other handles may commit meanwhile. A copy of a CWAL set holds one
+    /// committed state of every member. When main changed while
+    /// `VACUUM INTO` ran, an inline copy takes main again, page by page, and
+    /// compacts that copy, which needs more time and disk space, and fails
+    /// when an index of main uses an SQL function the caller registered.
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
-    /// each into its own compacted file beside the destination.
+    /// each into its own compacted file beside the destination. A write that
+    /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
-        try ensureDestinationZovaPathAvailable(destination_path);
-        errdefer deleteDestinationFile(destination_path);
-        var copies = try StoreCopies.reserve(self, destination_path, options.store_files);
-        defer copies.deinit();
-        errdefer copies.remove();
-
-        if (copies.count != 0) {
-            // `VACUUM INTO` attaches its target, and a set can use every
-            // attach slot: copy each member page by page, as `backupTo`
-            // does, then vacuum each copy on its own connection.
-            if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
-            try self.copySetPages(destination_path, &copies, options.progress);
-            try vacuumCopy(destination_path);
-            for (copies.paths[0..copies.count]) |path| try vacuumCopy(path);
-            try self.finishCopy(destination_path, &copies);
-            if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
-            return;
+        try self.refuseRunningWrite();
+        try self.refreshStores();
+        var files: CopyFiles = try .init(destination_path);
+        defer files.deinit();
+        if (self.copiesToFiles(options.store_files)) return self.compactToFiles(&files, options);
+        {
+            const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
+            defer self.endRead(read_scope);
+            try self.syncStores();
+            try self.refuseForeignStoreObjects();
         }
 
         try self.refuseCallerTransaction();
@@ -3272,17 +3429,61 @@ pub const Database = struct {
         var vacuum_stmt = try self.prepare("vacuum into ?");
         defer vacuum_stmt.deinit();
 
-        try vacuum_stmt.bindText(1, destination_path);
+        try files.create();
+        try vacuum_stmt.bindText(1, files.main.unfinished);
+        // `VACUUM INTO` reads main outside any transaction, so another handle
+        // can commit to main and a store before the stores are read (#655).
+        const shares_read = self.cwal_conn != null;
+        const vacuumed_version = if (shares_read) try self.dataVersion("main") else 0;
+        const vacuumed_stores = self.stores_generation;
         {
             if (self.cwal_conn) |conn| try cwal_set.beginVacuum(conn, true);
             defer if (self.cwal_conn) |conn| cwal_set.endVacuum(conn);
             try vacuum_stmt.expectDone();
         }
-        try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
+        var main_changed = false;
+        var needs_files = false;
+        {
+            // One read of every member at one commit, held through the store
+            // copies: main as vacuumed belongs to it unless main changed.
+            const read_scope = if (shares_read) try self.beginRead(null) else false;
+            defer self.endRead(read_scope);
+            try self.syncStores();
+            needs_files = self.copiesToFiles(options.store_files);
+            // A set without stores, then and now, is main as vacuumed.
+            const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
+            main_changed = shares_read and has_stores and try self.dataVersion("main") != vacuumed_version;
+            if (main_changed and !needs_files) {
+                files.restart();
+                try files.create();
+                var dest = try sqlite.Database.open(files.main.unfinished);
+                defer dest.deinit();
+                try backupMainDatabase(&self.sqlite_db, &dest);
+            }
+            if (!needs_files) {
+                try ProgressCallback.emit(options.progress, .{ .phase = .copy, .member = .main, .done = pages, .total = pages });
+                try self.inlineBoundStoresIntoDestination(files.main.unfinished, options.progress);
+            }
+        }
+        // Another handle bound a store meanwhile that needs its own file.
+        if (needs_files) {
+            files.restart();
+            return self.compactToFiles(&files, options);
+        }
+        cwal_set.hit("copy-main-copied");
+        if (main_changed) try vacuumMainCopy(&files, self.extension_registry, "main changed while it was compacted, and its second copy", "; compact again while nothing else writes to main");
+        try self.finishCopy(&files, options.verify, options.progress);
+    }
 
-        try self.inlineBoundStoresIntoDestination(destination_path, options.progress);
-        try self.finishCopy(destination_path, &copies);
-        if (options.verify) try verifyOperationalCopyReporting(destination_path, self.extension_registry, options.progress);
+    /// `VACUUM INTO` attaches its target, and a set can use every attach
+    /// slot: copy each member page by page, as `backupTo` does, then vacuum
+    /// each copy on its own connection. Main's copy keeps its row numbers.
+    fn compactToFiles(self: *Database, files: *CopyFiles, options: CompactOptions) Error!void {
+        if (self.cwal_conn) |conn| if (!cwal_set.isWriter(conn)) return error.ReadOnly;
+        try self.copySetPages(files, options.store_files, options.progress);
+        try vacuumMainCopy(files, self.extension_registry, "the copy of main", "");
+        for (files.stores[0..files.count]) |*file| try vacuumCopy(file.unfinished);
+        try self.finishCopy(files, options.verify, options.progress);
     }
 
     /// Release free pages back to the filesystem in bounded steps.
@@ -3297,9 +3498,11 @@ pub const Database = struct {
     /// mode the file shrinks at the next checkpoint. Fails with
     /// `error.ObjectTransactionActive` inside a caller transaction, because the
     /// call owns its step boundaries.
+    // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
     pub fn reclaimSpace(self: *Database, options: ReclaimOptions) Error!ReclaimResult {
         if (options.step_pages == 0) return error.InvalidArgument;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
+        try self.refreshStores();
 
         const reclaim = @import("database/reclaim.zig");
         var budget = reclaim.Budget.init(options.max_pages);
@@ -3317,10 +3520,19 @@ pub const Database = struct {
     /// mode report zero frames. A member whose
     /// checkpoint could not finish because another handle held a lock reports
     /// `busy` instead of failing the call. Fails with
-    /// `ObjectTransactionActive` inside a transaction.
+    /// `ObjectTransactionActive` inside a transaction, and while a query on
+    /// this handle still reads one of the files.
+    // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
         var buffer: [max_set_members]wal_mode.Member = undefined;
+        // A query left open by a transaction that has ended still reads its
+        // files, and SQLite does not checkpoint a file that this connection
+        // reads (#702).
+        for (self.setMembers(&buffer)) |member| {
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
+        }
+        try self.refreshStores();
         var result: CheckpointResult = .{};
         // A CWAL writer checkpoints through the engine; a CWAL reader's
         // direct checkpoint is refused by the VFS and reports busy.
@@ -3337,7 +3549,10 @@ pub const Database = struct {
     /// another process. The first call on a handle reports true. Inside a
     /// transaction, commits by others show up after it ends. Each call costs
     /// one `pragma data_version` per member and touches no table.
+    /// On a CWAL set it follows stores that other handles bind, split or
+    /// unbind.
     pub fn hasChanged(self: *Database) Error!bool {
+        try self.refreshStores();
         var buffer: [max_set_members]wal_mode.Member = undefined;
         const members = self.setMembers(&buffer);
         var versions: [max_set_members]u32 = undefined;
@@ -3504,7 +3719,11 @@ pub const Database = struct {
     }
 
     /// Move main's own data of `kind` into a new store file at `path`, bound
-    /// as `name`. No store of `kind` may be bound yet (`BoundStoreExists`).
+    /// as `name`. No store of `kind` may be bound yet (`BoundStoreExists`), and
+    /// `path` must not exist (`DestinationExists`). A split of a CWAL set also
+    /// takes an existing file that is an empty store of `kind` and was never
+    /// bound, such as the one an interrupted split leaves, so the same split
+    /// can be repeated.
     pub fn splitNamedStore(self: *Database, kind: StoreKind, name: []const u8, path: [:0]const u8) Error!SplitStoreResult {
         return switch (kind) {
             .object => .{ .object = try self.splitStore(.object, name, path) },
@@ -3543,6 +3762,11 @@ pub const Database = struct {
         defer self.endRead(read_scope);
         var stores = try loadBoundStoreRows(allocator, &self.sqlite_db);
         errdefer stores.deinit(allocator);
+        if (self.salvage) {
+            var keep: [max_bound_store_slot]bool = undefined;
+            for (stores.items, 0..) |*info, index| keep[index] = self.stores[info.slot - 1] != null;
+            try stores.retain(allocator, keep[0..stores.items.len]);
+        }
         for (stores.items) |*info| try self.readStoreEpoch(info);
         return stores;
     }
@@ -4072,8 +4296,32 @@ pub const Database = struct {
         if (inCallerTransaction(&self.sqlite_db)) return transactionActive(&self.sqlite_db);
     }
 
-    /// A copy of a CWAL set holds every store inline, so it is a plain
-    /// standalone file: clear the flag and the markers it copied from main.
+    /// Refuse a copy while a write outside a transaction still runs on this
+    /// handle. SQLite reports autocommit meanwhile, so the transaction the
+    /// copy begins would take the write in, and its end undo it (#662).
+    fn refuseRunningWrite(self: *Database) Error!void {
+        if (inCallerTransaction(&self.sqlite_db)) return;
+        if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) != sqlite.c.SQLITE_TXN_WRITE) return;
+        filesystem.setDetail(error.Busy, "a write is still running on this handle; read all its rows, or reset it, then copy", .{});
+        return error.Busy;
+    }
+
+    /// Refuse a copy inside a transaction that wrote a file of the set.
+    /// SQLite's page copy refuses a file with uncommitted changes, but a
+    /// store copied with SQL would bring them along (#665).
+    // badbox-ignore zig/stale-store-list: every caller has updated the list
+    fn refuseUncommittedSetWrite(self: *Database) Error!void {
+        var buffer: [max_set_members]wal_mode.Member = undefined;
+        for (self.setMembers(&buffer)) |member| {
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_WRITE) continue;
+            filesystem.setDetail(error.Busy, "the open transaction has uncommitted changes; commit or roll back, then copy", .{});
+            return error.Busy;
+        }
+    }
+
+    /// Clear from a copied main what belongs to its source alone: the flag,
+    /// the markers, the outcomes of prepared transactions, and the keys of
+    /// a replication history and of unfinished binds.
     fn clearCommitProtocol(copy: *sqlite.Database) Error!void {
         try copy.exec("pragma main.application_id = 0");
         try commit_protocol.removeLeftovers(copy, &.{"main"});
@@ -4104,10 +4352,16 @@ pub const Database = struct {
     /// (`refuseForeignStoreObjects`).
     ///
     /// Each store is copied with SQL, so `copy` progress for its member
-    /// reports only the start and end, in the store's pages.
+    /// reports only the start and end, in the store's pages. The statements
+    /// share one transaction, so another handle's commit cannot leave the
+    /// copy of one store with rows of two commits (#655).
+    // badbox-ignore zig/autocommit-is-not-idle, zig/stale-store-list: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else; every caller has updated the store list
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
         if (!self.copiesInline()) return error.Misuse;
+        const owns_read = sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) != 0;
+        if (owns_read) try self.sqlite_db.begin();
+        defer self.endRead(owns_read);
         try self.refuseForeignStoreObjects();
         try @import("vector_maintenance.zig").register(destination);
 
@@ -4170,32 +4424,23 @@ pub const Database = struct {
         return true;
     }
 
-    /// Finish a copy of this set at `destination_path`: bind the copied main
-    /// to the store files of `copies`, make a CWAL set's copy a plain set by
-    /// clearing the protocol from each member, and put every member in WAL
-    /// mode.
-    fn finishCopy(self: *Database, destination_path: [:0]const u8, copies: *const StoreCopies) Error!void {
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        if (copies.count != 0) {
-            var dest = try sqlite.Database.open(destination_path);
-            defer dest.deinit();
-            for (self.setMembers(&buffer)[1..], copies.paths[0..copies.count]) |member, path| {
-                const store = self.stores[member.slot - 1].?;
-                var update = try dest.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");
-                defer update.deinit();
-                try update.bindText(1, path);
-                try update.bindText(2, store.kind.role());
-                try update.bindText(3, store.name());
-                try update.expectDone();
-                if (self.cwal_conn != null) {
-                    var store_copy = try sqlite.Database.open(path);
-                    defer store_copy.deinit();
-                    try commit_protocol.removeLeftovers(&store_copy, &.{"main"});
-                }
+    /// Finish the copy in `files`: bind the copied main to the copied store
+    /// files, clear what a CWAL set's copy took over from its source, put
+    /// every member in WAL mode, verify the copy, make it a CWAL set of its
+    /// own, and give its files their final names. Until it is verified,
+    /// main lists the stores' unfinished files.
+    fn finishCopy(self: *Database, files: *CopyFiles, verify: bool, progress: ?ProgressCallback) Error!void {
+        try files.setStorePaths(.unfinished);
+        // Whatever this handle's protocol: a set on read-only media opens
+        // without a CWAL connection, and a stopped switch leaves markers in
+        // a set that opens as a plain one.
+        if (comptime cwal_set.available) {
+            for (files.stores[0..files.count]) |*file| {
+                var store_copy = try sqlite.Database.open(file.unfinished);
+                defer store_copy.deinit();
+                try commit_protocol.removeLeftovers(&store_copy, &.{"main"});
             }
-        }
-        if (self.cwal_conn != null) {
-            var dest = try sqlite.Database.open(destination_path);
+            var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
             try clearCommitProtocol(&dest);
         }
@@ -4203,15 +4448,25 @@ pub const Database = struct {
         // (#292, #293); `VACUUM INTO` writes its file in the rollback
         // journal.
         if (!@import("database/paths.zig").wasm_opfs and !wal_mode.mutated(.copy_skips_wal)) {
-            var dest = try sqlite.Database.open(destination_path);
+            var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
             try wal_mode.enable(&dest, "main");
-            for (copies.paths[0..copies.count]) |path| {
-                var store_copy = try sqlite.Database.open(path);
+            for (files.stores[0..files.count]) |*file| {
+                var store_copy = try sqlite.Database.open(file.unfinished);
                 defer store_copy.deinit();
                 try wal_mode.enable(&store_copy, "main");
             }
         }
+        if (verify) {
+            var copy = try openPath(files.main.unfinished, .{ .read_only = true }, true, self.extension_registry, .enforce);
+            defer copy.deinit();
+            try verifyCurrentDatabase(&copy, progress);
+        }
+        cwal_set.hit("copy-verified");
+        try files.setStorePaths(.final);
+        try files.enableCwal();
+        cwal_set.hit("copy-finished");
+        try files.publish();
     }
 
     /// Start a store-management call: no CWAL set (it changes members only
@@ -4239,7 +4494,7 @@ pub const Database = struct {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         // A file of a replication-enabled set is refused before anything
         // is written, its owner file included (#359).
-        try cwal_set.refuseProtectedBind(path);
+        try cwal_set.refuseProtectedBind(self.cwal_conn, path);
         if (self.cwal_conn != null) {
             _ = try self.bindStoreCwal(kind, name, path, .bind);
             return;
@@ -4375,6 +4630,39 @@ pub const Database = struct {
 
     const CwalBind = enum { bind, split };
 
+    /// Fail with `DestinationExists` unless `store` is a store of `kind` as
+    /// `create` leaves it: no row, never bound, and nothing Zova does not
+    /// own. A CWAL split that stopped before its commit leaves such a file.
+    fn expectUnusedStore(kind: StoreKind, store: *sqlite.Database) Error!void {
+        const unused = isUnusedStore(kind, store) catch |err| switch (err) {
+            error.Busy, error.Locked, error.Interrupt, error.OutOfMemory => return err,
+            else => false,
+        };
+        if (!unused) return error.DestinationExists;
+    }
+
+    fn isUnusedStore(kind: StoreKind, store: *sqlite.Database) Error!bool {
+        std.heap.c_allocator.free(try kind.validateStandaloneAlloc(std.heap.c_allocator, store));
+        if (try metadataValueAlloc(std.heap.c_allocator, store, "bound_set_id")) |value| {
+            std.heap.c_allocator.free(value);
+            return false;
+        }
+        switch (kind) {
+            inline else => |k| {
+                const counts = try StoreStorage(k).counts(store, .main);
+                if (!std.meta.eql(counts, std.mem.zeroes(@TypeOf(counts)))) return false;
+            },
+        }
+        var foreign = try store.prepare("select 1 from sqlite_schema where name not like '\\_zova\\_%' escape '\\' and name not like 'sqlite\\_%' escape '\\' limit 1");
+        defer foreign.deinit();
+        return try foreign.step() == .done;
+    }
+
+    fn splitDestinationInUse(path: [:0]const u8) Error {
+        filesystem.setDetail(error.DestinationExists, "{s} already exists and is not an empty store that was never bound, so the split moved nothing and main still has every row", .{path});
+        return error.DestinationExists;
+    }
+
     /// A CWAL bind's check, on the plain connection `cwal_set.prepareStore`
     /// opens to the file before changing it, that the file is a store of
     /// `kind` the set does not bind yet: the checks step 8 repeats in the
@@ -4382,8 +4670,11 @@ pub const Database = struct {
     const StoreIdentityCheck = struct {
         db: *Database,
         kind: StoreKind,
+        /// A split into a file that already existed: it must be unused.
+        unused: bool,
 
         pub fn check(self: StoreIdentityCheck, store: *sqlite.Database) Error!void {
+            if (self.unused) try expectUnusedStore(self.kind, store);
             const store_id = try self.kind.validateStandaloneAlloc(std.heap.c_allocator, store);
             defer std.heap.c_allocator.free(store_id);
             const read_scope = try self.db.beginRead(Footprint.readOf(0));
@@ -4415,6 +4706,7 @@ pub const Database = struct {
         const replicated = cwal_set.replicationEnabled(conn);
         if (replicated) try cwal_set.refuseBindDuringExport(conn);
         try cwal_set.reconcile(conn);
+        try cwal_set.refuseUnfinishedUnbind(conn, path);
         try self.syncStores();
         // Step 4 reads main's database file before the read scope: a torn
         // file needs a checkpoint of main, which no open read may hold back.
@@ -4432,21 +4724,36 @@ pub const Database = struct {
         const schema = kind.schema(name, slot);
 
         // Step 5.
+        if (replicated) try cwal_set.refuseLeftStoreWal(path);
+        var created = false;
         if (mode == .split) {
-            try storage.create(path);
-            cwal_set.createdOutside(path);
+            if (storage.create(path)) |_| {
+                created = true;
+                cwal_set.createdOutside(path);
+            } else |err| {
+                if (err != error.DestinationExists) return err;
+                if (try cwal_set.isProtected(path)) return splitDestinationInUse(path);
+            }
         }
         var key_written = false;
         var grown = false;
         var undo = true;
         errdefer if (undo) {
             cwal_set.undoBind(conn, &self.sqlite_db, slot, if (replicated) path else null, key_written, grown);
-            if (mode == .split and !key_written) deleteDestinationFile(path);
+            if (created and !key_written) deleteDestinationFile(path);
             self.syncStores() catch {};
         };
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
-        try cwal_set.prepareStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind });
+        const existing = mode == .split and !created;
+        cwal_set.prepareStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind, .unused = existing }) catch |err| {
+            // Of an existing file, only an unused store is taken.
+            if (existing) switch (err) {
+                error.DestinationExists, error.MemberOwned, error.BoundStoreExists => return splitDestinationInUse(path),
+                else => {},
+            };
+            return err;
+        };
         cwal_set.hit("bind-prepared");
 
         // Step 6.
@@ -4504,8 +4811,9 @@ pub const Database = struct {
         // Step 9.
         _ = cwal_set.checkpointMainFull(conn);
         cwal_set.hit("bind-checkpointed");
-        try cwal_set.refresh(conn);
-        try self.syncStores();
+        // The store is bound: a failure to read the new list is not the
+        // bind's (#677). The handle reads it before its next use of a store.
+        self.refreshStores() catch {};
         return .{
             .store_path = path,
             .store_id = store_id,
@@ -4579,7 +4887,7 @@ pub const Database = struct {
         cwal_set.finishUnbind(conn, slot);
         cwal_set.hit("unbind-checkpointed");
         // Best effort: the next reconcile finishes what this cannot.
-        if (replicated) cwal_set.finishPendingUnbind(conn) catch {};
+        if (replicated) cwal_set.finishPendingUnbind(conn) catch filesystem.clearDetail();
         self.syncStores() catch {};
     }
 
@@ -4722,6 +5030,16 @@ pub const Database = struct {
         return .{ .db = self, .slot = 0, .generation = 0 };
     }
 
+    /// The set's object store while it has exactly one.
+    fn onlyObjectStore(self: *Database) ?ObjectStoreView {
+        if (self.boundStoreCount(.object) != 1) return null;
+        for (self.stores) |entry| {
+            const bound = entry orelse continue;
+            if (bound.kind == .object) return .{ .db = self, .slot = bound.schema.slot, .generation = bound.generation };
+        }
+        return null;
+    }
+
     fn defaultObjects(self: *Database) Error!ObjectStoreView {
         return self.defaultView(ObjectStoreView, .object);
     }
@@ -4765,6 +5083,10 @@ pub const Database = struct {
 
 /// Most members of a set: main and one per bound-store slot.
 const max_set_members = 1 + max_bound_store_slot;
+
+/// How often `vacuum` checks the tracked tables again because another handle
+/// committed before it held main's lock.
+const max_vacuum_checks = 100;
 
 /// One attached bound store of a `Database`. Heap-allocated: `Database`
 /// moves by value, and graph facades keep a pointer to `edge_types`.
@@ -4815,57 +5137,41 @@ fn vacuumCopy(path: [:0]const u8) Error!void {
     try copy.exec("vacuum");
 }
 
-/// The store files of a copy of a set that does not hold its stores inline
-/// (`Database.copiesInline`): one new file beside the copied main per bound
-/// store, `<stem>.<kind>s.<name>.zova`, in `setMembers` order.
-const StoreCopies = struct {
-    paths: [max_bound_store_slot][:0]u8 = undefined,
-    count: usize = 0,
-
-    /// Reserve every store file of a copy of `db` at `destination_path`, or
-    /// none when the copy holds its stores inline: every store is named
-    /// `default` and `store_files` is not set. Fails with
-    /// `DestinationExists` when one exists, after removing those reserved,
-    /// and with `Misuse` before any copy when an inline copy would drop a
-    /// store's table (`refuseForeignStoreObjects`; the copy checks again).
-    fn reserve(db: *Database, destination_path: [:0]const u8, store_files: bool) Error!StoreCopies {
-        var copies: StoreCopies = .{};
-        if (!store_files and db.copiesInline()) {
-            try db.refuseForeignStoreObjects();
-            return copies;
-        }
-        errdefer copies.remove();
-        const stem = destination_path[0 .. destination_path.len - ".zova".len];
-        var buffer: [max_set_members]wal_mode.Member = undefined;
-        for (db.setMembers(&buffer)[1..]) |member| {
-            const store = db.stores[member.slot - 1].?;
-            const kind_name = switch (store.kind) {
-                .object => "objects",
-                .vector => "vectors",
-                .graph => "graphs",
-            };
-            const path = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}.{s}.{s}.zova", .{ stem, kind_name, store.name() }, 0) catch return error.OutOfMemory;
-            reserveDestinationZovaFile(path) catch |err| {
-                std.heap.c_allocator.free(path);
-                return err;
-            };
-            copies.paths[copies.count] = path;
-            copies.count += 1;
-        }
-        return copies;
+/// Compact the copied main of `files`, with the SQL functions of its
+/// installed extensions, which an index can use. An index on a function that
+/// only the caller's connection has fails it. `VACUUM INTO` a second file
+/// keeps the row numbers that change tracking logged; a `VACUUM` in place
+/// would not (#667). The browser, which cannot rename that file, has no
+/// change tracking.
+fn vacuumMainCopy(files: *CopyFiles, registry: ExtensionRegistry, comptime what: []const u8, comptime advice: []const u8) Error!void {
+    var compacted: ?@import("database/copy_files.zig").File = if (@import("database/paths.zig").wasm_opfs) null else try files.main.sibling();
+    errdefer if (compacted) |*file| {
+        file.remove();
+        file.deinit();
+    };
+    {
+        var copy = try sqlite.Database.open(files.main.unfinished);
+        defer copy.deinit();
+        try extension_impl.registerSqlForInstalled(&copy, registry);
+        try copy.exec("pragma main.auto_vacuum = incremental");
+        vacuumInto(&copy, if (compacted) |*file| file.unfinished else null) catch |err| {
+            filesystem.setDetail(err, what ++ " could not be compacted: {s}" ++ advice, .{copy.errorMessage()});
+            return err;
+        };
     }
+    if (compacted) |file| files.replaceMain(file);
+}
 
-    /// Delete the reserved files, then free their paths.
-    fn remove(self: *StoreCopies) void {
-        for (self.paths[0..self.count]) |path| deleteDestinationFile(path);
-        self.deinit();
-    }
+/// `VACUUM INTO` the empty file `path`, or `VACUUM` in place without one.
+fn vacuumInto(copy: *sqlite.Database, path: ?[:0]const u8) Error!void {
+    const into = path orelse return copy.exec("vacuum");
+    var stmt = try copy.prepare("vacuum into ?");
+    defer stmt.deinit();
+    try stmt.bindText(1, into);
+    try stmt.expectDone();
+}
 
-    fn deinit(self: *StoreCopies) void {
-        for (self.paths[0..self.count]) |path| std.heap.c_allocator.free(path);
-        self.count = 0;
-    }
-};
+const CopyFiles = @import("database/copy_files.zig").CopyFiles;
 
 /// A `Database` view of one bound store (`Database.storeView`). It holds the
 /// database and the store's slot; `objects`, `vectors` and `graphs` return
@@ -4993,6 +5299,18 @@ pub const ObjectStoreView = struct {
         return if (try self.store()) |bound| bound.schema else null;
     }
 
+    fn writerGuard(self: ObjectStoreView) object_impl.ObjectWriter.Guard {
+        return .{ .context = self.db, .slot = self.slot, .generation = self.generation, .check = checkWriter };
+    }
+
+    /// Runs inside the writer's transaction, so on a CWAL set no other
+    /// handle can move the objects between this check and the commit. Without
+    /// CWAL a handle knows only the changes it made itself (#660).
+    fn checkWriter(guard: object_impl.ObjectWriter.Guard) Error!void {
+        const db: *Database = @ptrCast(@alignCast(guard.context));
+        _ = try db.resolveStore(.object, guard.slot, guard.generation);
+    }
+
     /// Each object mutation runs as one transaction, or one savepoint in a
     /// caller transaction, bound or not (#313).
     fn beginObjectMutation(self: ObjectStoreView) Error!BatchMutationScope {
@@ -5001,11 +5319,9 @@ pub const ObjectStoreView = struct {
     /// Create an incremental object writer for this database connection.
     pub fn objectWriter(self: ObjectStoreView, allocator: std.mem.Allocator) Error!ObjectWriter {
         var objects = try self.objectDatabase();
-        return .{
-            .inner = try objects.objectWriter(allocator),
-            .sqlite_db = &self.db.sqlite_db,
-            .bound = try self.epochSchema(),
-        };
+        var inner = try objects.objectWriter(allocator);
+        inner.guard = self.writerGuard();
+        return .{ .inner = inner, .view = self };
     }
 
     /// Create an object writer using an explicitly selected storage profile.
@@ -5013,11 +5329,9 @@ pub const ObjectStoreView = struct {
     /// object store supports the fixed-1MiB representation.
     pub fn objectWriterWithOptions(self: ObjectStoreView, allocator: std.mem.Allocator, options: ObjectPutOptions) Error!ObjectWriter {
         var objects = try self.objectDatabase();
-        return .{
-            .inner = try objects.objectWriterWithOptions(allocator, options),
-            .sqlite_db = &self.db.sqlite_db,
-            .bound = try self.epochSchema(),
-        };
+        var inner = try objects.objectWriterWithOptions(allocator, options);
+        inner.guard = self.writerGuard();
+        return .{ .inner = inner, .view = self };
     }
 
     /// Open a sequential reader over one stored object and pin its snapshot.
@@ -6033,6 +6347,7 @@ fn StoreStorage(comptime kind: StoreKind) type {
 
 const isZovaPath = @import("database/paths.zig").isZovaPath;
 const filesystem = @import("database/filesystem.zig");
+const vacuum_guard = @import("vacuum_guard.zig");
 
 const isMemoryPath = @import("database/paths.zig").isMemoryPath;
 
@@ -6115,6 +6430,7 @@ const isPlainWalSet = @import("database/bound_stores.zig").isPlainWalSet;
 const validateConfiguredBoundStore = @import("database/bound_stores.zig").validateConfiguredBoundStore;
 
 const attachConfiguredBoundStores = @import("database/bound_stores.zig").attachConfiguredBoundStores;
+const attachRows = @import("database/bound_stores.zig").attachRows;
 const refuseMembersOutOfWal = @import("database/bound_stores.zig").refuseMembersOutOfWal;
 
 const prepareSchemaSql = @import("database/metadata.zig").prepareSchemaSql;
@@ -6515,6 +6831,8 @@ comptime {
         _ = @import("database_read_consistency_tests.zig");
         _ = @import("database_commit_protocol_tests.zig");
         _ = @import("database_cwal_set_tests.zig");
+        _ = @import("database_copy_consistency_tests.zig");
+        _ = @import("database_store_list_tests.zig");
         _ = @import("database_cwal_default_tests.zig");
         _ = @import("database_footprint_tests.zig");
         _ = @import("database_cwal_strategy_tests.zig");

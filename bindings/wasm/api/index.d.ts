@@ -654,7 +654,9 @@ export declare class Database {
     rollback(): Promise<void>;
     /**
      * Opens a savepoint. With a callback, releases it when the callback
-     * resolves, or rolls back to it and releases it when the callback throws.
+     * resolves, or rolls back to it and releases it when the callback throws
+     * or the release fails. A transaction that the savepoint started never
+     * stays open.
      */
     savepoint(name: string): Promise<void>;
     savepoint<T>(name: string, callback: (database: Database) => T | Promise<T>): Promise<T>;

@@ -355,14 +355,27 @@ zova_trgm_search
 hash, unique trigram counts, and postings. Search ranks with Jaccard similarity
 over byte trigrams and orders ties by `document_id`.
 
+`zova_trgm_put`, `zova_trgm_delete`, and `zova_trgm_drop_index` change the index
+completely or not at all. After an error, inside a transaction too, the index is
+as it was before the call.
+
 `target_namespace` and `target_ref` may be null for app-owned targets such as
 `record`, `entity`, `fact`, `concept`, and `external`. Zova-owned targets
 (`object`, `object_chunk`, `vector`, and `graph`) require enough reference data
 for Zova to validate the target.
 
+`zova_trgm_put` fails if a Zova-owned target does not exist. Deleting a target
+does not delete its documents from the index: the database stays valid, and a
+search can still return such a document. To remove it, call `zova_trgm_delete`.
+
 Object and vector targets may live in bound object/vector stores. `trgm` follows
 normal Zova target validation through the opened database, while the extension
 registry and `_zova_ext_trgm_*` index tables remain in the main database.
+`zova_trgm_put` has no parameter for a store's name, so it looks a Zova-owned
+target up in the `default` store of its kind only, and refuses a target in a
+store of another name. A document that was put before its target was split into
+such a store stays searchable, but it cannot be put again while the target is
+there. Use an application-owned target type such as `external` for these.
 
 Use `trgm` for fuzzy target lookup:
 
@@ -612,7 +625,11 @@ introduced in v1.0.0. When
 the source has required trgm private schema and metadata, the hook copies valid
 indexes, documents, and postings, rebuilds derived term rows, and asks Zova to
 mark `trgm` installed in the destination only after the rebuilt storage passes
-the extension check. It skips unrecoverable trgm storage without leaving private
+the extension check. It leaves out documents that have lost trigrams or whose
+reference is malformed. A document whose target is gone, or is in a named store,
+is kept, as a normal open and a backup keep it. The report counts the documents
+that are left out (`skipped_extension_documents`) and names them, so that the
+application can put their text again. It skips unrecoverable trgm storage without leaving private
 tables behind and without printing indexed text, term bytes, or private schema
 SQL.
 

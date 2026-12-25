@@ -660,6 +660,8 @@ pub const SalvageCounts = struct {
     user_rows: u64 = 0,
     extensions: u64 = 0,
     extension_private_objects: u64 = 0,
+    extension_documents: u64 = 0,
+    kv_entries: u64 = 0,
     graphs: u64 = 0,
     graph_nodes: u64 = 0,
     graph_edges: u64 = 0,
@@ -679,11 +681,96 @@ pub const SalvagePlan = struct {
     /// or triggers (#574), with what salvage copies (or, in a dry run,
     /// would copy) and skips of them. Owned.
     store_user_sql: []StoreUserSql = &.{},
+    /// What the source has and salvage leaves out on purpose (#712).
+    left_out: std.EnumSet(SalvageLeftOut) = .empty,
+    findings: SalvageFindings = .{},
 
     pub fn deinit(self: *SalvagePlan, allocator: std.mem.Allocator) void {
         self.report.deinit(allocator);
         freeStoreUserSql(allocator, self.store_user_sql);
         self.store_user_sql = &.{};
+        self.findings.deinit(allocator);
+    }
+};
+
+/// What a salvage report names one by one (#712). Owned.
+pub const SalvageFindings = struct {
+    /// Application tables that lost rows, and tables, indexes, views and
+    /// triggers that could not be created.
+    lost_user_sql: std.ArrayList(SalvageFinding) = .empty,
+    /// Tables with rows whose foreign key finds no row in the copy.
+    foreign_key_violations: std.ArrayList(SalvageFinding) = .empty,
+    unfinished_indexes: std.ArrayList(UnfinishedIndex) = .empty,
+
+    pub const UnfinishedIndex = struct { name: []u8, sql: []u8 };
+
+    pub fn add(
+        self: *SalvageFindings,
+        allocator: std.mem.Allocator,
+        comptime list: enum { lost_user_sql, foreign_key_violations },
+        store: ?[]const u8,
+        kind: []const u8,
+        name: []const u8,
+        count: ?u64,
+    ) !void {
+        const owned_store = if (store) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (owned_store) |value| allocator.free(value);
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+        try @field(self, @tagName(list)).append(allocator, .{ .store = owned_store, .kind = kind, .name = owned_name, .count = count });
+    }
+
+    pub fn deinit(self: *SalvageFindings, allocator: std.mem.Allocator) void {
+        for ([_]*std.ArrayList(SalvageFinding){ &self.lost_user_sql, &self.foreign_key_violations }) |list| {
+            for (list.items) |item| {
+                if (item.store) |store| allocator.free(store);
+                allocator.free(item.name);
+            }
+            list.deinit(allocator);
+        }
+        for (self.unfinished_indexes.items) |index| {
+            allocator.free(index.name);
+            allocator.free(index.sql);
+        }
+        self.unfinished_indexes.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+pub const SalvageFinding = struct {
+    /// `<kind>:<name>` of the bound store whose file it is in, null for main.
+    store: ?[]u8,
+    /// `table`, `index`, `view` or `trigger`.
+    kind: []const u8,
+    name: []u8,
+    /// Lost rows, or foreign keys that find no row. Null for what has no
+    /// rows and for a table whose rows could not be counted.
+    count: ?u64,
+};
+
+/// Healthy state that a salvaged database starts without (#712). It is
+/// reported, and does not make the source partially recoverable.
+pub const SalvageLeftOut = enum {
+    replication,
+    change_tracking,
+    unfinished_index_builds,
+    planner_statistics,
+    application_id,
+    objects_on_private_tables,
+    page_size,
+    encoding,
+
+    pub fn detail(self: SalvageLeftOut) []const u8 {
+        return switch (self) {
+            .replication => "the replication history and its settings; enable replication again and create new standbys",
+            .change_tracking => "tracked tables' histories and consumers; track the tables again",
+            .unfinished_index_builds => "online index builds that had not finished; build the indexes again",
+            .planner_statistics => "the query planner's statistics; run analyze",
+            .application_id => "the application_id of a file",
+            .objects_on_private_tables => "application indexes and triggers on Zova's own tables",
+            .page_size => "the page_size of a store file",
+            .encoding => "the text encoding; the salvaged database uses UTF-8",
+        };
     }
 };
 
@@ -717,6 +804,8 @@ pub const UserSqlCopyResult = struct {
     skipped_schema_objects: u64 = 0,
     copied_rows: u64 = 0,
     skipped_rows: u64 = 0,
+    /// The file's `user_version`, which salvage keeps (#712).
+    user_version: i64 = 0,
 };
 
 pub const UserSqlRowCopyResult = struct {

@@ -973,9 +973,11 @@ const EagerWriter = struct {
 };
 
 /// Commits an eager writer makes inside a build's pause (from 1 ms after
-/// it begins to 1 ms before it ends, as the build recorded them: with
-/// `pause-in-transaction` it begins when the batch has the lock), and the
-/// pause's length.
+/// it begins to 1 ms before it ends), and the pause's length. The pause
+/// ends when the build went on, not when it was due: a Windows sleep can
+/// return up to a clock tick (15.6 ms) early. The build then asks for the
+/// lock or, with `pause-in-transaction`, where the pause begins once the
+/// batch has the lock, goes on with the batch.
 fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns: u64 } {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -998,6 +1000,8 @@ fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns:
     try w.burst(&m, 10);
     try testing.expect(!try build.step());
     try testing.expect(build.resume_ns != 0);
+    // Owe enough that a pause ending a tick early is still long.
+    build.resume_ns = @max(build.resume_ns, nowNs() + 100 * std.time.ns_per_ms);
 
     var other = try Conn.file(path);
     defer other.deinit();
@@ -1009,10 +1013,13 @@ fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns:
     thread.join();
     if (eager.err) |err| return err;
     try testing.expect(!try stepped);
-    const pause_at = build.last.pause_at_ns;
-    const pause_ns = build.last.pause_ns;
+    const last = build.last;
+    const pause_at = last.pause_at_ns;
     try testing.expect(pause_at != 0);
-    const commits = eager.inside(pause_at + std.time.ns_per_ms, (pause_at + pause_ns) -| std.time.ns_per_ms);
+    // `state_ns` counts from taking the lock, a pause there included, and
+    // ends before the commit.
+    const pause_end = if (pause_at == last.held_at_ns) last.held_at_ns + last.state_ns else last.held_at_ns - last.wait_ns;
+    const commits = eager.inside(pause_at + std.time.ns_per_ms, pause_end -| std.time.ns_per_ms);
     // Finish without the mutation and without the pause owed. Under
     // `pause-in-transaction` the pause falls inside the batch's lock time,
     // so the next pause owed is 99 times it (`max_duty_percent = 1`): each
@@ -1022,7 +1029,7 @@ fn commitsInPause(mutation: online.Mutation) !struct { commits: usize, pause_ns:
     build.resume_ns = 0;
     while (!try build.step()) {}
     try testing.expect(try integrityOk(m.db));
-    return .{ .commits = commits, .pause_ns = pause_ns };
+    return .{ .commits = commits, .pause_ns = pause_end - pause_at };
 }
 
 test "online index: a pause holds no lock" {
@@ -1057,15 +1064,15 @@ test "online index: a timeout or a stop during a pause leaves the build as betwe
         try testing.expect(!try build.step());
         try testing.expect(build.resume_ns != 0);
         // The pause owed is 9 times the last batch's lock time, its fsyncs
-        // included: unbounded. Owe at least 100 ms, so the step still
-        // pauses once the holder has the lock, and hold the lock 400 ms
-        // past the pause and the 50 ms busy timeout.
-        const now = nowNs();
-        build.resume_ns = @max(build.resume_ns, now + 100 * std.time.ns_per_ms);
-        const owed_ms: i64 = @intCast((build.resume_ns - now) / std.time.ns_per_ms + 1);
-        var holder: LockHolder = .{ .path = path, .hold_ms = owed_ms + 50 + 400 };
+        // included: unbounded. Owe at least 100 ms from when the holder has
+        // the lock, however long it took to start, so the step still
+        // pauses, and hold the lock 400 ms past the pause and the 50 ms busy
+        // timeout.
+        const owed_ms: i64 = @intCast((build.resume_ns -| nowNs()) / std.time.ns_per_ms + 1);
+        var holder: LockHolder = .{ .path = path, .hold_ms = owed_ms + 100 + 50 + 400 };
         const thread = try std.Thread.spawn(.{}, LockHolder.run, .{&holder});
         while (!holder.held.load(.acquire)) std.atomic.spinLoopHint();
+        build.resume_ns = @max(build.resume_ns, nowNs() + 100 * std.time.ns_per_ms);
         const failed = build.step();
         thread.join();
         if (holder.err) |err| return err;

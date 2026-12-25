@@ -1253,23 +1253,31 @@ export class Database {
 
   /**
    * Opens a savepoint. With a callback, releases it when the callback
-   * resolves, or rolls back to it and releases it when the callback throws.
+   * resolves, or rolls back to it and releases it when the callback throws
+   * or the release fails. A transaction that the savepoint started never
+   * stays open.
    */
   savepoint(name: string): Promise<void>;
   savepoint<T>(name: string, callback: (database: Database) => T | Promise<T>): Promise<T>;
   async savepoint<T>(name: string, callback?: (database: Database) => T | Promise<T>): Promise<T | void> {
     if (callback !== undefined && typeof callback !== "function") invalid("Savepoint callback must be a function");
-    await this.#request("savepoint", () => ({ name: text(name, "Savepoint name") }));
+    const owned = await this.#request<boolean>("savepoint", () => ({ name: text(name, "Savepoint name") }));
+    const undo = () => this.#request("undo_savepoint", () => ({ name, owned })).catch(() => undefined);
     if (callback === undefined) return;
     let value: T;
     try {
       value = await callback(this);
     } catch (error) {
-      await this.rollbackToSavepoint(name).catch(() => undefined);
-      await this.releaseSavepoint(name).catch(() => undefined);
+      await undo();
       throw error;
     }
-    await this.releaseSavepoint(name);
+    try {
+      await this.releaseSavepoint(name);
+    } catch (error) {
+      // The release can be a commit, and one that fails leaves the savepoint open.
+      await undo();
+      throw error;
+    }
     return value;
   }
   releaseSavepoint(name: string): Promise<void> {

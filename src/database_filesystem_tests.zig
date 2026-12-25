@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zova = @import("zova.zig");
+const sqlite = @import("sqlite.zig");
 const filesystem = @import("database/filesystem.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const chmod = @import("zova_test_support.zig").testingChmod;
@@ -370,6 +371,62 @@ test "on read-only media a set opens with immutable=1, refused while a member ha
     }
 }
 
+test "a copy of a CWAL set on read-only media is a CWAL set of its own (#687, #704)" {
+    if (!cwal_available) return error.SkipZigTest;
+    defer filesystem.test_override = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "media.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "media.objects.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try zova.createObjectStore(store_path);
+        try db.bindNamedStore(.object, "default", store_path);
+        // Commits of its own, whose markers a copy must not keep.
+        try db.exec("create table t(x)");
+        try db.begin();
+        try db.exec("insert into t values (1)");
+        _ = try db.putObject("in the store");
+        try db.commit();
+    }
+    filesystem.test_override = .read_only_filesystem;
+    var db = try Database.open(path);
+    defer db.deinit();
+    var memory = try zova.restoreBackupToMemory(path, .{});
+    defer memory.deinit();
+    filesystem.test_override = null;
+    {
+        var stmt = try memory.prepare("pragma application_id");
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+    }
+
+    const one = try testingDbPath(&buffers[2], tmp.sub_path[0..], "one.zova");
+    const files = try testingDbPath(&buffers[3], tmp.sub_path[0..], "files.zova");
+    try db.backupTo(one, .{});
+    try db.backupTo(files, .{ .store_files = true });
+    for ([_][:0]const u8{ one, files }) |out| {
+        errdefer std.debug.print("copy: {s}\n", .{out});
+        try std.testing.expect(!exists(out, "-cwal-lock"));
+        {
+            var raw = try sqlite.Database.open(out);
+            defer raw.deinit();
+            var stmt = try raw.prepare("select count(*) from _zova_cwal_marker where txn <> 0 or mask <> 0");
+            defer stmt.deinit();
+            try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+            try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+        }
+        var copy = try Database.open(out);
+        defer copy.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+        try copy.exec("insert into t values (2)");
+        try std.testing.expect(try copy.hasObject(zova.objectId("in the store")));
+    }
+}
+
 test "creating a database on read-only media returns ReadOnly" {
     defer filesystem.test_override = null;
     var tmp = std.testing.tmpDir(.{});
@@ -420,6 +477,19 @@ test "CWAL needs NTFS and room for its names on Windows; plain WAL does not" {
         try std.testing.expectError(refusal.err, @import("replication.zig").Standby.create(new_path, "none"));
         try std.testing.expectError(refusal.err, @import("replication.zig").Standby.open(std.testing.allocator, new_path));
         try std.testing.expect(!exists(new_path, ""));
+
+        // A copy may go there (#687): only opening it needs the place. It
+        // opens once it is somewhere else.
+        try live.backupTo(new_path, .{});
+        try std.testing.expectError(refusal.err, Database.open(new_path));
+        filesystem.test_cwal_place = null;
+        {
+            var moved = try Database.open(new_path);
+            defer moved.deinit();
+            try std.testing.expectEqual(@as(i64, 1), try rowCount(&moved));
+        }
+        try std.Io.Dir.cwd().deleteFile(io, new_path);
+        filesystem.test_cwal_place = refusal.place;
 
         // The refused switch leaves the plain set as it was.
         try createWithRow(plain_path, .plain_wal);

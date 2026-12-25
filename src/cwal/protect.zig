@@ -292,6 +292,13 @@ fn syncFile(path: [:0]const u8) Error!void {
     if (cwal.hooks) cwal.raw_file.synced(path);
 }
 
+/// Whether the hidden WAL of `path` holds a frame, the database file being
+/// there or not.
+pub fn leftFrames(path: []const u8) Error!bool {
+    var buf: [max_path]u8 = undefined;
+    return (try sizeOf(try walPath(&buf, path, true)) orelse 0) > wal_header_size;
+}
+
 /// A WAL with no frame: absent, empty, or a header only.
 fn requireNoFrames(state: State) Error!void {
     if ((state.wal_size orelse 0) > wal_header_size) return error.ProtocolViolation;

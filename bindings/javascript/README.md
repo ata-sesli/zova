@@ -265,7 +265,9 @@ transaction that conflicts with another writer's commit fails with
 Every native child has explicit cleanup. Call `Statement.close()`,
 `ObjectWriter.close()`/`cancel()`, `ObjectSeekableReader.close()`, and
 `Database.close()` yourself. Node-API
-finalizers are fallback cleanup.
+finalizers are fallback cleanup. Closing a statement that still has
+`RETURNING` rows to return saves its write, and throws if that fails; the
+statement is closed either way.
 
 Input typed arrays are borrowed only during synchronous calls or copied before
 queued worker execution. Returned strings and typed arrays are JavaScript-owned.

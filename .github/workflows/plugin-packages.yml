@@ -10,8 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests check Linux and Windows; pushes check every platform.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
+        # Pull requests and pushes to main check Linux and Windows; full runs
+        # of CI check every platform.
+        os: ${{ fromJSON((github.event_name == 'pull_request' || github.ref == 'refs/heads/main' && github.event_name == 'push') && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

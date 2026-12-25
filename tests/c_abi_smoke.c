@@ -2605,7 +2605,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "missing savepoint release: missing diagnostic\n");
         return 1;
     }
+    uint8_t open = 0;
+    expect_status(zova_database_in_transaction(&(zova_database_in_transaction_request){.db = db, .out_open = &open}), ZOVA_OK, "open transaction");
+    if (open != 1) {
+        fprintf(stderr, "open transaction: unexpected value\n");
+        return 1;
+    }
     expect_status(zova_database_commit(&(zova_database_simple_request){.db = db}), ZOVA_OK, "commit savepoint transaction");
+    expect_status(zova_database_in_transaction(&(zova_database_in_transaction_request){.db = db, .out_open = &open}), ZOVA_OK, "no open transaction");
+    if (open != 0) {
+        fprintf(stderr, "no open transaction: unexpected value\n");
+        return 1;
+    }
 
     zova_statement *insert_note = NULL;
     expect_status(zova_database_prepare(&(zova_database_prepare_request){

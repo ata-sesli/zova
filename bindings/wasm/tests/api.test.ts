@@ -4,6 +4,8 @@ import { Database, UnknownCodeError, ZovaError, ZovaWasmError } from "../src/ind
 const originalWorker = globalThis.Worker;
 class TestWorker extends EventTarget {
   static last: TestWorker;
+  /** Operations whose next request fails. */
+  static failing: string[] = [];
   messages: Array<{ id: number; operation: string }> = [];
   transfers: Transferable[][] = [];
   constructor(public url: URL, public options: WorkerOptions) { super(); TestWorker.last = this; }
@@ -14,7 +16,13 @@ class TestWorker extends EventTarget {
     const progress = message.operation === "migrate_stage" ? { phase: "copy", member: "main", done: 1, total: 1 } : undefined;
     const value = message.operation === "prepare" ? { handle: 7, parameterCount: 1, columns: ["v"] }
       : message.operation === "migrate_stage" ? { staged: true } : undefined;
+    const failing = TestWorker.failing.indexOf(message.operation);
+    if (failing >= 0) TestWorker.failing.splice(failing, 1);
     queueMicrotask(() => {
+      if (failing >= 0) {
+        this.dispatchEvent(new MessageEvent("message", { data: { id: message.id, ok: false, error: { status: "ZOVA_CONSTRAINT", statusCode: 12, message: "constraint" } } }));
+        return;
+      }
       if (progress) this.dispatchEvent(new MessageEvent("message", { data: { id: message.id, progress } }));
       this.dispatchEvent(new MessageEvent("message", { data: { id: message.id, ok: true, value } }));
     });
@@ -169,6 +177,16 @@ test("explicit transactions, savepoints, KV batches and notifications post their
   await expect(db.savepoint("s\0")).rejects.toBeInstanceOf(ZovaError);
   expect(TestWorker.last.messages.slice(start).map(x => x.operation))
     .toEqual(["begin_deferred", "savepoint", "kv_put_many", "release_savepoint", "commit", "begin", "commit"]);
+  await db.close();
+});
+test("a savepoint callback whose release fails is rolled back and released", async () => {
+  installWorker();
+  const db = await Database.createMemory();
+  const start = TestWorker.last.messages.length;
+  TestWorker.failing = ["release_savepoint"];
+  await expect(db.savepoint("s", () => 1)).rejects.toMatchObject({ code: "ZOVA_CONSTRAINT" });
+  expect(TestWorker.last.messages.slice(start).map(x => x.operation))
+    .toEqual(["savepoint", "release_savepoint", "undo_savepoint"]);
   await db.close();
 });
 test("object ID hex helpers and object arguments validate locally", async () => {

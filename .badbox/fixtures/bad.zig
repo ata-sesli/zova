@@ -1,0 +1,82 @@
+// The shapes of confirmed bugs, for `badbox test`. Not compiled.
+
+fn endStatementRead(conn: *Conn) void {
+    if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("commit") catch conn.rollbackOpen();
+    conn.db.commit() catch {};
+    conn.exec("END") catch {};
+}
+
+fn refreshStores(self: *Database) Error!void {
+    const conn = self.cwal_conn orelse return;
+    try refresh(conn);
+}
+
+fn compactTo(self: *Database, path: [:0]const u8) Error!void {
+    try self.vacuumInto(path);
+    try self.inlineBoundStoresIntoDestination(path, null);
+}
+
+fn hasChanged(self: *Database) Error!bool {
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    try buffer.appendSlice(allocator, name);
+    try buffer.append(allocator, '"');
+}
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    c.sqlite3_result_text(ctx, row.id.ptr, @intCast(row.id.len), null);
+    c.sqlite3_result_blob64(ctx, row.key.ptr, row.key.len, null);
+}
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    const text = sqlAfterTrivia(std.mem.span(c.sqlite3_sql(statement) orelse return false));
+    return std.ascii.startsWithIgnoreCase(text, "pragma");
+}
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    try cwal_set.refresh(conn);
+    try self.syncStores();
+}
+
+fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
+    if (self.cwal_conn != null) try clearCommitProtocol(copy);
+}
+
+fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+    const fd = try openSideFile(path, "own");
+    if (!lock(fd, .exclusive, .no_wait)) return error.MemberOwned;
+    if (os.pwrite(fd, id.ptr, id.len, 0) < 0) return error.Io;
+    return fd;
+}
+
+fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
+    try cwal_set.prepareStore(conn, path);
+    try cwal_set.writePendingKey(&self.sqlite_db, path);
+}
+
+fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
+    try conn.claimMember(slot, path);
+    try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
+}
+
+fn emptyWal(path: [:0]const u8) Error!void {
+    var handle: ?*sqlite.c.sqlite3 = null;
+    defer _ = sqlite.c.sqlite3_close_v2(handle);
+    if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
+    if (sqlite.c.sqlite3_wal_checkpoint_v2(handle, "main", sqlite.c.SQLITE_CHECKPOINT_TRUNCATE, null, null) != sqlite.c.SQLITE_OK) return error.Busy;
+}
+
+fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
+    var insert = try prepareSchemaSql(destination,
+        \\insert into {s}_zova_graph_nodes
+        \\  (graph_key, node_id)
+        \\values (?, ?)
+    , .{schema.prefix()});
+    defer insert.deinit();
+}

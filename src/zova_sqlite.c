@@ -544,3 +544,74 @@ int zova_sql_token(const char *z, int *pClass){
   }
   return n;
 }
+
+/* TEMP writes (#654): what the program of `pStmt` does, in `nOp` opcodes.
+** Sets bits in `*pmDo`: 1 it writes TEMP, 2 it writes another database or
+** SQLite cannot say (a virtual table), 4 it may read a database other than
+** TEMP: directly, through a virtual table, or in a function that is not
+** SQLite's own and may run statements (S4 items 16 and 17). */
+static void zovaProgramFiles(const VdbeOp *aOp, int nOp, int *pmDo){
+  int i;
+  for(i=0; i<nOp; i++){
+    const VdbeOp *pOp = &aOp[i];
+    if( pOp->p4type==P4_FUNCDEF || pOp->p4type==P4_FUNCCTX ){
+      const FuncDef *pFunc = pOp->p4type==P4_FUNCDEF ? pOp->p4.pFunc : pOp->p4.pCtx->pFunc;
+      if( (pFunc->funcFlags & SQLITE_FUNC_BUILTIN)==0 ) *pmDo |= 4;
+      continue;
+    }
+    switch( pOp->opcode ){
+      case OP_Transaction:
+        if( pOp->p1!=1 ) *pmDo |= pOp->p2 ? 2 : 4;
+        else if( pOp->p2 ) *pmDo |= 1;
+        break;
+      case OP_VOpen: *pmDo |= 4; break;
+      case OP_VBegin: case OP_VUpdate: case OP_VCreate: case OP_VDestroy: *pmDo |= 2; break;
+      default: break;
+    }
+  }
+}
+
+/* TEMP writes (#654): 1 if `pStmt` writes TEMP, no other database, and may
+** read another one; 0 if not; -1 if SQLite prepares it again before it runs,
+** and what it does then is not known yet. */
+int zova_temp_write_reads(sqlite3_stmt *pStmt){
+  Vdbe *p = (Vdbe*)pStmt;
+  const SubProgram *pSub;
+  int mDo = 0;
+  if( p->expired ) return -1;
+  zovaProgramFiles(p->aOp, p->nOp, &mDo);
+  if( (mDo & 3)!=1 ) return 0;
+  /* The triggers' programs. The statement's own starts their
+  ** transactions. */
+  for(pSub=p->pProgram; pSub; pSub=pSub->pNext) zovaProgramFiles(pSub->aOp, pSub->nOp, &mDo);
+  return mDo==5;
+}
+
+/* Prepare `pStmt`, which is not running, again on the schemas as the
+** connection has them now, bindings kept, as `sqlite3_step` does after a
+** schema change (S4 item 18). SQLITE_BUSY while it runs. */
+int zova_prepare_again(sqlite3_stmt *pStmt){
+  Vdbe *p = (Vdbe*)pStmt;
+  sqlite3 *db = p->db;
+  int rc;
+  sqlite3_mutex_enter(db->mutex);
+  rc = p->eVdbeState==VDBE_READY_STATE ? sqlite3Reprepare(p) : SQLITE_BUSY;
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
+
+/* Savepoints (#732): 1 if `RELEASE zName` would end the transaction, as
+** OP_Savepoint decides it (S4 item 19): the savepoint is the outermost one
+** and started the transaction. `zName` is the name without quotes; NULL
+** takes the innermost savepoint. */
+int zova_release_ends(sqlite3 *db, const char *zName){
+  const Savepoint *p;
+  int ends;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.pSavepoint, isTransactionSavepoint; struct Savepoint. */
+  p = db->pSavepoint;
+  if( zName ) while( p && sqlite3StrICmp(p->zName, zName) ) p = p->pNext;
+  ends = p && p->pNext==0 && db->isTransactionSavepoint;
+  sqlite3_mutex_leave(db->mutex);
+  return ends;
+}

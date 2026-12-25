@@ -1,0 +1,103 @@
+// The accepted forms of the shapes in bad.zig, for `badbox test`. Not compiled.
+
+fn commit(self: *Database) Error!void {
+    self.db.commit() catch |err| {
+        self.db.rollback() catch {};
+        return err;
+    };
+    errdefer {
+        self.db.rollbackToSavepoint("copy") catch {};
+        self.db.releaseSavepoint("copy") catch {};
+    }
+}
+
+fn holders(self: *Database) Error!u32 {
+    const conn = self.cwal_conn orelse return error.Misuse;
+    return conn.holders();
+}
+
+fn copyInto(self: *Database, path: [:0]const u8) Error!void {
+    const read_scope = try self.beginRead(null);
+    defer self.endRead(read_scope);
+    try self.inlineBoundStoresIntoDestination(path, null);
+}
+
+fn hasChanged(self: *Database) Error!bool {
+    try self.refreshStores();
+    var buffer: [max_set_members]Member = undefined;
+    return self.changed(self.setMembers(&buffer));
+}
+
+fn copyMembers(self: *Database) Error!void {
+    const scope = try self.beginRead(null);
+    defer self.endRead(scope);
+    try self.syncStores();
+    for (self.setMembers(&self.buffer)) |member| try self.copyMember(member);
+}
+
+fn appendIdentifier(buffer: *std.ArrayList(u8), name: []const u8) !void {
+    try buffer.append(allocator, '"');
+    for (name) |byte| {
+        if (byte == '"') try buffer.append(allocator, '"');
+        try buffer.append(allocator, byte);
+    }
+    try buffer.append(allocator, '"');
+}
+
+fn searchColumn(ctx: *c.sqlite3_context, row: Row) void {
+    sqlite.resultText(ctx, row.id);
+    c.sqlite3_result_blob64(ctx, row.copy.ptr, row.copy.len, c.sqlite3_free);
+}
+
+fn isPragma(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("pragma");
+}
+
+fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
+    try self.sqlite_db.commit();
+    _ = cwal_set.checkpointMainFull(conn);
+    self.refreshStores() catch {};
+}
+
+fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
+    if (self.commitProtocol() == .cwal) try clearCommitProtocol(copy);
+}
+
+fn acquireMember(conn: *Conn, path: []const u8, id: []const u8) Error!c_int {
+    const fd = try openSideFile(path, "own");
+    if (!lock(fd, .exclusive, .no_wait)) return error.MemberOwned;
+    if (try conn.recordedSet(fd, id) != .ours) return error.MemberOwned;
+    if (os.pwrite(fd, id.ptr, id.len, 0) < 0) return error.Io;
+    return fd;
+}
+
+fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
+    try cwal_set.refuseLeftStoreWal(path);
+    try cwal_set.prepareStore(conn, path);
+    try cwal_set.writePendingKey(&self.sqlite_db, path);
+}
+
+fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
+    try conn.claimMember(slot, path);
+    try refuseListedStore(conn, slot, path);
+    try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
+}
+
+fn emptyWal(path: [:0]const u8) Error!void {
+    var handle: ?*sqlite.c.sqlite3 = null;
+    defer _ = sqlite.c.sqlite3_close_v2(handle);
+    if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
+    var db: sqlite.Database = .{ .handle = handle.? };
+    try db.exec("select 1 from sqlite_schema limit 1");
+    try checkpointTruncate(&db, "main");
+}
+
+fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
+    var insert = try prepareSchemaSql(destination,
+        \\insert into {s}_zova_graph_nodes
+        \\  (node_key, graph_key, node_id)
+        \\values (?, ?, ?)
+    , .{schema.prefix()});
+    defer insert.deinit();
+}

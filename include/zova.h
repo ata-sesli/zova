@@ -1081,7 +1081,13 @@ typedef struct zova_extension_bundle_untrust_request {
     zova_message *out_error_message;
 } zova_extension_bundle_untrust_request;
 
-/* Conversion never mutates the source and never overwrites the destination. */
+/*
+ * Conversion never mutates the source and never overwrites the destination. It
+ * returns ZOVA_DESTINATION_EXISTS before it writes anything when a deleted
+ * database left a "-prep" directory with an unresolved prepared transaction, a
+ * "-zwal" file with commits, or the "-node", "-repl" or "-standby" of a
+ * replicating database or standby at the destination's name.
+ */
 typedef struct zova_convert_sqlite_to_zova_request {
     const char *source_path;
     const char *dest_path;
@@ -1102,6 +1108,23 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * "<stem>.<kind>s.<name>.zova", bound to the copied main; none of those files
  * may exist (ZOVA_DESTINATION_EXISTS). In-memory restore holds stores inline
  * and fails with ZOVA_MISUSE for such a set.
+ *
+ * Backup and compact write each file as "<its name>.<random>.unfinished" and
+ * rename it once the whole copy is complete, the main file last. After a crash
+ * such files can be deleted. When another file took a name meanwhile, the call
+ * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
+ * deleted database left a non-empty "-wal" or "-journal" file, or a "-zwal"
+ * file with commits, at one of the names, or a "-prep" directory with an
+ * unresolved prepared transaction or the "-node", "-repl" or "-standby" of a
+ * replicating database or standby at the destination's name, or a "-cwal-own"
+ * naming another database at a store's name. The message names it, and Zova
+ * never deletes it.
+ *
+ * Backup and compact return ZOVA_BUSY and write no file while a write outside
+ * a transaction still runs on the same handle, such as an INSERT whose
+ * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a
+ * transaction with uncommitted changes in any file of the set; one that only
+ * read does not stop it.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;
@@ -1122,6 +1145,11 @@ typedef struct zova_database_compact_request {
  * Inside an open transaction zova_database_vacuum, and zova_database_compact
  * on a set without bound stores, return ZOVA_OBJECT_TRANSACTION_ACTIVE and
  * change nothing.
+ *
+ * zova_database_vacuum, and VACUUM run as SQL, return ZOVA_MISUSE and change
+ * nothing while a tracked table has neither a primary key nor an index: its
+ * changes are logged by row number, which VACUUM changes. The error message
+ * names the table. A compact copy keeps the row numbers.
  */
 typedef struct zova_database_backup_progress_request {
     zova_database *db;
@@ -1308,8 +1336,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_MISUSE (enable CWAL first). Outstanding prepared transactions stay
  * prepared and held, and resolve in the new history; if the members of one
  * are no longer what it prepared, the call returns
- * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. On an enabled set it
- * does nothing.
+ * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. If a deleted database
+ * left a "-zwal" file with commits at the name of a file of the set, the call
+ * returns ZOVA_COMMIT_SET_NEEDS_REPAIR, names that file in the message and
+ * changes nothing. On an enabled set it does nothing.
  * options NULL selects every default. options->policy is a
  * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
@@ -2489,6 +2519,20 @@ typedef struct zova_database_has_changed_request {
     zova_database *db;
     uint8_t *out_changed;
 } zova_database_has_changed_request;
+
+/*
+ * zova_database_in_transaction sets *out_open to 1 while a transaction that
+ * the caller started is open on this handle, and to 0 otherwise. It is open
+ * from a begin, or a savepoint outside a transaction, through a call or SQL
+ * text, until its commit, release or rollback. After ZOVA_CONFLICT ended it on
+ * a CWAL set, it counts as open until the rollback that the handle waits for.
+ * A running query alone is not a transaction. The call only reads the
+ * handle's state: it runs no SQL and reads no file.
+ */
+typedef struct zova_database_in_transaction_request {
+    zova_database *db;
+    uint8_t *out_open;
+} zova_database_in_transaction_request;
 
 typedef struct zova_database_notify_request {
     zova_database *db;
@@ -3756,6 +3800,7 @@ zova_status zova_database_last_insert_rowid(const zova_database_last_insert_rowi
 zova_status zova_database_changes(const zova_database_changes_request *request);
 zova_status zova_database_total_changes(const zova_database_total_changes_request *request);
 zova_status zova_database_has_changed(const zova_database_has_changed_request *request);
+zova_status zova_database_in_transaction(const zova_database_in_transaction_request *request);
 zova_status zova_database_notify(const zova_database_notify_request *request);
 zova_status zova_database_listen(const zova_database_listen_request *request);
 zova_status zova_subscription_try_receive(const zova_subscription_try_receive_request *request);
@@ -3786,6 +3831,18 @@ zova_status zova_database_migrate_with_progress(const zova_database_migrate_prog
  * Parameter indexes are 1-based. Column indexes are 0-based. Text and blob
  * bind inputs are borrowed for the call; column text/blob outputs are owned by
  * Zova and must be freed with zova_text_free or zova_buffer_free.
+ *
+ * A write that returns rows (RETURNING) is saved once its last step returned
+ * ZOVA_STEP_DONE, or by zova_statement_reset or zova_statement_finalize
+ * before that. An error from any of them means that it is not saved. Finalize
+ * releases the statement even when it returns an error.
+ *
+ * A statement that is refused before its first row (ZOVA_BUSY,
+ * ZOVA_BUSY_SNAPSHOT, ZOVA_CONFLICT) is already reset and keeps its bindings:
+ * the next step runs it from its start, and zova_statement_reset returns
+ * ZOVA_OK. So is a COMMIT that fails on a deferred foreign key: only the step
+ * returns ZOVA_CONSTRAINT, not a later reset or finalize, and the transaction
+ * stays open.
  */
 zova_status zova_statement_finalize(zova_statement *statement);
 zova_status zova_statement_step(const zova_statement_step_request *request);
@@ -3849,6 +3906,11 @@ zova_status zova_object_assemble_from_chunks_with_options(const zova_object_asse
  * about 64 MiB are pending, and at finish, so the write size does not decide
  * the commit count. A failed commit drops the pending chunks and finish then
  * reports them missing; cancel and destroy never store pending chunks.
+ * When a bind, a split or an unbind moved the set's objects elsewhere since
+ * the writer was created, finish returns ZOVA_BOUND_STORE_NOT_FOUND and saves
+ * nothing, and write can return it too: cancel the writer and write the object
+ * again with a new one. Without CWAL only a change on the same handle is
+ * noticed.
  */
 zova_status zova_object_writer_create(const zova_object_writer_create_request *request);
 zova_status zova_object_writer_create_with_options(const zova_object_writer_create_with_options_request *request);

@@ -9,24 +9,31 @@ on:
       - main
       - release/**
 
+  # The full run (below): gh workflow run ci.yml --ref <branch>
+  workflow_dispatch:
+
+# A full run is not cancelled by a later push to its branch.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
   cancel-in-progress: true
 
-# Three tiers, each running only the jobs that the changed paths need
+# Three tiers. The first two run only the jobs that the changed paths need
 # (scripts/ci-changed-areas.py):
-# - Draft pull requests: Linux x86-64 only, one Zig test pass, no Windows
-#   extension job. For fast iteration; mark the PR ready for the next tier.
-# - Ready pull requests: a reduced matrix. No macOS Intel, no macOS Zig job,
-#   one Zig test pass (Debug), packaging checks on Linux and Windows only, and
-#   fewer Node and Python versions.
-# - Pushes to main and release/** run everything, including the ReleaseSafe
-#   Zig pass (Windows: on ready pull requests too) and macOS, as does the Release Artifacts workflow.
+# - Draft pull requests: Linux only.
+# - Ready pull requests and pushes to main: the Zig suites once (Debug) on
+#   Linux x86-64, ARM64 and Windows, and each binding on Linux and Windows
+#   (Rust: Linux and macOS).
+# - The full run, started by hand or by a push to release/**: everything on
+#   every platform. Only it has the process-kill suites, macOS Zig suites,
+#   ReleaseSafe passes, Windows Server 2022, SQLite invariants and most
+#   packaging checks. Run it once per batch that touches the engine, and on the
+#   commit of a release: Publish Release requires it.
 jobs:
   changes:
     name: Changed areas
     runs-on: ubuntu-latest
     outputs:
+      full: ${{ steps.areas.outputs.full }}
       native: ${{ steps.areas.outputs.native }}
       rust: ${{ steps.areas.outputs.rust }}
       rust_artifact: ${{ steps.areas.outputs.rust_artifact }}
@@ -39,15 +46,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # A pull request checks out its merge commit; HEAD^1 is the base.
+          # On main HEAD^1 is main before the merge.
           fetch-depth: 2
       - id: areas
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          FULL: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/') }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            git diff --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci-changed-areas.py | tee -a "$GITHUB_OUTPUT"
-          else
+          echo "full=$FULL" | tee -a "$GITHUB_OUTPUT"
+          if [ "$FULL" = true ]; then
             python3 scripts/ci-changed-areas.py --all | tee -a "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci-changed-areas.py | tee -a "$GITHUB_OUTPUT"
           fi
 
   rust-artifact:
@@ -65,6 +74,14 @@ jobs:
     if: needs.changes.outputs.wasm == 'true'
     uses: ./.github/workflows/wasm.yml
 
+  windows-cwal:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    uses: ./.github/workflows/windows-cwal.yml
+    with:
+      # The Windows jobs below cover Server 2025, except the process kills.
+      suites-on: '["windows-2022"]'
+
   zig:
     name: Zig (${{ matrix.os }})
     needs: changes
@@ -72,12 +89,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Hangs fail fast instead of at GitHub's six hours (#470). Each test pass
     # takes at most about 50 minutes (macOS about 66); the whole job at most
-    # about 70 (macOS about 125), with the ReleaseSafe pass on pushes.
+    # about 70 (macOS about 125), with the ReleaseSafe pass of a full run.
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 200 || 120 }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
+        os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -95,9 +112,9 @@ jobs:
       - run: zig build c-abi-test
       - run: zig build bench-notifications-c
       - run: zig build cli-test
-      # The same suite again under ReleaseSafe; pull requests run it once.
+      # The same suite again under ReleaseSafe, in a full run only.
       - run: zig build test -Dcrash-suites=false -Doptimize=ReleaseSafe --summary all
-        if: github.event_name != 'pull_request'
+        if: needs.changes.outputs.full == 'true'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       # CWAL is qualified only on Linux and macOS (x86_64, aarch64) and on
       # Windows x86_64; a build for any other target must fail to compile.
@@ -110,8 +127,9 @@ jobs:
           fi
           grep -F "CWAL is not qualified on x86_64-freebsd" "$RUNNER_TEMP/freebsd.log"
 
-  # The zig job on Windows, in two parts: as one step, `zig build test` took
-  # between 18 and more than 60 minutes there, against a 60-minute limit.
+  # The zig job on Windows, in parts: as one step, `zig build test` took
+  # between 18 and more than 60 minutes there, against a 60-minute limit, and
+  # the engine and replication suites slow each other down on one runner.
   # Together the parts hold every suite of the test step. Formatting and the
   # benchmark-runner script do not depend on the platform (a Windows
   # checkout's CRLF line endings would fail zig fmt), so the zig job alone
@@ -126,8 +144,10 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-          - { name: engine and replication, steps: test-cwal test-replication }
-          - { name: other suites, steps: test-core test-c-api test-migration test-online-index test-change-capture test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions cli-test, tools: true }
+          - { name: engine, steps: test-cwal }
+          - { name: replication, steps: test-replication }
+          - { name: core, steps: test-core test-c-api test-migration test-online-index test-change-capture cli-test }
+          - { name: data, steps: test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions, tools: true }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -135,7 +155,8 @@ jobs:
           version: 0.17.0
       - run: zig test bench/graph_index_ddl_95.zig
         if: matrix.suite.tools
-      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all
+      # A test that hangs is named instead of the step being cancelled.
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout 10m
         timeout-minutes: 60
       - run: zig build check-storage-compat
         if: matrix.suite.tools
@@ -148,7 +169,7 @@ jobs:
       - run: zig build bench-notifications-c
         if: matrix.suite.tools
 
-  # The process-kill suites that the zig job leaves out of its test passes, on
+  # Full run only: the process-kill suites that the zig job leaves out, on
   # the same systems except Windows, where windows-cwal.yml runs them
   # (#305). Three jobs per system: the replication suite alone
   # takes about 90 minutes of a Debug step on an ARM64 runner, against a
@@ -158,33 +179,41 @@ jobs:
   zig-crash:
     name: Zig crash suites ${{ matrix.part }} (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: needs.changes.outputs.full == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 200 || 120 }}
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
+        part: ["1", "2", "3"]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    # On ARM64 the suites run through a script that saves the state of a test
+    # that stops making progress: one hung there once without a trace (#694).
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: zig build ${{ matrix.part == 1 && 'test-replication-crash-1' || matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      - run: zig build ${{ matrix.part == 1 && 'test-replication-crash-1' || matrix.part == 2 && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} -Doptimize=ReleaseSafe --summary all
-        if: github.event_name != 'pull_request'
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} -Doptimize=ReleaseSafe --summary all
+        if: needs.changes.outputs.full == 'true'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
+      - uses: actions/upload-artifact@v4
+        if: failure() && matrix.os == 'ubuntu-24.04-arm'
+        with:
+          name: hang-capture-${{ matrix.part }}
+          path: hang.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The ReleaseSafe pass of `zig build test` on Windows, in parts: with CWAL
   # it takes over an hour in one step there. Together the parts hold every
-  # suite of the test step. Ready pull requests run them too, so an optimized
-  # Windows failure shows before the merge.
+  # suite of the test step. Full run only.
   zig-windows-release:
     name: Zig Windows ReleaseSafe ${{ matrix.suite.name }}
     needs: changes
-    if: needs.changes.outputs.native == 'true' && !github.event.pull_request.draft
+    if: needs.changes.outputs.full == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
@@ -209,7 +238,8 @@ jobs:
   windows-extensions:
     name: Windows dynamic extensions
     needs: changes
-    if: needs.changes.outputs.native == 'true' && !github.event.pull_request.draft
+    # The zig-windows job runs this suite as well.
+    if: needs.changes.outputs.full == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -228,7 +258,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -239,7 +269,8 @@ jobs:
 
   sqlite-invariants:
     name: SQLite invariants (diagnostic only)
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -285,7 +316,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
+        # GCC needs about 15 minutes for this file on x86-64 and 2 on ARM64;
+        # the sanitizer job compiles it on x86-64 too.
+        os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || '["ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -318,7 +351,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
+        os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     env:
       # Every runner here builds CWAL; its tests must not skip.
       ZOVA_REQUIRE_CWAL: "1"
@@ -350,7 +383,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     env:
       # CWAL tests must not skip: every native build has CWAL.
       ZOVA_REQUIRE_CWAL: "1"
@@ -396,10 +429,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.13", "3.14"]') }}
-        # Pull requests still test the 3.13 stable-ABI floor once; on pushes
-        # this entry is already in the matrix.
+        os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        python-version: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["3.13", "3.14"]' || '["3.14"]') }}
+        # The first two tiers still test the 3.13 stable-ABI floor once; in a full
+        # run this entry is already in the matrix.
         include:
           - os: ubuntu-latest
             python-version: "3.13"
@@ -436,9 +469,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '["24"]' || '["22", "24"]') }}
-        target: ${{ fromJSON(github.event_name != 'pull_request' && '["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]' || github.event.pull_request.draft && '["linux-x86_64"]' || '["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]') }}
-        # Pull requests still test Node 22 once; on pushes this entry is
+        node-version: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["22", "24"]' || '["24"]') }}
+        target: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]' || github.event.pull_request.draft && '["linux-x86_64"]' || '["linux-x86_64", "windows-x86_64"]') }}
+        # The first two tiers still test Node 22 once; in a full run this entry is
         # already in the matrix.
         include:
           - node-version: "22"

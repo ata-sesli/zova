@@ -301,3 +301,168 @@ test "zova_notify from a query outside a transaction delivers on a default datab
         try std.testing.expectEqual(@as(?zova.Notification, null), try sub.tryReceive(std.testing.allocator));
     }
 }
+
+test "a protocol change works on a handle that has used FTS5 and R-Tree tables, and names an open statement (#719)" {
+    if (!cwal_available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |tracked| {
+        errdefer std.debug.print("#719: a tracked table {}\n", .{tracked});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var db = try Database.create(try testingDbPath(&buffer, tmp.sub_path[0..], "virtual.zova"));
+        defer db.deinit();
+        try db.exec("create virtual table found using fts5(body); create virtual table boxes using rtree(id, x0, x1); create table t(id integer primary key, v)");
+        if (tracked) try db.trackTable("t", .{ .keys = 10, .bytes = 10_000 });
+
+        const Change = enum { enable, disable, plain, cwal };
+        for ([_]Change{ .enable, .disable, .plain, .cwal }, 1..) |change, id| {
+            errdefer std.debug.print("#719: {t}\n", .{change});
+            const apply = struct {
+                fn apply(handle: *Database, which: Change) !void {
+                    switch (which) {
+                        .enable => try handle.enableReplication(.{}),
+                        .disable => try handle.disableReplication(),
+                        .plain => try handle.setCommitProtocol(.plain_wal),
+                        .cwal => try handle.setCommitProtocol(.cwal),
+                    }
+                }
+            }.apply;
+            var sql_buffer: [256]u8 = undefined;
+            try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "insert into found values ('alpha {d}'), ('beta'); insert into boxes values ({d}, 1, 2); insert into t(v) values (1); update boxes set x1 = 3; delete from found where body = 'beta'", .{ id, id }, 0));
+            {
+                // Running, on a virtual table and past its first row.
+                var running = try db.prepare("select f.rowid, (select count(*) from boxes where x0 < 5) from found f where found match 'alpha' union all select 0, 0");
+                defer running.deinit();
+                try std.testing.expectEqual(.row, try running.step());
+                // A set in CWAL holds a query's read open as a transaction.
+                const refusal: anyerror = if (change == .cwal) error.Misuse else error.ObjectTransactionActive;
+                try std.testing.expectError(refusal, apply(&db, change));
+                try std.testing.expectEqualStrings(if (change == .cwal)
+                    "zova: a statement of this handle is still open; finalize it first"
+                else
+                    "zova: this call cannot run while a query is running on this handle; reset or finish it first", zova.takeErrorDetail(refusal) orelse "");
+                try std.testing.expectEqual(@as(i64, @intCast(id)), running.columnInt64(1));
+                for (1..id + 1) |_| try std.testing.expectEqual(.row, try running.step());
+                try std.testing.expectEqual(.done, try running.step());
+            }
+            {
+                var prepared = try db.prepare("select count(*) from found where found match 'alpha'");
+                defer prepared.deinit();
+                try std.testing.expectError(error.Misuse, apply(&db, change));
+                try std.testing.expectEqualStrings("zova: a statement of this handle is still open; finalize it first", zova.takeErrorDetail(error.Misuse) orelse "");
+                try std.testing.expectEqual(.row, try prepared.step());
+                try std.testing.expectEqual(@as(i64, @intCast(id)), prepared.columnInt64(0));
+            }
+            // A refusal leaves the handle as it was.
+            try db.exec("insert into found values ('gamma'); update boxes set x1 = 4; insert into t(v) values (2)");
+            try apply(&db, change);
+            try std.testing.expectEqual(change != .plain, db.commitProtocol() == .cwal);
+            var counts = try db.prepare("select (select count(*) from found where found match 'gamma'), (select count(*) from boxes where x1 = 4), (select count(*) from t)");
+            defer counts.deinit();
+            try std.testing.expectEqual(.row, try counts.step());
+            for ([_]usize{ id, id, 2 * id }, 0..) |expected, column| try std.testing.expectEqual(@as(i64, @intCast(expected)), counts.columnInt64(@intCast(column)));
+        }
+    }
+}
+
+fn applicationId(db: *Database) !i64 {
+    var stmt = try db.prepare("pragma application_id");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+test "#713: a CWAL handle refuses to change application_id, and says why" {
+    if (!cwal_available) return error.SkipZigTest;
+    const mark = @import("database/commit_protocol.zig").application_id;
+    const reason = "application_id cannot be changed: Zova marks a CWAL database with it";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const store = try testingDbPath(&buffers[1], tmp.sub_path[0..], "vectors.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        _ = try db.splitNamedStore(.vector, "default", store);
+    }
+
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |read_only| {
+        {
+            var db = try Database.openWithOptions(path, .{ .read_only = read_only });
+            defer db.deinit();
+            if (replicated and !read_only) try db.enableReplication(.{});
+            for ([_][:0]const u8{
+                "pragma application_id = 1234",
+                "pragma main.application_id = 0",
+                "PRAGMA \"Application_ID\"(1234)",
+                "pragma vector_store.application_id = 1234",
+                // Zova's own value too: nothing needs an exception.
+                "pragma application_id = 1514362673",
+                "/* c */ ; pragma application_id = 1234",
+                "explain pragma application_id = 1234",
+            }) |sql| {
+                errdefer std.debug.print("{s}, replicated {}, read-only {}\n", .{ sql, replicated, read_only });
+                try std.testing.expectError(error.SqliteError, db.exec(sql));
+                try std.testing.expectEqualStrings(reason, db.sqlite_db.errorMessage());
+                if (std.mem.indexOfScalar(u8, sql, ';') != null) continue;
+                try std.testing.expectError(error.SqliteError, db.prepare(sql));
+                try std.testing.expectEqualStrings(reason, db.sqlite_db.errorMessage());
+            }
+            // The reason belongs to this refusal only.
+            try std.testing.expectError(error.SqliteError, db.exec("pragma journal_mode = delete"));
+            try std.testing.expectEqualStrings("not authorized", db.sqlite_db.errorMessage());
+
+            // The transaction that is open stays open.
+            try db.begin();
+            if (!read_only) try db.exec("insert into t values (1)");
+            try std.testing.expectError(error.SqliteError, db.exec("pragma application_id = 1234"));
+            try db.commit();
+
+            try std.testing.expectEqual(@as(i64, mark), try applicationId(&db));
+            var table = try db.prepare("select application_id from pragma_application_id");
+            defer table.deinit();
+            try std.testing.expect(try table.step() == .row);
+            try std.testing.expectEqual(@as(i64, mark), table.columnInt64(0));
+        }
+        var db = try Database.open(path);
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    };
+}
+
+test "#713: Zova still changes application_id itself" {
+    if (!cwal_available) return error.SkipZigTest;
+    const mark = @import("database/commit_protocol.zig").application_id;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const backup = try testingDbPath(&buffers[1], tmp.sub_path[0..], "backup.zova");
+    const compact = try testingDbPath(&buffers[2], tmp.sub_path[0..], "compact.zova");
+    const legacy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "legacy.zova");
+    const migrated = try testingDbPath(&buffers[4], tmp.sub_path[0..], "migrated.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try std.testing.expectEqual(@as(i64, mark), try applicationId(&db));
+        try db.enableReplication(.{});
+        try db.disableReplication();
+        try db.backupTo(backup, .{});
+        try db.compactTo(compact, .{});
+        try db.setCommitProtocol(.plain_wal);
+        try std.testing.expectEqual(@as(i64, 0), try applicationId(&db));
+        try db.setCommitProtocol(.cwal);
+        try std.testing.expectEqual(@as(i64, mark), try applicationId(&db));
+        try std.testing.expectError(error.SqliteError, db.exec("pragma application_id = 1234"));
+    }
+    try copyFixture("format-15.zova", legacy);
+    try zova.migrateDatabase(legacy, migrated, .{});
+    for ([_][:0]const u8{ path, backup, compact, migrated }) |file| {
+        var db = try Database.open(file);
+        defer db.deinit();
+        const expected: i64 = if (db.commitProtocol() == .cwal) mark else 0;
+        try std.testing.expectEqual(expected, try applicationId(&db));
+    }
+}

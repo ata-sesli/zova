@@ -1403,6 +1403,11 @@ pub const zova_database_has_changed_request = extern struct {
     out_changed: ?*u8,
 };
 
+pub const zova_database_in_transaction_request = extern struct {
+    db: ?*zova_database,
+    out_open: ?*u8,
+};
+
 pub const zova_database_notify_request = extern struct {
     db: ?*zova_database,
     channel: ?[*:0]const u8,

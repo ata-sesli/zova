@@ -47,4 +47,18 @@ int zova_table_key(sqlite3 *db, const char *schema, const char *table, int *colu
 ** illegal, 12 other. */
 int zova_sql_token(const char *z, int *token_class);
 
+/* TEMP writes (#654): 1 if `statement` writes TEMP, no other database, and
+** may read another one; 0 if not; -1 if SQLite prepares it again before it
+** runs: call zova_prepare_again first. */
+int zova_temp_write_reads(sqlite3_stmt *statement);
+
+/* Prepare `statement` again on the schemas as the connection has them now,
+** bindings kept. SQLITE_BUSY while it runs; else the prepare's result. */
+int zova_prepare_again(sqlite3_stmt *statement);
+
+/* Savepoints (#732): 1 if `RELEASE name` would end the transaction: that
+** savepoint is the outermost one and started it. NULL for the innermost
+** savepoint. */
+int zova_release_ends(sqlite3 *db, const char *name);
+
 #endif

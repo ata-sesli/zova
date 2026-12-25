@@ -182,6 +182,125 @@ test "SQL text ROLLBACK ends a Conflict as the API rollback does" {
     try std.testing.expectEqual(@as(i64, 2), try rows(&b));
 }
 
+test "a ROLLBACK ends a Conflict whatever stands before its first word (#656)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+
+    var a = try Database.open(paths.main);
+    defer a.deinit();
+    var b = try Database.open(paths.main);
+    defer b.deinit();
+
+    const bom = "\xef\xbb\xbf";
+    for ([_]struct { [:0]const u8, bool }{
+        .{ "rollback", true },
+        .{ bom ++ "rollback", true },
+        .{ ";rollback", true },
+        .{ bom ++ " ; -- c\n ; /* c */ Rollback Transaction;", true },
+        .{ "rollback /* to */", true },
+        .{ "rollback to s", false },
+        .{ bom ++ "rollback transaction to savepoint s", false },
+        .{ bom ++ "rollback/* c */to s", false },
+        .{ "explain rollback", false },
+        .{ bom ++ "commit", false },
+    }) |case| {
+        for ([_]bool{ false, true }) |prepared| {
+            try b.begin();
+            try std.testing.expect(try rows(&b) >= 0);
+            try a.exec("insert into t values (1)");
+            try std.testing.expectError(error.Conflict, b.exec("insert into t values (2)"));
+            const result = if (prepared) blk: {
+                var stmt = try b.sqlite_db.prepare(case[0]);
+                defer stmt.deinit();
+                break :blk if (stmt.step()) |_| {} else |err| err;
+            } else b.exec(case[0]);
+            errdefer std.debug.print("{s}\n", .{case[0]});
+            if (case[1]) {
+                try result;
+            } else {
+                try std.testing.expectError(error.Conflict, result);
+                try b.rollback();
+            }
+            _ = try rows(&b);
+        }
+    }
+}
+
+/// Everything SQLite accepts before the first word of a statement.
+const sql_starts = [_][]const u8{ "", ";", "-- c\n", "/* c */", "\xef\xbb\xbf", ";/* c */", "\xef\xbb\xbf ; -- c\n ;" };
+
+test "SQL that starts a transaction does so whatever stands before its first word (#684)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+    var a = try Database.open(paths.main);
+    defer a.deinit();
+    var b = try Database.open(paths.main);
+    defer b.deinit();
+
+    const Case = struct { words: []const u8, immediate: bool = false };
+    for (sql_starts) |start| for ([_]Case{
+        .{ .words = "begin" },
+        .{ .words = "Begin/**/deferred" },
+        .{ .words = "savepoint s" },
+        .{ .words = "begin immediate", .immediate = true },
+        .{ .words = "BEGIN/* c */EXCLUSIVE", .immediate = true },
+    }) |case| {
+        var buffer: [64]u8 = undefined;
+        const sql = try std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ start, case.words }, 0);
+        errdefer std.debug.print("\"{f}\"\n", .{std.zig.fmtString(sql)});
+        try b.exec(sql);
+        try std.testing.expectEqualStrings(if (case.immediate) "declared" else "occ", strategy(&b));
+        if (!case.immediate) {
+            _ = try rows(&b);
+            try a.exec("insert into t values (1)");
+            try std.testing.expectError(error.Conflict, b.exec("insert into t values (2)"));
+        }
+        try b.exec("rollback");
+    };
+}
+
+test "a reader's SQL transaction reads every member at the commit it started at (#683)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.create(&tmp);
+    var writer = try Database.open(paths.main);
+    defer writer.deinit();
+    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
+    defer reader.deinit();
+
+    var commits: usize = 0;
+    // `first_read`: the transaction reads main before the commit, or nothing.
+    for (sql_starts) |start| for ([_][]const u8{ "begin", "savepoint s", "begin immediate", "begin exclusive" }) |words| for ([_]bool{ true, false }) |first_read| {
+        var buffer: [64]u8 = undefined;
+        const sql = try std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ start, words }, 0);
+        errdefer std.debug.print("\"{f}\", first read {}\n", .{ std.zig.fmtString(sql), first_read });
+        const before = try rows(&writer);
+        try reader.exec(sql);
+        if (first_read) try std.testing.expectEqual(before, try rows(&reader));
+        commits += 1;
+        var id_buffer: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buffer, "read-{d}", .{commits});
+        try writer.begin();
+        try writer.exec("insert into t values (1)");
+        try writer.putVector("v", id, .{ .f32 = &.{ 1, 2 } });
+        try writer.commit();
+        try std.testing.expect(!try reader.hasVector("v", id));
+        try std.testing.expectEqual(before, try rows(&reader));
+        try std.testing.expectError(error.ReadOnly, reader.exec("insert into t values (3)"));
+        try reader.exec(if (first_read) "rollback" else if (words[0] == 's') "release s" else "commit");
+        try std.testing.expect(try reader.hasVector("v", id));
+        try std.testing.expectEqual(before + 1, try rows(&reader));
+    };
+}
+
 test "a commit whose snapshot another writer changed returns Conflict" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

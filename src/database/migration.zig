@@ -525,30 +525,18 @@ pub fn setStagedWal(staged: *sqlite.Database) Error!void {
     if (try stmt.step() != .row or !std.ascii.eqlIgnoreCase(stmt.columnText(0), "wal")) return error.Misuse;
 }
 
-/// Enable cwal-2 on a staged, verified WAL set: every member is attached
-/// under its schema name and `cwal_set.enable` writes the marker tables, the
-/// `commit_protocol` key and the application_id, truncating every WAL. Plain
-/// SQLite only: no CWAL sidecar or ownership record is created.
+/// Enable cwal-2 on a staged, verified WAL set (`cwal_set.enableStaged`).
 pub fn enableStagedCwal(staged_main_path: [:0]const u8, bindings: []const MigrateBindingPlan) Error!void {
-    if (comptime !cwal_set.available) return error.UnsupportedZovaVersion;
-    var db = try sqlite.Database.open(staged_main_path);
-    defer db.deinit();
-    var schemas: [4][:0]const u8 = undefined;
-    schemas[0] = "main";
-    for (bindings, 1..) |binding, index| {
+    var stores: [3]cwal_set.StagedStore = undefined;
+    for (bindings, stores[0..bindings.len]) |binding, *store| {
         // A migrated store is the `default` store of its role, attached
         // under the role (`cwal_set.memberSchemaName`).
-        var sql_buffer: [64]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "attach database ?1 as {s}", .{binding.role}, 0) catch return error.Misuse;
-        var attach = try db.prepare(sql);
-        defer attach.deinit();
-        try attach.bindText(1, binding.staging_path);
-        _ = try attach.step();
-        schemas[index] = inline for (.{ bound_object_store_role, bound_vector_store_role, bound_graph_store_role }) |role| {
+        const schema = inline for (.{ bound_object_store_role, bound_vector_store_role, bound_graph_store_role }) |role| {
             if (std.mem.eql(u8, binding.role, role)) break role;
         } else return error.BoundStoreInvalid;
+        store.* = .{ .path = binding.staging_path, .schema = schema };
     }
-    try cwal_set.enable(&db, schemas[0 .. bindings.len + 1]);
+    try cwal_set.enableStaged(staged_main_path, stores[0..bindings.len]);
 }
 
 const MigrateRebindTarget = enum { staging, final };
