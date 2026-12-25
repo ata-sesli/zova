@@ -61,6 +61,9 @@ fn oneMoment(form: Form, skip: usize) !bool {
     defer pair.d.deinit();
     defer pair.seen.deinit(std.testing.allocator);
     defer pair.closeHandles();
+    // The commit of `commitBetween` syncs its files, which can take longer
+    // than the handles' 100 ms; the read then has no time left to start again.
+    try pair.a.setBusyTimeout(10_000);
     try pair.a.exec("create temp table t(a, b); create temp table o(x)");
     try pair.a.exec(form.before);
     try std.testing.expectEqualStrings("3", try Pair.value(&pair.a, "select count(*) from r"));

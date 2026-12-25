@@ -596,7 +596,10 @@ destination, `<stem>.<kind>s.<name>.zova` (for example
 `app.backup.vectors.images.zova`), bound to the copied main. None of those
 files may already exist. A copy also fails, before it writes anything, when a
 deleted database left a non-empty `-wal` or `-journal` file at one of those
-names. The message names the file; Zova never deletes it.
+names. The message names the file; Zova never deletes it. A copy, and
+`convert`, fail the same way when a deleted database left prepared transactions
+there, or commits or files of its replication
+([details](docs/storage-compatibility.md#names-a-deleted-database-used)).
 
 A copy gets its name when it is complete: until then each file is called
 `<its name>.<random>.unfinished`, and the main file is renamed last. After a
@@ -800,6 +803,8 @@ zova restore app.backup.zova app.restored.zova
   mode (including migrated ones) need `compact` first. See
   [Free-page reclamation](docs/storage-compatibility.md#free-page-reclamation-format-13).
 - `restore` copies a backup into a new destination file.
+- Each of these copies is a CWAL set, like a new database. If you move a copy
+  that has store files, run `zova relocate-stores` before you open it.
 
 A set whose bound stores are all named `default` is copied into one file, which
 holds only Zova's own storage of each store. If a store file also holds a table
@@ -1207,15 +1212,36 @@ tables, rows, indexes, views and triggers an application created in a store
 file, into the salvaged store of the same kind and name; a set whose store
 files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. Key-value entries are copied one by one and counted
-(`kv_entries`), and `PRAGMA user_version` and the `AUTOINCREMENT` counters come
-along. What salvage leaves out on purpose is named under `left_out`:
-replication, change tracking, unfinished index builds, planner statistics
-(`ANALYZE`), an application's `application_id`, and an application's indexes and
-triggers on Zova's own tables. Since v1.0.0, salvage is
+copy as skipped. A listed store that is bound to another database now is not
+copied, and the report names it (`store_of_another_database`).
+
+An application's rows keep their rowids, graph nodes and edges keep their keys,
+and FTS5 and R-Tree tables are copied with their index; the internal tables of
+such a table are not counted. Key-value entries are copied one by one and
+counted (`kv_entries`), and `PRAGMA user_version`, the `AUTOINCREMENT` counters
+and main's page size come along. The report names, with the store they are in:
+
+- `lost_user_sql`: every table that lost rows, with their number, and every
+  table, index, view and trigger that could not be created. The number is
+  missing (`null` in JSON) when nothing could be counted.
+- `foreign_key_violations`: every table with rows that refer to a row that the
+  copy does not have. Those rows are kept. The number is `unknown` (`null` in
+  JSON) for a table that SQLite cannot check, because a foreign key of it names
+  columns that are not unique in the parent table.
+- `unfinished_indexes`: the name and SQL of each index whose online build had
+  not finished, to create it again.
+
+What salvage leaves out on purpose is named under `left_out`: replication,
+change tracking, unfinished index builds, planner statistics (`ANALYZE`), an
+application's `application_id`, an application's indexes and triggers on Zova's
+own tables, a store file's page size, and a text encoding other than UTF-8. As
+after `compact`, `auto_vacuum` is `incremental` in the copy. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
+
+A split, a backup, a compact and a restore keep the keys of graph nodes and
+edges too.
 
 Diagnostics also include extension health. Unknown `_zova_ext_*` storage and
 corrupt `trgm` private tables are

@@ -93,7 +93,7 @@ can read or write it:
   include every `-zwal` file, the node state file `<main>-node`, and the
   `<main>-repl/` and `<main>-prep/` directories. A copy without
   `<main>-prep/` silently loses its outstanding prepared transactions.
-  `backupTo` and `compactTo` write ordinary plain files with no history.
+  `backupTo` and `compactTo` write an ordinary CWAL set with no history.
 - A bootstrap directory (`exportBootstrap`) holds `position`, `prepared`
   (#414: the transactions prepared at its cut, also when there are none)
   and the member files; `Standby.create` refuses one without `prepared`.
@@ -109,7 +109,10 @@ can read or write it:
 Zova detects the layout once when it opens a file, from the raw header bytes.
 A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
 
-`enableReplication` runs on a CWAL writer with the set alone, in this order:
+`enableReplication` runs on a CWAL writer with the set alone. If a deleted
+database left a `-zwal` file with commits at the name of a file of the set, it
+fails with `CommitSetNeedsRepair` and changes nothing. Otherwise it goes on in
+this order:
 
 1. Remove any leftover `<main>-repl/` directory.
 2. Write the node state `<main>-node` with role `enabling` and a new history
@@ -126,7 +129,12 @@ No step writes a page of main: `commit_protocol` stays `cwal-2`. Main adopts
 the new `history_id` later, in a commit of its own that never waits; until
 then the node state accepts main's id if it is `current` or `base`.
 
-`disableReplication` writes role `disabling`, removes `<main>-repl/` (the
+A bind or a split on a replication-enabled set makes the same check for the
+store's file before it creates or writes anything.
+
+`disableReplication` first undoes a bind that died (its store is protected and
+listed only by the pending key), or fails with `Busy` and leaves replication
+on. Then it writes role `disabling`, removes `<main>-repl/` (the
 history ends there), checkpoints every member, removes the protection of each
 store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
 sync the file, rename `-zwal` to `-wal`, sync the directory), and writes
@@ -154,7 +162,9 @@ reconcile finishes it (docs/replication-format.md). An open fails with
 format 16 and needs no migration.
 
 A new native database is format 16 and a one-member `cwal-2` set, unless its
-create options ask for plain WAL; an in-memory database is plain WAL. The browser package has no CWAL: it
+create options ask for plain WAL; an in-memory database is plain WAL. A
+backup, compact copy, restored file or converted SQLite file is a `cwal-2` set
+too, whatever the protocol of its source. The browser package has no CWAL: it
 creates format-16 databases without the key and refuses formats 9 through 15
 with `MigrationRequired`.
 
@@ -581,8 +591,7 @@ every member of a native set uses WAL, under the cross-file commit protocol
 below and under plain WAL alike. Zova creates the main database and every
 store in WAL mode, a bind or split puts the store in WAL mode before it
 records the binding, and a backup or compaction leaves every member of its
-copy in WAL mode. Converting a SQLite file writes the new Zova file in WAL
-mode.
+copy in WAL mode. So does converting a SQLite file.
 
 The rollback journal is not a supported native configuration. An open
 refuses a native database or set with any member out of WAL mode, a single
@@ -1014,6 +1023,26 @@ whose stores are all named `default` is copied into one file: each store's
 object, vector and graph storage goes into the destination's main, and the copy
 has no bound stores. `restoreBackupToMemory` always copies that way.
 
+On native builds a copy is a CWAL set of its own, also when its source is a
+plain-WAL set or an in-memory database, and so is the file
+`convertSqliteToZova` writes. It takes over no commit marker, prepared
+transaction or replication history from its source. CWAL uses SQLite's
+`application_id` of the main file, so a value the application stored there is
+replaced in the copy.
+
+- **Moving a copy.** A copy without store files opens at any place. The main
+  file of a copy with store files records their full paths, so after a move
+  run `zova relocate-stores`. If the copy was never opened before the move, the
+  command warns that nothing shows the file is the newest copy of the store:
+  only closing an open set records that.
+- **Opening a copy** writes the `-cwal-*` coordination files beside it, also
+  read-only. On a read-only medium it opens without them; in a read-only
+  directory they must exist already.
+- **Where a copy may be written.** Writing a copy needs no CWAL support from
+  the file system, so on Windows a backup, compact copy or restored file can go
+  to a drive that is not NTFS, such as an exFAT USB stick. Opening it there
+  fails with `ZOVA_UNSUPPORTED_FILESYSTEM`; copied to an NTFS drive it opens.
+
 Other handles can commit while a set is copied. A copy of a CWAL set holds one
 committed state of every member. A copy of a plain-WAL set can hold main and
 each store at different commits
@@ -1073,7 +1102,48 @@ store in its report (`store_user_sql`), with rows it could not copy as
 skipped. Earlier releases' salvage dropped them. They also dropped every
 key-value entry, the payloads of graph edges, `PRAGMA user_version` and the
 `AUTOINCREMENT` counters without a word in the report; those are now copied, in
-main and in each store file.
+main and in each store file. They skipped every row of a table with a generated
+column and rows that refer to a later one, gave new rowids to tables without an
+`INTEGER PRIMARY KEY` and new keys to graph nodes and edges, and could leave an
+FTS5 table without its index.
+
+### Names a deleted database used
+
+A database that was deleted without its companion files can leave commits, or
+the state of its replication, at its name. `backupTo`, `compactTo` and
+`restoreBackup` fail with `DestinationExists` (`ZOVA_DESTINATION_EXISTS`) before
+they write anything when one of these is there:
+
+- a non-empty `-wal` or `-journal` at the name of any new file,
+- a `-zwal` with commits, the WAL of a replicating database, at the name of any
+  new file,
+- a `-prep/` directory with a prepared transaction that was neither committed
+  nor rolled back (`<id>.zprep`), at the name of the new main file,
+- a `-cwal-own` at the name of a new store file, when it names another database
+  than the copy's as the one the deleted store belonged to, or
+- a `-node` file, a `-repl/` directory or a `-standby/` directory at the name of
+  the new main file. A replicating database leaves the first two, also when it
+  was closed cleanly, and a standby leaves the third. A copy beside them would
+  not open, or not read-only.
+
+`convertSqliteToZova` writes no store file. It fails in the same way for a
+`-zwal`, a `-prep/` directory and the files of the last item. The message names
+the file or directory, and Zova never changes or deletes it. Delete it if you no
+longer need what it holds, or use another name.
+
+A `-prep/` directory that is empty or holds only finished prepares, and a
+`-zwal` file that is empty or has only its 32-byte header, are not refused. A
+`-zwal` file with commits always is, also when the deleted database file already
+held them: without that file Zova cannot tell. A `-prep/` directory that Zova
+cannot read fails with `CantOpen`.
+
+`Database.create` does not make these checks. Beside unresolved prepared
+transactions it fails with `CommitSetNeedsRepair`. Beside a `-zwal` with
+commits it succeeds, but `enableReplication` on that database fails with
+`CommitSetNeedsRepair` and changes nothing until the leftover file is moved
+away or deleted. So does a bind of a store at such a name into a
+replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no
+open accepts; it opens again once the leftover file is moved away.
 
 ## What a migration preserves
 

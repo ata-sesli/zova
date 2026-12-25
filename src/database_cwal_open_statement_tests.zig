@@ -261,7 +261,7 @@ const betweens = [_]Between{
     .{ .what = "savepoint", .got = "Busy" },
     .{ .what = "vector", .got = "Busy" },
     .{ .what = "object", .got = "Busy" },
-    .{ .what = "checkpoint", .got = "CommitSetNeedsRepair" },
+    .{ .what = "checkpoint", .got = "ObjectTransactionActive" },
     .{ .what = "bind", .got = "ObjectTransactionActive" },
     .{ .what = "unbind", .got = "ObjectTransactionActive" },
     .{ .what = "exec", .sql = "vacuum", .got = "SqliteError" },

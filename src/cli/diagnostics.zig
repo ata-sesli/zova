@@ -447,6 +447,39 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
     report.issues = try issues.toOwnedSlice(allocator);
 }
 
+/// The stores that main lists and `db`, opened for salvage, left out because
+/// another database's bind took them (#716).
+pub fn leftOutStores(db: *zova.Database) !usize {
+    var stores = try db.listStores(std.heap.c_allocator);
+    defer stores.deinit(std.heap.c_allocator);
+    var stmt = db.prepare("select count(*) from main._zova_bound_stores") catch return 0;
+    defer stmt.deinit();
+    _ = try stmt.step();
+    return @as(usize, @intCast(stmt.columnInt64(0))) - stores.items.len;
+}
+
+/// One `bound_store` issue per such store: salvage copies nothing of it.
+pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
+    if (try leftOutStores(db) == 0) return;
+    var stores = try db.listStores(allocator);
+    defer stores.deinit(allocator);
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    var stmt = try db.prepare("select slot, role, name, path from main._zova_bound_stores order by slot");
+    defer stmt.deinit();
+    rows: while (try stmt.step() == .row) {
+        for (stores.items) |store| if (store.slot == stmt.columnInt64(0)) continue :rows;
+        const detail = try std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
+        defer allocator.free(detail);
+        try addDiagnosticIssue(allocator, report, &issues, .bound_store, "store_of_another_database", detail, null, null, null, null, null);
+    }
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
 /// Salvage of a set with prepared transactions outstanding (#407): the
 /// salvage output carries none of them, and only the installation they were
 /// prepared on can resolve them.

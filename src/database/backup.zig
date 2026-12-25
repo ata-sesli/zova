@@ -50,6 +50,8 @@ pub fn copyObjectStorage(
         var hash: ObjectChunkId = undefined;
         @memcpy(hash[0..], raw_hash);
 
+        // A chunk of either profile, or of none; `getObject` below checks
+        // each object's chunks against its own profile.
         var chunk = try source_objects.getObjectChunk(std.heap.c_allocator, hash);
         chunk.deinit(std.heap.c_allocator);
 
@@ -230,6 +232,8 @@ fn copyVectorHistory(source: *sqlite.Database, source_schema: vector_impl.Storag
     }
 }
 
+/// Copy the graphs of `source` into empty storage. Every row keeps its key:
+/// applications store node and edge keys (#717).
 pub fn copyGraphStorage(
     source: *sqlite.Database,
     source_schema: graph_impl.StorageSchema,
@@ -242,51 +246,53 @@ pub fn copyGraphStorage(
     };
 
     var graphs = try prepareSchemaSql(source,
-        \\select name, created_order
+        \\select graph_key, name, created_order
         \\from {s}_zova_graphs
-        \\order by created_order, name
+        \\order by graph_key
     , .{source_schema.prefix()});
     defer graphs.deinit();
     var insert_graph = try prepareSchemaSql(
         destination,
-        "insert into {s}_zova_graphs (name, created_order) values (?, ?)",
+        "insert into {s}_zova_graphs (graph_key, name, created_order) values (?, ?, ?)",
         .{destination_schema.prefix()},
     );
     defer insert_graph.deinit();
     while ((try graphs.step()) == .row) {
-        try insert_graph.bindText(1, graphs.columnText(0));
-        try insert_graph.bindInt64(2, graphs.columnInt64(1));
+        try insert_graph.bindInt64(1, graphs.columnInt64(0));
+        try insert_graph.bindTextBorrowed(2, graphs.columnText(1));
+        try insert_graph.bindInt64(3, graphs.columnInt64(2));
         try insert_graph.expectDone();
         try insert_graph.reset();
         try insert_graph.clearBindings();
 
-        var info = try destination_graphs.graphInfo(std.heap.c_allocator, graphs.columnText(0));
-        const info_matches = std.mem.eql(u8, info.name, graphs.columnText(0));
+        var info = try destination_graphs.graphInfo(std.heap.c_allocator, graphs.columnText(1));
+        const info_matches = std.mem.eql(u8, info.name, graphs.columnText(1));
         info.deinit(std.heap.c_allocator);
         if (!info_matches) return error.GraphInvalid;
     }
 
     var nodes = try prepareSchemaSql(source,
-        \\select g.name, n.node_id, n.kind, n.target_type, n.target_namespace, n.target_ref, n.created_order
+        \\select g.name, n.node_id, n.kind, n.target_type, n.target_namespace, n.target_ref, n.created_order, n.graph_key, n.node_key
         \\from {s}_zova_graph_nodes n
         \\join {s}_zova_graphs g on g.graph_key = n.graph_key
-        \\order by g.name, n.created_order, n.node_id
+        \\order by n.node_key
     , .{ source_schema.prefix(), source_schema.prefix() });
     defer nodes.deinit();
     var insert_node = try prepareSchemaSql(destination,
         \\insert into {s}_zova_graph_nodes
-        \\  (graph_key, node_id, kind, target_type, target_namespace, target_ref, created_order)
-        \\values ((select graph_key from {s}_zova_graphs where name = ?), ?, ?, ?, ?, ?, ?)
-    , .{ destination_schema.prefix(), destination_schema.prefix() });
+        \\  (node_key, graph_key, node_id, kind, target_type, target_namespace, target_ref, created_order)
+        \\values (?, ?, ?, ?, ?, ?, ?, ?)
+    , .{destination_schema.prefix()});
     defer insert_node.deinit();
     while ((try nodes.step()) == .row) {
-        try insert_node.bindText(1, nodes.columnText(0));
-        try insert_node.bindText(2, nodes.columnText(1));
-        try insert_node.bindText(3, nodes.columnText(2));
-        try insert_node.bindText(4, nodes.columnText(3));
-        if (nodes.columnType(4) == .null) try insert_node.bindNull(5) else try insert_node.bindText(5, nodes.columnText(4));
-        if (nodes.columnType(5) == .null) try insert_node.bindNull(6) else try insert_node.bindText(6, nodes.columnText(5));
-        try insert_node.bindInt64(7, nodes.columnInt64(6));
+        try insert_node.bindInt64(1, nodes.columnInt64(8));
+        try insert_node.bindInt64(2, nodes.columnInt64(7));
+        try insert_node.bindTextBorrowed(3, nodes.columnText(1));
+        try insert_node.bindTextBorrowed(4, nodes.columnText(2));
+        try insert_node.bindTextBorrowed(5, nodes.columnText(3));
+        if (nodes.columnType(4) == .null) try insert_node.bindNull(6) else try insert_node.bindTextBorrowed(6, nodes.columnText(4));
+        if (nodes.columnType(5) == .null) try insert_node.bindNull(7) else try insert_node.bindTextBorrowed(7, nodes.columnText(5));
+        try insert_node.bindInt64(8, nodes.columnInt64(6));
         try insert_node.expectDone();
         try insert_node.reset();
         try insert_node.clearBindings();
@@ -302,47 +308,49 @@ pub fn copyGraphStorage(
         if (!node_matches) return error.GraphInvalid;
     }
 
+    // Unused ones too: their keys may not be given to another type.
+    var types = try prepareSchemaSql(source,
+        \\select edge_type_key, graph_key, name
+        \\from {s}_zova_graph_edge_types
+        \\order by edge_type_key
+    , .{source_schema.prefix()});
+    defer types.deinit();
+    var insert_type = try prepareSchemaSql(
+        destination,
+        "insert into {s}_zova_graph_edge_types (edge_type_key, graph_key, name) values (?, ?, ?)",
+        .{destination_schema.prefix()},
+    );
+    defer insert_type.deinit();
+    while ((try types.step()) == .row) {
+        try insert_type.bindInt64(1, types.columnInt64(0));
+        try insert_type.bindInt64(2, types.columnInt64(1));
+        try insert_type.bindTextBorrowed(3, types.columnText(2));
+        try insert_type.expectDone();
+        try insert_type.reset();
+        try insert_type.clearBindings();
+    }
+
     var edges = try prepareSchemaSql(source,
-        \\select g.name, from_node.node_id, et.name, to_node.node_id, e.created_order, e.payload
+        \\select g.name, from_node.node_id, et.name, to_node.node_id, e.created_order, e.payload,
+        \\  e.edge_key, e.graph_key, e.from_node_key, e.edge_type_key, e.to_node_key
         \\from {s}_zova_graph_edges e
         \\join {s}_zova_graphs g on g.graph_key = e.graph_key
         \\join {s}_zova_graph_edge_types et on et.graph_key=e.graph_key and et.edge_type_key=e.edge_type_key
         \\join {s}_zova_graph_nodes from_node on from_node.graph_key = e.graph_key and from_node.node_key = e.from_node_key
         \\join {s}_zova_graph_nodes to_node on to_node.graph_key = e.graph_key and to_node.node_key = e.to_node_key
-        \\order by g.name, e.created_order, from_node.node_id, et.name, to_node.node_id
+        \\order by e.edge_key
     , .{ source_schema.prefix(), source_schema.prefix(), source_schema.prefix(), source_schema.prefix(), source_schema.prefix() });
     defer edges.deinit();
     var insert_edge = try prepareSchemaSql(destination,
         \\insert into {s}_zova_graph_edges
-        \\  (graph_key, from_node_key, edge_type_key, to_node_key, created_order, payload)
-        \\select g.graph_key, from_node.node_key,
-        \\  (select edge_type_key from {s}_zova_graph_edge_types where graph_key=g.graph_key and name=?),
-        \\  to_node.node_key, ?, ?
-        \\from {s}_zova_graphs g
-        \\join {s}_zova_graph_nodes from_node on from_node.graph_key = g.graph_key and from_node.node_id = ?
-        \\join {s}_zova_graph_nodes to_node on to_node.graph_key = g.graph_key and to_node.node_id = ?
-        \\where g.name = ?
-    , .{ destination_schema.prefix(), destination_schema.prefix(), destination_schema.prefix(), destination_schema.prefix(), destination_schema.prefix() });
+        \\  (edge_key, graph_key, from_node_key, edge_type_key, to_node_key, created_order, payload)
+        \\values (?, ?, ?, ?, ?, ?, ?)
+    , .{destination_schema.prefix()});
     defer insert_edge.deinit();
-    var insert_type = try prepareSchemaSql(
-        destination,
-        "insert into {s}_zova_graph_edge_types(graph_key,name) values((select graph_key from {s}_zova_graphs where name=?),?) on conflict(graph_key,name) do nothing",
-        .{ destination_schema.prefix(), destination_schema.prefix() },
-    );
-    defer insert_type.deinit();
     while ((try edges.step()) == .row) {
-        try insert_type.bindText(1, edges.columnText(0));
-        try insert_type.bindText(2, edges.columnText(2));
-        try insert_type.expectDone();
-        try insert_type.reset();
-        try insert_type.clearBindings();
-
-        try insert_edge.bindText(1, edges.columnText(2));
-        try insert_edge.bindInt64(2, edges.columnInt64(4));
-        try insert_edge.bindBlobBorrowed(3, edges.columnBlob(5));
-        try insert_edge.bindText(4, edges.columnText(1));
-        try insert_edge.bindText(5, edges.columnText(3));
-        try insert_edge.bindText(6, edges.columnText(0));
+        for (1..6) |parameter| try insert_edge.bindInt64(@intCast(parameter), edges.columnInt64(@intCast(parameter + 5)));
+        try insert_edge.bindInt64(6, edges.columnInt64(4));
+        try insert_edge.bindBlobBorrowed(7, edges.columnBlob(5));
         try insert_edge.expectDone();
         try insert_edge.reset();
         try insert_edge.clearBindings();

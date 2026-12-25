@@ -11,7 +11,8 @@ feasibility B4.1-B4.3 in `notes/zova-2.0-replication-design.md`), and
 read-only views of the parsed schema for change capture (#408:
 `zova_schema_cookies`, `zova_trigger_table`, `zova_triggers_first`,
 `zova_table_key`), and what a compiled statement does with TEMP and with the
-other databases (#654: `zova_temp_write_reads`, `zova_prepare_again`). The
+other databases (#654: `zova_temp_write_reads`, `zova_prepare_again`), and
+whether a `RELEASE` ends the transaction (#732: `zova_release_ends`). The
 browser package keeps compiling stock `sqlite3.c` (decision O2).
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
@@ -68,6 +69,7 @@ authoritative after writes past the end.
 | `struct VdbeOp` fields `opcode`, `p4type`, `p1`, `p2`, `p4`; `P4_FUNCDEF`, `P4_FUNCCTX` | 17550 | TEMP writes: what the program does |
 | `struct SubProgram` fields `aOp`, `nOp`, `pNext` | 17596 | TEMP writes: the triggers' programs |
 | `struct sqlite3_context` field `pFunc`; `struct FuncDef` field `funcFlags`; `SQLITE_FUNC_BUILTIN` | 24667, 18984 | TEMP writes: functions that are not SQLite's own |
+| `struct sqlite3` fields `pSavepoint`, `isTransactionSavepoint`; `struct Savepoint` fields `zName`, `pNext` | 18678, 19206 | the open savepoints (#732, S4 item 19) |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -169,6 +171,12 @@ S1 functions.
     the connection has them, keeps its bindings and leaves it ready to run.
     `sqlite3_step` calls it when the statement has `expired` or its first
     `OP_Transaction` finds another schema.
+19. `OP_Savepoint` (100429) finds a savepoint by its name with
+    `sqlite3StrICmp`, from the innermost on. `RELEASE` ends the transaction
+    when the one it finds is the outermost (`pNext` is 0) and
+    `isTransactionSavepoint` is set. If that commit fails, other than with
+    `SQLITE_BUSY` or on a deferred constraint, SQLite has rolled back what the
+    transaction wrote, and leaves the transaction and its savepoints open.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
