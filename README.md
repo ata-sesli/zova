@@ -608,9 +608,10 @@ A copy gets its name when it is complete: until then each file is called
 crash, delete the `.unfinished` files and, if the main file is missing, the
 store files of that copy, then run the copy again. Never rename an
 `.unfinished` file yourself: it can still refer to the original's stores.
-`Database.create` and `convertSqliteToZova` also build their file under such a
-name, so after a crash the final name holds a complete database or nothing. A
-name too long for the added part is cut in the `.unfinished` name.
+`Database.create`, `convertSqliteToZova` and the functions that create a store
+file also build their file under such a name, so after a crash the final name
+holds a complete file or nothing. A name too long for the added part is cut in
+the `.unfinished` name.
 
 Synchronous object writes, deletes, chunk writes, and assembly are
 operation-atomic and join a caller-owned transaction through an internal

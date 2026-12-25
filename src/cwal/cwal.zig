@@ -1622,10 +1622,9 @@ pub const raw_file = struct {
         if (fault.powerLoss()) overlay.opCreated(modelPath(path, &buf));
     }
 
-    /// A file created outside the CWAL VFS by a plain SQLite connection
-    /// whose first rollback journal synced the file's directory before the
-    /// connection returned: a new store file (`createStore`, #302). Its
-    /// entry is as durable as SQLite's directory sync makes it.
+    /// A file created outside the CWAL VFS, whose directory was synced
+    /// before the call returned: a new store file (`createStore`, #302). Its
+    /// entry is as durable as that sync makes it.
     pub fn createdBySqlite(path: [:0]const u8) void {
         var buf: PathBuf = undefined;
         if (!fault.powerLoss()) return;
@@ -8517,12 +8516,15 @@ pub const Conn = struct {
     /// Outside any transaction: read the set's member list into `out` from a
     /// snapshot of main at a cut, and the page's members under the cut's
     /// `seq`. Read outside a cut, the list could be that of a commit whose
-    /// writer died and that is then rolled back (#644). A standby's list
-    /// comes from its apply record as well, which its resolver matches
-    /// itself.
+    /// writer died and that is then rolled back (#644), on a standby one of
+    /// the applier's (#651). A standby reader's resolver also takes the
+    /// applied envelope, which can be newer than the cut: if members changed
+    /// between the two, so did the generation, and `refreshMembers` lists
+    /// again. The applier's own list reads nothing of main's.
     pub fn listMembers(conn: *Conn, out: *Listing) Error!Members {
         const resolve = conn.resolver orelse return error.ProtocolViolation;
-        if (conn.replica or fault.mutated("list-raw")) {
+        const applier = conn.replica and conn.role == .writer;
+        if (applier or fault.mutated("list-raw") or (conn.replica and fault.mutated("standby-list-raw"))) {
             const page = conn.pageMembers();
             try conn.resolveRetried(resolve, out);
             return .{ .present = page.present, .pending = page.pending, .generation = page.generation };
@@ -10775,6 +10777,15 @@ pub const Conn = struct {
     }
 
     const HoldCheck = enum { free, held, overlap };
+
+    /// The id of a prepared transaction whose hold refuses a write of `m`
+    /// now, or null.
+    pub fn preparedHolder(conn: *Conn, m: usize) ?Xid {
+        for (conn.holdsNow()) |h| {
+            if (h.state == 2 and (h.wmask | h.rmask) & slotBit(m) != 0) return h.xid;
+        }
+        return null;
+    }
 
     fn holdOf(holds: *const [max_holds]Hold, xid: *const Xid) ?usize {
         for (holds, 0..) |h, i| {

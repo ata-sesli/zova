@@ -1045,6 +1045,13 @@ Reads of a held member see its last committed state. A membership change
 cannot remove a member a prepared transaction reads or writes, nor detach a
 store it writes (`Busy`), until the transaction is resolved.
 
+A bind that a crash interrupted is undone by the next read-write open, which
+writes main for it. While a prepared transaction holds main, the open succeeds
+and leaves the store of that bind out, so that the transaction can be resolved.
+The first open after that undoes the bind. Until then every bind, unbind and
+split fails with `Busy`, and so do an enable and a disable of replication; the
+error detail names the store and the transaction.
+
 ### Notifications and change tracking
 
 A prepared transaction delivers no process-local notifications: they are

@@ -116,3 +116,15 @@ fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     if (layout == .disabled) return;
     try requireTransitionFiles(conn, .disable);
 }
+
+fn undoBind(conn: *Conn, db: *sqlite.Database, slot: u8, path: []const u8) Error!void {
+    if (!unprotectCandidate(conn, slot, path)) return error.Busy;
+    try deletePendingKey(db);
+}
+
+fn createThing(path: [:0]const u8) Error!void {
+    try reserveDestinationZovaFile(path);
+    var raw = try sqlite.Database.open(path);
+    defer raw.deinit();
+    try initializeZovaSchema(&raw);
+}
