@@ -30,10 +30,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests from CI verify on Linux and Windows; pushes and the
-        # Release Artifacts workflow, which Publish Release checks for all
+        # Pull requests and pushes to main verify on Linux and Windows; full
+        # runs of CI and the Release Artifacts workflow, which Publish Release checks for all
         # four, verify on every platform.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON((github.event_name == 'pull_request' || github.ref == 'refs/heads/main' && github.event_name == 'push') && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       # CWAL tests must not skip: every native build has CWAL.
