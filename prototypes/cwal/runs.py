@@ -3,6 +3,7 @@ harness, keep its log and its result."""
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -78,11 +79,15 @@ class Runs:
         t = time.time()
         path = os.path.join(self.logs, log)
         with open(path, "w") as f:
+            p = subprocess.Popen([sys.executable, "-u", *args], cwd=HERE, env=dict(os.environ, **(env or {})),
+                                 stdout=f, stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
             try:
-                rc = subprocess.run([sys.executable, "-u", *args], cwd=HERE, env=dict(os.environ, **(env or {})),
-                                    stdout=f, stderr=subprocess.STDOUT, timeout=self.timeout).returncode
+                rc = p.wait(self.timeout)
             except subprocess.TimeoutExpired:
                 rc = "timeout"
+            finally:
+                if p.poll() is None:
+                    kill_tree(p)
         with open(path, errors="replace") as f:
             return rc, f.read(), round(time.time() - t)
 
@@ -130,6 +135,16 @@ class Runs:
         say(f"RUNS {self.runs}")
         say("RESULT FAIL" if self.failed else "RESULT PASS")
         sys.exit(1 if self.failed else 0)
+
+
+def kill_tree(p):
+    """Kill `p` and every process it started. On Windows a process that
+    lives on keeps its files, so the next step cannot use the directory."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
 
 
 def say(text):

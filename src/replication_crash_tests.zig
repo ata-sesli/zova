@@ -36,6 +36,7 @@ const c = @import("sqlite_c");
 const fixtures = @import("replication_standby_tests.zig");
 const export_tests = @import("replication_export_tests.zig");
 const history_fx = @import("replication_history_tests.zig");
+const plugin_fx = @import("extension_plugin_tests.zig");
 const source_fx = @import("replication_source_tests.zig");
 const retention_fx = @import("replication_retention_tests.zig");
 const prepare_source_fx = @import("replication_prepare_source_tests.zig");
@@ -78,7 +79,7 @@ pub const Outcome = cwal_child.Outcome;
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
 /// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle, plugin_write },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -177,6 +178,15 @@ pub const Job = struct {
             .prepare_cycle => try job.prepareCycle(),
             .bind_cycle => try job.bindCycle(),
             .unbind_cycle => try job.unbindCycle(),
+            // A plugin's write in a query outside a transaction (#725).
+            .plugin_write => {
+                var pairs: plugin_fx.PairPlugin = undefined;
+                try pairs.init();
+                var db = try Database.openWithOptionsAndExtensions(job.main, .{}, pairs.registry());
+                defer db.deinit();
+                try db.exec("select zova_c_test_write_pair(2)");
+                job.note('Q', 1);
+            },
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
                 for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
@@ -6037,4 +6047,81 @@ test "#601 mutation: a load that returns its last decoded state for changed byte
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "repl-state-stale-decode";
     try expectCaught("repl-state-stale-decode", state_fx.checkLoadAfterChange());
+}
+
+/// A plugin's call that writes twice, in a query outside a transaction.
+const PluginWriteScenario = struct {
+    tmp: testing.TmpDir,
+    buffers: [2][std.fs.max_path_bytes]u8 = undefined,
+    pairs: plugin_fx.PairPlugin = undefined,
+    main: [:0]const u8 = undefined,
+    progress: [:0]const u8 = undefined,
+
+    fn init(s: *PluginWriteScenario, replicated: bool) !void {
+        s.* = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer s.tmp.cleanup();
+        s.main = try testingDbPath(&s.buffers[0], s.tmp.sub_path[0..], "main.zova");
+        s.progress = try testingDbPath(&s.buffers[1], s.tmp.sub_path[0..], "progress");
+        try s.pairs.init();
+        try s.pairs.create(s.main);
+        if (replicated) {
+            var db = try Database.openWithOptionsAndExtensions(s.main, .{}, s.pairs.registry());
+            defer db.deinit();
+            try db.enableReplication(.{});
+        }
+        var db = try Database.openWithOptionsAndExtensions(s.main, .{}, s.pairs.registry());
+        defer db.deinit();
+        try db.exec("select zova_c_test_write_pair(1)");
+    }
+    fn deinit(s: *PluginWriteScenario) void {
+        s.tmp.cleanup();
+    }
+    fn job(s: *const PluginWriteScenario) Job {
+        return .{ .kind = .plugin_write, .main = s.main, .progress = s.progress };
+    }
+    /// The call's two rows are there or neither is, both once the call
+    /// returned, and the next call works. Returns whether they are.
+    fn check(s: *PluginWriteScenario, replicated: bool, complete: bool) !bool {
+        const reported = try Reported.read(s.progress);
+        var db = try Database.openWithOptionsAndExtensions(s.main, .{}, s.pairs.registry());
+        defer db.deinit();
+        const written = try queryInt(&db, "select count(*) from _zova_ext_c_test_rows where id = 2");
+        try testing.expect(written == 0 or written == 2);
+        if (complete or reported.cycle == 1) try testing.expectEqual(@as(i64, 2), written);
+        try db.exec("select zova_c_test_write_pair(3)");
+        try testing.expectEqual(4 + written, try queryInt(&db, "select zova_c_test_read(0)"));
+        try expectQuickCheck(&db);
+        if (replicated) {
+            _ = try history_fx.cut(&db);
+            try testing.expect(!(try db.replicationStatus(testing.allocator)).invalidated);
+        }
+        return written == 2;
+    }
+};
+
+test "#725 a plugin's write in a query outside a transaction, killed at every event, happens completely or not at all" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |power_loss| {
+        var stats: Stats = .{};
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            errdefer std.debug.print("#725 replicated={}, power loss={}, event {d}\n", .{ replicated, power_loss, at });
+            var s: PluginWriteScenario = undefined;
+            try s.init(replicated);
+            defer s.deinit();
+            var at_buffer: [24]u8 = undefined;
+            var seed_buffer: [24]u8 = undefined;
+            const job = s.job();
+            const outcome = runChild(&.{
+                try crashAtEnv(&at_buffer, at),
+                .{ "CWAL_POWERLOSS", if (power_loss) "1" else "" },
+                .{ "CWAL_SEED", try std.fmt.bufPrintSentinel(&seed_buffer, "{d}", .{at}, 0) },
+            }, &job);
+            if (outcome == .failed) return error.ChildFailed;
+            stats.add(outcome, @intFromBool(try s.check(replicated, outcome == .finished)), 0);
+            if (outcome == .finished) break;
+        } else return error.SweepTooLong;
+        std.debug.print("#725 replicated={}, power loss={}: {d} runs, {d} killed, {d} without the write, {d} with it\n", .{ replicated, power_loss, stats.runs, stats.killed, stats.at_start, stats.advanced });
+        try testing.expect(stats.at_start > 0 and stats.advanced > 1);
+    };
 }

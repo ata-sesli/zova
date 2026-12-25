@@ -228,7 +228,8 @@ database.
   reads fail with `ZOVA_TRACKING_INCARNATION_CHANGED`, with or without a
   cursor, until they are registered again.
 - **Backup and restore** copy the history with the database. `zova salvage`
-  copies user objects only, so a salvaged database has no tracking.
+  does not copy it, so a salvaged database has no tracking; the report names
+  `change_tracking` under `left_out`.
 - **Replication**: a standby applies the source's history with its pages.
   Every tracking call on one fails with `ZOVA_REPLICATION_STANDBY`: read the
   history on the source.
