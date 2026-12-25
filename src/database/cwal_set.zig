@@ -2867,7 +2867,10 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// An open that finds any state before step 6's end rolls it back
 /// (`ReplicationLayout.interrupted`). No prepare file has changed by then,
 /// so the holds and the prepares stay as they were.
-pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings) Error!void {
+///
+/// `left_wal` is set when step 1 refused a deleted database's WAL (#705):
+/// the enable has not begun, and the handle may go on writing.
+pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings, left_wal: *bool) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     // Writes no held member, and a write of one is still refused.
@@ -2878,7 +2881,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         .interrupted => try rollBackReplication(conn, db),
         .disabled => {},
     }
-    try refuseLeftReplicationWals(conn);
+    try refuseLeftReplicationWals(conn, left_wal);
     try checkOutstandingPrepares(conn, .enable);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
@@ -2919,11 +2922,12 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
 /// refuses that file, and so does the rollback of the enable, so an enable
 /// that got there would leave a set no open accepts. No member is
 /// protected here, so none of these WALs is the set's own. Writes nothing.
-fn refuseLeftReplicationWals(conn: *Conn) Error!void {
+fn refuseLeftReplicationWals(conn: *Conn, found: *bool) Error!void {
     for (0..cwal.max_members) |slot| {
         if (!conn.has(slot)) continue;
         const path = conn.paths[slot];
         if (!try leftReplicationWal(path)) continue;
+        found.* = true;
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s}" ++ hidden_wal_suffix ++ " holds commits of another replicating database, probably a deleted one that was at {s}; replication was not enabled and nothing was changed; move that file away, or delete it if you do not need its commits, then enable replication again", .{ path, path });
         return error.CommitSetNeedsRepair;
     }

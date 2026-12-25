@@ -370,6 +370,24 @@ test "enable beside the replication WAL of a deleted database fails and changes 
     };
 }
 
+test "an enable that fails for another reason than a left WAL still ends the handle's writes (#705)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    // Not a file of Zova's: the enable does not remove the directory.
+    try cwd.createDir(std.testing.io, paths.state_dir, .default_dir);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "{s}/unknown", .{paths.state_dir}), .data = "x" });
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try std.testing.expectError(error.CommitSetNeedsRepair, db.enableReplication(.{}));
+    try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (4)"));
+}
+
 test "a set stuck in an enable beside the WAL of a deleted database names both causes, and opens once the WAL is gone (#705)" {
     if (!cwal_set.available) return error.SkipZigTest;
     const cwd = std.Io.Dir.cwd();

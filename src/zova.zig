@@ -2053,10 +2053,11 @@ pub const Database = struct {
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
-        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
+        var left_wal = false;
+        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &left_wal) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.CommitSetNeedsRepair;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or left_wal;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
