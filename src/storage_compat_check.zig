@@ -344,6 +344,7 @@ fn elapsedMs(start: std.Io.Timestamp) f64 {
     return if (ns <= 0) 0 else @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_ms);
 }
 
+// badbox-ignore zig/allocations-inside-loop: every allocation is from the arena, which lives as long as the program
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
 
