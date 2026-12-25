@@ -5951,6 +5951,60 @@ test "cli salvage recovers trgm extension storage without leaking indexed text" 
     try std.testing.expectEqual(@as(u8, 0), deep.code);
 }
 
+test "cli salvage names the trigram documents that it leaves out (#708)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&source_buffer, tmp.sub_path[0..], "left-out-source.zova");
+    {
+        var db = try zova.Database.create(source_path);
+        defer db.deinit();
+        try db.installExtension("trgm");
+        try db.exec("select zova_trgm_create_index('docs')");
+        try db.exec("select zova_trgm_put('docs', 'doc:1', 'record', null, '1', 'attachment upload failed')");
+        try db.exec("select zova_trgm_put('docs', 'doc:2', 'record', null, '2', 'attachment upload done')");
+        try db.exec("select zova_trgm_put('docs', 'doc:3', 'record', null, '3', 'receipt')");
+    }
+    {
+        var raw = try zova.sqlite.Database.open(source_path);
+        defer raw.deinit();
+        try raw.exec("delete from _zova_ext_trgm_postings where document_id in ('doc:1', 'doc:2') and term like '%a%'");
+    }
+
+    var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", source_path });
+    defer dry_run.deinit();
+    try std.testing.expectEqual(@as(u8, 4), dry_run.code);
+    var dry_json = try parseJson(dry_run.stderr);
+    defer dry_json.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(dry_json.value.object, "recoverable", "extension_documents"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(dry_json.value.object, "skipped", "extension_documents"));
+    var dry_text = try runCli(&.{ "zova", "salvage", "--dry-run", source_path });
+    defer dry_text.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, dry_text.stderr, "\nskipped_extension_documents: 2\n") != null);
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", source_path, try testingDbPath(&buffer, tmp.sub_path[0..], "left-out-json.zova") });
+    defer salvage.deinit();
+    try std.testing.expectEqual(@as(u8, 0), salvage.code);
+    var json = try parseJson(salvage.stdout);
+    defer json.deinit();
+    const root = json.value.object;
+    try expectJsonBool(root, "destination_verified", true);
+    try expectJsonString(root, "recoverability", "partially_recoverable");
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "extension_documents"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "skipped", "extension_documents"));
+    try std.testing.expect(std.mem.indexOf(u8, salvage.stdout, "\"trgm_documents_left_out\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, salvage.stdout, "again: doc:1 (index docs) doc:2 (index docs)\"") != null);
+
+    // At most `--limit` names.
+    var text = try runCli(&.{ "zova", "salvage", "--limit", "1", source_path, try testingDbPath(&buffer, tmp.sub_path[0..], "left-out-text.zova") });
+    defer text.deinit();
+    try std.testing.expectEqual(@as(u8, 0), text.code);
+    try std.testing.expect(std.mem.indexOf(u8, text.stdout, "\ncopied_extension_documents: 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.stdout, "\nskipped_extension_documents: 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.stdout, "doc:2") == null);
+}
+
 test "cli salvage skips unavailable extension storage through inspection fallback" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

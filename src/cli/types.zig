@@ -660,6 +660,7 @@ pub const SalvageCounts = struct {
     user_rows: u64 = 0,
     extensions: u64 = 0,
     extension_private_objects: u64 = 0,
+    extension_documents: u64 = 0,
     graphs: u64 = 0,
     graph_nodes: u64 = 0,
     graph_edges: u64 = 0,

@@ -19,6 +19,7 @@ const freeStoreUserSql = @import("types.zig").freeStoreUserSql;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const buildInsertAllSql = @import("common.zig").buildInsertAllSql;
 const cli_json_version = @import("common.zig").cli_json_version;
+const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
@@ -156,7 +157,7 @@ pub fn salvageCommand(
     if (!parsed.dry_run) {
         const destination = try allocator.dupeSentinel(u8, parsed.destination_path.?, 0);
         defer allocator.free(destination);
-        var result = executeSalvage(allocator, &db, destination, plan, ctx.registry) catch |err| {
+        var result = executeSalvage(allocator, &db, destination, &plan, ctx.registry) catch |err| {
             plan.deinit(allocator);
             return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path.?, err);
         };
@@ -262,6 +263,7 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         \\recoverable_user_rows: {d}
         \\recoverable_extensions: {d}
         \\recoverable_extension_private_objects: {d}
+        \\recoverable_extension_documents: {d}
         \\recoverable_objects: {d}
         \\recoverable_chunks: {d}
         \\recoverable_loose_chunks: {d}
@@ -272,11 +274,41 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         \\skipped_user_rows: {d}
         \\skipped_extensions: {d}
         \\skipped_extension_private_objects: {d}
+        \\skipped_extension_documents: {d}
         \\skipped_objects: {d}
         \\skipped_chunks: {d}
         \\skipped_loose_chunks: {d}
         \\skipped_vector_collections: {d}
         \\skipped_vectors: {d}
+        \\
+    , .{
+        source_path,
+        if (has_issues) "needs_attention" else "ok",
+        salvageRecoverabilityText(plan.recoverability),
+        plan.recoverable.user_tables,
+        plan.recoverable.user_schema_objects,
+        plan.recoverable.user_rows,
+        plan.recoverable.extensions,
+        plan.recoverable.extension_private_objects,
+        plan.recoverable.extension_documents,
+        plan.recoverable.objects,
+        plan.recoverable.chunks,
+        plan.recoverable.loose_chunks,
+        plan.recoverable.vector_collections,
+        plan.recoverable.vectors,
+        plan.skipped.user_tables,
+        plan.skipped.user_schema_objects,
+        plan.skipped.user_rows,
+        plan.skipped.extensions,
+        plan.skipped.extension_private_objects,
+        plan.skipped.extension_documents,
+        plan.skipped.objects,
+        plan.skipped.chunks,
+        plan.skipped.loose_chunks,
+        plan.skipped.vector_collections,
+        plan.skipped.vectors,
+    });
+    try writer.print(
         \\issue_count: {d}
         \\sqlite_issues: {d}
         \\bound_store_issues: {d}
@@ -288,29 +320,6 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
         \\issues_truncated: {}
         \\
     , .{
-        source_path,
-        if (has_issues) "needs_attention" else "ok",
-        salvageRecoverabilityText(plan.recoverability),
-        plan.recoverable.user_tables,
-        plan.recoverable.user_schema_objects,
-        plan.recoverable.user_rows,
-        plan.recoverable.extensions,
-        plan.recoverable.extension_private_objects,
-        plan.recoverable.objects,
-        plan.recoverable.chunks,
-        plan.recoverable.loose_chunks,
-        plan.recoverable.vector_collections,
-        plan.recoverable.vectors,
-        plan.skipped.user_tables,
-        plan.skipped.user_schema_objects,
-        plan.skipped.user_rows,
-        plan.skipped.extensions,
-        plan.skipped.extension_private_objects,
-        plan.skipped.objects,
-        plan.skipped.chunks,
-        plan.skipped.loose_chunks,
-        plan.skipped.vector_collections,
-        plan.skipped.vectors,
         plan.report.issue_count,
         plan.report.issue_counts.sqlite,
         plan.report.issue_counts.bound_store,
@@ -401,6 +410,7 @@ fn writeSalvageExecutionText(
         \\copied_user_rows: {d}
         \\copied_extensions: {d}
         \\copied_extension_private_objects: {d}
+        \\copied_extension_documents: {d}
         \\copied_objects: {d}
         \\copied_chunks: {d}
         \\copied_loose_chunks: {d}
@@ -411,6 +421,7 @@ fn writeSalvageExecutionText(
         \\skipped_user_rows: {d}
         \\skipped_extensions: {d}
         \\skipped_extension_private_objects: {d}
+        \\skipped_extension_documents: {d}
         \\skipped_objects: {d}
         \\skipped_chunks: {d}
         \\skipped_loose_chunks: {d}
@@ -430,6 +441,7 @@ fn writeSalvageExecutionText(
         result.copied.user_rows,
         result.copied.extensions,
         result.copied.extension_private_objects,
+        result.copied.extension_documents,
         result.copied.objects,
         result.copied.chunks,
         result.copied.loose_chunks,
@@ -440,6 +452,7 @@ fn writeSalvageExecutionText(
         result.plan.skipped.user_rows,
         result.plan.skipped.extensions,
         result.plan.skipped.extension_private_objects,
+        result.plan.skipped.extension_documents,
         result.plan.skipped.objects,
         result.plan.skipped.chunks,
         result.plan.skipped.loose_chunks,
@@ -579,6 +592,7 @@ fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
         \\    "user_rows": {d},
         \\    "extensions": {d},
         \\    "extension_private_objects": {d},
+        \\    "extension_documents": {d},
         \\    "graphs": {d},
         \\    "graph_nodes": {d},
         \\    "graph_edges": {d},
@@ -594,6 +608,7 @@ fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
         counts.user_rows,
         counts.extensions,
         counts.extension_private_objects,
+        counts.extension_documents,
         counts.graphs,
         counts.graph_nodes,
         counts.graph_edges,
@@ -691,7 +706,7 @@ fn executeSalvage(
     allocator: std.mem.Allocator,
     source: *zova.Database,
     destination_path: [:0]const u8,
-    plan: SalvagePlan,
+    plan: *SalvagePlan,
     registry: zova.ExtensionRegistry,
 ) !SalvageExecutionResult {
     if (plan.report.issue_counts.sqlite != 0) return error.Corrupt;
@@ -705,7 +720,7 @@ fn executeSalvage(
     defer destination.deinit();
     if (store_files) try bindDestinationStores(allocator, source, &destination, destination_path);
 
-    var result_plan = plan;
+    var result_plan = plan.*;
     var copied = SalvageCounts{};
     const user_sql = try copyUserSql(allocator, source, &destination, "");
     copied.user_tables = user_sql.copied_tables;
@@ -746,6 +761,9 @@ fn executeSalvage(
     copied.extension_private_objects += extension_result.copied_private_objects;
     result_plan.skipped.extensions = extension_result.skipped_extensions;
     result_plan.skipped.extension_private_objects = extension_result.skipped_private_objects;
+    copied.extension_documents += extension_result.copied_documents;
+    result_plan.skipped.extension_documents = extension_result.skipped_documents;
+    result_plan.recoverable.extension_documents = copied.extension_documents;
     result_plan.recoverable.extensions = copied.extensions;
     result_plan.recoverable.extension_private_objects = copied.extension_private_objects;
     for (destination_objects) |*place| {
@@ -755,6 +773,10 @@ fn executeSalvage(
     }
 
     const destination_verified = try verifySalvageDestination(allocator, &destination);
+    if (extension_result.skipped_documents != 0) {
+        try addLeftOutDocumentsIssue(allocator, source, &destination, extension_result.skipped_documents, &plan.report);
+        result_plan.report = plan.report;
+    }
     // The plan's dry-run counts give way to what was copied; nothing fails
     // past this point, so the caller frees either the plan or the result.
     freeStoreUserSql(allocator, result_plan.store_user_sql);
@@ -835,6 +857,8 @@ fn applyExtensionSalvagePlan(
     const result = try zova.salvageInstalledExtensions(allocator, &source.sqlite_db, null, registry, .plan);
     plan.recoverable.extensions += result.copied_extensions;
     plan.recoverable.extension_private_objects += result.copied_private_objects;
+    plan.recoverable.extension_documents += result.copied_documents;
+    plan.skipped.extension_documents += result.skipped_documents;
     plan.skipped.extensions += result.skipped_extensions;
     plan.skipped.extension_private_objects += result.skipped_private_objects;
     refreshSalvageRecoverability(plan);
@@ -1372,6 +1396,7 @@ fn hasRecoverableData(counts: SalvageCounts) bool {
         counts.user_rows != 0 or
         counts.extensions != 0 or
         counts.extension_private_objects != 0 or
+        counts.extension_documents != 0 or
         counts.graphs != 0 or
         counts.graph_nodes != 0 or
         counts.graph_edges != 0 or
@@ -1402,6 +1427,7 @@ fn hasSkippedData(counts: SalvageCounts) bool {
         counts.user_rows != 0 or
         counts.extensions != 0 or
         counts.extension_private_objects != 0 or
+        counts.extension_documents != 0 or
         counts.graphs != 0 or
         counts.graph_nodes != 0 or
         counts.graph_edges != 0 or

@@ -203,15 +203,20 @@ fn salvage(context: extension_impl.SalvageContext, manifest: extension_impl.Mani
     }
 
     switch (context.mode) {
-        .plan => return .{
-            .copied_extensions = 1,
-            .copied_private_objects = private_objects,
+        .plan => {
+            const documents = try salvageDocuments(context.source, null);
+            return .{
+                .copied_extensions = 1,
+                .copied_private_objects = private_objects,
+                .copied_documents = documents.copied,
+                .skipped_documents = documents.skipped,
+            };
         },
         .copy => {
             const destination = context.destination orelse return error.ExtensionInvalid;
             try install(destination, manifest);
             try copySalvageIndexes(context.source, destination);
-            try copySalvageDocuments(context.source, destination);
+            const documents = try salvageDocuments(context.source, destination);
             try copySalvagePostings(context.source, destination);
             try refreshCopiedDocumentTermCounts(destination);
             try rebuildCopiedTerms(destination);
@@ -219,6 +224,8 @@ fn salvage(context: extension_impl.SalvageContext, manifest: extension_impl.Mani
             return .{
                 .copied_extensions = 1,
                 .copied_private_objects = private_objects,
+                .copied_documents = documents.copied,
+                .skipped_documents = documents.skipped,
                 .installed_in_destination = true,
             };
         },
@@ -276,16 +283,38 @@ fn copySalvageIndexes(source: *sqlite.Database, destination: *sqlite.Database) e
     }
 }
 
-fn copySalvageDocuments(source: *sqlite.Database, destination: *sqlite.Database) extension_impl.Error!void {
+const SalvagedDocuments = struct { copied: u64 = 0, skipped: u64 = 0 };
+
+/// Copy the valid documents of `source`, without their postings, or only
+/// count them when there is no destination.
+// badbox-ignore zig/copying-text-binds-inside-loop: salvage runs once, and each row binds its own five texts
+fn salvageDocuments(source: *sqlite.Database, destination: ?*sqlite.Database) extension_impl.Error!SalvagedDocuments {
+    // Only postings that copySalvagePostings copies count here. sum() would
+    // fail when damaged counts overflow it.
     var source_rows = try source.prepare(
-        \\select index_name, document_id, target_type, target_namespace, target_ref,
-        \\       normalized_len, text_hash, term_count, updated_at_unix
-        \\from _zova_ext_trgm_documents
-        \\order by index_name, document_id
+        \\select d.index_name, d.document_id, d.target_type, d.target_namespace, d.target_ref,
+        \\       d.normalized_len, d.text_hash, d.term_count, d.updated_at_unix,
+        \\       coalesce(p.terms, 0), coalesce(p.trigrams, 0)
+        \\from _zova_ext_trgm_documents d
+        \\left join (
+        \\  select index_name, document_id, count(*) as terms, cast(total(count) as integer) as trigrams
+        \\  from _zova_ext_trgm_postings
+        \\  where typeof(term) = 'blob' and length(term) = 3 and typeof(count) = 'integer' and count > 0
+        \\  group by index_name, document_id
+        \\) p on p.index_name = d.index_name and p.document_id = d.document_id
+        \\order by d.index_name, d.document_id
     );
     defer source_rows.deinit();
 
-    var insert = try destination.prepare(
+    var documents: SalvagedDocuments = .{};
+    if (destination == null) {
+        while (try source_rows.step() == .row) {
+            if (try isSalvageDocumentValid(source, &source_rows)) documents.copied += 1 else documents.skipped += 1;
+        }
+        return documents;
+    }
+
+    var insert = try destination.?.prepare(
         \\insert into _zova_ext_trgm_documents
         \\  (index_name, document_id, target_type, target_namespace, target_ref,
         \\   normalized_len, text_hash, term_count, updated_at_unix)
@@ -294,13 +323,13 @@ fn copySalvageDocuments(source: *sqlite.Database, destination: *sqlite.Database)
     defer insert.deinit();
 
     while (try source_rows.step() == .row) {
+        documents.skipped += 1;
+        if (!try isSalvageDocumentValid(destination.?, &source_rows)) continue;
         const index_name = source_rows.columnText(0);
         const document_id = source_rows.columnText(1);
         const target_type_text = source_rows.columnText(2);
         const target_namespace = if (source_rows.columnType(3) == .null) null else source_rows.columnText(3);
         const target_ref = if (source_rows.columnType(4) == .null) null else source_rows.columnText(4);
-        if (!try isSalvageDocumentValid(destination, index_name, document_id, target_type_text, target_namespace, target_ref, &source_rows)) continue;
-
         const normalized_len = source_rows.columnInt64(5);
         const text_hash = source_rows.columnBlob(6);
         const updated_at_unix = source_rows.columnInt64(8);
@@ -322,24 +351,23 @@ fn copySalvageDocuments(source: *sqlite.Database, destination: *sqlite.Database)
         try insert.bindBlob(7, text_hash);
         try insert.bindInt64(8, updated_at_unix);
         if (!try stepInsertOrSkip(&insert)) continue;
+        documents.skipped -= 1;
+        documents.copied += 1;
     }
+    return documents;
 }
 
-fn isSalvageDocumentValid(
-    destination: *sqlite.Database,
-    index_name: []const u8,
-    document_id: []const u8,
-    target_type_text: []const u8,
-    target_namespace: ?[]const u8,
-    target_ref: ?[]const u8,
-    row: *sqlite.Statement,
-) extension_impl.Error!bool {
+/// `db` holds the indexes and targets the document needs.
+fn isSalvageDocumentValid(db: *sqlite.Database, row: *sqlite.Statement) extension_impl.Error!bool {
+    const index_name = row.columnText(0);
     validateIndexName(index_name) catch return false;
-    validateDocumentId(document_id) catch return false;
-    if (!try salvageIndexExists(destination, index_name)) return false;
+    validateDocumentId(row.columnText(1)) catch return false;
+    if (!try salvageIndexExists(db, index_name)) return false;
 
-    const target_type = parseTargetType(target_type_text) catch return false;
-    validateTarget(destination, target_type, target_namespace, target_ref) catch |err| switch (err) {
+    const target_type = parseTargetType(row.columnText(2)) catch return false;
+    const target_namespace = if (row.columnType(3) == .null) null else row.columnText(3);
+    const target_ref = if (row.columnType(4) == .null) null else row.columnText(4);
+    validateTarget(db, target_type, target_namespace, target_ref) catch |err| switch (err) {
         error.TrgmInvalid, error.TrgmIndexNotFound, error.TrgmDocumentNotFound, error.ExtensionInvalid => return false,
         else => return salvageOperationalError(err),
     };
@@ -348,7 +376,14 @@ fn isSalvageDocumentValid(
     if (row.columnType(6) != .blob or row.columnBlob(6).len != 32) return false;
     if (row.columnType(7) != .integer or row.columnInt64(7) < 0) return false;
     if (row.columnType(8) != .integer or row.columnInt64(8) < 0) return false;
-    return true;
+    // A document that lost trigrams scores wrong in every search (#708).
+    // term_count alone cannot tell: an earlier salvage may have lowered it to
+    // the trigrams left. But extractTermCounts takes `normalized_len + 2`
+    // trigrams, repeated ones included, from every text that is not empty.
+    if (row.columnInt64(7) != row.columnInt64(9)) return false;
+    const normalized_len = row.columnInt64(5);
+    const trigrams: i64 = if (normalized_len == 0) 0 else normalized_len +| 2;
+    return row.columnInt64(10) == trigrams;
 }
 
 fn copySalvagePostings(source: *sqlite.Database, destination: *sqlite.Database) extension_impl.Error!void {
