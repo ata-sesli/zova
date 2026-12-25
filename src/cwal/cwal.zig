@@ -4307,6 +4307,9 @@ pub const Conn = struct {
     /// (`setInnerAuthorizer`).
     inner_authorizer: ?Authorizer = null,
     inner_context: ?*anyopaque = null,
+    /// Why `authorize` refused the last statement, if it says more than
+    /// SQLite's "not authorized" (`takeDeniedReason`).
+    denied_reason: ?[:0]const u8 = null,
     /// The statement whose autocommit read transaction this handle started
     /// (database/cwal_set.zig), ended when that statement finishes.
     statement_read: ?*anyopaque = null,
@@ -4558,12 +4561,19 @@ pub const Conn = struct {
     /// Statements the application may not run on a CWAL handle: writes to
     /// the marker tables, dropping or altering them or putting triggers on
     /// them, pragmas that would take a member out of the protocol (journal
-    /// mode, locking mode, sync level, writable schema), and ATTACH or
-    /// DETACH, which would change the set this handle commits. What these
-    /// checks allow, the inner authorizer then decides.
+    /// mode, locking mode, sync level, writable schema, and the application
+    /// id, which marks main as a CWAL file, #713), and ATTACH or DETACH,
+    /// which would change the set this handle commits. What these checks
+    /// allow, the inner authorizer then decides.
     fn authorize(arg: ?*anyopaque, action: c_int, a1: [*c]const u8, a2: [*c]const u8, db_name: [*c]const u8, trigger: [*c]const u8) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         if (conn.internal) return c.SQLITE_OK;
+        conn.denied_reason = null;
+        if (action == c.SQLITE_PRAGMA and a2 != null and isName(a1, "application_id") and !fault.mutated("no-authorizer")) {
+            conn.log("authorizer denied a change of application_id", .{});
+            conn.denied_reason = "application_id cannot be changed: Zova marks a CWAL database with it";
+            return c.SQLITE_DENY;
+        }
         const deny = !fault.mutated("no-authorizer") and switch (action) {
             c.SQLITE_INSERT, c.SQLITE_UPDATE, c.SQLITE_DELETE, c.SQLITE_DROP_TABLE, c.SQLITE_DROP_TEMP_TABLE => isMarker(a1),
             c.SQLITE_ALTER_TABLE, c.SQLITE_CREATE_TRIGGER, c.SQLITE_CREATE_TEMP_TRIGGER => isMarker(a2),
@@ -4581,6 +4591,12 @@ pub const Conn = struct {
         }
         const inner = conn.inner_authorizer orelse return c.SQLITE_OK;
         return inner(conn.inner_context, action, a1, a2, db_name, trigger);
+    }
+
+    /// The reason for the last refusal, once: the caller reports it.
+    pub fn takeDeniedReason(conn: *Conn) ?[:0]const u8 {
+        defer conn.denied_reason = null;
+        return conn.denied_reason;
     }
 
     /// Set (or, with null, clear) the authorizer consulted after CWAL's own

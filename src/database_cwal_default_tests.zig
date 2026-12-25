@@ -301,3 +301,105 @@ test "zova_notify from a query outside a transaction delivers on a default datab
         try std.testing.expectEqual(@as(?zova.Notification, null), try sub.tryReceive(std.testing.allocator));
     }
 }
+
+fn applicationId(db: *Database) !i64 {
+    var stmt = try db.prepare("pragma application_id");
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+test "#713: a CWAL handle refuses to change application_id, and says why" {
+    if (!cwal_available) return error.SkipZigTest;
+    const mark = @import("database/commit_protocol.zig").application_id;
+    const reason = "application_id cannot be changed: Zova marks a CWAL database with it";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const store = try testingDbPath(&buffers[1], tmp.sub_path[0..], "vectors.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        _ = try db.splitNamedStore(.vector, "default", store);
+    }
+
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |read_only| {
+        {
+            var db = try Database.openWithOptions(path, .{ .read_only = read_only });
+            defer db.deinit();
+            if (replicated and !read_only) try db.enableReplication(.{});
+            for ([_][:0]const u8{
+                "pragma application_id = 1234",
+                "pragma main.application_id = 0",
+                "PRAGMA \"Application_ID\"(1234)",
+                "pragma vector_store.application_id = 1234",
+                // Zova's own value too: nothing needs an exception.
+                "pragma application_id = 1514362673",
+                "/* c */ ; pragma application_id = 1234",
+                "explain pragma application_id = 1234",
+            }) |sql| {
+                errdefer std.debug.print("{s}, replicated {}, read-only {}\n", .{ sql, replicated, read_only });
+                try std.testing.expectError(error.SqliteError, db.exec(sql));
+                try std.testing.expectEqualStrings(reason, db.sqlite_db.errorMessage());
+                if (std.mem.indexOfScalar(u8, sql, ';') != null) continue;
+                try std.testing.expectError(error.SqliteError, db.prepare(sql));
+                try std.testing.expectEqualStrings(reason, db.sqlite_db.errorMessage());
+            }
+            // The reason belongs to this refusal only.
+            try std.testing.expectError(error.SqliteError, db.exec("pragma journal_mode = delete"));
+            try std.testing.expectEqualStrings("not authorized", db.sqlite_db.errorMessage());
+
+            // The transaction that is open stays open.
+            try db.begin();
+            if (!read_only) try db.exec("insert into t values (1)");
+            try std.testing.expectError(error.SqliteError, db.exec("pragma application_id = 1234"));
+            try db.commit();
+
+            try std.testing.expectEqual(@as(i64, mark), try applicationId(&db));
+            var table = try db.prepare("select application_id from pragma_application_id");
+            defer table.deinit();
+            try std.testing.expect(try table.step() == .row);
+            try std.testing.expectEqual(@as(i64, mark), table.columnInt64(0));
+        }
+        var db = try Database.open(path);
+        defer db.deinit();
+        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    };
+}
+
+test "#713: Zova still changes application_id itself" {
+    if (!cwal_available) return error.SkipZigTest;
+    const mark = @import("database/commit_protocol.zig").application_id;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const backup = try testingDbPath(&buffers[1], tmp.sub_path[0..], "backup.zova");
+    const compact = try testingDbPath(&buffers[2], tmp.sub_path[0..], "compact.zova");
+    const legacy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "legacy.zova");
+    const migrated = try testingDbPath(&buffers[4], tmp.sub_path[0..], "migrated.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try std.testing.expectEqual(@as(i64, mark), try applicationId(&db));
+        try db.enableReplication(.{});
+        try db.disableReplication();
+        try db.backupTo(backup, .{});
+        try db.compactTo(compact, .{});
+        try db.setCommitProtocol(.plain_wal);
+        try std.testing.expectEqual(@as(i64, 0), try applicationId(&db));
+        try db.setCommitProtocol(.cwal);
+        try std.testing.expectEqual(@as(i64, mark), try applicationId(&db));
+        try std.testing.expectError(error.SqliteError, db.exec("pragma application_id = 1234"));
+    }
+    try copyFixture("format-15.zova", legacy);
+    try zova.migrateDatabase(legacy, migrated, .{});
+    for ([_][:0]const u8{ path, backup, compact, migrated }) |file| {
+        var db = try Database.open(file);
+        defer db.deinit();
+        const expected: i64 = if (db.commitProtocol() == .cwal) mark else 0;
+        try std.testing.expectEqual(expected, try applicationId(&db));
+    }
+}

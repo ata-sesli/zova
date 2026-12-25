@@ -858,6 +858,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
         .end_commit = endCommit,
         .commit_refused = commitRefused,
         .footprint_violation = footprintViolation,
+        .denied_reason = deniedReason,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
@@ -1759,6 +1760,10 @@ fn recoverStatement(context: *anyopaque) bool {
 fn footprintViolation(context: *anyopaque, buffer: []u8) ?[]const u8 {
     const refused = connFrom(context).takeFootprintRefusal() orelse return null;
     return std.fmt.bufPrint(buffer, "member \"{s}\" (slot {d}) is outside the footprint this transaction declared", .{ refused.schema, refused.slot }) catch buffer;
+}
+
+fn deniedReason(context: *anyopaque) ?[:0]const u8 {
+    return connFrom(context).takeDeniedReason();
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {
@@ -2739,7 +2744,13 @@ pub fn disable(conn: *Conn, db: *sqlite.Database) Error!void {
     for (schemas) |schema| try checkpointTruncate(db, schema);
     try stopAfter(db, .disable_checkpoints);
 
-    if (try commit_protocol.sqliteFlagSet(db)) try db.exec("pragma main.application_id = 0");
+    if (try commit_protocol.sqliteFlagSet(db)) {
+        // `authorize` refuses this to every other statement (#713).
+        const was_internal = conn.internal;
+        conn.internal = true;
+        defer conn.internal = was_internal;
+        try db.exec("pragma main.application_id = 0");
+    }
     try stopAfter(db, .disable_flag_commit);
     try checkpointTruncate(db, "main");
     try stopAfter(db, .disable_flag_checkpoint);
