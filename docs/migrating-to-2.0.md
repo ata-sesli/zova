@@ -14,7 +14,7 @@ the new features.
    now ends in `/v2`.
 2. Migrate every database with `zova migrate`. 2.0 does not open 1.x files, and
    1.x does not open 2.0 files.
-3. Remove journal-mode calls.
+3. Remove journal-mode and commit-protocol calls.
 4. Handle the new `Conflict` error around transactions that write, or use
    immediate transactions.
 5. Finish or reset a query before you call a Zova write on the same handle.
@@ -131,18 +131,22 @@ handle commits in between and an ordinary transaction does not meet a `Conflict`
 - **JavaScript.** The browser package has neither CWAL nor bound stores; its
   databases keep their own journal mode.
 
-## Plain WAL
+## Databases without CWAL
 
-A database can still be created or migrated with the locking of 1.x's WAL mode,
-for example with `zova migrate --plain-wal`. This option will be removed before
-2.0.0 ([#687](https://github.com/ata-sesli/zova/issues/687)), so do not build on
-it.
+Every native database on files uses CWAL; there is no option to create one without
+it. 2.0.0-alpha.1 had such an option ("plain WAL"), and its backups and compact
+copies, like the files that the browser package exports, do not use CWAL either.
+Opening one of these files fails with `ZOVA_MIGRATION_REQUIRED` and changes no file.
+`zova migrate` copies it to a new CWAL database, as it does a 1.x one, and `zova
+restore` does the same for a backup. See
+[Databases without CWAL](storage-compatibility.md#databases-without-cwal).
 
 ## Removed and renamed symbols
 
 There are no deprecated aliases: code that uses a removed symbol no longer
-compiles or links. All of these belong to the journal-mode API. Every file of a
-native 2.0 database uses WAL mode, and there is nothing to choose.
+compiles or links. All of these belong to the journal-mode and commit-protocol APIs.
+Every native 2.0 database on files uses WAL mode and CWAL, and there is nothing to
+choose.
 
 ### Zig (`zova` package)
 
@@ -151,11 +155,12 @@ native 2.0 database uses WAL mode, and there is nothing to choose.
 | `JournalMode` (`delete`, `truncate`, `persist`, `memory`, `wal`, `off`) | none |
 | `JournalModeMember` | none |
 | `JournalModeReport` (with `members()` and `uniform()`) | none |
-| `Database.setJournalMode` | `Database.setCommitProtocol(.cwal)` switches every member to WAL |
-| `Database.journalModes` | `Database.commitProtocol` |
+| `Database.setJournalMode`, `Database.journalModes` | none |
 | `CreateOptions.journal_mode` | none |
 | `CheckpointedMember.journal_mode` | none |
-| `Database.CommitProtocol.none` | `Database.CommitProtocol.plain_wal` |
+| `Database.CommitProtocol`, `Database.setCommitProtocol`, `Database.commitProtocol` | none |
+| `probeCommitProtocol` | `classifyCommitProtocol`, which also names 1.x databases |
+| `Database.openForObjectStoreManagement`, `openForObjectStoreManagementWithExtensions` | `Database.open`; `Database.relocateStores` when a store file was moved |
 
 ### C ABI (`include/zova.h`)
 
@@ -165,14 +170,11 @@ native 2.0 database uses WAL mode, and there is nothing to choose.
 | `ZOVA_JOURNAL_MAX_MEMBERS` | `ZOVA_CHECKPOINT_MAX_MEMBERS`, now 31 |
 | `zova_journal_mode_member` | none |
 | `zova_journal_mode_report` | none |
-| `zova_database_set_journal_mode_request`, `zova_database_set_journal_mode` | `zova_database_set_commit_protocol` with `ZOVA_COMMIT_PROTOCOL_CWAL` |
-| `zova_database_journal_modes_request`, `zova_database_journal_modes` | `zova_database_commit_protocol(zova_database *db, zova_commit_protocol *out)` |
+| `zova_database_set_journal_mode_request`, `zova_database_set_journal_mode` | none |
+| `zova_database_journal_modes_request`, `zova_database_journal_modes` | none |
 | `zova_checkpointed_member.journal_mode` | none; see `include/zova.h` for the 2.0 struct |
-| `ZOVA_COMMIT_PROTOCOL_NONE = 0` | `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = 2` |
-
-`ZOVA_COMMIT_PROTOCOL_CWAL` stays 1. `zova_database_set_commit_protocol` now
-returns `ZOVA_MISUSE` for 0 and every other undefined value (1.x returned
-`ZOVA_INVALID_ARGUMENT` for undefined values and accepted 0 as NONE).
+| `zova_commit_protocol` and `ZOVA_COMMIT_PROTOCOL_NONE`, `_CWAL` | none |
+| `zova_database_set_commit_protocol_request`, `zova_database_set_commit_protocol` | none |
 
 ### Rust (`zova`, `zova-sys`)
 
@@ -180,11 +182,9 @@ returns `ZOVA_MISUSE` for 0 and every other undefined value (1.x returned
 | --- | --- |
 | `zova::JournalMode` | none |
 | `zova::JournalModeMember` | none |
-| `Database::set_journal_mode`, `SharedDatabase::set_journal_mode` | `set_commit_protocol(CommitProtocol::Cwal)` |
-| `Database::journal_modes`, `SharedDatabase::journal_modes` | `commit_protocol() -> Result<CommitProtocol>` |
+| `set_journal_mode` and `journal_modes` of `Database` and `SharedDatabase` | none |
 | `CheckpointedMember::journal_mode` | none |
-| `CommitProtocol::None` (and its `Default` impl) | `CommitProtocol::PlainWal`; `CommitProtocol` has no default |
-| `CommitProtocol::name()` returning `"none"` | returns `"plain_wal"` |
+| `CommitProtocol`, and `set_commit_protocol` of `Database` and `SharedDatabase` | none |
 | `zova_sys`: every C symbol in the C ABI table above | as above |
 
 ### Python (`zova`)
@@ -192,10 +192,9 @@ returns `ZOVA_MISUSE` for 0 and every other undefined value (1.x returned
 | Removed or changed | Replacement |
 | --- | --- |
 | `zova.JournalModeMember` | none |
-| `Database.set_journal_mode` | `Database.set_commit_protocol("cwal")` |
-| `Database.journal_modes` | `Database.commit_protocol` property (`"cwal"` or `"plain_wal"`) |
+| `Database.set_journal_mode`, `Database.journal_modes` | none |
 | `CheckpointedMember.journal_mode` | none |
-| `set_commit_protocol("none")` | `set_commit_protocol("plain_wal")`; `"none"` raises `ValueError` |
+| `Database.set_commit_protocol` | none |
 
 ### Go (`zova`)
 
@@ -203,20 +202,18 @@ returns `ZOVA_MISUSE` for 0 and every other undefined value (1.x returned
 | --- | --- |
 | `JournalMode` and `JournalModeDelete`, `JournalModeTruncate`, `JournalModePersist`, `JournalModeMemory`, `JournalModeWAL`, `JournalModeOff` | none |
 | `JournalModeMember` | none |
-| `(*DB).SetJournalMode` | `(*DB).SetCommitProtocol(CommitProtocolCWAL)` |
-| `(*DB).JournalModes` | `(*DB).CommitProtocol() (CommitProtocol, error)` |
+| `(*DB).SetJournalMode`, `(*DB).JournalModes` | none |
 | `CheckpointedMember.JournalMode` | none |
-| `CommitProtocolNone` | `CommitProtocolPlainWAL`; the zero value of `CommitProtocol` is no longer a protocol |
+| `CommitProtocol`, `CommitProtocolNone`, `CommitProtocolCWAL`, `(*DB).SetCommitProtocol` | none |
 
 ### JavaScript and TypeScript (`zova-js`)
 
 | Removed or changed | Replacement |
 | --- | --- |
 | `JournalModeName`, `JournalModeMember` types | none |
-| `Database.setJournalMode`, `AsyncDatabase.setJournalMode` | `setCommitProtocol("cwal")` |
-| `Database.journalModes`, `AsyncDatabase.journalModes` | `commitProtocol()` (`"cwal"` or `"plain_wal"`), on both classes |
+| `setJournalMode` and `journalModes` of `Database` and `AsyncDatabase` | none |
 | `CheckpointedMember.journalMode` | none |
-| `CommitProtocolName` value `"none"` | `"plain_wal"` |
+| `CommitProtocolName`, and `setCommitProtocol` of `Database` and `AsyncDatabase` | none |
 
 ### CLI (`zova info`, `zova stats`, `zova doctor`)
 
@@ -225,5 +222,4 @@ returns `ZOVA_MISUSE` for 0 and every other undefined value (1.x returned
 | text `journal_modes: main=... ...` and `journal_modes_uniform: ...` (info, doctor) | info: `commit_protocol: cwal` or `commit_protocol: plain_wal` |
 | JSON `"journal_modes": {"uniform": ..., "members": [...]}` (info, doctor) | info: `"commit_protocol": "cwal"` or `"plain_wal"` |
 | text `journal_bytes` and JSON `files.journal_bytes` (info, stats) | none; `wal_bytes` stays |
-
-The `wal_bound_set` warning key stays.
+| `wal_bound_set` warning (text and JSON, doctor) | none; `commit_protocol: plain_wal` in `zova info` marks a file that must be migrated |

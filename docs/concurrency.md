@@ -287,13 +287,8 @@ whole set; see
 `zova info`, `zova format`, `zova doctor` and `zova salvage` still read the
 original.
 
-**What it costs.** Measured on 2026-12-25 on Linux (Intel i7-6700HQ, real
-fsync) before the option was removed, medians of single-file commits were the
-same as without the protocol: 4.80 ms and 4.90 ms on btrfs for a small commit,
-9.36 ms and 9.83 ms for a batch of 1,000 writes, 17.8 µs and 19.9 µs on tmpfs.
-The first open of a database is slower: about 8 to 9 ms against 3 to 5 ms on
-btrfs, mostly one sync of a coordination file. Beside another open handle it
-took 3.7 to 6.0 ms against 2.3 to 3.8 ms.
+Commits cost the same as without the protocol, and opening a database costs more; see
+[What CWAL costs](#what-cwal-costs).
 
 - **Opening** needs no option: open detects a CWAL set. A handle opened
   with busy timeout 0 waits up to 10 seconds for a lock.
@@ -599,21 +594,21 @@ handle; trying again does not help until that query is finished or closed.
 
 #### What CWAL costs
 
-Measured for the 2.0 pre-releases on one Linux computer (btrfs on an SSD) against
-the same database in plain WAL mode, which works like 1.x's WAL mode. Take them
-as proportions, not as promises:
+Measured in December 2026 on one Linux computer (btrfs on an SSD), against the same
+database without the protocol. The pre-releases still had that option; it worked
+like 1.x's WAL mode. Take the numbers as proportions, not as promises:
 
-| | CWAL | Plain WAL |
+| | CWAL | Without CWAL |
 | --- | --- | --- |
 | Small commit, one file | 4.8 ms | 4.9 ms |
 | Commit of 1,000 writes, one file | 9.4 ms | 9.8 ms |
 | Open, one file, no other handle open | 8 to 9 ms | about 3 to 5 ms |
-| Open after a crash, one file | about twice plain WAL | |
+| Open after a crash, one file | about twice as long | |
 | Open after a crash, 30 stores | 224 ms | 48 ms |
 
-- **Commits.** Each file that a transaction writes is synced to disk once, under
-  both protocols. A write to a bound store syncs that store only; plain WAL also
-  syncs the main file.
+- **Commits.** Each file that a transaction writes is synced to disk once, with and
+  without the protocol. A write to a bound store syncs that store only; without
+  the protocol it also synced the main file.
 - **Opening** syncs a small shared file once when no other handle has the database
   open. Keep a handle open, or use a pool, instead of opening the database for
   each operation.
