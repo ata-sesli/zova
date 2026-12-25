@@ -144,6 +144,16 @@ pub const Pair = struct {
             try h.putVector("v", "k", .{ .f32 = &.{ 1, 1 } });
         } else if (is(what, "has")) {
             return if (try h.hasVector("v", "a")) "yes" else "no";
+        } else if (is(what, "kv")) {
+            try h.kvPut("ns", "k", "v");
+        } else if (is(what, "keys")) {
+            try h.kvPutMany("ns", &.{ .{ .key = "k", .value = "v" }, .{ .key = "l", .value = "w" } });
+        } else if (is(what, "delete")) {
+            try h.deleteObject(@splat(7));
+        } else if (is(what, "trgm")) {
+            try h.installExtension("trgm");
+        } else if (is(what, "stuck")) {
+            return if (h.sqlite_db.conflicted()) "yes" else "no";
         } else if (is(what, "object")) {
             _ = try h.putObject("some bytes");
         } else if (is(what, "checkpoint")) {

@@ -2239,8 +2239,7 @@ fn rejectActiveTransaction(db: *sqlite.Database, allow_active_transactions: bool
 /// member only (#313, database/footprint.zig).
 fn beginObjectMutation(db: *sqlite.Database, schema: StorageSchema) Error!ObjectMutationScope {
     if (hasActiveTransaction(db)) {
-        try db.savepoint(object_mutation_savepoint);
-        return .savepoint;
+        return .{ .savepoint = try db.startSavepoint(object_mutation_savepoint) };
     }
 
     try db.beginDeclared(.member(schema.slot));
@@ -2259,10 +2258,7 @@ fn finishObjectMutation(db: *sqlite.Database, scope: ObjectMutationScope) Error!
 fn rollbackObjectMutation(db: *sqlite.Database, scope: ObjectMutationScope) void {
     switch (scope) {
         .transaction => db.rollback() catch {},
-        .savepoint => {
-            db.rollbackToSavepoint(object_mutation_savepoint) catch {};
-            db.releaseSavepoint(object_mutation_savepoint) catch {};
-        },
+        .savepoint => |started| db.undoSavepoint(object_mutation_savepoint, started),
     }
 }
 

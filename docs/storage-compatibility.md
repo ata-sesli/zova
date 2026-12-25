@@ -659,7 +659,10 @@ after opening, because a just-committed value can still be only in the WAL.
 Builds without CWAL (the browser package, and every 1.x package) have no CWAL
 open path, so open, logical inspection and migration refuse a file with the CWAL
 `application_id` with `UnsupportedZovaVersion` (`ZOVA_UNSUPPORTED_ZOVA_VERSION`,
-`32`), and the refused connection does not checkpoint. Native builds
+`32`), and the refused connection does not checkpoint. The browser package's
+`importPersistent` is the one exception: it accepts a finished CWAL copy in a
+single file, and removes the `application_id`, the `commit_protocol` key and
+the marker tables from its own copy before it opens it. Native builds
 open such a set through the protocol. Releases that predate format 15 classify a CWAL set as
 `unsupported_future` and refuse it as well.
 
@@ -1137,9 +1140,11 @@ A `-prep/` directory that is empty or holds only finished prepares, and a
 held them: without that file Zova cannot tell. A `-prep/` directory that Zova
 cannot read fails with `CantOpen`.
 
-`Database.create` does not make these checks. Beside unresolved prepared
-transactions it fails with `CommitSetNeedsRepair`. Beside a `-zwal` with
-commits it succeeds, but `enableReplication` on that database fails with
+`Database.create` fails with `DestinationExists`, too, but only beside what
+would stop the new database from opening: unresolved prepared transactions, a
+`-standby/` directory, or a `-repl/` directory without its `-node` file. It
+leaves no file then. (2.0.0-alpha.1 failed with other errors and left the new
+file behind.) Beside a `-zwal` with commits it succeeds, but `enableReplication` on that database fails with
 `CommitSetNeedsRepair` and changes nothing until the leftover file is moved
 away or deleted. So does a bind of a store at such a name into a
 replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no

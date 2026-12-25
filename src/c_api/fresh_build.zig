@@ -244,6 +244,7 @@ fn freshBuildRestoreCache(build: *FreshBuildHandle) void {
     build.previous_cache_size = null;
 }
 
+// badbox-ignore zig/own-savepoint-start-unseen: this savepoint is only opened inside the caller's transaction
 pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     const out = req.out_build orelse return .INVALID_ARGUMENT;

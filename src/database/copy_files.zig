@@ -1,5 +1,6 @@
-//! The files of a copy (`Database.backupTo`, `Database.compactTo`): main,
-//! and one file per bound store when the copy keeps its stores in files.
+//! The files of a copy (`Database.backupTo`, `Database.compactTo`), a new
+//! database (`Database.create`) or a converted one: main, and one file per
+//! bound store when a copy keeps its stores in files.
 //! Each is written as `<final name>.<random hex>.unfinished` and gets its
 //! final name once the whole copy is complete, so a file at a final name is
 //! never part of a stopped copy (#675). Zova opens no main file of the
@@ -32,23 +33,22 @@ pub const File = struct {
     /// Where the file is until `CopyFiles.publish` renames it.
     unfinished: [:0]u8,
     published: bool = false,
+    use: Use,
     /// Which store this is, unset for main. The name is part of `final`.
     kind: bound_stores.StoreKind = undefined,
     name: []const u8 = "",
 
     /// Fails with `DestinationExists` when a file has the final name, or a
-    /// deleted database left its WAL, journal or commits there
-    /// (`refuseLeftCommits`). Writes nothing.
-    /// Takes `final`, also when it fails. `main` as `refuseLeftCommits` has it.
-    fn init(final: [:0]u8, main: ?[]const u8) Error!File {
+    /// deleted database left something there that `use` refuses. Writes
+    /// nothing. Takes `final`, also when it fails.
+    fn init(final: [:0]u8, use: Use) Error!File {
         errdefer allocator.free(final);
         try paths.ensureDestinationZovaPathAvailable(final);
-        if (paths.wasm_opfs) return .{ .final = final, .unfinished = allocator.dupeSentinel(u8, final, 0) catch return error.OutOfMemory };
-        try refuseLeftWal(final);
-        try refuseLeftCommits(final, main);
+        if (paths.wasm_opfs) return .{ .final = final, .unfinished = allocator.dupeSentinel(u8, final, 0) catch return error.OutOfMemory, .use = use };
+        try refuseLeft(final, use);
         var random: [8]u8 = undefined;
         sqlite.c.sqlite3_randomness(random.len, &random);
-        return .{ .final = final, .unfinished = std.fmt.allocPrintSentinel(allocator, "{s}.{x}" ++ paths.unfinished_suffix, .{ final, &random }, 0) catch return error.OutOfMemory };
+        return .{ .final = final, .unfinished = std.fmt.allocPrintSentinel(allocator, "{s}.{x}" ++ paths.unfinished_suffix, .{ unfinishedStem(final), &random }, 0) catch return error.OutOfMemory, .use = use };
     }
 
     fn create(self: *const File) Error!void {
@@ -60,20 +60,21 @@ pub const File = struct {
     /// Create a second file for the same final name, to write another
     /// version of this one into.
     pub fn sibling(self: *const File) Error!File {
-        var file: File = try .init(allocator.dupeSentinel(u8, self.final, 0) catch return error.OutOfMemory, null);
+        var file: File = try .init(allocator.dupeSentinel(u8, self.final, 0) catch return error.OutOfMemory, self.use);
         errdefer file.deinit();
         try file.create();
         return file;
     }
 
-    fn publish(self: *File, main: ?[]const u8) Error!void {
+    fn publish(self: *File) Error!void {
         if (!paths.wasm_opfs) {
             // Every connection to the file is closed, so its WAL is empty or
             // gone. A WAL with pages would stay behind under the old name.
             if (!publication.removeSidecars(self.unfinished, true)) return error.CantOpen;
-            try refuseLeftWal(self.final);
-            try refuseLeftCommits(self.final, main);
-            try renameNew(self.unfinished, self.final);
+            try refuseLeft(self.final, self.use);
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const left = self.use.deletesLeftWal() and try leftWal(self.final, &buffer) != null;
+            try if (left) replaceLeftWal(self.unfinished, self.final) else renameNew(self.unfinished, self.final);
         }
         self.published = true;
     }
@@ -100,8 +101,8 @@ pub const CopyFiles = struct {
     complete: bool = false,
 
     /// Check the name of a copy at `path`. `create` makes the files.
-    pub fn init(path: [:0]const u8) Error!CopyFiles {
-        return .{ .main = try .init(allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory, null) };
+    pub fn init(path: [:0]const u8, use: Use) Error!CopyFiles {
+        return .{ .main = try .init(allocator.dupeSentinel(u8, path, 0) catch return error.OutOfMemory, use) };
     }
 
     /// Delete every file of a copy that did not complete.
@@ -143,7 +144,7 @@ pub const CopyFiles = struct {
     pub fn addStore(self: *CopyFiles, kind: bound_stores.StoreKind, name: []const u8) Error!void {
         const stem = self.main.final[0 .. self.main.final.len - ".zova".len];
         const store = &self.stores[self.count];
-        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory, self.main.final);
+        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory, .{ .copied_store = self.main.final });
         store.kind = kind;
         store.name = store.final[store.final.len - ".zova".len - name.len ..][0..name.len];
         self.count += 1;
@@ -188,32 +189,91 @@ pub const CopyFiles = struct {
     /// the files already renamed.
     pub fn publish(self: *CopyFiles) Error!void {
         for (self.stores[0..self.count]) |*store| {
-            try store.publish(self.main.final);
+            try store.publish();
             cwal_set.hit("copy-store-renamed");
         }
         // The stores' names are on disk before main's is.
         if (self.count != 0) syncDirectoryOf(self.main.final);
-        try self.main.publish(null);
+        try self.main.publish();
         self.complete = true;
         syncDirectoryOf(self.main.final);
         cwal_set.hit("copy-main-renamed");
     }
 };
 
+/// What a file is for, which decides what a deleted database may have left
+/// at its final name. `create` and `convert` delete a WAL or journal, as
+/// SQLite does with one beside an empty database file.
+pub const Use = union(enum) {
+    copy,
+    /// The final name of the copy's main.
+    copied_store: []const u8,
+    convert,
+    create,
+
+    fn deletesLeftWal(self: Use) bool {
+        return self == .convert or self == .create;
+    }
+};
+
+/// Fails with `DestinationExists` when a deleted database left something at
+/// `final` that `use` does not go beside.
+fn refuseLeft(final: []const u8, use: Use) Error!void {
+    if (!use.deletesLeftWal()) try refuseLeftWal(final);
+    try refuseLeftCommits(final, use);
+}
+
+/// `final`, cut so that the unfinished name and its WAL's fit where the
+/// final name does.
+fn unfinishedStem(final: []const u8) []const u8 {
+    const added = ".0123456789abcdef".len + paths.unfinished_suffix.len + "-journal".len;
+    const windows = builtin.os.tag == .windows;
+    const start = final.len - std.fs.path.basename(final).len;
+    // A name can have 255 bytes; on Windows a whole path 259 characters.
+    const longest = if (windows) 259 -| added else start + 255 - added;
+    if (final.len <= longest) return final;
+    var end = @max(longest, start);
+    // Not inside a character.
+    while (end > start and final[end] & 0xc0 == 0x80) end -= 1;
+    return final[0..end];
+}
+
+/// Give `from` the name `to`, where a deleted database left a WAL or
+/// journal. Taking the name first keeps another program from creating a
+/// database there whose WAL this would delete. A crash can leave the empty
+/// file.
+fn replaceLeftWal(from: [:0]const u8, to: [:0]const u8) Error!void {
+    try paths.reserveDestinationZovaFile(to);
+    errdefer paths.deleteDestinationFile(to);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
+        const path = std.fmt.bufPrint(&buffer, "{s}{s}", .{ to, suffix }) catch return error.CantOpen;
+        std.Io.Dir.cwd().deleteFile(io(), path) catch |err| if (err != error.FileNotFound) return error.CantOpen;
+    }
+    const cwd = std.Io.Dir.cwd();
+    cwd.rename(from, cwd, to, io()) catch return error.CantOpen;
+}
+
 /// SQLite would replay the WAL or journal of a deleted database into a copy
 /// that takes its name.
 fn refuseLeftWal(final: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try leftWal(final, &buffer) orelse return;
+    filesystem.setDetail(error.DestinationExists, "{s} holds pages of a database that was at {s}; delete it, or copy to another name", .{ path, final });
+    return error.DestinationExists;
+}
+
+/// The WAL or journal with pages at `final`, or null.
+fn leftWal(final: []const u8, buffer: []u8) Error!?[]const u8 {
     for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
-        const path = std.fmt.bufPrint(&buffer, "{s}{s}", .{ final, suffix }) catch return error.CantOpen;
+        const path = std.fmt.bufPrint(buffer, "{s}{s}", .{ final, suffix }) catch return error.CantOpen;
         const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return error.CantOpen,
         };
-        if (stat.size == 0) continue;
-        filesystem.setDetail(error.DestinationExists, "{s} holds pages of a database that was at {s}; delete it, or copy to another name", .{ path, final });
-        return error.DestinationExists;
+        if (stat.size != 0) return path;
     }
+    return null;
 }
 
 /// Fails with `DestinationExists` when a deleted database left prepared
@@ -224,14 +284,17 @@ fn refuseLeftWal(final: []const u8) Error!void {
 /// (#705). A directory without a live prepare, or a WAL without a frame,
 /// does not count. Writes nothing.
 ///
-/// `main` is the copy's main when `final` is a store of it, null for main
-/// itself. A store fails as well beside a `-cwal-own` that names another
+/// `create` is refused only where the new database would not open (#740): it
+/// goes beside a replication WAL, and beside a `-node`, which its first open
+/// renews, also with the `-repl` of the same database.
+///
+/// A copied store fails as well beside a `-cwal-own` that names another
 /// database: its new marker would look like one that this database's bind
 /// put back (`Conn.markerReset`), and no open accepts the copy. The record of
 /// a set that had the copy's own names stays, and so does any beside main.
-pub fn refuseLeftCommits(final: []const u8, main: ?[]const u8) Error!void {
+fn refuseLeftCommits(final: []const u8, use: Use) Error!void {
     if (comptime !cwal_set.available) return;
-    const prepared = if (main != null) 0 else cwal_set.leftPrepares(final) catch |err| {
+    const prepared = if (use == .copied_store) 0 else cwal_set.leftPrepares(final) catch |err| {
         filesystem.setDetail(err, "{s}-prep cannot be read, so Zova cannot tell whether it holds prepared transactions; delete it, or use another name", .{final});
         return err;
     };
@@ -239,11 +302,14 @@ pub fn refuseLeftCommits(final: []const u8, main: ?[]const u8) Error!void {
         filesystem.setDetail(error.DestinationExists, "{s}-prep holds {d} prepared transaction(s) of a database that was at {s}; delete it, or use another name", .{ final, prepared, final });
         return error.DestinationExists;
     }
-    if (try cwal_set.leftReplicationWal(final)) {
+    if (use != .create and try cwal_set.leftReplicationWal(final)) {
         filesystem.setDetail(error.DestinationExists, "{s}" ++ cwal_set.hidden_wal_suffix ++ " holds commits of a replicating database that was at {s}; delete it, or use another name", .{ final, final });
         return error.DestinationExists;
     }
-    const own_main = main orelse return refuseLeftReplication(final);
+    const own_main = switch (use) {
+        .copied_store => |main| main,
+        else => return refuseLeftReplication(final, use == .create),
+    };
     var buffer: [cwal_set.owner_record_len]u8 = undefined;
     const owner = (try cwal_set.leftOwner(final, own_main, &buffer)) orelse return;
     filesystem.setDetail(error.DestinationExists, "{s}-cwal-own says that a store at {s} belonged to {s}; delete it, or use another name", .{ final, final, owner });
@@ -251,11 +317,13 @@ pub fn refuseLeftCommits(final: []const u8, main: ?[]const u8) Error!void {
 }
 
 /// The part of `refuseLeftCommits` for the state of a replicating database or
-/// a standby. The message names everything there is.
-fn refuseLeftReplication(final: []const u8) Error!void {
+/// a standby (`create`: only the part that stops one). The message names
+/// everything there is.
+fn refuseLeftReplication(final: []const u8, create: bool) Error!void {
     var names: [3 * std.Io.Dir.max_path_bytes]u8 = undefined;
     var len: usize = 0;
-    for ([_][]const u8{ sidecar.dir_suffix, repl_state.dir_suffix, node_state.suffix }) |suffix| {
+    var found: [3]bool = @splat(false);
+    for ([_][]const u8{ sidecar.dir_suffix, repl_state.dir_suffix, node_state.suffix }, &found) |suffix, *there| {
         const start = if (len == 0) 0 else len + 2;
         if (len != 0) names[len..][0..2].* = ", ".*;
         const path = std.fmt.bufPrint(names[start..], "{s}{s}", .{ final, suffix }) catch return error.CantOpen;
@@ -264,8 +332,10 @@ fn refuseLeftReplication(final: []const u8) Error!void {
             else => return error.CantOpen,
         };
         len = start + path.len;
+        there.* = true;
     }
-    if (len == 0) return;
+    const standby, _, const node = found;
+    if (len == 0 or create and node and !standby) return;
     filesystem.setDetail(error.DestinationExists, "{s} left by a replicating database or standby that was at {s}; delete what it left, or use another name", .{ names[0..len], final });
     return error.DestinationExists;
 }

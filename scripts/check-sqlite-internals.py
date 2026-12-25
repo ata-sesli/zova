@@ -104,6 +104,8 @@ ITEMS = [
     # Savepoints (#732): whether a RELEASE ends the transaction.
     ("struct", "Savepoint", "S2: zName, pNext"),
     ("opcode", "OP_Savepoint", "S4.19"),
+    # Commit markers (#659): the change counts.
+    ("function", "sqlite3VdbeSetChanges", "S4.20"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),
