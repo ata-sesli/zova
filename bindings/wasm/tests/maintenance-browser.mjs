@@ -34,6 +34,13 @@ export async function testMaintenance(context, base) {
       await fill(db);
       const full = (await db.export()).length;
       await db.exec("DELETE FROM t WHERE id > 100");
+      // Beside a write that still runs it is refused, and the write is kept (#772).
+      const running = await db.prepare("INSERT INTO t VALUES (2001, NULL), (2002, NULL) RETURNING id");
+      await running.step();
+      out.besideWrite = { status: await h.status(db.reclaimSpace()), steps: [await running.step(), await running.step()] };
+      await running.finalize();
+      out.besideWrite.rows = Number((await db.query("SELECT count(*) FROM t WHERE id > 2000")).rows[0][0]);
+      await db.exec("DELETE FROM t WHERE id > 2000");
       const reclaimed = await db.reclaimSpace();
       const after = (await db.export()).length;
       out.reclaim = { full, after, reclaimed };
@@ -87,6 +94,7 @@ export async function testMaintenance(context, base) {
     });
     const { reclaim, events } = result;
     assert(reclaim.reclaimed[0].member === "main" && reclaim.reclaimed[0].autoVacuum === "incremental" && reclaim.reclaimed[0].pagesReleased > 0, `reclaim result ${JSON.stringify(reclaim.reclaimed)}`);
+    assert(JSON.stringify(result.besideWrite) === JSON.stringify({ status: "ZOVA_BUSY", steps: ["row", "done"], rows: 2 }), `reclaim beside a running write: ${JSON.stringify(result.besideWrite)}`);
     assert(reclaim.after < reclaim.full / 2, `reclaim did not shrink the stored file: ${reclaim.full} -> ${reclaim.after}`);
     for (const kind of ["backup", "compact"]) {
       assert(result[kind].same && result[kind].summary && result[kind].integrity === "ok", `${kind} copy differs from its source`);

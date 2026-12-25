@@ -193,6 +193,9 @@ The errors are `error.Busy` and `error.Conflict` in Zig, `ZOVA_BUSY` (10) and
   there, such as an `insert` whose `returning` rows are not all read. Waiting
   does not help: read the rows or reset the statement, then copy again. See
   [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
+  A reclaim of free space, every change-tracking call but a consumer's expiry,
+  and an online index build return `Busy` there too, in an in-memory database
+  as well, and change nothing.
 
 What each of the errors of the commit protocol means:
 

@@ -2700,7 +2700,9 @@ pub const Database = struct {
             footprint.read |= member.read;
             footprint.write |= member.write;
         }
-        try self.sqlite_db.beginDeclared(footprint);
+        // Without a commit protocol a session still starts beside a running
+        // write, and the two are saved together.
+        if (self.sqlite_db.coordinator() == null) try self.sqlite_db.beginImmediate() else try self.sqlite_db.beginDeclared(footprint);
         self.preparable = false;
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -3487,11 +3489,13 @@ pub const Database = struct {
     /// `pages_released = 0`, and `compactTo` is the way to convert them. In WAL
     /// mode the file shrinks at the next checkpoint. Fails with
     /// `error.ObjectTransactionActive` inside a caller transaction, because the
-    /// call owns its step boundaries.
-    // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
+    /// call owns its step boundaries, and with `error.Busy` while a write on
+    /// this handle still runs outside one.
+    // badbox-ignore zig/autocommit-is-not-idle: `refuseRunningWrite` refuses a write that is still running
     pub fn reclaimSpace(self: *Database, options: ReclaimOptions) Error!ReclaimResult {
         if (options.step_pages == 0) return error.InvalidArgument;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
+        try self.refuseRunningWrite();
         try self.refreshStores();
 
         const reclaim = @import("database/reclaim.zig");
@@ -4296,14 +4300,12 @@ pub const Database = struct {
         if (inCallerTransaction(&self.sqlite_db)) return transactionActive(&self.sqlite_db);
     }
 
-    /// Refuse a copy while a write outside a transaction still runs on this
-    /// handle. SQLite reports autocommit meanwhile, so the transaction the
-    /// copy begins would take the write in, and its end undo it (#662).
+    /// Refuse a call that begins a transaction while a write outside one
+    /// still runs on this handle: SQLite reports autocommit meanwhile, but
+    /// the call's transaction would take the write in (`writeRunning`).
     fn refuseRunningWrite(self: *Database) Error!void {
         if (inCallerTransaction(&self.sqlite_db)) return;
-        if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) != sqlite.c.SQLITE_TXN_WRITE) return;
-        filesystem.setDetail(error.Busy, "a write is still running on this handle; read all its rows, or reset it, then copy", .{});
-        return error.Busy;
+        if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) == sqlite.c.SQLITE_TXN_WRITE) return filesystem.writeRunning();
     }
 
     /// Refuse a copy inside a transaction that wrote a file of the set.
@@ -6852,6 +6854,7 @@ comptime {
         _ = @import("database_footprint_tests.zig");
         _ = @import("database_cwal_strategy_tests.zig");
         _ = @import("database_nested_begin_tests.zig");
+        _ = @import("database_call_beside_write_tests.zig");
         _ = @import("database_filesystem_tests.zig");
         _ = @import("database_windows_tests.zig");
         _ = @import("database_journal_mode_tests.zig");
