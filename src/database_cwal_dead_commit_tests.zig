@@ -1281,6 +1281,41 @@ test "#653: a PRAGMA that fails, is busy or has no row leaves nothing open" {
     }
 }
 
+/// Interrupts the handle in `context` as its next `commit` starts.
+fn interruptCommit(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, sql: ?*anyopaque) callconv(.c) c_int {
+    const text: [*:0]const u8 = @ptrCast(sql.?);
+    if (std.mem.eql(u8, std.mem.span(text), "commit")) sqlite.c.sqlite3_interrupt(@ptrCast(@alignCast(context.?)));
+    return 0;
+}
+
+test "#653: an interrupt at a PRAGMA's first row leaves nothing open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |read_only| {
+        var pair: Pair = undefined;
+        try pair.init(.{ .busy_timeout_ms = 0, .read_only = read_only });
+        defer pair.deinit();
+        const h = &pair.h;
+        // The PRAGMA ends by a reset, or by the step that the interrupt stops.
+        for ([_]bool{ false, true }) |steps| for ([_][:0]const u8{ "pragma main.user_version", "pragma main.table_list" }) |sql| {
+            var stmt = try h.sqlite_db.prepare(sql);
+            defer stmt.deinit();
+            _ = sqlite.c.sqlite3_trace_v2(h.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT, interruptCommit, h.sqlite_db.handle);
+            const first = stmt.step();
+            _ = sqlite.c.sqlite3_trace_v2(h.sqlite_db.handle, 0, null, null);
+            try std.testing.expectEqual(sqlite.Step.row, try first);
+            if (steps) try std.testing.expectError(error.Interrupt, stmt.step()) else try stmt.reset();
+            try expectNothingOpen(h);
+            try h.exec("begin; commit");
+            // The interrupt is over, too.
+            try std.testing.expect(try stmt.step() == .row);
+            try stmt.reset();
+            try expectNothingOpen(h);
+        };
+        if (!read_only) try h.putVector("v", "own", vector);
+        try expectIntact(h);
+    }
+}
+
 test "#653: a PRAGMA that sets a value is a write as before" {
     if (!cwal_set.available) return error.SkipZigTest;
     var pair: Pair = undefined;
