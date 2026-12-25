@@ -57,8 +57,7 @@ pub fn probeDatabaseFormat(path: [:0]const u8) Error!DatabaseFormatInfo {
     if (!isZovaPath(path)) return error.NotZovaPath;
     try ensurePathExists(path);
 
-    // A file of a replication-enabled set reads through the CWAL VFS (#359).
-    var raw = cwal_set.openReadOnly(path) catch |err| switch (err) {
+    var raw = openForReading(path) catch |err| switch (err) {
         error.SqliteError => return error.NotZovaDatabase,
         else => return err,
     };
@@ -651,8 +650,7 @@ pub const SourceLocks = struct {
         if (sqlite.c.sqlite3_db_readonly(db.handle, "main") == 1 and try wal_mode.isWal(&db, "main")) return refuseReadOnly(path);
         // With no commit in the WAL, closing changes nothing in the file and
         // removes the `-wal` and `-shm` that reading the source made.
-        const wal = sqlite.c.sqlite3_filename_wal(sqlite.c.sqlite3_db_filename(db.handle, "main"));
-        if (try isEmptyOrMissing(std.mem.span(wal))) try setCheckpointOnClose(&db, true);
+        if (try hasEmptyWal(&db)) try setCheckpointOnClose(&db, true);
         self.held[self.count] = db;
         self.count += 1;
     }
@@ -683,9 +681,29 @@ fn refuseReadOnly(path: []const u8) Error {
     return error.ReadOnly;
 }
 
+/// Whether the `-wal` of an open database is missing or empty.
+fn hasEmptyWal(db: *sqlite.Database) Error!bool {
+    return isEmptyOrMissing(std.mem.span(sqlite.c.sqlite3_filename_wal(sqlite.c.sqlite3_db_filename(db.handle, "main"))));
+}
+
+/// Open a source read-only; a file of a replication-enabled set reads through
+/// the CWAL VFS (#359). SQLite gives the `-shm` that it leaves beside a WAL
+/// file the permissions of that file. Beside a read-only one it would refuse
+/// every write after the user has made the file writable, as `ReadOnly` asks
+/// for. So such a file is read without one, unless it has a WAL to read (#770).
+fn openForReading(path: [:0]const u8) Error!sqlite.Database {
+    var db = try cwal_set.openReadOnly(path);
+    if (comptime !cwal_set.available) return db;
+    errdefer db.deinit();
+    if (!isReadOnlyWal(path) or !try hasEmptyWal(&db)) return db;
+    const immutable = try cwal_set.openImmutable(path);
+    db.deinit();
+    return immutable;
+}
+
 pub fn openMigrationSource(path: [:0]const u8, access: SourceAccess) Error!sqlite.Database {
     return switch (access) {
-        .read_only => cwal_set.openReadOnly(path),
+        .read_only => openForReading(path),
         .immutable => if (comptime cwal_set.available) cwal_set.openImmutable(path) else error.UnsupportedZovaVersion,
     };
 }

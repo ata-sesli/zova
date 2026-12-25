@@ -666,6 +666,10 @@ test "migrate of a 1.x set in WAL mode refuses a file that is read-only (#770)" 
         var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
         defer plan.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(?zova.Error, error.ReadOnly), plan.failure);
+        _ = try zova.probeDatabaseFormat(set.main);
+        // None of these left a `-shm` that is read-only, too.
+        try setReadOnly(file, false);
+        try zova.migrateDatabase(set.main, set.destination, .{});
     }
 }
 

@@ -865,9 +865,7 @@ pub fn migrateDatabaseInternal(
 
     // Fast classification before touching destinations so unsupported sources
     // are rejected without creating anything.
-    // A read-only file in WAL mode is refused whatever its format: read it
-    // without the `-wal` and `-shm` that an ordinary connection leaves there.
-    const early = try classifyMigrationSource(source_path, if (access == .read_only and migration_impl.isReadOnlyWal(source_path)) .immutable else access);
+    const early = try classifyMigrationSource(source_path, access);
     if (early.compatibility == .current and access == .read_only and migration_impl.convertsToCwal(options.commit_protocol)) {
         return migrateWithoutCwal(source_path, destination_path, options, registry);
     }

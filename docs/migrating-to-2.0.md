@@ -33,7 +33,9 @@ zova migrate app.zova app-2.zova
 1. **Close every program that uses the database.** Do not write to it until the
    migration has finished. Do not move or rename its files: the main file stores
    the paths of its bound stores, and a store that is not found fails with
-   `ZOVA_BOUND_STORE_NOT_FOUND`.
+   `ZOVA_BOUND_STORE_NOT_FOUND`. If the database is in WAL mode, you need write
+   permission for its files, because the migration locks them; otherwise it
+   fails with `ZOVA_READ_ONLY`.
 2. **Look at the dry run.** It lists the files that will be written, the space
    they need, and extensions whose code you must pass with `--extension`.
 3. **Migrate.** Bound stores are copied too, each to a new file beside the
