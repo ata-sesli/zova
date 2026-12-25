@@ -627,6 +627,12 @@ pub const SourceLocks = struct {
         // The source keeps its bytes: closing copies no WAL into it.
         _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         errdefer db.deinit();
+        // SQLite opens a file that this process cannot write for reading, and
+        // BEGIN IMMEDIATE then takes no lock and reports nothing.
+        if (sqlite.c.sqlite3_db_readonly(db.handle, "main") == 1) {
+            @import("filesystem.zig").setDetail(error.ReadOnly, "{s} is not writable, so a migration cannot keep other programs from writing to the set while it copies", .{path});
+            return error.ReadOnly;
+        }
         try db.beginImmediate();
         self.held[self.count] = db;
         self.count += 1;
@@ -1052,7 +1058,10 @@ fn planWithoutCwal(
     const missing = for (rows.items) |row| {
         if (!pathExists(row.path)) break true;
     } else false;
-    if (if (missing) error.BoundStoreNotFound else check_source(source_path, registry)) |_| {} else |err| {
+    const writable = for (rows.items) |row| {
+        if (!filesystem.isWritable(row.path)) break false;
+    } else filesystem.isWritable(source_path);
+    if (if (missing) error.BoundStoreNotFound else if (!writable) error.ReadOnly else check_source(source_path, registry)) |_| {} else |err| {
         if (err == error.OutOfMemory) return err;
         preflight = .failed;
         if (failure == null) failure = err;

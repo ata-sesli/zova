@@ -353,7 +353,8 @@ database file exported by the browser package.
   with every table that was in the store file.
 - Migration takes SQLite's write lock on main and every store while it copies.
   A write that runs elsewhere gives `Busy`. The source must be writable, and
-  its files keep their bytes.
+  its files keep their bytes. A file of it that this process cannot write gives
+  `ReadOnly`, since its lock cannot be taken.
 - A set whose switch to CWAL committed but was interrupted right after gives
   `CommitSetNeedsRepair`: open it once for writing, which finishes the switch.
 - There is no recovery directory. A migration that is interrupted leaves files

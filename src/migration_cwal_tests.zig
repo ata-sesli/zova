@@ -474,6 +474,34 @@ test "migrate of a format-16 set waits for no writer and creates no missing stor
     try std.testing.expect(!exists(set.destination));
 }
 
+test "migrate of a format-16 set refuses a file whose write lock it cannot take (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Permissions are no barrier to root.
+    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+    const setReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // SQLite gives the `-shm` it makes beside a read-only file the same
+    // permissions, so each case has a set of its own.
+    inline for (0..1 + named_source.stores.len) |index| {
+        var set = try setUpPlain(&tmp, std.fmt.comptimePrint("read-only-{d}", .{index}), named_source, false);
+        defer set.deinit();
+        const file = set.files.items[index];
+        errdefer std.debug.print("read-only: {s}\n", .{file});
+        try setReadOnly(file, true);
+        defer setReadOnly(file, false) catch {};
+        // SQLite opens the file for reading, and BEGIN IMMEDIATE then takes
+        // no lock and reports nothing: another process could go on writing.
+        try std.testing.expectError(error.ReadOnly, zova.migrateDatabase(set.main, set.destination, .{}));
+        const detail = zova.takeErrorDetail(error.ReadOnly) orelse return error.NoDetail;
+        try std.testing.expect(std.mem.indexOf(u8, detail, std.fs.path.basename(file)) != null);
+        var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
+        defer plan.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?zova.Error, error.ReadOnly), plan.failure);
+        try std.testing.expect(!exists(set.destination));
+    }
+}
+
 test "migrate of a format-16 set never replaces a file at a store's new name (#687)" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
