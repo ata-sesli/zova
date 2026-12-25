@@ -639,8 +639,10 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// The destination gets its name once it is complete, as `backupTo` describes.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
-/// database left a `-prep` directory with an unresolved prepared transaction
-/// or a `-zwal` with commits at `dest_path`, as `Database.backupTo` does.
+/// database left a `-prep` directory with an unresolved prepared transaction,
+/// a `-zwal` with commits, or the `-node`, `-repl` or `-standby` of a
+/// replicating database or standby at `dest_path`, as `Database.backupTo`
+/// does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
     var files: CopyFiles = try .init(dest_path, .convert);
     defer files.deinit();
@@ -1263,6 +1265,11 @@ pub const Database = struct {
     /// database instead of a file-backed one. No database, WAL, or journal
     /// file is created, and the database is reclaimed when its lifetime ends.
     /// Prefer the idiomatic `createMemory` family for that mode.
+    ///
+    /// Fails with `DestinationExists`, and leaves no file, when a deleted
+    /// database left something at `path` beside which the new one would not
+    /// open: a `-prep` directory with an unresolved prepared transaction, a
+    /// `-standby`, or a `-repl` without its `-node`. The message names it.
     pub fn createWithOptionsAndExtensions(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
         try registry.validate();
         try validateCreateOptions(options);
@@ -1937,6 +1944,7 @@ pub const Database = struct {
     /// (#292, #293), and the switch leaves it there.
     /// Settings of the old handle other than object compression are not
     /// kept (notes/cwal-integration-260.md §7).
+    // badbox-ignore zig/autocommit-is-not-idle, zig/stale-store-list: `releaseStatements` refuses a write that is still running; a change needs the only handle on the set, so no other one can have changed its stores
     pub fn setCommitProtocol(self: *Database, protocol: CommitProtocol) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (protocol == self.commitProtocol()) return;
@@ -1948,16 +1956,8 @@ pub const Database = struct {
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
-        self.kv_statements.deinit();
-        self.kv_statements = .{};
-        self.idle_statements.deinit();
-        self.idle_statements = .{};
-        cwal_set.releaseStatements(&self.sqlite_db);
-        // The tracker's cached statements go with it; the reopened handle
-        // attaches its own.
-        self.detachTracker();
         errdefer self.attachTracker();
-        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) return error.Misuse;
+        try self.releaseStatements();
         const main_path = sqlite.c.sqlite3_db_filename(self.sqlite_db.handle, "main") orelse return error.Misuse;
         const path = try std.heap.c_allocator.dupeSentinel(u8, std.mem.span(main_path), 0);
         defer std.heap.c_allocator.free(path);
@@ -2578,6 +2578,7 @@ pub const Database = struct {
         return online_index.describeAll(allocator, &self.sqlite_db) catch |err| index_build_api.mapError(err);
     }
 
+    // badbox-ignore zig/autocommit-is-not-idle: `releaseStatements` refuses a write that is still running
     fn beginReplicationTransition(self: *Database) Error!Reopen {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const reopen = self.reopen orelse return error.Misuse;
@@ -2587,17 +2588,34 @@ pub const Database = struct {
             return error.Misuse;
         }
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
+        errdefer self.attachTracker();
+        try self.releaseStatements();
+        return reopen;
+    }
+
+    /// Finalize every statement that Zova and SQLite keep on this handle,
+    /// before it is closed and opened again: the caches, the tracker's (the
+    /// reopened handle attaches its own) and those of FTS5 and R-Tree tables.
+    /// `Misuse` if one is left, which is the caller's.
+    fn releaseStatements(self: *Database) Error!void {
         self.kv_statements.deinit();
         self.kv_statements = .{};
         self.idle_statements.deinit();
         self.idle_statements = .{};
         cwal_set.releaseStatements(&self.sqlite_db);
         self.detachTracker();
-        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) != null) {
-            self.attachTracker();
-            return error.Misuse;
+        if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) == null) return;
+        // A used virtual table keeps its statements prepared until it is
+        // disconnected, and SQLite does that when it forgets the schema
+        // (#719). Not beside a running statement, which is the caller's.
+        if (!hasBusyStatement(&self.sqlite_db)) {
+            if (self.cwal_conn) |conn| {
+                conn.dropSchemas() catch |err| return cwal_set.mapError(err);
+            } else try self.sqlite_db.exec("pragma writable_schema = reset");
+            if (sqlite.c.sqlite3_next_stmt(self.sqlite_db.handle, null) == null) return;
         }
-        return reopen;
+        filesystem.setDetail(error.Misuse, "a statement of this handle is still open; finalize it first", .{});
+        return error.Misuse;
     }
 
     fn mainPathAlloc(self: *Database) Error![:0]u8 {
@@ -3005,7 +3023,11 @@ pub const Database = struct {
         try self.sqlite_db.rollbackToSavepoint(name);
     }
 
-    /// Release a named SQLite savepoint.
+    /// Release a named SQLite savepoint. Releasing the one that started the
+    /// transaction commits it. When that commit is refused, either what it
+    /// wrote is still there and the release can be tried again, or it is
+    /// gone: then `commit` and `releaseSavepoint` fail until `rollback`, or
+    /// `rollbackToSavepoint` of that same savepoint.
     pub fn releaseSavepoint(self: *Database, name: []const u8) Error!void {
         try self.sqlite_db.releaseSavepoint(name);
     }
@@ -3333,8 +3355,10 @@ pub const Database = struct {
     /// `DestinationExists`. It fails the same way, before it writes anything,
     /// when a deleted database left a non-empty `-wal` or `-journal`, or a
     /// `-zwal` with commits, at one of the names, or a `-prep` directory
-    /// with an unresolved prepared transaction at `destination_path`; the
-    /// message names it, and Zova never deletes it.
+    /// with an unresolved prepared transaction or the `-node`, `-repl` or
+    /// `-standby` of a replicating database or standby at
+    /// `destination_path`, or at a store's name a `-cwal-own` that names
+    /// another database; the message names it, and Zova never deletes it.
     ///
     /// Fails with `Busy`, before it touches a file, while a write outside a
     /// transaction still runs on this handle, such as an `insert` whose
@@ -3553,12 +3577,19 @@ pub const Database = struct {
     /// mode report zero frames. A member whose
     /// checkpoint could not finish because another handle held a lock reports
     /// `busy` instead of failing the call. Fails with
-    /// `ObjectTransactionActive` inside a transaction.
+    /// `ObjectTransactionActive` inside a transaction, and while a query on
+    /// this handle still reads one of the files.
     // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
-        try self.refreshStores();
         var buffer: [max_set_members]wal_mode.Member = undefined;
+        // A query left open by a transaction that has ended still reads its
+        // files, and SQLite does not checkpoint a file that this connection
+        // reads (#702).
+        for (self.setMembers(&buffer)) |member| {
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
+        }
+        try self.refreshStores();
         var result: CheckpointResult = .{};
         // A CWAL writer checkpoints through the engine; a CWAL reader's
         // direct checkpoint is refused by the VFS and reports busy.

@@ -3453,10 +3453,11 @@ test "cli salvage keeps and reports application tables in a store file, for an a
                     "create view " ++ schema ++ ".ledger_total as select sum(amount) as total from ledger;" ++
                     "create trigger " ++ schema ++ ".ledger_guard before delete on ledger begin select raise(abort, 'kept'); end;" ++
                     "insert into " ++ schema ++ ".ledger (amount) values (4), (5);" ++
-                    // Salvage cannot insert a stored generated column's value,
-                    // so this row is skipped and reported.
                     "create table " ++ schema ++ ".derived (id integer primary key, value text not null, value_len integer generated always as (length(value)) stored);" ++
-                    "insert into " ++ schema ++ ".derived (value) values ('store-secret-row-value');",
+                    "insert into " ++ schema ++ ".derived (value) values ('store-secret-row-value');" ++
+                    // A row that refers to no row stays, and is reported.
+                    "pragma foreign_keys = off;" ++
+                    "create table " ++ schema ++ ".entries (ledger references ledger (id)); insert into " ++ schema ++ ".entries values (1), (99);",
             );
         }
 
@@ -3469,14 +3470,14 @@ test "cli salvage keeps and reports application tables in a store file, for an a
         try std.testing.expectEqual(@as(usize, 1), planned.len);
         try expectJsonString(planned[0].object, "kind", "vector");
         try expectJsonString(planned[0].object, "name", name);
-        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(planned[0].object, "recoverable", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_tables"));
         try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_schema_objects"));
-        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(planned[0].object, "recoverable", "user_rows"));
+        try std.testing.expectEqual(@as(i64, 5), try jsonObjectInt(planned[0].object, "recoverable", "user_rows"));
 
         var dry_text = try runCli(&.{ "zova", "salvage", "--dry-run", source_path });
         defer dry_text.deinit();
         try expectCliCode(&dry_text, 0);
-        try expectContains(dry_text.stdout, "store=vector:" ++ name ++ " recoverable_user_tables=2 recoverable_user_schema_objects=3 recoverable_user_rows=3");
+        try expectContains(dry_text.stdout, "store=vector:" ++ name ++ " recoverable_user_tables=3 recoverable_user_schema_objects=3 recoverable_user_rows=5");
 
         var salvage = try runCli(&.{ "zova", "salvage", "--json", source_path, destination_path });
         defer salvage.deinit();
@@ -3491,12 +3492,14 @@ test "cli salvage keeps and reports application tables in a store file, for an a
         const stores = root.get("store_user_sql").?.array.items;
         try std.testing.expectEqual(@as(usize, 1), stores.len);
         try expectJsonString(stores[0].object, "name", name);
-        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stores[0].object, "copied", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(stores[0].object, "copied", "user_tables"));
         try std.testing.expectEqual(@as(i64, 3), try jsonObjectInt(stores[0].object, "copied", "user_schema_objects"));
-        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(stores[0].object, "copied", "user_rows"));
-        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stores[0].object, "skipped", "user_tables"));
+        try std.testing.expectEqual(@as(i64, 5), try jsonObjectInt(stores[0].object, "copied", "user_rows"));
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(stores[0].object, "skipped", "user_tables"));
         try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(stores[0].object, "skipped", "user_schema_objects"));
-        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(stores[0].object, "skipped", "user_rows"));
+        try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(stores[0].object, "skipped", "user_rows"));
+        errdefer std.debug.print("{s}\n", .{salvage.stdout});
+        try expectContains(salvage.stdout, "\"lost_user_sql\": [],\n  \"foreign_key_violations\": [\n    { \"type\": \"table\", \"name\": \"entries\", \"store\": \"vector:" ++ name ++ "\", \"violations\": 1 }\n  ]");
 
         const stem = destination_path[0 .. destination_path.len - ".zova".len];
         var copy_store_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -3511,7 +3514,7 @@ test "cli salvage keeps and reports application tables in a store file, for an a
         inline for (.{
             .{ "select total from " ++ schema ++ ".ledger_total", 9 },
             .{ "select count(*) from " ++ schema ++ ".sqlite_schema where type in ('index', 'trigger') and name like 'ledger\\_%' escape '\\'", 2 },
-            .{ "select count(*) from " ++ schema ++ ".derived", 0 },
+            .{ "select count(*) from " ++ schema ++ ".derived where value_len = 22", 1 },
         }) |query| {
             var stmt = try copy.prepare(query[0]);
             defer stmt.deinit();
@@ -6495,7 +6498,7 @@ test "cli check and doctor take a loose chunk of the streaming profile (#718)" {
     }
 }
 
-test "cli salvage reports skipped user rows without printing values" {
+test "cli salvage names what it could not copy without printing values (#712)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -6507,13 +6510,36 @@ test "cli salvage reports skipped user rows without printing values" {
         var db = try zova.Database.open(source_path);
         defer db.deinit();
         try db.exec(
-            \\create table generated_rows (
-            \\  id integer primary key,
-            \\  value text not null,
-            \\  value_len integer generated always as (length(value)) stored
-            \\);
-            \\insert into generated_rows (value) values ('generated-secret-row-value');
+            \\create table codes(k text unique, v);
+            \\insert into codes values ('a', 'kept'), ('A', 'secret-row-value'), ('b', 'kept');
+            \\create table loose(k);
+            \\insert into loose values (1), (1);
+            \\create index loose_k on loose(k);
+            \\pragma foreign_keys = off;
+            \\create table parents(id integer primary key);
+            \\create table children(p references parents(id));
+            \\insert into children values (1), (2), (null);
+            \\create table badges(owner references owners(name));
+            \\create table owners(name);
+            \\insert into badges values ('nobody');
         );
+    }
+    {
+        // What only another program can have written: a collation that makes
+        // two unique keys equal, equal keys in a unique index, and a virtual
+        // table whose module the CLI does not have.
+        var raw = try zova.sqlite.Database.open(source_path);
+        defer raw.deinit();
+        const version = try countRawRows(&raw, "pragma schema_version");
+        try raw.exec(
+            \\pragma writable_schema = 1;
+            \\update sqlite_schema set sql = 'CREATE TABLE codes(k text collate nocase unique on conflict replace, v)' where name = 'codes';
+            \\insert into sqlite_schema values ('table', 'app "only', 'app "only', 0, 'CREATE VIRTUAL TABLE "app ""only" using app_module(x)');
+            \\update sqlite_schema set sql = 'CREATE UNIQUE INDEX loose_k on loose(k)' where name = 'loose_k';
+            \\pragma writable_schema = 0;
+        );
+        var sql_buffer: [64]u8 = undefined;
+        try raw.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "pragma schema_version = {d}", .{version + 1}, 0));
     }
 
     var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -6521,19 +6547,94 @@ test "cli salvage reports skipped user rows without printing values" {
 
     var result = try runCli(&.{ "zova", "salvage", "--json", source_path, dest_path });
     defer result.deinit();
-    try std.testing.expectEqual(@as(u8, 0), result.code);
+    errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+    try expectCliCode(&result, 0);
     var parsed = try parseJson(result.stdout);
     defer parsed.deinit();
     const root = parsed.value.object;
     try expectJsonString(root, "status", "ok");
     try expectJsonBool(root, "destination_verified", true);
-    try std.testing.expect((try jsonObjectInt(root, "skipped", "user_tables")) > 0);
-    try std.testing.expect((try jsonObjectInt(root, "skipped", "user_rows")) > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.stdout, "generated-secret-row-value") == null);
+    try expectJsonString(root, "recoverability", "partially_recoverable");
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "skipped", "user_tables"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "skipped", "user_rows"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "skipped", "user_schema_objects"));
+    try expectContains(result.stdout,
+        \\  "lost_user_sql": [
+        \\    { "type": "table", "name": "codes", "store": null, "rows": 1 },
+        \\    { "type": "table", "name": "app \"only", "store": null, "rows": null },
+        \\    { "type": "index", "name": "loose_k", "store": null, "rows": null }
+        \\  ],
+        \\  "foreign_key_violations": [
+        \\    { "type": "table", "name": "badges", "store": null, "violations": null },
+        \\    { "type": "table", "name": "children", "store": null, "violations": 2 }
+        \\  ],
+        \\  "unfinished_indexes": [],
+    );
+    try std.testing.expect(std.mem.indexOf(u8, result.stdout, "secret-row-value") == null);
 
-    var deep = try runCli(&.{ "zova", "check", "--deep", dest_path });
-    defer deep.deinit();
-    try std.testing.expectEqual(@as(u8, 0), deep.code);
+    var copy = try zova.Database.open(dest_path);
+    defer copy.deinit();
+    var kept = try copy.prepare("select (select group_concat(rowid) from codes), (select count(*) from loose), (select count(*) from children)");
+    defer kept.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try kept.step());
+    try std.testing.expectEqualStrings("1,3", kept.columnText(0));
+    try std.testing.expectEqual(@as(i64, 2), kept.columnInt64(1));
+    try std.testing.expectEqual(@as(i64, 3), kept.columnInt64(2));
+}
+
+test "cli salvage refuses a damaged FTS5 or R-Tree table, whose index it would copy (#712)" {
+    const Case = struct { damage: [:0]const u8, healthy: bool = false };
+    for ([_]Case{
+        .{ .damage = "delete from found_data where id = (select max(id) from found_data)" },
+        .{ .damage = "delete from found_docsize where id = 4" },
+        .{ .damage = "delete from found_content where id = 4" },
+        .{ .damage = "delete from bare_data where id = (select max(id) from bare_data)" },
+        .{ .damage = "delete from linked_data where id = (select max(id) from linked_data)" },
+        .{ .damage = "update boxes_node set data = zeroblob(length(data)) where nodeno = (select max(nodeno) from boxes_node)" },
+        .{ .damage = "delete from boxes_rowid where rowid = 5" },
+        // An index of another table's text may be older than the text.
+        .{ .damage = "delete from texts where id = 4", .healthy = true },
+    }) |case| {
+        errdefer std.debug.print("#712: {s}\n", .{case.damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "source.zova");
+        const dest_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "copy.zova");
+        {
+            var db = try zova.Database.create(source_path);
+            defer db.deinit();
+            try db.exec(
+                \\create virtual table found using fts5(body);
+                \\create virtual table bare using fts5(body, content = '');
+                \\create table texts(id integer primary key, body);
+                \\create virtual table linked using fts5(body, content = 'texts', content_rowid = 'id');
+                \\create virtual table boxes using rtree(id, x0, x1);
+                \\with recursive n(i) as (select 1 union all select i + 1 from n where i < 400)
+                \\insert into texts select i, printf('word%d x%d y%d', i, i * 7, i * 11) from n;
+                \\insert into found(rowid, body) select id, body from texts;
+                \\insert into bare(rowid, body) select id, body from texts;
+                \\insert into linked(rowid, body) select id, body from texts;
+                \\insert into boxes select id, id, id + 1 from texts;
+            );
+        }
+        {
+            var raw = try zova.sqlite.Database.open(source_path);
+            defer raw.deinit();
+            try raw.exec(case.damage);
+        }
+        var result = try runCli(&.{ "zova", "salvage", source_path, dest_path });
+        defer result.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+        if (case.healthy) {
+            try expectCliCode(&result, 0);
+            try expectContains(result.stdout, "\nrecoverability: recoverable\n");
+            continue;
+        }
+        try expectCliCode(&result, 4);
+        try expectContains(result.stderr, "sqlite_quick_check");
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dest_path, .{}));
+    }
 }
 
 test "cli salvage rejects invalid destinations without overwrite" {
@@ -9594,14 +9695,15 @@ test "cli check --deep and doctor report a CHECK constraint they cannot evaluate
 }
 
 /// The logical content of one database for #712's comparison: every row of
-/// every table, by name, without the private keys that a copy may renumber.
+/// every table, with rowids and the graph keys that an application can keep.
+/// A new private table, or a new column of one, fails the test until it is
+/// compared below or named as not compared.
 const Content = struct {
     db: *zova.Database,
     out: std.Io.Writer.Allocating,
 
     /// Private tables with rows that salvage leaves out on purpose, or that
-    /// hold a database's own identity and protocol. A new private table
-    /// fails the test until it is compared below or named here.
+    /// hold a database's own identity and protocol.
     const not_compared = [_][]const u8{
         "_zova_meta",           "_zova_bound_stores",   "_zova_cwal_marker", "_zova_cwal_outcome",
         "_zova_index_builds",   "_zova_extensions",     "_zova_ct_state",    "_zova_ct_consumers",
@@ -9615,11 +9717,38 @@ const Content = struct {
         .{ "_zova_object_chunks", "select object_id, chunk_index, chunk_hash, offset, size_bytes from {s}_zova_object_chunks" },
         .{ "_zova_vector_collections", "select name, dimensions, metric, element_type from {s}_zova_vector_collections" },
         .{ "_zova_vectors", "select c.name, v.vector_id, v.\"values\", v.norm_squared from {s}_zova_vectors v join {s}_zova_vector_collections c using (collection_key)" },
-        .{ "_zova_graphs", "select name, row_number() over (order by created_order) from {s}_zova_graphs" },
-        .{ "_zova_graph_nodes", "select g.name, n.node_id, n.kind, n.target_type, n.target_namespace, n.target_ref, row_number() over (order by n.created_order) from {s}_zova_graph_nodes n join {s}_zova_graphs g using (graph_key)" },
+        .{ "_zova_graphs", "select graph_key, name, created_order from {s}_zova_graphs" },
+        .{ "_zova_graph_nodes", "select node_key, graph_key, node_id, kind, target_type, target_namespace, target_ref, created_order from {s}_zova_graph_nodes" },
         .{ "_zova_graph_edge_types", "select g.name, t.name from {s}_zova_graph_edge_types t join {s}_zova_graphs g using (graph_key)" },
-        .{ "_zova_graph_edges", "select g.name, f.node_id, y.name, t.node_id, e.payload, row_number() over (order by e.created_order) from {s}_zova_graph_edges e join {s}_zova_graphs g on g.graph_key = e.graph_key join {s}_zova_graph_edge_types y on y.edge_type_key = e.edge_type_key join {s}_zova_graph_nodes f on f.node_key = e.from_node_key join {s}_zova_graph_nodes t on t.node_key = e.to_node_key" },
+        .{ "_zova_graph_edges", "select e.edge_key, e.graph_key, e.from_node_key, y.name, e.to_node_key, e.payload, e.created_order from {s}_zova_graph_edges e join {s}_zova_graph_edge_types y using (edge_type_key)" },
     };
+
+    /// Columns of a compared table that a copy may change: keys that no
+    /// public API gives out, and how a chunk's bytes are stored (objects are
+    /// read back below).
+    const not_compared_columns = [_][]const u8{
+        "_zova_chunks.data",                       "_zova_chunks.encoding",
+        "_zova_vector_collections.collection_key", "_zova_graph_edge_types.graph_key",
+        "_zova_vectors.vector_key",                "_zova_vectors.collection_key",
+        "_zova_graph_edge_types.edge_type_key",
+    };
+
+    fn expectAllColumns(self: *Content, prefix: []const u8, table: []const u8, sql: []const u8) !void {
+        var columns = try self.db.prepare("select name from pragma_table_xinfo(?1, ?2)");
+        defer columns.deinit();
+        try columns.bindText(1, table);
+        try columns.bindText(2, if (prefix.len == 0) "main" else prefix[0 .. prefix.len - 1]);
+        next: while (try columns.step() == .row) {
+            const column = columns.columnText(0);
+            var words = std.mem.tokenizeAny(u8, sql, " .,()\"");
+            while (words.next()) |word| if (std.mem.eql(u8, word, column)) continue :next;
+            for (not_compared_columns) |entry| {
+                if (entry.len == table.len + 1 + column.len and std.mem.startsWith(u8, entry, table) and std.mem.endsWith(u8, entry, column)) continue :next;
+            }
+            std.debug.print("#712: {s}.{s} is not compared\n", .{ table, column });
+            return error.TestUnexpectedResult;
+        }
+    }
 
     fn rows(self: *Content, label: []const u8, sql: []const u8) !void {
         const text = try std.testing.allocator.dupeSentinel(u8, sql, 0);
@@ -9678,6 +9807,7 @@ const Content = struct {
             for (compared) |entry| if (std.mem.eql(u8, name, entry[0])) {
                 const sql = try std.mem.replaceOwned(u8, a, entry[1], "{s}", prefix);
                 defer a.free(sql);
+                try self.expectAllColumns(prefix, name, sql);
                 try self.rows(label, sql);
                 continue :next;
             };
@@ -9685,7 +9815,20 @@ const Content = struct {
             const filter = if (std.mem.eql(u8, name, "sqlite_sequence")) " where name not like '\\_zova\\_%' escape '\\'" else "";
             const quoted = try std.mem.replaceOwned(u8, a, name, "\"", "\"\"");
             defer a.free(quoted);
-            const sql = try std.mem.concat(a, u8, &.{ "select * from ", prefix, "\"", quoted, "\"", filter });
+            if (std.mem.startsWith(u8, name, "_zova_") and !std.mem.startsWith(u8, name, "_zova_ct_acc_") and !std.mem.startsWith(u8, name, "_zova_ext_")) {
+                std.debug.print("#712: {s} is not compared\n", .{name});
+                return error.TestUnexpectedResult;
+            }
+            // A table with a primary key and no rowid refuses the rowid.
+            const probe_sql = try std.mem.concatWithSentinel(a, u8, &.{ "select rowid from ", prefix, "\"", quoted, "\"" }, 0);
+            defer a.free(probe_sql);
+            // Nor is the rowid of an extension's private rows anyone's.
+            const rowid = if (std.mem.startsWith(u8, name, "_zova_ext_")) "" else if (self.db.prepare(probe_sql)) |found| rowid: {
+                var probe = found;
+                probe.deinit();
+                break :rowid "rowid, ";
+            } else |_| "";
+            const sql = try std.mem.concat(a, u8, &.{ "select ", rowid, "* from ", prefix, "\"", quoted, "\"", filter });
             defer a.free(sql);
             if (std.mem.startsWith(u8, name, "_zova_ct_acc_")) continue;
             try self.rows(label, sql);
@@ -9716,70 +9859,88 @@ fn expectSameLines(expected: []const u8, actual: []const u8) !void {
 }
 
 test "cli salvage of a healthy database copies everything that the report does not name (#712)" {
-    for ([_]bool{ false, true }) |set| {
-        errdefer std.debug.print("#712: a set {}\n", .{set});
+    // One file, and sets with the stores that calls without a store use and
+    // with others.
+    for ([_]?[]const u8{ null, "default", "books" }) |store_name| {
+        const set = store_name != null;
+        const named = set and !std.mem.eql(u8, store_name.?, "default");
+        errdefer std.debug.print("#712: stores named {?s}\n", .{store_name});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
         const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "everything.zova");
         const destination_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "everything-salvaged.zova");
-        const prefixes: []const []const u8 = if (set) &.{ "", "object_store.", "vector_store.", "graph_store." } else &.{""};
+        const prefixes: []const []const u8 = if (named)
+            &.{ "", "object_store_books.", "vector_store_books.", "graph_store_books." }
+        else if (set) &.{ "", "object_store.", "vector_store.", "graph_store." } else &.{""};
 
-        var source = try zova.Database.create(source_path);
+        var source = try zova.Database.createWithOptions(source_path, .{ .page_size = 8192 });
         defer source.deinit();
         const a = std.testing.allocator;
         if (set) {
-            _ = try source.splitNamedStore(.object, "default", try testingDbPath(&buffers[2], tmp.sub_path[0..], "o.zova"));
-            _ = try source.splitNamedStore(.vector, "default", try testingDbPath(&buffers[3], tmp.sub_path[0..], "v.zova"));
-            _ = try source.splitNamedStore(.graph, "default", try testingDbPath(&buffers[4], tmp.sub_path[0..], "g.zova"));
+            _ = try source.splitNamedStore(.object, store_name.?, try testingDbPath(&buffers[2], tmp.sub_path[0..], "o.zova"));
+            _ = try source.splitNamedStore(.vector, store_name.?, try testingDbPath(&buffers[3], tmp.sub_path[0..], "v.zova"));
+            _ = try source.splitNamedStore(.graph, store_name.?, try testingDbPath(&buffers[4], tmp.sub_path[0..], "g.zova"));
         }
-        _ = try source.putObject("");
-        const small = try source.putObject("small object bytes");
+        var objects_buffer: [zova.max_bound_store_slot]zova.ObjectStoreView = undefined;
+        const objects = source.kindViews(zova.ObjectStoreView, &objects_buffer)[0];
+        var vectors_buffer: [zova.max_bound_store_slot]zova.VectorStoreView = undefined;
+        const vectors = source.kindViews(zova.VectorStoreView, &vectors_buffer)[0];
+        var graphs_buffer: [zova.max_bound_store_slot]zova.GraphStoreView = undefined;
+        const graphs = source.kindViews(zova.GraphStoreView, &graphs_buffer)[0];
+        _ = try objects.putObject("");
+        const small = try objects.putObject("small object bytes");
         const big = try a.alloc(u8, 3 * 1024 * 1024 + 5);
         defer a.free(big);
         var random: std.Random.DefaultPrng = .init(712);
         random.random().bytes(big);
-        _ = try source.putObject(big[0 .. 1024 * 1024]);
+        _ = try objects.putObject(big[0 .. 1024 * 1024]);
         // An object stored in 1 MiB chunks, and a node that points at one.
-        var writer = try source.objectWriterWithOptions(a, .{ .profile = .streaming });
+        var writer = try objects.objectWriterWithOptions(a, .{ .profile = .streaming });
         defer writer.deinit();
         try writer.write(big);
         _ = try writer.finish();
         const chunk = std.fmt.bytesToHex(zova.objectChunkId(big[0 .. 1024 * 1024]), .lower);
-        try source.putObjectChunk(zova.objectChunkId("loose chunk"), "loose chunk");
+        try objects.putObjectChunk(zova.objectChunkId("loose chunk"), "loose chunk");
+        const large_chunk = try std.testing.allocator.alloc(u8, 1024 * 1024);
+        defer std.testing.allocator.free(large_chunk);
+        var chunk_random = std.Random.DefaultPrng.init(712);
+        chunk_random.random().bytes(large_chunk);
+        try objects.putObjectChunkWithOptions(zova.objectChunkId(large_chunk), large_chunk, .{ .profile = .streaming });
         source.setObjectCompression(.lz4);
-        _ = try source.putObject(&@as([4000]u8, @splat('z')));
+        _ = try objects.putObject(&@as([4000]u8, @splat('z')));
 
         for ([_]zova.VectorMetric{ .cosine, .l2, .dot }, [_]zova.VectorElementType{ .f32, .f16, .i8 }, [_][]const u8{ "words", "pics", "codes" }) |metric, element, name| {
-            try source.createVectorCollection(name, .{ .dimensions = 2, .metric = metric, .element_type = element });
+            try vectors.createVectorCollection(name, .{ .dimensions = 2, .metric = metric, .element_type = element });
         }
-        try source.createVectorCollection("empty", .{ .dimensions = 3, .metric = .l2 });
-        try source.putVector("words", "w1", .{ .f32 = &.{ 1, 2 } });
-        try source.putVector("words", "w'2", .{ .f32 = &.{ 0.1, -3 } });
-        try source.putVector("pics", "p1", .{ .f16 = &.{ 1, 2 } });
-        try source.putVector("codes", "c1", .{ .i8 = &.{ -128, 127 } });
+        try vectors.createVectorCollection("empty", .{ .dimensions = 3, .metric = .l2 });
+        try vectors.putVector("words", "w1", .{ .f32 = &.{ 1, 2 } });
+        try vectors.putVector("words", "w'2", .{ .f32 = &.{ 0.1, -3 } });
+        try vectors.putVector("pics", "p1", .{ .f16 = &.{ 1, 2 } });
+        try vectors.putVector("codes", "c1", .{ .i8 = &.{ -128, 127 } });
 
-        try source.createGraph("app");
-        try source.createGraph("empty");
+        try graphs.createGraph("app");
+        try graphs.createGraph("empty");
         const small_hex = std.fmt.bytesToHex(small, .lower);
-        try source.putGraphNode(.{ .graph_name = "app", .node_id = "z:first", .kind = "note" });
-        try source.putGraphNode(.{ .graph_name = "app", .node_id = "file", .kind = "file", .target_type = .object, .target_ref = &small_hex });
-        try source.putGraphNode(.{ .graph_name = "app", .node_id = "chunk", .kind = "file", .target_type = .object_chunk, .target_ref = &chunk });
-        try source.putGraphNode(.{ .graph_name = "app", .node_id = "word", .kind = "word", .target_type = .vector, .target_namespace = "words", .target_ref = "w1" });
-        try source.putGraphNode(.{ .graph_name = "app", .node_id = "row", .kind = "row", .target_type = .record, .target_namespace = "plain", .target_ref = "1" });
+        try graphs.putGraphNode(.{ .graph_name = "app", .node_id = "z:first", .kind = "note" });
+        try graphs.putGraphNode(.{ .graph_name = "app", .node_id = "file", .kind = "file", .target_type = .object, .target_ref = &small_hex });
+        try graphs.putGraphNode(.{ .graph_name = "app", .node_id = "chunk", .kind = "file", .target_type = .object_chunk, .target_ref = &chunk });
+        try graphs.putGraphNode(.{ .graph_name = "app", .node_id = "word", .kind = "word", .target_type = .vector, .target_namespace = "words", .target_ref = "w1" });
+        try graphs.putGraphNode(.{ .graph_name = "app", .node_id = "row", .kind = "row", .target_type = .record, .target_namespace = "plain", .target_ref = "1" });
         var edge_keys: [2]i64 = undefined;
-        try source.putGraphEdgesKeyed(&.{
+        try graphs.putGraphEdgesKeyed(&.{
             .{ .graph_name = "app", .from_node_id = "z:first", .edge_type = "about", .to_node_id = "file" },
             .{ .graph_name = "app", .from_node_id = "word", .edge_type = "about", .to_node_id = "z:first" },
         }, &edge_keys);
-        try source.replaceGraphEdgePayloads("app", &.{.{ .edge_key = edge_keys[1], .payload = "weight=\x00\x01" }});
+        try graphs.replaceGraphEdgePayloads("app", &.{.{ .edge_key = edge_keys[1], .payload = "weight=\x00\x01" }});
 
         try source.installExtension("trgm");
         try source.exec("select zova_trgm_create_index('docs')");
         try source.exec("select zova_trgm_create_index('empty')");
         try source.exec("select zova_trgm_put('docs', 'd1', 'record', null, '1', 'attachment upload failed')");
         try source.exec("select zova_trgm_put('docs', 'd2', 'record', null, '2', '')");
-        try source.exec("select zova_trgm_put('docs', 'd3', 'vector', 'words', 'w1', 'a target in a store')");
+        // A put looks for its target in the default store only.
+        if (!named) try source.exec("select zova_trgm_put('docs', 'd3', 'vector', 'words', 'w1', 'a target in a store')");
 
         try source.kvPut("settings", "k", "value");
         try source.kvPut("settings", "a\x00b", "");
@@ -9801,6 +9962,25 @@ test "cli salvage of a healthy database copies everything that the report does n
                 \\create index @.plain_a on plain(a);
                 \\create unique index @.counted_v on counted(lower(v)) where id > 0;
                 \\create view @.totals as select count(*) as n from counted;
+                \\create table @.computed(a, twice as (a * 2) stored, b, plus as (a + 1));
+                \\insert into @.computed(rowid, a, b) values (7, 1, 'x'), (9, 2, 'y');
+                \\create table @.a_child(id integer primary key, parent references z_parent(id), next references a_child(id));
+                \\create table @.z_parent(id integer primary key);
+                \\insert into @.z_parent values (5);
+                \\insert into @.a_child values (2, 5, null), (1, 5, 2);
+                \\create table @.shadowed(rowid text, _rowid_ int);
+                \\insert into @.shadowed(oid, rowid, _rowid_) values (30, 'thirty', 1);
+                \\create table @.replacing(k unique on conflict replace, v not null on conflict ignore);
+                \\insert into @.replacing values (1, 'a'), (2, 'b');
+                \\create virtual table @.found using fts5(body);
+                \\insert into @.found(rowid, body) values (7, 'alpha beta'), (9, 'gamma');
+                \\create virtual table @.over using fts5(b, content=computed);
+                \\insert into @.over(over) values ('rebuild');
+                \\create virtual table @.indexed using fts5(body, content='');
+                \\insert into @.indexed(rowid, body) values (7, 'alpha beta'), (9, 'gamma');
+                \\create virtual table @.words using fts5vocab(found, row);
+                \\create virtual table @.boxes using rtree(id, x0, x1, +note);
+                \\insert into @.boxes values (3, 1, 2, 'n'), (5, 4, 6, 'm');
                 \\create trigger @.keep before delete on counted when old.id = 1 begin select raise(abort, 'kept'); end;
             ;
             const name = if (prefix.len == 0) "main" else prefix[0 .. prefix.len - 1];
@@ -9850,6 +10030,28 @@ test "cli salvage of a healthy database copies everything that the report does n
         const after = try Content.read(&destination, prefixes);
         defer a.free(after);
         try expectSameLines(before, after);
+        var page_size = try destination.prepare("pragma page_size");
+        defer page_size.deinit();
+        try std.testing.expectEqual(zova.sqlite.Step.row, try page_size.step());
+        try std.testing.expectEqual(@as(i64, 8192), page_size.columnInt64(0));
+        // The copied full-text and R-Tree indexes are used, not only read.
+        for (prefixes) |prefix| {
+            const name = if (prefix.len == 0) "main" else prefix[0 .. prefix.len - 1];
+            inline for (.{
+                .{ "select rowid from {s}.found where found match 'gamma'", 9 },
+                .{ "select rowid from {s}.over where over match 'y'", 9 },
+                .{ "select rowid from {s}.indexed where indexed match 'gamma'", 9 },
+                .{ "select id from {s}.boxes where x0 > 3", 5 },
+            }) |entry| {
+                const sql = try std.fmt.allocPrintSentinel(a, entry[0], .{name}, 0);
+                defer a.free(sql);
+                var stmt = try destination.prepare(sql);
+                defer stmt.deinit();
+                try std.testing.expectEqual(zova.sqlite.Step.row, try stmt.step());
+                try std.testing.expectEqual(@as(i64, entry[1]), stmt.columnInt64(0));
+            }
+        }
+        try expectContains(salvage.stdout, "\nlost_user_sql:\n  none\nforeign_key_violations:\n  none\nunfinished_indexes:\n  index=\"tracked_v\" sql=\"CREATE INDEX ");
     }
 }
 
@@ -9932,4 +10134,30 @@ test "cli salvage copies the edge payloads of a named graph store (#712)" {
         try std.testing.expectEqualStrings(edge_type, found.columnText(0));
         try std.testing.expect(std.mem.eql(u8, payload, found.columnBlob(1)));
     }
+}
+
+test "cli salvage names an encoding that it does not keep (#712)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const sqlite_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "wide.db");
+    const source_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "wide.zova");
+    const destination_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "wide-salvaged.zova");
+    {
+        var raw = try zova.sqlite.Database.open(sqlite_path);
+        defer raw.deinit();
+        try raw.exec("pragma encoding = 'UTF-16le'; create table t(a); insert into t values ('gr\u{fc}n \u{1f600}')");
+    }
+    try zova.convertSqliteToZova(sqlite_path, source_path);
+    var salvage = try runCli(&.{ "zova", "salvage", source_path, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    try expectContains(salvage.stdout, "\nrecoverability: recoverable\n");
+    try expectContains(salvage.stdout, "\nleft_out:\n  encoding: the text encoding; the salvaged database uses UTF-8\n");
+    var copy = try zova.Database.open(destination_path);
+    defer copy.deinit();
+    var row = try copy.prepare("select a from t");
+    defer row.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try row.step());
+    try std.testing.expectEqualStrings("gr\u{fc}n \u{1f600}", row.columnText(0));
 }

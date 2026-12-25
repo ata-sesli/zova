@@ -1080,7 +1080,7 @@ fn planWithoutCwal(
         });
         const member = &members.items[index];
         member.sizes = readMemberSizes(member.source_path, .read_only) catch null;
-        copy_files.checkName(destination, index == 0) catch |err| {
+        copy_files.checkName(destination, if (row == null) null else destination_path) catch |err| {
             if (err == error.OutOfMemory) return err;
             member.destination_exists = pathExists(destination);
             if (failure == null) failure = err;

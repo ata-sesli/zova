@@ -8,6 +8,7 @@ const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingIsWal = @import("zova_test_support.zig").testingIsWal;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
@@ -984,7 +985,8 @@ test "vacuum on the writer rebuilds main as one single-file commit" {
 /// `path`, which no Zova handle has opened yet, is a CWAL set of its own
 /// (#687): the flag in main's header, a marker table without a commit in
 /// every member, WAL mode with no WAL left, and no coordination file.
-/// `stores` are the copied store files, as `<kind>s.<name>`.
+/// `stores` are the copied store files, as `<kind>s.<name>`. Opens it at the
+/// end, read-only first.
 fn expectFreshCwalCopy(path: [:0]const u8, stores: []const []const u8) !void {
     try std.testing.expect(try commit_protocol.rawFlagSet(path));
     const dir_path = std.fs.path.dirname(path).?;
@@ -1009,6 +1011,7 @@ fn expectFreshCwalCopy(path: [:0]const u8, stores: []const []const u8) !void {
         try std.testing.expectEqual(@as(i64, if (index == 0) 2 else 1), stmt.columnInt64(2));
         try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(3));
     }
+    try expectOpensReadOnlyFirst(path);
 }
 
 test "every way to copy or convert a file writes a CWAL set (#687)" {
@@ -1068,7 +1071,7 @@ test "every way to copy or convert a file writes a CWAL set (#687)" {
         try raw.exec("create table t(x); insert into t values (1); pragma application_id = 42");
     }
     try zova.convertSqliteToZova(sqlite_path, converted_path);
-    try std.testing.expect(try commit_protocol.rawFlagSet(converted_path));
+    try expectFreshCwalCopy(converted_path, &.{});
     var converted = try Database.open(converted_path);
     defer converted.deinit();
     try std.testing.expectEqual(Database.CommitProtocol.cwal, converted.commitProtocol());
@@ -1233,6 +1236,8 @@ test "a copy takes nothing over from the coordination files a deleted database l
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
             std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, suffix })) catch {};
         };
+        // The files a copy is refused beside; the test below has them.
+        if (deleted == .replicating) for ([_][]const u8{ "copy.zova-repl", "copy.zova-node" }) |left| try tmp.dir.deleteTree(std.testing.io, left);
 
         std.Io.Dir.cwd().deleteFile(std.testing.io, main_path) catch {};
         {
@@ -1246,6 +1251,7 @@ test "a copy takes nothing over from the coordination files a deleted database l
             try db.exec("create table t(x)");
             try db.backupTo(out, .{ .store_files = true });
         }
+        try expectOpensReadOnlyFirst(out);
         for (0..2) |_| {
             var copy = try Database.open(out);
             defer copy.deinit();
@@ -1264,6 +1270,19 @@ test "a copy takes nothing over from the coordination files a deleted database l
     }
 }
 
+/// A new copy opens read-only before anything opened it read-write, and
+/// read-write after that.
+fn expectOpensReadOnlyFirst(path: [:0]const u8) !void {
+    {
+        var reader = try Database.openWithOptions(path, .{ .read_only = true });
+        defer reader.deinit();
+        try reader.exec("select count(*) from sqlite_schema");
+    }
+    var writer = try Database.open(path);
+    defer writer.deinit();
+    try writer.exec("begin immediate; rollback");
+}
+
 /// What a deleted database can leave at the name of a copy (#687).
 const LeftSet = enum {
     prepared,
@@ -1273,15 +1292,35 @@ const LeftSet = enum {
     finished_prepares,
     empty_replication_wal,
     replication_wal_header,
+    /// All that a replicating database leaves when it closes cleanly.
+    replicating_closed,
+    node,
+    repl,
+    standby,
+    /// The claim of a database that is gone, and of one that is there.
+    owner_gone,
+    owner_there,
 
-    fn refused(self: LeftSet) bool {
-        return self == .prepared or self == .replication_wal;
+    fn refused(self: LeftSet, main: bool) bool {
+        return switch (self) {
+            .replication_wal => true,
+            // Nothing reads these at a store's name.
+            .prepared, .node, .repl, .standby => main,
+            // Beside a store, for its `-cwal-own`.
+            .replicating_closed => true,
+            .owner_gone, .owner_there => !main,
+            else => false,
+        };
     }
 
     /// The leftover's own name, as the detail of a refusal gives it.
     fn suffix(self: LeftSet) []const u8 {
         return switch (self) {
             .prepared, .empty_prep_dir, .finished_prepares => "-prep",
+            .replicating_closed, .repl => "-repl",
+            .node => "-node",
+            .standby => "-standby",
+            .owner_gone, .owner_there => "-cwal-own",
             else => cwal_set.hidden_wal_suffix,
         };
     }
@@ -1328,6 +1367,27 @@ const LeftSet = enum {
             },
             .empty_replication_wal => return cwd.writeFile(io, .{ .sub_path = left, .data = "" }),
             .replication_wal_header => return cwd.writeFile(io, .{ .sub_path = left, .data = &@as([32]u8, @splat(1)) }),
+            .replicating_closed, .node, .repl => {
+                var old = try Database.create(path);
+                defer old.deinit();
+                try old.exec("create table t(x)");
+                try old.enableReplication(.{});
+                try old.exec("insert into t values (1)");
+            },
+            .standby => return cwd.createDir(io, left, .default_dir),
+            .owner_gone, .owner_there => {
+                // The deleted file was a store of a database elsewhere.
+                var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const other = try std.fmt.bufPrintSentinel(&other_buffer, "{s}/../other.zova", .{std.fs.path.dirname(path).?}, 0);
+                cwd.deleteFile(io, other) catch {};
+                {
+                    var old = try Database.create(other);
+                    defer old.deinit();
+                    try zova.createVectorStore(path);
+                    try old.bindNamedStore(.vector, "default", path);
+                }
+                if (self == .owner_gone) try cwd.deleteFile(io, other);
+            },
         }
         // The rest of the database is gone.
         var parent = try cwd.openDir(io, std.fs.path.dirname(path).?, .{ .iterate = true });
@@ -1335,6 +1395,8 @@ const LeftSet = enum {
         var it = parent.iterate();
         while (try it.next(io)) |entry| {
             if (std.mem.eql(u8, entry.name, std.fs.path.basename(left))) continue;
+            // All but the database file, SQLite's files included.
+            if (self == .replicating_closed and !std.mem.eql(u8, entry.name, std.fs.path.basename(path))) continue;
             try parent.deleteTree(io, entry.name);
             it = parent.iterate();
         }
@@ -1415,18 +1477,19 @@ test "a copy or conversion to a name with outstanding commits of a deleted datab
             .restore_files => zova.restoreBackup(main_path, out, .{ .store_files = true }),
             .convert => zova.convertSqliteToZova(sqlite_path, out),
         };
-        // Nothing reads the prepares at a store's name.
-        if (left.refused() and !(left == .prepared and at.ptr == out_store.ptr)) {
+        if (left.refused(at.ptr == out.ptr)) {
             try std.testing.expectError(error.DestinationExists, result);
             const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
             errdefer std.debug.print("detail: {s}\n", .{detail});
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const name = try std.fmt.bufPrint(&buffer, "zova: {s}{s} holds ", .{ at, left.suffix() });
+            const suffix = if (left == .replicating_closed and at.ptr == out_store.ptr) "-cwal-own" else left.suffix();
+            const name = try std.fmt.bufPrint(&buffer, "zova: {s}{s}", .{ at, suffix });
             try std.testing.expect(std.mem.startsWith(u8, detail, name));
             try std.testing.expectEqual(before, try directoryState(dir));
             continue;
         }
         try result;
+        try expectOpensReadOnlyFirst(out);
         for (0..2) |_| {
             var copy = try Database.open(out);
             defer copy.deinit();
@@ -1434,6 +1497,41 @@ test "a copy or conversion to a name with outstanding commits of a deleted datab
             if (!copy.replicationEnabled()) try copy.enableReplication(.{});
         }
     };
+}
+
+test "a create refused beside what a deleted database left leaves no file, and works once that is gone (#740)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try testingDbPath(&buffer, tmp.sub_path[0..], "out/copy.zova");
+    for (std.enums.values(LeftSet)) |left| {
+        errdefer std.debug.print("{t}\n", .{left});
+        try tmp.dir.deleteTree(std.testing.io, "out");
+        try tmp.dir.createDir(std.testing.io, "out", .default_dir);
+        try left.leave(out);
+        var dir = try tmp.dir.openDir(std.testing.io, "out", .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        const before = try directoryState(dir);
+        // Beside the others a new database opens.
+        const refused = left == .prepared or left == .repl or left == .standby;
+        if (refused) {
+            _ = zova.takeErrorDetail(error.DestinationExists);
+            try std.testing.expectError(error.DestinationExists, Database.create(out));
+            const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+            var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buffer, "{s}{s}", .{ out, left.suffix() });
+            try std.testing.expect(testingDetailHas(detail, name));
+            try std.testing.expectEqual(before, try directoryState(dir));
+            try std.Io.Dir.cwd().deleteTree(std.testing.io, name);
+        }
+        {
+            var db = try Database.create(out);
+            defer db.deinit();
+            try db.exec("create table t(x); insert into t values (1)");
+        }
+        try expectOpensReadOnlyFirst(out);
+    }
 }
 
 test "compactTo on the writer writes a standalone CWAL copy" {
@@ -1908,5 +2006,62 @@ test "create, backup and convert work with the longest file names (#687)" {
         defer db.deinit();
         try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
         try db.exec("insert into t values (1)");
+    }
+}
+
+test "a checkpoint names a query that an ended transaction left open (#702)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |set| {
+        for ([_][:0]const u8{ "commit", "rollback" }) |end| {
+            errdefer std.debug.print("#702: a set {}, after {s}\n", .{ set, end });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: Paths = .{};
+            try paths.init(&tmp);
+            if (set) try createCwalSet(&paths) else {
+                var created = try Database.create(paths.main);
+                defer created.deinit();
+                try created.exec("create table t(x)");
+            }
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            var other = try Database.open(paths.main);
+            defer other.deinit();
+            try db.exec("insert into t values (1), (2); create temp table kept(x); insert into kept values (1), (2)");
+            {
+                try db.exec("begin");
+                var query = try db.prepare("select x from t order by rowid");
+                defer query.deinit();
+                try std.testing.expectEqual(.row, try query.step());
+                try db.exec(end);
+                for ([_]bool{ false, true }) |committed| {
+                    if (committed) try other.exec("insert into t values (3)");
+                    inline for (std.meta.tags(zova.CheckpointMode)) |mode| {
+                        try std.testing.expectError(error.ObjectTransactionActive, db.checkpoint(mode));
+                        try std.testing.expectEqualStrings("zova: this call cannot run while a query is running on this handle; reset or finish it first", zova.takeErrorDetail(error.ObjectTransactionActive) orelse "");
+                    }
+                }
+                // The query goes on, at its own commit.
+                try std.testing.expectEqual(.row, try query.step());
+                try std.testing.expectEqual(@as(i64, 2), query.columnInt64(0));
+                try std.testing.expectEqual(.done, try query.step());
+            }
+            {
+                // So does any query, one of a TEMP table too: SQLite then
+                // keeps the read of each file that the transaction read.
+                try db.exec("begin");
+                try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
+                var temp = try db.prepare("select x from kept");
+                defer temp.deinit();
+                try std.testing.expectEqual(.row, try temp.step());
+                try db.exec(end);
+                try std.testing.expectError(error.ObjectTransactionActive, db.checkpoint(.passive));
+                try std.testing.expectEqual(.row, try temp.step());
+            }
+            const done = try db.checkpoint(.truncate);
+            try std.testing.expectEqual(@as(usize, if (set) 2 else 1), done.count);
+            for (done.entries[0..done.count]) |entry| try std.testing.expect(!entry.busy);
+            try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
+        }
     }
 }
