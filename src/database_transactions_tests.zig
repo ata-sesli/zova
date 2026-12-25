@@ -8,7 +8,6 @@ const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingQuickCheckOk = @import("zova_test_support.zig").testingQuickCheckOk;
 
 test "memory rollback and savepoints match file backed behavior" {
@@ -46,10 +45,10 @@ test "a second graph bind keeps the bound store and savepoints reject management
     const invalid_path = try testingDbPath(&invalid_buffer, tmp.sub_path[0..], "graph-replace-invalid.zova");
     try createGraphStore(store_path);
     {
-        var invalid = try testingCreatePlain(invalid_path);
+        var invalid = try Database.create(invalid_path);
         invalid.deinit();
     }
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("deps");

@@ -4230,7 +4230,7 @@ test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its m
 
     try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = object_member, .path = store_path, .out_error_message = null }));
     {
-        var setup = try zova.Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
+        var setup = try zova.Database.create(db_path);
         defer setup.deinit();
         for (0..30) |i| {
             var graph_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -4436,15 +4436,10 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "vectors.zova");
     try zova.createVectorStore(store_path);
     {
-        var setup = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+        var setup = try zova.Database.create(main_path);
         defer setup.deinit();
         try setup.bindVectorStore(store_path);
         try setup.exec("create table records(id integer primary key, body text not null)");
-    }
-    {
-        var setup = try zova.Database.open(main_path);
-        defer setup.deinit();
-        try setup.setCommitProtocol(.cwal);
     }
 
     var db: ?*zova_database = null;

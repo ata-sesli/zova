@@ -209,8 +209,7 @@ test "trgm validates object and vector targets routed through bound stores" {
     try zova.createObjectStore(object_store_path);
     try zova.createVectorStore(vector_store_path);
 
-    // Store bind and split need plain WAL until #295.
-    var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(object_store_path);
     try db.bindVectorStore(vector_store_path);
@@ -479,8 +478,7 @@ test "object vector and graph stores coexist through reopen and backup" {
     try zova.createGraphStore(graph_path);
 
     const object_id = objectId: {
-        // Store bind and split need plain WAL until #295.
-        var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(main_path);
         defer db.deinit();
         try db.bindObjectStore(object_path);
         try db.bindVectorStore(vector_path);
@@ -556,8 +554,7 @@ test "split object and vector stores preserve trgm metadata and target reference
     const object_store_path = try testingDbPath(&object_store_buffer, tmp.sub_path[0..], "trgm-split-object-store.zova");
 
     {
-        // Store bind and split need plain WAL until #295.
-        var db = try zova.Database.createWithOptions(object_main_path, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(object_main_path);
         defer db.deinit();
         try db.installExtension("trgm");
         try execSql(&db, "select zova_trgm_create_index('attachments')");
@@ -584,8 +581,7 @@ test "split object and vector stores preserve trgm metadata and target reference
     const vector_store_path = try testingDbPath(&vector_store_buffer, tmp.sub_path[0..], "trgm-split-vector-store.zova");
 
     {
-        // Store bind and split need plain WAL until #295.
-        var db = try zova.Database.createWithOptions(vector_main_path, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(vector_main_path);
         defer db.deinit();
         try db.installExtension("trgm");
         try execSql(&db, "select zova_trgm_create_index('chunks')");

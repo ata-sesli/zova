@@ -359,7 +359,7 @@ test "stepped backup copies one snapshot while another connection writes" {
     const backup_path = try test_support.testingDbPath(&backup_buffer, tmp.sub_path[0..], "wal-backup.zova");
     // Plain WAL: on a CWAL set, the backup's read on this read-write handle
     // holds the writer reservation, so the other connection's open waits.
-    try createLargeDatabaseWith(path, .{ .commit_protocol = .plain_wal });
+    try createLargeDatabaseWith(path, .{});
 
     var db = try Database.open(path);
     defer db.deinit();
@@ -434,8 +434,7 @@ test "backup and compact report inlined bound stores as copy boundaries" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try test_support.testingDbPath(&store_buffer, tmp.sub_path[0..], "bound.objects.zova");
 
-    // Binding a store needs plain WAL until #295.
-    var db = try Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+    var db = try Database.create(path);
     defer db.deinit();
     try zova.createObjectStore(store_path);
     try db.bindObjectStore(store_path);
@@ -469,8 +468,7 @@ test "backup and compact of a named set report each store with its slot" {
     const text_path = try test_support.testingDbPath(&buffers[2], tmp.sub_path[0..], "named.vectors.text.zova");
     const docs_path = try test_support.testingDbPath(&buffers[3], tmp.sub_path[0..], "named.objects.docs.zova");
 
-    // Binding stores needs plain WAL until #295.
-    var db = try Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+    var db = try Database.create(path);
     defer db.deinit();
     try zova.createVectorStore(images_path);
     try zova.createVectorStore(text_path);
