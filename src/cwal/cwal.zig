@@ -113,6 +113,7 @@ pub const fault = struct {
     /// Test-only protocol mutations, to show the tests detect each defect:
     /// "no-gate" (no seqlock window), "no-lock-gate", "no-ckpt-gate",
     /// "no-seq-check", "no-snapshot-open", "no-solo-window", "no-markers",
+    /// "open-write-unmarked" (only a commit that SQLite makes itself, #659),
     /// "no-marker-rollback", "no-cross-flag", "no-ckpt-validate" (accept a
     /// skipped checkpoint lock without checking the counter), "no-ckpt-skip"
     /// (always take the real lock), "ckpt-past-cut" (skip it with the WAL
@@ -329,7 +330,8 @@ pub const fault = struct {
     /// prep-rollback (a prepare's rollback of a member after its sidecar
     /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
     /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
-    /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`).
+    /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
+    /// is all marker updates of a commit (#659).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -9528,6 +9530,7 @@ pub const Conn = struct {
         // A prepare's markers go to one member too (#401): resolution
         // commits its images under its own marker number.
         if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
+        if (fault.shouldFail("write-marker")) return error.Io;
         const n = if (fault.mutated("marker-number-race")) conn.racedNumber() else @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
             conn.internal = true;
@@ -9541,6 +9544,29 @@ pub const Conn = struct {
         }
         conn.marker_num = n;
         conn.marker_mask = mask;
+    }
+
+    /// While a write statement is open in autocommit mode (`write_open`),
+    /// SQLite commits it and what joined it when the last of them ends, and
+    /// nothing can be written then. So write the markers after each statement
+    /// that ends while another is open, and after the first row of one that
+    /// writes several members itself (#659). A statement that fails can undo
+    /// markers written since it started, so they are always written again. If
+    /// that fails, everything is rolled back, as SQLite itself does after an
+    /// I/O error or on a full disk.
+    pub fn markOpenWrite(conn: *Conn) Error!void {
+        if (!conn.writeRunning() or conn.openWriter() == null) return;
+        if (@popCount(conn.write_locked & ~conn.temp_r & conn.present) < 2) return;
+        conn.marker_num = 0;
+        conn.marker_mask = 0;
+        if (fault.mutated("open-write-unmarked")) return;
+        conn.writeMarkers() catch |err| {
+            if (c.sqlite3_txn_state(conn.db, null) == c.SQLITE_TXN_WRITE) {
+                conn.exec("begin") catch return err;
+                conn.exec("rollback") catch {};
+            }
+            return err;
+        };
     }
 
     /// The mutation "marker-number-race": two writers can take one number.

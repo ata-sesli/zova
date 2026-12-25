@@ -865,6 +865,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
         .begin_statement_write = beginStatementWrite,
         .join_statement = joinStatement,
         .commit_statements = commitStatements,
+        .prepare_open_write = prepareOpenWrite,
         .end_statement_read = endStatementRead,
         .in_statement_read = inStatementRead,
         .conflict = onConflict,
@@ -1414,7 +1415,8 @@ fn joinWrite(coordination: *Coordination, kind: StatementKind, sql: [:0]const u8
     else
         conn.exec(sql) catch |err| return stepError(conn, err);
     conn.joined = true;
-    conn.declared = null;
+    // The caller's commit writes markers of its own.
+    conn.endCommit();
     coordination.savepoints = .{};
     coordination.preparable = false;
     // From here on the caller decides whether the write is kept.
@@ -1490,6 +1492,11 @@ fn commitStatements(context: *anyopaque) sqlite.Error!void {
     coordination.coordinator.wrote = false;
     if (sqlite.c.sqlite3_txn_state(coordination.conn.db, null) != sqlite.c.SQLITE_TXN_WRITE) return;
     try commitInRead(coordination, true);
+}
+
+fn prepareOpenWrite(context: *anyopaque) sqlite.Error!void {
+    const conn = connFrom(context);
+    conn.markOpenWrite() catch |err| return stepError(conn, err);
 }
 
 fn commitInRead(coordination: *Coordination, reopen: bool) sqlite.Error!void {

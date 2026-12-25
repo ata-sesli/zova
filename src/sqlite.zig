@@ -340,6 +340,11 @@ pub const Coordinator = struct {
     /// Between two steps, while `wrote`: commit what the statements that
     /// ended wrote inside a query's own read, which goes on.
     commit_statements: *const fn (context: *anyopaque) Error!void,
+    /// After a statement that ended, or returned its first row: SQLite may
+    /// commit an open write itself as soon as its last statement ends, so
+    /// the protocol prepares that commit now (#659). On an error the open
+    /// write is rolled back.
+    prepare_open_write: *const fn (context: *anyopaque) Error!void,
     /// `statement` finished or was reset, also just before it is finalized:
     /// commit what it wrote, and end the read transaction it owns, if any.
     /// It is still valid. An error: what it wrote is not saved.
@@ -1299,6 +1304,11 @@ pub const Statement = struct {
                 endStatementRead(connection_handle, self.handle) catch {};
                 return err;
             };
+            if (starts) if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
+                _ = c.sqlite3_reset(self.handle);
+                endStatementRead(connection_handle, self.handle) catch {};
+                return err;
+            };
             return .row;
         }
         var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
@@ -1310,6 +1320,9 @@ pub const Statement = struct {
         if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
             if (rc == c.SQLITE_DONE) result = err;
+        };
+        if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
+            if (result) |_| result = err else |_| {}
         };
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
         if (in_transaction) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
@@ -1352,8 +1365,11 @@ pub const Statement = struct {
         const rc = c.sqlite3_reset(self.handle);
         const err: ?Error = if (rc == c.SQLITE_OK) null else if (commits) connectionError(connection_handle, rc) else failed(connection_handle, rc);
         // SQLite's own error says why the write is not saved.
-        endStatementRead(connection_handle, self.handle) catch |end| return err orelse end;
+        const ended = endStatementRead(connection_handle, self.handle);
+        const prepared: Error!void = if (coordinatorOf(connection_handle)) |co| co.prepare_open_write(co.context) else {};
         if (err) |e| return e;
+        try ended;
+        try prepared;
     }
 
     /// Clear all currently bound SQL parameters on the statement.
