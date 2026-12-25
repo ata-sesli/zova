@@ -1353,6 +1353,158 @@ fn boundStores(db: *Database) !i64 {
     return queryInt(db, "select count(*) from main._zova_bound_stores");
 }
 
+/// A cut that changes the store list, for the next tests (#651).
+const ListChange = enum {
+    unbind,
+    bind,
+    /// Store `three` takes a new slot and `two` leaves its own.
+    swap,
+    /// Store `three` takes the slot `two` leaves.
+    reuse,
+
+    fn before(change: ListChange) []const []const u8 {
+        return if (change == .bind) &.{"one"} else &.{ "one", "two" };
+    }
+
+    fn after(change: ListChange) []const []const u8 {
+        return switch (change) {
+            .unbind => &.{"one"},
+            .bind => &.{ "one", "two" },
+            .swap, .reuse => &.{ "one", "three" },
+        };
+    }
+};
+
+/// `db` lists exactly `names`, and each name leads to its own store: its
+/// collection is there and no other store's.
+fn expectStores(db: *Database, names: []const []const u8) !void {
+    try db.begin();
+    defer db.commit() catch {};
+    if (try queryInt(db, "select count(*) from main._zova_bound_stores") != names.len) return error.StoreListed;
+    for (names) |name| {
+        const store = try (try db.storeView(.vector, name)).vectors();
+        for ([_][]const u8{ "one", "two", "three" }) |other| {
+            if (try store.hasVectorCollection(other) != std.mem.eql(u8, name, other)) return error.WrongStore;
+        }
+    }
+}
+
+/// A reader of the next tests. An open one (`held`) reads when it is told
+/// to; the other opens once.
+fn listReader(main: [:0]const u8, change: ListChange, held: bool, killed: bool) !void {
+    var db = Database.openWithOptions(main, .{ .read_only = true, .busy_timeout_ms = 5000 }) catch |err| {
+        std.debug.print("#651 {s}, reader open: {s}\n", .{ @tagName(change), @errorName(err) });
+        return err;
+    };
+    defer db.deinit();
+    if (held) {
+        try expectStores(&db, change.before());
+        try test_child.parent.send("o");
+        var byte: [1]u8 = undefined;
+        try test_child.parent.receive(&byte);
+    }
+    expectStores(&db, if (killed) change.before() else change.after()) catch |err| {
+        std.debug.print("#651 {s}, reader's read: {s}\n", .{ @tagName(change), @errorName(err) });
+        return err;
+    };
+}
+
+/// An applier is about to commit `change` while a reader has its first
+/// member list (`held` = false) or is open. The applier then dies in the
+/// commit, after it published and before its window closed, or finishes it.
+/// The reader must see the cut before a dead commit, in every store.
+/// `mutation` is the reader's.
+fn readerBesideListChange(change: ListChange, held: bool, killed: bool, mutation: [:0]const u8) !void {
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(change != .bind);
+    defer fixture.deinit();
+    switch (change) {
+        .unbind => try fixture.source.unbind("two"),
+        .bind => try fixture.source.bind("two"),
+        .swap => {
+            try fixture.source.bind("three");
+            try fixture.source.unbind("two");
+        },
+        .reuse => {
+            try fixture.source.unbind("two");
+            try fixture.source.bind("three");
+        },
+    }
+    const bytes = try fixture.source.cut();
+    defer a.free(bytes);
+    // It keeps the set open, so no child recovers it alone.
+    var holder = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer holder.deinit();
+    var reader: ?test_child.Child = null;
+    defer if (reader) |*child| child.kill();
+    if (held) {
+        reader = try cwal_child.spawn(listReader, .{ fixture.main, change, true, killed }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        var byte: [1]u8 = undefined;
+        try reader.?.receive(&byte);
+    }
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var paths: [4][:0]u8 = undefined;
+    for ([_][]const u8{ "a.standby-before_commit.reached", "a.standby-before_commit.go", "r.standby-members.reached", "r.standby-members.go" }, &paths) |name, *path| {
+        path.* = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/{s}", .{ fixture.dir, name }, 0);
+    }
+    const a_reached, const a_go, const r_reached, const r_go = paths;
+    var applier = try spawnStandby(fixture.main, &.{
+        .{ "CWAL_PAUSE", "standby-before_commit" }, .{ "CWAL_KILL", if (killed) "phase2" else "none" },
+        .{ "CWAL_PAUSE_DIR", fixture.dir },         .{ "CWAL_LABEL", "a" },
+    });
+    defer applier.kill();
+    try waitForFile(a_reached);
+    if (!held) {
+        // The applier lives, so this open recovers nothing.
+        reader = try cwal_child.spawn(listReader, .{ fixture.main, change, false, killed }, .{ .env = &.{
+            .{ "CWAL_PAUSE", "standby-members" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+            .{ "CWAL_MUTATE", mutation },
+        } });
+        try waitForFile(r_reached);
+    }
+    touch(a_go);
+    try testing.expectEqual(if (killed) Outcome.killed else Outcome.finished, try cwal_child.outcome(&applier));
+    if (held) try reader.?.send("g") else touch(r_go);
+    try reader.?.finish();
+    try expectStores(&holder, if (killed) change.before() else change.after());
+    // The next applier applies the change again; every reader sees it.
+    if (killed) try testing.expectEqual(Outcome.finished, blk: {
+        var again = try spawnStandby(fixture.main, &.{});
+        break :blk try cwal_child.outcome(&again);
+    });
+    try expectStores(&holder, change.after());
+}
+
+test "#651: a standby reader beside a dying applier's change of the store list sees one cut" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: ?anyerror = null;
+    for (std.enums.values(ListChange)) |change| for ([_]bool{ false, true }) |held| for ([_]bool{ true, false }) |killed| {
+        readerBesideListChange(change, held, killed, "") catch |err| {
+            std.debug.print("#651 {s}, held {}, killed {}: {s}\n", .{ @tagName(change), held, killed, @errorName(err) });
+            failed = failed orelse err;
+        };
+    };
+    if (failed) |err| return err;
+}
+
+test "#651 mutation: a standby reader that lists outside a cut follows the dead commit's list" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // At its open, and in the refresh of an open handle.
+    for ([_]bool{ false, true }) |held| {
+        const change: ListChange = if (held) .swap else .unbind;
+        if (readerBesideListChange(change, held, true, "standby-list-raw")) |_| return error.MutationNotCaught else |err| {
+            try testing.expectEqual(error.ChildFailed, err);
+        }
+    }
+}
+
 test "a dead applier's published commit is not finished: readers see the applied cut until redo applies it" {
     if (!cwal_set.available) return error.SkipZigTest;
     const a = testing.allocator;
