@@ -2810,6 +2810,27 @@ fn keptOverrides(main: [:0]const u8) !usize {
     return node.override_count;
 }
 
+/// Once the override is dropped, main's database file alone, without its
+/// WAL, names the set's own store: the next open lists the stores from the
+/// file. An open also refuses the old source's store, by its owner (#710),
+/// so `AdoptFixture.check` alone would not see a file with the old path.
+fn expectFileRoutes(main: [:0]const u8) !void {
+    if (try keptOverrides(main) != 0) return;
+    var uri_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const uri = try std.fmt.bufPrintSentinel(&uri_buffer, "file:{s}?immutable=1", .{main}, 0);
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(uri.ptr, &db, c.SQLITE_OPEN_READONLY | c.SQLITE_OPEN_URI, null));
+    var stmt: ?*c.sqlite3_stmt = null;
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "select path from _zova_bound_stores where name = 'vec'", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    var real: os.PathBuf = undefined;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const own = try std.fmt.bufPrint(&buffer, "{s}-stores/members/", .{os.realPath(main, &real).?});
+    if (!@import("zova_test_support.zig").testingPathStartsWith(std.mem.span(c.sqlite3_column_text(stmt, 0)), own)) return error.OldPathInFile;
+}
+
 extern "c" fn inotify_init1(flags: c_int) c_int;
 extern "c" fn inotify_add_watch(fd: c_int, path: [*:0]const u8, mask: u32) c_int;
 
@@ -2963,6 +2984,7 @@ fn sweepAdoptionRound(power_loss: bool, reader_first: bool, mutation: [:0]const 
                 .{ if (power_loss) "CWAL_POWERLOSS" else "CWAL_UNUSED", "1" },
             }, &job);
             if (outcome == .failed) return error.ChildFailed;
+            try expectFileRoutes(fixture.main);
             fixture.check(reader_first) catch |err| {
                 if (mutation.len == 0) std.debug.print("path adoption killed {d} events after its commit (power loss {}): {s}\n", .{ after, power_loss, @errorName(err) });
                 return err;
@@ -3106,9 +3128,7 @@ test "path adoption: a second promotion while an override is kept gives each set
 
 test "#416 mutations: an override dropped at the adoption's commit, or before main's database file is settled, is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    if (sweepAdoption(false, false, "path-adopt-drop-early")) |_| {
-        return error.MutationNotCaught;
-    } else |err| std.debug.print("path-adopt-drop-early caught: {s}\n", .{@errorName(err)});
+    try testing.expectError(error.OldPathInFile, sweepAdoption(false, false, "path-adopt-drop-early"));
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "path-adopt-unsettled";
     try expectCaught("path-adopt-unsettled", checkOverrideUntilSettled());
