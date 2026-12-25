@@ -92,3 +92,12 @@ fn emptyWal(path: [:0]const u8) Error!void {
     try db.exec("select 1 from sqlite_schema limit 1");
     try checkpointTruncate(&db, "main");
 }
+
+fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
+    var insert = try prepareSchemaSql(destination,
+        \\insert into {s}_zova_graph_nodes
+        \\  (node_key, graph_key, node_id)
+        \\values (?, ?, ?)
+    , .{schema.prefix()});
+    defer insert.deinit();
+}

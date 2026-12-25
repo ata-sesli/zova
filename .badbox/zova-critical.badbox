@@ -266,6 +266,22 @@ rule zig/checkpoint-on-unread-connection for zig {
   }
 }
 
+# #717: a split and a one-file copy inserted graph nodes and edges without their
+# keys. SQLite numbered them again, and keys that applications had stored named
+# other nodes.
+rule zig/graph-rows-copied-without-key for zig {
+  summary "Graph rows are copied without the keys they had"
+  find code(sql, args) `prepareSchemaSql(destination, sql, args)`
+  where text(sql) matches "insert into \\{s\\}_zova_graph(s[\\s\\\\]*\\(name|(_nodes|_edges|_edge_types)[\\s\\\\]*\\(graph_key)\\b"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Applications store node and edge keys; copy the key column, first in the list"
+    evidence "copies that number graph rows again"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -380,6 +396,14 @@ test zig/checkpoint-on-unread-connection "reports a checkpoint right after the o
   expect findings 1
 }
 test zig/checkpoint-on-unread-connection "accepts a read and a checked checkpoint" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/graph-rows-copied-without-key "reports a copy that numbers rows again" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/graph-rows-copied-without-key "accepts a copy of the keys" {
   input "fixtures/good.zig"
   expect findings 0
 }

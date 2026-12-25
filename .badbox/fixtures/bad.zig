@@ -71,3 +71,12 @@ fn emptyWal(path: [:0]const u8) Error!void {
     if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
     if (sqlite.c.sqlite3_wal_checkpoint_v2(handle, "main", sqlite.c.SQLITE_CHECKPOINT_TRUNCATE, null, null) != sqlite.c.SQLITE_OK) return error.Busy;
 }
+
+fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
+    var insert = try prepareSchemaSql(destination,
+        \\insert into {s}_zova_graph_nodes
+        \\  (graph_key, node_id)
+        \\values (?, ?)
+    , .{schema.prefix()});
+    defer insert.deinit();
+}

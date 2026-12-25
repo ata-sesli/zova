@@ -17,6 +17,7 @@ const convertSqliteToZova = zova.convertSqliteToZova;
 const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 const createObjectStore = @import("database/lifecycle.zig").createObjectStore;
 const createVectorStore = @import("database/lifecycle.zig").createVectorStore;
+const CommitProtocol = Database.CommitProtocol;
 const Database = zova.Database;
 const defaultIo = @import("database/paths.zig").defaultIo;
 const ensureBoundStoreTable = @import("database/lifecycle.zig").ensureBoundStoreTable;
@@ -2228,6 +2229,163 @@ test "split graph store and operational copies preserve graph storage and traver
         defer neighbors.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings("external", neighbors.items[0].node_id);
         try std.testing.expectEqualStrings("object", neighbors.items[1].node_id);
+    }
+}
+
+/// The three copies that hold the stores inline, and a restore into memory.
+const InlineCopies = struct {
+    copies: [4]Database,
+
+    fn take(db: *Database, path: [:0]const u8, sub_path: []const u8) !InlineCopies {
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const backup = try testingDbPath(&buffers[0], sub_path, "inline-backup.zova");
+        const compact = try testingDbPath(&buffers[1], sub_path, "inline-compact.zova");
+        const restored = try testingDbPath(&buffers[2], sub_path, "inline-restore.zova");
+        try db.backupTo(backup, .{});
+        try db.compactTo(compact, .{});
+        try restoreBackup(path, restored, .{});
+        var result: InlineCopies = undefined;
+        result.copies[0] = try Database.open(backup);
+        errdefer result.copies[0].deinit();
+        result.copies[1] = try Database.open(compact);
+        errdefer result.copies[1].deinit();
+        result.copies[2] = try Database.open(restored);
+        errdefer result.copies[2].deinit();
+        result.copies[3] = try restoreBackupToMemory(path, .{});
+        return result;
+    }
+
+    fn deinit(self: *InlineCopies) void {
+        for (&self.copies) |*copy| copy.deinit();
+    }
+};
+
+fn expectGraphKeys(db: *Database, node_keys: []const i64, node_ids: []const []const u8, edge_keys: []const i64) !void {
+    var nodes = try db.graphNodesGetManyKeyed(std.testing.allocator, "g", node_keys);
+    defer nodes.deinit(std.testing.allocator);
+    for (nodes.items, node_ids) |node, id| {
+        try std.testing.expect(node.found);
+        try std.testing.expectEqualStrings(id, node.node_id.?);
+    }
+    var edges = try db.graphEdgesGetManyKeyed(std.testing.allocator, "g", edge_keys);
+    defer edges.deinit(std.testing.allocator);
+    for (edges.items, [_][]const u8{ "knows", "likes" }, [_]usize{ 0, 2 }, [_]usize{ 1, 1 }) |edge, edge_type, from, to| {
+        try std.testing.expect(edge.found);
+        try std.testing.expectEqualStrings(edge_type, edge.edge_type.?);
+        try std.testing.expectEqual(node_keys[from], edge.source_node_key);
+        try std.testing.expectEqual(node_keys[to], edge.target_node_key);
+    }
+}
+
+test "a split and every inline copy keep graph node and edge keys, and unused edge types (#717)" {
+    for ([_]CommitProtocol{ .plain_wal, .cwal }) |protocol| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "keys.zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "keys-store.zova");
+
+        var db = try Database.createWithOptions(main_path, .{ .commit_protocol = protocol });
+        defer db.deinit();
+        // Every table loses a row, so its keys have a gap.
+        try db.createGraph("gone");
+        try db.createGraph("g");
+        var node_keys: [4]i64 = undefined;
+        try db.putGraphNodesKeyed(&.{
+            .{ .graph_name = "g", .node_id = "bob", .kind = "person" },
+            .{ .graph_name = "g", .node_id = "dave", .kind = "person" },
+            .{ .graph_name = "g", .node_id = "carol", .kind = "person" },
+            .{ .graph_name = "g", .node_id = "alice", .kind = "person" },
+        }, &node_keys);
+        var edge_keys: [4]i64 = undefined;
+        try db.putGraphEdgesKeyed(&.{
+            .{ .graph_name = "g", .from_node_id = "bob", .edge_type = "unused", .to_node_id = "dave" },
+            .{ .graph_name = "g", .from_node_id = "dave", .edge_type = "knows", .to_node_id = "carol" },
+            .{ .graph_name = "g", .from_node_id = "carol", .edge_type = "other", .to_node_id = "alice" },
+            .{ .graph_name = "g", .from_node_id = "alice", .edge_type = "likes", .to_node_id = "carol" },
+        }, &edge_keys);
+        try db.deleteGraph("gone");
+        try db.deleteGraphNode("g", "bob");
+        try db.deleteGraphEdge(.{ .graph_name = "g", .from_node_id = "carol", .edge_type = "other", .to_node_id = "alice" });
+        const kept_edges = [_]i64{ edge_keys[1], edge_keys[3] };
+        const ids = [_][]const u8{ "dave", "carol", "alice" };
+        const types = "select coalesce(sum(edge_type_key * (case name when 'unused' then 1 when 'knows' then 10 when 'other' then 100 else 1000 end)), 0) from ";
+        const types_before = try testingCount(&db, types ++ "_zova_graph_edge_types");
+        const graph_before = try testingCount(&db, "select graph_key from _zova_graphs");
+        try expectGraphKeys(&db, node_keys[1..], &ids, &kept_edges);
+
+        _ = try db.splitGraphStore(store_path);
+        // The same handle, whose statements were prepared before the split.
+        try expectGraphKeys(&db, node_keys[1..], &ids, &kept_edges);
+        try std.testing.expectEqual(types_before, try testingCount(&db, types ++ "graph_store._zova_graph_edge_types"));
+        try std.testing.expectEqual(graph_before, try testingCount(&db, "select graph_key from graph_store._zova_graphs"));
+
+        var inlined: InlineCopies = try .take(&db, main_path, tmp.sub_path[0..]);
+        defer inlined.deinit();
+        for (&inlined.copies) |*copy| {
+            try expectGraphKeys(copy, node_keys[1..], &ids, &kept_edges);
+            try std.testing.expectEqual(types_before, try testingCount(copy, types ++ "_zova_graph_edge_types"));
+            // A new row takes a key that no row has.
+            var key: [1]i64 = undefined;
+            try copy.putGraphNodesKeyed(&.{.{ .graph_name = "g", .node_id = "erin", .kind = "person" }}, &key);
+            try std.testing.expect(std.mem.findScalar(i64, node_keys[1..], key[0]) == null);
+            try expectGraphKeys(copy, node_keys[1..], &ids, &kept_edges);
+        }
+    }
+}
+
+test "a split and every inline copy take objects and loose chunks of both profiles, and refuse a damaged chunk (#718)" {
+    const allocator = std.testing.allocator;
+    const bytes = try allocator.alloc(u8, 3 * 1024 * 1024 + 17);
+    defer allocator.free(bytes);
+    var random = std.Random.DefaultPrng.init(718);
+    random.random().bytes(bytes);
+    const loose = bytes[5..][0 .. 1024 * 1024];
+    for ([_]CommitProtocol{ .plain_wal, .cwal }) |protocol| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "profiles.zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "profiles-store.zova");
+
+        var db = try Database.createWithOptions(main_path, .{ .commit_protocol = protocol });
+        defer db.deinit();
+        const streamed = try db.putObjectWithOptions(bytes, .{ .profile = .streaming });
+        const default = try db.putObject(bytes[1..]);
+        try db.putObjectChunkWithOptions(objectChunkId(loose), loose, .{ .profile = .streaming });
+        try db.putObjectChunk(objectChunkId("small"), "small");
+
+        // A damaged large chunk is refused, and the split leaves main as it was.
+        try db.exec("create temp table saved as select chunk_hash, data from _zova_chunks where size_bytes > 65536 and encoding = 0 limit 1");
+        try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from saved"));
+        try db.exec("update _zova_chunks set data = zeroblob(size_bytes) where chunk_hash = (select chunk_hash from saved)");
+        try std.testing.expectError(error.ObjectCorrupt, db.splitObjectStore(store_path));
+        try db.exec("update _zova_chunks set data = (select data from saved) where chunk_hash = (select chunk_hash from saved)");
+
+        _ = try db.splitObjectStore(store_path);
+        var inlined: InlineCopies = try .take(&db, main_path, tmp.sub_path[0..]);
+        defer inlined.deinit();
+        var readers: [5]*Database = undefined;
+        readers[0] = &db;
+        for (&inlined.copies, readers[1..]) |*copy, *reader| reader.* = copy;
+        for (readers) |reader| {
+            var first = try reader.getObject(allocator, streamed);
+            defer first.deinit(allocator);
+            try std.testing.expectEqualSlices(u8, bytes, first.bytes);
+            var second = try reader.getObject(allocator, default);
+            defer second.deinit(allocator);
+            try std.testing.expectEqualSlices(u8, bytes[1..], second.bytes);
+            var chunk = try reader.getObjectChunk(allocator, objectChunkId(loose));
+            defer chunk.deinit(allocator);
+            try std.testing.expectEqualSlices(u8, loose, chunk.bytes);
+            try std.testing.expect(try reader.hasObjectChunk(objectChunkId("small")));
+        }
+
+        // The same for a copy out of the store.
+        try db.exec("update object_store._zova_chunks set data = zeroblob(size_bytes) where chunk_hash = (select chunk_hash from saved)");
+        const damaged = try testingDbPath(&buffers[2], tmp.sub_path[0..], "profiles-damaged.zova");
+        try std.testing.expectError(error.ObjectCorrupt, db.backupTo(damaged, .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(defaultIo(), damaged, .{}));
     }
 }
 
