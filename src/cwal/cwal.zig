@@ -6307,7 +6307,10 @@ pub const Conn = struct {
         if (conn.main_id) |main| {
             if (there) |other| if (other.same(main)) return .ours;
             // Main was renamed, and perhaps another database took its name.
-            const moved = record.dev == main.dev and record.ino == main.ino;
+            // The recorded database existed when the record was written, so a
+            // main created after that only got a deleted one's inode number.
+            const older = main.btime != 0 and main.btime <= os.writtenNs(fd) orelse 0;
+            const moved = record.dev == main.dev and record.ino == main.ino and (older or fault.mutated("own-inode-only"));
             if (moved and (there == null or there.?.ino != main.ino)) return .ours;
         }
         return if (there == null) .gone else .other;

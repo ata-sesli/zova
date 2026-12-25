@@ -4994,10 +4994,14 @@ const OwnerScenario = struct {
     }
     /// The commit of a `write_pair` job.
     fn writeLast(db: *Database) !void {
+        try writePair(db, "last");
+    }
+    /// A commit over main and the store.
+    fn writePair(db: *Database, comptime id: [:0]const u8) !void {
         const img = try (try db.storeView(.vector, "img")).vectors();
         try db.begin();
-        try db.exec("insert into t values('last')");
-        try img.putVector("mine", "last", .{ .f32 = &.{ 1, 2 } });
+        try db.exec("insert into t values('" ++ id ++ "')");
+        try img.putVector("mine", id, .{ .f32 = &.{ 1, 2 } });
         try db.commit();
     }
     fn killWrite(s: *const OwnerScenario, point: [:0]const u8) !void {
@@ -5515,6 +5519,89 @@ test "#710 a database moved after its bind died" {
             try s.checkB(.closed, null);
         }
     };
+}
+
+/// The store's record as if the database it names had had the inode number
+/// that `a`'s main, a file created after the record, has now.
+fn reuseInode(s: *const OwnerScenario) !void {
+    var name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buffer, "{s}-cwal-own", .{s.store});
+    const cwd = std.Io.Dir.cwd();
+    const record = try cwd.readFileAlloc(testing.io, name, testing.allocator, .limited(4096));
+    defer testing.allocator.free(record);
+    const written = (try cwd.statFile(testing.io, name, .{})).mtime;
+    const path_end = std.mem.lastIndexOfScalar(u8, record[0 .. record.len - 1], '\n').?;
+    try testing.expect(std.mem.endsWith(u8, record[0..path_end], "b.zova"));
+    const id = cwal.fileId(s.a.ptr).?;
+    var buffer: [4096]u8 = undefined;
+    const reused = try std.fmt.bufPrint(&buffer, "{s}\n{d}:{d}\n", .{ record[0..path_end], id.dev, id.ino });
+    try cwd.writeFile(testing.io, .{ .sub_path = name, .data = reused });
+    var file = try cwd.openFile(testing.io, name, .{ .mode = .read_write });
+    defer file.close(testing.io);
+    try file.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = written } });
+}
+
+/// `a`'s bind or unbind of the store dies at `point`. `b` binds the store,
+/// commits to it and ends as `end`. Then `b` is deleted, and `a` is moved by
+/// a copy that gets the inode number `b` had: `a` must not take the store for
+/// its own.
+fn reusedInode(b_replicates: bool, point: [:0]const u8, end: ListedEnd) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(false, b_replicates);
+    defer s.deinit();
+    const unbind = std.mem.startsWith(u8, point, "unbind");
+    if (unbind) {
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            try db.bindNamedStore(.vector, "img", s.store);
+        }
+        const j = unbindJob(&s);
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &j));
+    } else try s.kill(s.a, point);
+    {
+        var swapped = s;
+        std.mem.swap([:0]const u8, &swapped.a, &swapped.b);
+        try end.prepare(&swapped);
+    }
+    try deleteDatabase(s.b);
+    // A file system's clock may stand still for some milliseconds.
+    try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const moved = try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "moved.zova");
+    try moveDatabase(s.a, moved, true);
+    s.a = moved;
+    try reuseInode(&s);
+    const before = try storeFiles(testing.allocator, s.store);
+    defer testing.allocator.free(before);
+    // Nothing shows whose the commits in the store's WAL are, so a dead
+    // bind's key does not take them.
+    if (end == .died and !unbind) {
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(s.a));
+        try expectDetail(error.CommitSetNeedsRepair, &.{s.store});
+    } else try s.checkA();
+    const after = try storeFiles(testing.allocator, s.store);
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.eql(u8, before, after));
+}
+
+test "#710 a deleted database whose inode number another one's main got: the other one leaves the store alone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for ([_]bool{ false, true }) |b_replicates| for ([_][:0]const u8{ "bind-pending", "bind-attached", "unbind-committed" }) |point| for ([_]ListedEnd{ .closed, .died }) |end| {
+        reusedInode(b_replicates, point, end) catch |err| {
+            failed += 1;
+            std.debug.print("#710 inode, b replicates={} a dies at {s}, b {t}: {t}\n", .{ b_replicates, point, end, err });
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "#710 mutation: the inode number alone taken for a moved database is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "own-inode-only" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    if (reusedInode(false, "bind-pending", .closed)) |_| return error.MutationNotCaught else |_| {}
 }
 
 test "#710 a database and its store moved together after the bind died: the store can be bound at its new place" {
@@ -6379,6 +6466,56 @@ test "#716 a salvage of a database whose store another database has reads the re
     };
 }
 
+// A plain main and a protected store whose last commits are in its hidden
+// WAL.
+test "#716 a salvage of a set with a protected store has the commits in the store's hidden WAL" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |later| try salvageHidden(later);
+}
+
+fn salvageHidden(later: bool) !void {
+    errdefer std.debug.print("#716 hidden WAL, refused={}\n", .{later});
+    var s: OwnerScenario = undefined;
+    try s.init(true, false);
+    defer s.deinit();
+    try ListedEnd.prepare(.closed, &s);
+    const names = [_][]const u8{ "", cwal_set.hidden_wal_suffix };
+    var held: [names.len][]u8 = @splat(&.{});
+    defer for (held) |bytes| testing.allocator.free(bytes);
+    const cwd = std.Io.Dir.cwd();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try (try (try db.storeView(.vector, "img")).vectors()).putVector("mine", "hidden", .{ .f32 = &.{ 5, 6 } });
+        for (names, &held) |suffix, *bytes| bytes.* = try cwd.readFileAlloc(testing.io, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ s.store, suffix }), testing.allocator, .limited(64 << 20));
+        try testing.expect(std.mem.find(u8, held[0], "hidden") == null and std.mem.find(u8, held[1], "hidden") != null);
+        if (later) try OwnerScenario.writePair(&db, "later");
+    }
+    // With `later`, main has a commit that the store's files, put back, lack:
+    // the set is refused.
+    try protect.unprotect(s.a, null);
+    for (names, held) |suffix, bytes| try cwd.writeFile(testing.io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ s.store, suffix }), .data = bytes });
+    try testing.expect(!try cwal_set.isProtected(s.a) and try cwal_set.isProtected(s.store));
+    const before = try listedFiles(&s);
+    defer freeListed(before);
+    {
+        var db = try Database.openRefusedCwalSetForSalvageWithExtensions(s.a, .{});
+        defer db.deinit();
+        const view = try (try db.storeView(.vector, "img")).vectors();
+        try testing.expect(try view.hasVector("mine", "last") and try view.hasVector("mine", "hidden"));
+    }
+    try expectListedUnchanged(&s, before);
+    if (Database.open(s.a)) |opened| {
+        var db = opened;
+        db.deinit();
+        try testing.expect(!later);
+    } else |err| {
+        try testing.expectEqual(error.CommitSetNeedsRepair, err);
+        try testing.expect(later);
+    }
+}
+
 fn deleteDatabase(path: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(testing.io, std.fs.path.dirname(path).?, .{ .iterate = true });
     defer dir.close(testing.io);
@@ -6389,7 +6526,7 @@ fn deleteDatabase(path: []const u8) !void {
     }
     var it = dir.iterate();
     while (try it.next(testing.io)) |entry| if (std.mem.startsWith(u8, entry.name, std.fs.path.basename(path))) try names.append(testing.allocator, try testing.allocator.dupe(u8, entry.name));
-    for (names.items) |name| try dir.deleteFile(testing.io, name);
+    for (names.items) |name| try dir.deleteTree(testing.io, name);
 }
 
 test "#710 a refused open after a torn unbind: the second open gives the same result and changes nothing more" {

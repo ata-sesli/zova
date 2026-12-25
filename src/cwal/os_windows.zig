@@ -501,13 +501,25 @@ pub fn fileId(path: [*:0]const u8) Error!FileId {
     defer close(fd);
     var info: ByHandle = undefined;
     try check(k32.GetFileInformationByHandle(handle(fd), &info));
-    const since = info.created.ticks() - epoch_ticks;
     return .{
         .dev = info.volume,
         .ino = @as(u64, info.index_high) << 32 | info.index_low,
         .links = info.links,
-        .btime = if (since <= 0) 0 else @as(u64, @intCast(since)) *% ns_per_tick,
+        .btime = sinceEpoch(info.created),
     };
+}
+
+/// A file time as nanoseconds since the epoch; 0 (unknown) for none.
+fn sinceEpoch(time: FileTime) u64 {
+    const since = time.ticks() - epoch_ticks;
+    return if (since <= 0) 0 else @as(u64, @intCast(since)) *% ns_per_tick;
+}
+
+/// When an open file was last written, as `FileId.btime`; null if that
+/// fails.
+pub fn writtenNs(fd: c_int) ?u64 {
+    var info: ByHandle = undefined;
+    return if (k32.GetFileInformationByHandle(handle(fd), &info) == 0) null else sinceEpoch(info.written);
 }
 
 /// 1970 in the system's file times, which count 100 ns from 1601.

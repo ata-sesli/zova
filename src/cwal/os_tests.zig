@@ -192,7 +192,12 @@ test "os: a stamp changes with the file" {
     // More than a tick of any system's clock.
     os.sleepNs(50 * std.time.ns_per_ms);
     const fd = try os.open(f, .{ .access = .write });
+    // Written when it was created, or later in the same tick.
+    const created = (try os.fileId(f)).btime;
+    const written = os.writtenNs(fd).?;
+    try testing.expect(created <= written);
     try testing.expectEqual(@as(isize, 3), os.pwrite(fd, "two", 3, 0));
+    try testing.expect(written < os.writtenNs(fd).?);
     os.close(fd);
     const after = os.fileStamp(f).?;
     try testing.expectEqual(before.size, after.size);
