@@ -792,8 +792,9 @@ size leaves the transaction in doubt.
    usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
    and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
-   success its changes are durable but invisible, and every member it wrote
-   is held until the transaction is resolved. Without an open preparable
+   success its changes are durable but invisible, and every member it
+   declared, for reading or writing, is held until the transaction is
+   resolved: see [Holds and Busy](#holds-and-busy). Without an open preparable
    transaction it fails with `Misuse`, and any other open transaction stays
    open.
 3. `resolvePrepared(xid, commit | abort)` records the decision and releases
@@ -972,7 +973,16 @@ unresolved prepared transaction is never discarded.
 
 ### Holds and Busy
 
-While a transaction is prepared, the members it wrote are held.
+While a transaction is prepared, every member it declared is held, also one
+that it did not write. Declare a member only when the transaction needs it:
+declaring main as a read, for example, stops every write to main until the
+transaction is resolved.
+
+| Beside a prepared transaction | A member it wrote | A member it declared but did not write |
+|---|---|---|
+| Reads | go on, and see the last committed state | go on |
+| Writes | `Busy` | `Busy` |
+| Preparing another transaction that declared the member and did not write it | `Busy` | goes on |
 
 - A prepared-member write refusal returns ZOVA_BUSY immediately, regardless of the configured busy timeout.
 - The transaction remains open and may continue operating on other members, subject to normal isolation checks.
