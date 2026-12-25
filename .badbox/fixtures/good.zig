@@ -102,6 +102,16 @@ fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
     defer insert.deinit();
 }
 
+fn installRows(db: *sqlite.Database) Error!void {
+    const started = try db.startSavepoint("extension_lifecycle");
+    errdefer db.undoSavepoint("extension_lifecycle", started);
+    try insertRows(db);
+}
+
+fn callerSavepoint(self: *Database, name: []const u8) Error!void {
+    try self.sqlite_db.savepoint(name);
+}
+
 fn reserveNames(publication: *Publication, main: [:0]const u8) Error!void {
     try copy_files.checkName(main, null);
     try publication.reserve(0, main);

@@ -4321,8 +4321,7 @@ pub const Database = struct {
     /// transaction, else a transaction declared with `footprint` (#313).
     fn beginBatchMutation(self: *Database, footprint: Footprint) Error!BatchMutationScope {
         if (hasActiveTransaction(&self.sqlite_db)) {
-            try self.sqlite_db.savepoint(batch_mutation_savepoint);
-            return .savepoint;
+            return .{ .savepoint = try self.sqlite_db.startSavepoint(batch_mutation_savepoint) };
         }
         try self.sqlite_db.beginDeclared(footprint);
         return .transaction;
@@ -4338,7 +4337,9 @@ pub const Database = struct {
     fn rollbackBatchMutation(self: *Database, scope: BatchMutationScope) Error!void {
         switch (scope) {
             .transaction => try self.sqlite_db.rollback(),
-            .savepoint => {
+            .savepoint => |started| {
+                // As `undoSavepoint`, but it never releases what it could not undo.
+                if (started and self.sqlite_db.conflicted()) return self.sqlite_db.rollback();
                 try self.sqlite_db.rollbackToSavepoint(batch_mutation_savepoint);
                 try self.sqlite_db.releaseSavepoint(batch_mutation_savepoint);
             },

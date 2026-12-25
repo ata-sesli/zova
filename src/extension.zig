@@ -321,11 +321,10 @@ pub fn install(db: *sqlite.Database, registry: Registry, name: []const u8, valid
     var before_objects = try listSchemaObjects(std.heap.c_allocator, db);
     defer before_objects.deinit(std.heap.c_allocator);
 
-    try db.savepoint("extension_lifecycle");
+    const started = try db.startSavepoint("extension_lifecycle");
     var released = false;
     errdefer if (!released) {
-        db.rollbackToSavepoint("extension_lifecycle") catch {};
-        db.releaseSavepoint("extension_lifecycle") catch {};
+        db.undoSavepoint("extension_lifecycle", started);
     };
 
     try registry.invoke(extension, db, .install);
@@ -364,10 +363,9 @@ pub fn rebuild(allocator: std.mem.Allocator, db: *sqlite.Database, registry: Reg
     const sql_scope = try plugin.operations.begin(db, name);
     var success = false;
     defer sql_scope.finish(success);
-    try db.savepoint("extension_rebuild");
+    const started = try db.startSavepoint("extension_rebuild");
     errdefer {
-        db.rollbackToSavepoint("extension_rebuild") catch {};
-        db.releaseSavepoint("extension_rebuild") catch {};
+        db.undoSavepoint("extension_rebuild", started);
     }
     var installed = try loadInfo(allocator, db, name);
     defer installed.deinit(allocator);
@@ -404,10 +402,9 @@ pub fn upgrade(allocator: std.mem.Allocator, db: *sqlite.Database, registry: Reg
     const sql_scope = try plugin.operations.begin(db, name);
     var sql_success = false;
     defer sql_scope.finish(sql_success);
-    try db.savepoint("extension_upgrade");
+    const started = try db.startSavepoint("extension_upgrade");
     errdefer {
-        db.rollbackToSavepoint("extension_upgrade") catch {};
-        db.releaseSavepoint("extension_upgrade") catch {};
+        db.undoSavepoint("extension_upgrade", started);
     }
     var installed = try loadInfo(allocator, db, name);
     defer installed.deinit(allocator);
@@ -460,11 +457,10 @@ pub fn drop(db: *sqlite.Database, registry: Registry, name: []const u8, validate
     const sql_scope = try plugin.operations.begin(db, name);
     defer sql_scope.finish(false);
 
-    try db.savepoint("extension_lifecycle");
+    const started = try db.startSavepoint("extension_lifecycle");
     var released = false;
     errdefer if (!released) {
-        db.rollbackToSavepoint("extension_lifecycle") catch {};
-        db.releaseSavepoint("extension_lifecycle") catch {};
+        db.undoSavepoint("extension_lifecycle", started);
     };
 
     try registry.invoke(extension, db, .drop);
@@ -625,10 +621,9 @@ pub fn salvageInstalled(
     if (destination) |dest| if (dest.handle == source.handle) return error.ExtensionInvalid;
     // Pin source metadata and rows together. Even a native plan hook's accidental
     // source writes are provisional and discarded, preserving earlier work.
-    try source.savepoint("extension_salvage_source");
+    const started = try source.startSavepoint("extension_salvage_source");
     defer {
-        source.rollbackToSavepoint("extension_salvage_source") catch {};
-        source.releaseSavepoint("extension_salvage_source") catch {};
+        source.undoSavepoint("extension_salvage_source", started);
     }
     var list = try listInstalled(allocator, source);
     defer list.deinit(allocator);
@@ -687,11 +682,10 @@ fn runCopySalvageHook(
     var before_objects = try listSchemaObjects(allocator, destination);
     defer before_objects.deinit(allocator);
 
-    try destination.savepoint("extension_salvage");
+    const started = try destination.startSavepoint("extension_salvage");
     var released = false;
     defer if (!released) {
-        destination.rollbackToSavepoint("extension_salvage") catch {};
-        destination.releaseSavepoint("extension_salvage") catch {};
+        destination.undoSavepoint("extension_salvage", started);
     };
 
     const result = try invokeSalvageHook(extension, portable, .{

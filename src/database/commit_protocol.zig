@@ -132,6 +132,43 @@ pub fn removeLeftovers(db: *sqlite.Database, schemas: []const [:0]const u8) Erro
     try db.exec("delete from main._zova_meta where key = '" ++ meta_key ++ "'");
 }
 
+/// The browser package's import (#687): turn the CWAL copy at `path`, one
+/// file that no connection has open, into a database without CWAL. Leaves
+/// every other file as it is; the open that follows judges it. An import
+/// that fails or stops here is removed, so this needs no crash safety.
+///
+/// A file of a replicating database, or one whose bind or unbind did not
+/// finish, is not a finished copy: `UnsupportedZovaVersion`.
+pub fn importCopy(path: [:0]const u8) Error!void {
+    var db = try sqlite.Database.openWithFlags(path, .read_write);
+    defer db.deinit();
+    // The browser has no shared memory. SQLite reads a file whose header
+    // says WAL without it only under this mode, set before the first read.
+    try db.exec("pragma locking_mode=exclusive");
+    if (!(sqliteFlagSet(&db) catch return)) return;
+    // Another protocol, `cwal-1` included: the open refuses it.
+    const value = try metadataValueAlloc(std.heap.c_allocator, &db, meta_key) orelse return;
+    defer std.heap.c_allocator.free(value);
+    if (!std.mem.eql(u8, value, cwal_value)) return;
+    const cwal_set = @import("cwal_set.zig");
+    for ([_][]const u8{ replication_identity.meta_key, cwal_set.pending_bind_key, cwal_set.pending_unbind_key }) |key| {
+        const left = try metadataValueAlloc(std.heap.c_allocator, &db, key) orelse continue;
+        std.heap.c_allocator.free(left);
+        @import("filesystem.zig").setDetail(error.UnsupportedZovaVersion, "the file is not a finished copy of a CWAL database (it has {s}); import a copy that `zova backup` made", .{key});
+        return error.UnsupportedZovaVersion;
+    }
+    {
+        var mode = try db.prepare("pragma main.journal_mode=delete");
+        defer mode.deinit();
+        if (try mode.step() != .row or !std.mem.eql(u8, mode.columnText(0), "delete")) return error.Busy;
+    }
+    try db.begin();
+    errdefer db.rollback() catch {};
+    try removeLeftovers(&db, &.{"main"});
+    try db.exec("pragma main.application_id = 0");
+    try db.commit();
+}
+
 fn readApplicationId(db: *sqlite.Database) Error!i64 {
     var stmt = try db.prepare("pragma main.application_id");
     defer stmt.deinit();

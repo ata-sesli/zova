@@ -10,6 +10,7 @@
 //!
 //!   create DIR STORES BOUND      STORES files, s1..sBOUND bound
 //!   create-split DIR STORES      main holds collection c; no store bound
+//!                                (neither syncs SQLite's files, `NoSync`)
 //!   writer DIR TAG SEED COUNT [PAUSEMS]
 //!                                prints `ack <key>` after each commit,
 //!                                then sleeps PAUSEMS (S4 soak pacing)
@@ -54,6 +55,7 @@ const replication = @import("replication.zig");
 const os = cwal.os;
 
 const Database = zova.Database;
+const c = @import("sqlite.zig").c;
 const gpa = std.heap.c_allocator;
 
 extern "c" fn fgets(buf: [*]u8, size: c_int, stream: *std.c.FILE) ?[*]u8;
@@ -114,7 +116,57 @@ fn retriable(err: anyerror) bool {
     };
 }
 
+/// The default VFS without its syncs, for the rest of this process. `create`
+/// ends before the crash a test is about, and its process is never the one
+/// that crashes, so its syncs prove nothing: 5,000 for a set of 30 files,
+/// two minutes on a Windows runner (#305).
+const NoSync = struct {
+    var vfs: c.sqlite3_vfs = undefined;
+    var base: *c.sqlite3_vfs = undefined;
+    /// The methods of the base VFS's files, which it picks per file, and the
+    /// same ones without a sync.
+    var from: [4]?*const c.sqlite3_io_methods = @splat(null);
+    var to: [4]c.sqlite3_io_methods = undefined;
+
+    /// Before the first open: the CWAL VFS copies the one it finds then, by
+    /// a name that this one keeps.
+    fn install() !void {
+        base = c.sqlite3_vfs_find(null) orelse return error.NoVfs;
+        vfs = base.*;
+        vfs.pNext = null;
+        vfs.xOpen = open;
+        vfs.xDelete = delete;
+        if (c.sqlite3_vfs_register(&vfs, 1) != c.SQLITE_OK) return error.NoVfs;
+    }
+
+    fn open(_: ?*c.sqlite3_vfs, name: [*c]const u8, file: ?*c.sqlite3_file, flags: c_int, out_flags: [*c]c_int) callconv(.c) c_int {
+        const rc = base.xOpen.?(base, name, file, flags, out_flags);
+        const methods: *const c.sqlite3_io_methods = file.?.pMethods orelse return rc;
+        for (&from, &to) |*known, *without| {
+            if (known.* == null) {
+                known.* = methods;
+                without.* = methods.*;
+                without.xSync = sync;
+            }
+            if (known.* == methods) {
+                file.?.pMethods = without;
+                break;
+            }
+        }
+        return rc;
+    }
+
+    fn sync(_: ?*c.sqlite3_file, _: c_int) callconv(.c) c_int {
+        return c.SQLITE_OK;
+    }
+
+    fn delete(_: ?*c.sqlite3_vfs, name: [*c]const u8, _: c_int) callconv(.c) c_int {
+        return base.xDelete.?(base, name, 0);
+    }
+};
+
 fn create(dir: []const u8, stores: usize, bound: usize, split: bool) !void {
+    try NoSync.install();
     for (1..stores + 1) |i| try zova.createVectorStore(storePath(dir, i));
     var db = try Database.create(mainPath(dir));
     defer db.deinit();

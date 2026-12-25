@@ -282,6 +282,22 @@ rule zig/graph-rows-copied-without-key for zig {
   }
 }
 
+# #738: a call opened its own savepoint, which started the transaction. After a
+# conflict it only rolled back to that savepoint, so the handle returned
+# `Conflict` for everything until the application rolled back.
+rule zig/own-savepoint-start-unseen for zig {
+  summary "A call opens its own savepoint without seeing whether that starts the transaction"
+  find code(db, name) `db.savepoint(name)`
+  where text(name) matches "^(\"|[a-z_]+_savepoint$)"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "After a conflict, a call has to end the transaction it started; use `startSavepoint` and `undoSavepoint`"
+    evidence "savepoints of the call's own"
+  }
+}
+
 # #749: `migrate` reserved its new names without looking for what a deleted
 # database left there. SQLite replayed that database's WAL into the migrated
 # file, and beside its prepares or replication state the new set did not open.
@@ -424,6 +440,14 @@ test zig/graph-rows-copied-without-key "reports a copy that numbers rows again" 
   expect findings 1
 }
 test zig/graph-rows-copied-without-key "accepts a copy of the keys" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/own-savepoint-start-unseen "reports a savepoint whose start is not looked at" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/own-savepoint-start-unseen "accepts startSavepoint and the caller's savepoint" {
   input "fixtures/good.zig"
   expect findings 0
 }

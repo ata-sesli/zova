@@ -81,7 +81,7 @@ pub const ScanResult = struct {
 /// operation that joins a caller-owned transaction uses an internal savepoint
 /// so a failed batch rolls back only its own partial mutations while leaving
 /// the caller's prior work intact.
-const KvMutationScope = enum { transaction, savepoint };
+const KvMutationScope = @import("database/types.zig").BatchMutationScope;
 const kv_batch_savepoint = "zova_kv_batch";
 
 const SingleStatement = enum {
@@ -492,8 +492,7 @@ fn validateBatchKeys(keys: []const []const u8) Error!void {
 /// database/footprint.zig).
 fn beginMutation(self: *Database) Error!KvMutationScope {
     if (hasActiveTransaction(self.sqlite_db)) {
-        try self.sqlite_db.savepoint(kv_batch_savepoint);
-        return .savepoint;
+        return .{ .savepoint = try self.sqlite_db.startSavepoint(kv_batch_savepoint) };
     }
     try self.sqlite_db.beginDeclared(.main);
     return .transaction;
@@ -509,7 +508,9 @@ fn finishMutation(self: *Database, scope: KvMutationScope) Error!void {
 fn rollbackMutation(self: *Database, scope: KvMutationScope) Error!void {
     switch (scope) {
         .transaction => try self.sqlite_db.rollback(),
-        .savepoint => {
+        .savepoint => |started| {
+            // As `undoSavepoint`, but it never releases what it could not undo.
+            if (started and self.sqlite_db.conflicted()) return self.sqlite_db.rollback();
             try self.sqlite_db.rollbackToSavepoint(kv_batch_savepoint);
             try self.sqlite_db.releaseSavepoint(kv_batch_savepoint);
         },

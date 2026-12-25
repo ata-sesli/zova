@@ -303,13 +303,15 @@ pub const Coordinator = struct {
     /// SQLite rolled back what the transaction wrote but left it open: no
     /// commit or release may succeed before a rollback (#732).
     lost: bool = false,
+    /// `prepare_commit` has run for the statement that `execCommitting` runs.
+    committing: bool = false,
     /// Start a transaction; `immediate` asks for the write lock up front.
     /// `footprint` is the complete footprint of a declared transaction
     /// (database/footprint.zig), or null for an undeclared one.
     begin: *const fn (context: *anyopaque, immediate: bool, footprint: ?Footprint) Error!void,
-    /// Before a statement that may commit: `COMMIT`, or with `release`
-    /// the `RELEASE` of that savepoint, which commits only when it ends
-    /// the transaction.
+    /// Before a statement that may commit: with `release`, the `RELEASE` of
+    /// that savepoint, which commits only when it ends the transaction; or
+    /// null, a `COMMIT`, or a `RELEASE` in SQL text, of any savepoint.
     prepare_commit: *const fn (context: *anyopaque, release: ?[:0]const u8) Error!void,
     /// Whether the innermost open savepoint started the transaction.
     at_start: *const fn (context: *anyopaque) bool,
@@ -346,6 +348,11 @@ pub const Coordinator = struct {
     /// Between two steps, while `wrote`: commit what the statements that
     /// ended wrote inside a query's own read, which goes on.
     commit_statements: *const fn (context: *anyopaque) Error!void,
+    /// After a statement that ended, or returned its first row: SQLite may
+    /// commit an open write itself as soon as its last statement ends, so
+    /// the protocol prepares that commit now (#659). On an error the open
+    /// write is rolled back.
+    prepare_open_write: *const fn (context: *anyopaque) Error!void,
     /// `statement` finished or was reset, also just before it is finalized:
     /// commit what it wrote, and end the read transaction it owns, if any.
     /// It is still valid. An error: what it wrote is not saved.
@@ -504,6 +511,17 @@ fn commitsOrReleases(statement: *c.sqlite3_stmt, savepoint: ?SavepointStatement)
     if (savepoint) |nested| return nested == .release;
     var words = SqlWords.of(statement);
     return words.skip("commit") or words.skip("end");
+}
+
+/// The commit protocol's part of a statement that may commit, before it runs.
+fn prepareCommit(handle: *c.sqlite3, co: *Coordinator, release: ?[:0]const u8) Error!void {
+    co.prepare_commit(co.context, release) catch |err| {
+        // A conflict ended the transaction before the statement ran.
+        if (c.sqlite3_get_autocommit(handle) != 0) {
+            if (observerOf(handle)) |observer| observer.ended(observer.context, false);
+        }
+        return err;
+    };
 }
 
 /// Whether the transaction open on `handle` is only the read its commit
@@ -693,15 +711,13 @@ pub const Database = struct {
     /// Run `sql`, which may commit, through the connection's commit
     /// protocol: `COMMIT`, or the `RELEASE` of savepoint `release`.
     fn execCommitting(self: *Database, sql: [:0]const u8, release: ?[:0]const u8) Error!void {
-        const co = self.coordinator() orelse return self.exec(sql);
-        co.prepare_commit(co.context, release) catch |err| {
-            // A conflict ended the transaction before the statement ran.
-            if (c.sqlite3_get_autocommit(self.handle) != 0) {
-                if (observerOf(self.handle)) |observer| observer.ended(observer.context, false);
-            }
-            return err;
-        };
-        defer co.end_commit(co.context);
+        const co = coordinatorOf(self.handle) orelse return self.exec(sql);
+        try prepareCommit(self.handle, co, release);
+        co.committing = true;
+        defer {
+            co.committing = false;
+            co.end_commit(co.context);
+        }
         try self.execKept(sql);
     }
 
@@ -799,6 +815,28 @@ pub const Database = struct {
     /// `[A-Za-z0-9_]`, and not the reserved `_zova_` prefix.
     pub fn savepoint(self: *Database, name: []const u8) Error!void {
         try self.execSavepoint("savepoint", name);
+    }
+
+    /// `savepoint` for one of Zova's own calls. Returns whether it started a
+    /// transaction, which is then the call's own to end: the caller had none
+    /// open, at most a query (#738).
+    pub fn startSavepoint(self: *Database, name: []const u8) Error!bool {
+        const starts = c.sqlite3_get_autocommit(self.handle) != 0;
+        try self.savepoint(name);
+        return starts;
+    }
+
+    /// Undo a failed call's savepoint, from `startSavepoint`, as far as
+    /// possible. A `Conflict` ended the transaction and blocks the handle
+    /// until a rollback: the call's own when it `started` the transaction,
+    /// else the caller's.
+    pub fn undoSavepoint(self: *Database, name: []const u8, started: bool) void {
+        if (started and self.conflicted()) {
+            self.rollback() catch {};
+            return;
+        }
+        self.rollbackToSavepoint(name) catch {};
+        self.releaseSavepoint(name) catch {};
     }
 
     /// Roll back changes made after a named SQLite savepoint.
@@ -1282,6 +1320,10 @@ pub const Statement = struct {
             _ = c.sqlite3_set_errmsg(connection_handle, c.SQLITE_ERROR, "a release failed and rolled this transaction back: roll it back before you go on");
             return recordFailure(connection_handle, error.SqliteError);
         };
+        // SQL text commits as `Database.commit` does.
+        const committing = if (co) |coord| in_transaction and !joins and starts and !coord.committing and commitsOrReleases(self.handle, savepoint) else false;
+        if (committing) try prepareCommit(connection_handle, co.?, null);
+        defer if (committing) co.?.end_commit(co.?.context);
         if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
         // What a release that commits may lose (`Coordinator.lost`).
         const at_stake = if (savepoint) |statement| statement == .release and co != null and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;
@@ -1318,6 +1360,11 @@ pub const Statement = struct {
                 endStatementRead(connection_handle, self.handle) catch {};
                 return err;
             };
+            if (starts) if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
+                _ = c.sqlite3_reset(self.handle);
+                endStatementRead(connection_handle, self.handle) catch {};
+                return err;
+            };
             return .row;
         }
         var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
@@ -1329,6 +1376,9 @@ pub const Statement = struct {
         if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
             if (rc == c.SQLITE_DONE) result = err;
+        };
+        if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
+            if (result) |_| result = err else |_| {}
         };
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
         if (in_transaction) {
@@ -1381,8 +1431,11 @@ pub const Statement = struct {
         const rc = c.sqlite3_reset(self.handle);
         const err: ?Error = if (rc == c.SQLITE_OK) null else if (commits) connectionError(connection_handle, rc) else failed(connection_handle, rc);
         // SQLite's own error says why the write is not saved.
-        endStatementRead(connection_handle, self.handle) catch |end| return err orelse end;
+        const ended = endStatementRead(connection_handle, self.handle);
+        const prepared: Error!void = if (coordinatorOf(connection_handle)) |co| co.prepare_open_write(co.context) else {};
         if (err) |e| return e;
+        try ended;
+        try prepared;
     }
 
     /// Clear all currently bound SQL parameters on the statement.

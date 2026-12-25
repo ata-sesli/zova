@@ -699,7 +699,7 @@ export function serveWorker(createModule, port = globalThis) {
   const abortImport = async () => {
     try { call(100, request().u32(0)); } catch { /* the file is removed below */ }
     module._zw_close();
-    ["/db.zova-journal", "/db.zova", convertSource].forEach(file => pool.unlink(file));
+    ["/db.zova-journal", "/db.zova-wal", "/db.zova", convertSource].forEach(file => pool.unlink(file));
     await clearPending(name);
     pool.pauseVfs();
     await releaseOwnership?.();
@@ -707,6 +707,9 @@ export function serveWorker(createModule, port = globalThis) {
   };
   // The core's copy verification of the imported file, as native restore runs it.
   const verifyImport = () => call(101);
+  // A native database copy uses CWAL, which the browser does not have: this
+  // makes an imported one a browser database, and leaves any other file alone.
+  const adoptImport = () => call(108);
   // Removes the staged copy and anything the copy created under the target name.
   const discardCopy = async () => {
     if (pool) copyStaging.forEach(file => pool.unlink(file));
@@ -841,6 +844,7 @@ export function serveWorker(createModule, port = globalThis) {
           if (args.data !== undefined) {
             try { pool.importDb("/db.zova", args.data); }
             catch (error) { throw Object.assign(new Error(String(error.message ?? error)), { status: "ZOVA_NOT_ZOVA_DATABASE", statusCode: 31 }); }
+            adoptImport();
           }
           openFile(created && args.data === undefined ? 0 : args.upgrade ? 2 : 1, args);
           if (marked) {
@@ -854,6 +858,7 @@ export function serveWorker(createModule, port = globalThis) {
         if (pool) {
           if (created) {
             pool.unlink("/db.zova-journal");
+            pool.unlink("/db.zova-wal");
             pool.unlink("/db.zova");
           }
           pool.pauseVfs();
@@ -878,7 +883,7 @@ export function serveWorker(createModule, port = globalThis) {
             if (converting) {
               check(module._zw_convert());
               pool.unlink(convertSource);
-            }
+            } else adoptImport();
             openFile(1);
             verifyImport();
             await clearPending(name);

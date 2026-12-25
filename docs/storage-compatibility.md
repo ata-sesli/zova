@@ -678,7 +678,10 @@ after opening, because a just-committed value can still be only in the WAL.
 Builds without CWAL (the browser package, and every 1.x package) have no CWAL
 open path, so open, logical inspection and migration refuse a file with the CWAL
 `application_id` with `UnsupportedZovaVersion` (`ZOVA_UNSUPPORTED_ZOVA_VERSION`,
-`32`), and the refused connection does not checkpoint. Native builds
+`32`), and the refused connection does not checkpoint. The browser package's
+`importPersistent` is the one exception: it accepts a finished CWAL copy in a
+single file, and removes the `application_id`, the `commit_protocol` key and
+the marker tables from its own copy before it opens it. Native builds
 open such a set through the protocol. Releases that predate format 15 classify a CWAL set as
 `unsupported_future` and refuse it as well.
 
