@@ -1954,10 +1954,9 @@ pub fn hit(name: []const u8) void {
     cwal.test_delay.hit(name);
 }
 
-/// Test builds: `path` is a store file a split just created through its
-/// own SQLite connection, outside the CWAL VFS, so the power-loss model
-/// may drop its directory entry as far as that connection's one directory
-/// sync allows (#302).
+/// Test builds: `path` is a store file a split just created and renamed
+/// (#760) outside the CWAL VFS, so the power-loss model may drop its
+/// directory entry as far as the one directory sync after that allows (#302).
 pub fn createdOutside(path: [:0]const u8) void {
     if (!available or !cwal.hooks) return;
     cwal.raw_file.createdBySqlite(path);

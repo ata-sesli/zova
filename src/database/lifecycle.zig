@@ -9,6 +9,7 @@ const sqlite = @import("../sqlite.zig");
 const vector_impl = @import("../vector.zig");
 const wal_mode = @import("wal.zig");
 
+const CopyFiles = @import("copy_files.zig").CopyFiles;
 const CreateOptions = @import("types.zig").CreateOptions;
 const Error = @import("types.zig").Error;
 const bound_graph_store_role = @import("types.zig").bound_graph_store_role;
@@ -16,7 +17,7 @@ const bound_object_store_role = @import("types.zig").bound_object_store_role;
 const bound_stores_schema_sql = @import("types.zig").bound_stores_schema_sql;
 const bound_stores_table = @import("types.zig").bound_stores_table;
 const bound_vector_store_role = @import("types.zig").bound_vector_store_role;
-const defaultIo = @import("paths.zig").defaultIo;
+const cwal_set = @import("cwal_set.zig");
 const deleteBoundStoreRows = @import("bound_stores.zig").deleteBoundStoreRows;
 const format_version = @import("types.zig").format_version;
 const isZovaPath = @import("paths.zig").isZovaPath;
@@ -31,26 +32,11 @@ const validateBoundStoreTable = @import("validation.zig").validateBoundStoreTabl
 /// `Database.bindObjectStore`. Normal `.zova` files remain single-file by
 /// default, and object-store files are rejected by `Database.open` as main
 /// databases.
+///
+/// As with `Database.create`, a native file is written as
+/// `<its name>.<random>.unfinished` and renamed once it is complete.
 pub fn createObjectStore(path: [:0]const u8) Error!void {
-    if (!isZovaPath(path)) return error.NotZovaPath;
-    try @import("filesystem.zig").requireWritableLocal(path);
-
-    const io = defaultIo();
-    var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.DestinationExists,
-        else => return error.CantOpen,
-    };
-    file.close(io);
-
-    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-
-    var raw = try sqlite.Database.open(path);
-    defer raw.deinit();
-
-    try enableIncrementalAutoVacuum(&raw);
-    try initializeZovaSchema(&raw);
-    try markAsObjectStore(&raw);
-    try useWal(&raw);
+    return createStore(path, markAsObjectStore);
 }
 
 /// Create a standalone vector-store `.zova` file.
@@ -58,50 +44,36 @@ pub fn createObjectStore(path: [:0]const u8) Error!void {
 /// This is opt-in storage for a main database that later calls
 /// `Database.bindVectorStore`. Normal `.zova` files remain single-file by
 /// default, and vector-store files are rejected by `Database.open` as main
-/// databases.
+/// databases. It is written as `createObjectStore` does it.
 pub fn createVectorStore(path: [:0]const u8) Error!void {
-    if (!isZovaPath(path)) return error.NotZovaPath;
-    try @import("filesystem.zig").requireWritableLocal(path);
-
-    const io = defaultIo();
-    var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.DestinationExists,
-        else => return error.CantOpen,
-    };
-    file.close(io);
-
-    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-
-    var raw = try sqlite.Database.open(path);
-    defer raw.deinit();
-
-    try enableIncrementalAutoVacuum(&raw);
-    try initializeZovaSchema(&raw);
-    try markAsVectorStore(&raw);
-    try useWal(&raw);
+    return createStore(path, markAsVectorStore);
 }
 
-/// Create a standalone graph-store `.zova` file.
+/// Create a standalone graph-store `.zova` file, as `createObjectStore` does.
 pub fn createGraphStore(path: [:0]const u8) Error!void {
+    return createStore(path, markAsGraphStore);
+}
+
+/// Under a temporary name until the store is complete, so that a crash
+/// leaves nothing at `path` (#760).
+fn createStore(path: [:0]const u8, comptime mark: fn (*sqlite.Database) Error!void) Error!void {
     if (!isZovaPath(path)) return error.NotZovaPath;
     try @import("filesystem.zig").requireWritableLocal(path);
 
-    const io = defaultIo();
-    var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.DestinationExists,
-        else => return error.CantOpen,
-    };
-    file.close(io);
-
-    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-
-    var raw = try sqlite.Database.open(path);
-    defer raw.deinit();
-
-    try enableIncrementalAutoVacuum(&raw);
-    try initializeZovaSchema(&raw);
-    try markAsGraphStore(&raw);
-    try useWal(&raw);
+    var files: CopyFiles = try .init(path, .create_store);
+    defer files.deinit();
+    try files.create();
+    cwal_set.hit("store-file-created");
+    {
+        var raw = try sqlite.Database.open(files.main.unfinished);
+        defer raw.deinit();
+        try enableIncrementalAutoVacuum(&raw);
+        try initializeZovaSchema(&raw);
+        try mark(&raw);
+        try useWal(&raw);
+    }
+    cwal_set.hit("store-initialized");
+    try files.publish();
 }
 
 /// A native store file is in WAL mode from its creation, as every member

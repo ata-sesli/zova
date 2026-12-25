@@ -410,6 +410,23 @@ rule zig/savepoint-on-copy-source for zig {
   }
 }
 
+# #760: a store file got its schema under its final name. A process death left a
+# half-made file there, which no open accepted and no create replaced.
+rule zig/new-file-under-final-name for zig {
+  summary "A new file gets its schema without a temporary name"
+  find code(db) `initializeZovaSchema(db)`
+  where group lacks any {
+    code(files) `files.create()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A killed process leaves a half-made file at the final name; write to `CopyFiles.main.unfinished` and publish it"
+    evidence "schemas written without an unfinished file"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -588,6 +605,14 @@ test zig/savepoint-on-copy-source "reports a savepoint on the source" {
   expect findings 1
 }
 test zig/savepoint-on-copy-source "accepts a copy inside the caller's transaction" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/new-file-under-final-name "reports a schema written under the final name" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/new-file-under-final-name "accepts an unfinished file that is published" {
   input "fixtures/good.zig"
   expect findings 0
 }

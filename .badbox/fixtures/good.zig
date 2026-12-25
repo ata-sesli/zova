@@ -148,3 +148,13 @@ fn copyVectors(source: *sqlite.Database, destination: *sqlite.Database) Error!vo
     std.debug.assert(sqlite.c.sqlite3_get_autocommit(source.handle) == 0);
     try copyRows(source, destination);
 }
+
+fn createThing(path: [:0]const u8) Error!void {
+    var files: CopyFiles = try .init(path, .create);
+    defer files.deinit();
+    try files.create();
+    var raw = try sqlite.Database.open(files.main.unfinished);
+    try initializeZovaSchema(&raw);
+    raw.deinit();
+    try files.publish();
+}
