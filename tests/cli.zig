@@ -2511,6 +2511,33 @@ fn makePlain(members: []const [:0]const u8) !void {
     }
 }
 
+/// Each file of the folder `dir` with its hash, one per line, by name. Leaves
+/// out each `-shm` and each empty `-wal`: SQLite makes them when it opens a WAL
+/// file read-only, and such a connection can't remove them.
+fn folderDigest(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    var lines: std.ArrayList([]u8) = .empty;
+    defer {
+        for (lines.items) |line| allocator.free(line);
+        lines.deinit(allocator);
+    }
+    var folder = try std.Io.Dir.cwd().openDir(defaultIo(), dir, .{ .iterate = true });
+    defer folder.close(defaultIo());
+    var entries = folder.iterate();
+    while (try entries.next(defaultIo())) |entry| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.mem.endsWith(u8, entry.name, "-shm")) continue;
+        if (std.mem.endsWith(u8, entry.name, "-wal") and (try folder.statFile(defaultIo(), entry.name, .{})).size == 0) continue;
+        const digest = try fileSha256(try std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, entry.name }, 0));
+        try lines.append(allocator, try std.fmt.allocPrint(allocator, "{s} {x}", .{ entry.name, digest }));
+    }
+    std.mem.sort([]u8, lines.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    return std.mem.join(allocator, "\n", lines.items);
+}
+
 test "cli reads a database without CWAL with info, format, doctor and salvage, and names its conversion everywhere else (#687)" {
     if (!try cwalBuild()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -2524,6 +2551,8 @@ test "cli reads a database without CWAL with info, format, doctor and salvage, a
     const other = try testingDbPath(&buffer, tmp.sub_path[0..], "other.zova");
     const reason = "this database does not use the cross-file commit protocol; run `zova migrate <source> <destination>`";
     const action = "run 'zova migrate <source> <destination>'";
+    const files_before = try folderDigest(allocator, dir);
+    defer allocator.free(files_before);
 
     for ([_][]const []const u8{ &.{ "zova", "info", path }, &.{ "zova", "format", path } }) |args| {
         var result = try runCli(args);
@@ -2582,8 +2611,23 @@ test "cli reads a database without CWAL with info, format, doctor and salvage, a
     var salvage = try runCli(&.{ "zova", "salvage", path, other });
     defer salvage.deinit();
     try expectCliCode(&salvage, 0);
+    try std.testing.expect(std.mem.indexOf(u8, salvage.stderr, "MigrationRequired") == null);
     var db = try zova.Database.open(other);
-    db.deinit();
+    defer db.deinit();
+    try std.testing.expect(db.cwal_conn != null);
+    // Every store's rows came along.
+    inline for (.{ .{ "_zova_objects", "objects" }, .{ "_zova_vectors", "vectors" }, .{ "_zova_graph_nodes", "graphs" } }) |table| {
+        var source = try zova.sqlite.Database.openWithFlags(try testingDbPath(&buffer, tmp.sub_path[0..], "set/wal-state-format-16." ++ table[1] ++ ".zova"), .read_only);
+        defer source.deinit();
+        const rows = try countRawRows(&source, "select count(*) from " ++ table[0]);
+        try std.testing.expect(rows > 0);
+        try std.testing.expectEqual(rows, try countRawRows(&db.sqlite_db, "select count(*) from " ++ table[0]));
+    }
+
+    // No command changed a file of the set, or wrote to a WAL beside it.
+    const files_after = try folderDigest(allocator, dir);
+    defer allocator.free(files_after);
+    try std.testing.expectEqualStrings(files_before, files_after);
 }
 
 test "cli doctor reports a CWAL set with a checkpointed torn commit and leaves it as it is" {
@@ -6093,6 +6137,15 @@ test "cli salvage names the trigram documents that it leaves out (#708)" {
 }
 
 test "cli salvage skips unavailable extension storage through inspection fallback" {
+    try expectUnavailableExtensionSalvage(false);
+}
+
+test "cli salvage skips unavailable extension storage of a database without CWAL (#687)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    try expectUnavailableExtensionSalvage(true);
+}
+
+fn expectUnavailableExtensionSalvage(plain: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -6104,12 +6157,15 @@ test "cli salvage skips unavailable extension storage through inspection fallbac
         defer raw.deinit();
         try raw.exec("create table notes (id integer primary key, body text); insert into notes (body) values ('keep me')");
     }
+    if (plain) try makePlain(&.{source_path});
+    const source_before = try fileSha256(source_path);
 
     var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const dest_path = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "salvage-unavailable-extension-destination.zova");
     var salvage = try runCli(&.{ "zova", "salvage", "--json", source_path, dest_path });
     defer salvage.deinit();
-    try std.testing.expectEqual(@as(u8, 0), salvage.code);
+    try expectCliCode(&salvage, 0);
+    try std.testing.expectEqual(source_before, try fileSha256(source_path));
     var parsed = try parseJson(salvage.stdout);
     defer parsed.deinit();
     const root = parsed.value.object;

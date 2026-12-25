@@ -35,7 +35,7 @@ pub fn openInspectionDatabase(ctx: CommandContext, path: [:0]const u8) zova.Erro
     return openDatabaseWithOptions(ctx, path, .{ .read_only = true });
 }
 
-/// Open a database for `info` and `doctor`. They also read a database
+/// Open a database for `info`, `doctor` and `salvage`. They also read a database
 /// without the cross-file commit protocol, which `open` refuses (#687):
 /// `protocol` is what the raw probe read.
 pub fn openReportedDatabase(ctx: CommandContext, path: [:0]const u8, protocol: ?zova.CommitProtocolProbe) zova.Error!zova.Database {

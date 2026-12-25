@@ -36,7 +36,7 @@ const isValidGraphNodeId = @import("diagnostics.zig").isValidGraphNodeId;
 const isValidGraphOptionalText = @import("diagnostics.zig").isValidGraphOptionalText;
 const isZovaPath = @import("common.zig").isZovaPath;
 const loadDatabaseSummary = @import("inspect.zig").loadDatabaseSummary;
-const openDatabaseWithOptions = @import("common.zig").openDatabaseWithOptions;
+const openReportedDatabase = @import("common.zig").openReportedDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const parseHex32 = @import("parse.zig").parseHex32;
 const parseSalvageCommandArgs = @import("parse.zig").parseSalvageCommandArgs;
@@ -85,7 +85,7 @@ pub fn salvageCommand(
     // report names the members that hold its newest commit marker.
     var refused_cwal_set = false;
     var db = open_salvage_db: {
-        const opened = openDatabaseWithOptions(ctx, source, .{ .read_only = true }) catch |err| {
+        const opened = openReportedDatabase(ctx, source, zova.classifyCommitProtocol(source) catch null) catch |err| {
             if (isExtensionHealthError(err)) {
                 break :open_salvage_db zova.Database.openForExtensionInspectionWithExtensions(source, .{}, ctx.registry) catch |inspect_err| {
                     return openErrorFormat(stderr, "salvage", parsed.format, inspect_err);

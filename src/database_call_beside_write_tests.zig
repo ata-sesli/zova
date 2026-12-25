@@ -661,6 +661,9 @@ test "a call beside a running insert never undoes it silently" {
                 try testing.expectEqual(@as(?anyerror, error.Busy), result.called);
                 try testing.expect(result.explained);
             }
+            // The caller ends this session with a commit of its own, as with
+            // `beginImmediate`, so nothing is lost without a commit protocol.
+            if (mode == .memory and std.mem.eql(u8, name, "beginFreshBuild")) try testing.expectEqual(@as(?anyerror, null), result.called);
             if (remakes(name)) {
                 f.deinit();
                 f = try Fixture.init(mode);
