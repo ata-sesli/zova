@@ -841,7 +841,8 @@ impl PyDatabase {
     /// usual. Raises `ZOVA_MISUSE` on a set without CWAL and
     /// `ZOVA_REPLICATION_STANDBY` on a standby.
     ///
-    /// While a prepared transaction holds a member:
+    /// A prepared transaction holds every member it declared, for reading or
+    /// writing. While it holds a member:
     /// - A prepared-member write refusal returns ZOVA_BUSY immediately,
     ///   regardless of the configured busy timeout.
     /// - The transaction remains open and may continue operating on other
@@ -880,9 +881,9 @@ impl PyDatabase {
     /// Nothing was prepared and the transaction is still open: roll it back.
     /// `is_definitely_not_prepared` returns False for that `ValueError`.
     ///
-    /// On success its changes are durable but invisible, and the members it
-    /// wrote are held until `resolve_prepared`, from any writer handle in any
-    /// process, also after a crash. Its notifications are discarded; its durable effects,
+    /// On success its changes are durable but invisible, and every member it
+    /// declared, for reading or writing, is held until `resolve_prepared`,
+    /// from any writer handle in any process, also after a crash. Its notifications are discarded; its durable effects,
     /// change tracking included, apply with its commit. An error for which
     /// `is_definitely_not_prepared` is False may follow a prepare that
     /// became durable: ask `prepared_outcome(xid)` (from a new handle after
