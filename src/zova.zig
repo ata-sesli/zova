@@ -2043,7 +2043,10 @@ pub const Database = struct {
     /// prepared and held, and resolve in the new history. One whose members
     /// are no longer what it prepared fails the enable before anything
     /// changes (`PreparedMemberChanged`, with a detail naming it): abort it
-    /// or repair the set. Nothing to do on an enabled set. A crash at any step is rolled back by the
+    /// or repair the set. A `<file>-zwal` with commits that a deleted
+    /// database left at the name of a member also fails it before anything
+    /// changes (`CommitSetNeedsRepair`, with a detail naming the file): move
+    /// that file away. Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         // First: once the transition has begun, the handle has no tracker.
@@ -2053,7 +2056,7 @@ pub const Database = struct {
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings()) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.CommitSetNeedsRepair;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };

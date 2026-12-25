@@ -109,7 +109,10 @@ can read or write it:
 Zova detects the layout once when it opens a file, from the raw header bytes.
 A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
 
-`enableReplication` runs on a CWAL writer with the set alone, in this order:
+`enableReplication` runs on a CWAL writer with the set alone. If a deleted
+database left a `-zwal` file with commits at the name of a file of the set, it
+fails with `CommitSetNeedsRepair` and changes nothing. Otherwise it goes on in
+this order:
 
 1. Remove any leftover `<main>-repl/` directory.
 2. Write the node state `<main>-node` with role `enabling` and a new history
@@ -1118,8 +1121,10 @@ cannot read fails with `CantOpen`.
 
 `Database.create` does not make these two checks. Beside unresolved prepared
 transactions it fails with `CommitSetNeedsRepair`. Beside a `-zwal` with
-commits it succeeds, but replication cannot be enabled on that database, and
-after a failed attempt it opens again only once the leftover file is deleted.
+commits it succeeds, but `enableReplication` on that database fails with
+`CommitSetNeedsRepair` and changes nothing until the leftover file is moved
+away or deleted. In 2.0.0-alpha.1 the failed call leaves a database that no
+open accepts; it opens again once the leftover file is moved away.
 
 ## What a migration preserves
 

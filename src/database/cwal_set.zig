@@ -2811,12 +2811,13 @@ fn stateFileExists(main_path: []const u8) Error!bool {
 /// header beside a hidden WAL with frames: a build before #527 synced the
 /// header before the WAL's truncation, and a power loss inside a disable
 /// brought the checkpointed frames back where nothing checkpoints them.
-/// Zova cannot tell them from frames that were never checkpointed, so the
-/// set stays refused.
+/// Or a deleted database left the hidden WAL, and a build before #705
+/// began an enable beside it. Zova can tell neither of them from frames
+/// that were never checkpointed, so the set stays refused.
 fn unprotectRefusedDetail(path: []const u8) void {
     const state = protect.inspect(path) catch return;
     if (state.protected or state.hidden_size == null) return;
-    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} has a plain header beside {s}{s}, which still holds frames: a replication disable that a power loss interrupted in a 2.0 pre-release build left it; Zova cannot tell whether the database file already holds those frames, so copy out what the files hold with zova salvage", .{ path, path, hidden_wal_suffix });
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} has a plain header beside {s}{s}, which still holds frames: either a replication disable that a power loss interrupted in a 2.0 pre-release build left it, or it belongs to a deleted database that was at this name before; Zova cannot tell which, nor whether the database file already holds those frames. If you know that it is a deleted database's, move that WAL away and open the set again; otherwise copy out what the files hold with zova salvage", .{ path, path, hidden_wal_suffix });
 }
 
 fn mapProtectError(err: anyerror) Error {
@@ -2844,7 +2845,8 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// the next:
 ///
 /// 1. Hold `-alive` exclusively (`Conn.holdAloneOverPrepares`); undo an
-///    interrupted transition (`rollBackReplication`); check every
+///    interrupted transition (`rollBackReplication`); refuse a hidden WAL a
+///    deleted database left (`refuseLeftReplicationWals`); check every
 ///    outstanding prepare (`checkOutstandingPrepares`, #416), which the
 ///    enable carries along with its hold; remove a `<main>-repl/` a crashed
 ///    enable or disable left, never reusing it.
@@ -2876,6 +2878,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         .interrupted => try rollBackReplication(conn, db),
         .disabled => {},
     }
+    try refuseLeftReplicationWals(conn);
     try checkOutstandingPrepares(conn, .enable);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
@@ -2909,6 +2912,21 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         if (err == error.Busy) rollBackReplication(conn, db) catch {};
         return err;
     };
+}
+
+/// Fails with `CommitSetNeedsRepair` when a deleted replicating database
+/// left its WAL, with commits, at the name of a member (#705). `protect`
+/// refuses that file, and so does the rollback of the enable, so an enable
+/// that got there would leave a set no open accepts. No member is
+/// protected here, so none of these WALs is the set's own. Writes nothing.
+fn refuseLeftReplicationWals(conn: *Conn) Error!void {
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot)) continue;
+        const path = conn.paths[slot];
+        if (!try leftReplicationWal(path)) continue;
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s}" ++ hidden_wal_suffix ++ " holds commits of another replicating database, probably a deleted one that was at {s}; replication was not enabled and nothing was changed; move that file away, or delete it if you do not need its commits, then enable replication again", .{ path, path });
+        return error.CommitSetNeedsRepair;
+    }
 }
 
 /// Steps 4 to 6 of `enableReplication`.

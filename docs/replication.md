@@ -81,6 +81,12 @@ leave a member's header plain beside a `-zwal` file that still holds frames.
 Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
 copy out what the files hold with `zova salvage`.
 
+A deleted replicating database can leave its `-zwal` file behind. If one with
+commits is at the name of a file of the set, `enable` fails with
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, names the file and changes nothing: the set
+stays in use without replication. Move the file away, or delete it if you do
+not need its commits, and enable again.
+
 While replication is enabled, the set stays in CWAL mode. It can bind new
 stores, also by a split, and unbind them. A bind or an unbind returns
 `ZOVA_BUSY` while a bootstrap export is copying; try it again after the
