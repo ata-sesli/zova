@@ -1593,10 +1593,14 @@ const replication_crash_shared_parts = 3;
 /// alone takes about a fifth of the suite, so it is the whole of part 4. The
 /// others are placed so that parts 1 with 5, 2 and 3 with 4 stay near a third with
 /// or without #590's tests (local Debug times per test, scaled to the
-/// ARM64 runs of the halves at 3b307452, 55 and 34 minutes).
+/// ARM64 runs of the halves at 3b307452, 55 and 34 minutes). On Windows parts 1
+/// and 5 have a job each: neither may take much more than 20 minutes, or the job
+/// ends before `--test-timeout` names a test that hangs.
 const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
     .{ .name = "a source copy and cut killed at every event keeps every counted envelope, never invalidates, and continues", .part = 5 },
     .{ .name = "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again", .part = 5 },
+    .{ .name = "A2: power loss at every event of an enable and a disable leaves the set wholly enabled or wholly disabled", .part = 5 },
+    .{ .name = "retention killed at every event: acknowledgements, forgets and expiries are durable before any segment goes, and no segment a standby needs is lost", .part = 5 },
     .{ .name = "#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store", .part = 1 },
     .{ .name = "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on", .part = 2 },
     .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 4 },
