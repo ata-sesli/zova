@@ -3055,6 +3055,15 @@ fn fullPath(p: []const u8) Error![:0]u8 {
     return std.heap.c_allocator.dupeSentinel(u8, std.mem.sliceTo(&out, 0), 0) catch error.Io;
 }
 
+/// Whether two names are one file's (`fullPath`), the file being there or not.
+pub fn sameName(a: []const u8, b: []const u8) Error!bool {
+    const x = try fullPath(a);
+    defer std.heap.c_allocator.free(x);
+    const y = try fullPath(b);
+    defer std.heap.c_allocator.free(y);
+    return std.mem.eql(u8, x, y);
+}
+
 /// A file by device and inode, and its number of hard links. `btime` is
 /// its birth time in nanoseconds since the epoch, 0 where the file system
 /// does not report one: a file deleted and created again can reuse the

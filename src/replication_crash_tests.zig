@@ -51,6 +51,7 @@ const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else s
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
@@ -79,7 +80,7 @@ pub const Outcome = cwal_child.Outcome;
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
 /// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle, torn_unbind, write_pair, write_stores, plugin_write },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle, torn_unbind, write_pair, write_stores, write_unbind, plugin_write },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
@@ -200,6 +201,20 @@ pub const Job = struct {
                 defer db.deinit();
                 try OwnerScenario.writeLast(&db);
                 cwal_set.hit("pair-written");
+            },
+            // A commit over main and both stores, `Q1`, then the unbind of
+            // `img`, `Q2` (#730).
+            .write_unbind => {
+                var db = try export_tests.open(job.main);
+                defer db.deinit();
+                try OwnerScenario.writeAll(&db);
+                job.note('Q', 1);
+                db.unbindNamedStore(.vector, "img") catch |err| {
+                    if (cwal.fault.failureCount() == 0) return err;
+                    job.note('F', cwal.fault.failureCount());
+                    return;
+                };
+                job.note('Q', 2);
             },
             .write_stores => {
                 var db = try export_tests.open(job.main);
@@ -5014,6 +5029,13 @@ const OwnerScenario = struct {
         try img.putVector("mine", id, .{ .f32 = &.{ 1, 2 } });
         try db.commit();
     }
+    /// A commit over main, the store and `t`.
+    fn writeAll(db: *Database) !void {
+        try db.begin();
+        try db.exec("insert into t values('last')");
+        for ([_][]const u8{ "img", "t" }) |name| try (try (try db.storeView(.vector, name)).vectors()).putVector("mine", "last", .{ .f32 = &.{ 1, 2 } });
+        try db.commit();
+    }
     fn killWrite(s: *const OwnerScenario, point: [:0]const u8) !void {
         const j: Job = .{ .kind = .write_pair, .main = s.a, .progress = s.cell.progress };
         try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &j));
@@ -6566,6 +6588,255 @@ test "#710 a refused open after a torn unbind: the second open gives the same re
             for (files.?, now) |old, new| try testing.expect(std.mem.eql(u8, old, new));
         }
         try s.checkB(.closed, null);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// An unbind on a replicating set whose store still has commits in its WAL
+// (#730)
+// ---------------------------------------------------------------------------
+
+/// `a` opens twice and has no unfinished unbind. If it lost the store, that
+/// is plain again and can be bound to `b`, with vector `last` if `last`; if
+/// it kept the store, it reads the vector there. Whether it kept it.
+fn checkDeparted(s: *const OwnerScenario, last: bool) !bool {
+    var kept = false;
+    for (0..2) |_| {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try testing.expect(!try unbind_fx.pendingUnbind(&db));
+        kept = try listedStore(&db, "img");
+        try testing.expectEqual(kept, try cwal_set.isProtected(s.store));
+        try testing.expect(try (try (try db.storeView(.vector, "t")).vectors()).hasVector("mine", "r"));
+        if (kept and last) try testing.expect(try OwnerScenario.hasLast(&db, .store));
+        _ = try export_tests.cut(&db);
+    }
+    if (kept) return true;
+    var b = (try s.bindB(.open)).?;
+    defer b.deinit();
+    const view = try (try b.storeView(.vector, "img")).vectors();
+    try testing.expect(try view.hasVector("mine", "r"));
+    if (last) try testing.expect(try view.hasVector("mine", "last"));
+    return false;
+}
+
+/// Which handle closes last, or a reader that outlives the next open.
+const LastHandle = enum { reader, writer, still_open };
+
+/// `a` commits over main and both stores and unbinds the store while another
+/// handle reads it, so the unbind is not finished.
+fn unbindBesideReader(s: *const OwnerScenario, last: LastHandle) !void {
+    var reader = try export_tests.open(s.a);
+    var reading = true;
+    defer if (reading) reader.deinit();
+    {
+        var writer = try export_tests.open(s.a);
+        defer writer.deinit();
+        try reader.begin();
+        try testing.expect(try (try (try reader.storeView(.vector, "img")).vectors()).hasVector("mine", "r"));
+        try OwnerScenario.writeAll(&writer);
+        try writer.unbindNamedStore(.vector, "img");
+        try testing.expect(try unbind_fx.pendingUnbind(&writer));
+        if (last != .still_open) try reader.commit();
+        if (last == .writer) {
+            reader.deinit();
+            reading = false;
+        }
+    }
+    if (last != .still_open) return;
+    // Not finished yet, and in use.
+    var db = try export_tests.open(s.a);
+    defer db.deinit();
+    try testing.expect(try unbind_fx.pendingUnbind(&db));
+    try db.exec("insert into t values('beside')");
+    try reader.commit();
+}
+
+test "#730 an unbind beside a reading handle: the database opens for writing again, and the store has its commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(LastHandle)) |last| {
+        errdefer std.debug.print("#730 reader, last: {t}\n", .{last});
+        var s: OwnerScenario = undefined;
+        try s.init(true, false);
+        defer s.deinit();
+        try s.addPair(true);
+        try unbindBesideReader(&s, last);
+        try testing.expect(!try checkDeparted(&s, true));
+    }
+}
+
+/// `a`'s unbind dies, loses power or fails at an event, with a commit over
+/// main and both stores in their WALs.
+const DepartedScenario = struct {
+    s: OwnerScenario,
+
+    const Context = struct {};
+
+    fn init(d: *DepartedScenario, _: *const Context) !void {
+        try d.s.init(true, false);
+        errdefer d.s.deinit();
+        try d.s.addPair(true);
+    }
+    fn deinit(d: *DepartedScenario) void {
+        d.s.deinit();
+    }
+    fn job(d: *const DepartedScenario) Job {
+        return .{ .kind = .write_unbind, .main = d.s.a, .progress = d.s.cell.progress };
+    }
+    fn check(d: *DepartedScenario, _: *const Context, complete: bool) !bool {
+        const done = (try Reported.read(d.s.cell.progress)).cycle;
+        if (complete) try testing.expectEqual(@as(u64, 2), done);
+        const kept = try checkDeparted(&d.s, done >= 1);
+        if (done >= 2) try testing.expect(!kept);
+        return !kept;
+    }
+};
+
+const departed_points = "unbind-gate,unbind-window,unbind-committed,unbind-checkpointed,unbind-departed-checkpointed,unbind-unprotected,unbind-key-deleted";
+
+test "#730 an unbind over a WAL with commits, killed or without power at each step, or failing at each write: the database opens and no commit is lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: DepartedScenario.Context = .{};
+    const kills = try sweepCellKills(DepartedScenario, &context, "#730 unbind", departed_points ++ "," ++ unbind_fail_tags);
+    std.debug.print("#730 unbind, kill: {d} runs, {d} killed\n", .{ kills.runs, kills.killed });
+    try testing.expect(kills.killed > 0);
+    const stats = try sweepCellPowerLoss(DepartedScenario, &context, "#730 unbind", departed_points ++ "," ++ unbind_fail_tags, "");
+    std.debug.print("#730 unbind, power loss: {d} runs, {d} killed, {d} kept the store, {d} without it\n", .{ stats.runs, stats.killed, stats.at_start, stats.advanced });
+    try testing.expect(stats.killed > 0 and stats.at_start > 0 and stats.advanced > 0);
+    const faults = try sweepCellFailures(DepartedScenario, &context, "#730 unbind", unbind_fail_tags);
+    std.debug.print("#730 unbind: {d} failed operations\n", .{faults});
+    try testing.expect(faults > 0);
+}
+
+/// What is wrong with the unbound store when the database opens next.
+const Unfinishable = enum { missing, folder_missing, read_only, no_header, empty, plain_header };
+
+/// `a`'s unbind is not finished, and its store has a fault: `a` opens and works, an unbind or a bind that needs the unfinished
+/// one is refused with the store's name, and once the store is right again,
+/// the next open finishes it. `listed`: main's database file still lists the
+/// store, so the open's recovery looks for it too.
+fn unfinishable(fault_kind: Unfinishable, listed: bool, disable: bool) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(true, false);
+    defer s.deinit();
+    const cwd = std.Io.Dir.cwd();
+    // The store has a folder of its own.
+    var buffers: [5][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&buffers[0], "{s}/drive", .{s.cell.dir});
+    try cwd.createDirPath(testing.io, folder);
+    s.store = try testingDbPath(&buffers[1], s.cell.tmp.sub_path[0..], "drive/img.zova");
+    try zova.createVectorStore(s.store);
+    try s.addPair(true);
+    if (listed) {
+        const j: Job = .{ .kind = .write_unbind, .main = s.a, .progress = s.cell.progress };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "unbind-committed" }}, &j));
+    } else try unbindBesideReader(&s, .writer);
+    try testing.expect(try cwal_set.isProtected(s.store));
+
+    const away = try std.fmt.bufPrint(&buffers[2], "{s}/away", .{s.cell.dir});
+    const whole = try cwd.readFileAlloc(testing.io, s.store, testing.allocator, .limited(64 << 20));
+    defer testing.allocator.free(whole);
+    switch (fault_kind) {
+        .missing => try cwd.rename(s.store, cwd, away, testing.io),
+        .folder_missing => try cwd.rename(folder, cwd, away, testing.io),
+        .read_only => try testingSetReadOnly(s.store, true),
+        .no_header, .empty, .plain_header => {
+            const damaged = try testing.allocator.dupe(u8, whole);
+            defer testing.allocator.free(damaged);
+            switch (fault_kind) {
+                .no_header => @memset(damaged[0..16], 'x'),
+                .plain_header => @memset(damaged[18..20], 2),
+                else => {},
+            }
+            try cwd.writeFile(testing.io, .{ .sub_path = s.store, .data = if (fault_kind == .empty) "" else damaged });
+        },
+    }
+    for (0..2) |n| {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try testing.expect(try unbind_fx.pendingUnbind(&db));
+        try testing.expect(!try listedStore(&db, "img"));
+        try db.exec("insert into t values('goes on')");
+        _ = try export_tests.cut(&db);
+        for ([_]bool{ true, false }) |unbind| {
+            _ = zova.takeErrorDetail(error.Busy);
+            try testing.expectError(error.Busy, if (unbind) db.unbindNamedStore(.vector, "t") else db.bindNamedStore(.vector, "again", s.store));
+            try expectDetail(error.Busy, &.{s.store});
+        }
+        try testing.expect(try unbind_fx.pendingUnbind(&db));
+        // A bind of another store does not need it.
+        if (n == 0) {
+            try db.bindNamedStore(.object, "spare", s.spare);
+            _ = try export_tests.cut(&db);
+        }
+        if (n == 1 and disable) try db.disableReplication();
+    }
+    switch (fault_kind) {
+        .missing => try cwd.rename(away, cwd, s.store, testing.io),
+        .folder_missing => try cwd.rename(away, cwd, folder, testing.io),
+        .read_only => try testingSetReadOnly(s.store, false),
+        .no_header, .empty, .plain_header => try cwd.writeFile(testing.io, .{ .sub_path = s.store, .data = whole }),
+    }
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try testing.expect(!try unbind_fx.pendingUnbind(&db));
+        try testing.expect(!try cwal_set.isProtected(s.store));
+        try testing.expectEqual(!disable, db.replicationEnabled());
+        try db.unbindNamedStore(.vector, "t");
+    }
+    var b = (try s.bindB(.open)).?;
+    defer b.deinit();
+    try testing.expect(try (try (try b.storeView(.vector, "img")).vectors()).hasVector("mine", "last"));
+}
+
+test "#730 an unbound store that is missing, read-only or damaged: the database opens, names it where it is in the way, and finishes the unbind later" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(Unfinishable)) |kind| for ([_]bool{ false, true }) |listed| {
+        // A recovery that needs a damaged store fails, as for any member.
+        if (listed and kind != .missing and kind != .folder_missing and kind != .read_only) continue;
+        errdefer std.debug.print("#730 {t}, still listed={}\n", .{ kind, listed });
+        try unfinishable(kind, listed, !listed);
+    };
+}
+
+test "#730 a deleted unbound store does not stand in the way of the next unbind or split" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]enum { unbind, split }{ .unbind, .split }) |op| {
+        errdefer std.debug.print("#730 deleted, {t}\n", .{op});
+        var s: OwnerScenario = undefined;
+        try s.init(true, false);
+        defer s.deinit();
+        try s.addPair(true);
+        const j: Job = .{ .kind = .write_unbind, .main = s.a, .progress = s.cell.progress };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "unbind-committed" }}, &j));
+        try deleteDatabase(s.store);
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            try testing.expect(try unbind_fx.pendingUnbind(&db));
+            _ = try export_tests.cut(&db);
+            if (op == .unbind) try db.unbindNamedStore(.vector, "t") else _ = try db.splitObjectStore(s.store);
+            try testing.expect(!try unbind_fx.pendingUnbind(&db));
+        }
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try testing.expect(!try unbind_fx.pendingUnbind(&db));
+        try testing.expectEqual(op == .split, try cwal_set.isProtected(s.store));
+        if (op == .unbind) try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "t"));
+    }
+}
+
+test "#730 mutations: a checkpoint before the first read, an open that fails, a damaged store changed and a missing one given up are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "departed-checkpoint-unread", "departed-fails-open", "departed-closes-damaged", "departed-missing-dropped" }) |mutation| {
+        cwal_child.setHooks(&.{.{ "CWAL_MUTATE", mutation }});
+        defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+        const kind: Unfinishable = if (std.mem.eql(u8, mutation, "departed-missing-dropped")) .missing else .no_header;
+        if (unfinishable(kind, false, false)) |_| {
+            std.debug.print("#730 mutation {s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |_| {}
     }
 }
 

@@ -106,18 +106,23 @@ before that cut. Standbys that follow the history add the store when they
 apply the envelope and need no new export. Binding one of the set's files to
 another database is refused with `ZOVA_BOUND_STORE_INVALID`.
 
-An unbound store leaves the history at the next cut: that envelope has no
-entry for it, and a standby that applies the envelope deletes the store's
-file. A standby reader that still has the store open keeps reading it until
-it lists its members again. On the source, the unbound file becomes a plain
-store again, as after an unbind without replication, once no handle of any
-set still holds it; until then it keeps its protected layout, and the next
-read-write open, bind or unbind finishes it. An unbind returns `ZOVA_BUSY`
-while a prepared transaction holds the store, and while an earlier unbind's
-file is not plain yet. A bind takes the lowest free slot; into the slot of a
-store unbound since the last cut, it returns `ZOVA_BUSY` until the next cut,
-so unbinding a store and binding another in its place needs a cut between
-them.
+An unbound store leaves the history at the next cut: that envelope has no entry
+for it, and a standby that applies the envelope deletes the store's file. A
+standby reader that still has the store open keeps reading it until it lists
+its members again. On the source, the unbound file becomes a plain store again,
+as after an unbind without replication, once no handle of any set still holds
+it; until then it keeps its protected layout, and the next read-write open,
+bind or unbind finishes it. A store file that is missing, damaged or read-only
+by then does not keep the database from opening: every later read-write open
+tries again. Only after a crash in the middle of the unbind can a damaged file
+still stop the open, as any member's can; move it away then. An unbind returns
+`ZOVA_BUSY` while a prepared transaction holds the store, and while an earlier
+unbind's file is not plain yet; the message names that file. So does a bind or
+a split at that file's path. If you do not need the unbound store any more,
+delete its file and the `-zwal` file beside it; the next unbind then goes
+ahead. A bind takes the lowest free slot; into the slot of a store unbound
+since the last cut, it returns `ZOVA_BUSY` until the next cut, so unbinding a
+store and binding another in its place needs a cut between them.
 
 `zova replication set` changes the policy and limits of an enabled set; every
 handle applies them from its next write or checkpoint. `zova replication

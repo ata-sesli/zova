@@ -246,6 +246,26 @@ rule zig/marker-reset-without-list-check for zig {
   }
 }
 
+# #730: an unbind's repair opened a connection to the store and checkpointed it
+# at once. SQLite opens the WAL at the first read, so it did nothing, returned
+# OK with -1 frames, and the database never opened for writing again.
+rule zig/checkpoint-on-unread-connection for zig {
+  summary "A new connection checkpoints without a look at the frame count"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)sqlite3_wal_checkpoint(_v2)?$"
+  where group has any {
+    code(open, rest...) `sqlite.c.sqlite3_open_v2(open, rest)`
+    code(open, rest...) `c.sqlite3_open_v2(open, rest)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Read once on the new connection, then use `checkpointTruncate`, which takes -1 frames for a failure"
+    evidence "checkpoints on a connection opened here"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -352,6 +372,14 @@ test zig/marker-reset-without-list-check "reports a reset without the check" {
   expect findings 1
 }
 test zig/marker-reset-without-list-check "accepts a reset after the check" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/checkpoint-on-unread-connection "reports a checkpoint right after the open" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/checkpoint-on-unread-connection "accepts a read and a checked checkpoint" {
   input "fixtures/good.zig"
   expect findings 0
 }

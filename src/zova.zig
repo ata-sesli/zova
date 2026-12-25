@@ -4680,6 +4680,7 @@ pub const Database = struct {
         const replicated = cwal_set.replicationEnabled(conn);
         if (replicated) try cwal_set.refuseBindDuringExport(conn);
         try cwal_set.reconcile(conn);
+        try cwal_set.refuseUnfinishedUnbind(conn, path);
         try self.syncStores();
         // Step 4 reads main's database file before the read scope: a torn
         // file needs a checkpoint of main, which no open read may hold back.
@@ -4860,7 +4861,7 @@ pub const Database = struct {
         cwal_set.finishUnbind(conn, slot);
         cwal_set.hit("unbind-checkpointed");
         // Best effort: the next reconcile finishes what this cannot.
-        if (replicated) cwal_set.finishPendingUnbind(conn) catch {};
+        if (replicated) cwal_set.finishPendingUnbind(conn) catch filesystem.clearDetail();
         self.syncStores() catch {};
     }
 

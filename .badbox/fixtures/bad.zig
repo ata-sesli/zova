@@ -64,3 +64,10 @@ fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Databas
     try conn.claimMember(slot, path);
     try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
 }
+
+fn emptyWal(path: [:0]const u8) Error!void {
+    var handle: ?*sqlite.c.sqlite3 = null;
+    defer _ = sqlite.c.sqlite3_close_v2(handle);
+    if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
+    if (sqlite.c.sqlite3_wal_checkpoint_v2(handle, "main", sqlite.c.SQLITE_CHECKPOINT_TRUNCATE, null, null) != sqlite.c.SQLITE_OK) return error.Busy;
+}

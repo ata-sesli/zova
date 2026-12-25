@@ -1032,9 +1032,13 @@ pub fn reconcile(conn: *Conn) Error!void {
         conn.refreshMembers(true) catch |err| return mapError(err);
     }
     // An unbind on a replication-enabled set that stopped before its store
-    // had the plain layout again (#594). A handle that still reads the
-    // store holds it up: the key stays for a later reconcile.
-    if (conn.role == .writer) finishPendingUnbind(conn) catch |err| if (err != error.Busy) return err;
+    // had the plain layout again (#594). The store is not this set's any
+    // more, so one that cannot be finished now does not keep the set from
+    // opening (#730): the key stays for a later reconcile.
+    if (conn.role == .writer) finishPendingUnbind(conn) catch |err| {
+        if (err != error.Busy) return err;
+        filesystem.clearDetail();
+    };
 }
 
 // The transaction layer of a CWAL handle (notes/cwal-integration-260.md §4,
@@ -2306,17 +2310,15 @@ pub fn refuseBindIntoDepartedSlot(conn: *Conn, slot: u8) Error!void {
 /// Unbind step 3 on a replication-enabled set (#594), inside the removal
 /// transaction: list the departing store's file (`pending_unbind_key`), so
 /// that a reconcile gives it the plain layout if the unbind stops before
-/// it does. `Busy` if an earlier unbind's file is still listed.
+/// it does. `Busy` if an earlier unbind's file is still listed, unless that
+/// store was deleted since (`departedDeleted`).
 pub fn writePendingUnbind(conn: *Conn, db: *sqlite.Database, slot: u8) Error!void {
     if (!available) unreachable;
     if (try metadataValueAlloc(allocator, db, pending_unbind_key)) |value| {
         defer allocator.free(value);
         const earlier = PendingUnbind.parse(value) orelse return error.BoundStoreInvalid;
         const node = try store_routing.nodeOf(db.handle);
-        if (earlier.ownedBy(if (node) |*n| n else null)) {
-            filesystem.setDetail(error.Busy, "the file of an earlier unbind, {s}, does not have the plain layout yet: a handle still reads it", .{earlier.path});
-            return error.Busy;
-        }
+        if (earlier.ownedBy(if (node) |*n| n else null) and !departedDeleted(earlier.path)) return unfinishedUnbind(earlier.path);
     }
     // Test mutation: the store leaves the set protected.
     if (mutated("unbind-no-unprotect")) return;
@@ -2335,7 +2337,8 @@ pub fn writePendingUnbind(conn: *Conn, db: *sqlite.Database, slot: u8) Error!voi
 /// are checkpointed through a connection of its own, which the CWAL VFS
 /// gives the protected WAL. `Busy` while a handle of any set still holds
 /// the store (`Conn.acquireUnowned`): it has not detached it yet, and its
-/// SQLite may still use the protected WAL name. The key stays then.
+/// SQLite may still use the protected WAL name. `Busy` too if the file is
+/// missing, or cannot be read or changed (#730). The key stays then.
 /// Another node's key is inert here.
 pub fn finishPendingUnbind(conn: *Conn) Error!void {
     if (!available) unreachable;
@@ -2350,34 +2353,68 @@ pub fn finishPendingUnbind(conn: *Conn) Error!void {
     if (conn.has(pending.slot) and std.mem.eql(u8, conn.paths[pending.slot], pending.path)) return error.Busy;
     const path = allocator.dupeSentinel(u8, pending.path, 0) catch return error.NoMemory;
     defer allocator.free(path);
-    if (protect.exists(path.ptr)) {
-        // This handle may still own the store (it retains the ownership of
-        // a store it detached until main's database file holds the commit
-        // that removed it, section 4.7): a FULL checkpoint of main first.
-        if (conn.retainedMask() & (@as(u32, 1) << @intCast(pending.slot)) != 0) {
-            _ = conn.checkpointMainFull() catch {};
-            conn.releaseRetained();
-        }
-        switch (conn.acquireUnowned(path) catch |err| return mapError(err)) {
-            .held => {
-                filesystem.setDetail(error.Busy, "the unbound store {s} keeps its protected layout while a handle still holds it", .{pending.path});
-                return error.Busy;
-            },
-            // The unbind had finished with the file, and died before it
-            // deleted the key: another set bound the store since (#710).
-            .other => {},
-            .unowned => |unowned| {
-                defer unowned.release();
-                try checkpointDeparted(path);
-                hit("unbind-departed-checkpointed");
-                protect.unprotect(path, null) catch |err| {
-                    if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
-                    return mapProtectError(err);
-                };
-                hit("unbind-unprotected");
-            },
-        }
+    if (!protect.exists(path.ptr)) {
+        if (!mutated("departed-missing-dropped")) return unfinishedUnbind(path);
+        return deletePendingUnbind(&db);
     }
+    // This handle may still own the store (it retains the ownership of
+    // a store it detached until main's database file holds the commit
+    // that removed it, section 4.7): a FULL checkpoint of main first.
+    if (conn.retainedMask() & (@as(u32, 1) << @intCast(pending.slot)) != 0) {
+        _ = conn.checkpointMainFull() catch {};
+        conn.releaseRetained();
+    }
+    switch (conn.acquireUnowned(path) catch return unfinishedUnbind(path)) {
+        .held => return unfinishedUnbind(path),
+        // The unbind had finished with the file, and died before it
+        // deleted the key: another set bound the store since (#710).
+        .other => {},
+        .unowned => |unowned| {
+            defer unowned.release();
+            checkpointDeparted(path) catch |err| return if (mutated("departed-fails-open")) err else unfinishedUnbind(path);
+            hit("unbind-departed-checkpointed");
+            protect.unprotect(path, null) catch |err| return if (mutated("departed-fails-open")) mapProtectError(err) else unfinishedUnbind(path);
+            hit("unbind-unprotected");
+        },
+    }
+    try deletePendingUnbind(&db);
+}
+
+/// A bind or split takes the file at `path`: `Busy` while it is the store of
+/// an unbind that is not finished (#730). The caller has reconciled.
+pub fn refuseUnfinishedUnbind(conn: *Conn, path: [:0]const u8) Error!void {
+    if (!available) unreachable;
+    var db = connection(conn);
+    const value = (try metadataValueAlloc(allocator, &db, pending_unbind_key)) orelse return;
+    defer allocator.free(value);
+    const pending = PendingUnbind.parse(value) orelse return error.BoundStoreInvalid;
+    const node = try store_routing.nodeOf(conn.db.?);
+    if (!pending.ownedBy(if (node) |*n| n else null)) return;
+    if (!(cwal.sameName(pending.path, path) catch |err| return mapError(err))) return;
+    if (!departedDeleted(pending.path)) return unfinishedUnbind(pending.path);
+    try deletePendingUnbind(&db);
+}
+
+/// Whether the store a pending unbind lists was deleted: its folder is
+/// there, and neither the store nor its hidden WAL is in it. A drive that
+/// is not mounted has no folder.
+fn departedDeleted(path: []const u8) bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "", hidden_wal_suffix }) |suffix| {
+        const file = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return false;
+        // A file this process may not look for can still be there.
+        if (cwal.os.access(file)) |_| return false else |err| if (err != error.NotFound) return false;
+    }
+    const folder = std.fmt.bufPrintSentinel(&buffer, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return false;
+    return protect.exists(folder.ptr);
+}
+
+fn unfinishedUnbind(path: []const u8) Error {
+    filesystem.setDetail(error.Busy, "{s}, which an earlier unbind removed from this database, does not have the plain layout yet: another handle still has it open, or the file is missing, damaged or cannot be changed; close the other handle or put the file right, and try again. If you do not need that store any more, delete it and its {s}" ++ hidden_wal_suffix, .{ path, std.fs.path.basename(path) });
+    return error.Busy;
+}
+
+fn deletePendingUnbind(db: *sqlite.Database) Error!void {
     try db.beginDeclared(Footprint.main);
     errdefer db.rollback() catch {};
     try db.exec("delete from main._zova_meta where key = '" ++ pending_unbind_key ++ "'");
@@ -2395,11 +2432,14 @@ fn checkpointDeparted(path: [:0]const u8) Error!void {
     var handle: ?*sqlite.c.sqlite3 = null;
     defer _ = sqlite.c.sqlite3_close_v2(handle);
     if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
-    var log: c_int = 0;
-    var done: c_int = 0;
-    const rc = sqlite.c.sqlite3_wal_checkpoint_v2(handle, "main", sqlite.c.SQLITE_CHECKPOINT_TRUNCATE, &log, &done);
-    if (rc == sqlite.c.SQLITE_BUSY or rc == sqlite.c.SQLITE_LOCKED) return error.Busy;
-    if (rc != sqlite.c.SQLITE_OK) return error.SqliteError;
+    // A damaged store keeps its files as they are: without this, the close
+    // would copy the WAL into it and delete the WAL.
+    if (!mutated("departed-closes-damaged")) _ = sqlite.c.sqlite3_db_config(handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    var db: sqlite.Database = .{ .handle = handle.? };
+    // SQLite opens the WAL at a connection's first read. A checkpoint before
+    // it does nothing and succeeds, with -1 frames in the WAL (#730).
+    if (!mutated("departed-checkpoint-unread")) try db.exec("select 1 from sqlite_schema limit 1");
+    try checkpointTruncate(&db, "main");
 }
 
 /// Bind step 6, on a replication-enabled set (#575): give the candidate at
