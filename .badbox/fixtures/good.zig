@@ -59,3 +59,12 @@ fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
     _ = cwal_set.checkpointMainFull(conn);
     self.refreshStores() catch {};
 }
+
+fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
+    var insert = try prepareSchemaSql(destination,
+        \\insert into {s}_zova_graph_nodes
+        \\  (node_key, graph_key, node_id)
+        \\values (?, ?, ?)
+    , .{schema.prefix()});
+    defer insert.deinit();
+}

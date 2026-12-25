@@ -6372,6 +6372,27 @@ test "cli salvage copies valid graph data and skips invalid graph targets" {
     try std.testing.expect(!try destination.hasGraphEdge("app", "message:1", "has_attachment", "object:missing"));
 }
 
+test "cli check and doctor take a loose chunk of the streaming profile (#718)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "large-chunk.zova");
+    const large = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(large);
+    var random = std.Random.DefaultPrng.init(718);
+    random.random().bytes(large);
+    {
+        var db = try zova.Database.create(path);
+        defer db.deinit();
+        try db.putObjectChunkWithOptions(zova.objectChunkId(large), large, .{ .profile = .streaming });
+    }
+    for ([_][]const []const u8{ &.{ "zova", "check", "--deep", path }, &.{ "zova", "doctor", path } }) |args| {
+        var checked = try runCli(args);
+        defer checked.deinit();
+        try expectCliCode(&checked, 0);
+    }
+}
+
 test "cli salvage reports skipped user rows without printing values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
