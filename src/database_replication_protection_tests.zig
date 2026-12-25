@@ -193,6 +193,7 @@ test "enabling replication needs a database file and the set alone" {
         var memory = try Database.create(":memory:");
         defer memory.deinit();
         try std.testing.expectError(error.Misuse, memory.enableReplication(.{}));
+        try std.testing.expect(testingDetailHas(zova.takeErrorDetail(error.Misuse) orelse "", "replication needs a database file"));
         try std.testing.expectError(error.Misuse, memory.disableReplication());
         var db = try Database.create(paths.main);
         defer db.deinit();

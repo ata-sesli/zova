@@ -236,8 +236,9 @@ member at one commit. That holds for `BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and
 Every handle that opens the main database attaches the bound stores recorded
 in it, so readers need no extra setup. Open checks each store against main's
 binding record in one read transaction: the path and the store's identity. A
-store that fails the check makes open fail with
-`BoundStoreInvalid`. A store's public `epoch` (`listStores`,
+store of another set at that path makes open fail with `BoundStoreInvalid`, and
+a store file that was never bound to this set with `CommitSetNeedsRepair`. A
+store's public `epoch` (`listStores`,
 `zova_database_bound_store_info`) is always the store's own counter.
 
 An object writer on a bound object store advances the store's epoch once,
@@ -265,6 +266,10 @@ has saved their new paths; see
 While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.
+
+A set whose store file is lost for good cannot be opened, not even read-only. No
+command unbinds the lost store or copies the rest, `zova salvage` included, so
+the way back is a backup of the whole set.
 
 ### Cross-file commit protocol
 

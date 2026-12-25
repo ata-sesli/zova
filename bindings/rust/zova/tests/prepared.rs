@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zova::{
-    is_definitely_not_prepared, Database, OpenOptions, PreparableScope,
-    PreparedDecision, PreparedMember, PreparedOutcome, PreparedToken, Producer, ProducerOptions,
-    ReplicationOptions, Standby, StandbyPosition, Status,
+    is_definitely_not_prepared, Database, OpenOptions, PreparableScope, PreparedDecision,
+    PreparedMember, PreparedOutcome, PreparedToken, Producer, ProducerOptions, ReplicationOptions,
+    Standby, StandbyPosition, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -324,7 +324,8 @@ fn a_remint_keeps_an_outstanding_prepare() {
     let path = temp_path("remint");
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
-    db.enable_replication(ReplicationOptions::default()).unwrap();
+    db.enable_replication(ReplicationOptions::default())
+        .unwrap();
     let xid = [0x53; 16];
     db.begin_preparable(&main_scope()).unwrap();
     db.exec("insert into t values (1)").unwrap();

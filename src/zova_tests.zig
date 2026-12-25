@@ -2344,7 +2344,7 @@ test "a split and every inline copy take objects and loose chunks of both profil
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(defaultIo(), damaged, .{}));
 }
 
-test "failed graph split removes destination and keeps main graph storage" {
+test "a failed graph split keeps main graph storage, and the same path works again" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -2362,10 +2362,26 @@ test "failed graph split removes destination and keeps main graph storage" {
     try db.exec("pragma ignore_check_constraints = off");
 
     try std.testing.expectError(error.Constraint, db.splitGraphStore(store_path));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(defaultIo(), store_path, .{}));
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from _zova_graphs"));
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from _zova_graph_nodes"));
-    try std.testing.expectEqual(@as(?BoundGraphStoreInfo, null), try db.boundGraphStore(std.testing.allocator));
+    // The empty store file may stay; main is as it was, on this handle and
+    // on a new one.
+    for (0..2) |open| {
+        var other: ?Database = if (open == 1) try Database.open(main_path) else null;
+        defer if (other) |*o| o.deinit();
+        const handle = if (other) |*o| o else &db;
+        try std.testing.expectEqual(@as(i64, 1), try testingCount(handle, "select count(*) from _zova_graphs"));
+        try std.testing.expectEqual(@as(i64, 1), try testingCount(handle, "select count(*) from _zova_graph_nodes"));
+        try std.testing.expectEqual(@as(i64, 0), try testingCount(handle, "select count(*) from _zova_bound_stores"));
+        try std.testing.expectEqual(@as(?BoundGraphStoreInfo, null), try handle.boundGraphStore(std.testing.allocator));
+    }
+
+    // With the bad row repaired, a split to the same path succeeds.
+    try db.exec("update _zova_graph_nodes set target_type = 'none' where node_id = 'node'");
+    _ = try db.splitGraphStore(store_path);
+    var reopened = try Database.open(main_path);
+    defer reopened.deinit();
+    var info = (try reopened.boundGraphStore(std.testing.allocator)).?;
+    defer info.deinit(std.testing.allocator);
+    try std.testing.expect(try reopened.hasGraphNode("broken", "node"));
 }
 
 test "split object store moves existing object storage into a bound store" {
@@ -2794,7 +2810,8 @@ test "open rejects bound object store id mismatch" {
         try std.testing.expectEqual(sqlite.Step.done, try stmt.step());
     }
 
-    try std.testing.expectError(error.BoundStoreInvalid, Database.open(main_path));
+    // The other store has no commit state of this set.
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.open(main_path));
 }
 
 test "bound object store participates in main transactions and savepoints" {

@@ -236,6 +236,7 @@ fn removeDir(path: []const u8) void {
 }
 
 /// One variant's sample: every metric once, on a fresh database.
+// badbox-ignore zig/statement-prepare-inside-loop: one statement for each table, prepared before the timing
 fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const sub = try sampleDir(&dir_buf, dir, "capture-{s}-{d}", .{ @tagName(variant), pass });

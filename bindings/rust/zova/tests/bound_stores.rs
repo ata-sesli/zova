@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use zova::{
     create_store, relocate_stores, restore_backup, restore_backup_to_memory, BackupOptions,
-    CompactOptions, Database, OpenOptions, RestoreOptions,
-    SharedDatabase, SplitStoreCounts, Status, Step, StoreEntry, StoreKind, StoreMove, StoreRole,
-    VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues,
+    CompactOptions, Database, OpenOptions, RestoreOptions, SharedDatabase, SplitStoreCounts,
+    Status, Step, StoreEntry, StoreKind, StoreMove, StoreRole, VectorCollectionOptions,
+    VectorElementType, VectorMetric, VectorValues,
 };
 
 fn temp_dir(name: &str) -> PathBuf {

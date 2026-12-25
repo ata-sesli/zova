@@ -1,8 +1,5 @@
 use std::path::PathBuf;
-use zova::{
-    AutoVacuum, Database, ProgressMember, ReclaimOptions,
-    SharedDatabase, Status,
-};
+use zova::{AutoVacuum, Database, ProgressMember, ReclaimOptions, SharedDatabase, Status};
 
 fn temp_path(name: &str) -> PathBuf {
     let mut path = std::env::temp_dir();

@@ -548,6 +548,9 @@ database no longer opens until it has their new paths:
   On Windows, creating a symbolic link needs developer mode or an administrator;
   moving the files back to their recorded paths works as well.
 
+If a store file is lost for good, the database cannot be opened any more, and no
+command removes the lost store from it: restore the database from a backup.
+
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. [Named
 bound stores](docs/named-stores.md) explains names and how to reach one store from
@@ -1174,23 +1177,25 @@ application's writers. What each command verifies:
 - `doctor` runs the same checks as `check --deep` and adds a summary of the
   database and suggested actions.
 
-SQLite does not load CHECK constraints on a read-only connection, so
-`quick_check` cannot see a row that breaks one. `check --deep` and `doctor`
-read each constraint from its table's `CREATE TABLE` text and evaluate it,
-which costs one extra scan of each table that has CHECK constraints. A row that
-breaks a constraint is a `check_constraint` issue, with the table, the
-constraint and up to three rowids. A constraint they cannot evaluate, such as
-one that calls an application-defined function the CLI does not have, or one
-they cannot read from the table's text, is a `check_constraint_not_verified`
-warning. Both commands print `check_constraints: N verified, M not verified`.
-While M is above zero the check is incomplete, never ok: `check --deep` prints
+`quick_check` evaluates the CHECK constraints too. It fails on a row that breaks
+one, and on a constraint it cannot evaluate, such as one that calls an
+application-defined function the CLI does not have. `check`, `check --deep` and
+`doctor` then exit with code 4 and do not name the constraint.
+
+After it, `check --deep` and `doctor` read each constraint from its table's
+`CREATE TABLE` text and evaluate it, which costs one extra scan of each table
+that has CHECK constraints. Both commands print
+`check_constraints: N verified, M not verified`. A constraint they cannot read
+from the table's text is a `check_constraint_not_verified` warning. While M is
+above zero the check is incomplete, never ok: `check --deep` prints
 `deep_check: incomplete` and `doctor` reports `needs_attention`, and both exit
 with code 4, as for an issue. Constraints of Zova's own tables are named by
 their position in the table (`#1`, `#2`, ...), not by their expression.
 
-The read-only handle of these commands is a query-only SQLite connection, which
-loads the CHECK constraints, so `quick_check` itself fails on a row that breaks
-one, in `check`, `check --deep` and `doctor`, without naming the constraint.
+`doctor` reads a database without CWAL through a read-only SQLite connection,
+which does not load CHECK constraints. There `quick_check` passes, and the
+constraint pass reports each broken one as a `check_constraint` issue, with the
+table, the constraint and up to three rowids.
 
 `doctor` explains file health and suggests next actions. `salvage --dry-run`
 reports what appears recoverable. Real salvage writes readable, validated data

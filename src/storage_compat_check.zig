@@ -400,8 +400,13 @@ pub fn main(init: std.process.Init) !void {
             continue;
         };
 
+        const is_main = !try hasStoreRole(probe_path);
         const expected = if (info.format_version == current_format)
-            zova.FormatCompatibility.current
+            // A main file without CWAL needs a migration (#687).
+            if (is_main and cwal_set.available and try zova.classifyCommitProtocol(probe_path) == .plain_wal)
+                zova.FormatCompatibility.migratable
+            else
+                zova.FormatCompatibility.current
         else if (info.format_version >= minimum_format)
             zova.FormatCompatibility.migratable
         else
@@ -416,7 +421,7 @@ pub fn main(init: std.process.Init) !void {
         // Only a main database can be migrated and reopened on its own, so
         // coverage counts mains: a store fixture alone proves nothing about
         // the migration path for its format.
-        if (info.compatibility == .migratable and !try hasStoreRole(probe_path)) {
+        if (info.compatibility == .migratable and is_main) {
             try probed_main_formats.append(allocator, info.format_version);
             try migratable_mains.append(allocator, entry.name);
         }
@@ -447,6 +452,12 @@ pub fn main(init: std.process.Init) !void {
     for (migration_sets ++ refused_sets) |set| {
         for (migratable_mains.items, 0..) |name, index| {
             if (std.mem.eql(u8, name, set.members[0])) covered_mains.items[index] = true;
+        }
+    }
+    // `checkConversion` migrates these.
+    for (current_sets) |set| {
+        for (migratable_mains.items, 0..) |name, index| {
+            if (set.plain_wal and std.mem.eql(u8, name, set.members[0])) covered_mains.items[index] = true;
         }
     }
     check.heading("migration matrix coverage", .{});

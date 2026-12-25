@@ -53,6 +53,7 @@ shows each one, with progress and cancellation.
 | Written by 0.26.1 up to 1.6.1 (formats 9 to 15) | Migrate it in one step; no release in between is needed |
 | Older than format 9 | Not supported by any 1.x or 2.0 release |
 | Experimental CWAL set of 1.6.0 (built with `-Dexperimental-cwal`) | Open it once with that 1.6.0 build and close it cleanly, then migrate. Otherwise a set with unfinished work fails with `ZOVA_NO_MIGRATION_PATH` |
+| A bound store's file is lost, and there is no backup | Unbind it with the 1.6.1 CLI, for example `zova object-store unbind app.zova`, then migrate. What the store held is gone, and `zova check --deep` still reports graph nodes that point to it. 2.0 has no such way out: there a set with a lost store does not open |
 | Browser (OPFS) database | Migrate it in the browser with `Database.migratePersistent`; see the [browser package](../bindings/wasm/README.md) |
 
 On Windows the new database must be on NTFS; see

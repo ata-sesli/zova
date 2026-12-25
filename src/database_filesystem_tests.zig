@@ -244,7 +244,6 @@ test "creating a database or a store in a read-only directory returns ReadOnly" 
     const new_path = try testingDbPath(&new_buffer, tmp.sub_path[0..], "new.zova");
     const dir = std.fs.path.dirname(main_path).?;
 
-    // Bind and split on a live CWAL set come with #295.
     var db = try Database.create(main_path);
     defer db.deinit();
     try zova.createObjectStore(store_path);
@@ -272,7 +271,6 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
     var new_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const new_path = try testingDbPath(&new_buffer, tmp.sub_path[0..], "new.zova");
     {
-        // Bind and split on a live CWAL set come with #295.
         var db = try Database.create(main_path);
         defer db.deinit();
     }
@@ -292,9 +290,18 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
     var db = try Database.open(main_path);
     defer db.deinit();
     filesystem.test_override = .{ .network = "cifs" };
+    const store_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, store_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(store_before);
     try std.testing.expectError(error.UnsupportedFilesystem, db.bindNamedStore(.object, "default", store_path));
     try std.testing.expectError(error.UnsupportedFilesystem, db.splitNamedStore(.graph, "default", new_path));
     try std.testing.expect(!exists(new_path, ""));
+    // The refused calls wrote nothing: the store file is as it was, and it
+    // still binds once it is on a local filesystem.
+    const store_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, store_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(store_after);
+    try std.testing.expectEqualSlices(u8, store_before, store_after);
+    filesystem.test_override = null;
+    try db.bindNamedStore(.object, "default", store_path);
 
     // A 1.x source migrates only to a local writable destination.
     filesystem.test_override = null;

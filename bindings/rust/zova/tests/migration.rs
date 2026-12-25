@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    migrate_database, migrate_database_with_extensions, probe_format, Database,
-    Error, ExtensionOptions, FormatCompatibility, FormatInfo, MigrateOptions, Status,
+    migrate_database, migrate_database_with_extensions, probe_format, Database, Error,
+    ExtensionOptions, FormatCompatibility, FormatInfo, MigrateOptions, Status,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -133,12 +133,7 @@ fn migrate_with_no_verify_flag() {
     let destination = temp_path("migrate-nv-destination");
     std::fs::copy(&fixture, &source).unwrap();
 
-    migrate_database(
-        &source,
-        &destination,
-        MigrateOptions { verify: false },
-    )
-    .unwrap();
+    migrate_database(&source, &destination, MigrateOptions { verify: false }).unwrap();
     let info = probe_format(&destination).unwrap();
     assert_eq!(
         info,

@@ -254,7 +254,8 @@ test "open refuses a binding table without the slot column" {
         // `slot` is unique, so SQLite cannot drop it; renaming removes it as well.
         try raw.exec("alter table _zova_bound_stores rename column slot to member_slot");
     }
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    // The commit protocol reads the members before the schema is validated.
+    try std.testing.expectError(error.SqliteError, Database.open(main_path));
 }
 
 /// The binding rows as `role|name|slot|epoch`, comma-separated, by role.

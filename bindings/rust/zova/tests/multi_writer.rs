@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use zova::{
-    create_store, Database, OpenOptions, Pool, PoolOptions,
-    SharedDatabase, Status, Step, StoreRole, VectorCollectionOptions, VectorElementType,
-    VectorMetric, VectorValues,
+    create_store, Database, OpenOptions, Pool, PoolOptions, SharedDatabase, Status, Step,
+    StoreRole, VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -164,7 +163,7 @@ fn the_65th_read_write_handle_returns_busy() {
 
 #[test]
 fn pool_writers_begin_optimistically_and_write_disjoint_members_in_parallel() {
-    let Some(path) = cwal_set("pool") else { return };
+    let path = cwal_set("pool");
     let options = PoolOptions {
         reader_count: 1,
         writer_count: 2,

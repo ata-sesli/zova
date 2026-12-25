@@ -449,6 +449,9 @@ test "c abi probe and migrate cover compatibility success failure and immutabili
             var db = try zova.Database.create(src);
             defer db.deinit();
         }
+        // A database with the CWAL flag is refused earlier, as one that is
+        // already a Zova 2 database.
+        try @import("zova_test_support.zig").testingMakePlain(src, .done);
         {
             var raw = try sqlite.Database.open(src);
             defer raw.deinit();
@@ -4254,14 +4257,14 @@ test "c api says why a CWAL database refuses to change application_id (#713)" {
     try std.testing.expectEqualStrings(reason, std.mem.span(zova_database_last_error_message(db)));
 }
 
-test "c api reports a write from a stale WAL view as BUSY_SNAPSHOT" {
+test "c api reports a write from a stale view as CONFLICT" {
     try std.testing.expectEqual(@as(c_int, 19), @backingInt(zova_status.BUSY_SNAPSHOT));
     try std.testing.expectEqualStrings("ZOVA_BUSY_SNAPSHOT", std.mem.span(zova_status_name(19)));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/snapshot.zova", .{tmp.sub_path[0..]}, 0);
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/stale-view.zova", .{tmp.sub_path[0..]}, 0);
 
     var writer: ?*zova_database = null;
     try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &writer, .out_error_message = null }));
@@ -4274,8 +4277,8 @@ test "c api reports a write from a stale WAL view as BUSY_SNAPSHOT" {
     try std.testing.expectEqual(zova_status.OK, zova_database_begin(&.{ .db = stale }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = stale, .sql = "select count(*) from t" }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = writer, .sql = "insert into t values (1)" }));
-    try std.testing.expectEqual(zova_status.BUSY_SNAPSHOT, zova_database_exec(&.{ .db = stale, .sql = "insert into t values (2)" }));
-    // The transaction is still open; rolling back and running again succeeds.
+    try std.testing.expectEqual(zova_status.CONFLICT, zova_database_exec(&.{ .db = stale, .sql = "insert into t values (2)" }));
+    // Rolling back and running again succeeds.
     try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = stale }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = stale, .sql = "insert into t values (2)" }));
 }
@@ -4661,7 +4664,7 @@ test "c api enables and disables replication and validates the request (#366)" {
         try std.testing.expectEqual(zova_status.OK, zova_database_create_memory(&.{ .out_db = &memory, .out_error_message = null }));
         defer _ = zova_database_close(memory);
         try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_enable_replication(&.{ .db = memory }));
-        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(memory)), "needs a database file") != null);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(memory)), "cannot enable replication of an in-memory database") != null);
         try std.testing.expectEqual(zova_status.MISUSE, c_api_internal.zova_database_disable_replication(memory));
     }
 

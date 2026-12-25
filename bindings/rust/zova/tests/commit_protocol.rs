@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, CheckpointMode, Database, OpenOptions,
-    ProgressMember, SharedDatabase, Status, Step, StoreRole,
+    create_store, CheckpointMode, Database, OpenOptions, ProgressMember, SharedDatabase, Status,
+    Step, StoreRole,
 };
 
 fn temp_path(name: &str) -> PathBuf {

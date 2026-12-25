@@ -2,8 +2,9 @@
 //! scripts/export-format-16-state-fixtures.sh: what each retained set holds,
 //! read through a 2.0 handle. Set A (`cwal2-state-format-16`) is a cwal-2
 //! set with a named object store and resolved prepared transactions; set B
-//! (`wal-state-format-16`) a plain-WAL set. Both hold change tracking, one
-//! completed online index and two interrupted builds.
+//! (`wal-state-format-16`) a plain-WAL set, which a 2.0 handle opens only
+//! after `migrate`. Both hold change tracking, one completed online index and
+//! two interrupted builds.
 //!
 //! Every test copies the set into a temporary directory first: the retained
 //! files are never opened. `zova check --deep` and `zova doctor` on the sets
@@ -85,6 +86,19 @@ const Copy = struct {
 
     fn path(self: *const Copy, buffer: []u8, member: Member) ![:0]const u8 {
         return std.fmt.bufPrintSentinel(buffer, "{s}/{s}{s}", .{ self.dir, self.stem, member.suffix }, 0);
+    }
+
+    /// Migrate a copy of set B beside itself and continue on the result;
+    /// set A already uses the commit protocol. The migrated main records no
+    /// store epoch any more, and everything else must survive.
+    fn migrate(self: *Copy) !void {
+        if (!std.mem.eql(u8, self.stem, set_b.stem)) return;
+        var from_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var to_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const from = try self.path(&from_buffer, main_member);
+        try testing.expectError(error.MigrationRequired, Database.open(from));
+        self.stem = "migrated";
+        try zova.migrateDatabase(from, try self.path(&to_buffer, main_member), .{});
     }
 
     fn rawOpen(self: *const Copy, member: Member) !sqlite.Database {
@@ -276,6 +290,7 @@ fn expectTracking(comptime stem: []const u8, members: []const Member) !void {
     const allocator = testing.allocator;
     var copy = try Copy.init(stem, members);
     defer copy.deinit();
+    try copy.migrate();
     var db = try copy.open();
     defer db.deinit();
 
@@ -382,6 +397,7 @@ fn expectEpochs(comptime stem: []const u8, members: []const Member, mirrored: bo
     }
     // A CWAL open owns every member: no other connection may stay open.
     main_db.deinit();
+    try copy.migrate();
     var db = try copy.open();
     defer db.deinit();
     for (members[1..], epochs) |member, epoch| {
@@ -392,7 +408,7 @@ fn expectEpochs(comptime stem: []const u8, members: []const Member, mirrored: bo
     }
 }
 
-test "format-16 state fixtures: store epochs, mirrored in main in set B only" {
+test "format-16 state fixtures: store epochs, mirrored in main in set B only until it is migrated" {
     try expectEpochs(set_b.stem, &set_b.members, true, &.{ 4, 7, 9 });
     if (cwal_set.available) try expectEpochs(set_a.stem, &set_a.members, false, &.{ 4, 7, 9, 2 });
 }
@@ -525,7 +541,7 @@ fn expectBuildsSurvive(comptime stem: []const u8, members: []const Member) !void
     var copy = try Copy.init(stem, members);
     defer copy.deinit();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const main_path = try copy.path(&main_buffer, main_member);
+    var main_path = try copy.path(&main_buffer, main_member);
     const before_indexes = blk: {
         var main_db = try copy.rawOpen(main_member);
         defer main_db.deinit();
@@ -534,6 +550,8 @@ fn expectBuildsSurvive(comptime stem: []const u8, members: []const Member) !void
     };
     defer allocator.free(before_indexes);
     try expectIndexesEqualOffline(main_path);
+    try copy.migrate();
+    main_path = try copy.path(&main_buffer, main_member);
 
     {
         // Open read-write (validation) and check every member.
@@ -597,6 +615,7 @@ fn expectResumed(comptime stem: []const u8, members: []const Member) !void {
     const digest = try fixtureDigest(stem, members);
     var copy = try Copy.init(stem, members);
     defer copy.deinit();
+    try copy.migrate();
     {
         var db = try copy.open();
         defer db.deinit();
@@ -641,6 +660,7 @@ fn expectCancelled(comptime stem: []const u8, members: []const Member) !void {
     const digest = try fixtureDigest(stem, members);
     var copy = try Copy.init(stem, members);
     defer copy.deinit();
+    try copy.migrate();
     {
         var db = try copy.open();
         defer db.deinit();

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zova::{
-    CommitToken, Database, Producer, ProducerOptions,
-    ReplicationOptions, ReplicationPolicy, Standby, StandbyPosition, Status,
+    CommitToken, Database, Producer, ProducerOptions, ReplicationOptions, ReplicationPolicy,
+    Standby, StandbyPosition, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {

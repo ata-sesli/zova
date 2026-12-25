@@ -2054,6 +2054,7 @@ pub const Database = struct {
     /// Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
+        try self.requireReplicable();
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
@@ -2078,6 +2079,7 @@ pub const Database = struct {
     /// write fails it before anything changes (`ReadOnly`, with a detail
     /// naming it). Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
+        try self.requireReplicable();
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
@@ -2503,15 +2505,20 @@ pub const Database = struct {
         return online_index.describeAll(allocator, &self.sqlite_db) catch |err| index_build_api.mapError(err);
     }
 
+    /// `Misuse` with a detail for an in-memory database and for read-only
+    /// media, which have no commit protocol to replicate.
+    fn requireReplicable(self: *const Database) Error!void {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        if (self.cwal_conn != null) return;
+        filesystem.setDetail(error.Misuse, "replication needs a database file on writable media", .{});
+        return error.Misuse;
+    }
+
     // badbox-ignore zig/autocommit-is-not-idle: `releaseStatements` refuses a write that is still running
     fn beginReplicationTransition(self: *Database) Error!Reopen {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
-        if (self.cwal_conn == null) {
-            filesystem.setDetail(error.Misuse, "replication needs a database file on writable media", .{});
-            return error.Misuse;
-        }
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
         errdefer self.attachTracker();
         try self.releaseStatements();
@@ -3357,6 +3364,7 @@ pub const Database = struct {
             try @import("vector_maintenance.zig").register(&raw);
             try self.inlineBoundStoresIntoDatabase(&raw, null);
         }
+        // badbox-ignore zig/protocol-state-kept-without-connection: always cleared; only the read above asks for the connection
         try clearCommitProtocol(&raw);
         try enableForeignKeys(&raw);
         try vector_sql.register(&raw);
@@ -3619,7 +3627,9 @@ pub const Database = struct {
 
     /// Return information about the graph store `default`, if bound.
     pub fn boundGraphStore(self: *Database, allocator: std.mem.Allocator) Error!?BoundGraphStoreInfo {
-        return try loadBoundGraphStoreInfo(allocator, &self.sqlite_db, default_store_name);
+        const info = (try self.namedStoreInfo(allocator, .graph, default_store_name)) orelse return null;
+        allocator.free(info.name);
+        return .{ .path = info.path, .store_id = info.store_id, .bound_set_id = info.bound_set_id, .graph_epoch = info.epoch };
     }
 
     /// Remove the binding of the graph store `default` (`unbindNamedStore`).
@@ -3644,7 +3654,9 @@ pub const Database = struct {
 
     /// Return information about the object store `default`, if bound.
     pub fn boundObjectStore(self: *Database, allocator: std.mem.Allocator) Error!?BoundObjectStoreInfo {
-        return try loadBoundObjectStoreInfo(allocator, &self.sqlite_db, default_store_name);
+        const info = (try self.namedStoreInfo(allocator, .object, default_store_name)) orelse return null;
+        allocator.free(info.name);
+        return .{ .path = info.path, .store_id = info.store_id, .bound_set_id = info.bound_set_id, .object_epoch = info.epoch };
     }
 
     /// Remove the binding of the object store `default`.
@@ -3671,7 +3683,9 @@ pub const Database = struct {
 
     /// Return information about the vector store `default`, if bound.
     pub fn boundVectorStore(self: *Database, allocator: std.mem.Allocator) Error!?BoundVectorStoreInfo {
-        return try loadBoundVectorStoreInfo(allocator, &self.sqlite_db, default_store_name);
+        const info = (try self.namedStoreInfo(allocator, .vector, default_store_name)) orelse return null;
+        allocator.free(info.name);
+        return .{ .path = info.path, .store_id = info.store_id, .bound_set_id = info.bound_set_id, .vector_epoch = info.epoch };
     }
 
     /// Remove the binding of the vector store `default`.
@@ -4695,7 +4709,9 @@ pub const Database = struct {
     fn bindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8, path: [:0]const u8, comptime mode: CwalBind) Error!StoreStorage(kind).SplitResult {
         const conn = self.cwal_conn.?;
         const storage = StoreStorage(kind);
-        // Step 1.
+        // Step 1. The set writes every member, so a store must be on a local
+        // writable filesystem (#296).
+        try filesystem.requireWritableLocal(path);
         try filesystem.requireCwal(path, .store);
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
@@ -6517,12 +6533,6 @@ const setMetadataValue = @import("database/metadata.zig").setMetadataValue;
 const setAttachedMetadataValue = @import("database/metadata.zig").setAttachedMetadataValue;
 
 const hasBoundStoreRow = @import("database/bound_stores.zig").hasBoundStoreRow;
-
-const loadBoundObjectStoreInfo = @import("database/bound_stores.zig").loadBoundObjectStoreInfo;
-
-const loadBoundVectorStoreInfo = @import("database/bound_stores.zig").loadBoundVectorStoreInfo;
-
-const loadBoundGraphStoreInfo = @import("database/bound_stores.zig").loadBoundGraphStoreInfo;
 
 const lowestFreeSlot = @import("database/bound_stores.zig").lowestFreeSlot;
 const insertBoundStoreRow = @import("database/bound_stores.zig").insertBoundStoreRow;

@@ -1150,7 +1150,7 @@ test "cli object-store commands create bind inspect replace and unbind" {
     try expectContains(unbound_info.stdout, "bound: false");
 }
 
-test "cli object-store unbind and bind replace a missing store" {
+test "cli object-store bind and unbind refuse a set whose store is missing, and replace the store once it is back" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1171,17 +1171,23 @@ test "cli object-store unbind and bind replace a missing store" {
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    try tmp.dir.deleteFile(io, "object-store-bind-old.zova");
+    try tmp.dir.rename("object-store-bind-old.zova", tmp.dir, "object-store-bind-away.zova", io);
     try zova.createObjectStore(new_store_path);
+    const new_store_before = try fileSha256(new_store_path);
 
-    var missing_rebind_exists = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, new_store_path });
-    defer missing_rebind_exists.deinit();
-    try std.testing.expect(missing_rebind_exists.code != 0);
-    try expectContains(missing_rebind_exists.stderr, "BoundStoreExists");
-    try std.testing.expect(std.mem.indexOf(u8, missing_rebind_exists.stderr, "split required") == null);
-    var missing_rebind_unbind = try runCli(&.{ "zova", "object-store", "unbind", "--json", main_path });
-    defer missing_rebind_unbind.deinit();
-    try std.testing.expectEqual(@as(u8, 0), missing_rebind_unbind.code);
+    try expectMissingStoreRefused(&.{ "zova", "object-store", "bind", "--json", main_path, new_store_path }, main_path, "object_store", "object-store-bind-old.zova");
+    try expectMissingStoreRefused(&.{ "zova", "object-store", "unbind", "--json", main_path }, main_path, "object_store", "object-store-bind-old.zova");
+    try std.testing.expectEqual(new_store_before, try fileSha256(new_store_path));
+
+    try tmp.dir.rename("object-store-bind-away.zova", tmp.dir, "object-store-bind-old.zova", io);
+    var rebind_exists = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, new_store_path });
+    defer rebind_exists.deinit();
+    try std.testing.expect(rebind_exists.code != 0);
+    try expectContains(rebind_exists.stderr, "BoundStoreExists");
+    try std.testing.expect(std.mem.indexOf(u8, rebind_exists.stderr, "split required") == null);
+    var unbind = try runCli(&.{ "zova", "object-store", "unbind", "--json", main_path });
+    defer unbind.deinit();
+    try std.testing.expectEqual(@as(u8, 0), unbind.code);
 
     var bind = try runCli(&.{ "zova", "object-store", "bind", "--json", main_path, new_store_path });
     defer bind.deinit();
@@ -1194,10 +1200,10 @@ test "cli object-store unbind and bind replace a missing store" {
 
     var db = try zova.Database.open(main_path);
     defer db.deinit();
-    const id = try db.putObject("stored after missing-store bind");
+    const id = try db.putObject("stored after the new bind");
     var object = try db.getObject(std.testing.allocator, id);
     defer object.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(u8, "stored after missing-store bind", object.bytes);
+    try std.testing.expectEqualSlices(u8, "stored after the new bind", object.bytes);
 }
 
 test "cli vector-store commands create bind inspect replace and unbind" {
@@ -1675,8 +1681,11 @@ test "cli graph-store commands create bind inspect repair and unbind" {
     try expectJsonBool(bind_json.value.object, "bound", true);
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    try tmp.dir.deleteFile(io, "graph-store-one.zova");
+    try tmp.dir.rename("graph-store-one.zova", tmp.dir, "graph-store-away.zova", io);
     try zova.createGraphStore(store_two_path);
+    try expectMissingStoreRefused(&.{ "zova", "graph-store", "bind", "--json", main_path, store_two_path }, main_path, "graph_store", "graph-store-one.zova");
+    try expectMissingStoreRefused(&.{ "zova", "graph-store", "unbind", "--json", main_path }, main_path, "graph_store", "graph-store-one.zova");
+    try tmp.dir.rename("graph-store-away.zova", tmp.dir, "graph-store-one.zova", io);
 
     var graph_rebind_exists = try runCli(&.{ "zova", "graph-store", "bind", "--json", main_path, store_two_path });
     defer graph_rebind_exists.deinit();
@@ -2552,7 +2561,7 @@ test "cli reads a database without CWAL with info, format, doctor and salvage, a
         &.{ "zova", "replication", "enable", path },
         &.{ "zova", "index", "build", path, "create index t_x on t(x)" },
         &.{ "zova", "extension", "install", path, "trgm" },
-        &.{ "zova", "relocate-stores", path },
+        &.{ "zova", "relocate-stores", path, "object-store:default=moved.zova" },
     }) |args| {
         errdefer std.debug.print("{s} {s}\n", .{ args[1], args[2] });
         var result = try runCli(args);
@@ -2827,22 +2836,10 @@ test "cli doctor and check categorize bound object store marker failures" {
     const io = std.Io.Threaded.global_single_threaded.io();
     try tmp.dir.deleteFile(io, "bound-marker-missing.zova");
 
-    var missing_doctor = try runCli(&.{ "zova", "doctor", main_path });
-    defer missing_doctor.deinit();
-    try std.testing.expectEqual(@as(u8, 4), missing_doctor.code);
-    try expectContains(missing_doctor.stderr, "bound_store_issues:");
-    try expectContains(missing_doctor.stderr, "missing_or_unreadable_store");
-    try expectContains(missing_doctor.stderr, "zova object-store bind");
-
-    var missing_check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
-    defer missing_check.deinit();
-    try std.testing.expectEqual(@as(u8, 4), missing_check.code);
-    var missing_check_json = try parseJson(missing_check.stderr);
-    defer missing_check_json.deinit();
-    const missing_root = missing_check_json.value.object;
-    try expectJsonString(missing_root, "command", "check");
-    try std.testing.expect((try jsonObjectInt(missing_root, "issue_counts", "bound_store")) > 0);
-    try expectContains(missing_check.stderr, "missing_or_unreadable_store");
+    // Both open the whole set, so a missing store fails them as it fails an
+    // open.
+    try expectMissingStoreRefused(&.{ "zova", "doctor", main_path }, main_path, "object_store", "bound-marker-missing.zova");
+    try expectMissingStoreRefused(&.{ "zova", "check", "--deep", "--json", main_path }, main_path, "object_store", "bound-marker-missing.zova");
 
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "bound-marker-objects.zova");
@@ -2897,12 +2894,7 @@ test "cli doctor categorizes bound vector store marker failures" {
     const io = std.Io.Threaded.global_single_threaded.io();
     try tmp.dir.deleteFile(io, "bound-vector-missing-vectors.zova");
 
-    var missing_doctor = try runCli(&.{ "zova", "doctor", missing_main_path });
-    defer missing_doctor.deinit();
-    try std.testing.expectEqual(@as(u8, 4), missing_doctor.code);
-    try expectContains(missing_doctor.stderr, "bound_store_issues:");
-    try expectContains(missing_doctor.stderr, "missing_or_unreadable_store");
-    try expectContains(missing_doctor.stderr, "zova vector-store bind");
+    try expectMissingStoreRefused(&.{ "zova", "doctor", missing_main_path }, missing_main_path, "vector_store", "bound-vector-missing-vectors.zova");
 
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "bound-vector-marker-main.zova");
@@ -2979,19 +2971,18 @@ test "cli doctor validates bound graph store identity and epoch" {
 }
 
 test "cli doctor categorizes every bound graph store marker failure" {
-    // `failure`: the error with which doctor fails instead of naming the
-    // kind. The open accepts a store whose epoch is broken: a later
-    // diagnostic step fails on it.
-    const cases = [_]struct { name: []const u8, sql: [:0]const u8, kind: []const u8, failure: ?[]const u8 = null }{
-        .{ .name = "magic", .sql = "update _zova_meta set value = 'wrong' where key = 'magic'", .kind = "store_magic_mismatch" },
-        .{ .name = "format", .sql = "update _zova_meta set value = '999' where key = 'format_version'", .kind = "store_format_version_mismatch" },
-        .{ .name = "role", .sql = "update _zova_meta set value = 'object_store' where key = 'store_role'", .kind = "store_role_mismatch" },
-        .{ .name = "store-id", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'", .kind = "store_id_mismatch" },
-        .{ .name = "bound-set", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'bound_set_id'", .kind = "bound_set_id_mismatch" },
-        .{ .name = "epoch-missing", .sql = "delete from _zova_meta where key = 'graph_epoch'", .kind = "missing_graph_epoch", .failure = "BoundStoreInvalid" },
-        .{ .name = "epoch-unreadable", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .kind = "graph_epoch_unreadable", .failure = "SqliteError" },
-        .{ .name = "epoch-text", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'graph_epoch'", .kind = "graph_epoch_invalid", .failure = "BoundStoreInvalid" },
-        .{ .name = "epoch-negative", .sql = "update _zova_meta set value = '-1' where key = 'graph_epoch'", .kind = "graph_epoch_invalid", .failure = "BoundStoreInvalid" },
+    // `code` 3: the open refuses the set. 4: the open accepts a store whose
+    // epoch is broken, and a later diagnostic step fails on it.
+    const cases = [_]struct { name: []const u8, sql: [:0]const u8, code: u8, failure: []const u8 }{
+        .{ .name = "magic", .sql = "update _zova_meta set value = 'wrong' where key = 'magic'", .code = 3, .failure = "NotZovaDatabase" },
+        .{ .name = "format", .sql = "update _zova_meta set value = '999' where key = 'format_version'", .code = 3, .failure = "UnsupportedZovaVersion" },
+        .{ .name = "role", .sql = "update _zova_meta set value = 'object_store' where key = 'store_role'", .code = 3, .failure = "NotZovaDatabase" },
+        .{ .name = "store-id", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'", .code = 3, .failure = "BoundStoreInvalid" },
+        .{ .name = "bound-set", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'bound_set_id'", .code = 3, .failure = "BoundStoreInvalid" },
+        .{ .name = "epoch-missing", .sql = "delete from _zova_meta where key = 'graph_epoch'", .code = 4, .failure = "BoundStoreInvalid" },
+        .{ .name = "epoch-unreadable", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .code = 4, .failure = "SqliteError" },
+        .{ .name = "epoch-text", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'graph_epoch'", .code = 4, .failure = "BoundStoreInvalid" },
+        .{ .name = "epoch-negative", .sql = "update _zova_meta set value = '-1' where key = 'graph_epoch'", .code = 4, .failure = "BoundStoreInvalid" },
     };
 
     inline for (cases) |case| {
@@ -3012,25 +3003,24 @@ test "cli doctor categorizes every bound graph store marker failure" {
             defer store.deinit();
             try store.exec(case.sql);
         }
+        const main_before = try fileSha256(main_path);
+        const store_before = try fileSha256(store_path);
         var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
         defer doctor.deinit();
-        try std.testing.expectEqual(@as(u8, 4), doctor.code);
-        if (case.failure) |failure| {
-            try expectContains(doctor.stderr, "diagnostic check failed");
-            try expectContains(doctor.stderr, failure);
-            continue;
-        }
-        try expectContains(doctor.stderr, case.kind);
-        try expectContains(doctor.stderr, "\"area\": \"bound_store\"");
-        try expectContains(doctor.stderr, "\"severity\": \"error\"");
+        errdefer std.debug.print("case {s}: {s}\n", .{ case.name, doctor.stderr });
+        try std.testing.expectEqual(case.code, doctor.code);
+        try expectContains(doctor.stderr, case.failure);
+        if (case.code == 4) try expectContains(doctor.stderr, "diagnostic check failed");
+        try std.testing.expectEqual(main_before, try fileSha256(main_path));
+        try std.testing.expectEqual(store_before, try fileSha256(store_path));
     }
 }
 
-test "cli missing bound store guidance is role specific" {
-    const roles = [_]struct { name: []const u8, expected: []const u8, absent_one: []const u8, absent_two: []const u8 }{
-        .{ .name = "object", .expected = "zova object-store bind", .absent_one = "zova vector-store bind", .absent_two = "zova graph-store bind" },
-        .{ .name = "vector", .expected = "zova vector-store bind", .absent_one = "zova object-store bind", .absent_two = "zova graph-store bind" },
-        .{ .name = "graph", .expected = "zova graph-store bind", .absent_one = "zova object-store bind", .absent_two = "zova vector-store bind" },
+test "cli doctor and check name the missing bound store" {
+    const roles = [_]struct { name: []const u8, absent_one: []const u8, absent_two: []const u8 }{
+        .{ .name = "object", .absent_one = "vector_store", .absent_two = "graph_store" },
+        .{ .name = "vector", .absent_one = "object_store", .absent_two = "graph_store" },
+        .{ .name = "graph", .absent_one = "object_store", .absent_two = "vector_store" },
     };
     inline for (roles) |role| {
         var tmp = std.testing.tmpDir(.{});
@@ -3054,19 +3044,32 @@ test "cli missing bound store guidance is role specific" {
             }
         }
         try tmp.dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), role.name ++ "-missing-store.zova");
-        var doctor = try runCli(&.{ "zova", "doctor", main_path });
-        defer doctor.deinit();
-        try std.testing.expectEqual(@as(u8, 4), doctor.code);
-        try expectContains(doctor.stderr, role.expected);
-        try std.testing.expect(std.mem.indexOf(u8, doctor.stderr, role.absent_one) == null);
-        try std.testing.expect(std.mem.indexOf(u8, doctor.stderr, role.absent_two) == null);
-        var check = try runCli(&.{ "zova", "check", "--deep", main_path });
-        defer check.deinit();
-        try std.testing.expectEqual(@as(u8, 4), check.code);
-        try expectContains(check.stderr, role.expected);
-        try std.testing.expect(std.mem.indexOf(u8, check.stderr, role.absent_one) == null);
-        try std.testing.expect(std.mem.indexOf(u8, check.stderr, role.absent_two) == null);
+        for ([_][]const []const u8{
+            &.{ "zova", "doctor", main_path },
+            &.{ "zova", "check", "--deep", main_path },
+        }) |args| {
+            try expectMissingStoreRefused(args, main_path, role.name ++ "_store", role.name ++ "-missing-store.zova");
+            var result = try runCli(args);
+            defer result.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, role.absent_one) == null);
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, role.absent_two) == null);
+        }
     }
+}
+
+/// `args` fail because the set's store file `store_file` is missing: exit
+/// code 3, a message that names the store and the file, and `main_path`
+/// unchanged.
+fn expectMissingStoreRefused(args: []const []const u8, main_path: [:0]const u8, role: []const u8, store_file: []const u8) !void {
+    const main_before = try fileSha256(main_path);
+    var result = try runCli(args);
+    defer result.deinit();
+    try expectCliCode(&result, 3);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try expectContains(result.stderr, role);
+    try expectContains(result.stderr, "is not at its recorded path");
+    try expectContains(result.stderr, store_file);
+    try std.testing.expectEqual(main_before, try fileSha256(main_path));
 }
 
 test "cli deep check includes bound graph store quick check" {
@@ -3090,22 +3093,19 @@ test "cli deep check includes bound graph store quick check" {
         try store.exec("insert into _zova_graphs (name, created_order) values ('', 1)");
         try store.exec("pragma ignore_check_constraints = off");
     }
+    const main_before = try fileSha256(main_path);
+    const store_before = try fileSha256(store_path);
 
     var check = try runCli(&.{ "zova", "check", "--deep", "--json", main_path });
     defer check.deinit();
     try std.testing.expectEqual(@as(u8, 4), check.code);
-    // `check` opens read-only (#299), and SQLite loads no CHECK constraint
-    // into a read-only connection's schema, so the store's quick_check
-    // passes. The deep check's own graph checks report the row, and so does
-    // its CHECK-constraint check (#526).
+    // The store's own quick_check evaluates the CHECK constraint.
     var check_json = try parseJson(check.stderr);
     defer check_json.deinit();
-    try expectJsonString(check_json.value.object, "error", "corruption detected");
-    try expectJsonInt(check_json.value.object, "issue_count", 2);
-    const issues = check_json.value.object.get("issues").?.array.items;
-    try expectJsonString(issues[1].object, "kind", "check_constraint");
-    try expectJsonString(issues[1].object, "store", "default");
-    try expectContains(issues[1].object.get("detail").?.string, "table _zova_graphs: CHECK constraint #");
+    try expectJsonString(check_json.value.object, "kind", "sqlite quick_check failed");
+    try expectJsonString(check_json.value.object, "error", "CheckFailed");
+    try std.testing.expectEqual(main_before, try fileSha256(main_path));
+    try std.testing.expectEqual(store_before, try fileSha256(store_path));
 }
 
 test "cli graph inspection reads the active bound graph store" {
@@ -3173,16 +3173,20 @@ test "cli doctor reports existing bound store with unreadable metadata" {
         defer plain.deinit();
         try plain.exec("create table plain (id integer primary key)");
     }
+    const main_before = try fileSha256(main_path);
+    const store_before = try fileSha256(store_path);
 
     var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
     defer doctor.deinit();
-    try std.testing.expectEqual(@as(u8, 4), doctor.code);
+    try expectCliCode(&doctor, 3);
     var parsed = try parseJson(doctor.stderr);
     defer parsed.deinit();
     const root = parsed.value.object;
     try expectJsonString(root, "command", "doctor");
-    try std.testing.expect((try jsonObjectInt(root, "issue_counts", "bound_store")) > 0);
-    try expectContains(doctor.stderr, "store_magic_unreadable");
+    try expectJsonString(root, "error", "BoundStoreInvalid");
+    try expectContains(root.get("message").?.string, "bound-unreadable-objects.zova uses the rollback journal mode, not WAL");
+    try std.testing.expectEqual(main_before, try fileSha256(main_path));
+    try std.testing.expectEqual(store_before, try fileSha256(store_path));
 }
 
 test "cli info reports bounded database summary" {
@@ -4944,9 +4948,9 @@ test "cli reclaim points none-mode files at compact and rejects bad arguments" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "reclaim-none.zova");
     {
-        var db = try zova.Database.create(db_path);
-        defer db.deinit();
-        try db.exec("pragma auto_vacuum = none; vacuum");
+        // Migration keeps the source's auto_vacuum mode, and 1.x files have
+        // none; a commit-protocol handle refuses the VACUUM that changes it.
+        try zova.migrateDatabase("tests/fixtures/format-15.zova", db_path, .{});
     }
 
     var none = try runCli(&.{ "zova", "reclaim", db_path });
@@ -7435,6 +7439,10 @@ const row_damages = [_][:0]const u8{
     "pragma user_version = 77",
 };
 
+fn testNonce(ctx: ?*zova.sqlite.c.sqlite3_context, _: c_int, _: [*c]?*zova.sqlite.c.sqlite3_value) callconv(.c) void {
+    zova.sqlite.c.sqlite3_result_zeroblob(ctx, 16);
+}
+
 test "cli inspection, doctor and salvage report damaged databases without crashing" {
     // A CWAL database, and one without CWAL, whose read-only handle does not
     // load CHECK constraints, so doctor's quick_check passes rows that break
@@ -7529,6 +7537,8 @@ fn checkDamagedDatabases(plain: bool) !void {
             defer if (opened) |*db| db.deinit();
             var raw: ?zova.sqlite.Database = if (plain) try zova.sqlite.Database.open(db_path) else null;
             defer if (raw) |*db| db.deinit();
+            // The vector triggers call it.
+            if (raw) |*db| try std.testing.expectEqual(zova.sqlite.c.SQLITE_OK, zova.sqlite.c.sqlite3_create_function_v2(db.handle, "_zova_vector_nonce", 0, zova.sqlite.c.SQLITE_UTF8 | zova.sqlite.c.SQLITE_INNOCUOUS, null, testNonce, null, null, null));
             const db = if (plain) &raw.? else &opened.?.sqlite_db;
             try db.exec("pragma ignore_check_constraints = on");
             try db.exec("pragma foreign_keys = off");
@@ -9462,7 +9472,7 @@ test "cli check --deep and doctor verify CHECK constraints in main, the default 
     }
 }
 
-test "cli check --deep and doctor report a CHECK constraint they cannot evaluate as not verified, never ok (#526)" {
+test "cli check --deep and doctor fail on a CHECK constraint they cannot evaluate, never ok (#526)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -9486,13 +9496,15 @@ test "cli check --deep and doctor report a CHECK constraint they cannot evaluate
         try raw.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "pragma schema_version = {d}", .{version + 1}, 0));
     }
 
+    const before = try fileSha256(path);
+
+    // quick_check evaluates the CHECK constraints itself, so it fails on the
+    // function before the deep check's own pass can name the constraint.
     var check = try runCli(&.{ "zova", "check", "--deep", path });
     defer check.deinit();
     try expectCliCode(&check, 4);
     try std.testing.expectEqualStrings("", check.stdout);
-    try expectContains(check.stderr, "deep_check: incomplete\nissue_count: 0\n");
-    try expectContains(check.stderr, " verified, 1 not verified\n");
-    try expectContains(check.stderr, "warnings:\n  kind=check_constraint_not_verified severity=warning detail=table t: CHECK constraint app_only(y) was not verified: no such function: app_only\n");
+    try expectContains(check.stderr, "sqlite quick_check failed: SqliteError");
 
     var check_json = try runCli(&.{ "zova", "check", "--deep", "--json", path });
     defer check_json.deinit();
@@ -9500,22 +9512,35 @@ test "cli check --deep and doctor report a CHECK constraint they cannot evaluate
     var parsed_check = try parseJson(check_json.stderr);
     defer parsed_check.deinit();
     try expectJsonString(parsed_check.value.object, "status", "error");
-    try expectJsonString(parsed_check.value.object, "deep_check", "incomplete");
-    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_check.value.object, "check_constraints", "not_verified"));
-    const warnings = try jsonWarnings(parsed_check.value.object);
-    try std.testing.expectEqual(@as(usize, 1), warnings.len);
-    try expectJsonString(warnings[0].object, "kind", "check_constraint_not_verified");
+    try expectJsonString(parsed_check.value.object, "kind", "sqlite quick_check failed");
+    try expectJsonString(parsed_check.value.object, "error", "SqliteError");
 
-    var doctor = try runCli(&.{ "zova", "doctor", "--json", path });
+    var doctor = try runCli(&.{ "zova", "doctor", path });
     defer doctor.deinit();
     try expectCliCode(&doctor, 4);
-    var parsed_doctor = try parseJson(doctor.stderr);
+    try expectContains(doctor.stderr, "status: needs_attention");
+    try expectContains(doctor.stderr, "sqlite quick_check failed: SqliteError");
+    try std.testing.expectEqual(before, try fileSha256(path));
+
+    // Without CWAL the read-only connection loads no CHECK constraint, and
+    // doctor's own pass names it.
+    if (!try cwalBuild()) return;
+    try makePlain(&.{path});
+    var plain_doctor = try runCli(&.{ "zova", "doctor", "--json", path });
+    defer plain_doctor.deinit();
+    try expectCliCode(&plain_doctor, 4);
+    var parsed_doctor = try parseJson(plain_doctor.stderr);
     defer parsed_doctor.deinit();
     try expectJsonString(parsed_doctor.value.object, "status", "needs_attention");
     try expectJsonInt(parsed_doctor.value.object, "issue_count", 0);
     try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_doctor.value.object, "check_constraints", "not_verified"));
-    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(parsed_doctor.value.object, "severity_counts", "warning"));
-    try expectJsonString((try jsonWarnings(parsed_doctor.value.object))[0].object, "kind", "check_constraint_not_verified");
+    var named = false;
+    for (try jsonWarnings(parsed_doctor.value.object)) |warning| {
+        if (!std.mem.eql(u8, warning.object.get("kind").?.string, "check_constraint_not_verified")) continue;
+        try expectContains(warning.object.get("detail").?.string, "table t: CHECK constraint app_only(y) was not verified: no such function: app_only");
+        named = true;
+    }
+    try std.testing.expect(named);
 }
 
 /// The logical content of one database for #712's comparison: every row of
