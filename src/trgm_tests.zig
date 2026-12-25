@@ -286,6 +286,39 @@ test "#709: a database opens after a store with trigram targets is unbound, and 
     };
 }
 
+test "a document cannot be put again once its target is in a store of another name, and stays searchable" {
+    for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| {
+        errdefer std.debug.print("a target in a named {t} store\n", .{kind});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        var db = try zova.Database.create(try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova"));
+        defer db.deinit();
+        try db.installExtension("trgm");
+        try execSql(&db, "select zova_trgm_create_index('i')");
+        var hex_buffer: [64]u8 = undefined;
+        const namespace: ?[]const u8, const ref: []const u8 = switch (kind) {
+            .object => .{ null, try hexObjectId(&hex_buffer, try db.putObject("attachment bytes")) },
+            .vector => target: {
+                try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .cosine });
+                try db.putVector("c", "v", .{ .f32 = &.{ 1.0, 0.0 } });
+                break :target .{ "c", "v" };
+            },
+            .graph => target: {
+                try db.createGraph("g");
+                try db.putGraphNode(.{ .graph_name = "g", .node_id = "n", .kind = "message" });
+                break :target .{ "g", "n" };
+            },
+        };
+        for (0..2) |_| try putWithBoundArgs(&db, "i", "doc", @tagName(kind), namespace, ref, "attachment upload failed");
+        _ = try db.splitNamedStore(kind, "archive", try testingDbPath(&buffers[1], tmp.sub_path[0..], "store.zova"));
+        try std.testing.expectError(error.SqliteError, putWithBoundArgs(&db, "i", "doc", @tagName(kind), namespace, ref, "a new text"));
+        try expectSearchIds(&db, "i", "attachment", 5, 0.2, &.{"doc"});
+        try putWithBoundArgs(&db, "i", "doc", "external", null, "elsewhere", "attachment moved");
+        try expectSearchIds(&db, "i", "attachment", 5, 0.2, &.{"doc"});
+    }
+}
+
 const DeletedTarget = enum { object, object_chunk, vector, vector_collection, graph_node, whole_graph };
 
 test "#709: a database opens after the target of a trigram document is deleted" {

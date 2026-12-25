@@ -650,7 +650,9 @@ fn writeFindingsText(writer: *std.Io.Writer, findings: SalvageFindings) !void {
             try writer.print("  {s}=", .{item.kind});
             try writeJsonString(writer, item.name);
             if (item.store) |store| try writer.print(" store={s}", .{store});
-            if (item.count) |count| try writer.print(" {s}={d}", .{ entry[1], count });
+            if (item.count) |count| {
+                try writer.print(" {s}={d}", .{ entry[1], count });
+            } else if (comptime std.mem.eql(u8, entry[0], "foreign_key_violations")) try writer.writeAll(" violations=unknown");
             try writer.writeAll("\n");
         }
     }
@@ -1105,7 +1107,8 @@ fn copyUserSql(
 
 /// Name the tables with rows whose foreign key finds no row in the copy.
 /// The rows stay: they are the application's data, and the source may have
-/// had them so.
+/// had them so. A table that SQLite cannot check is named without a count: a
+/// foreign key of it names columns that are not unique in the parent.
 fn listForeignKeyViolations(
     allocator: std.mem.Allocator,
     destination: *zova.Database,
@@ -1113,34 +1116,42 @@ fn listForeignKeyViolations(
     store: ?[]const u8,
     findings: *SalvageFindings,
 ) !void {
-    // The table-valued form reads main only.
-    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}foreign_key_check", .{prefix}, 0);
-    defer allocator.free(sql);
-    var stmt = try destination.prepare(sql);
-    defer stmt.deinit();
-    var table: ?[]u8 = null;
-    defer if (table) |name| allocator.free(name);
-    var count: u64 = 0;
-    // SQLite goes table by table. It refuses the check when a foreign key
-    // names columns that are not unique in the parent; such a key works in
-    // the source as little.
-    while ((stmt.step() catch .done) == .row) {
-        const name = stmt.columnText(0);
-        if (table) |last| if (!std.mem.eql(u8, last, name)) {
-            try findings.add(allocator, .foreign_key_violations, store, "table", last, count);
-            table = null;
-            allocator.free(last);
-            count = 0;
+    const tables_sql = try userTablesSql(allocator, prefix);
+    defer allocator.free(tables_sql);
+    var tables = try destination.prepare(tables_sql);
+    defer tables.deinit();
+    while (try tables.step() == .row) {
+        if (tables.columnInt64(2) != 0) continue;
+        const name = tables.columnText(0);
+        const count: ?u64 = countForeignKeyViolations(allocator, destination, prefix, name) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
         };
-        if (table == null) table = try allocator.dupe(u8, name);
-        count += 1;
+        if (count != 0) try findings.add(allocator, .foreign_key_violations, store, "table", name, count);
     }
-    if (table) |last| try findings.add(allocator, .foreign_key_violations, store, "table", last, count);
+}
+
+/// One table at a time: a table that SQLite cannot check ends the check of
+/// a whole file.
+fn countForeignKeyViolations(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, table_name: []const u8) !u64 {
+    const quoted = try quoteSqlIdentifierAlloc(allocator, table_name);
+    defer allocator.free(quoted);
+    // The table-valued form reads main only.
+    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}foreign_key_check({s})", .{ prefix, quoted }, 0);
+    defer allocator.free(sql);
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    var count: u64 = 0;
+    while (try stmt.step() == .row) count += 1;
+    return count;
 }
 
 /// Copy a virtual table's data as it is stored, its shadow tables' rows, all
 /// or none. Reading the virtual table itself would miss what only they hold:
 /// a contentless FTS5 table's index, and rowids.
+/// No damaged index is copied: `quick_check` runs the check of FTS5 and
+/// R-Tree too, a source that fails it is refused, and it runs again on the
+/// finished copy.
 fn copyVirtualTable(
     allocator: std.mem.Allocator,
     source: *zova.Database,
@@ -1632,7 +1643,9 @@ fn copyValidLooseChunks(allocator: std.mem.Allocator, source: *zova.Database, pl
         @memcpy(&hash, raw_hash);
         var chunk = place.view.getObjectChunk(allocator, hash) catch continue;
 
-        destination.putObjectChunk(hash, chunk.bytes) catch {
+        // The profile is not stored with a loose chunk; `streaming` takes a
+        // chunk of any size that the format allows (#718).
+        destination.putObjectChunkWithOptions(hash, chunk.bytes, .{ .profile = .streaming }) catch {
             chunk.deinit(allocator);
             continue;
         };

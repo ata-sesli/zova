@@ -6471,6 +6471,9 @@ test "cli salvage names what it could not copy without printing values (#712)" {
             \\create table parents(id integer primary key);
             \\create table children(p references parents(id));
             \\insert into children values (1), (2), (null);
+            \\create table badges(owner references owners(name));
+            \\create table owners(name);
+            \\insert into badges values ('nobody');
         );
     }
     {
@@ -6514,6 +6517,7 @@ test "cli salvage names what it could not copy without printing values (#712)" {
         \\    { "type": "index", "name": "loose_k", "store": null, "rows": null }
         \\  ],
         \\  "foreign_key_violations": [
+        \\    { "type": "table", "name": "badges", "store": null, "violations": null },
         \\    { "type": "table", "name": "children", "store": null, "violations": 2 }
         \\  ],
         \\  "unfinished_indexes": [],
@@ -6528,6 +6532,61 @@ test "cli salvage names what it could not copy without printing values (#712)" {
     try std.testing.expectEqualStrings("1,3", kept.columnText(0));
     try std.testing.expectEqual(@as(i64, 2), kept.columnInt64(1));
     try std.testing.expectEqual(@as(i64, 3), kept.columnInt64(2));
+}
+
+test "cli salvage refuses a damaged FTS5 or R-Tree table, whose index it would copy (#712)" {
+    const Case = struct { damage: [:0]const u8, healthy: bool = false };
+    for ([_]Case{
+        .{ .damage = "delete from found_data where id = (select max(id) from found_data)" },
+        .{ .damage = "delete from found_docsize where id = 4" },
+        .{ .damage = "delete from found_content where id = 4" },
+        .{ .damage = "delete from bare_data where id = (select max(id) from bare_data)" },
+        .{ .damage = "delete from linked_data where id = (select max(id) from linked_data)" },
+        .{ .damage = "update boxes_node set data = zeroblob(length(data)) where nodeno = (select max(nodeno) from boxes_node)" },
+        .{ .damage = "delete from boxes_rowid where rowid = 5" },
+        // An index of another table's text may be older than the text.
+        .{ .damage = "delete from texts where id = 4", .healthy = true },
+    }) |case| {
+        errdefer std.debug.print("#712: {s}\n", .{case.damage});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "source.zova");
+        const dest_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "copy.zova");
+        {
+            var db = try zova.Database.create(source_path);
+            defer db.deinit();
+            try db.exec(
+                \\create virtual table found using fts5(body);
+                \\create virtual table bare using fts5(body, content = '');
+                \\create table texts(id integer primary key, body);
+                \\create virtual table linked using fts5(body, content = 'texts', content_rowid = 'id');
+                \\create virtual table boxes using rtree(id, x0, x1);
+                \\with recursive n(i) as (select 1 union all select i + 1 from n where i < 400)
+                \\insert into texts select i, printf('word%d x%d y%d', i, i * 7, i * 11) from n;
+                \\insert into found(rowid, body) select id, body from texts;
+                \\insert into bare(rowid, body) select id, body from texts;
+                \\insert into linked(rowid, body) select id, body from texts;
+                \\insert into boxes select id, id, id + 1 from texts;
+            );
+        }
+        {
+            var raw = try zova.sqlite.Database.open(source_path);
+            defer raw.deinit();
+            try raw.exec(case.damage);
+        }
+        var result = try runCli(&.{ "zova", "salvage", source_path, dest_path });
+        defer result.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+        if (case.healthy) {
+            try expectCliCode(&result, 0);
+            try expectContains(result.stdout, "\nrecoverability: recoverable\n");
+            continue;
+        }
+        try expectCliCode(&result, 4);
+        try expectContains(result.stderr, "sqlite_quick_check");
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dest_path, .{}));
+    }
 }
 
 test "cli salvage rejects invalid destinations without overwrite" {
@@ -9755,6 +9814,11 @@ test "cli salvage of a healthy database copies everything that the report does n
         _ = try writer.finish();
         const chunk = std.fmt.bytesToHex(zova.objectChunkId(big[0 .. 1024 * 1024]), .lower);
         try objects.putObjectChunk(zova.objectChunkId("loose chunk"), "loose chunk");
+        const large_chunk = try std.testing.allocator.alloc(u8, 1024 * 1024);
+        defer std.testing.allocator.free(large_chunk);
+        var chunk_random = std.Random.DefaultPrng.init(712);
+        chunk_random.random().bytes(large_chunk);
+        try objects.putObjectChunkWithOptions(zova.objectChunkId(large_chunk), large_chunk, .{ .profile = .streaming });
         source.setObjectCompression(.lz4);
         _ = try objects.putObject(&@as([4000]u8, @splat('z')));
 

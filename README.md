@@ -1219,7 +1219,9 @@ and main's page size come along. The report names, with the store they are in:
   table, index, view and trigger that could not be created. The number is
   missing (`null` in JSON) when nothing could be counted.
 - `foreign_key_violations`: every table with rows that refer to a row that the
-  copy does not have. Those rows are kept.
+  copy does not have. Those rows are kept. The number is `unknown` (`null` in
+  JSON) for a table that SQLite cannot check, because a foreign key of it names
+  columns that are not unique in the parent table.
 - `unfinished_indexes`: the name and SQL of each index whose online build had
   not finished, to create it again.
 
@@ -1232,9 +1234,8 @@ graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
 
-A salvage inserts graph nodes and edges again, so they get new keys. An
-application that has stored node or edge keys must read them again from the
-salvaged database. A split, a backup, a compact and a restore keep the keys.
+A split, a backup, a compact and a restore keep the keys of graph nodes and
+edges too.
 
 Diagnostics also include extension health. Unknown `_zova_ext_*` storage and
 corrupt `trgm` private tables are
