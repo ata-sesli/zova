@@ -2046,6 +2046,7 @@ fn slotBit(slot: i64) Error!u32 {
 /// with the store claimed; so it does with one that another connection
 /// keeps busy.
 pub fn refuseOtherFile(path: [:0]const u8, identity: anytype) Error!void {
+    if (!available) unreachable;
     if (mutated("bind-claims-any-file")) return;
     const magic = "SQLite format 3\x00";
     var header: [magic.len]u8 = undefined;
