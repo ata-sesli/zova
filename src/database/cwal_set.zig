@@ -1165,6 +1165,11 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
         if (footprint != null) return error.Busy;
         return joinWrite(coordination, if (immediate) .begin_immediate else .begin, "begin");
     }
+    if (writeInRead(conn)) {
+        if (footprint != null) return error.Busy;
+        try adoptWrite(coordination, immediate);
+        return conn.declare(null);
+    }
     if (conn.retained.items.len != 0 and sqlite.c.sqlite3_get_autocommit(conn.db) != 0) conn.releaseRetained();
     var db = connection(conn);
     if (immediate and conn.role != .writer) return error.ReadOnly;
@@ -1217,7 +1222,7 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
         // Inside a query's own read, releasing this savepoint would not end
         // the transaction, and that query's end would release it early.
-        if (inQueryRead(conn)) return error.Misuse;
+        if (inQueryRead(conn)) return if (writeInRead(conn)) error.Busy else error.Misuse;
         try db.execKept(sql);
         coordination.savepoints.push(savepointName(sql), false);
         return;
@@ -1321,6 +1326,15 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
             conn.beginDeclaredAs(conn.present, conn.present, sql) catch |err| return stepError(conn, err);
         },
         .commit, .other => {
+            if (copiesToTemp(statement)) {
+                // Its commit validates nothing, as it writes no member. It
+                // reads as a query does, in one read of every member (#654).
+                try beginStatementRead(context, statement);
+                startWriter(conn, statement);
+                coordination.coordinator.wrote = true;
+                coordination.query_wrote = true;
+                return false;
+            }
             const writes = sqlite.c.sqlite3_stmt_readonly(statement) == 0;
             const settles = conn.stats.schema_settles;
             conn.beginWriteStatement(writes) catch |err| return stepError(conn, err);
@@ -1356,15 +1370,27 @@ fn statementKind(statement: *sqlite.c.sqlite3_stmt) StatementKind {
 /// The schemas were reloaded after `statement` was prepared, so SQLite would
 /// prepare it again as it runs. Do that now, on the schemas loaded at a cut:
 /// a later one then means that it loaded a schema itself (`endStatementRead`).
-/// SQLite prepares a statement again, bindings kept, to make it an `EXPLAIN
-/// QUERY PLAN`, and then turns it back without doing so.
 // badbox-ignore zig/raw-sqlite-operation-bypass: the hook gets the raw statement, and the reset's error is an earlier step's
 fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     if (sqlite.c.sqlite3_stmt_isexplain(statement) != 0) return;
     _ = sqlite.c.sqlite3_reset(statement);
-    const rc = sqlite.c.sqlite3_stmt_explain(statement, 2);
-    const back = sqlite.c.sqlite3_stmt_explain(statement, 0);
-    if (rc != sqlite.c.SQLITE_OK or back != sqlite.c.SQLITE_OK) return error.SqliteError;
+    if (zova_prepare_again(statement) != sqlite.c.SQLITE_OK) return error.SqliteError;
+}
+
+/// SQLite helpers (`zova_sqlite.c`).
+extern fn zova_temp_write_reads(statement: *sqlite.c.sqlite3_stmt) c_int;
+extern fn zova_prepare_again(statement: *sqlite.c.sqlite3_stmt) c_int;
+
+/// Whether `statement` writes only TEMP tables and may read a member. One
+/// that SQLite prepares again before it runs, because a schema changed, is
+/// prepared now: a table it names may be another one since.
+fn copiesToTemp(statement: *sqlite.c.sqlite3_stmt) bool {
+    if (mutated("temp-write-uncut") or sqlite.c.sqlite3_stmt_readonly(statement) != 0) return false;
+    const reads = zova_temp_write_reads(statement);
+    if (reads >= 0) return reads == 1;
+    // Its step reports the error.
+    prepareAgain(statement) catch return false;
+    return zova_temp_write_reads(statement) == 1;
 }
 
 fn reprepares(statement: *sqlite.c.sqlite3_stmt) c_int {
@@ -1409,22 +1435,29 @@ fn checkKept(conn: *Conn, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
 fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!bool {
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
-    if (sqlite.c.sqlite3_stmt_readonly(statement) == 0) {
+    const kind = statementKind(statement);
+    // SQLite does not call BEGIN IMMEDIATE read-only.
+    if (sqlite.c.sqlite3_stmt_readonly(statement) == 0 and kind != .begin_immediate) {
         if (coordination.coordinator.depth == 0 and conn.openWriter() == null) startWriter(conn, statement);
         coordination.coordinator.wrote = true;
         coordination.query_wrote = true;
         return false;
     }
-    const kind = statementKind(statement);
     if ((kind == .commit or sqlite.isRollback(statement)) and coordination.query_wrote) {
         // As SQLite says in autocommit mode: the write is already saved.
         const text = if (kind == .commit) "cannot commit - no transaction is active" else "cannot rollback - no transaction is active";
         _ = sqlite.c.sqlite3_set_errmsg(conn.db, sqlite.c.SQLITE_ERROR, text);
         return sqlite.recordFailure(conn.db.?, error.SqliteError);
     }
+    if (coordination.coordinator.depth != 0) return false;
+    if (writeInRead(conn)) {
+        // SQLite refuses a savepoint while a statement writes.
+        if (kind != .begin and kind != .begin_immediate) return false;
+        try adoptWrite(coordination, kind == .begin_immediate);
+        conn.declare(null);
+        return true;
+    }
     if (kind != .begin and kind != .savepoint) return false;
-    // SQLite refuses both while a statement writes.
-    if (coordination.coordinator.depth != 0 or conn.openWriter() != null) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
     if (kind == .savepoint) {
         // The savepoint starts the transaction, so that its release ends it.
@@ -1533,6 +1566,25 @@ fn inStatementRead(context: *anyopaque) bool {
 fn inQueryRead(conn: *Conn) bool {
     if (conn.statement_read == null or sqlite.c.sqlite3_get_autocommit(conn.db) != 0) return false;
     return conn.txn == .read or mutated("ended-read-commits");
+}
+
+/// Whether a write that still has rows to return runs in a query's own read:
+/// one beside the query, or one that reads the members like a query
+/// (`copiesToTemp`).
+fn writeInRead(conn: *Conn) bool {
+    return inQueryRead(conn) and conn.openWriter() != null;
+}
+
+/// `BEGIN` during such a write: as in `joinWrite`, the write becomes a part
+/// of the caller's transaction, which takes the read over.
+fn adoptWrite(coordination: *Coordination, immediate: bool) sqlite.Error!void {
+    const conn = coordination.conn;
+    if (immediate) conn.reserveAll(true) catch |err| return stepError(conn, err);
+    _ = adoptStatementRead(conn);
+    coordination.coordinator.wrote = false;
+    coordination.savepoints = .{};
+    coordination.preparable = false;
+    conn.writer = null;
 }
 
 /// Hand a query's open read to the caller. False when there is none (a
