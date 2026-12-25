@@ -252,8 +252,8 @@ On a CWAL set (see below), four more errors can occur:
 | --- | --- |
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. If a query of an ended transaction is still open, finish or close it first ([overlapping statements](#statements-that-overlap-on-one-handle)). |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
-| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
-| `MemberOwned` | A member file belongs to another open set. Close that set first. |
+| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it says that another database's bind reset a store's commit marker, copy out what the files hold with `zova salvage`. If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
+| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back, or copy out what this database holds with `zova salvage`, which leaves that store out and names it. A bind returns it for a store that another database still lists: unbind it there first. |
 
 ## Bound stores
 
@@ -274,8 +274,14 @@ a single file included, with `BoundStoreInvalid` and a message naming the
 member and its journal mode, and it changes no file. Such a set was not
 written by a supported native build; recreate it, for example by migrating
 its 1.x original or restoring a backup made by a supported build. The
-browser package keeps its own journal mode and is not checked. `zova info` reports the set's
-commit protocol.
+browser package keeps its own journal mode and is not checked.
+
+A CWAL handle refuses to change `journal_mode`, with SQLite's `not
+authorized` error. It refuses to change `application_id` in the same way, and
+the error message says why: Zova marks the main file of a CWAL set with it.
+Without the mark the set would open as plain WAL, or not at all with
+replication enabled. Reading `application_id` works. `zova info` reports the
+set's commit protocol.
 
 Without the cross-file commit protocol, a plain-WAL set gives up two
 guarantees that the protocol keeps:
@@ -440,6 +446,32 @@ with the calls below.
   `CommitSetBroken` only when that recovery cannot finish; a set that cannot be repaired safely fails with
   `CommitSetNeedsRepair`; a member file that another open set owns fails with
   `MemberOwned`.
+- **A store belongs to one database.** A bind of a store file that another
+  database still lists fails with `MemberOwned`, names both files and changes
+  neither, whether that database is open, closed or crashed. Unbind the store
+  there first. If that database crashed during an unbind, it may not be
+  certain whether it still lists the store: open it once, close it, and bind
+  the store again. The bind goes ahead only if nothing exists at that
+  database's path any more. A file there that cannot be read, or that is not
+  a Zova database, refuses the bind too: move such a file away if the
+  database is really gone. A database that was moved, or whose disk is not
+  mounted, looks gone, and so does the owner of a store file copied without
+  its `-cwal-own` file. The bind then takes the store: the moved database
+  fails to open with `MemberOwned`, names the store and loses nothing. To use
+  it again, unbind the store from the other database and put a backup of the
+  store at its path, or copy the rest with `zova salvage`, which names the
+  store as left out.
+- **A store that another database bound since.** The first database leaves
+  the store's files alone. It opens without the store if only an interrupted
+  bind or a finished unbind still names it, and fails with `MemberOwned`
+  otherwise. If the database that claimed the store last is no longer at its
+  path and the store does not show whose it is, the open fails with
+  `CommitSetNeedsRepair`, names the store and changes nothing. 2.0.0-alpha.1
+  let a second database bind a listed store. If that bind did not finish, the
+  first database opens with all its commits if it was closed and its files
+  were not moved or written since. Otherwise it fails with
+  `CommitSetNeedsRepair`: the bind removed the marker that shows whether the
+  store's last commit is whole.
 - The browser package does not offer CWAL.
 
 ### CWAL on Windows
@@ -643,6 +675,15 @@ On a CWAL set, also:
   transaction, as in SQLite. `BEGIN IMMEDIATE` waits up to the busy timeout for
   the other members; if it fails, the write goes on. Zova write calls and
   savepoints fail with `Busy` there.
+- **A write to `TEMP` tables only** that reads the set, such as
+  `create temp table … as select …`, reads every member at one commit, as a query
+  does, and other handles can go on writing. With `RETURNING`, it keeps that view
+  until it ends: a SQL write on the handle, or `BEGIN IMMEDIATE`, fails with
+  `Conflict` if another handle has committed to a member it needs since the
+  statement started. A SQL write that succeeds becomes a part of the statement,
+  which then fails with `Conflict` at its end if another handle changed any
+  member. Zova calls that write, and savepoints, fail with `Busy` there. To
+  avoid all of this, read the rows to the end before you write.
 - **A rollback while a write has rows left** undoes that write, but the statement
   stays open: also after a `Conflict` ended the transaction, and whether the
   write started before or after `BEGIN`. The handle keeps its reservations, a

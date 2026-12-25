@@ -275,6 +275,150 @@ test "enable removes a leftover replication state directory" {
     try std.testing.expect(try fileSize(state) != 5);
 }
 
+/// Leave at `hidden` the WAL that a replicating database deleted at `path`
+/// would, with a commit in it.
+fn leaveReplicationWal(path: [:0]const u8, hidden: [:0]const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    var wal: []u8 = undefined;
+    {
+        var old = try Database.create(path);
+        defer old.deinit();
+        try old.exec("create table old(x)");
+        try old.enableReplication(.{});
+        try old.exec("insert into old values (1)");
+        wal = try cwd.readFileAlloc(std.testing.io, hidden, std.testing.allocator, .limited(1 << 24));
+    }
+    defer std.testing.allocator.free(wal);
+    try std.testing.expect(wal.len > 32);
+    var parent = try cwd.openDir(std.testing.io, std.fs.path.dirname(path).?, .{ .iterate = true });
+    defer parent.close(std.testing.io);
+    var it = parent.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        try parent.deleteTree(std.testing.io, entry.name);
+        it = parent.iterate();
+    }
+    try cwd.writeFile(std.testing.io, .{ .sub_path = hidden, .data = wal });
+}
+
+test "enable beside the replication WAL of a deleted database fails and changes nothing (#705)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cwd = std.Io.Dir.cwd();
+    for ([_]bool{ false, true }) |at_store| for ([_]enum { commits, header, empty }{ .commits, .header, .empty }) |left| {
+        errdefer std.debug.print("{t}, at the store: {}\n", .{ left, at_store });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        const path = if (at_store) paths.store else paths.main;
+        const hidden = if (at_store) paths.store_hidden else paths.main_hidden;
+        switch (left) {
+            .commits => try leaveReplicationWal(path, hidden),
+            .header => try cwd.writeFile(std.testing.io, .{ .sub_path = hidden, .data = &@as([32]u8, @splat(1)) }),
+            .empty => try cwd.writeFile(std.testing.io, .{ .sub_path = hidden, .data = "" }),
+        }
+        const before = try cwd.readFileAlloc(std.testing.io, hidden, std.testing.allocator, .limited(1 << 24));
+        defer std.testing.allocator.free(before);
+        try createCwalSet(&paths);
+
+        var rows: i64 = 3;
+        if (left == .commits) {
+            {
+                var db = try Database.open(paths.main);
+                defer db.deinit();
+                // Again on the same handle, which writes after each refusal.
+                for (0..2) |_| {
+                    _ = zova.takeErrorDetail(error.CommitSetNeedsRepair);
+                    try std.testing.expectError(error.CommitSetNeedsRepair, db.enableReplication(.{}));
+                    const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
+                    errdefer std.debug.print("detail: {s}\n", .{detail});
+                    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    try std.testing.expect(std.mem.indexOf(u8, detail, try std.fmt.bufPrint(&buffer, "{s} holds commits of another", .{hidden})) != null);
+                    try std.testing.expect(!db.replicationEnabled());
+                    try std.testing.expect(!exists(paths.state_dir));
+                    // The handle tracks its changes again.
+                    try std.testing.expect(db.tracker != null and db.tracker_error == null);
+                    try db.exec("insert into t values (4)");
+                    rows += 1;
+                }
+            }
+            const after = try cwd.readFileAlloc(std.testing.io, hidden, std.testing.allocator, .limited(1 << 24));
+            defer std.testing.allocator.free(after);
+            try std.testing.expectEqualSlices(u8, before, after);
+            // Every open still accepts the set, and reads its own rows.
+            for ([_]bool{ true, false }) |read_only| {
+                var db = try Database.openWithOptions(paths.main, .{ .read_only = read_only });
+                defer db.deinit();
+                try std.testing.expectEqual(rows, try queryCount(&db, "select count(*) from t"));
+                if (read_only) continue;
+                try db.exec("insert into t values (5)");
+                rows += 1;
+            }
+            try cwd.deleteFile(std.testing.io, hidden);
+        }
+        {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            try db.enableReplication(.{});
+            try std.testing.expect(db.replicationEnabled());
+            try db.exec("insert into t values (6)");
+            rows += 1;
+        }
+        try expectProtectedFiles(&paths);
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try std.testing.expectEqual(rows, try queryCount(&db, "select count(*) from t"));
+    };
+}
+
+test "an enable that fails for another reason than a left WAL still ends the handle's writes (#705)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    // Not a file of Zova's: the enable does not remove the directory.
+    try cwd.createDir(std.testing.io, paths.state_dir, .default_dir);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "{s}/unknown", .{paths.state_dir}), .data = "x" });
+    try std.testing.expectError(error.CommitSetNeedsRepair, db.enableReplication(.{}));
+    try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (4)"));
+}
+
+test "a set stuck in an enable beside the WAL of a deleted database names both causes, and opens once the WAL is gone (#705)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try leaveReplicationWal(paths.main, paths.main_hidden);
+    const wal = try cwd.readFileAlloc(std.testing.io, paths.main_hidden, std.testing.allocator, .limited(1 << 24));
+    defer std.testing.allocator.free(wal);
+    try cwd.deleteFile(std.testing.io, paths.main_hidden);
+    try createCwalSet(&paths);
+    {
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        cwal_set.test_stop = .repl_enable_switch;
+        try std.testing.expectError(error.Interrupt, db.enableReplication(.{}));
+    }
+    // As a build before #705 left it.
+    try cwd.writeFile(std.testing.io, .{ .sub_path = paths.main_hidden, .data = wal });
+    _ = zova.takeErrorDetail(error.CommitSetNeedsRepair);
+    try std.testing.expectError(error.CommitSetNeedsRepair, Database.open(paths.main));
+    const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
+    for ([_][]const u8{ paths.main_hidden, "a replication disable", "a deleted database" }) |part| {
+        errdefer std.debug.print("no \"{s}\" in: {s}\n", .{ part, detail });
+        try std.testing.expect(std.mem.indexOf(u8, detail, part) != null);
+    }
+    try cwd.deleteFile(std.testing.io, paths.main_hidden);
+    try expectDisabled(&paths, 3);
+}
+
 test "a disable stopped at each step is completed by the next read-write open" {
     if (!cwal_set.available) return error.SkipZigTest;
     inline for (.{ .repl_disable_state, .repl_disable_checkpoints, .repl_disable_unprotect_store, .repl_disable_unprotect_main }) |step| {

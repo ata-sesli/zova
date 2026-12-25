@@ -814,6 +814,143 @@ test "extension_plugin operations in a query outside a transaction, on a CWAL da
     for (handles) |handle| try std.testing.expectEqual(@as(i64, 5), try scalarValue(handle, read));
 }
 
+/// One call that writes its argument to the private table twice, in two
+/// storage calls; a negative one then fails.
+fn writePairScalar(base: *const plugin.Host, raw: ?*anyopaque, _: ?*anyopaque, call: *const data_api.OperationCall) callconv(.c) i32 {
+    const client = data_api.Client{ .host = base, .connection = raw };
+    const sql = "insert into main._zova_ext_c_test_rows values (?1)";
+    for (0..2) |_| client.storage(&.{ .sql = sql, .sql_len = sql.len, .parameters = call.arguments, .parameter_count = 1, .row_limit = 1, .byte_limit = 1024, .row = cancelRows }) catch return 1;
+    if (call.arguments.?[0].integer < 0) return 6;
+    return call.row.?(call.user_data, call.arguments, 1);
+}
+fn registerPairs(base: *const plugin.Host, raw: ?*anyopaque) callconv(.c) i32 {
+    const pair: data_api.Operation = .{ .kind = data_api.operation_scalar, .flags = data_api.operation_exact | data_api.operation_mutating, .name = .from("write_pair"), .arguments = &scalar_args, .argument_count = 1, .columns = &scalar_columns, .column_count = 1, .scalar = writePairScalar };
+    (data_api.Client{ .host = base, .connection = raw }).registerOperation(&pair) catch return 1;
+    return registerReadsAndWrites(base, raw);
+}
+/// A plugin with the functions `read`, `write` and `write_pair`.
+pub const PairPlugin = struct {
+    descriptors: [1]plugin.Descriptor,
+    extensions: [1]extension.Extension,
+
+    pub fn init(self: *PairPlugin) !void {
+        self.descriptors = .{descriptor()};
+        self.descriptors[0].register_sql = registerPairs;
+        self.extensions = .{try plugin.validate(&self.descriptors[0])};
+    }
+    pub fn registry(self: *const PairPlugin) extension.Registry {
+        return .{ .extensions = &self.extensions, .plugins = &self.descriptors };
+    }
+    /// A CWAL database with the plugin, its private table and a table `t`.
+    pub fn create(self: *const PairPlugin, path: [:0]const u8) !void {
+        var db = try @import("zova.zig").Database.createWithExtensions(path, self.registry());
+        defer db.deinit();
+        try db.exec("create table _zova_ext_c_test_rows(id integer); create table t(x); insert into t values (1), (2), (3)");
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try db.installExtension("c_test");
+    }
+};
+
+test "extension_plugin writes in a query outside a transaction reach a standby (#725)" {
+    const cwal_set = @import("database/cwal_set.zig");
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Database = @import("zova.zig").Database;
+    const replication = @import("replication.zig");
+    const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const bootstrap = try testingDbPath(&buffers[1], tmp.sub_path[0..], "bootstrap");
+    try tmp.dir.createDir(std.testing.io, "standby", .default_dir);
+    const copy = try testingDbPath(&buffers[2], tmp.sub_path[0..], "standby/main.zova");
+    var pairs: PairPlugin = undefined;
+    try pairs.init();
+    try pairs.create(path);
+    {
+        var db = try Database.openWithOptionsAndExtensions(path, .{}, pairs.registry());
+        defer db.deinit();
+        try db.enableReplication(.{});
+    }
+    var db = try Database.openWithOptionsAndExtensions(path, .{}, pairs.registry());
+    defer db.deinit();
+    _ = try cwal_set.replicationCut(db.cwal_conn.?);
+    _ = try db.exportBootstrap(bootstrap, null);
+    try replication.Standby.create(copy, bootstrap);
+    var standby = try replication.Standby.open(allocator, copy);
+    defer standby.close();
+
+    const read = "select zova_c_test_read(0)";
+    try std.testing.expectEqual(@as(i64, 0), try scalarValue(&db.sqlite_db, read));
+    try db.exec("select zova_c_test_write_pair(1)");
+    try std.testing.expectError(error.Interrupt, scalarValue(&db.sqlite_db, "select zova_c_test_write_pair(-1)"));
+    {
+        // Each row's write is a commit of its own beside the open query.
+        var stmt = try db.prepare("select zova_c_test_write_pair(x) from t where x > 1 order by x");
+        defer stmt.deinit();
+        while (try stmt.step() == .row) {}
+    }
+    try std.testing.expectEqual(@as(i64, 6), try scalarValue(&db.sqlite_db, read));
+    const k = try cwal_set.replicationCut(db.cwal_conn.?);
+    const history = (try db.historyPosition()).history_id;
+    while (standby.positions().received.k < k) {
+        const envelope = try db.readEnvelope(allocator, history, standby.positions().received.k + 1);
+        defer allocator.free(envelope);
+        try standby.receive(envelope);
+    }
+    _ = try standby.apply(0);
+    var reader = try Database.openWithOptionsAndExtensions(copy, .{ .read_only = true }, pairs.registry());
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, 6), try scalarValue(&reader.sqlite_db, read));
+    try std.testing.expectEqual(@as(i64, 12), try scalarValue(&reader.sqlite_db, "select sum(id) from _zova_ext_c_test_rows"));
+    try std.testing.expect(!(try db.replicationStatus(allocator)).invalidated);
+}
+
+test "extension_plugin a write after another handle changed what the open query reads fails and leaves nothing (#725)" {
+    if (!@import("database/cwal_set.zig").available) return error.SkipZigTest;
+    const Database = @import("zova.zig").Database;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try @import("zova_test_support.zig").testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    var pairs: PairPlugin = undefined;
+    try pairs.init();
+    try pairs.create(path);
+    var db = try Database.openWithOptionsAndExtensions(path, .{}, pairs.registry());
+    defer db.deinit();
+    var other = try Database.openWithOptionsAndExtensions(path, .{}, pairs.registry());
+    defer other.deinit();
+    try db.exec("select zova_c_test_write_pair(1)");
+    var failure: sqlite.Failure = .{};
+    // The write is in the open query itself, then in another one beside it.
+    for ([_][:0]const u8{ "select case when x = 1 then zova_c_test_read(0) else zova_c_test_write_pair(x) end from t order by rowid", "select id from _zova_ext_c_test_rows" }, 0..) |sql, i| {
+        var stmt = try db.prepare(sql);
+        defer stmt.deinit();
+        try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+        try other.exec("select zova_c_test_write_pair(5)");
+        db.sqlite_db.recordFailures(&failure);
+        // The plugin's storage call fails, which the caller sees as every
+        // error of a plugin's call.
+        if (i == 0) {
+            try std.testing.expectError(error.SqliteError, stmt.step());
+        } else {
+            try std.testing.expectError(error.SqliteError, db.exec("select zova_c_test_write_pair(7)"));
+        }
+        try std.testing.expectEqual(error.Conflict, failure.err.?);
+        // As a write of the caller's own at this point.
+        if (i == 1) try std.testing.expectError(error.Conflict, db.exec("insert into _zova_ext_c_test_rows values (7)"));
+    }
+    for ([_]*sqlite.Database{ &db.sqlite_db, &other.sqlite_db }) |handle| {
+        try std.testing.expectEqual(@as(i64, 6), try scalarValue(handle, "select count(*) from _zova_ext_c_test_rows"));
+        try std.testing.expectEqual(@as(i64, 22), try scalarValue(handle, "select sum(id) from _zova_ext_c_test_rows"));
+    }
+    // Both go on.
+    try db.exec("select zova_c_test_write_pair(8)");
+    try other.exec("select zova_c_test_write_pair(9)");
+    try std.testing.expectEqual(@as(i64, 10), try scalarValue(&db.sqlite_db, "select zova_c_test_read(0)"));
+}
+
 fn dataServiceHook(base: *const plugin.Host, context: ?*anyopaque) callconv(.c) i32 {
     const host: *const plugin.ServiceHost = @ptrCast(base);
     var service: ?*const anyopaque = null;

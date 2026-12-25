@@ -155,6 +155,22 @@ pub const BoundStoreRows = struct {
         allocator.free(self.items);
         self.items = &.{};
     }
+
+    /// Free and drop the rows for which `keep` has no true.
+    pub fn retain(self: *BoundStoreRows, allocator: std.mem.Allocator, keep: []const bool) Error!void {
+        var kept: usize = 0;
+        for (keep) |k| kept += @intFromBool(k);
+        const items = try allocator.alloc(BoundStoreRow, kept);
+        kept = 0;
+        for (self.items, keep) |*row, k| {
+            if (k) {
+                items[kept] = row.*;
+                kept += 1;
+            } else row.deinit(allocator);
+        }
+        allocator.free(self.items);
+        self.items = items;
+    }
 };
 
 const row_columns = "role, name, slot, path, store_id, bound_set_id, epoch";
@@ -261,7 +277,12 @@ pub fn missingStoreDetail(err: Error, role: []const u8, name: []const u8, path: 
 pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Database, options: OpenOptions, immutable_check: ?*const fn ([]const u8) Error!void) Error!BoundStoreRows {
     var rows = try loadBoundStoreRows(allocator, db);
     errdefer rows.deinit(allocator);
+    try attachRows(allocator, db, &rows, options, immutable_check);
+    return rows;
+}
 
+/// `attachConfiguredBoundStores` of `rows`, which the caller loaded.
+pub fn attachRows(allocator: std.mem.Allocator, db: *sqlite.Database, rows: *const BoundStoreRows, options: OpenOptions, immutable_check: ?*const fn ([]const u8) Error!void) Error!void {
     var attached: usize = 0;
     errdefer for (rows.items[0..attached]) |*row| {
         const schema = row.schema();
@@ -280,7 +301,6 @@ pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Dat
         } else try attachCheckedStore(db, schema.sqliteName(), row.path, options.read_only);
         attached += 1;
     }
-    return rows;
 }
 
 /// Compare main's binding row with the attached store in one read

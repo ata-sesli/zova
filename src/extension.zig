@@ -63,6 +63,10 @@ pub const SalvageResult = struct {
     copied_private_objects: u64 = 0,
     skipped_extensions: u64 = 0,
     skipped_private_objects: u64 = 0,
+    /// Documents of copied extensions that the destination holds, and those
+    /// left out of it. Only the bundled `trgm` extension reports them.
+    copied_documents: u64 = 0,
+    skipped_documents: u64 = 0,
     installed_in_destination: bool = false,
 
     fn add(self: *SalvageResult, other: SalvageResult) void {
@@ -70,6 +74,8 @@ pub const SalvageResult = struct {
         self.copied_private_objects += other.copied_private_objects;
         self.skipped_extensions += other.skipped_extensions;
         self.skipped_private_objects += other.skipped_private_objects;
+        self.copied_documents += other.copied_documents;
+        self.skipped_documents += other.skipped_documents;
         self.installed_in_destination = self.installed_in_destination or other.installed_in_destination;
     }
 };

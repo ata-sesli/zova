@@ -1024,8 +1024,9 @@ fn unbindRetention() !?[]const u8 {
 
 /// #295 section 9.3: kill `op` at `point`, then let another set claim the
 /// operation's store while main's database file may still list it, and
-/// open the set. Returns the open's error, or null after checking that the
-/// set opened healthy without the store.
+/// open the set. Returns the claiming bind's error, after checking that the
+/// set opened healthy with the store, or null, after checking that it opened
+/// healthy without it.
 fn openAfterClaim(op: Op, point: [:0]const u8) !?anyerror {
     var d = Dir.init();
     defer d.deinit();
@@ -1036,8 +1037,15 @@ fn openAfterClaim(op: Op, point: [:0]const u8) !?anyerror {
     try createSet(other_main, try d.path("other-store.zova"));
     var other = try Database.open(other_main);
     defer other.deinit();
-    try other.bindNamedStore(.vector, "extra", case.extra);
-    var db = Database.open(case.main) catch |err| return @as(?anyerror, err);
+    other.bindNamedStore(.vector, "extra", case.extra) catch |err| {
+        // Refused (#716): the store is still this set's.
+        var db = try Database.open(case.main);
+        defer db.deinit();
+        try expectHealthy(&db);
+        try std.testing.expect(try (try vectorsOf(&db, "extra")).hasVectorCollection("c"));
+        return @as(?anyerror, err);
+    };
+    var db = try Database.open(case.main);
     defer db.deinit();
     try expectHealthy(&db);
     try std.testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "extra"));
@@ -1046,15 +1054,15 @@ fn openAfterClaim(op: Op, point: [:0]const u8) !?anyerror {
     return null;
 }
 
-test "section 9.3: a store main's file still lists but another set claimed after a crash blocks the open only while main lists it" {
+test "section 9.3: after a crash, another set can claim a store only once main no longer lists it" {
     if (!cwal_set.available) return error.SkipZigTest;
     // The removal committed but main's database file still has the row:
     // the listing is stale, and the set opens without the store.
     try std.testing.expectEqual(@as(?anyerror, null), try openAfterClaim(.unbind, "unbind-committed"));
-    // Still a member (row), or a bind's candidate whose key main still
-    // has: the other set holds this set's store.
+    // Still a member (row): the other set's bind is refused.
     try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.unbind, "unbind-gate"));
-    try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.bind, "bind-pending"));
+    // Only a dead bind's key lists it: the store is the other set's (#710).
+    try std.testing.expectEqual(@as(?anyerror, null), try openAfterClaim(.bind, "bind-pending"));
 }
 
 test "section 3.3: a bind undone after its pending key keeps the store until main's checkpoint" {

@@ -2745,6 +2745,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             }
             cn.read_touched |= slotBit(f.member);
             cn.noteView(f.member);
+            if (hooks) test_delay.hitm("read-m", f.member);
             if ((cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) and !cn.readsFinal(f)) cn.rawRead();
         }
     }
@@ -3033,7 +3034,7 @@ fn recordInt(kind: u8, body: *[]const u8) ?i64 {
 }
 
 /// `root` is the marker table's root page, which every marker update writes.
-const Marker = struct { txn: u64 = 0, mask: u32 = 0, root: u32 = 0 };
+pub const Marker = struct { txn: u64 = 0, mask: u32 = 0, root: u32 = 0 };
 
 /// The name SQLite gives a file: absolute, with symlinks resolved. SQLite
 /// puts a database's -wal and -shm next to this name, so recovery and the
@@ -3052,6 +3053,15 @@ fn fullPath(p: []const u8) Error![:0]u8 {
     // was followed.
     if (vfs.*.xFullPathname.?(vfs, z.ptr, out.len, &out) & 0xff != c.SQLITE_OK) return error.Io;
     return std.heap.c_allocator.dupeSentinel(u8, std.mem.sliceTo(&out, 0), 0) catch error.Io;
+}
+
+/// Whether two names are one file's (`fullPath`), the file being there or not.
+pub fn sameName(a: []const u8, b: []const u8) Error!bool {
+    const x = try fullPath(a);
+    defer std.heap.c_allocator.free(x);
+    const y = try fullPath(b);
+    defer std.heap.c_allocator.free(y);
+    return std.mem.eql(u8, x, y);
 }
 
 /// A file by device and inode, and its number of hard links. `btime` is
@@ -3194,6 +3204,60 @@ fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!?*c.sqlite3 {
         c.SQLITE_BUSY => error.Busy,
         else => error.Sqlite,
     };
+}
+
+/// Another set, looked at from outside (#716). `end` when done.
+pub const Visit = struct {
+    gate: c_int = -1,
+    alive: c_int = -1,
+    /// A handle has the set open. Otherwise none does, and none can until
+    /// `end`.
+    live: bool = false,
+
+    /// Look at the set of the database at `main`. Busy if its gate stays
+    /// taken for `wait_ms`. Creates no file.
+    pub fn begin(main: []const u8, wait_ms: u64) Error!Visit {
+        var self: Visit = .{};
+        errdefer self.end();
+        // No set was ever open here without them.
+        self.gate = try openThere(main, "gate") orelse return self;
+        const deadline = monotonicNs() + wait_ms * std.time.ns_per_ms;
+        while (true) {
+            if (os.lockFile(self.gate, .exclusive, .no_wait)) |_| break else |err| if (err != error.Busy) return error.Io;
+            // Never wait without end: that set's bind may wait for ours.
+            if (monotonicNs() >= deadline) return error.Busy;
+            os.sleepUs(1000);
+        }
+        self.alive = try openThere(main, "alive") orelse return self;
+        os.lockFile(self.alive, .exclusive, .no_wait) catch |err| {
+            if (err != error.Busy) return error.Io;
+            self.live = true;
+        };
+        return self;
+    }
+
+    fn openThere(main: []const u8, suffix: []const u8) Error!?c_int {
+        var buf: [1100]u8 = undefined;
+        const path = bufPrintZ(&buf, "{s}-cwal-{s}", .{ main, suffix }) catch return error.Io;
+        return os.open(path, .{ .access = .read_write }) catch |err| if (err == error.NotFound) null else error.Io;
+    }
+
+    pub fn end(self: Visit) void {
+        if (self.alive >= 0) os.close(self.alive);
+        if (self.gate >= 0) os.close(self.gate);
+    }
+};
+
+/// Whether the WAL in use beside the database at `path` holds a frame.
+pub fn hasFrames(path: []const u8) Error!bool {
+    const state = try protect.inspect(path);
+    return @max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size;
+}
+
+/// A connection to a database that no handle has open, which sees its WAL
+/// and changes no file (`ownMember`). Busy if another connection has it open.
+pub fn readAlone(path: [:0]const u8) Error!*c.sqlite3 {
+    return try ownMember(path, 0) orelse error.Io;
 }
 
 /// Reinitialise a member's -shm in place, as SQLite's first user does
@@ -3424,7 +3488,7 @@ fn lowerPageUncopied(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, en
     return false;
 }
 
-fn markerOf(db: ?*c.sqlite3) Error!Marker {
+pub fn markerOf(db: ?*c.sqlite3) Error!Marker {
     var stmt: ?*c.sqlite3_stmt = null;
     // No table yet: no cross-file commit has happened.
     if (c.sqlite3_prepare_v2(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, &stmt, null) != c.SQLITE_OK) return .{};
@@ -3878,6 +3942,12 @@ pub const Options = struct {
     missing: u32 = 0,
     /// The open repairs the paths of moved stores: see `Relocation`.
     relocation: ?*Relocation = null,
+    /// Reads a store that another set claimed last, before this handle may
+    /// claim it (#710, `Claim`). Null: whoever finds a store unowned claims
+    /// it.
+    peek: ?PeekFn = null,
+    /// Main's database file could not be read, so its rows are not known.
+    rows_unread: bool = false,
 };
 
 /// An open that repairs the recorded paths of moved stores (#629,
@@ -3908,6 +3978,9 @@ pub const Listing = struct {
     schemas: [max_members]?[:0]u8 = @splat(null),
     /// Listed only by a bind's pending key, not by a row.
     pending: u32 = 0,
+    /// Per row, the id of the binding (`bound_set_id`), which the store
+    /// holds as well while it is this set's.
+    bindings: [max_members]?BindingId = @splat(null),
 
     pub fn set(self: *Listing, s: usize, path: []const u8, schema: []const u8) Error!void {
         if (s == 0 or s >= max_members or self.paths[s] != null) return error.ProtocolViolation;
@@ -3935,6 +4008,22 @@ pub const Listing = struct {
         return out;
     }
 };
+
+/// The id both files of a binding hold.
+pub const BindingId = [64]u8;
+
+/// What a store file says of itself, read without changing any of its files
+/// (`Options.peek`).
+pub const Peek = struct {
+    /// Null if it was never bound. An unbind leaves the id.
+    binding: ?BindingId = null,
+    marker: Marker = .{},
+};
+
+/// Fill `out` from the store at `path`: through `owner` (`ownMember`) if its
+/// WAL holds frames, else through a connection of the function's own that
+/// ignores the WAL.
+pub const PeekFn = *const fn (path: [:0]const u8, owner: ?*c.sqlite3, out: *Peek) Error!void;
 
 /// Read the 32-byte id of the store at slot `s` (never main) into `out`, in
 /// `conn`'s open transaction; false when it is missing or unreadable
@@ -4167,6 +4256,27 @@ pub const Conn = struct {
     /// store (#295 section 9.3); the open fails with MemberOwned if main
     /// still lists one once SQL sees its WAL.
     owned_elsewhere: u32 = 0,
+    /// Their paths.
+    elsewhere: [max_members]?[:0]u8 = @splat(null),
+    /// Of those, the slots whose row only main's WAL has: the activation of
+    /// a bind that died, on a store that another set took since. Recovery
+    /// drops that commit (#710).
+    taken: u32 = 0,
+    /// Rows of main's database file at open.
+    file_rows: u32 = 0,
+    /// Per slot, the binding id of main's row as recovery reads it.
+    listed: [max_members]?BindingId = @splat(null),
+    /// Stores that main lists, claimed for recovery while their record names
+    /// another set. The claim stays exclusive and the record as it is until
+    /// recovery succeeded (#716).
+    unrecorded: u32 = 0,
+    rows_unread: bool = false,
+    /// Main keeps the source history: a commit of its WAL may be in there.
+    archives: bool = false,
+    /// Slots a dead bind's pending key lists whose store another set claimed
+    /// since: the last refresh did not attach them (#710).
+    left_alone: u32 = 0,
+    peek: ?PeekFn = null,
     set_hash: u64 = 0,
     /// Open/close gate (`-gate`), held exclusively while this handle opens
     /// (until SQLite has mapped every member's wal-index) or closes.
@@ -4306,6 +4416,9 @@ pub const Conn = struct {
     /// (`setInnerAuthorizer`).
     inner_authorizer: ?Authorizer = null,
     inner_context: ?*anyopaque = null,
+    /// Why `authorize` refused the last statement, if it says more than
+    /// SQLite's "not authorized" (`takeDeniedReason`).
+    denied_reason: ?[:0]const u8 = null,
     /// The statement whose autocommit read transaction this handle started
     /// (database/cwal_set.zig), ended when that statement finishes.
     statement_read: ?*anyopaque = null,
@@ -4449,6 +4562,9 @@ pub const Conn = struct {
             .ctr_floor = options.ctr_floor,
             .missing = options.missing,
             .relocation = options.relocation,
+            .peek = options.peek,
+            .rows_unread = options.rows_unread,
+            .archives = options.replication,
         };
         for (paths, 0..) |p, i| {
             const s: usize = if (options.slots) |slots| slots[i] else i;
@@ -4557,12 +4673,19 @@ pub const Conn = struct {
     /// Statements the application may not run on a CWAL handle: writes to
     /// the marker tables, dropping or altering them or putting triggers on
     /// them, pragmas that would take a member out of the protocol (journal
-    /// mode, locking mode, sync level, writable schema), and ATTACH or
-    /// DETACH, which would change the set this handle commits. What these
-    /// checks allow, the inner authorizer then decides.
+    /// mode, locking mode, sync level, writable schema, and the application
+    /// id, which marks main as a CWAL file, #713), and ATTACH or DETACH,
+    /// which would change the set this handle commits. What these checks
+    /// allow, the inner authorizer then decides.
     fn authorize(arg: ?*anyopaque, action: c_int, a1: [*c]const u8, a2: [*c]const u8, db_name: [*c]const u8, trigger: [*c]const u8) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         if (conn.internal) return c.SQLITE_OK;
+        conn.denied_reason = null;
+        if (action == c.SQLITE_PRAGMA and a2 != null and isName(a1, "application_id") and !fault.mutated("no-authorizer")) {
+            conn.log("authorizer denied a change of application_id", .{});
+            conn.denied_reason = "application_id cannot be changed: Zova marks a CWAL database with it";
+            return c.SQLITE_DENY;
+        }
         const deny = !fault.mutated("no-authorizer") and switch (action) {
             c.SQLITE_INSERT, c.SQLITE_UPDATE, c.SQLITE_DELETE, c.SQLITE_DROP_TABLE, c.SQLITE_DROP_TEMP_TABLE => isMarker(a1),
             c.SQLITE_ALTER_TABLE, c.SQLITE_CREATE_TRIGGER, c.SQLITE_CREATE_TEMP_TRIGGER => isMarker(a2),
@@ -4580,6 +4703,12 @@ pub const Conn = struct {
         }
         const inner = conn.inner_authorizer orelse return c.SQLITE_OK;
         return inner(conn.inner_context, action, a1, a2, db_name, trigger);
+    }
+
+    /// The reason for the last refusal, once: the caller reports it.
+    pub fn takeDeniedReason(conn: *Conn) ?[:0]const u8 {
+        defer conn.denied_reason = null;
+        return conn.denied_reason;
     }
 
     /// Set (or, with null, clear) the authorizer consulted after CWAL's own
@@ -5745,11 +5874,19 @@ pub const Conn = struct {
     /// Free each member's path and schema name, then the handle.
     fn freeMembers(conn: *Conn) void {
         for (0..max_members) |s| {
+            if (conn.elsewhere[s]) |path| allocator.free(path);
             if (!conn.has(s)) continue;
             allocator.free(conn.paths[s]);
             allocator.free(conn.schemas[s]);
         }
         allocator.destroy(conn);
+    }
+
+    /// Leave out the store of slot `s`, which another set owns. Takes `path`.
+    fn leaveOut(conn: *Conn, s: usize, path: [:0]u8) void {
+        conn.owned_elsewhere |= slotBit(s);
+        if (conn.elsewhere[s]) |old| allocator.free(old);
+        conn.elsewhere[s] = path;
     }
 
     /// Whether slot `s` is a member of this handle's set.
@@ -5969,6 +6106,8 @@ pub const Conn = struct {
         } else {
             if (conn.relocation != null) return error.Busy;
             if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+            // No recovery runs, which would have done it.
+            try conn.recordRecovered();
             // The handle that opened alone initialised the page before it
             // shared `-alive`; another layout is another build's page.
             if (@atomicLoad(u32, &conn.snap.?.layout, .seq_cst) != snap_layout) {
@@ -6068,7 +6207,9 @@ pub const Conn = struct {
     /// joins only if the recorded identity is its own, and fails with
     /// MemberOwned if not. The record is written only under the exclusive
     /// lock, which needs every owner gone, so while any handle holds the
-    /// lock it names that handle's set. flock(2) locks belong to the open
+    /// lock shared it names that handle's set. Afterwards it names the set
+    /// that claimed the member last, which an opener with an old list reads
+    /// before it claims (#710, `Claim`). flock(2) locks belong to the open
     /// file description, so handles of one process exclude each other like
     /// handles of different processes.
     ///
@@ -6102,10 +6243,12 @@ pub const Conn = struct {
         }
         const id = try conn.identity();
         defer allocator.free(id);
+        conn.file_rows = conn.present & ~conn.pending;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             conn.member_id[i] = ids[i];
-            conn.own_fd[i] = acquireMember(conn.paths[i], id) catch |err| {
+            var refused: Refused = .busy;
+            conn.own_fd[i] = conn.acquireMember(conn.paths[i], id, if (i == 0) .any else if (conn.pending & slotBit(i) != 0) .key else .file, &refused) catch |err| {
                 // #295 section 9.3: once every handle of the set is gone,
                 // main's database file can still list a store that a removal
                 // or an undo took out (not yet checkpointed), and another set
@@ -6114,31 +6257,202 @@ pub const Conn = struct {
                 // only if main still lists it (`owned_elsewhere`).
                 if (err != error.MemberOwned or i == 0 or conn.resolver == null) return err;
                 conn.log("slot {d}: {s} is owned by another set; opening without it", .{ i, conn.paths[i] });
-                conn.owned_elsewhere |= slotBit(i);
+                conn.leaveOut(i, conn.paths[i]);
                 conn.present &= ~slotBit(i);
                 conn.pending &= ~slotBit(i);
-                allocator.free(conn.paths[i]);
                 allocator.free(conn.schemas[i]);
                 conn.schemas[i] = schema_names[i];
                 continue;
             };
+            if (refused == .unrecorded) conn.unrecorded |= slotBit(i);
         }
+    }
+
+    /// Why this handle claims a store, which decides whether it may when the
+    /// store's record names another set (#710). Main's list can be old: a
+    /// bind that died left its key, or main's database file still has the row
+    /// of a finished unbind. Another set may have bound the store since, and
+    /// recovering, checkpointing or unprotecting it here would take that
+    /// set's commits.
+    const Claim = union(enum) {
+        /// Main, or a set without `peek`.
+        any,
+        /// A bind, which may take a store nobody holds. The record stays as
+        /// it was until `recordClaim`.
+        bind,
+        /// The pending key of a bind that died.
+        key,
+        /// A row of main's database file, which can lag main's WAL. As with
+        /// `Row.deferred`.
+        file,
+        /// A row that main lists now.
+        row: Row,
+
+        const Row = struct {
+            /// Its binding's id.
+            binding: ?BindingId,
+            /// Keep the claim exclusive, and a record that names another set
+            /// as it is, for `recordRecovered`.
+            deferred: bool = false,
+        };
+    };
+
+    /// Why `acquireMember` failed with MemberOwned.
+    const Refused = enum {
+        /// A bind of another set is claiming the store at the moment.
+        busy,
+        /// Another set has the store open.
+        held,
+        /// Nobody has it open, and it is another set's by its record.
+        recorded,
+        /// Not refused: claimed, with the record of another set kept
+        /// (`Claim.Row.deferred`).
+        unrecorded,
+    };
+
+    /// Whom a store's record names.
+    const Recorded = enum {
+        /// Nobody: no claim, or one from before a power loss.
+        none,
+        ours,
+        /// A database that exists.
+        other,
+        /// One that is no longer at the recorded path.
+        gone,
+    };
+
+    fn recordedSet(conn: *const Conn, fd: c_int, id: []const u8) Error!Recorded {
+        var buf: [1300]u8 = undefined;
+        const text = (try readRecord(fd, &buf)) orelse return .none;
+        if (std.mem.eql(u8, text, id)) return .ours;
+        const record = OwnerRecord.parse(text) orelse return .none;
+        if (std.mem.eql(u8, record.path, conn.paths[0])) return .ours;
+        var path_buf: [1300]u8 = undefined;
+        const path = bufPrintZ(&path_buf, "{s}", .{record.path}) catch return .none;
+        const there = os.fileId(path.ptr) catch |err| if (err == error.NotFound) null else return .other;
+        if (conn.main_id) |main| {
+            if (there) |other| if (other.same(main)) return .ours;
+            // Main was renamed, and perhaps another database took its name.
+            // The recorded database existed when the record was written, so a
+            // main created after that only got a deleted one's inode number.
+            const older = main.btime != 0 and main.btime <= os.writtenNs(fd) orelse 0;
+            const moved = record.dev == main.dev and record.ino == main.ino and (older or fault.mutated("own-inode-only"));
+            if (moved and (there == null or there.?.ino != main.ino)) return .ours;
+        }
+        return if (there == null) .gone else .other;
+    }
+
+    /// `identity`'s text, read back.
+    const OwnerRecord = struct {
+        path: []const u8,
+        dev: u64,
+        ino: u64,
+
+        fn parse(text: []const u8) ?OwnerRecord {
+            const head = "cwal-2\n";
+            if (!std.mem.startsWith(u8, text, head) or !std.mem.endsWith(u8, text, "\n")) return null;
+            const body = text[head.len .. text.len - 1];
+            // A path may hold a newline.
+            const at = std.mem.lastIndexOfScalar(u8, body, '\n') orelse return null;
+            const colon = std.mem.indexOfScalarPos(u8, body, at, ':') orelse return null;
+            if (at == 0) return null;
+            return .{
+                .path = body[0..at],
+                .dev = std.fmt.parseUnsigned(u64, body[at + 1 .. colon], 10) catch return null,
+                .ino = std.fmt.parseUnsigned(u64, body[colon + 1 ..], 10) catch return null,
+            };
+        }
+    };
+
+    /// The record in an open `-cwal-own`, null if there is none.
+    fn readRecord(fd: c_int, buf: []u8) Error!?[]const u8 {
+        const size = fileSize(fd) orelse return error.Io;
+        if (size <= 0 or size > buf.len) return null;
+        const len: usize = @intCast(size);
+        const got = os.pread(fd, buf.ptr, len, 0);
+        if (got < 0 or @as(usize, @intCast(got)) != len) return error.Io;
+        return buf[0..len];
+    }
+
+    /// Whether this handle may claim the store at `path`, which nobody holds
+    /// and whose record does not name this set, as `claim` says. The caller holds
+    /// the store's gate and its ownership exclusively. It changes no file.
+    /// `ProtocolViolation`, with the store in `unclaimed`, when nothing shows
+    /// whose the store is.
+    fn mayTake(conn: *Conn, path: [:0]const u8, claim: Claim, recorded: Recorded) Error!bool {
+        if (recorded == .none and claim != .key) return true;
+        switch (claim) {
+            .any, .bind => return true,
+            // The list may be old: `addWalListed`, or a refresh, decides by
+            // main's list as it is now.
+            .file => return false,
+            .row => |row| {
+                const binding = row.binding;
+                // This set was moved, or it and its copy both list the store.
+                const found = (try conn.peekStore(path)).seen.binding;
+                if (binding == null or found == null) return recorded == .gone;
+                return std.mem.eql(u8, &found.?, &binding.?);
+            },
+            .key => {
+                if (recorded == .other) return false;
+                // The database was moved after its bind died, or another one
+                // that took the store was. The bind left the marker at 0
+                // (`prepareStore`), and only its activation writes frames.
+                const store = try conn.peekStore(path);
+                if (!store.frames and store.seen.marker.txn != 0) return false;
+                if (recorded == .none) return true;
+                if (!store.frames and (!store.protected or store.seen.binding == null)) return true;
+                conn.log("{s}: listed by a dead bind, last claimed by a database that is gone", .{path});
+                unclaimed.set(path);
+                return error.ProtocolViolation;
+            },
+        }
+    }
+
+    const Peeked = struct { seen: Peek, frames: bool, protected: bool };
+
+    /// Read the store at `path`, which nobody holds, without changing its
+    /// files.
+    fn peekStore(conn: *Conn, path: [:0]const u8) Error!Peeked {
+        const peek = conn.peek orelse return error.ProtocolViolation;
+        const state = try protect.inspect(path);
+        var out: Peeked = .{
+            .seen = .{},
+            .frames = @max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size,
+            .protected = state.protected,
+        };
+        var owner: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(owner);
+        if (out.frames) {
+            owner = try ownMember(path, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+            // This process cannot write the store, so it cannot read it alone.
+            if (owner == null) return error.MemberOwned;
+        }
+        try peek(path, owner, &out.seen);
+        return out;
     }
 
     /// `acquireMemberOnce`, repeated for `os.remnant_ms` while another set owns
     /// the member: that set's last process may be a dead one.
-    fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+    fn acquireMember(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
+        // A relocation compares its rows' bindings itself, and says more.
+        const as: Claim = switch (claim) {
+            .any, .bind => claim,
+            .key => if (conn.peek == null) .any else claim,
+            .file, .row => if (conn.peek == null or conn.relocation != null) .any else claim,
+        };
         while (true) {
-            return acquireMemberOnce(path, id) catch |err| {
-                if (err != error.MemberOwned or monotonicNs() >= deadline) return err;
+            refused.* = .busy;
+            return conn.acquireMemberOnce(path, id, as, refused) catch |err| {
+                if (err != error.MemberOwned or refused.* == .recorded or monotonicNs() >= deadline) return err;
                 os.sleepUs(1000);
                 continue;
             };
         }
     }
 
-    fn acquireMemberOnce(path: []const u8, id: []const u8) Error!c_int {
+    fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
         defer os.close(gate);
@@ -6147,6 +6461,19 @@ pub const Conn = struct {
         errdefer os.close(fd);
         const unowned = if (os.lockFile(fd, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
         if (unowned) {
+            // The binder keeps the lock exclusive until `recordClaim`.
+            if (claim == .bind) return fd;
+            // Test mutation: claim first, as before #710.
+            if (claim != .any and !fault.mutated("claim-before-record")) switch (try conn.recordedSet(fd, id)) {
+                .ours => {},
+                else => |recorded| if (!try conn.mayTake(path, claim, recorded)) {
+                    refused.* = .recorded;
+                    return error.MemberOwned;
+                } else if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
+                    refused.* = .unrecorded;
+                    return fd;
+                },
+            };
             const wrote = os.pwrite(fd, id.ptr, id.len, 0);
             if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
             os.truncate(fd, id.len) catch return error.Io;
@@ -6154,17 +6481,93 @@ pub const Conn = struct {
             if (!lock(fd, .shared, .wait)) return error.Io;
             return fd;
         }
-        // Owned: only by holders of shared locks, since the exclusive lock is
-        // taken only under the gate.
-        const size = fileSize(fd) orelse return error.Io;
-        if (size != id.len) return error.MemberOwned;
-        const recorded = allocator.alloc(u8, id.len) catch return error.Io;
-        defer allocator.free(recorded);
-        const got = os.pread(fd, recorded.ptr, recorded.len, 0);
-        if (got < 0 or @as(usize, @intCast(got)) != id.len) return error.Io;
-        if (!std.mem.eql(u8, recorded, id)) return error.MemberOwned;
-        if (!lock(fd, .shared, .no_wait)) return error.Io;
-        return fd;
+        // Owned: by holders of shared locks, whose set the record names, or
+        // by a bind that has not recorded itself yet and holds it exclusively.
+        if (!lock(fd, .shared, .no_wait)) return error.MemberOwned;
+        var buf: [1300]u8 = undefined;
+        const recorded = try readRecord(fd, &buf);
+        if (recorded != null and std.mem.eql(u8, recorded.?, id)) return fd;
+        refused.* = .held;
+        return error.MemberOwned;
+    }
+
+    /// Make this set the recorded owner of the store it claimed for slot `s`
+    /// (`claimMember`), durably: the record's bytes and its directory entry
+    /// reach the disk before the bind changes the store, and so before main
+    /// lists it (#710). Whoever opens a database with an old list of the
+    /// store then sees whose it is, after a power loss as well.
+    pub fn recordClaim(conn: *Conn, s: usize, path: []const u8) Error!void {
+        const fd = conn.claimed_fd[s];
+        if (fd < 0) return error.ProtocolViolation;
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        const id = try conn.identity();
+        defer allocator.free(id);
+        try writeOwner(fd, full, id);
+        test_delay.hit("bind-recorded");
+    }
+
+    /// Write `id` as the record of the store at `path`, durably, and share
+    /// the claim `fd` of it.
+    fn writeOwner(fd: c_int, path: []const u8, id: []const u8) Error!void {
+        const gate = try openSideFile(path, "mgate");
+        defer os.close(gate);
+        if (!lock(gate, .exclusive, .wait)) return error.Io;
+        const cell = if (hooks) raw_file.Cell("own") else struct {};
+        var buf: [1300]u8 = undefined;
+        const recorded = try readRecord(fd, &buf);
+        // Another handle of this set may hold the store too, which then has
+        // its record already.
+        if (recorded == null or !std.mem.eql(u8, recorded.?, id)) {
+            const held = if (hooks) switch (cell.write(fd, id, 0)) {
+                .write => false,
+                .held => true,
+                .failed => return error.Io,
+            } else false;
+            if (!held) {
+                const wrote = os.pwrite(fd, id.ptr, id.len, 0);
+                if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
+            }
+            if (hooks and !cell.truncating(fd, id.len)) return error.Io;
+            os.truncate(fd, id.len) catch return error.Io;
+        }
+        // Test mutation: the record may not survive a power loss.
+        if (!fault.mutated("claim-record-unsynced")) {
+            if (hooks and !cell.syncing(fd)) return error.Io;
+            os.sync(fd, .full) catch return error.Io;
+            if (hooks) cell.synced(fd);
+            try protect.syncParent(path);
+        }
+        if (!lock(fd, .shared, .wait)) return error.Io;
+    }
+
+    /// The main file of the set that claimed the store of slot `s` last, if
+    /// it is another one's and still at its path: between `claimMember` and
+    /// `recordClaim` (#716).
+    pub fn claimedBefore(conn: *Conn, s: usize, buf: *[1300]u8) Error!?[:0]const u8 {
+        const fd = conn.claimed_fd[s];
+        if (fd < 0) return error.ProtocolViolation;
+        const id = try conn.identity();
+        defer allocator.free(id);
+        if (try conn.recordedSet(fd, id) != .other) return null;
+        var text_buf: [1300]u8 = undefined;
+        const text = (try readRecord(fd, &text_buf)) orelse return null;
+        const recorded = OwnerRecord.parse(text) orelse return null;
+        return bufPrintZ(buf, "{s}", .{recorded.path}) catch error.Io;
+    }
+
+    /// Recovery kept every commit that names the stores it claimed from
+    /// another set's record: they are this set's again.
+    fn recordRecovered(conn: *Conn) Error!void {
+        if (conn.unrecorded == 0) return;
+        const id = try conn.identity();
+        defer allocator.free(id);
+        for (1..max_members) |s| {
+            // Main no longer listed it.
+            if (conn.unrecorded & slotBit(s) == 0 or conn.own_fd[s] < 0) continue;
+            try writeOwner(conn.own_fd[s], conn.paths[s], id);
+            conn.unrecorded &= ~slotBit(s);
+        }
     }
 
     /// A store file that left the set (#594), with its gate and its
@@ -6180,22 +6583,98 @@ pub const Conn = struct {
         }
     };
 
-    /// `Unowned` for the store file at `path`, or null while a handle
-    /// holds the store: one that still has it attached, or retains it.
-    pub fn acquireUnowned(path: []const u8) Error!?Unowned {
+    /// `Unowned` for a store file this set listed, or why not.
+    pub const Departed = union(enum) {
+        unowned: Unowned,
+        /// A handle of this set still has it attached, or retains it.
+        held,
+        /// Another set claimed it since (#710).
+        other,
+    };
+
+    pub fn acquireUnowned(conn: *Conn, path: []const u8) Error!Departed {
         const full = try fullPath(path);
         defer allocator.free(full);
+        const id = try conn.identity();
+        defer allocator.free(id);
         const gate = try openSideFile(full, "mgate");
         errdefer os.close(gate);
         if (!lock(gate, .exclusive, .wait)) return error.Io;
         const own = try openSideFile(full, "own");
-        os.lockFile(own, .exclusive, .no_wait) catch |err| {
-            os.close(own);
+        errdefer os.close(own);
+        const free = if (os.lockFile(own, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
+        // A bind's exclusive lock comes before its record: `held` for now.
+        const readable = free or lock(own, .shared, .no_wait);
+        const other = readable and !fault.mutated("claim-before-record") and try conn.recordedSet(own, id) == .other;
+        if (free and !other) return .{ .unowned = .{ .gate = gate, .own = own } };
+        os.close(own);
+        os.close(gate);
+        return if (other) .other else .held;
+    }
+
+    /// Whom the record of the store at `path` names, and the store's own
+    /// contents, for a bind that claimed it (`claimMember`) and found it
+    /// protected. Changes no file. `Busy` while another handle holds it.
+    pub const Orphan = struct { ours: bool, other: bool, frames: bool, seen: Peek };
+
+    pub fn claimedOrphan(conn: *Conn, s: usize, path: []const u8) Error!Orphan {
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        // Shared when another handle of this set still holds the store.
+        os.lockFile(conn.claimed_fd[s], .exclusive, .no_wait) catch |err| {
             if (err != error.Busy) return error.Io;
-            os.close(gate);
-            return null;
+            // A failed conversion drops the shared lock (flock(2)).
+            if (!lock(conn.claimed_fd[s], .shared, .wait)) return error.Io;
+            return error.Busy;
         };
-        return .{ .gate = gate, .own = own };
+        const id = try conn.identity();
+        defer allocator.free(id);
+        const recorded = try conn.recordedSet(conn.claimed_fd[s], id);
+        const store = try conn.peekStore(full);
+        return .{ .ours = recorded == .ours, .other = recorded == .other, .frames = store.frames, .seen = store.seen };
+    }
+
+    /// Whether a bind may look closer at the protected store at `path`
+    /// (`claimedOrphan`): the database its record names is this one or gone,
+    /// or it has no record and was never bound. Creates and locks nothing, so
+    /// the answer can change.
+    pub fn maybeOrphan(conn: *Conn, path: []const u8) Error!bool {
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        var buf: [1100]u8 = undefined;
+        const own = bufPrintZ(&buf, "{s}-cwal-own", .{full}) catch return error.Io;
+        const recorded: Recorded = blk: {
+            const fd = os.open(own, .{ .access = .read }) catch |err| {
+                if (err == error.NotFound) break :blk .none;
+                return error.Io;
+            };
+            defer os.close(fd);
+            const id = try conn.identity();
+            defer allocator.free(id);
+            break :blk try conn.recordedSet(fd, id);
+        };
+        if (recorded != .none) return recorded != .other;
+        const peek = conn.peek orelse return false;
+        const state = try protect.inspect(full);
+        if (@max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size) return false;
+        var seen: Peek = .{};
+        try peek(full, null, &seen);
+        return seen.marker.txn == 0 and seen.binding == null;
+    }
+
+    /// Under the gate: claim the store of a dead bind's key, for the undo of
+    /// its protection, unless this handle has it already. Null if another set
+    /// claimed it since. `os.close` releases it.
+    pub fn claimDeadBind(conn: *Conn, path: []const u8) Error!?c_int {
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        const id = try conn.identity();
+        defer allocator.free(id);
+        var refused: Refused = .busy;
+        return conn.acquireMember(full, id, .key, &refused) catch |err| {
+            if (err != error.MemberOwned) return err;
+            return if (refused == .busy) error.Busy else null;
+        };
     }
 
     fn onlyHandleInProcess(conn: *Conn) bool {
@@ -6236,6 +6715,7 @@ pub const Conn = struct {
         conn.db = db;
         defer conn.db = null;
         try resolver(conn, &listing);
+        conn.listed = listing.bindings;
         const id = try conn.identity();
         defer allocator.free(id);
         for (1..max_members) |s| {
@@ -6250,12 +6730,22 @@ pub const Conn = struct {
             }
             const file = fileId(path.ptr) orelse continue;
             if (file.links > 1) continue;
-            const fd = acquireMember(path, id) catch |err| {
+            const row = listing.pending & slotBit(s) == 0;
+            var refused: Refused = .busy;
+            const fd = conn.acquireMember(path, id, if (row) .{ .row = .{ .binding = listing.bindings[s], .deferred = true } } else .key, &refused) catch |err| {
                 if (err != error.MemberOwned) return err;
                 conn.log("slot {d}: {s} listed in main's WAL is owned by another set", .{ s, path });
-                conn.owned_elsewhere |= slotBit(s);
+                conn.leaveOut(s, path);
+                listing.paths[s] = null;
+                // Another set bound the store, so this activation never
+                // reached it, or the store has no part of it left: like a
+                // commit one of its members lacks, recovery drops it.
+                const file_row = conn.rows_unread or conn.file_rows & slotBit(s) != 0;
+                if (row and !file_row and !conn.archives and refused != .busy and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
                 continue;
             };
+            conn.owned_elsewhere &= ~slotBit(s);
+            if (refused == .unrecorded) conn.unrecorded |= slotBit(s);
             conn.log("slot {d}: {s} added from main's WAL", .{ s, path });
             conn.paths[s] = path;
             conn.schemas[s] = listing.schemas[s].?;
@@ -6285,6 +6775,7 @@ pub const Conn = struct {
         // until this handle's last close, a death leaves it clear.
         const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
         conn.began_clean = clean;
+        if ((clean or fault.mutated("reset-unclean")) and conn.relocation == null and (conn.unrecorded | conn.owned_elsewhere != 0 or fault.mutated("reset-without-record"))) try conn.restoreReset();
         @atomicStore(u32, &p.clean, 0, .seq_cst);
         // The cleared flag reaches the disk before any commit can take a
         // number (#561). The page is a shared mapping: writeback stores its
@@ -6351,9 +6842,26 @@ pub const Conn = struct {
     /// dropped from the members whose newest commit it is. A dead or failed
     /// commit's members were fenced, so nothing committed on them after it.
     /// Checks every member before truncating any, so that a refusal leaves
-    /// the set as the crash left it. Idempotent, so a crash during recovery
-    /// leaves it to be run again. Returns the newest marker number found.
+    /// the set as the crash left it, but for a torn unbind (`recoverOnce`).
+    /// Idempotent, so a crash during recovery leaves it to be run again.
+    /// Returns the newest marker number found.
     fn recover(conn: *Conn, clean: bool) Error!u64 {
+        var max_txn: u64 = 0;
+        var ended = clean;
+        while (!try conn.recoverOnce(ended, &max_txn)) ended = false;
+        try conn.recordRecovered();
+        return max_txn;
+    }
+
+    /// False if the members must be listed and checked again: an older
+    /// commit names a store that this open lacks, and main's newest commit
+    /// is torn, so the list may be that commit's. A torn unbind takes the
+    /// store from main's list, and another set may have bound it since
+    /// (#710). The torn commits found so far are dropped then, so the next
+    /// list comes from commits that recovery keeps. It has the store, or the
+    /// open is refused with its name.
+    fn recoverOnce(conn: *Conn, clean: bool, max_txn: *u64) Error!bool {
+        conn.taken = 0;
         fault.event("recover-begin");
         test_delay.pause("recover-begin");
         test_delay.hit("recover-begin");
@@ -6385,7 +6893,7 @@ pub const Conn = struct {
         // current layout, is past every marker number, so `recoverAlone`
         // needs no maximum from the members.
         if (conn.relocation) |r| r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
-        last_recovery_read_markers = conn.relocation != null or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
+        last_recovery_read_markers = conn.relocation != null or conn.owned_elsewhere != 0 or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
             // A standby reader's member list is the apply record's cut,
             // read before this open held `-alive`: an applier may have
@@ -6394,7 +6902,7 @@ pub const Conn = struct {
             // applier's list is its own record, under the standby's lock.)
             if (conn.replica and conn.role == .reader) try conn.addWalListed(&owners);
             try conn.resetShms(if (owning) &owners else null);
-            return 0;
+            return true;
         }
         // The late-alone path read them before SQLite mapped the -shm files.
         if (conn.opened_alone and !fault.mutated("heads-before-ownership")) {
@@ -6408,14 +6916,17 @@ pub const Conn = struct {
             return err;
         };
         var markers: [max_members]Marker = @splat(.{});
-        var max_txn: u64 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             // A standby's markers are the source's: recovery must not roll
             // back an apply by them (report 3.7).
             markers[i] = if (conn.replica) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
-            max_txn = @max(max_txn, markers[i].txn);
+            max_txn.* = @max(max_txn.*, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
+            if (try conn.markerReset(i, owners[i], markers[i])) {
+                marker_reset.set(conn.paths[i]);
+                return conn.refuseRecovery("a store's marker was reset by another set's bind", max_txn.*);
+            }
         }
         var fds: [max_members]c_int = @splat(-1);
         defer for (fds) |fd| {
@@ -6423,6 +6934,7 @@ pub const Conn = struct {
         };
         var keep: [max_members]i64 = @splat(0);
         var done: u32 = 0;
+        var again = false;
         var newest_only = fault.mutated("single-newest-recovery");
         while (true) {
             // The newest number not yet handled.
@@ -6442,19 +6954,28 @@ pub const Conn = struct {
                 holders |= slotBit(i);
             }
             done |= holders;
-            if (mask & conn.owned_elsewhere != 0) {
+            // Main alone still has the dead activation of a store that
+            // another set took (#710).
+            const taken = if (holders == 1) mask & conn.taken else 0;
+            if (mask & ~conn.present & ~taken != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
+                conn.log("marker {d} names a store that a torn commit of main may have unlisted", .{n});
+                again = true;
+                break;
+            }
+            if (mask & conn.owned_elsewhere & ~taken != 0) {
                 // The commit needs a store another set has claimed (#295
                 // section 9.3): main still lists it.
                 conn.log("marker {d} names a store another set owns", .{n});
+                elsewhere.set(conn.elsewhere[@ctz(mask & conn.owned_elsewhere & ~taken)].?);
                 return error.MemberOwned;
             }
-            if (mask & holders != holders or mask & ~conn.present != 0) {
-                recovery_absent = mask & ~conn.present;
+            if (mask & holders != holders or mask & ~conn.present & ~taken != 0) {
+                recovery_absent = mask & ~conn.present & ~taken;
                 return conn.refuseRecovery("marker outside its member set", n);
             }
-            var torn = false;
+            var torn = taken != 0;
             for (0..max_members) |i| {
-                if (mask & slotBit(i) == 0) continue;
+                if (mask & ~taken & slotBit(i) == 0) continue;
                 const lacks = if (fault.mutated("ne-rule")) markers[i].txn != n else markers[i].txn < n;
                 if (lacks) torn = true;
             }
@@ -6513,7 +7034,7 @@ pub const Conn = struct {
         }
         if (conn.relocation) |r| if (r.unbound) {
             r.refused = true;
-            return conn.refuseRecovery("a moved store is not bound", max_txn);
+            return conn.refuseRecovery("a moved store is not bound", max_txn.*);
         };
         test_delay.pause("recover-truncate");
         test_delay.hit("recover-truncate");
@@ -6526,7 +7047,80 @@ pub const Conn = struct {
         // A wal-index built before the truncation (by a dead handle, or by
         // this one on the late-alone path) may list frames past it.
         try conn.resetShms(if (owning) &owners else null);
-        return max_txn;
+        return !again;
+    }
+
+    /// Whether a bind of another set put the marker of member `i` back to 0
+    /// (`cwal_set.prepareStore`), before binds refused a store that another
+    /// set lists (#716): the store still has the binding that main's row
+    /// names. That holds for a set whose first commit is torn and for a store
+    /// that lost its WAL too, so its record must also say that another set
+    /// claimed it last (`unrecorded`).
+    fn markerReset(conn: *Conn, i: usize, owner: ?*c.sqlite3, marker: Marker) Error!bool {
+        if (i == 0 or marker.txn != 0 or conn.relocation != null or fault.mutated("reset-marker-torn")) return false;
+        if (conn.unrecorded & slotBit(i) == 0) return false;
+        const peek = conn.peek orelse return false;
+        const binding = conn.listed[i] orelse return false;
+        var seen: Peek = .{};
+        try peek(conn.paths[i], owner, &seen);
+        const found = seen.binding orelse return false;
+        return std.mem.eql(u8, &found, &binding);
+    }
+
+    /// Give each store that another set's bind reset its marker back, if this
+    /// set was closed, not left by a death: then no commit is torn. Otherwise
+    /// the marker could have shown a torn commit, which that bind put into the
+    /// store's file, and `recoverOnce` refuses.
+    ///
+    /// Runs before `recoverAlone` clears the clean-close flag, so that a death
+    /// in here leaves the next open the same evidence.
+    fn restoreReset(conn: *Conn) Error!void {
+        var owners: [max_members]?*c.sqlite3 = @splat(null);
+        defer for (owners) |l| {
+            if (l) |d| _ = c.sqlite3_close(d);
+        };
+        for (0..max_members) |i| {
+            if (conn.has(i)) owners[i] = try conn.ownMemberLogged(i);
+        }
+        // An open leaves a store that another set claimed out until main's
+        // list says whose it is.
+        try conn.addWalListed(&owners);
+        if (fault.mutated("reset-without-record")) conn.unrecorded = conn.present & ~@as(u32, 1);
+        if (conn.unrecorded == 0) return;
+        const stamps = &conn.snap.?.stamps;
+        if (!fault.mutated("reset-unclean")) for (0..max_members) |i| {
+            if (!conn.has(i) or conn.unrecorded & slotBit(i) != 0) continue;
+            const now = os.fileStamp(conn.paths[i].ptr) orelse return;
+            if (conn.keepsWalFrames(i) or !now.same(stamps[i])) return;
+        };
+        var markers: [max_members]Marker = @splat(.{});
+        var reset: u32 = 0;
+        for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
+            if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
+        }
+        for (0..max_members) |i| {
+            if (reset & slotBit(i) == 0) continue;
+            // The newest commit that names it. Without one, no commit that
+            // recovery can still meet does.
+            var newest: Marker = .{};
+            for (0..max_members) |j| {
+                if (conn.has(j) and markers[j].mask & slotBit(i) != 0 and markers[j].txn > newest.txn) newest = markers[j];
+            }
+            const owner = owners[i] orelse return error.Busy;
+            conn.log("recover member {d}: marker reset by another set's bind, back to {d}", .{ i, newest.txn });
+            if (!fault.mutated("reset-marker-kept")) try restoreMarker(owner, newest);
+        }
+        try conn.recordRecovered();
+    }
+
+    fn restoreMarker(owner: *c.sqlite3, marker: Marker) Error!void {
+        test_delay.hit("recover-restore-marker");
+        var buf: [200]u8 = undefined;
+        const sql = bufPrintZ(&buf, "pragma synchronous=full; insert or replace into " ++ marker_table ++ " values (0, {d}, {d})", .{ marker.txn, marker.mask }) catch return error.Io;
+        if (c.sqlite3_exec(owner, sql, null, null, null) != c.SQLITE_OK) return error.Io;
+        test_delay.hit("recover-marker-restored");
     }
 
     /// `resetShm` of every member, or with `owners` of every owned one.
@@ -8018,6 +8612,7 @@ pub const Conn = struct {
             const listed = try conn.listMembers(&listing);
             // Test point: the listing is made, nothing is attached yet.
             test_delay.hit("refresh-resolved");
+            conn.left_alone = 0;
             const target = (listed.present & listing.mask()) | 1;
             // Rows whose slot the page does not have (#644): the store's data
             // would be looked for in main's own tables. The generation is not
@@ -8037,7 +8632,16 @@ pub const Conn = struct {
             }
             for (1..max_members) |s| {
                 if (target & ~conn.present & slotBit(s) == 0) continue;
-                conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?) catch |err| {
+                const key = listing.pending & slotBit(s) != 0;
+                var refused: Refused = .busy;
+                conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?, if (key) .key else .{ .row = .{ .binding = listing.bindings[s] } }, &refused) catch |err| {
+                    if (key and err == error.MemberOwned) {
+                        // Another set's bind has not recorded itself yet.
+                        if (refused == .busy) return error.Busy;
+                        conn.log("slot {d}: a dead bind's store belongs to another set now", .{s});
+                        conn.left_alone |= slotBit(s);
+                        continue;
+                    }
                     // The set's members changed since the listing: a
                     // standby's apply may have removed the file (#594).
                     if (tries < 8 and conn.pageMembers().generation != listed.generation) continue :refresh;
@@ -8060,7 +8664,7 @@ pub const Conn = struct {
     /// Attach the store at `path` (resolved) as member `s` under `schema`,
     /// outside any transaction: its ownership (a claim from `claimMember`,
     /// or `acquireMember`), then SQLite, as `openSqlite` does for a member.
-    fn attachMember(conn: *Conn, s: usize, path: [:0]const u8, schema: [:0]const u8) Error!void {
+    fn attachMember(conn: *Conn, s: usize, path: [:0]const u8, schema: [:0]const u8, claim: Claim, refused: *Refused) Error!void {
         conn.attaching = true;
         defer conn.attaching = false;
         const b = slotBit(s);
@@ -8077,7 +8681,7 @@ pub const Conn = struct {
             if (id != null and id.?.links > 1) return error.MemberOwned;
             const identity_text = try conn.identity();
             defer allocator.free(identity_text);
-            fd = try acquireMember(path, identity_text);
+            fd = try conn.acquireMember(path, identity_text, if (conn.replica) .any else claim, refused);
         }
         const own_path = allocator.dupeSentinel(u8, path, 0) catch {
             os.close(fd);
@@ -8252,8 +8856,9 @@ pub const Conn = struct {
 
     /// Claim the store file at `path` for slot `s` before it is a member
     /// (bind step 5): `MemberOwned` if another set owns it,
-    /// `ProtocolViolation` if it is already a member of this set. Attaching
-    /// slot `s` keeps the claim.
+    /// `ProtocolViolation` if it is already a member of this set. Its record
+    /// stays as it was until `recordClaim`, so a refused bind changes
+    /// nothing. Attaching slot `s` keeps the claim.
     pub fn claimMember(conn: *Conn, s: usize, path: []const u8) Error!void {
         if (s == 0 or s >= max_members or conn.has(s) or conn.claimed_fd[s] >= 0) return error.ProtocolViolation;
         const full = try fullPath(path);
@@ -8267,7 +8872,8 @@ pub const Conn = struct {
         if (id != null and id.?.links > 1) return error.MemberOwned;
         const identity_text = try conn.identity();
         defer allocator.free(identity_text);
-        conn.claimed_fd[s] = try acquireMember(full, identity_text);
+        var refused: Refused = .busy;
+        conn.claimed_fd[s] = try conn.acquireMember(full, identity_text, .bind, &refused);
     }
 
     /// Give up a claim of slot `s` that was never attached, as `retain`
@@ -9347,9 +9953,25 @@ pub const Conn = struct {
     /// released, and the statement goes on as before.
     pub fn joinImmediate(conn: *Conn) Error!void {
         const had = conn.r_ex;
-        errdefer for (0..max_members) |m| {
+        try conn.reserveAll(false);
+        errdefer conn.dropTaken(had);
+        conn.joined = true;
+        try conn.exec("begin");
+    }
+
+    fn dropTaken(conn: *Conn, had: u32) void {
+        for (0..max_members) |m| {
             if ((conn.r_ex & ~had) & slotBit(m) != 0) conn.dropR(m);
-        };
+        }
+    }
+
+    /// Reserve every member for the transaction a write is running in, and
+    /// check that what it read is unchanged: in a query's own read
+    /// (`in_read`), that is every member. A failure leaves the reservations
+    /// as they were.
+    pub fn reserveAll(conn: *Conn, in_read: bool) Error!void {
+        const had = conn.r_ex;
+        errdefer conn.dropTaken(had);
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         for (0..max_members) |m| {
             const b = slotBit(m);
@@ -9362,17 +9984,15 @@ pub const Conn = struct {
                 sleep_us = @min(sleep_us * 2, 10_000);
             }
         }
-        conn.joined = true;
         const masks = conn.pageMasks();
         // A member reserved before counts too: the write that asked for it
         // may have been refused because it had changed.
-        const read = conn.read_touched & conn.present & ~(if (fault.mutated("join-skips-reserved")) had else 0);
+        const read = conn.present & (if (in_read) conn.present else conn.read_touched) & ~(if (fault.mutated("join-skips-reserved")) had else 0);
         if (masks.fence & conn.present != 0) return error.Fenced;
         for (0..max_members) |m| {
             if (read & slotBit(m) != 0 and (conn.cut_win & slotBit(m) != 0 or conn.pageVer(m) != conn.cut_ver[m])) return error.Conflict;
         }
         if (conn.membershipStale(conn.pageMembers().generation)) return error.Conflict;
-        try conn.exec("begin");
     }
 
     /// Commit what statements of a caller in autocommit mode wrote inside a
@@ -11758,7 +12378,11 @@ pub const Conn = struct {
         // activation died, #295) is attached first; a read-only member of
         // the footprint needs only its reservation.
         if (rec.wmask & ~conn.present != 0 and conn.resolver != null) conn.refreshMembers(true) catch {};
-        if (rec.wmask & ~conn.present != 0) return error.ProtocolViolation;
+        // The store of a dead activation, which another set claimed since
+        // (#710): the commit is incomplete, and only main is put back.
+        const taken = if (MemberOp.kindOf(rec.op) == .activate) rec.wmask & ~conn.present & conn.left_alone & slotBit(MemberOp.slotOf(rec.op)) else 0;
+        const wmask = rec.wmask & ~taken;
+        if (wmask & ~conn.present != 0) return error.ProtocolViolation;
         conn.stats.fence_recoveries += 1;
         fault.event("fence-begin");
         test_delay.hit("fence-begin");
@@ -11789,7 +12413,7 @@ pub const Conn = struct {
         var outside: ?usize = null;
         var replaced = false;
         if (!fault.mutated("foreign-fence-ok")) for (1..max_members) |s| {
-            if (rec.wmask & slotBit(s) == 0) continue;
+            if (wmask & slotBit(s) == 0) continue;
             const now = monotonicNs();
             _ = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
             const found = try conn.outsideWork(s, &d0.hdr[s], rec.num, rec.wmask);
@@ -11808,9 +12432,9 @@ pub const Conn = struct {
                 return;
             }
             // 3. Complete if every write member published.
-            var complete = true;
+            var complete = taken == 0;
             for (0..max_members) |s| {
-                if (rec.wmask & slotBit(s) == 0) continue;
+                if (wmask & slotBit(s) == 0) continue;
                 saved[s] = cur.hdr[s];
                 const f = conn.member_db[s] orelse {
                     conn.pageUnlock();
@@ -11836,7 +12460,7 @@ pub const Conn = struct {
                 // 4. One page update makes the commit visible everywhere.
                 const d = conn.pageBegin();
                 for (0..max_members) |s| {
-                    if (rec.wmask & slotBit(s) == 0) continue;
+                    if (wmask & slotBit(s) == 0) continue;
                     d.win &= ~slotBit(s);
                     d.ver[s] += 1;
                 }
@@ -11860,7 +12484,7 @@ pub const Conn = struct {
 
         // 5. Torn: put each write member back at its saved header.
         for (0..max_members) |s| {
-            if (rec.wmask & slotBit(s) == 0) continue;
+            if (wmask & slotBit(s) == 0) continue;
             try conn.rollBackMember(s, &saved[s], rec.num, deadline);
             test_delay.hitm("fence-member-m", s);
         }
@@ -12109,6 +12733,37 @@ pub threadlocal var recovery_absent: u32 = 0;
 /// The slot of the member whose -shm or -wal this thread's last recovery
 /// could not open for writing, when that made it fail; else null.
 pub threadlocal var recovery_unopened: ?u8 = null;
+
+/// The path of the store that made an open fail, for the error's detail.
+pub const StorePath = struct {
+    buf: [1100]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *StorePath, path: []const u8) void {
+        self.len = @min(path.len, self.buf.len);
+        @memcpy(self.buf[0..self.len], path[0..self.len]);
+    }
+
+    /// The path, once. The next failure may overwrite it.
+    pub fn take(self: *StorePath) ?[]const u8 {
+        defer self.len = 0;
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
+};
+
+/// The store that made this thread's last claim fail with
+/// `ProtocolViolation`: a dead bind lists it, the database that claimed it
+/// last is gone, and its contents do not show whose it is (#710).
+pub threadlocal var unclaimed: StorePath = .{};
+
+/// The store of another set that made this thread's last recovery fail with
+/// `MemberOwned`: a commit that recovery keeps needs it.
+pub threadlocal var elsewhere: StorePath = .{};
+
+/// The store that made this thread's last recovery fail with
+/// `ProtocolViolation`: another set's bind reset its marker, and a commit
+/// that names it may be torn (#716).
+pub threadlocal var marker_reset: StorePath = .{};
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

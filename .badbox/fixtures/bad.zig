@@ -47,3 +47,36 @@ fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
 fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
     if (self.cwal_conn != null) try clearCommitProtocol(copy);
 }
+
+fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+    const fd = try openSideFile(path, "own");
+    if (!lock(fd, .exclusive, .no_wait)) return error.MemberOwned;
+    if (os.pwrite(fd, id.ptr, id.len, 0) < 0) return error.Io;
+    return fd;
+}
+
+fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
+    try cwal_set.prepareStore(conn, path);
+    try cwal_set.writePendingKey(&self.sqlite_db, path);
+}
+
+fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
+    try conn.claimMember(slot, path);
+    try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
+}
+
+fn emptyWal(path: [:0]const u8) Error!void {
+    var handle: ?*sqlite.c.sqlite3 = null;
+    defer _ = sqlite.c.sqlite3_close_v2(handle);
+    if (sqlite.c.sqlite3_open_v2(path.ptr, &handle, sqlite.c.SQLITE_OPEN_READWRITE, "cwal") != sqlite.c.SQLITE_OK) return error.CantOpen;
+    if (sqlite.c.sqlite3_wal_checkpoint_v2(handle, "main", sqlite.c.SQLITE_CHECKPOINT_TRUNCATE, null, null) != sqlite.c.SQLITE_OK) return error.Busy;
+}
+
+fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
+    var insert = try prepareSchemaSql(destination,
+        \\insert into {s}_zova_graph_nodes
+        \\  (graph_key, node_id)
+        \\values (?, ?)
+    , .{schema.prefix()});
+    defer insert.deinit();
+}

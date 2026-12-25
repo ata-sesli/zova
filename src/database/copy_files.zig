@@ -279,8 +279,8 @@ const Member = enum { main, store };
 /// transactions or a replication WAL with commits at `final` (#687), which
 /// Zova never deletes. Beside the prepares no writable open accepts a main
 /// file; a store's are never read. Beside the WAL replication cannot be
-/// enabled, and a set where that failed opens no more. A directory without
-/// a live prepare, or a WAL without a frame, does not count. Writes nothing.
+/// enabled (#705). A directory without a live prepare, or a WAL without a
+/// frame, does not count. Writes nothing.
 fn refuseLeftCommits(final: []const u8, member: Member) Error!void {
     if (comptime !cwal_set.available) return;
     const prepared = if (member == .store) 0 else cwal_set.leftPrepares(final) catch |err| {

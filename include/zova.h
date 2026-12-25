@@ -1334,8 +1334,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_MISUSE (enable CWAL first). Outstanding prepared transactions stay
  * prepared and held, and resolve in the new history; if the members of one
  * are no longer what it prepared, the call returns
- * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. On an enabled set it
- * does nothing.
+ * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. If a deleted database
+ * left a "-zwal" file with commits at the name of a file of the set, the call
+ * returns ZOVA_COMMIT_SET_NEEDS_REPAIR, names that file in the message and
+ * changes nothing. On an enabled set it does nothing.
  * options NULL selects every default. options->policy is a
  * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
