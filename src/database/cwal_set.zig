@@ -896,6 +896,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
         .begin_statement_write = beginStatementWrite,
         .join_statement = joinStatement,
         .commit_statements = commitStatements,
+        .prepare_open_write = prepareOpenWrite,
         .end_statement_read = endStatementRead,
         .in_statement_read = inStatementRead,
         .conflict = onConflict,
@@ -1418,7 +1419,8 @@ fn joinWrite(coordination: *Coordination, kind: StatementKind, sql: [:0]const u8
     else
         conn.exec(sql) catch |err| return stepError(conn, err);
     conn.joined = true;
-    conn.declared = null;
+    // The caller's commit writes markers of its own.
+    conn.endCommit();
     coordination.coordinator.lost = false;
     coordination.preparable = false;
     // From here on the caller decides whether the write is kept.
@@ -1494,6 +1496,11 @@ fn commitStatements(context: *anyopaque) sqlite.Error!void {
     coordination.coordinator.wrote = false;
     if (sqlite.c.sqlite3_txn_state(coordination.conn.db, null) != sqlite.c.SQLITE_TXN_WRITE) return;
     try commitInRead(coordination, true);
+}
+
+fn prepareOpenWrite(context: *anyopaque) sqlite.Error!void {
+    const conn = connFrom(context);
+    conn.markOpenWrite() catch |err| return stepError(conn, err);
 }
 
 fn commitInRead(coordination: *Coordination, reopen: bool) sqlite.Error!void {
@@ -1696,9 +1703,9 @@ fn endCommit(context: *anyopaque) void {
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.declared = declared;
 }
 
-/// A cross-file commit that did not come through `prepareCommit` (SQL text
-/// `COMMIT`, `END` or `RELEASE`, or a statement that autocommits writes to
-/// two members) carries no markers: `Misuse`, use Zova's transaction API.
+/// A cross-file commit that did not come through `prepareCommit` or
+/// `prepareOpenWrite` (one statement that autocommits writes to two members)
+/// carries no markers: `Misuse`, run it in a transaction.
 fn commitRefused(context: *anyopaque) sqlite.Error {
     return commitRefusal(connFrom(context));
 }

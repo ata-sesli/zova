@@ -184,15 +184,15 @@ const LifecycleCall = union(enum) {
 pub fn invokeRebuild(hook: api.RebuildHook, db: *sqlite.Database, prefix: []const u8, version: []const u8) extension.Error!void {
     return invokeLifecycle(.{ .rebuild = .{ .hook = hook, .data_version = .from(version) } }, db, prefix, "", false);
 }
+// badbox-ignore zig/statement-prepare-inside-loop: three schemas, each with a statement of its own
 fn invokeLifecycle(call: LifecycleCall, db: *sqlite.Database, storage_prefix: []const u8, registration_version: []const u8, read_only: bool) extension.Error!void {
     const host = serviceHost();
     // Scope both related source pages and private writes. On failure preserve
     // earlier caller work, including when lifecycle already owns a savepoint.
-    try db.savepoint("zova_plugin_hook");
+    const started = try db.startSavepoint("zova_plugin_hook");
     var released = false;
     defer if (!released) {
-        db.rollbackToSavepoint("zova_plugin_hook") catch {};
-        db.releaseSavepoint("zova_plugin_hook") catch {};
+        db.undoSavepoint("zova_plugin_hook", started);
     };
     for ([_][]const u8{ "main.", try data_access.schema(db, "graph_store"), try data_access.schema(db, "vector_store") }) |prefix| {
         var buffer: [128]u8 = undefined;
@@ -215,12 +215,12 @@ fn invokeLifecycle(call: LifecycleCall, db: *sqlite.Database, storage_prefix: []
     released = true;
 }
 
+// badbox-ignore zig/statement-prepare-inside-loop: three schemas, each with a statement of its own
 pub fn invokeSalvage(hook: api.SalvageHook, context: extension.SalvageContext, prefix: []const u8, version: []const u8) extension.Error!extension.SalvageResult {
     const host = serviceHost();
-    try context.source.savepoint("zova_plugin_salvage_source");
+    const started = try context.source.startSavepoint("zova_plugin_salvage_source");
     defer {
-        context.source.rollbackToSavepoint("zova_plugin_salvage_source") catch {};
-        context.source.releaseSavepoint("zova_plugin_salvage_source") catch {};
+        context.source.undoSavepoint("zova_plugin_salvage_source", started);
     }
     for ([_][]const u8{ "main.", try data_access.schema(context.source, "graph_store"), try data_access.schema(context.source, "vector_store") }) |schema_prefix| {
         var buffer: [128]u8 = undefined;
@@ -248,13 +248,13 @@ pub const OperationRunner = *const fn (*const Host, ?*anyopaque, ?*anyopaque) ca
 /// Never reacquire public handle locks. Scalar writes roll back on all failures.
 /// `source_pinned` means the caller already holds active snapshot pins on main
 /// and both store schemas for the whole call, as a table cursor does.
+// badbox-ignore zig/statement-prepare-inside-loop: three schemas, each with a statement of its own
 pub fn callOperation(db: *sqlite.Database, prefix: []const u8, mutating: bool, source_pinned: bool, runner: OperationRunner, state: ?*anyopaque) i32 {
     std.debug.assert(!(mutating and source_pinned));
-    if (mutating) db.savepoint("zova_plugin_operation") catch |err| return serviceStatus(err);
+    const started = mutating and (db.startSavepoint("zova_plugin_operation") catch |err| return serviceStatus(err));
     var success = false;
     defer if (mutating and !success) {
-        db.rollbackToSavepoint("zova_plugin_operation") catch {};
-        db.releaseSavepoint("zova_plugin_operation") catch {};
+        db.undoSavepoint("zova_plugin_operation", started);
     };
     var pins: [3]?sqlite.Statement = @splat(null);
     defer for (&pins) |*pin| if (pin.*) |*stmt| stmt.deinit();
@@ -452,11 +452,10 @@ fn storage(context: ?*anyopaque, request: ?*const QueryRequest) callconv(.c) i32
     if (state.storage_functions == null) {
         state.storage_functions = builtinFunctionMask(state.db) catch |err| return serviceStatus(err);
     }
-    state.db.savepoint("zova_plugin_storage") catch |err| return serviceStatus(err);
+    const started = state.db.startSavepoint("zova_plugin_storage") catch |err| return serviceStatus(err);
     var released = false;
     defer if (!released) {
-        state.db.rollbackToSavepoint("zova_plugin_storage") catch {};
-        state.db.releaseSavepoint("zova_plugin_storage") catch {};
+        state.db.undoSavepoint("zova_plugin_storage", started);
     };
     {
         // Keep the authorizer through step/reprepare and finalize, then remove
