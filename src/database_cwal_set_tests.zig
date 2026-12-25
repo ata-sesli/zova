@@ -438,7 +438,7 @@ test "#659: a commit's markers don't count as the application's changes" {
         // With an update that finds no row, `changes()` is 0.
         const last: i64 = if (end % 2 == 0) 2 else 0;
         if (last == 0) try db.exec("update t set rowid = rowid where rowid < 0");
-        if (end < 2) try db.commit() else try db.releaseSavepoint("s");
+        if (end < 2) try db.commit() else try db.exec("release s");
         _ = try expectNewMarker(&db, first);
         try std.testing.expectEqual(last, try queryCount(&db, "select changes()"));
         try std.testing.expectEqual(total + 4, try queryCount(&db, "select total_changes()"));
@@ -446,7 +446,7 @@ test "#659: a commit's markers don't count as the application's changes" {
     }
 }
 
-test "a cross-file write committed by SQL text is refused and rolled back" {
+test "#659: a cross-file write committed by SQL text is saved" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -460,14 +460,19 @@ test "a cross-file write committed by SQL text is refused and rolled back" {
     try db.exec("begin");
     try db.exec("insert into t values (1)");
     try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
-    try std.testing.expectError(error.Misuse, db.exec("commit"));
+    const first = (try marker(&db, "main"))[0];
+    try db.exec("commit");
+    try std.testing.expectEqual(first + 1, try expectNewMarker(&db, first));
     try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
-    try std.testing.expectEqual(@as(i64, 0), try queryCount(&db, "select count(*) from t"));
-    try std.testing.expect(!try db.hasVector("v", "a"));
+    var other = try Database.open(paths.main);
+    defer other.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try queryCount(&other, "select count(*) from t"));
+    try std.testing.expect(try other.hasVector("v", "a"));
 
-    // Single-file transactions in SQL text commit as before.
+    // One file needs no markers.
     try db.exec("begin; insert into t values (2); commit");
-    try std.testing.expectEqual(@as(i64, 1), try queryCount(&db, "select count(*) from t"));
+    try std.testing.expectEqual(@as(i64, 2), try queryCount(&db, "select count(*) from t"));
+    try std.testing.expectEqual(first + 1, (try marker(&db, "main"))[0]);
 }
 
 test "a reader's transaction sees every member at one commit" {

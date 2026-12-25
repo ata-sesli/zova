@@ -304,7 +304,8 @@ first read of the store, that reader sees the main file from before the commit
 and the store from after it. Each single call still sees only committed data.
 
 The cross-file commit protocol keeps both: a multi-file commit is atomic across
-a crash, and a read transaction sees every member at one commit. Use it, the
+a crash, and a read transaction sees every member at one commit. That holds for
+`BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and `RELEASE` in SQL text too. Use it, the
 default, when transactions must stay consistent across files; plain WAL is
 usable when concurrency matters more than cross-file consistency, with the two
 limits above. (Zova 1.x offered rollback-journal mode for a consistent set

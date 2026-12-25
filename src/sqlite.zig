@@ -303,13 +303,15 @@ pub const Coordinator = struct {
     /// SQLite rolled back what the transaction wrote but left it open: no
     /// commit or release may succeed before a rollback (#732).
     lost: bool = false,
+    /// `prepare_commit` has run for the statement that `execCommitting` runs.
+    committing: bool = false,
     /// Start a transaction; `immediate` asks for the write lock up front.
     /// `footprint` is the complete footprint of a declared transaction
     /// (database/footprint.zig), or null for an undeclared one.
     begin: *const fn (context: *anyopaque, immediate: bool, footprint: ?Footprint) Error!void,
-    /// Before a statement that may commit: `COMMIT`, or with `release`
-    /// the `RELEASE` of that savepoint, which commits only when it ends
-    /// the transaction.
+    /// Before a statement that may commit: with `release`, the `RELEASE` of
+    /// that savepoint, which commits only when it ends the transaction; or
+    /// null, a `COMMIT`, or a `RELEASE` in SQL text, of any savepoint.
     prepare_commit: *const fn (context: *anyopaque, release: ?[:0]const u8) Error!void,
     /// Whether the innermost open savepoint started the transaction.
     at_start: *const fn (context: *anyopaque) bool,
@@ -511,6 +513,17 @@ fn commitsOrReleases(statement: *c.sqlite3_stmt, savepoint: ?SavepointStatement)
     return words.skip("commit") or words.skip("end");
 }
 
+/// The commit protocol's part of a statement that may commit, before it runs.
+fn prepareCommit(handle: *c.sqlite3, co: *Coordinator, release: ?[:0]const u8) Error!void {
+    co.prepare_commit(co.context, release) catch |err| {
+        // A conflict ended the transaction before the statement ran.
+        if (c.sqlite3_get_autocommit(handle) != 0) {
+            if (observerOf(handle)) |observer| observer.ended(observer.context, false);
+        }
+        return err;
+    };
+}
+
 /// Whether the transaction open on `handle` is only the read its commit
 /// protocol opened for a query in autocommit mode: the caller is still in
 /// autocommit mode.
@@ -698,15 +711,13 @@ pub const Database = struct {
     /// Run `sql`, which may commit, through the connection's commit
     /// protocol: `COMMIT`, or the `RELEASE` of savepoint `release`.
     fn execCommitting(self: *Database, sql: [:0]const u8, release: ?[:0]const u8) Error!void {
-        const co = self.coordinator() orelse return self.exec(sql);
-        co.prepare_commit(co.context, release) catch |err| {
-            // A conflict ended the transaction before the statement ran.
-            if (c.sqlite3_get_autocommit(self.handle) != 0) {
-                if (observerOf(self.handle)) |observer| observer.ended(observer.context, false);
-            }
-            return err;
-        };
-        defer co.end_commit(co.context);
+        const co = coordinatorOf(self.handle) orelse return self.exec(sql);
+        try prepareCommit(self.handle, co, release);
+        co.committing = true;
+        defer {
+            co.committing = false;
+            co.end_commit(co.context);
+        }
         try self.execKept(sql);
     }
 
@@ -1287,6 +1298,10 @@ pub const Statement = struct {
             _ = c.sqlite3_set_errmsg(connection_handle, c.SQLITE_ERROR, "a release failed and rolled this transaction back: roll it back before you go on");
             return recordFailure(connection_handle, error.SqliteError);
         };
+        // SQL text commits as `Database.commit` does.
+        const committing = if (co) |coord| in_transaction and !joins and starts and !coord.committing and commitsOrReleases(self.handle, savepoint) else false;
+        if (committing) try prepareCommit(connection_handle, co.?, null);
+        defer if (committing) co.?.end_commit(co.?.context);
         if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
         // What a release that commits may lose (`Coordinator.lost`).
         const at_stake = if (savepoint) |statement| statement == .release and co != null and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;

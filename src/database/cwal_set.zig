@@ -1647,9 +1647,9 @@ fn endCommit(context: *anyopaque) void {
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.declared = declared;
 }
 
-/// A cross-file commit that did not come through `prepareCommit` (SQL text
-/// `COMMIT`, `END` or `RELEASE`, or a statement that autocommits writes to
-/// two members) carries no markers: `Misuse`, use Zova's transaction API.
+/// A cross-file commit that did not come through `prepareCommit` or
+/// `prepareOpenWrite` (one statement that autocommits writes to two members)
+/// carries no markers: `Misuse`, run it in a transaction.
 fn commitRefused(context: *anyopaque) sqlite.Error {
     return commitRefusal(connFrom(context));
 }

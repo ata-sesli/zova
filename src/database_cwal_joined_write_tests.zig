@@ -1,7 +1,7 @@
-//! A commit that SQLite makes itself, when the last of the open statements
-//! that write ends, and that covers several files of a CWAL set (#659): it
-//! needs commit markers as one by `commit` does. Built with CWAL's test hooks
-//! (build.zig: test-cwal-membership-2).
+//! Commits over several files of a CWAL set that don't go through `commit`
+//! (#659): SQLite's own, when the last of the open statements that write
+//! ends, and those of SQL text. They need commit markers too. Built with
+//! CWAL's test hooks (build.zig: test-cwal-membership-2).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -147,6 +147,93 @@ test "#659: writes on several files that SQLite commits itself are all saved" {
     try std.testing.expect(!try endingWith("drop", true));
 }
 
+/// `sql` commits, or releases `s` after `start`.
+fn sqlCommits(start: [:0]const u8, sql: [:0]const u8) !bool {
+    if (try statements.play(true, &.{
+        .{ 'a', "exec", start, ok },
+        .{ 'a', "exec", "insert into r values (7, 'a')", ok },
+        .{ 'a', "exec", "savepoint inner1; insert into vector_store.v values (9); release inner1", ok },
+        // Nothing is saved yet.
+        .{ 'b', "one", both, "1- 2- 3- | 1 2" },
+        .{ 'a', "exec", sql, ok },
+        .{ 'b', "one", both, "1- 2- 3- 7a | 1 2 9" },
+        .{ 'b', "exec", "update r set w = w; update vector_store.v set a = a", ok },
+    }, both, "1- 2- 3- 7a | 1 2 9", false)) return true;
+    std.debug.print("^ {s}: {s}\n", .{ start, sql });
+    return false;
+}
+
+test "#659: COMMIT, END and RELEASE in SQL text save writes on several files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var good = true;
+    for ([_][:0]const u8{ "commit", "END TRANSACTION", "-- c\n/* x */ commit", "\xef\xbb\xbfcommit", ";; /* */ ;end", "commit; select 1" }) |sql|
+        good = try sqlCommits("begin", sql) and good;
+    for ([_][:0]const u8{ "release s", "RELEASE SAVEPOINT 'S'", "/* x */ release [s]", "\xef\xbb\xbfrelease \"s\"", "commit", "savepoint s; release s; release s" }) |sql|
+        good = try sqlCommits("savepoint s", sql) and good;
+    if (!good) return error.TestUnexpectedResult;
+    {
+        const case = Commit.cases[5];
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try case.setup(&d);
+        var db = try openWaiting(main);
+        defer db.deinit();
+        defer setMutation("");
+        for ([_][:0]const u8{ "commit-unmarked", "" }) |mutation| {
+            setMutation(mutation);
+            const told = try case.write(&db);
+            try std.testing.expectEqual(if (mutation.len == 0) null else @as(?anyerror, error.Misuse), told.end);
+            try std.testing.expectEqual(mutation.len == 0, try case.saved(&db));
+        }
+    }
+    const begin: []const Step = &.{
+        .{ 'a', "exec", "begin", ok },
+        .{ 'a', "exec", "insert into r values (7, 'a'); insert into vector_store.v values (9)", ok },
+    };
+    for ([_]Case{
+        // Of a savepoint inside the transaction, which commits nothing.
+        .{ .want = "1- 2- 3- | 1 2", .steps = begin ++ [_]Step{
+            .{ 'a', "exec", "savepoint s; insert into r values (8, 'a'); release s", ok },
+            .{ 'b', "one", both, "1- 2- 3- | 1 2" },
+            .{ 'a', "exec", "rollback", ok },
+        } },
+        .{ .want = "1- 2- 3- 7a | 1 2 9", .steps = begin ++ [_]Step{
+            .{ 'a', "exec", "savepoint s; insert into r values (8, 'a'); rollback to s; release s", ok },
+            .{ 'a', "exec", "commit", ok },
+        } },
+        .{ .want = "1- 2- 3- 7a 8a | 1 2 9", .steps = begin ++ [_]Step{
+            .{ 'a', "exec", "savepoint s; insert into r values (8, 'a'); release s", ok },
+            .{ 'a', "commit", "", ok },
+        } },
+        // Beside an open query, and refused beside an open write.
+        .{ .want = "1- 2- 3- 7a | 1 2 9", .steps = begin ++ [_]Step{
+            .{ 'a', "open", "select n from r", "row" },
+            .{ 'a', "exec", "commit", ok },
+            .{ 'a', "done", "", ok },
+        } },
+        .{ .want = "1- 2- 3- 7a 8a | 1 2 9", .steps = begin ++ [_]Step{
+            .{ 'a', "open", "insert into r values (8, 'a') returning n", "row" },
+            .{ 'a', "exec", "commit", "Busy" },
+            .{ 'a', "commit", "", "Busy" },
+            .{ 'a', "done", "", ok },
+            .{ 'b', "one", both, "1- 2- 3- | 1 2" },
+            .{ 'a', "exec", "commit", ok },
+        } },
+        // The transaction has read what `b` changes.
+        .{ .want = "1- 2- 3- 8b | 1 2", .steps = &.{
+            .{ 'a', "exec", "begin", ok },
+            .{ 'a', "one", "select count(*) from r", "3" },
+            .{ 'b', "exec", "insert into r values (8, 'b')", ok },
+            .{ 'a', "exec", "insert into vector_store.v values (9)", ok },
+            .{ 'a', "exec", "commit", "Conflict" },
+        } },
+    }, 0..) |case, i| {
+        if (try statements.play(true, case.steps, both, case.want, false)) continue;
+        std.debug.print("^ case {d}\n", .{i});
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "#659: a statement that calls a function which writes another file" {
     if (!cwal_set.available) return error.SkipZigTest;
     const outer = "insert into r select n + 10, 'a' from r where call('a insert into vector_store.v values (' || (n + 10) || ')') ";
@@ -213,6 +300,8 @@ const Commit = struct {
         joined,
         /// One statement with `RETURNING`, through a TEMP trigger.
         trigger,
+        /// A transaction in SQL text.
+        sql,
     };
 
     const added = "(n > 3)";
@@ -251,6 +340,13 @@ const Commit = struct {
 
     fn write(case: Commit, db: *Database) !Told {
         var told: Told = .{};
+        if (case.how == .sql) {
+            db.exec("begin; insert into r values (11), (12); insert into v values (11), (12); /* */ end transaction") catch |err| {
+                told.end = err;
+                db.rollback() catch {};
+            };
+            return told;
+        }
         if (case.how == .trigger) try db.exec("create temp trigger t1 after insert on r begin insert into v values (new.n); end");
         var open = try db.sqlite_db.prepare("insert into r values (11), (12) returning n");
         defer open.deinit();
@@ -420,6 +516,7 @@ const Commit = struct {
         .{ .files = 2, .replication = false, .how = .trigger },
         .{ .files = 2, .replication = true, .how = .joined },
         .{ .files = 3, .replication = true, .how = .joined },
+        .{ .files = 2, .replication = false, .how = .sql },
     };
 };
 

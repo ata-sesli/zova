@@ -113,6 +113,7 @@ pub const fault = struct {
     /// Test-only protocol mutations, to show the tests detect each defect:
     /// "no-gate" (no seqlock window), "no-lock-gate", "no-ckpt-gate",
     /// "no-seq-check", "no-snapshot-open", "no-solo-window", "no-markers",
+    /// "commit-unmarked" (also without markers, but refused for that),
     /// "open-write-unmarked" (only a commit that SQLite makes itself, #659),
     /// "no-marker-rollback", "no-cross-flag", "no-ckpt-validate" (accept a
     /// skipped checkpoint lock without checking the counter), "no-ckpt-skip"
@@ -9530,6 +9531,7 @@ pub const Conn = struct {
         // A prepare's markers go to one member too (#401): resolution
         // commits its images under its own marker number.
         if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
+        if (fault.mutated("commit-unmarked")) return;
         const n = if (fault.mutated("marker-number-race")) conn.racedNumber() else @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
             conn.internal = true;
