@@ -1,5 +1,5 @@
-//! A backup, compaction, create or conversion killed at each step (#675,
-//! #687): a file at the copy's
+//! A backup, compaction, create, conversion or new store killed at each step
+//! (#675, #687, #760): a file at the copy's
 //! final name is a finished copy, and no file left behind opens the
 //! original's stores. Runs in the membership suite, whose build has the
 //! CWAL test hooks.
@@ -197,6 +197,74 @@ test "a database whose create or conversion is killed at each step is complete o
             try db.exec("create table if not exists t(x); insert into t values (2)");
         }
     }
+}
+
+const StoreMaker = struct {
+    kind: zova.StoreKind,
+    /// Split the store off the database, or create it by itself.
+    split: bool,
+
+    fn run(self: StoreMaker, main: [:0]const u8, out: [:0]const u8) !void {
+        if (!self.split) return switch (self.kind) {
+            .object => zova.createObjectStore(out),
+            .vector => zova.createVectorStore(out),
+            .graph => zova.createGraphStore(out),
+        };
+        var db = try Database.open(main);
+        defer db.deinit();
+        switch (self.kind) {
+            .object => _ = try db.splitObjectStore(out),
+            .vector => _ = try db.splitVectorStore(out),
+            .graph => _ = try db.splitGraphStore(out),
+        }
+    }
+};
+
+fn storeChild(maker: StoreMaker, main: [:0]const u8, out: [:0]const u8) !void {
+    try maker.run(main, out);
+}
+
+test "a store whose creation is killed at each step is complete or not there (#760)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(zova.StoreKind)) |kind| for ([_]bool{ false, true }) |split| {
+        for ([_][]const u8{ "store-file-created", "store-initialized", "copy-main-renamed" }) |point| {
+            errdefer std.debug.print("{t}, split {}, killed at {s}\n", .{ kind, split, point });
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.createDir(io, "out", .default_dir);
+            var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+            const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+            const out = try testingDbPath(&buffers[1], tmp.sub_path[0..], "out/new.zova");
+            {
+                var db = try Database.create(main);
+                db.deinit();
+            }
+            const maker: StoreMaker = .{ .kind = kind, .split = split };
+            var child = try cwal_child.spawn(storeChild, .{ maker, main, out }, .{ .env = &.{.{ "CWAL_KILL", point }} });
+            try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+
+            const finished = std.mem.eql(u8, point, "copy-main-renamed");
+            var dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+            defer dir.close(io);
+            var found = false;
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                if (std.mem.eql(u8, entry.name, "new.zova")) found = true else try testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") != null);
+            }
+            try testing.expectEqual(finished, found);
+            // What is left does not stop a second try. A split takes the
+            // finished store; a create keeps it.
+            if (split or !finished) try maker.run(main, out) else try testing.expectError(error.DestinationExists, maker.run(main, out));
+            var db = try Database.open(main);
+            defer db.deinit();
+            if (!split) try db.bindNamedStore(kind, "default", out);
+            switch (kind) {
+                .object => _ = try db.putObject(saved),
+                .vector => try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 }),
+                .graph => try db.createGraph("g"),
+            }
+        }
+    };
 }
 
 fn migrateChild(main: [:0]const u8, out: [:0]const u8) !void {
