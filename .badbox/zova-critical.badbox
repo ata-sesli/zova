@@ -210,6 +210,24 @@ rule zig/claim-before-owner-record for zig {
   }
 }
 
+# #716: a bind put the commit marker of a store that another set still listed back
+# to 0. The bind died, and that set's recovery dropped part of a commit.
+rule zig/marker-reset-without-list-check for zig {
+  summary "A store's commit marker is reset without asking who lists the store"
+  find code(db, sql) `db.exec(sql)`
+  where text(sql) matches "insert or replace into _zova_cwal_marker values \\(0, 0, 0\\)"
+  where group lacks any {
+    code(conn, slot, path) `refuseListedStore(conn, slot, path)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Another database may still list the store; call `refuseListedStore` before resetting its marker"
+    evidence "markers reset without the check"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -300,6 +318,14 @@ test zig/claim-before-owner-record "reports a record written unread" {
   expect findings 1
 }
 test zig/claim-before-owner-record "accepts a claim that reads the record first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/marker-reset-without-list-check "reports a reset without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/marker-reset-without-list-check "accepts a reset after the check" {
   input "fixtures/good.zig"
   expect findings 0
 }

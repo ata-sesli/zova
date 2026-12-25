@@ -1191,6 +1191,8 @@ pub const Database = struct {
     /// A CWAL set opened with `immutable=1` on read-only media, outside the
     /// CWAL engine (#296). `cwal_conn` is null on such a handle.
     immutable_cwal: bool = false,
+    /// `openRefusedCwalSetForSalvageWithExtensions` opened this handle.
+    salvage: bool = false,
     /// The change tracker this handle attached at open (#413): a
     /// connection that writes a tracked table needs one. Null on a standby,
     /// in a build without tracking, after `detachTracker`, or when the
@@ -1556,7 +1558,10 @@ pub const Database = struct {
     }
 
     /// Experimental: open a CWAL set whose open was refused with
-    /// `CommitSetNeedsRepair`, for salvage only. Every member is opened
+    /// `CommitSetNeedsRepair`, or with `MemberOwned` because a store that it
+    /// lists is bound to another database, for salvage only. Such a store is
+    /// left out: `listStores` and the store views do not have it (#716).
+    /// Every other member is opened
     /// read-only through plain SQLite, outside the protocol: no recovery,
     /// no checkpoint, extension hooks not run (as
     /// `openForExtensionInspection`). Each member is read as its file and
@@ -1572,14 +1577,31 @@ pub const Database = struct {
         return openPlain(path, .{ .read_only = true }, true, registry, .inspect, .salvage);
     }
 
-    /// Salvage reads members through plain SQLite, which refuses a file of
-    /// a replication-enabled set as not a database (#359). A set refused
-    /// for an interrupted enable or disable is repaired by a read-write
-    /// open; an enabled set needs replication disabled first.
+    /// Salvage does not read the main file of a replication-enabled set
+    /// (#359): a set refused for an interrupted enable or disable is
+    /// repaired by a read-write open; an enabled set needs replication
+    /// disabled first.
     fn refuseProtectedSalvage(member: []const u8) Error!void {
         if (!try cwal_set.isProtected(member)) return;
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s} is a file of a replication-enabled set, which salvage does not read; open the set read-write once, with no other handle open, or disable replication, then salvage", .{member});
         return error.CommitSetNeedsRepair;
+    }
+
+    /// Attach the stores of a refused set, without those that are another
+    /// database's now, and return the rows of the rest.
+    fn attachSalvagedStores(raw: *sqlite.Database, options: OpenOptions) Error!BoundStoreRows {
+        const allocator = std.heap.c_allocator;
+        var rows = try loadBoundStoreRows(allocator, raw);
+        errdefer rows.deinit(allocator);
+        var keep: [max_bound_store_slot]bool = @splat(true);
+        for (rows.items, 0..) |*row, index| {
+            try ensureStoreExists(row.kind.role(), row.name, row.path);
+            // A store too damaged to say is attached, which checks it again.
+            keep[index] = !(cwal_set.takenStore(row.path, row.bound_set_id) catch false);
+        }
+        try rows.retain(allocator, keep[0..rows.items.len]);
+        try attachRows(allocator, raw, &rows, options, null);
+        return rows;
     }
 
     const PlainOpenMode = enum {
@@ -1596,7 +1618,11 @@ pub const Database = struct {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
         // `immutable=1` ignores the WAL, so every member's must be empty.
         if (mode == .immutable) try requireRecovered(path);
-        var raw = if (mode == .immutable) try filesystem.openImmutable(path) else try sqlite.Database.openWithFlags(path, flags);
+        var raw = switch (mode) {
+            .immutable => try filesystem.openImmutable(path),
+            .salvage => try cwal_set.openForSalvage(path),
+            .detect => try sqlite.Database.openWithFlags(path, flags),
+        };
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -1629,13 +1655,17 @@ pub const Database = struct {
         try @import("vector_maintenance.zig").register(&raw);
         // Attach every bound store before validating any, so validation
         // sees whether each member is in WAL mode.
-        var rows: BoundStoreRows = if (load_bound_stores) try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options, if (mode == .immutable) immutableMember else null) else .{};
+        var rows: BoundStoreRows = if (!load_bound_stores)
+            .{}
+        else if (mode == .salvage)
+            try attachSalvagedStores(&raw, options)
+        else
+            try attachConfiguredBoundStores(std.heap.c_allocator, &raw, options, if (mode == .immutable) immutableMember else null);
         defer rows.deinit(std.heap.c_allocator);
         errdefer for (rows.items) |*row| {
             const schema = row.schema();
             raw.detachDatabase(schema.sqliteName()) catch {};
         };
-        if (mode == .salvage) for (rows.items) |*row| try refuseProtectedSalvage(row.path);
         // A native set with any member out of WAL mode is refused, never
         // converted (#292, #293). `immutable=1` reports no WAL mode, and
         // salvage reads whatever a refused set holds.
@@ -1672,6 +1702,7 @@ pub const Database = struct {
             .reopen = if (load_bound_stores and mode == .detect) .{ .options = options, .extension_mode = extension_mode } else null,
             .read_only = options.read_only,
             .immutable_cwal = immutable_cwal,
+            .salvage = mode == .salvage,
         };
         errdefer db.removeBoundStores();
         for (rows.items) |*row| try db.addBoundStore(row.kind, row.name, row.slot);
@@ -3705,6 +3736,11 @@ pub const Database = struct {
         defer self.endRead(read_scope);
         var stores = try loadBoundStoreRows(allocator, &self.sqlite_db);
         errdefer stores.deinit(allocator);
+        if (self.salvage) {
+            var keep: [max_bound_store_slot]bool = undefined;
+            for (stores.items, 0..) |*info, index| keep[index] = self.stores[info.slot - 1] != null;
+            try stores.retain(allocator, keep[0..stores.items.len]);
+        }
         for (stores.items) |*info| try self.readStoreEpoch(info);
         return stores;
     }
@@ -6366,6 +6402,7 @@ const isPlainWalSet = @import("database/bound_stores.zig").isPlainWalSet;
 const validateConfiguredBoundStore = @import("database/bound_stores.zig").validateConfiguredBoundStore;
 
 const attachConfiguredBoundStores = @import("database/bound_stores.zig").attachConfiguredBoundStores;
+const attachRows = @import("database/bound_stores.zig").attachRows;
 const refuseMembersOutOfWal = @import("database/bound_stores.zig").refuseMembersOutOfWal;
 
 const prepareSchemaSql = @import("database/metadata.zig").prepareSchemaSql;

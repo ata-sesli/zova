@@ -42,7 +42,7 @@ Related:
   - it refuses `markers disagree` when holders of one number have different masks;
   - it refuses `marker outside its member set` when `mask & ~present != 0`;
   - otherwise it rolls back the holders' last commit if a mask member lacks it.
-- **Ownership:** `-cwal-own` under `-cwal-mgate` (`acquireMember`). The file records the set's identity, and holders keep a shared `flock`. When no handle holds the lock, the file names the set that claimed the store last. A bind may always claim such a store. An opener or a refresh reads the record first and claims a store that names another set only by the rules of section 9.4 (#710).
+- **Ownership:** `-cwal-own` under `-cwal-mgate` (`acquireMember`). The file records the set's identity, and holders keep a shared `flock`. When no handle holds the lock, the file names the set that claimed the store last. A bind claims such a store unless the set it names still lists it (section 9.5, #716). An opener or a refresh reads the record first and claims a store that names another set only by the rules of section 9.4 (#710).
 - **Retained list:** a store whose ownership a handle keeps after detaching it, stored as `(slot, file, removing commit)`. See section 4.7.
 
 ## 3. The counterexample and the two related defects
@@ -447,6 +447,20 @@ A store with no record is claimed, except that a pending key still leaves a stor
 **A protected store that nothing lists** (the database was moved together with the store, or an earlier version disabled replication after a dead bind, #707) is given the plain layout by the next bind of it, if its record names this database, or if the record's database is gone and the store has marker 0, no frames and no `bound_set_id`. A store that was bound before keeps its `bound_set_id` after an unbind; if its database is gone too, the bind is refused with `BoundStoreInvalid`.
 
 A relocation (`relocateStores`) claims the stores the caller names without this check: it compares the bindings itself and reports a store that is not this set's.
+
+### 9.5 A bind of a store that another set lists (#716)
+
+Until #716 the later bind won. `prepareStore` puts the store's marker back to 0 before the pending key. If the bind then died or failed, the store kept the first set's binding with marker 0, and the first set's recovery took its newest commit for a torn one: it dropped main's part of an acknowledged commit, or refused the set.
+
+**The bind asks first** (`refuseListedStore`), after `claimMember` and before it changes anything, the ownership record included. The record names the set that claimed the store last. If that database exists at its path, the bind reads its current list, WAL included, through a connection that changes no file, under that set's open/close gate (`cwal.Visit`). A row with the store's `bound_set_id` whose file is this one, or is missing, refuses the bind with `MemberOwned`. If no row lists it, no handle has the set open and the newest commit of main did not reach every other store it names, a rollback could bring the store back (section 9.4, torn unbind): refused too, and the message says to open that database once. No record, or a record whose database is gone: the bind goes ahead, so a moved database, or one on a disk that is not mounted, is not protected.
+
+**Recovery of a store that an earlier release reset** (`markerReset`). A marker was reset by such a bind if its number is 0, the store's `bound_set_id` is the one of main's row, and the store's record names another set. Then:
+- **The set was closed cleanly:** the sidecar's clean-close flag is set and every other member has its recorded stamp and no WAL frames. No commit is torn, so `restoreReset` gives the store the newest marker that names it back and writes the record. It does so before `recoverAlone` clears the flag, so a death in between leaves the next open the same evidence (test points `recover-restore-marker` and `recover-marker-restored`).
+- **Otherwise** the open fails with `CommitSetNeedsRepair`, names the store and changes nothing. The store can have held a torn commit that no other member has. The bind checkpointed it into the store's file and removed the only marker that showed it, so a whole older commit in main proves nothing.
+
+Without the foreign record nothing changes: marker 0 with this set's own record is what a torn first commit or a lost WAL leaves. So that a second open still sees the foreign record, a claim during an open keeps it until recovery succeeded (`Conn.unrecorded`, `recordRecovered`).
+
+**Salvage** opens a set refused with `MemberOwned` too, if a listed store is bound to another set. It leaves that store out and names it. It reads main and the stores through the CWAL VFS, because a dead bind of a replicating set can leave the store protected. A protected main is refused as before.
 
 ## 10. Tests and torture (unchanged from the issue, plus)
 

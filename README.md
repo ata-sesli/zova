@@ -1212,7 +1212,8 @@ tables, rows, indexes, views and triggers an application created in a store
 file, into the salvaged store of the same kind and name; a set whose store
 files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. Since v1.0.0, salvage is
+copy as skipped. A listed store that is bound to another database now is left
+out, and the report names it (`store_of_another_database`). Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.

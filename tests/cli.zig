@@ -2608,6 +2608,54 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     try expectCliCode(&check, 0);
 }
 
+test "cli salvage copies a database whose store another database has, without that store, and names it (#716)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "taken-main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "taken-vectors.zova");
+    var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const other_path = try testingDbPath(&other_buffer, tmp.sub_path[0..], "other.zova");
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "taken-salvaged.zova");
+    try createCwalSet(main_path, store_path);
+    {
+        // Without the record of whose the store is, as after a copy of the
+        // files that left it out, a bind goes ahead.
+        var record_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try std.Io.Dir.cwd().deleteFile(defaultIo(), try std.fmt.bufPrint(&record_buffer, "{s}-cwal-own", .{store_path}));
+        var other = try zova.Database.create(other_path);
+        defer other.deinit();
+        try other.bindVectorStore(store_path);
+    }
+    try std.testing.expectError(error.MemberOwned, zova.Database.open(main_path));
+    try waitFileTick();
+    const main_before = try fileSha256(main_path);
+    const store_before = try fileSha256(store_path);
+
+    var dry_run = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
+    defer dry_run.deinit();
+    try expectCliCode(&dry_run, 4);
+    try expectContains(dry_run.stderr, "store_of_another_database");
+    try expectContains(dry_run.stderr, store_path);
+
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    try expectContains(salvage.stdout, "store_of_another_database");
+    try std.testing.expectEqual(main_before, try fileSha256(main_path));
+    try std.testing.expectEqual(store_before, try fileSha256(store_path));
+
+    var salvaged = try zova.Database.open(destination_path);
+    defer salvaged.deinit();
+    var rows = try salvaged.prepare("select count(*) from t");
+    defer rows.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
+    try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
+    try std.testing.expect(!try salvaged.hasVectorCollection("docs"));
+}
+
 test "cli reports the prepared transactions of a file-level copy, which refuses read-write opens and changes no file (#407)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

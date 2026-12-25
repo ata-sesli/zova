@@ -21,6 +21,8 @@ const buildInsertAllSql = @import("common.zig").buildInsertAllSql;
 const cli_json_version = @import("common.zig").cli_json_version;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
+const addLeftOutStoresIssue = @import("diagnostics.zig").addLeftOutStoresIssue;
+const leftOutStores = @import("diagnostics.zig").leftOutStores;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
 const emptyDatabaseSummary = @import("inspect.zig").emptyDatabaseSummary;
@@ -88,6 +90,15 @@ pub fn salvageCommand(
                     return openErrorFormat(stderr, "salvage", parsed.format, salvage_err);
                 };
             }
+            // Only another database's store explains this one: a main file
+            // that another set holds may have its commits elsewhere.
+            if (err == error.MemberOwned) {
+                var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch
+                    return openErrorFormat(stderr, "salvage", parsed.format, err);
+                const left_out = leftOutStores(&salvaged) catch 0;
+                if (left_out != 0) break :open_salvage_db salvaged;
+                salvaged.deinit();
+            }
             return openErrorFormat(stderr, "salvage", parsed.format, err);
         };
         break :open_salvage_db opened;
@@ -133,6 +144,10 @@ pub fn salvageCommand(
     var foreign_prepares = false;
     for (summary.preparedListed()) |entry| foreign_prepares = foreign_prepares or !entry.installed;
     if (refused_cwal_set and !foreign_prepares) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
+        report.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    addLeftOutStoresIssue(allocator, &db, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };

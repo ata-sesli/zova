@@ -54,3 +54,8 @@ fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
     if (os.pwrite(fd, id.ptr, id.len, 0) < 0) return error.Io;
     return fd;
 }
+
+fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
+    try conn.claimMember(slot, path);
+    try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
+}

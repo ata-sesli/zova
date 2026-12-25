@@ -589,6 +589,9 @@ pub fn mapError(err: anyerror) Error {
     if (available and err == error.ProtocolViolation) if (cwal.unclaimed.take()) |path| {
         filesystem.setDetail(error.CommitSetNeedsRepair, "a bind of {s} was interrupted, and the database that claimed this store last is no longer at its path, so Zova cannot tell whether the store is still this database's; nothing was changed; if the store is another database's, or you do not need it, move its file away and open this database again", .{path});
     };
+    if (available and err == error.ProtocolViolation) if (cwal.marker_reset.take()) |path| {
+        filesystem.setDetail(error.CommitSetNeedsRepair, "another database's bind of {s}, a store of this database, was interrupted or failed after this database stopped without closing, so Zova cannot tell whether this database's last commit is whole; nothing was changed; copy out what the files hold with zova salvage", .{path});
+    };
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     return switch (err) {
         error.Sqlite => error.SqliteError,
@@ -956,7 +959,7 @@ fn checkOwnedElsewhere(conn: *Conn) Error!void {
 }
 
 fn ownedElsewhereDetail(path: []const u8) void {
-    filesystem.setDetail(error.MemberOwned, "{s}, which this database lists as its store, is bound to another database; unbind it there, or put this database's own copy of the store back", .{path});
+    filesystem.setDetail(error.MemberOwned, "{s}, which this database lists as its store, is bound to another database; put this database's own copy of the store back, or copy out what this database holds with zova salvage", .{path});
 }
 
 /// Under the gate, so no membership change is in progress: bring the
@@ -2013,7 +2016,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
         else => mapError(err),
     };
     errdefer conn.releaseClaim(slot, .release);
-    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity);
+    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity) else try refuseListedStore(conn, slot, path);
     var store = try sqlite.Database.open(path);
     defer store.deinit();
     if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try identity.check(&store);
@@ -2035,6 +2038,119 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
         try store.exec("commit");
     }
     try checkpointTruncate(&store, "main");
+}
+
+/// `MemberOwned` if the database that claimed the store last still lists it,
+/// or if its list cannot be read for certain (#716). A bind there would make
+/// the store unusable for that database, and one that died or failed would
+/// leave it without the marker by which the other database's recovery tells
+/// a whole commit from a torn one. The caller has claimed the store and
+/// changed nothing yet; this changes no file either.
+fn refuseListedStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
+    if (mutated("bind-over-listed")) return;
+    var buffer: [1300]u8 = undefined;
+    // Without one, nothing shows whose the store was. A database that was
+    // moved keeps its store: this bind changes the store's binding, so that
+    // database's open fails.
+    const other = (conn.claimedBefore(slot, &buffer) catch |err| return mapError(err)) orelse return;
+    switch (listsStore(conn, other, path) catch .unclear) {
+        .no => return,
+        .yes => filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other }),
+        .unclear => filesystem.setDetail(error.MemberOwned, "{s} was last a store of {s}, and it is not certain that this database no longer lists it; the store was not bound; open {s} once, close it, and bind the store again, or move the file away if it is not that database", .{ path, other, other }),
+    }
+    return error.MemberOwned;
+}
+
+const Listed = enum { no, yes, unclear };
+
+/// Whether the closed or dead database at `main` lists the store at `path`,
+/// as its next open would find it. An error means unclear.
+fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8) !Listed {
+    const binding = blk: {
+        var store = try openQuietly(path);
+        defer store.deinit();
+        // A file that was never bound, or no store at all.
+        if (!try tableExists(&store, "_zova_meta")) return .no;
+        const value = try metadataValueAlloc(allocator, &store, "bound_set_id") orelse return .no;
+        defer allocator.free(value);
+        break :blk if (isValidStoreId(value)) value[0..64].* else return .no;
+    };
+    const visit = try cwal.Visit.begin(main, conn.wait_ms);
+    defer visit.end();
+    var db = try openQuietly(main);
+    defer db.deinit();
+    if (!try tableExists(&db, "_zova_bound_stores")) {
+        // Another file with that database's name says nothing about it.
+        return if (try tableExists(&db, "_zova_meta") or mutated("listed-any-file")) .no else .unclear;
+    }
+    const routing = try store_routing.forConnection(db.handle);
+    const this = try cwal.os.fileId(path.ptr);
+    // Of the others, for the last commit's members.
+    var rows: [max_bound_store_slot + 1]?[:0]u8 = @splat(null);
+    defer for (rows) |listed| if (listed) |p| allocator.free(p);
+    var stmt = try db.prepare("select slot, role, name, path, store_id, bound_set_id from _zova_bound_stores");
+    defer stmt.deinit();
+    while (try stmt.step() == .row) {
+        const slot = stmt.columnInt64(0);
+        _ = try slotBit(slot);
+        var path_buffer: [max_path_bytes]u8 = undefined;
+        const listed = try allocator.dupeSentinel(u8, try store_routing.resolve(routing, .{
+            .slot = @intCast(slot),
+            .role = stmt.columnText(1),
+            .name = stmt.columnText(2),
+            .store_id = stmt.columnText(4),
+            .bound_set_id = stmt.columnText(5),
+            .path = stmt.columnText(3),
+        }, &path_buffer), 0);
+        rows[@intCast(slot)] = listed;
+        if (!std.mem.eql(u8, stmt.columnText(5), &binding)) continue;
+        // A copy of a store that is still at its path is not that store.
+        const there = cwal.os.fileId(listed.ptr) catch |err| if (err == error.NotFound) return .yes else return err;
+        if (there.same(this)) return .yes;
+    }
+    // An open handle would hold the store if it still listed it.
+    if (visit.live or mutated("listed-torn-unbind")) return .no;
+    // The next open drops the last commit if it is torn, which can bring the
+    // store back into the list.
+    const marker = try cwal.markerOf(db.handle);
+    for (1..rows.len) |slot| {
+        if (marker.mask >> @intCast(slot) & 1 == 0) continue;
+        var member = try openQuietly(rows[slot] orelse return .unclear);
+        defer member.deinit();
+        if ((try cwal.markerOf(member.handle)).txn < marker.txn) return .unclear;
+    }
+    return .no;
+}
+
+/// Whether the store at `path`, which main lists with the id `binding`, was
+/// bound to another set since (#716). Changes no file.
+pub fn takenStore(path: []const u8, binding: []const u8) Error!bool {
+    if (!available) unreachable;
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    var store = try openQuietly(path_z);
+    defer store.deinit();
+    if (!try tableExists(&store, "_zova_meta")) return false;
+    const found = try metadataValueAlloc(allocator, &store, "bound_set_id") orelse return false;
+    defer allocator.free(found);
+    return !std.mem.eql(u8, found, binding);
+}
+
+/// Open the main file at `path` read-only through the CWAL VFS, which can
+/// attach a protected store: a dead bind of another set can leave one.
+pub fn openForSalvage(path: [:0]const u8) Error!sqlite.Database {
+    return openThroughVfs(path, sqlite.c.SQLITE_OPEN_READONLY);
+}
+
+/// A read-only look at the file at `path` that sees the commits in its WAL
+/// and changes neither.
+fn openQuietly(path: [:0]const u8) Error!sqlite.Database {
+    if (!(cwal.hasFrames(path) catch |err| return mapError(err))) return openImmutable(path);
+    if (cwal.readAlone(path)) |handle| return .{ .handle = handle } else |err| if (err != error.Busy) return mapError(err);
+    // Another connection has it open, so its wal-index is in use.
+    const db = try openReadOnly(path);
+    _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    return db;
 }
 
 /// A bind found its store in the protected layout, although no set lists it
