@@ -298,9 +298,11 @@ fn leftWal(final: []const u8, buffer: []u8) Error!?[]const u8 {
 /// (#705). A directory without a live prepare, or a WAL without a frame,
 /// does not count. Writes nothing.
 ///
-/// `create` is refused only where the new database would not open (#740): it
-/// goes beside a replication WAL, and beside a `-node`, which its first open
-/// renews, also with the `-repl` of the same database.
+/// `create` is refused where the new database would not open, or where its
+/// first open would delete the archives of the old one (#740). It goes beside
+/// a replication WAL, and beside a `-node`, which that open renews, but not
+/// beside both: the open would take the new main for a protected file of an
+/// interrupted enable.
 ///
 /// A copied store fails as well beside a `-cwal-own` that names another
 /// database: its new marker would look like one that this database's bind
@@ -331,13 +333,15 @@ fn refuseLeftCommits(final: []const u8, use: Use) Error!void {
 }
 
 /// The part of `refuseLeftCommits` for the state of a replicating database or
-/// a standby (`create`: only the part that stops one). The message names
-/// everything there is.
+/// a standby (`create`: only the part it does not go beside). The message
+/// names everything there is.
 fn refuseLeftReplication(final: []const u8, create: bool) Error!void {
-    var names: [3 * std.Io.Dir.max_path_bytes]u8 = undefined;
+    const wal = create and try cwal_set.leftReplicationWal(final);
+    var names: [4 * std.Io.Dir.max_path_bytes]u8 = undefined;
     var len: usize = 0;
-    var found: [3]bool = @splat(false);
-    for ([_][]const u8{ sidecar.dir_suffix, repl_state.dir_suffix, node_state.suffix }, &found) |suffix, *there| {
+    var found: [4]bool = @splat(false);
+    for ([_][]const u8{ sidecar.dir_suffix, repl_state.dir_suffix, node_state.suffix, cwal_set.hidden_wal_suffix }, &found, 0..) |suffix, *there, i| {
+        if (i == 3 and !wal) break;
         const start = if (len == 0) 0 else len + 2;
         if (len != 0) names[len..][0..2].* = ", ".*;
         const path = std.fmt.bufPrint(names[start..], "{s}{s}", .{ final, suffix }) catch return error.CantOpen;
@@ -348,8 +352,8 @@ fn refuseLeftReplication(final: []const u8, create: bool) Error!void {
         len = start + path.len;
         there.* = true;
     }
-    const standby, _, const node = found;
-    if (len == 0 or create and node and !standby) return;
+    const standby, const repl, const node, _ = found;
+    if (len == 0 or create and !standby and !repl and !(node and wal)) return;
     filesystem.setDetail(error.DestinationExists, "{s} left by a replicating database or standby that was at {s}; delete what it left, or use another name", .{ names[0..len], final });
     return error.DestinationExists;
 }

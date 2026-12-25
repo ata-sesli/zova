@@ -1168,11 +1168,20 @@ A `-prep/` directory that is empty or holds only finished prepares, and a
 held them: without that file Zova cannot tell. A `-prep/` directory that Zova
 cannot read fails with `CantOpen`.
 
-`Database.create` fails with `DestinationExists`, too, but only beside what
-would stop the new database from opening: unresolved prepared transactions, a
-`-standby/` directory, or a `-repl/` directory without its `-node` file. It
-leaves no file then. (2.0.0-alpha.1 failed with other errors and left the new
-file behind.) Beside a `-zwal` with commits it succeeds, but `enableReplication` on that database fails with
+`Database.create` fails with `DestinationExists`, too, but only beside:
+
+- unresolved prepared transactions,
+- a `-standby/` directory,
+- a `-repl/` directory, with or without its `-node` file, or
+- a `-node` file together with a `-zwal` with commits, which a replicating
+  database leaves when it is killed.
+
+It writes nothing then, and the message names what is there. The new database
+would not open beside most of these, and its first open would delete a `-repl/`
+directory that has its `-node` file, with the archived history in it.
+(2.0.0-alpha.1 did that, or failed with other errors and left the new file
+behind.) Beside a `-zwal` with commits but no
+`-node` it succeeds, but `enableReplication` on that database fails with
 `CommitSetNeedsRepair` and changes nothing until the leftover file is moved
 away or deleted. So does a bind of a store at such a name into a
 replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no

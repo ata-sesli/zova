@@ -1655,7 +1655,7 @@ test "a create refused beside what a deleted database left leaves no file, and w
         defer dir.close(std.testing.io);
         const before = try directoryState(dir);
         // Beside the others a new database opens.
-        const refused = left == .prepared or left == .repl or left == .standby;
+        const refused = left == .prepared or left == .repl or left == .replicating_closed or left == .standby;
         if (refused) {
             _ = zova.takeErrorDetail(error.DestinationExists);
             try std.testing.expectError(error.DestinationExists, Database.create(out));
@@ -1673,6 +1673,97 @@ test "a create refused beside what a deleted database left leaves no file, and w
         }
         try expectOpensReadOnlyFirst(out);
     }
+}
+
+test "a create beside any of the files a killed replicating database left opens, or fails and writes nothing (#740)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const killed = try testingDbPath(&buffers[0], tmp.sub_path[0..], "killed/copy.zova");
+    const out = try testingDbPath(&buffers[1], tmp.sub_path[0..], "out/copy.zova");
+    try tmp.dir.createDir(io, "live", .default_dir);
+    {
+        var live_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var live = try Database.create(try testingDbPath(&live_buffer, tmp.sub_path[0..], "live/copy.zova"));
+        defer live.deinit();
+        try live.exec("create table t(x)");
+        try live.enableReplication(.{});
+        try live.exec("insert into t values (1)");
+        try live.beginPreparable(.{ .writes = &.{.main} });
+        try live.exec("insert into t values (2)");
+        _ = try live.prepareTransaction(@splat(7));
+        // What a kill leaves is what is there while the handle is open.
+        try copyTree(tmp.dir, "live", "killed");
+    }
+    const suffixes = [_][]const u8{ "-node", "-repl", cwal_set.hidden_wal_suffix, "-prep", "-standby" };
+    try tmp.dir.createDir(io, "killed/copy.zova-standby", .default_dir);
+    try std.testing.expect(try cwal_set.leftReplicationWal(killed));
+    try std.testing.expectEqual(@as(usize, 1), try cwal_set.leftPrepares(killed));
+    // Every combination of those five, with and without the other files.
+    for ([_]bool{ false, true }) |others| for (0..1 << suffixes.len) |set| {
+        const node = set & 1 != 0;
+        const repl = set & 2 != 0;
+        const wal = set & 4 != 0;
+        const prepared = set & 8 != 0;
+        const standby = set & 16 != 0;
+        errdefer std.debug.print("node {}, repl {}, zwal {}, prep {}, standby {}, others {}\n", .{ node, repl, wal, prepared, standby, others });
+        try tmp.dir.deleteTree(io, "out");
+        try copyTree(tmp.dir, "killed", "out");
+        var dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const suffix = entry.name["copy.zova".len..];
+            const kept = for (suffixes, 0..) |one, i| {
+                if (std.mem.eql(u8, suffix, one)) break set >> @intCast(i) & 1 != 0;
+            } else others and suffix.len != 0;
+            if (kept) continue;
+            try dir.deleteTree(io, entry.name);
+            it = dir.iterate();
+        }
+        const before = try directoryState(dir);
+        if (prepared or standby or repl or node and wal) {
+            _ = zova.takeErrorDetail(error.DestinationExists);
+            try std.testing.expectError(error.DestinationExists, Database.create(out));
+            try std.testing.expectEqual(before, try directoryState(dir));
+            const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+            errdefer std.debug.print("detail: {s}\n", .{detail});
+            // The prepares are refused first, on their own.
+            for (suffixes, 0..) |suffix, i| if (set >> @intCast(i) & 1 != 0 and prepared == (i == 3)) {
+                var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                try std.testing.expect(testingDetailHas(detail, try std.fmt.bufPrint(&name_buffer, "{s}{s}", .{ out, suffix })));
+            };
+            continue;
+        }
+        {
+            var db = try Database.create(out);
+            defer db.deinit();
+            try db.exec("create table t(x); insert into t values (1)");
+        }
+        try expectOpensReadOnlyFirst(out);
+    };
+}
+
+/// Copy the directory `from` of `dir` to the new directory `to`.
+fn copyTree(dir: std.Io.Dir, from: []const u8, to: []const u8) !void {
+    const io = std.testing.io;
+    var source = try dir.openDir(io, from, .{ .iterate = true });
+    defer source.close(io);
+    try dir.createDir(io, to, .default_dir);
+    var target = try dir.openDir(io, to, .{});
+    defer target.close(io);
+    var walker = try source.walk(std.testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .directory => try target.createDir(io, entry.path, .default_dir),
+        else => {
+            const bytes = try source.readFileAlloc(io, entry.path, std.testing.allocator, .limited(1 << 26));
+            defer std.testing.allocator.free(bytes);
+            try target.writeFile(io, .{ .sub_path = entry.path, .data = bytes });
+        },
+    };
 }
 
 test "a second copy with store files to the name of a deleted one succeeds (#756)" {
