@@ -2754,7 +2754,7 @@ const CwalSet = struct {
         {
             var db = try zova.Database.create(main);
             defer db.deinit();
-            try testing.expectEqual(zova.Database.CommitProtocol.cwal, db.commitProtocol());
+            try testing.expect(db.cwal_conn != null);
             try db.bindVectorStore(store);
             try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
             try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });

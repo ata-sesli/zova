@@ -15,8 +15,8 @@ const argsContain = @import("parse.zig").argsContain;
 const cli_json_version = @import("common.zig").cli_json_version;
 const graphStoreUsageMessage = @import("parse.zig").graphStoreUsageMessage;
 const objectStoreUsageMessage = @import("parse.zig").objectStoreUsageMessage;
+const openDatabaseWithOptions = @import("common.zig").openDatabaseWithOptions;
 const openErrorFormat = @import("render.zig").openErrorFormat;
-const openManagementDatabase = @import("common.zig").openManagementDatabase;
 const parseObjectStoreCommandArgs = @import("parse.zig").parseObjectStoreCommandArgs;
 const parseRelocateStoresArgs = @import("parse.zig").parseRelocateStoresArgs;
 const parseSplitCommandArgs = @import("parse.zig").parseSplitCommandArgs;
@@ -50,7 +50,7 @@ pub fn splitCommand(
     const store_z = try allocator.dupeSentinel(u8, parsed.store_path, 0);
     defer allocator.free(store_z);
 
-    var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, openErrorFormat);
+    var db = openDatabaseWithOptions(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, "split", parsed.format, parsed.main_path, err, openErrorFormat);
     defer db.deinit();
 
     switch (parsed.role) {
@@ -245,7 +245,7 @@ fn storeAction(
             const store_path = parsed.store_path.?;
             const store_z = try allocator.dupeSentinel(u8, store_path, 0);
             defer allocator.free(store_z);
-            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
+            var db = openDatabaseWithOptions(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
             db.bindNamedStore(kind, name, store_z) catch |err| {
                 if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, kind)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, role, main_path, store_path);
@@ -256,7 +256,7 @@ fn storeAction(
             try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, null);
         },
         .info => {
-            var db = openManagementDatabase(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
+            var db = openDatabaseWithOptions(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
             if (parsed.name != null) {
                 var maybe_info = try db.namedStoreInfo(allocator, kind, name);
@@ -273,7 +273,7 @@ fn storeAction(
             }
         },
         .unbind => {
-            var db = openManagementDatabase(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
+            var db = openDatabaseWithOptions(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
             db.unbindNamedStore(kind, name) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, null);

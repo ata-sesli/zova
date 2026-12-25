@@ -6,36 +6,33 @@ comes from opening several handles on the same `.zova` file. This guide gives a
 recommended setup for writers and several readers, and states what Zova
 guarantees under it.
 
-A plain WAL or rollback-journal database follows ordinary SQLite locking: Zova
-adds no locking of its own between handles, changes no SQLite default, and
-starts no threads. A CWAL set (see
-[Cross-file commit protocol](#cross-file-commit-protocol)) adds its own
-per-member reservations, so that several writers can commit at once; see
-[Several writers on a CWAL set](#several-writers-on-a-cwal-set). The behavior
-described below is covered by `src/database_concurrency_tests.zig` and
+A database on files uses the cross-file commit protocol, CWAL (see
+[Cross-file commit protocol](#cross-file-commit-protocol)). It extends
+SQLite's WAL mode with reservations for each file, so that several writers can
+commit at once; see
+[Several writers on a CWAL set](#several-writers-on-a-cwal-set). Zova changes
+no SQLite default and starts no threads. The behavior described below is
+covered by `src/database_concurrency_tests.zig` and
 `src/database_cwal_strategy_tests.zig`.
 
 ## Recommended setup
 
-Use one handle for all writes and one handle per concurrent reader.
+Use one handle per concurrent writer and one per concurrent reader.
 
-1. **Writer handle.** On plain WAL, open one read-write handle and start write
-   transactions with an immediate transaction (`beginImmediate`,
-   `BEGIN IMMEDIATE`), so that lock conflicts surface when the transaction
-   starts and not in the middle of it. On a CWAL set, up to 64 read-write
-   handles may write at once; see
-   [Several writers on a CWAL set](#several-writers-on-a-cwal-set).
+1. **Writer handles.** Up to 64 read-write handles may write at once; see
+   [Several writers on a CWAL set](#several-writers-on-a-cwal-set). Start a
+   transaction that must not fail with `Conflict` with `beginImmediate`
+   (`BEGIN IMMEDIATE`), so that it waits when it starts and not in the middle.
 2. **Reader handles.** Open each reader with the read-only open option.
    Read-only handles cannot write by accident, and each one reads
    independently of the others.
-3. **Busy timeout.** Set a busy timeout on every handle. Without one, a plain
-   WAL handle that meets a lock fails at once with a busy error (`error.Busy`,
-   `ZOVA_BUSY`). With one, it waits up to that long for the lock to clear. A
-   CWAL handle opened with busy timeout 0 waits up to 10 seconds.
-4. **Journal mode.** Since 2.0, a native database is created in WAL mode: a
-   one-member CWAL set by default, or plain WAL when the create options ask
-   for it (see [Cross-file commit protocol](#cross-file-commit-protocol)).
-   The browser package creates its databases in its own journal mode.
+3. **Busy timeout.** Set the busy timeout that suits the application. A
+   handle that meets a lock waits up to that long and then fails with a busy
+   error (`error.Busy`, `ZOVA_BUSY`). A handle opened with busy timeout 0
+   waits up to 10 seconds.
+4. **Journal mode.** Nothing to do: since 2.0, a native database is created
+   as a CWAL set of one file, in WAL mode. The browser package creates its
+   databases in its own journal mode.
 
    WAL mode is stored in the file. Later opens, from any handle or process,
    use it without setting it again. Every member of a set with bound stores
@@ -58,9 +55,9 @@ The busy timeout is available at open and on an open handle:
 
 ## Pool: writers and readers
 
-A pool opens the recommended setup for you: read-write writer handles (one on
-plain WAL, up to 64 on a CWAL set) and N read-only reader handles on the same
-file, all from one set of options.
+A pool opens the recommended setup for you: up to 64 read-write writer
+handles and N read-only reader handles on the same file, all from one set of
+options.
 Callers check a handle out from their own thread, use it as an ordinary
 database handle, and hand it back. The pool starts no threads.
 
@@ -75,9 +72,7 @@ database handle, and hand it back. The pool starts no threads.
 
 - **Options shared by every handle.** The reader count (0 selects 4, at most
   64, fixed for the life of the pool), the writer count (0 selects 1, at most
-  64, fixed for the life of the pool; more than one needs a CWAL set, and a
-  plain WAL or rollback-journal database refuses it with an invalid-argument
-  error), the busy timeout (0 selects 5000 ms),
+  64, fixed for the life of the pool), the busy timeout (0 selects 5000 ms),
   the read-only flag (which opens the writer read-only too), and the
   extension bundles and plugins. Extension code loads once and serves every
   handle, so plugin code can run on several threads at once. SQL functions
@@ -85,16 +80,12 @@ database handle, and hand it back. The pool starts no threads.
   (`zova_pool_register_function`, `zova_pool_set_object_compression`,
   `Pool.setObjectCompression`); they need every handle back.
 - **Readers** open read-only and run in parallel with each other and with
-  the writers when the file is in WAL mode. In rollback-journal mode they still
-  work, but readers and the writer's commit wait for each other within the
-  busy timeout, as described below.
-- **Writers** are each checked out by one caller at a time. On plain WAL the
-  one writer's `begin` starts an immediate transaction, so write conflicts
-  with other processes surface at `begin`. On a CWAL set a writer's `begin`
-  is optimistic, like any CWAL handle's: it waits for nothing, and a
+  the writers.
+- **Writers** are each checked out by one caller at a time. A writer's `begin`
+  is optimistic, like any handle's: it waits for nothing, and a
   transaction that conflicts with another writer's commit fails with
   `Conflict` until it is rolled back. `beginImmediate` reserves every member
-  on both. The writer count is set at open: `writer_count` in Zig and C,
+  instead. The writer count is set at open: `writer_count` in Zig and C,
   `writer_count` in Rust and Python, `WriterCount` in Go, `writerCount` in
   JavaScript, and each surface reports it back (`writerCount`,
   `zova_pool_writer_count`, `writer_count`, `WriterCount`).
@@ -124,8 +115,6 @@ database handle, and hand it back. The pool starts no threads.
 These rules hold for SQL rows, objects, vectors, graphs and key-value entries
 alike, because all of them are rows in the same SQLite files.
 
-### WAL mode
-
 - **Readers do not block the writer, and the writer does not block readers.** A
   reader can read while a write transaction is open and while it commits.
 - **Readers see only committed data.** Writes inside an open write transaction
@@ -135,30 +124,12 @@ alike, because all of them are rows in the same SQLite files.
   [One call, one view](#one-call-one-view)).
 - **A read transaction keeps one view.** After a reader begins a transaction
   and reads, later commits by the writer stay invisible to it until the reader
-  ends the transaction. Bound stores add an exception, described below.
-
-### Rollback-journal mode
-
-Zova 1.x created databases in rollback-journal mode, and the browser package
-uses it internally. A native 2.0 database is in WAL mode from its creation,
-and a native open refuses a file out of WAL mode (see
-[Bound stores](#bound-stores)), so this mode applies to the browser package
-only.
-
-- **The writer can start and stage changes beside open readers,** and those
-  readers keep seeing the committed state.
-- **The writer's commit needs exclusive access.** While any reader holds a read
-  transaction open, the commit fails with a busy error, or waits for the busy
-  timeout. The write transaction stays open, and the commit succeeds once the
-  readers finish.
-- **Readers wait in turn** while a commit is being written.
-
-In this mode long-running readers delay writes, one reason Zova 2.0 creates
-native databases in WAL mode.
+  ends the transaction. The view covers the main database and every bound
+  store at one commit.
 
 ### One call, one view
 
-Every read call returns data from one committed state, in either journal mode,
+Every read call returns data from one committed state,
 even when it runs several SQL statements: an object read loads the object's
 metadata, then its chunk list, then the chunks; a vector read or search loads
 the collection, then its rows; a graph walk runs one query per step; a
@@ -168,9 +139,7 @@ that transaction's view. Without this, a commit from another handle between
 two of those statements could return a mix of two states or a false
 corruption error.
 
-In rollback-journal mode the call holds its shared lock until it returns, so a
-commit from another handle waits for the whole call rather than for one
-statement. Holding the view also makes these calls cheaper: in a benchmark of
+Holding the view also makes these calls cheaper: in a benchmark of
 single-row reads they took 4 to 42% less time, because SQLite opens and checks
 the files once per call instead of once per statement (see
 `bench/read_scope_259.md`).
@@ -179,41 +148,21 @@ Handles that live across several calls follow these rules:
 
 | Handle | View |
 | --- | --- |
-| Sequential object reader | One view from open until it reaches the end or is closed. It keeps a statement open, so in rollback-journal mode another handle cannot commit, and in WAL mode a checkpoint cannot pass it, until it is closed. Other reads on the same handle share that view meanwhile. |
+| Sequential object reader | One view from open until it reaches the end or is closed. It keeps a statement open, so a checkpoint cannot pass it until it is closed. Other reads on the same handle share that view meanwhile. |
 | Seekable object reader | No view between calls. Each chunk it loads is read in one view. If another handle deletes the object, the next read that loads a chunk fails with an object-not-found error; the reader stays usable. Objects are content-addressed, so the same id always means the same bytes. |
 | Object writer | No view between calls. Each batch of chunks, and the final assembly, is its own atomic write. |
 | Prepared SQL statement | SQLite's rule: one view from the first step until the statement finishes or is reset. |
 | KV scan and graph scan pages | One view per page. Nothing is held between pages; the cursor is a key, so later pages show commits made in between. |
 
-### Two writers
-
-This section describes plain WAL and rollback-journal databases; a CWAL set
-admits several writers, as described in
-[Several writers on a CWAL set](#several-writers-on-a-cwal-set).
-
-In either journal mode only one handle can hold a write transaction. A second
-handle that starts an immediate transaction or performs a write fails with a
-busy error at once when it has no busy timeout, and waits for the first writer
-to finish when it has one. Funnel writes through one handle to avoid this.
-
-The wait has one exception: a transaction that has already read a file does
-not wait for that file's write lock. SQLite skips the busy timeout there,
-because the other writer may itself be waiting for this transaction's read to
-end. Start transactions that write with an immediate transaction, so the
-write lock is taken, with waiting, before the first read.
-
 ## Lock errors and what to do
 
-Two errors report a conflict with another handle. Which one, and what it
-means, depends on where it occurs:
+These errors report a conflict with another handle:
 
 | Error | Where it occurs | Waits for the busy timeout | Transaction afterwards | What to do |
 | --- | --- | --- | --- | --- |
-| Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds the write lock | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
-| Busy | A write inside a transaction that has not read that file yet | Yes | Still open, earlier work kept; the failed call left nothing | Retry the write, or roll back |
-| Busy | A write inside a transaction that has already read that file | No | Still open; it can read but not write | Roll back and run the transaction again |
-| Busy | Commit in rollback-journal mode while readers hold the file | Yes | Still open with its writes | Retry the commit when readers finish, or roll back |
-| BusySnapshot | WAL mode: a write inside a transaction that read, after another handle committed | No | Still open on its old view; it can read but not write | Roll back and run the transaction again |
+| Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
+| Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
+| CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit | No | See the second table below | See the second table below |
 
 A prepared statement that is refused with one of these errors before its first
 row is already reset. Step it again to run it from its start with the same
@@ -223,30 +172,29 @@ constraint error because of a deferred foreign key: only the step returns the
 error, not a later reset or finalize. The transaction stays open. Repair the
 rows and step the `COMMIT` again, or roll back.
 
-The errors are `error.Busy` and `error.BusySnapshot` in Zig, `ZOVA_BUSY` (10)
-and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
-(`Status::Busy` and `Status::BusySnapshot` in Rust, `StatusBusy` and
-`StatusBusySnapshot` in Go, the status name in Python and JavaScript).
+The errors are `error.Busy` and `error.Conflict` in Zig, `ZOVA_BUSY` (10) and
+`ZOVA_CONFLICT` (43) in C, and the same status in each binding
+(`Status::Busy` and `Status::Conflict` in Rust, `StatusBusy` and
+`StatusConflict` in Go, the status name in Python and JavaScript).
+`BusySnapshot` (`ZOVA_BUSY_SNAPSHOT`, 19) reported a write from an old view in
+1.6.x and on databases without CWAL. A CWAL set reports that case as
+`Conflict`.
 
 - **"Run the transaction again"** means repeating its reads as well as its
   writes, so the decision belongs to the caller; Zova never retries a
   transaction itself.
 - **A stale view cannot heal by waiting.** Its snapshot predates a commit, and
-  writing from it would overwrite data it has not seen. Before 1.6.0 this case
-  was reported as `ZOVA_BUSY`.
-- **Rollback-journal mode never returns `BusySnapshot`.** There a commit waits
-  for readers, so a transaction cannot read, see a later commit and then
-  write; the same pattern ends as the no-wait busy error above.
-- **An immediate transaction avoids both no-wait cases.** It takes the write
-  lock before reading, and Zova's own write calls already do so when no
-  transaction is open.
+  writing from it would overwrite data it has not seen.
+- **An immediate transaction does not fail with `Conflict`.** It reserves every
+  member before it reads, and Zova's own write calls reserve what they write
+  when no transaction is open.
 - **A backup or compaction can return `Busy` for a write on its own handle.**
   It does, and writes no file, while a write outside a transaction still runs
   there, such as an `insert` whose `returning` rows are not all read. Waiting
   does not help: read the rows or reset the statement, then copy again. See
   [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
 
-On a CWAL set (see below), four more errors can occur:
+What each of the errors of the commit protocol means:
 
 | Error | What to do |
 | --- | --- |
@@ -258,9 +206,8 @@ On a CWAL set (see below), four more errors can occur:
 ## Bound stores
 
 A bound object, vector or graph store is a separate file attached to the main
-database. Every member of a native set uses WAL, under the cross-file commit
-protocol described below and under plain WAL alike: Zova creates each store
-in WAL mode, a bind or split puts the store in WAL mode before it records
+database. Every member of a native set uses WAL and the cross-file commit
+protocol described below: Zova creates each store in WAL mode, a bind or split puts the store in WAL mode before it records
 the binding, and a backup or compaction leaves every member of its copy in
 WAL mode. A bind that cannot switch the store, because another connection
 holds it, fails with `Busy` and records nothing.
@@ -279,49 +226,17 @@ browser package keeps its own journal mode and is not checked.
 A CWAL handle refuses to change `journal_mode`, with SQLite's `not
 authorized` error. It refuses to change `application_id` in the same way, and
 the error message says why: Zova marks the main file of a CWAL set with it.
-Without the mark the set would open as plain WAL, or not at all with
-replication enabled. Reading `application_id` works. `zova info` reports the
+Without the mark the set would not open. Reading `application_id` works. `zova info` reports the
 set's commit protocol.
 
-Without the cross-file commit protocol, a plain-WAL set gives up two
-guarantees that the protocol keeps:
-
-**1. A transaction that spans files is not atomic across a crash in plain WAL.**
-SQLite commits a multi-file transaction atomically only in rollback-journal
-mode. In WAL mode each file is updated atomically on its own, and SQLite
-documents that a crash or power loss during the commit can leave some files
-with the transaction and others without it. A Zova write that touches the main
-database and a bound store in one transaction (for example a SQL row and the
-object it refers to) is such a transaction. After such a crash the set still
-opens, with its files possibly at different commits; Zova neither detects nor
-repairs that.
-
-**2. A read transaction can see files at different points in time in plain
-WAL.** A reader fixes its view of each file when it first reads that file
-inside the transaction. If the writer commits one transaction across the main
-file and a store between the reader's first read of the main file and its
-first read of the store, that reader sees the main file from before the commit
-and the store from after it. Each single call still sees only committed data.
-
-The cross-file commit protocol keeps both: a multi-file commit is atomic across
-a crash, and a read transaction sees every member at one commit. That holds for
-`BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and `RELEASE` in SQL text too. Use it, the
-default, when transactions must stay consistent across files; plain WAL is
-usable when concurrency matters more than cross-file consistency, with the two
-limits above. (Zova 1.x offered rollback-journal mode for a consistent set
-instead; 2.0 replaces that choice with the protocol.)
-
-`zova doctor` and `zova check --deep` report a plain-WAL set with bound stores
-with a `wal_bound_set` warning. The warning appears in
-the text output as a `warnings:` block and in the JSON output in the
-`warnings` array and `severity_counts.warning`; it leaves the status and exit
-code unchanged.
+A multi-file commit is atomic across a crash, and a read transaction sees every
+member at one commit. That holds for `BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and
+`RELEASE` in SQL text too.
 
 Every handle that opens the main database attaches the bound stores recorded
 in it, so readers need no extra setup. Open checks each store against main's
-binding record in one read transaction: the path, the store's identity, and,
-outside the cross-file commit protocol, an epoch that every write to the store
-advances in both files. A store that fails the check makes open fail with
+binding record in one read transaction: the path and the store's identity. A
+store that fails the check makes open fail with
 `BoundStoreInvalid`. A store's public `epoch` (`listStores`,
 `zova_database_bound_store_info`) is always the store's own counter.
 
@@ -337,26 +252,11 @@ elsewhere before `finish` commits, on any handle of a CWAL set, `finish`
 fails with `BoundStoreNotFound` and saves nothing; `write` can fail the same
 way while it stores chunks. Cancel the writer and write the object again with
 a new one.
-`cancel` also removes the chunks that a split moved to the new store. Without
-CWAL a writer notices only a change made on its own handle.
+`cancel` also removes the chunks that a split moved to the new store.
 
-In a plain WAL set (bound stores, a member in WAL mode, and no cross-file
-commit protocol) open does not compare the epochs, because a crash (limit 1)
-or another handle's commit between open's reads of the two files (limit 2)
-can leave them apart. The next write to the store sets its epoch from main's
-again. As a consequence, open does not detect a stale copy of a store in a
-plain WAL set, such as a store file restored from an older backup; the
-identity check still refuses a different store. `zova doctor` and
-`zova check --deep` report a differing epoch in such a set as a
-`<kind>_epoch_mismatch` warning, and as an issue in a set that is neither
-plain WAL nor CWAL.
-
-On a CWAL set, a write to a store advances the epoch in the store only and
-neither reads nor writes main, so it commits that store alone. Open, `zova
-doctor` and `zova check --deep` compare no epochs there; the path and identity
-checks are unchanged. Switching the set to plain WAL first writes each store's
-epoch into main's binding record. Replacing or restoring one file of a set
-outside Zova's APIs is unsupported, and on a CWAL set nothing detects it.
+A write to a store advances the epoch in the store only and neither reads nor
+writes main, so it commits that store alone. Replacing or restoring one file of
+a set outside Zova's APIs is unsupported, and nothing detects it.
 
 A CWAL set whose store files were moved or renamed does not open until `zova
 relocate-stores` (`Database.relocateStores`, `zova_database_relocate_stores`)
@@ -368,44 +268,33 @@ paths.
 
 ### Cross-file commit protocol
 
-Native libraries commit with the cross-file commit
-protocol (CWAL) by default. On a CWAL set, a transaction that writes several
-members commits atomically across them, even across a crash, and one read
-transaction sees every member at one commit, so neither limit above applies.
-Windows has [limits of its own](#cwal-on-windows).
+Every database on files uses the cross-file commit protocol (CWAL). A
+transaction that writes several members commits atomically across them, even
+across a crash, and one read transaction sees every member at one commit.
+There is no option for it: a new database is a CWAL set of one file, and a
+bind or a split adds members to it. Windows has
+[limits of its own](#cwal-on-windows). In-memory databases and the browser
+package have no CWAL. An in-memory database cannot bind or split off store
+files (`Misuse`).
 
-A new database is a one-member CWAL set unless its create options ask for
-plain WAL:
+**Databases without CWAL.** 2.0.0-alpha.1 could also create or migrate a
+database without the protocol ("plain WAL"). Zova no longer opens such a
+database, read-only opens included. The open fails with `MigrationRequired`
+(`ZOVA_MIGRATION_REQUIRED`), and the message names the command. The files stay
+unchanged. `zova migrate <source> <destination>` writes a CWAL copy of the
+whole set; see
+[storage compatibility](storage-compatibility.md#databases-without-cwal).
+`zova info`, `zova format`, `zova doctor` and `zova salvage` still read the
+original.
 
-| Surface | Create a plain WAL database |
-| --- | --- |
-| Zig | `Database.createWithOptions(path, .{ .commit_protocol = .plain_wal })` |
-| C | `commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` in the create-with-options request; 0 means CWAL |
-| Rust | `create_with_options(path, CreateOptions { commit_protocol: CommitProtocol::PlainWal, ..Default::default() })` |
-| Python | `Database.create(path, commit_protocol="plain_wal")` |
-| Go | `CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})`; the zero value means CWAL |
-| JavaScript | `Database.createWithOptions(path, { commitProtocol: "plain_wal" })` |
+**What it costs.** Measured on 2026-12-25 on Linux (Intel i7-6700HQ, real
+fsync) before the option was removed, medians of single-file commits were the
+same as without the protocol: 4.80 ms and 4.90 ms on btrfs for a small commit,
+9.36 ms and 9.83 ms for a batch of 1,000 writes, 17.8 µs and 19.9 µs on tmpfs.
+The first open of a database is slower: about 8 to 9 ms against 3 to 5 ms on
+btrfs, mostly one sync of a coordination file. Beside another open handle it
+took 3.7 to 6.0 ms against 2.3 to 3.8 ms.
 
-An in-memory database is always plain WAL. An existing set changes protocol
-with the calls below.
-
-| Surface | Switch the set | Report the protocol |
-| --- | --- | --- |
-| Zig | `Database.setCommitProtocol(.cwal)` / `(.plain_wal)` | `Database.commitProtocol` |
-| C | `zova_database_set_commit_protocol` with `ZOVA_COMMIT_PROTOCOL_CWAL` or `ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` | `zova_database_commit_protocol` |
-| Rust | `set_commit_protocol(CommitProtocol::Cwal)` / `(CommitProtocol::PlainWal)` | `commit_protocol` |
-| Python | `set_commit_protocol("cwal")` / `("plain_wal")` | `commit_protocol` property |
-| Go | `SetCommitProtocol(CommitProtocolCWAL)` / `(CommitProtocolPlainWAL)` | `CommitProtocol` |
-| JavaScript | `setCommitProtocol("cwal")` / `("plain_wal")` | `commitProtocol` |
-
-- **Switching** reopens the handle that calls it. Switching to CWAL first
-  puts every member in WAL mode; switching back to plain WAL leaves every
-  member in WAL mode. The handle must be read-write, on a file, outside a
-  transaction, the only handle on the set, and without open statements,
-  object readers or writers, subscriptions, a fresh build or registered SQL
-  functions. Register SQL functions after switching. A replication-enabled
-  set cannot switch to plain WAL (misuse error): disable replication first. A
-  busy timeout set after open returns to the value the handle was opened with.
 - **Opening** needs no option: open detects a CWAL set. A handle opened
   with busy timeout 0 waits up to 10 seconds for a lock.
 - **Writers.** A CWAL set admits 64 read-write handles at once, in any
@@ -416,7 +305,7 @@ with the calls below.
   reads every member at one commit and keeps that read until it finishes,
   fails, or is reset or finalized. On the same handle, a Zova write call or a
   savepoint call made meanwhile fails with a misuse error; finish or reset the
-  query first. New in 2.0: plain WAL and Zova 1.x allow the write. A SQL
+  query first. New in 2.0: Zova 1.x allowed the write. A SQL
   statement may write meanwhile; see
   [Statements that overlap on one handle](#statements-that-overlap-on-one-handle).
 - **Other connections at the first open.** The first handle to open a CWAL
@@ -478,16 +367,13 @@ with the calls below.
 ### CWAL on Windows
 
 CWAL works on Windows x86_64 from Windows 10 version 1607 and Windows Server
-2016 on, with these limits. Only the last one applies to plain WAL
-databases.
+2016 on, with these limits.
 
 - **Not qualified against crashes and power loss yet.** The 2.0.0 alpha
   passes the same functional tests on Windows as on Linux and macOS, but the
   crash and power-loss suites do not run there yet.
 - **NTFS only.** On any other file system (exFAT, FAT32, ReFS) create,
-  migrate, bind, a switch to CWAL and an open fail with
-  `ZOVA_UNSUPPORTED_FILESYSTEM`. Because new databases are CWAL sets, a
-  create or `zova migrate` there needs the plain WAL option above. A backup,
+  migrate, bind and an open fail with `ZOVA_UNSUPPORTED_FILESYSTEM`. A backup,
   compact copy or restored file can be written there, but opens only once it
   is on NTFS.
 - **Path length.** The full path of a CWAL set's main file can have at most
@@ -735,8 +621,8 @@ On a CWAL set, also:
   member that the rolled-back transaction had read, and `begin` reads all of
   them. End or close the statement before you roll back, or right after, to
   avoid both.
-- **A SQL write while a query has rows left** is saved when the write ends, as
-  in plain WAL, with one commit for each write. The query goes on and still does
+- **A SQL write while a query has rows left** is saved when the write ends,
+  with one commit for each write. The query goes on and still does
   not see other handles' commits. The query reads every member at one commit, so
   the write depends on all of them, also on those that the SQL does not name. It
   fails with `Conflict` if another handle has committed to any member since the
@@ -810,10 +696,9 @@ size leaves the transaction in doubt.
 Beginning a preparable transaction, resolving, forgetting and asking for an
 outcome fail with `ObjectTransactionActive` inside an open transaction.
 
-Prepared transactions are refused on plain-WAL sets (`Misuse`), on read-only
-handles (`ReadOnly`) and on standbys (`ZOVA_REPLICATION_STANDBY`). While one
-is outstanding, CWAL cannot be disabled (`Misuse`) and replication cannot be
-disabled (`Busy`). Enabling replication and re-minting its history keep every
+Prepared transactions are refused on in-memory databases (`Misuse`), on
+read-only handles (`ReadOnly`) and on standbys (`ZOVA_REPLICATION_STANDBY`).
+While one is outstanding, replication cannot be disabled (`Busy`). Enabling replication and re-minting its history keep every
 prepare and its hold (`docs/replication-format.md`). The browser
 package does not offer prepared transactions.
 
@@ -1084,7 +969,7 @@ database is written only through its own worker connection.
   exist and be writable.
 - **Read-only directories and media open read-only.** Zova checks where each
   file lives at create, open, bind, store creation and the migration
-  destination, on plain WAL and CWAL alike:
+  destination:
 
   | Location | Create, bind, store creation, migrate | Open |
   | --- | --- | --- |

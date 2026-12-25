@@ -26,9 +26,6 @@ fn exists(path: []const u8, suffix: []const u8) bool {
     return filesystem.canAccess(file, .{});
 }
 
-/// The protocols a database can be created with on this build.
-const protocols: []const Database.CommitProtocol = if (cwal_available) &.{ .cwal, .plain_wal } else &.{.plain_wal};
-
 /// Chmod is no barrier to root. What `denyWrites` does is one to every
 /// Windows account.
 fn skipIfRoot() !void {
@@ -37,78 +34,72 @@ fn skipIfRoot() !void {
     if (std.c.getuid() == 0) return error.SkipZigTest;
 }
 
-fn createWithRow(path: [:0]const u8, protocol: Database.CommitProtocol) !void {
-    var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
+fn createWithRow(path: [:0]const u8) !void {
+    var db = try Database.create(path);
     defer db.deinit();
     try db.exec("create table t(x); insert into t values (1)");
 }
 
 test "a read-write open in a read-only directory opens read-only when the reader's files exist" {
     try skipIfRoot();
-    for (protocols) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "ro-dir.zova");
-        const dir = std.fs.path.dirname(path).?;
-        try createWithRow(path, protocol);
-        // An open handle keeps the -wal, -shm and CWAL sidecar files.
-        var writer = try Database.open(path);
-        defer writer.deinit();
-        try std.testing.expect(!writer.isReadOnly());
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "ro-dir.zova");
+    const dir = std.fs.path.dirname(path).?;
+    try createWithRow(path);
+    // An open handle keeps the -wal, -shm and CWAL sidecar files.
+    var writer = try Database.open(path);
+    defer writer.deinit();
+    try std.testing.expect(!writer.isReadOnly());
 
-        try chmod(dir, 0o555);
-        defer chmod(dir, 0o755) catch {};
-        var db = try Database.open(path);
-        defer db.deinit();
-        try std.testing.expect(db.isReadOnly());
-        try std.testing.expectEqual(protocol, db.commitProtocol());
-        try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
-        try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
+    try chmod(dir, 0o555);
+    defer chmod(dir, 0o755) catch {};
+    var db = try Database.open(path);
+    defer db.deinit();
+    try std.testing.expect(db.isReadOnly());
+    try std.testing.expectEqual(cwal_available, db.cwal_conn != null);
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
+    try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
 
-        // The writer's commits stay visible to the read-only handle.
-        try writer.exec("insert into t values (3)");
-        try std.testing.expectEqual(@as(i64, 2), try rowCount(&db));
-    }
+    // The writer's commits stay visible to the read-only handle.
+    try writer.exec("insert into t values (3)");
+    try std.testing.expectEqual(@as(i64, 2), try rowCount(&db));
 }
 
 test "a read-only directory without the reader's files refuses the open with ReadOnly naming the file" {
     try skipIfRoot();
-    for (protocols) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "ro-dir-closed.zova");
-        const dir = std.fs.path.dirname(path).?;
-        try createWithRow(path, protocol);
-        // A clean close removes the -wal and -shm files.
-        try std.testing.expect(!exists(path, "-wal"));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "ro-dir-closed.zova");
+    const dir = std.fs.path.dirname(path).?;
+    try createWithRow(path);
+    // A clean close removes the -wal and -shm files.
+    try std.testing.expect(!exists(path, "-wal"));
 
-        try chmod(dir, 0o555);
-        defer chmod(dir, 0o755) catch {};
-        try std.testing.expectError(error.ReadOnly, Database.open(path));
-        const detail = filesystem.takeDetail(error.ReadOnly).?;
-        try std.testing.expect(std.mem.indexOf(u8, detail, "-wal is missing") != null);
-        try std.testing.expectError(error.ReadOnly, Database.openWithOptions(path, .{ .read_only = true }));
-    }
+    try chmod(dir, 0o555);
+    defer chmod(dir, 0o755) catch {};
+    try std.testing.expectError(error.ReadOnly, Database.open(path));
+    const detail = filesystem.takeDetail(error.ReadOnly).?;
+    try std.testing.expect(std.mem.indexOf(u8, detail, "-wal is missing") != null);
+    try std.testing.expectError(error.ReadOnly, Database.openWithOptions(path, .{ .read_only = true }));
 }
 
 test "a main file this process cannot write opens read-only" {
     try skipIfRoot();
-    for (protocols) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "ro-main.zova");
-        try createWithRow(path, protocol);
-        try chmod(path, 0o444);
-        defer chmod(path, 0o644) catch {};
-        var db = try Database.open(path);
-        defer db.deinit();
-        try std.testing.expect(db.isReadOnly());
-        try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
-        try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
-    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "ro-main.zova");
+    try createWithRow(path);
+    try chmod(path, 0o444);
+    defer chmod(path, 0o644) catch {};
+    var db = try Database.open(path);
+    defer db.deinit();
+    try std.testing.expect(db.isReadOnly());
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
+    try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
 }
 
 /// A CWAL set in `tmp`, `main.zova` with a table `t` and the object store
@@ -126,7 +117,7 @@ const StoreSet = struct {
         set.wal = try testingDbPath(&set.buffers[2], tmp.sub_path[0..], "store.zova-wal");
         set.shm = try testingDbPath(&set.buffers[3], tmp.sub_path[0..], "store.zova-shm");
         try zova.createObjectStore(set.store);
-        var db = try Database.createWithOptions(set.main, .{ .commit_protocol = .cwal });
+        var db = try Database.create(set.main);
         defer db.deinit();
         try db.bindNamedStore(.object, "default", set.store);
         try db.exec("create table t(x)");
@@ -254,7 +245,7 @@ test "creating a database or a store in a read-only directory returns ReadOnly" 
     const dir = std.fs.path.dirname(main_path).?;
 
     // Bind and split on a live CWAL set come with #295.
-    var db = try Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+    var db = try Database.create(main_path);
     defer db.deinit();
     try zova.createObjectStore(store_path);
 
@@ -282,7 +273,7 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
     const new_path = try testingDbPath(&new_buffer, tmp.sub_path[0..], "new.zova");
     {
         // Bind and split on a live CWAL set come with #295.
-        var db = try Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+        var db = try Database.create(main_path);
         defer db.deinit();
     }
     try zova.createObjectStore(store_path);
@@ -321,54 +312,50 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
 
 test "on read-only media a set opens with immutable=1, refused while a member has WAL content" {
     defer filesystem.test_override = null;
-    for (protocols) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "media.zova");
-        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "media.objects.zova");
-        {
-            var db = try Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
-            defer db.deinit();
-            try db.exec("create table t(x); insert into t values (1)");
-            try zova.createObjectStore(store_path);
-            try db.bindNamedStore(.object, "default", store_path);
-            if (protocol == .cwal) try db.setCommitProtocol(.cwal);
-        }
-
-        // Stands in for a read-only mount: nothing writes the files while
-        // the test reads them.
-        filesystem.test_override = .read_only_filesystem;
-        {
-            var db = try Database.open(path);
-            defer db.deinit();
-            try std.testing.expect(db.isReadOnly());
-            try std.testing.expectEqual(protocol, db.commitProtocol());
-            try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
-            const stores = try db.listStores(std.testing.allocator);
-            defer @constCast(&stores).deinit(std.testing.allocator);
-            try std.testing.expectEqual(@as(usize, 1), stores.items.len);
-            try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
-        }
-        // Nothing was created beside the files.
-        try std.testing.expect(!exists(path, "-wal"));
-        try std.testing.expect(!exists(path, "-shm"));
-
-        // A member with WAL content: immutable=1 would not see it.
-        filesystem.test_override = null;
-        var writer = try Database.open(path);
-        defer writer.deinit();
-        try writer.exec("insert into t values (2)");
-        try std.testing.expect(exists(path, "-wal"));
-        filesystem.test_override = .read_only_filesystem;
-        try std.testing.expectError(error.ReadOnly, Database.open(path));
-        try std.testing.expectEqualStrings(
-            "zova: the database has uncommitted recovery work and the medium is read-only; open it once on writable media",
-            filesystem.takeDetail(error.ReadOnly).?,
-        );
-        filesystem.test_override = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "media.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "media.objects.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1)");
+        try zova.createObjectStore(store_path);
+        try db.bindNamedStore(.object, "default", store_path);
     }
+
+    // Stands in for a read-only mount: nothing writes the files while
+    // the test reads them.
+    filesystem.test_override = .read_only_filesystem;
+    {
+        var db = try Database.open(path);
+        defer db.deinit();
+        try std.testing.expect(db.isReadOnly());
+        try std.testing.expectEqual(@as(i64, 1), try rowCount(&db));
+        const stores = try db.listStores(std.testing.allocator);
+        defer @constCast(&stores).deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), stores.items.len);
+        try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (2)"));
+    }
+    // Nothing was created beside the files.
+    try std.testing.expect(!exists(path, "-wal"));
+    try std.testing.expect(!exists(path, "-shm"));
+
+    // A member with WAL content: immutable=1 would not see it.
+    filesystem.test_override = null;
+    var writer = try Database.open(path);
+    defer writer.deinit();
+    try writer.exec("insert into t values (2)");
+    try std.testing.expect(exists(path, "-wal"));
+    filesystem.test_override = .read_only_filesystem;
+    try std.testing.expectError(error.ReadOnly, Database.open(path));
+    try std.testing.expectEqualStrings(
+        "zova: the database has uncommitted recovery work and the medium is read-only; open it once on writable media",
+        filesystem.takeDetail(error.ReadOnly).?,
+    );
+    filesystem.test_override = null;
 }
 
 test "a copy of a CWAL set on read-only media is a CWAL set of its own (#687, #704)" {
@@ -421,7 +408,7 @@ test "a copy of a CWAL set on read-only media is a CWAL set of its own (#687, #7
         }
         var copy = try Database.open(out);
         defer copy.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+        try std.testing.expect(copy.cwal_conn != null);
         try copy.exec("insert into t values (2)");
         try std.testing.expect(try copy.hasObject(zova.objectId("in the store")));
     }
@@ -439,22 +426,21 @@ test "creating a database on read-only media returns ReadOnly" {
     try std.testing.expect(!exists(path, ""));
 }
 
-test "CWAL needs NTFS and room for its names on Windows; plain WAL does not" {
+test "a database needs NTFS and room for its names on Windows" {
     if (!cwal_available) return error.SkipZigTest;
     defer filesystem.test_cwal_place = null;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
-    const plain_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "plain.zova");
-    const cwal_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "cwal.zova");
-    const store_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "objects.zova");
-    const new_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "new.zova");
-    const source = try testingDbPath(&buffers[4], tmp.sub_path[0..], "old.zova");
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const cwal_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "cwal.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+    const new_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "new.zova");
+    const source = try testingDbPath(&buffers[3], tmp.sub_path[0..], "old.zova");
     const io = std.testing.io;
     const fixture = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/format-15.zova", std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(fixture);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = source, .data = fixture });
-    try createWithRow(cwal_path, .cwal);
+    try createWithRow(cwal_path);
     try zova.createObjectStore(store_path);
 
     const Refusal = struct { place: filesystem.CwalPlace, err: anyerror, detail: []const u8 };
@@ -473,7 +459,7 @@ test "CWAL needs NTFS and room for its names on Windows; plain WAL does not" {
         try std.testing.expectError(refusal.err, Database.open(cwal_path));
         try std.testing.expectError(refusal.err, live.bindNamedStore(.object, "default", store_path));
         try std.testing.expectError(refusal.err, live.splitNamedStore(.graph, "default", new_path));
-        try std.testing.expectError(refusal.err, zova.migrateDatabase(source, new_path, .{ .commit_protocol = .cwal }));
+        try std.testing.expectError(refusal.err, zova.migrateDatabase(source, new_path, .{}));
         try std.testing.expectError(refusal.err, @import("replication.zig").Standby.create(new_path, "none"));
         try std.testing.expectError(refusal.err, @import("replication.zig").Standby.open(std.testing.allocator, new_path));
         try std.testing.expect(!exists(new_path, ""));
@@ -489,17 +475,6 @@ test "CWAL needs NTFS and room for its names on Windows; plain WAL does not" {
             try std.testing.expectEqual(@as(i64, 1), try rowCount(&moved));
         }
         try std.Io.Dir.cwd().deleteFile(io, new_path);
-        filesystem.test_cwal_place = refusal.place;
-
-        // The refused switch leaves the plain set as it was.
-        try createWithRow(plain_path, .plain_wal);
-        defer std.Io.Dir.cwd().deleteFile(io, plain_path) catch {};
-        var db = try Database.open(plain_path);
-        defer db.deinit();
-        try std.testing.expectError(refusal.err, db.setCommitProtocol(.cwal));
-        try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
-        try db.exec("insert into t values (2)");
-        try std.testing.expectEqual(@as(i64, 2), try rowCount(&db));
     }
 
     // The longest main path is shorter than the longest store path.
@@ -548,13 +523,12 @@ test "Windows refuses a CWAL path that is too long before it makes a file" {
         defer std.testing.allocator.free(name);
         const path = try std.fmt.bufPrintSentinel(&buffer, "{s}\\{s}.zova", .{ dir, name }, 0);
         if (over == 0) {
-            try createWithRow(path, .cwal);
+            try createWithRow(path);
             continue;
         }
         try std.testing.expectError(error.CantOpen, Database.create(path));
         try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.CantOpen).?, "characters; on Windows") != null);
         try std.testing.expect(!exists(path, ""));
-        try createWithRow(path, .plain_wal);
     }
 }
 
@@ -616,7 +590,7 @@ fn mediaChild(mount_point: [:0]const u8) !u8 {
 
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buffer, "{s}/media.zova", .{mount_point}, 0);
-    try createWithRow(path, if (cwal_available) .cwal else .plain_wal);
+    try createWithRow(path);
     if (linux.errno(linux.mount(null, mount_point.ptr, null, linux.MS.REMOUNT | linux.MS.RDONLY, 0)) != .SUCCESS) return error.CannotMount;
 
     var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;

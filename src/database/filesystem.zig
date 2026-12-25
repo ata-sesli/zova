@@ -1,7 +1,7 @@
 //! Where a Zova file may live (#296, D10): on a local writable filesystem,
 //! read-only on read-only media or in a read-only directory, and never on a
 //! network filesystem, whose locks and shared mappings are not coherent
-//! across hosts. CWAL and plain WAL follow the same rules, and neither falls
+//! across hosts. Nothing falls
 //! back to a rollback journal. On Windows CWAL needs more of its place
 //! (`requireCwal`, #304).
 //!
@@ -119,7 +119,7 @@ pub var test_cwal_place: if (builtin.is_test) ?CwalPlace else void = if (builtin
 ///   file would be too long for Windows. So it fails here, not halfway
 ///   through a commit or an enable.
 ///
-/// Plain WAL has neither limit. Nothing to check on other platforms.
+/// Nothing to check on other platforms.
 pub fn requireCwal(path: []const u8, role: CwalRole) Error!void {
     var name: [64]u8 = undefined;
     const place: CwalPlace = place: {
@@ -130,7 +130,7 @@ pub fn requireCwal(path: []const u8, role: CwalRole) Error!void {
         break :place try windows.cwalPlace(path, &name);
     };
     if (!std.ascii.eqlIgnoreCase(place.file_system, "NTFS")) {
-        setDetail(error.UnsupportedFilesystem, "{s} is on {s}; a CWAL set on Windows needs NTFS (plain WAL does not)", .{ path, place.file_system });
+        setDetail(error.UnsupportedFilesystem, "{s} is on {s}; a CWAL set on Windows needs NTFS", .{ path, place.file_system });
         return error.UnsupportedFilesystem;
     }
     if (place.path_len > cwalPathMax(role)) {

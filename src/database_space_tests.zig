@@ -4,7 +4,6 @@
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const object_impl = @import("object.zig");
 const query_plan = @import("query_plan_test_support.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -248,10 +247,14 @@ test "split stores and compact copies are incremental, backups keep the source m
 
     {
         // A format-13 file whose mode is still `none`, as a migrated file is.
-        // Plain WAL: a CWAL handle refuses the `vacuum`.
-        var db = try testingCreatePlain(legacy_path);
-        defer db.deinit();
-        try db.exec("pragma auto_vacuum = none; vacuum");
+        // The mode is set with SQLite itself: a CWAL handle refuses `vacuum`.
+        {
+            var db = try Database.create(legacy_path);
+            db.deinit();
+        }
+        var raw = try sqlite.Database.open(legacy_path);
+        defer raw.deinit();
+        try raw.exec("pragma auto_vacuum = none; vacuum");
     }
     try std.testing.expectEqual(auto_vacuum_none, try fileAutoVacuum(legacy_path));
 
@@ -344,10 +347,18 @@ test "reclaimSpace covers bound stores and reports members without incremental m
     const vector_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "bound.vectors.zova");
 
     {
-        // Plain WAL: a CWAL handle refuses the `vacuum`.
-        var db = try testingCreatePlain(main_path);
+        // The mode is set with SQLite itself: a CWAL handle refuses `vacuum`.
+        {
+            var db = try Database.create(main_path);
+            db.deinit();
+        }
+        var raw = try sqlite.Database.open(main_path);
+        defer raw.deinit();
+        try raw.exec("pragma auto_vacuum = none; vacuum");
+    }
+    {
+        var db = try Database.open(main_path);
         defer db.deinit();
-        try db.exec("pragma auto_vacuum = none; vacuum");
         _ = try db.splitObjectStore(store_path);
         _ = try db.splitVectorStore(vector_path);
     }

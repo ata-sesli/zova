@@ -129,7 +129,7 @@ fn checkConversion(allocator: std.mem.Allocator, check: *Check, set: CurrentSet,
     var db = try zova.Database.open(destination);
     defer db.deinit();
     const mode = try db.kvGet(allocator, "settings", "mode");
-    check.record(db.commitProtocol() == .cwal and mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: migrates to a CWAL set with its data", .{set.members[0]});
+    check.record((try zova.classifyCommitProtocol(destination)) == .cwal2 and mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: migrates to a CWAL set with its data", .{set.members[0]});
 }
 
 fn hasMember(set: MigrationSet, suffix: []const u8) bool {
@@ -599,19 +599,22 @@ pub fn main(init: std.process.Init) !void {
             check.record(result == error.UnsupportedZovaVersion, "{s}: cwal-2 set unsupported without CWAL", .{set.members[0]});
             continue;
         }
+        if (set.plain_wal and cwal_set.available) {
+            if (zova.Database.open(main_path)) |opened| {
+                var db = opened;
+                db.deinit();
+                check.fail("{s}: opens without CWAL", .{set.members[0]});
+            } else |err| check.record(err == error.MigrationRequired, "{s}: refused with MigrationRequired", .{set.members[0]});
+            try checkConversion(allocator, &check, set, dir, main_path);
+            continue;
+        }
         var db = zova.Database.open(main_path) catch |err| {
             check.fail("{s}: does not open ({s})", .{ set.members[0], @errorName(err) });
             continue;
         };
         defer db.deinit();
-        if (set.plain_wal) {
-            check.record(db.commitProtocol() == .plain_wal, "{s}: opens as a plain-WAL set", .{set.members[0]});
-        } else {
-            check.record(db.commitProtocol() == .cwal, "{s}: opens as a CWAL set", .{set.members[0]});
-        }
         const mode = try db.kvGet(allocator, "settings", "mode");
         check.record(mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: reads its data", .{set.members[0]});
-        if (set.plain_wal and cwal_set.available) try checkConversion(allocator, &check, set, dir, main_path);
     }
 
     check.heading("refused sets", .{});

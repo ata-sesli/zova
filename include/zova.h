@@ -846,8 +846,7 @@ enum {
 };
 
 enum {
-    ZOVA_MIGRATE_NO_VERIFY = 1u << 0,
-    ZOVA_MIGRATE_PLAIN_WAL = 1u << 1
+    ZOVA_MIGRATE_NO_VERIFY = 1u << 0
 };
 
 typedef enum zova_format_compatibility {
@@ -995,18 +994,14 @@ typedef struct zova_database_restore_to_memory_request {
 } zova_database_restore_to_memory_request;
 
 /*
- * Fresh-database options. page_size = 0 preserves SQLite's default.
- * commit_protocol is a zova_commit_protocol value; 0 means
- * ZOVA_COMMIT_PROTOCOL_CWAL, a one-member CWAL set, and
- * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL creates a plain WAL database. An
- * in-memory database and the browser package create plain WAL either way. Any other value returns ZOVA_INVALID_ARGUMENT.
+ * Fresh-database options. page_size = 0 preserves SQLite's default. The new
+ * file database is a CWAL set of one file (see docs/concurrency.md).
  */
 typedef struct zova_database_create_options_request {
     const char *path;
     uint32_t page_size;
     zova_database **out_db;
     zova_message *out_error_message;
-    uint32_t commit_protocol;
 } zova_database_create_options_request;
 
 /*
@@ -1259,34 +1254,25 @@ typedef struct zova_database_checkpoint_request {
 } zova_database_checkpoint_request;
 
 /*
- * The commit protocol of a database set (the main database and
- * its bound stores): ZOVA_COMMIT_PROTOCOL_CWAL or
- * ZOVA_COMMIT_PROTOCOL_PLAIN_WAL. The value 0 is not defined, and
- * zova_database_set_commit_protocol returns ZOVA_MISUSE for 0 or any other
- * undefined value. On Windows, CWAL needs NTFS
- * (ZOVA_UNSUPPORTED_FILESYSTEM) and limits the length of a member's path
- * (ZOVA_CANT_OPEN); see docs/concurrency.md. A set already in the requested protocol returns ZOVA_OK without any
- * change.
- *
- * With CWAL, a transaction that writes several members commits atomically
- * across them, and one read sees every member at one commit. A CWAL set is
- * detected at open, so opening it needs no option. It admits 64 read-write
- * handles at once (the next read-write open returns ZOVA_BUSY), and read-only
- * opens are unlimited. Do not open a member file with another SQLite library in the
+ * The cross-file commit protocol (CWAL). Every set of files (the main
+ * database and its bound stores) uses it: a transaction that writes several
+ * members commits atomically across them, and one read sees every member at
+ * one commit. An open needs no option. A set admits 64 read-write handles at
+ * once (the next read-write open returns ZOVA_BUSY), and read-only opens are
+ * unlimited. Do not open a member file with another SQLite library in the
  * same process: closing that connection releases this process's POSIX locks
- * on the file, including CWAL's.
+ * on the file, including CWAL's. On Windows, CWAL needs NTFS
+ * (ZOVA_UNSUPPORTED_FILESYSTEM) and limits the length of a member's path
+ * (ZOVA_CANT_OPEN); see docs/concurrency.md.
  *
- * zova_database_set_commit_protocol switches the set this handle has open,
- * then opens it again through the same handle. It needs a read-write handle
- * on a file (ZOVA_READ_ONLY, ZOVA_MISUSE for an in-memory database), outside
- * an explicit transaction (ZOVA_OBJECT_TRANSACTION_ACTIVE), with no other
- * handle on the set (ZOVA_BUSY), and no live child handles or registered SQL
- * functions on this handle (ZOVA_MISUSE): register SQL functions after
- * switching. A replication-enabled set stays in CWAL (ZOVA_MISUSE): disable
- * replication first. The ZOVA_MISUSE message names the precondition that
- * failed.
- * Switching to CWAL puts every member in WAL mode first; switching to plain
- * WAL leaves every member in WAL mode.
+ * A database that 2.0.0-alpha.1 created or left without CWAL ("plain WAL")
+ * returns ZOVA_MIGRATION_REQUIRED at open, like one from Zova 1.x, and its
+ * files stay unchanged; zova_database_migrate writes a CWAL copy of it.
+ * In-memory databases and the browser package have no such files and no CWAL.
+ *
+ * CWAL failures report ZOVA_COMMIT_SET_BROKEN, ZOVA_COMMIT_SET_NEEDS_REPAIR,
+ * ZOVA_MEMBER_OWNED, ZOVA_UNSUPPORTED_FILESYSTEM and ZOVA_CONFLICT; the
+ * zova_status enum documents each one's meaning and the caller's reaction.
  *
  * Read-only media and read-only directories (#296). A read-write open of a
  * database on a read-only filesystem, in a directory this process cannot
@@ -1303,38 +1289,25 @@ typedef struct zova_database_checkpoint_request {
  * else ZOVA_READ_ONLY names the file. Creating a database, a store, a split
  * store or a migration destination on read-only media or in a read-only
  * directory returns ZOVA_READ_ONLY.
- *
- * zova_database_commit_protocol sets *out to the protocol of the set this
- * handle has open, in every build. out is required. A busy timeout set after open returns to
- * the value the handle was opened with.
- * CWAL failures report ZOVA_COMMIT_SET_BROKEN, ZOVA_COMMIT_SET_NEEDS_REPAIR,
- * ZOVA_MEMBER_OWNED, ZOVA_UNSUPPORTED_FILESYSTEM and ZOVA_CONFLICT; the
- * zova_status enum documents each one's meaning and the caller's reaction.
  */
-typedef enum zova_commit_protocol {
-    ZOVA_COMMIT_PROTOCOL_CWAL = 1,
-    ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = 2
-} zova_commit_protocol;
-
-typedef struct zova_database_set_commit_protocol_request {
-    zova_database *db;
-    uint32_t protocol;
-} zova_database_set_commit_protocol_request;
 
 /*
- * Replication (#366, 2.0 alpha surface). CWAL sets only; Zova provides local
- * primitives and no transport.
+ * Replication (#366, 2.0 alpha surface). Zova provides local primitives and
+ * no transport.
  *
- * zova_database_enable_replication switches the CWAL set this handle has open
+ * zova_database_enable_replication switches the set this handle has open
  * to replication with a new history id, recorded in the node-local state
  * file <main>-node: it checkpoints every member, protects every member file,
  * creates the replication state, then opens the set again through the same
  * handle. Main adopts the history id later in a commit of its own that never
- * waits (history_adoption_pending in zova_replication_status). The
- * preconditions are those of zova_database_set_commit_protocol (read-write
- * handle on a file, outside a transaction, no other handle on the set, no
- * live child handles or registered SQL functions). A plain WAL set returns
- * ZOVA_MISUSE (enable CWAL first). Outstanding prepared transactions stay
+ * waits (history_adoption_pending in zova_replication_status). It
+ * needs a read-write handle on a file (ZOVA_READ_ONLY, ZOVA_MISUSE for an
+ * in-memory database), outside an explicit transaction
+ * (ZOVA_OBJECT_TRANSACTION_ACTIVE), with no other handle on the set
+ * (ZOVA_BUSY), and no live child handles or registered SQL functions on this
+ * handle (ZOVA_MISUSE): register SQL functions afterwards. The ZOVA_MISUSE
+ * message names the precondition that failed. A busy timeout set after open
+ * returns to the value the handle was opened with. Outstanding prepared transactions stay
  * prepared and held, and resolve in the new history; if the members of one
  * are no longer what it prepared, the call returns
  * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. If a deleted database
@@ -1357,8 +1330,7 @@ typedef struct zova_database_set_commit_protocol_request {
  * zova_database_disable_replication discards the history, removes the
  * protection and returns the set to cwal-2, with the same preconditions;
  * ZOVA_BUSY while a prepared transaction is outstanding, and ZOVA_READ_ONLY
- * as for the enable. On a CWAL set without replication it does nothing; a
- * plain WAL set returns ZOVA_MISUSE.
+ * as for the enable. On a set without replication it does nothing.
  *
  * zova_database_set_replication_options replaces the policy and limits of an
  * enabled set durably, all of them: a field that is 0, or options NULL,
@@ -2393,8 +2365,8 @@ typedef struct zova_store_move {
  * path. ZOVA_COMMIT_SET_NEEDS_REPAIR: commits were left behind at the
  * recorded path, a crash interrupted a commit, or a file is an older copy.
  * ZOVA_BUSY also while a prepared transaction holds main.
- * ZOVA_REPLICATION_STANDBY for a standby; ZOVA_MISUSE for a set in plain WAL
- * mode, whose stores are bound again instead. The message says what to do. A
+ * ZOVA_REPLICATION_STANDBY for a standby; ZOVA_MIGRATION_REQUIRED for a
+ * database without CWAL, which must be migrated first. The message says what to do. A
  * refused call changes no path.
  *
  * out_unproven (may be NULL): bit i is set when nothing shows that the file
@@ -2566,33 +2538,30 @@ typedef struct zova_subscription_try_receive_request {
 } zova_subscription_try_receive_request;
 
 /*
- * Pool: writer handles (one on plain WAL, up to 64 on CWAL) and N read-only
- * reader handles on one database file, opened from one set of options. Callers check handles out from their
- * own threads and hand them back; the pool starts no threads.
+ * Pool: up to 64 writer handles and N read-only reader handles on one
+ * database file, opened from one set of options. Callers check handles out
+ * from their own threads and hand them back; the pool starts no threads.
  *
  * zova_pool_open opens an existing file. reader_count = 0 selects 4 readers,
  * and at most 64 are allowed; the count is fixed. writer_count = 0 selects
- * one writer. A CWAL database admits up to 64 (each takes one of the set's
- * writer slots); on plain WAL more than one is INVALID_ARGUMENT.
+ * one writer, and at most 64 are allowed (each takes one of the set's writer
+ * slots).
  * zova_pool_writer_count reports the count. busy_timeout_ms = 0 selects
  * 5000 ms for every handle. flags accepts ZOVA_OPEN_READ_ONLY, which opens
  * the writers read-only too. Extension bundles and plugins load once and serve
  * every handle; plugin code may then run on several threads at once. An
  * in-memory database (":memory:") is INVALID_ARGUMENT: it belongs to one
- * connection. Readers run in parallel with the writers when the file is in
- * WAL mode; in rollback-journal mode readers and the writer's commit wait for
- * each other within the busy timeout.
+ * connection. Readers run in parallel with the writers.
  *
  * acquire_reader and acquire_writer return a zova_database that belongs to the
  * caller until zova_pool_release. Use it with every zova_database_* call
  * except zova_database_close. A checkout waits up to timeout_ms for a free
  * handle and then returns BUSY; timeout_ms = 0 does not wait and
- * ZOVA_POOL_WAIT_FOREVER waits until one is free. On plain WAL,
- * zova_database_begin on the writer starts an immediate transaction. On CWAL
- * it is an ordinary optimistic begin, as on any handle: writers on disjoint
- * members commit at once, and a transaction that conflicts with another
+ * ZOVA_POOL_WAIT_FOREVER waits until one is free.
+ * zova_database_begin on a writer is an ordinary optimistic begin, as on any
+ * handle: writers on disjoint members commit at once, and a transaction that conflicts with another
  * writer fails with ZOVA_CONFLICT; roll it back and run it again.
- * zova_database_begin_immediate reserves every member on both, never returns
+ * zova_database_begin_immediate reserves every member, never returns
  * ZOVA_CONFLICT, and makes other writers wait (BUSY at their timeout).
  *
  * zova_pool_release hands a handle back. A transaction still open on it is
@@ -3733,8 +3702,6 @@ zova_status zova_database_backup_with_progress(const zova_database_backup_progre
 zova_status zova_database_compact_with_progress(const zova_database_compact_progress_request *request);
 zova_status zova_database_reclaim(const zova_database_reclaim_request *request);
 zova_status zova_database_checkpoint(const zova_database_checkpoint_request *request);
-zova_status zova_database_set_commit_protocol(const zova_database_set_commit_protocol_request *request);
-zova_status zova_database_commit_protocol(zova_database *db, zova_commit_protocol *out);
 zova_status zova_database_is_read_only(zova_database *db, uint8_t *out);
 zova_status zova_database_enable_replication(const zova_database_enable_replication_request *request);
 zova_status zova_database_disable_replication(zova_database *db);

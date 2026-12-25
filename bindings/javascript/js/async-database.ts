@@ -33,7 +33,6 @@ import type {
 import type {
   CheckpointedMember,
   CheckpointModeName,
-  CommitProtocolName,
   ExtensionOptions,
   FormatInfo,
   OpenOptions,
@@ -127,8 +126,7 @@ export class AsyncDatabase {
   /**
    * Migrate a `.zova` file forward on a worker thread. `options` reports
    * progress and accepts an `AbortSignal`; a cancelled migration leaves the
-   * source unchanged and creates no destination. `commitProtocol` is as for
-   * `migrateDatabase`.
+   * source unchanged and creates no destination.
    */
   static migrateDatabase(
     source: string,
@@ -136,7 +134,6 @@ export class AsyncDatabase {
     verify = true,
     extensions?: ExtensionOptions,
     options?: ProgressOptions,
-    commitProtocol: CommitProtocolName = "cwal",
   ): Promise<void> {
     return withProgress(options, (progress, cancel) =>
       native.asyncMigrateDatabase(
@@ -146,7 +143,6 @@ export class AsyncDatabase {
         nativeExtensionOptions(extensions),
         progress,
         cancel,
-        commitProtocol,
       ),
     ).catch((error: unknown) => {
       throw normalizeNativeError(error);
@@ -202,19 +198,6 @@ export class AsyncDatabase {
   /** `Database.isReadOnly` on the worker thread pool. */
   isReadOnly(): Promise<boolean> {
     return this.#enqueue(() => this.#native.asyncIsReadOnly());
-  }
-
-  /** `options` works as in `backupTo`. */
-  /** `Database.commitProtocol` on the worker thread pool. */
-  commitProtocol(): Promise<CommitProtocolName> {
-    return this.#enqueue(() => this.#native.asyncCommitProtocol());
-  }
-
-  /** `Database.setCommitProtocol` on the worker thread pool. */
-  setCommitProtocol(protocol: CommitProtocolName): Promise<void> {
-    return this.#enqueue(async () => {
-      await this.#native.asyncSetCommitProtocol(protocol);
-    });
   }
 
   /** `Database.enableReplication` on the worker thread pool. */

@@ -66,7 +66,7 @@ pub fn createSet(main: [:0]const u8, store: [:0]const u8) !void {
     try zova.createVectorStore(store);
     var db = try Database.create(main);
     defer db.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(db.cwal_conn != null);
     try db.bindVectorStore(store);
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
@@ -305,7 +305,16 @@ test "a set grows from main alone to 30 stores with a reader open, refuses the 3
     }
     const extra = try d.path("s31.zova");
     try zova.createVectorStore(extra);
-    try std.testing.expectError(error.BoundStoreLimit, a.bindNamedStore(.vector, "s31", extra));
+    {
+        const before = try d.tmp.dir.readFileAlloc(std.testing.io, "s31.zova", gpa, .limited(16 << 20));
+        defer gpa.free(before);
+        try std.testing.expectError(error.BoundStoreLimit, a.bindNamedStore(.vector, "s31", extra));
+        const after = try d.tmp.dir.readFileAlloc(std.testing.io, "s31.zova", gpa, .limited(16 << 20));
+        defer gpa.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
+    }
+    try std.testing.expectError(error.BoundStoreLimit, a.splitObjectStore(try d.path("objects.zova")));
+    try std.testing.expectError(error.FileNotFound, d.tmp.dir.access(std.testing.io, "objects.zova", .{}));
     try std.testing.expectEqual(@as(usize, zova.max_bound_store_slot), try storeCount(&r));
 
     // Writes reach the last store while the reader stays open.
@@ -372,7 +381,7 @@ test "a split takes an existing file only when it is an unused store of its kind
             },
             .with_row, .was_bound, .bound_elsewhere => {
                 try zova.createObjectStore(objects);
-                var other = try Database.createWithOptions(elsewhere, .{ .commit_protocol = .cwal });
+                var other = try Database.create(elsewhere);
                 defer other.deinit();
                 try other.bindObjectStore(objects);
                 if (file == .with_row) _ = try other.putObject("a row of the other set");
@@ -387,7 +396,7 @@ test "a split takes an existing file only when it is an unused store of its kind
             .not_a_database => try d.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "objects.zova", .data = &@as([4096]u8, @splat('x')) }),
         }
 
-        var a = try Database.createWithOptions(main, .{ .commit_protocol = .cwal });
+        var a = try Database.create(main);
         defer a.deinit();
         const id = try a.putObject("a row of main");
         if (file == .unused) {
@@ -1763,7 +1772,7 @@ test "public prepared transactions: refused on read-only handles and plain WAL; 
     }
     {
         const plain_path = try d.path("plain.zova");
-        var plain = try Database.createWithOptions(plain_path, .{ .commit_protocol = .plain_wal });
+        var plain = try Database.create(plain_path);
         defer plain.deinit();
         try std.testing.expectError(error.Misuse, plain.beginPreparable(.{ .writes = &.{.main} }));
         try std.testing.expectError(error.Misuse, plain.preparedOutcome(@splat(1)));
@@ -2493,7 +2502,6 @@ test "#754: a bind of a path without a file creates nothing there, and the mutat
         const missing = try testingDbPath(&buffers[1], tmp.sub_path[0..], "missing.zova");
         var db = try Database.create(main);
         defer db.deinit();
-        try db.setCommitProtocol(.cwal);
         if (mutation) cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "bind-claims-any-file" }});
         defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
         try std.testing.expectError(error.NotZovaDatabase, db.bindVectorStore(missing));
@@ -2508,7 +2516,7 @@ test "a bind or split whose store list cannot be read after the commit reports s
         defer d.deinit();
         const main = try d.path("main.zova");
         const objects = try d.path("objects.zova");
-        var a = try Database.createWithOptions(main, .{ .commit_protocol = .cwal });
+        var a = try Database.create(main);
         defer a.deinit();
         if (split) _ = try a.putObject("old") else try zova.createObjectStore(objects);
 

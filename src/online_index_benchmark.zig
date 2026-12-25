@@ -1,10 +1,10 @@
 //! Bounded online index build benchmark (#412, gate G4). Pass a directory
 //! for the database files, ideally on tmpfs, and run without eatmydata.
 //!
-//! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace] [protocol]`
+//! `<directory> [rows] [passes] [budget_ms] [shape] [loads] [duty] [trace]`
 //!
 //! Defaults: 1000000 rows, 3 passes, budget 40 ms (`Options`' default),
-//! every shape, all loads, duty 50, protocol `wal`.
+//! every shape, all loads, duty 50.
 //!
 //! `shape` is `composite`, `partial`, `unique` or `all`; `loads` is `none` (offline
 //! and online0), `gate` (also saturation and the paced loads) or `all`
@@ -17,16 +17,13 @@
 //! state, commit, hold, ack and pause in ns, then popped, merged (0/1),
 //! bound, append and pop in ns, cache misses and hits, then the ack's
 //! wait and work, the ack's checkpoint and the batch's checkpoint in ns
-//! (`online_index.BatchCosts`). `trace` may be `-` to give a protocol
-//! without the trace.
+//! (`online_index.BatchCosts`).
 //!
-//! `protocol` is `wal` (a plain-WAL database) or `cwal` (#417 D9: a CWAL
-//! set of main and one bound vector store; the table and the index are in
-//! main, the build's batches and the writers' transactions declare main
-//! only, as an application writing one member does).
+//! The set is main and one bound vector store (#417 D9). The table and the
+//! index are in main, the build's batches and the writers' transactions
+//! declare main only, as an application writing one member does.
 //!
-//! Each sample builds a fresh Zova database of that protocol, in a
-//! directory of its own, with `rows` rows in
+//! Each sample builds a fresh Zova database, in a directory of its own, with `rows` rows in
 //! `t(id integer primary key, a integer, b text, c real)`, checkpoints
 //! it, turns automatic checkpoints off, then builds one index:
 //! - saturation: no index; one writer thread on its own handle runs
@@ -97,17 +94,15 @@
 //! - ack_wait_ms, ack_ckpt_ms, ack_work_ms: the acks' parts (#417), which
 //!   add up to ack_ms: acquiring the write lock; CWAL's automatic
 //!   checkpoint, which a writing begin runs under the member's write
-//!   reservation before acquiring (0 in plain WAL, where SQLite
-//!   checkpoints inside the commit, in the work); holding the lock, the
+//!   reservation before acquiring; holding the lock, the
 //!   commit (fsync) included (`Tracker.AckTimes`);
 //! - batch_ckpt_ms: the part of the batches' lock waits (wait_ms, kept as
 //!   measured) spent in CWAL's automatic checkpoint, as ack_ckpt_ms;
 //! - lock_ms2, lock_amp2, sched2: the corrected accounting (#417):
 //!   lock_ms2 = start_ms + batches_ms + ack_work_ms + ack_ckpt_ms +
 //!   batch_ckpt_ms, lock work without the acks' lock acquisition and with
-//!   every checkpoint under a member lock, on both protocols and in
-//!   online0, counted once (a plain-WAL checkpoint is in the commits
-//!   already); lock_amp2 is lock_ms2 over online0's lock_ms2; sched2 =
+//!   every checkpoint under a member lock, also in online0, counted
+//!   once; lock_amp2 is lock_ms2 over online0's lock_ms2; sched2 =
 //!   build_ms / (snap_ms + (lock_ms2 - batch_ckpt_ms + ack_wait_ms) × 100
 //!   / duty + wait_ms): the engine's pause after a batch scales with the
 //!   batch's hold and the whole ack, so the model keeps the ack's
@@ -152,7 +147,6 @@ const shapes = [_]Shape{
 };
 
 const Variant = enum { saturation, offline, online0, paced25, paced50, paced75, saturated, cancel0, cancel50 };
-const Protocol = enum { wal, cwal };
 
 fn cancels(v: Variant) bool {
     return v == .cancel0 or v == .cancel50;
@@ -226,7 +220,6 @@ fn nowNs() u64 {
 
 const Shared = struct {
     path: [:0]const u8,
-    protocol: Protocol,
     rows: i64,
     /// Writers start a transaction every `interval_ns`; 0 = back to back.
     interval_ns: u64 = 0,
@@ -293,9 +286,9 @@ fn workerRun(shared: *Shared, w: *Worker) !void {
             _ = try read.step();
             try read.reset();
         } else {
-            // On CWAL a writer of `t` declares main: SQL BEGIN IMMEDIATE
-            // would reserve every member.
-            if (shared.protocol == .cwal) try raw.beginDeclared(sqlite.Footprint.main) else try raw.exec("begin immediate");
+            // A writer of `t` declares main: SQL BEGIN IMMEDIATE would reserve
+            // every member.
+            try raw.beginDeclared(sqlite.Footprint.main);
             const op = r.uintLessThan(u8, 10);
             const stmt = if (op < 6) &update else if (op < 8) &insert else &delete;
             if (op >= 6 and op < 8) {
@@ -331,17 +324,17 @@ fn quantile(sorted: []const u64, q: usize) f64 {
     return @floatFromInt(sorted[@min(sorted.len - 1, sorted.len * q / 100)]);
 }
 
-fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, protocol: Protocol, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
+fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, shape: Shape, variant: Variant, pass: usize, target_tps: f64, out: *Metrics) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sample_dir = try std.fmt.bufPrint(&dir_buf, "{s}/oi-{s}-{s}-{s}-{d}", .{ dir, @tagName(protocol), shape.name, @tagName(variant), pass });
+    const sample_dir = try std.fmt.bufPrint(&dir_buf, "{s}/oi-{s}-{s}-{d}", .{ dir, shape.name, @tagName(variant), pass });
     std.Io.Dir.cwd().deleteTree(io(), sample_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io(), sample_dir);
     defer std.Io.Dir.cwd().deleteTree(io(), sample_dir) catch {};
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/main.zova", .{sample_dir}, 0);
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = if (protocol == .cwal) .cwal else .plain_wal });
+    var db = try zova.Database.create(path);
     defer db.deinit();
-    if (protocol == .cwal) {
+    {
         var store_buf: [std.fs.max_path_bytes]u8 = undefined;
         const store = try std.fmt.bufPrintSentinel(&store_buf, "{s}/store.zova", .{sample_dir}, 0);
         try zova.createVectorStore(store);
@@ -358,10 +351,10 @@ fn sample(dir: []const u8, rows: i64, budget_ms: u32, duty: u8, trace: bool, pro
             \\insert into t select i, i * 48271 % 1000003, printf('%X%x', i * 2654435761 % 4294967291, i % 97), i * 69621 % 2147483647 / 1e3 from n
         , .{rows}, 0));
     }
-    if (protocol == .cwal) _ = try db.checkpoint(.truncate) else try raw.exec("pragma wal_checkpoint(truncate)");
+    _ = try db.checkpoint(.truncate);
     try raw.exec("pragma wal_autocheckpoint = 0");
 
-    var shared: Shared = .{ .path = path, .protocol = protocol, .rows = rows, .interval_ns = if (target_tps > 0) @intFromFloat(1e9 / target_tps) else 0 };
+    var shared: Shared = .{ .path = path, .rows = rows, .interval_ns = if (target_tps > 0) @intFromFloat(1e9 / target_tps) else 0 };
     const writers = writerCount(variant);
     var workers: [3]Worker = undefined;
     const count = writers + 1;
@@ -646,7 +639,7 @@ fn gates(name: []const u8, budget_ms: u32, r: *const [variant_count][metric_name
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms[,budget_ms...]] [composite|partial|unique|all] [none|gate|all] [duty] [trace|-] [wal|cwal]\n", .{args[0]});
+        std.debug.print("usage: {s} <directory> [rows] [passes] [budget_ms[,budget_ms...]] [composite|partial|unique|all] [none|gate|all] [duty] [trace]\n", .{args[0]});
         return error.InvalidArgument;
     }
     const dir = args[1];
@@ -666,7 +659,6 @@ pub fn main(init: std.process.Init) !void {
     const trace = args.len > 8 and std.mem.eql(u8, args[8], "trace");
     const loads = if (args.len > 6) std.meta.stringToEnum(Loads, args[6]) orelse return error.InvalidArgument else .all;
     const duty = if (args.len > 7) try std.fmt.parseInt(u8, args[7], 10) else 50;
-    const protocol = if (args.len > 9) std.meta.stringToEnum(Protocol, args[9]) orelse return error.InvalidArgument else .wal;
     if (passes == 0 or passes > max_passes) return error.InvalidArgument;
     try std.Io.Dir.cwd().createDirPath(io(), dir);
     const variants = std.enums.values(Variant);
@@ -676,7 +668,7 @@ pub fn main(init: std.process.Init) !void {
     var results: [max_budgets][shapes.len][variant_count][metric_names.len][max_passes]f64 = undefined;
     var all_pass = true;
     var all_pass2 = true;
-    std.debug.print("protocol {s}, rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ @tagName(protocol), rows, passes, budgets, @tagName(loads), duty });
+    std.debug.print("rows {d}, passes {d}, batch budgets {any} ms, loads {s}, duty {d}%\n", .{ rows, passes, budgets, @tagName(loads), duty });
     for (shapes, 0..) |shape, s| {
         if (args.len > 5 and !std.mem.eql(u8, args[5], "all") and !std.mem.eql(u8, args[5], shape.name)) continue;
         for (0..passes) |pass| for (0..budgets.len) |turn| {
@@ -691,7 +683,7 @@ pub fn main(init: std.process.Init) !void {
                 if (!included(variant, loads)) continue;
                 const target = @as(f64, @floatFromInt(pacePercent(variant))) / 100 * saturation_tps;
                 var out: Metrics = undefined;
-                try sample(dir, rows, budget_ms, duty, trace, protocol, shape, variant, pass, target, &out);
+                try sample(dir, rows, budget_ms, duty, trace, shape, variant, pass, target, &out);
                 if (variant == .saturation) saturation_tps = out[5];
                 for (out, 0..) |value, m| results[b][s][v][m][pass] = value;
                 std.debug.print("  {s} pass {d}/{d} budget {d} {s}: build {d:.1} ms, hold max {d:.1} ms, writer {d:.0}/{d:.0} tps{s} | load {s}\n", .{ shape.name, pass + 1, passes, budget_ms, @tagName(variant), out[0], out[2], out[5], out[16], if (out[17] != 0) " STARVED" else "", loadavg() });

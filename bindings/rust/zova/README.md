@@ -31,7 +31,7 @@ target; a caller-provided native library can be selected with `ZOVA_LIB_DIR`.
   `split_store`, `unbind_store` and `bound_store`; the object, vector and graph
   APIs use a bound store transparently after open
 - `SharedDatabase` for a cloneable, serialized Rust handle
-- `Pool` for writers (one on plain WAL, up to 64 on CWAL) and N read-only
+- `Pool` for up to 64 writers and N read-only
   readers that run in parallel
 
 `transaction`, `transaction_immediate`, and `with_savepoint` roll their scope

@@ -17,7 +17,6 @@ const convertSqliteToZova = zova.convertSqliteToZova;
 const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 const createObjectStore = @import("database/lifecycle.zig").createObjectStore;
 const createVectorStore = @import("database/lifecycle.zig").createVectorStore;
-const CommitProtocol = Database.CommitProtocol;
 const Database = zova.Database;
 const defaultIo = @import("database/paths.zig").defaultIo;
 const ensureBoundStoreTable = @import("database/lifecycle.zig").ensureBoundStoreTable;
@@ -51,7 +50,6 @@ const version = @import("version.zig");
 const test_support = @import("zova_test_support.zig");
 
 const testingDbPath = test_support.testingDbPath;
-const testingCreatePlain = test_support.testingCreatePlain;
 
 const testingWriteMetadata = test_support.testingWriteMetadata;
 
@@ -71,13 +69,6 @@ fn testingExpectScalarText(db: *sqlite.Database, sql: [:0]const u8, expected: []
 }
 
 fn expectBoundObjectEpoch(db: *Database, expected: u64) !void {
-    const main_epoch = try testingCount(&db.sqlite_db,
-        \\select epoch
-        \\from _zova_bound_stores
-        \\where role = 'object_store' and name = 'default'
-    );
-    try std.testing.expectEqual(@as(i64, @intCast(expected)), main_epoch);
-
     const attached_epoch = try testingCount(&db.sqlite_db,
         \\select cast(value as integer)
         \\from object_store._zova_meta
@@ -87,13 +78,6 @@ fn expectBoundObjectEpoch(db: *Database, expected: u64) !void {
 }
 
 fn expectBoundVectorEpoch(db: *Database, expected: u64) !void {
-    const main_epoch = try testingCount(&db.sqlite_db,
-        \\select epoch
-        \\from _zova_bound_stores
-        \\where role = 'vector_store' and name = 'default'
-    );
-    try std.testing.expectEqual(@as(i64, @intCast(expected)), main_epoch);
-
     const attached_epoch = try testingCount(&db.sqlite_db,
         \\select cast(value as integer)
         \\from vector_store._zova_meta
@@ -577,33 +561,27 @@ test "bound graph epochs participate in transactions and skip empty batches" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "graph-epoch-store.zova");
     try createGraphStore(store_path);
-    // Plain WAL: it reads the store's change counter from main's binding
-    // row; CWAL keeps the counter in the store.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("deps");
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
     try db.putGraphNodes(&.{});
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
 
     try db.begin();
     try db.putGraphNode(.{ .graph_name = "deps", .node_id = "rolled-back", .kind = "file" });
-    try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
     try db.rollback();
     try std.testing.expect(!(try db.hasGraphNode("deps", "rolled-back")));
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
 
     try db.savepoint("graph_epoch_rollback");
     try db.putGraphNode(.{ .graph_name = "deps", .node_id = "savepoint-rolled-back", .kind = "file" });
-    try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 2), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
     try db.rollbackToSavepoint("graph_epoch_rollback");
     try db.releaseSavepoint("graph_epoch_rollback");
     try std.testing.expect(!(try db.hasGraphNode("deps", "savepoint-rolled-back")));
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select epoch from _zova_bound_stores where role = 'graph_store'"));
     try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch'"));
 }
 
@@ -737,30 +715,9 @@ test "configured graph store attaches routes graph APIs and reopens" {
 
     try createGraphStore(store_path);
     {
-        // Plain WAL: it attaches a store by hand, which a CWAL handle refuses.
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
-
-        try ensureBoundStoreTable(&db.sqlite_db);
-        try attachStore(&db.sqlite_db, bound_graph_store_schema_name, store_path, false);
-        defer db.sqlite_db.detachDatabase(bound_graph_store_schema_name) catch {};
-
-        const store_id = try validateAttachedGraphStoreAlloc(std.testing.allocator, &db.sqlite_db, bound_graph_store_schema_name);
-        defer std.testing.allocator.free(store_id);
-        var bound_set_id: [64]u8 = undefined;
-        randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&db.sqlite_db, bound_graph_store_schema_name, "bound_set_id", &bound_set_id);
-
-        var insert = try db.sqlite_db.prepare(
-            \\insert into _zova_bound_stores
-            \\  (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
-            \\values ('graph_store', 'default', 1, ?, ?, ?, 0, unixepoch())
-        );
-        defer insert.deinit();
-        try insert.bindText(1, store_path);
-        try insert.bindText(2, store_id);
-        try insert.bindText(3, &bound_set_id);
-        try std.testing.expectEqual(sqlite.Step.done, try insert.step());
+        try db.bindGraphStore(store_path);
     }
 
     {
@@ -780,7 +737,6 @@ test "configured graph store attaches routes graph APIs and reopens" {
     }
 
     {
-        // A plain WAL set compares no epochs, but the store's identity.
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'");
@@ -2043,9 +1999,7 @@ test "bound object store initializes and advances consistency markers" {
 
     try createObjectStore(store_path);
 
-    // Plain WAL: it reads the store's change counter from main's binding
-    // row; CWAL keeps the counter in the store.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -2086,9 +2040,7 @@ test "bound object store marker changes roll back with transactions and savepoin
 
     try createObjectStore(store_path);
 
-    // Plain WAL: it reads the store's change counter from main's binding
-    // row; CWAL keeps the counter in the store.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -2285,59 +2237,57 @@ fn expectGraphKeys(db: *Database, node_keys: []const i64, node_ids: []const []co
 }
 
 test "a split and every inline copy keep graph node and edge keys, and unused edge types (#717)" {
-    for ([_]CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
-        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "keys.zova");
-        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "keys-store.zova");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "keys.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "keys-store.zova");
 
-        var db = try Database.createWithOptions(main_path, .{ .commit_protocol = protocol });
-        defer db.deinit();
-        // Every table loses a row, so its keys have a gap.
-        try db.createGraph("gone");
-        try db.createGraph("g");
-        var node_keys: [4]i64 = undefined;
-        try db.putGraphNodesKeyed(&.{
-            .{ .graph_name = "g", .node_id = "bob", .kind = "person" },
-            .{ .graph_name = "g", .node_id = "dave", .kind = "person" },
-            .{ .graph_name = "g", .node_id = "carol", .kind = "person" },
-            .{ .graph_name = "g", .node_id = "alice", .kind = "person" },
-        }, &node_keys);
-        var edge_keys: [4]i64 = undefined;
-        try db.putGraphEdgesKeyed(&.{
-            .{ .graph_name = "g", .from_node_id = "bob", .edge_type = "unused", .to_node_id = "dave" },
-            .{ .graph_name = "g", .from_node_id = "dave", .edge_type = "knows", .to_node_id = "carol" },
-            .{ .graph_name = "g", .from_node_id = "carol", .edge_type = "other", .to_node_id = "alice" },
-            .{ .graph_name = "g", .from_node_id = "alice", .edge_type = "likes", .to_node_id = "carol" },
-        }, &edge_keys);
-        try db.deleteGraph("gone");
-        try db.deleteGraphNode("g", "bob");
-        try db.deleteGraphEdge(.{ .graph_name = "g", .from_node_id = "carol", .edge_type = "other", .to_node_id = "alice" });
-        const kept_edges = [_]i64{ edge_keys[1], edge_keys[3] };
-        const ids = [_][]const u8{ "dave", "carol", "alice" };
-        const types = "select coalesce(sum(edge_type_key * (case name when 'unused' then 1 when 'knows' then 10 when 'other' then 100 else 1000 end)), 0) from ";
-        const types_before = try testingCount(&db, types ++ "_zova_graph_edge_types");
-        const graph_before = try testingCount(&db, "select graph_key from _zova_graphs");
-        try expectGraphKeys(&db, node_keys[1..], &ids, &kept_edges);
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    // Every table loses a row, so its keys have a gap.
+    try db.createGraph("gone");
+    try db.createGraph("g");
+    var node_keys: [4]i64 = undefined;
+    try db.putGraphNodesKeyed(&.{
+        .{ .graph_name = "g", .node_id = "bob", .kind = "person" },
+        .{ .graph_name = "g", .node_id = "dave", .kind = "person" },
+        .{ .graph_name = "g", .node_id = "carol", .kind = "person" },
+        .{ .graph_name = "g", .node_id = "alice", .kind = "person" },
+    }, &node_keys);
+    var edge_keys: [4]i64 = undefined;
+    try db.putGraphEdgesKeyed(&.{
+        .{ .graph_name = "g", .from_node_id = "bob", .edge_type = "unused", .to_node_id = "dave" },
+        .{ .graph_name = "g", .from_node_id = "dave", .edge_type = "knows", .to_node_id = "carol" },
+        .{ .graph_name = "g", .from_node_id = "carol", .edge_type = "other", .to_node_id = "alice" },
+        .{ .graph_name = "g", .from_node_id = "alice", .edge_type = "likes", .to_node_id = "carol" },
+    }, &edge_keys);
+    try db.deleteGraph("gone");
+    try db.deleteGraphNode("g", "bob");
+    try db.deleteGraphEdge(.{ .graph_name = "g", .from_node_id = "carol", .edge_type = "other", .to_node_id = "alice" });
+    const kept_edges = [_]i64{ edge_keys[1], edge_keys[3] };
+    const ids = [_][]const u8{ "dave", "carol", "alice" };
+    const types = "select coalesce(sum(edge_type_key * (case name when 'unused' then 1 when 'knows' then 10 when 'other' then 100 else 1000 end)), 0) from ";
+    const types_before = try testingCount(&db, types ++ "_zova_graph_edge_types");
+    const graph_before = try testingCount(&db, "select graph_key from _zova_graphs");
+    try expectGraphKeys(&db, node_keys[1..], &ids, &kept_edges);
 
-        _ = try db.splitGraphStore(store_path);
-        // The same handle, whose statements were prepared before the split.
-        try expectGraphKeys(&db, node_keys[1..], &ids, &kept_edges);
-        try std.testing.expectEqual(types_before, try testingCount(&db, types ++ "graph_store._zova_graph_edge_types"));
-        try std.testing.expectEqual(graph_before, try testingCount(&db, "select graph_key from graph_store._zova_graphs"));
+    _ = try db.splitGraphStore(store_path);
+    // The same handle, whose statements were prepared before the split.
+    try expectGraphKeys(&db, node_keys[1..], &ids, &kept_edges);
+    try std.testing.expectEqual(types_before, try testingCount(&db, types ++ "graph_store._zova_graph_edge_types"));
+    try std.testing.expectEqual(graph_before, try testingCount(&db, "select graph_key from graph_store._zova_graphs"));
 
-        var inlined: InlineCopies = try .take(&db, main_path, tmp.sub_path[0..]);
-        defer inlined.deinit();
-        for (&inlined.copies) |*copy| {
-            try expectGraphKeys(copy, node_keys[1..], &ids, &kept_edges);
-            try std.testing.expectEqual(types_before, try testingCount(copy, types ++ "_zova_graph_edge_types"));
-            // A new row takes a key that no row has.
-            var key: [1]i64 = undefined;
-            try copy.putGraphNodesKeyed(&.{.{ .graph_name = "g", .node_id = "erin", .kind = "person" }}, &key);
-            try std.testing.expect(std.mem.findScalar(i64, node_keys[1..], key[0]) == null);
-            try expectGraphKeys(copy, node_keys[1..], &ids, &kept_edges);
-        }
+    var inlined: InlineCopies = try .take(&db, main_path, tmp.sub_path[0..]);
+    defer inlined.deinit();
+    for (&inlined.copies) |*copy| {
+        try expectGraphKeys(copy, node_keys[1..], &ids, &kept_edges);
+        try std.testing.expectEqual(types_before, try testingCount(copy, types ++ "_zova_graph_edge_types"));
+        // A new row takes a key that no row has.
+        var key: [1]i64 = undefined;
+        try copy.putGraphNodesKeyed(&.{.{ .graph_name = "g", .node_id = "erin", .kind = "person" }}, &key);
+        try std.testing.expect(std.mem.findScalar(i64, node_keys[1..], key[0]) == null);
+        try expectGraphKeys(copy, node_keys[1..], &ids, &kept_edges);
     }
 }
 
@@ -2348,52 +2298,50 @@ test "a split and every inline copy take objects and loose chunks of both profil
     var random = std.Random.DefaultPrng.init(718);
     random.random().bytes(bytes);
     const loose = bytes[5..][0 .. 1024 * 1024];
-    for ([_]CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
-        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "profiles.zova");
-        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "profiles-store.zova");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "profiles.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "profiles-store.zova");
 
-        var db = try Database.createWithOptions(main_path, .{ .commit_protocol = protocol });
-        defer db.deinit();
-        const streamed = try db.putObjectWithOptions(bytes, .{ .profile = .streaming });
-        const default = try db.putObject(bytes[1..]);
-        try db.putObjectChunkWithOptions(objectChunkId(loose), loose, .{ .profile = .streaming });
-        try db.putObjectChunk(objectChunkId("small"), "small");
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    const streamed = try db.putObjectWithOptions(bytes, .{ .profile = .streaming });
+    const default = try db.putObject(bytes[1..]);
+    try db.putObjectChunkWithOptions(objectChunkId(loose), loose, .{ .profile = .streaming });
+    try db.putObjectChunk(objectChunkId("small"), "small");
 
-        // A damaged large chunk is refused, and the split leaves main as it was.
-        try db.exec("create temp table saved as select chunk_hash, data from _zova_chunks where size_bytes > 65536 and encoding = 0 limit 1");
-        try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from saved"));
-        try db.exec("update _zova_chunks set data = zeroblob(size_bytes) where chunk_hash = (select chunk_hash from saved)");
-        try std.testing.expectError(error.ObjectCorrupt, db.splitObjectStore(store_path));
-        try db.exec("update _zova_chunks set data = (select data from saved) where chunk_hash = (select chunk_hash from saved)");
+    // A damaged large chunk is refused, and the split leaves main as it was.
+    try db.exec("create temp table saved as select chunk_hash, data from _zova_chunks where size_bytes > 65536 and encoding = 0 limit 1");
+    try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from saved"));
+    try db.exec("update _zova_chunks set data = zeroblob(size_bytes) where chunk_hash = (select chunk_hash from saved)");
+    try std.testing.expectError(error.ObjectCorrupt, db.splitObjectStore(store_path));
+    try db.exec("update _zova_chunks set data = (select data from saved) where chunk_hash = (select chunk_hash from saved)");
 
-        _ = try db.splitObjectStore(store_path);
-        var inlined: InlineCopies = try .take(&db, main_path, tmp.sub_path[0..]);
-        defer inlined.deinit();
-        var readers: [5]*Database = undefined;
-        readers[0] = &db;
-        for (&inlined.copies, readers[1..]) |*copy, *reader| reader.* = copy;
-        for (readers) |reader| {
-            var first = try reader.getObject(allocator, streamed);
-            defer first.deinit(allocator);
-            try std.testing.expectEqualSlices(u8, bytes, first.bytes);
-            var second = try reader.getObject(allocator, default);
-            defer second.deinit(allocator);
-            try std.testing.expectEqualSlices(u8, bytes[1..], second.bytes);
-            var chunk = try reader.getObjectChunk(allocator, objectChunkId(loose));
-            defer chunk.deinit(allocator);
-            try std.testing.expectEqualSlices(u8, loose, chunk.bytes);
-            try std.testing.expect(try reader.hasObjectChunk(objectChunkId("small")));
-        }
-
-        // The same for a copy out of the store.
-        try db.exec("update object_store._zova_chunks set data = zeroblob(size_bytes) where chunk_hash = (select chunk_hash from saved)");
-        const damaged = try testingDbPath(&buffers[2], tmp.sub_path[0..], "profiles-damaged.zova");
-        try std.testing.expectError(error.ObjectCorrupt, db.backupTo(damaged, .{}));
-        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(defaultIo(), damaged, .{}));
+    _ = try db.splitObjectStore(store_path);
+    var inlined: InlineCopies = try .take(&db, main_path, tmp.sub_path[0..]);
+    defer inlined.deinit();
+    var readers: [5]*Database = undefined;
+    readers[0] = &db;
+    for (&inlined.copies, readers[1..]) |*copy, *reader| reader.* = copy;
+    for (readers) |reader| {
+        var first = try reader.getObject(allocator, streamed);
+        defer first.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, bytes, first.bytes);
+        var second = try reader.getObject(allocator, default);
+        defer second.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, bytes[1..], second.bytes);
+        var chunk = try reader.getObjectChunk(allocator, objectChunkId(loose));
+        defer chunk.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, loose, chunk.bytes);
+        try std.testing.expect(try reader.hasObjectChunk(objectChunkId("small")));
     }
+
+    // The same for a copy out of the store.
+    try db.exec("update object_store._zova_chunks set data = zeroblob(size_bytes) where chunk_hash = (select chunk_hash from saved)");
+    const damaged = try testingDbPath(&buffers[2], tmp.sub_path[0..], "profiles-damaged.zova");
+    try std.testing.expectError(error.ObjectCorrupt, db.backupTo(damaged, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(defaultIo(), damaged, .{}));
 }
 
 test "failed graph split removes destination and keeps main graph storage" {
@@ -2405,9 +2353,7 @@ test "failed graph split removes destination and keeps main graph storage" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "split-graph-failure-store.zova");
 
-    // Plain WAL: a failed split removes its new store file. A CWAL split
-    // leaves an empty one, which the same split takes again.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.createGraph("broken");
     try db.putGraphNode(.{ .graph_name = "broken", .node_id = "node", .kind = "note" });
@@ -2617,9 +2563,7 @@ test "bound vector store markers roll back with transactions and savepoints" {
 
     try createVectorStore(store_path);
 
-    // Plain WAL: it reads the store's change counter from main's binding
-    // row; CWAL keeps the counter in the store.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
 
@@ -2751,9 +2695,7 @@ test "split vector store moves existing vector storage into a bound store" {
     var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], "split-vector-backup.zova");
 
-    // Plain WAL: under CWAL the backup beside the open `SELECT` fails
-    // with `Misuse`, which is a bug.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.exec("create table documents (vector_id text not null, title text not null)");
     try db.exec("insert into documents (vector_id, title) values ('doc-a', 'kept in main')");
@@ -2838,9 +2780,7 @@ test "open rejects bound object store id mismatch" {
     try createObjectStore(store_two_path);
 
     {
-        // Plain WAL: a CWAL open notices the wrong store file earlier, with
-        // `CommitSetNeedsRepair`.
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         try db.bindObjectStore(store_one_path);
 

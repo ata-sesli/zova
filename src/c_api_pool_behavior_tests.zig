@@ -249,17 +249,11 @@ test "c abi pool writers on a CWAL set write disjoint members in parallel" {
     const vectors = try support.testingDbPath(&buffers[1], tmp.sub_path[0..], "vectors.zova");
     try zova.createVectorStore(vectors);
     {
-        var db = try support.testingCreatePlain(path);
+        var db = try zova.Database.create(path);
         defer db.deinit();
         try db.bindVectorStore(vectors);
-        _ = try support.testingUseWal(&db);
         try db.exec("create table records(id integer primary key, body text not null)");
         try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-    }
-    {
-        var db = try zova.Database.open(path);
-        defer db.deinit();
-        try db.setCommitProtocol(.cwal);
     }
 
     // A short busy timeout: a writer that waited for a whole-set lock would

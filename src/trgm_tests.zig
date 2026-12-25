@@ -478,9 +478,7 @@ test "object vector and graph stores coexist through reopen and backup" {
     try zova.createGraphStore(graph_path);
 
     const object_id = objectId: {
-        // Plain WAL: it counts the store changes in main's binding rows; CWAL
-        // counts them in the stores.
-        var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(main_path);
         defer db.deinit();
         try db.bindObjectStore(object_path);
         try db.bindVectorStore(vector_path);
@@ -940,10 +938,9 @@ fn expectAttachedStoreCount(db: *zova.Database, expected: i64) !void {
 fn expectStoreEpochs(db: *zova.Database, object: i64, vector: i64, graph: i64) !void {
     var stmt = try db.prepare(
         \\select
-        \\  max(case when role = 'object_store' then epoch end),
-        \\  max(case when role = 'vector_store' then epoch end),
-        \\  max(case when role = 'graph_store' then epoch end)
-        \\from _zova_bound_stores
+        \\  (select cast(value as integer) from object_store._zova_meta where key = 'object_epoch'),
+        \\  (select cast(value as integer) from vector_store._zova_meta where key = 'vector_epoch'),
+        \\  (select cast(value as integer) from graph_store._zova_meta where key = 'graph_epoch')
     );
     defer stmt.deinit();
     try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
@@ -1165,7 +1162,7 @@ const TrgmCall = enum { select, trigger, insert_select, values, update };
 /// `call` with its `at`-th write failing. True when it had fewer writes.
 /// Whatever happens, the trigram tables are as before or as after it, and
 /// the database opens.
-fn tripTrgm(protocol: zova.Database.CommitProtocol, call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, at: usize) !bool {
+fn tripTrgm(call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, at: usize) !bool {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1175,7 +1172,7 @@ fn tripTrgm(protocol: zova.Database.CommitProtocol, call: [:0]const u8, by: Trgm
     var now: []u8 = undefined;
     var failed = false;
     {
-        var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = protocol });
+        var db = try zova.Database.create(path);
         defer db.deinit();
         try db.installExtension("trgm");
         try db.sqlite_db.exec(
@@ -1229,17 +1226,17 @@ fn tripTrgm(protocol: zova.Database.CommitProtocol, call: [:0]const u8, by: Trgm
 }
 
 /// `call` with each of its writes failing in turn, however it is called.
-fn tripEveryWrite(protocol: zova.Database.CommitProtocol, call: [:0]const u8) !void {
+fn tripEveryWrite(call: [:0]const u8) !void {
     var wrong: usize = 0;
     for (std.enums.values(TrgmCall)) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
         var at: usize = 1;
         var bad: usize = 0;
         while (true) : (at += 1) {
-            if (tripTrgm(protocol, call, by, in_transaction, kill, at)) |over| {
+            if (tripTrgm(call, by, in_transaction, kill, at)) |over| {
                 if (over) break;
             } else |err| {
                 bad += 1;
-                if (bad == 1) std.debug.print("{t} {s} by {t}, transaction {}, kill {}, write {d}: {t}\n", .{ protocol, call[0..16], by, in_transaction, kill, at, err });
+                if (bad == 1) std.debug.print("{s} by {t}, transaction {}, kill {}, write {d}: {t}\n", .{ call[0..16], by, in_transaction, kill, at, err });
             }
             try std.testing.expect(at < 100);
         }
@@ -1255,28 +1252,16 @@ const trgm_drop_one = "zova_trgm_drop_index('x')";
 
 // One test each: together they need more than 10 minutes on a slow Windows
 // runner, the limit for one test there.
-test "#673: a trigram put happens completely or not at all (CWAL)" {
-    try tripEveryWrite(.cwal, trgm_put_again);
+test "#673: a trigram put happens completely or not at all" {
+    try tripEveryWrite(trgm_put_again);
 }
 
-test "#673: a trigram put happens completely or not at all (plain WAL)" {
-    try tripEveryWrite(.plain_wal, trgm_put_again);
+test "#673: a trigram delete happens completely or not at all" {
+    try tripEveryWrite(trgm_delete_one);
 }
 
-test "#673: a trigram delete happens completely or not at all (CWAL)" {
-    try tripEveryWrite(.cwal, trgm_delete_one);
-}
-
-test "#673: a trigram delete happens completely or not at all (plain WAL)" {
-    try tripEveryWrite(.plain_wal, trgm_delete_one);
-}
-
-test "#673: a trigram index drop happens completely or not at all (CWAL)" {
-    try tripEveryWrite(.cwal, trgm_drop_one);
-}
-
-test "#673: a trigram index drop happens completely or not at all (plain WAL)" {
-    try tripEveryWrite(.plain_wal, trgm_drop_one);
+test "#673: a trigram index drop happens completely or not at all" {
+    try tripEveryWrite(trgm_drop_one);
 }
 
 test "an aggregate over several trgm searches keeps the right text (#674)" {

@@ -63,9 +63,9 @@ zova replication enable --policy backpressure --retention-limit 8589934592 main.
 zova replication disable main.zova
 ```
 
-`enable` needs a CWAL set (a plain WAL set returns `ZOVA_MISUSE`; switch it to
-CWAL first) and a handle that has the set alone: no other handle, no producer,
-outside a transaction. It checkpoints every member, protects every member file
+`enable` needs a database on files (an in-memory database returns
+`ZOVA_MISUSE`) and a handle that has the set alone: no other handle, no
+producer, outside a transaction. It checkpoints every member, protects every member file
 (see [Member-file protection](#member-file-protection)), creates the
 replication state and opens the set again. Enabling an enabled set does
 nothing.

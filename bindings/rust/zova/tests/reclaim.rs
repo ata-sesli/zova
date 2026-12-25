@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use zova::{
-    AutoVacuum, CommitProtocol, CreateOptions, Database, ProgressMember, ReclaimOptions,
+    AutoVacuum, Database, ProgressMember, ReclaimOptions,
     SharedDatabase, Status,
 };
 
@@ -63,26 +63,20 @@ fn reclaim_space_releases_free_pages_in_bounded_steps() {
 
 #[test]
 fn reclaim_space_reports_none_mode_and_works_on_shared_handles() {
-    let path = temp_path("none");
-    {
-        // CWAL refuses VACUUM, so this database is plain WAL.
-        let mut db = Database::create_with_options(
-            &path,
-            CreateOptions {
-                commit_protocol: CommitProtocol::PlainWal,
-                ..CreateOptions::default()
-            },
+    // A set on files refuses `VACUUM`, which changes the mode.
+    let shared = SharedDatabase::create_memory().unwrap();
+    shared
+        .exec(
+            "pragma auto_vacuum = none; vacuum; \
+             create table scratch(data blob); \
+             with recursive n(i) as (select 1 union all select i + 1 from n where i < 300) \
+             insert into scratch select zeroblob(4000) from n; \
+             drop table scratch",
         )
         .unwrap();
-        db.exec("pragma auto_vacuum = none; vacuum").unwrap();
-        free_pages(&mut db);
-    }
-    let shared = SharedDatabase::open(&path).unwrap();
     let members = shared.reclaim_space(ReclaimOptions::default()).unwrap();
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].auto_vacuum, AutoVacuum::None);
     assert_eq!(members[0].pages_released, 0);
     assert!(members[0].free_pages_left > 0);
-    drop(shared);
-    let _ = std::fs::remove_file(&path);
 }

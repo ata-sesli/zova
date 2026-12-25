@@ -30,8 +30,7 @@ pub struct PoolOptions {
     /// 0 selects 4; at most 64.
     pub reader_count: u32,
     /// Number of writer handles, fixed for the life of the pool. 0 selects 1;
-    /// at most 64. More than one needs a CWAL database: on plain WAL the pool
-    /// open fails with [`Status::InvalidArgument`](crate::Status::InvalidArgument).
+    /// at most 64.
     pub writer_count: u32,
     /// Open every handle, the writer included, read-only.
     pub read_only: bool,
@@ -52,8 +51,7 @@ impl PoolOptions {
 /// Writer handles and read-only reader handles on one database file.
 ///
 /// Every handle is opened from the same path, options, extensions and
-/// plugins. On plain WAL there is one writer, and its `begin` starts an
-/// immediate transaction. On CWAL a writer's `begin` is optimistic: it
+/// plugins. A writer's `begin` is optimistic: it
 /// waits for nothing, and when another writer committed a change the
 /// transaction read or wrote first, a statement or the commit fails with
 /// [`Status::Conflict`](crate::Status::Conflict) until the transaction is

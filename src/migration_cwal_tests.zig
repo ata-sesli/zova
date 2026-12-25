@@ -1,6 +1,5 @@
 //! 2.0 migrate (#297): 1.x sources, including Zova 1.6.0 cwal-1 sets, to a
-//! format-16 destination that is CWAL by default or plain WAL on request; and
-//! format-16 sources without CWAL to a CWAL destination (#687).
+//! format-16 CWAL destination; and format-16 sources without CWAL (#687).
 //!
 //! Every test copies retained fixtures into a temporary directory. Sources
 //! must stay byte-identical, and a cwal-1 source gains no `-wal`.
@@ -11,7 +10,6 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 
 const Database = zova.Database;
-const CommitProtocol = Database.CommitProtocol;
 
 const fixture_dir = "tests/fixtures";
 
@@ -147,7 +145,7 @@ fn scalarText(db: *Database, sql: [:0]const u8, buffer: []u8) ![]const u8 {
     return buffer[0..text.len];
 }
 
-fn expectDestination(set: *Set, source: Source, protocol: CommitProtocol) !void {
+fn expectDestination(set: *Set, source: Source) !void {
     // The staged set was enabled with plain SQLite: no WAL content and no
     // CWAL sidecar beside the published files until the first open.
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -165,8 +163,7 @@ fn expectDestination(set: *Set, source: Source, protocol: CommitProtocol) !void 
 
     var db = try Database.open(set.destination);
     defer db.deinit();
-    const expected: CommitProtocol = if (cwal_set.available) protocol else .plain_wal;
-    try std.testing.expectEqual(expected, db.commitProtocol());
+    try std.testing.expectEqual(cwal_set.available, db.cwal_conn != null);
 
     var text_buffer: [256]u8 = undefined;
     try std.testing.expectEqualStrings("ok", try scalarText(&db, "pragma main.quick_check", &text_buffer));
@@ -192,29 +189,27 @@ fn expectDestination(set: *Set, source: Source, protocol: CommitProtocol) !void 
     try std.testing.expectEqualStrings("3", try scalarText(&db, "select count(*) from user_documents", &text_buffer));
 }
 
-test "migrate accepts every 1.x source, including clean cwal-1 sets, as CWAL or plain WAL" {
+test "migrate accepts every 1.x source, including clean cwal-1 sets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     inline for (accepted_sources) |source| {
-        inline for (.{ CommitProtocol.cwal, CommitProtocol.plain_wal }) |protocol| {
-            var set = try setUp(&tmp, source.stem ++ "-" ++ @tagName(protocol), source, &.{});
-            defer set.deinit();
-            const result = zova.migrateDatabase(set.main, set.destination, .{ .commit_protocol = protocol });
-            if (source.cwal1 and !cwal_set.available) {
-                try std.testing.expectError(error.UnsupportedZovaVersion, result);
-            } else {
-                result catch |err| {
-                    std.debug.print("migrating {s} as {s} failed: {s}\n", .{ source.stem, @tagName(protocol), @errorName(err) });
-                    return err;
-                };
-                try expectDestination(&set, source, protocol);
-            }
-            try set.expectUnchanged();
-            // Immutable reads never create a WAL beside a cwal-1 source.
-            if (source.cwal1) {
-                var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
-                try std.testing.expect(!exists(try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{set.main})));
-            }
+        var set = try setUp(&tmp, source.stem, source, &.{});
+        defer set.deinit();
+        const result = zova.migrateDatabase(set.main, set.destination, .{});
+        if (source.cwal1 and !cwal_set.available) {
+            try std.testing.expectError(error.UnsupportedZovaVersion, result);
+        } else {
+            result catch |err| {
+                std.debug.print("migrating {s} failed: {s}\n", .{ source.stem, @errorName(err) });
+                return err;
+            };
+            try expectDestination(&set, source);
+        }
+        try set.expectUnchanged();
+        // Immutable reads never create a WAL beside a cwal-1 source.
+        if (source.cwal1) {
+            var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            try std.testing.expect(!exists(try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{set.main})));
         }
     }
 }
@@ -227,9 +222,7 @@ test "migrate refuses a torn cwal-1 set and leaves it unchanged" {
     var set = try setUp(&tmp, "torn", source, &.{ "cwal1-torn.zova-wal", "cwal1-torn.objects.zova-wal", "cwal1-torn.vectors.zova-wal" });
     defer set.deinit();
 
-    inline for (.{ CommitProtocol.cwal, CommitProtocol.plain_wal }) |protocol| {
-        try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(set.main, set.destination, .{ .commit_protocol = protocol }));
-    }
+    try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(set.main, set.destination, .{}));
     try std.testing.expectEqual(zova.MigrationRefusal.unrecovered_cwal, zova.migrationRefusal(set.main).?);
     try std.testing.expectEqualStrings(
         "this CWAL set has unrecovered transactions; open it once with the Zova 1.6.0 build that created it (-Dexperimental-cwal), close it cleanly, then migrate",
@@ -282,25 +275,22 @@ test "migrate holds off a cwal-1 set whose 1.6.0 writer is open" {
 }
 
 test "migrate refuses a format-16 source that is already what it would write" {
+    if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    inline for (.{ CommitProtocol.cwal, CommitProtocol.plain_wal }) |protocol| {
-        if (protocol == .cwal and !cwal_set.available) continue;
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/zova2-" ++ @tagName(protocol) ++ ".zova", .{tmp.sub_path[0..]}, 0);
-        var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const destination = try std.fmt.bufPrintSentinel(&dest_buffer, ".zig-cache/tmp/{s}/zova2-" ++ @tagName(protocol) ++ "-out.zova", .{tmp.sub_path[0..]}, 0);
-        {
-            var db = try Database.create(path);
-            defer db.deinit();
-            if (cwal_set.available) try db.setCommitProtocol(protocol);
-        }
-        try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(path, destination, .{ .commit_protocol = protocol }));
-        try std.testing.expectEqual(zova.MigrationRefusal.zova2, zova.migrationRefusal(path).?);
-        try std.testing.expect(!exists(destination));
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/zova2.zova", .{tmp.sub_path[0..]}, 0);
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination = try std.fmt.bufPrintSentinel(&dest_buffer, ".zig-cache/tmp/{s}/zova2-out.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
     }
+    try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(path, destination, .{}));
+    try std.testing.expectEqual(zova.MigrationRefusal.zova2, zova.migrationRefusal(path).?);
+    try std.testing.expect(!exists(destination));
     try std.testing.expectEqualStrings(
-        "already a Zova 2 database; use setCommitProtocol to change its commit protocol",
+        "already a Zova 2 database, which needs no migration",
         zova.MigrationRefusal.zova2.message(),
     );
 }
@@ -390,7 +380,7 @@ test "migrate converts a format-16 set without CWAL and leaves it as it was (#68
 
         try zova.migrateDatabase(set.main, set.destination, .{});
         try set.expectUnchanged();
-        try std.testing.expect(try zova.probeCommitProtocol(set.destination) == .cwal);
+        try std.testing.expect(try zova.classifyCommitProtocol(set.destination) == .cwal2);
         // The plan named the files the migration wrote.
         for (plan.members) |member| try std.testing.expect(exists(member.destination_path));
 

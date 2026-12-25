@@ -144,7 +144,7 @@ const private_schema_sql =
 /// stores, extension, tracking of `user_documents` and builds whose state
 /// rows hold the table's tracking (`user_documents`) and its own
 /// (`user_settings`).
-fn expectSchemaOfFreshSet(comptime stem: []const u8, members: []const Member, protocol: Database.CommitProtocol) !void {
+fn expectSchemaOfFreshSet(comptime stem: []const u8, members: []const Member, plain: bool) !void {
     const allocator = testing.allocator;
     var copy = try Copy.init(stem, members);
     defer copy.deinit();
@@ -161,7 +161,7 @@ fn expectSchemaOfFreshSet(comptime stem: []const u8, members: []const Member, pr
             if (std.mem.eql(u8, member.role, "vector_store")) try zova.createVectorStore(path);
             if (std.mem.eql(u8, member.role, "graph_store")) try zova.createGraphStore(path);
         }
-        var db = try Database.createWithOptions(try fresh.path(&buffer, main_member), .{ .commit_protocol = protocol });
+        var db = try Database.create(try fresh.path(&buffer, main_member));
         defer db.deinit();
         for (members) |member| {
             if (member.role.len == 0) continue;
@@ -191,6 +191,10 @@ fn expectSchemaOfFreshSet(comptime stem: []const u8, members: []const Member, pr
             defer build.deinit();
         }
     }
+    if (plain) {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try @import("zova_test_support.zig").testingMakePlain(try fresh.path(&buffer, main_member), .done);
+    }
 
     for (members) |member| {
         var fixture_db = try copy.rawOpen(member);
@@ -206,8 +210,8 @@ fn expectSchemaOfFreshSet(comptime stem: []const u8, members: []const Member, pr
 }
 
 test "format-16 state fixtures: each member's private schema is the one this build writes" {
-    try expectSchemaOfFreshSet(set_b.stem, &set_b.members, .plain_wal);
-    if (cwal_set.available) try expectSchemaOfFreshSet(set_a.stem, &set_a.members, .cwal);
+    try expectSchemaOfFreshSet(set_b.stem, &set_b.members, true);
+    if (cwal_set.available) try expectSchemaOfFreshSet(set_a.stem, &set_a.members, false);
 }
 
 /// Every member of the set reports WAL mode (#292, #293, #465).

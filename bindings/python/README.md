@@ -74,8 +74,7 @@ explicit, copy-forward, publishes a separately validated format-16 destination,
 and never mutates the source. Like `Database.open`, `migrate_database` accepts
 `extension_bundles` and `trust_store_path` for databases with a non-bundled
 extension installed. It also accepts `plugins` (see
-[Low-Level Surfaces](#low-level-surfaces)), and `commit_protocol`: `"cwal"`
-(the default) or `"plain_wal"` for the migrated set.
+[Low-Level Surfaces](#low-level-surfaces)).
 
 ## Local Development
 
@@ -88,9 +87,6 @@ uv run --isolated --with pytest python -m pytest
 
 The native build uses maturin, Cargo, and the Rust `zova` crate. Users do not
 need to locate a shared C library manually.
-
-The CWAL tests skip on a library without CWAL; CI sets
-`ZOVA_REQUIRE_CWAL=1` to make them fail instead.
 
 The Python API is part of the stable 1.x contract described in
 `../../API_STABILITY.md`.
@@ -167,9 +163,8 @@ raises `ZovaError` with `status_name == "ZOVA_READ_ONLY"` for writes.
 - `Pool.close()` drops the pool; handles still checked out stay usable and
   the native pool closes when they are returned. In-memory databases are
   refused. `reader_count` 0 selects 4 and at most 64 are allowed;
-  `writer_count` 0 selects 1 and at most 64 are allowed, more than one only on
-  CWAL (`ZOVA_INVALID_ARGUMENT` on plain WAL); `busy_timeout_ms` 0 selects
-  5000.
+  `writer_count` 0 selects 1 and at most 64 are allowed; `busy_timeout_ms` 0
+  selects 5000.
 
 ## Savepoints
 
@@ -265,20 +260,13 @@ with zova.Database.open("app.zova") as db:
     print(db.bound_store("object").path)
 ```
 
-A new file database is a one-member CWAL set;
-`Database.create(path, commit_protocol="plain_wal")` creates a plain WAL
-database instead. Opening a database from Zova 1.x fails with `ZOVA_MIGRATION_REQUIRED`
-("this database was created by Zova 1.x; run `zova migrate`") and leaves its files unchanged.
+Every database on files uses the cross-file commit protocol (CWAL): a
+transaction that writes several members commits atomically across them.
+Opening a database from Zova 1.x, or one that 2.0.0-alpha.1 created without
+CWAL, fails with `ZOVA_MIGRATION_REQUIRED`, whose message names
+`zova migrate`, and leaves its files unchanged.
 
-The `commit_protocol` property reports the set's commit protocol: `"cwal"` or
-`"plain_wal"`. `set_commit_protocol("cwal")` switches every
-member to WAL mode and the set to the cross-file commit protocol (CWAL), so a
-transaction that writes several members commits atomically across them, and
-`set_commit_protocol("plain_wal")` switches back and leaves every member in WAL
-mode. Switching reopens the handle. The handle must be on a file and the only one
-on the set, outside a
-transaction, with no open child handles or registered SQL functions; register
-SQL functions after switching. A CWAL set allows up to 64 read-write handles and
+A CWAL set allows up to 64 read-write handles and
 any number of read-only ones. Do not open its member files with Python's `sqlite3`
 or another SQLite library in the same process. See `docs/concurrency.md`.
 
@@ -645,7 +633,7 @@ The Python package wraps every function in the C ABI. Beyond the APIs above:
 - `Database.open_for_extension_upgrade` opens without running installed
   extension hooks, so `extension_upgrade` and `extension_rebuild` can repair a
   database whose extension check fails.
-- `Database.create(path, page_size=..., commit_protocol=...)`, `abi_version()`, and the
+- `Database.create(path, page_size=...)`, `abi_version()`, and the
   `verify_extension_bundle`, `trust_extension_bundle` and
   `untrust_extension_bundle` functions.
 

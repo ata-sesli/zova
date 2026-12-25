@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, CheckpointMode, CommitProtocol, CreateOptions, Database, OpenOptions,
+    create_store, CheckpointMode, Database, OpenOptions,
     ProgressMember, SharedDatabase, Status, Step, StoreRole,
 };
 
@@ -18,15 +18,6 @@ fn temp_path(name: &str) -> PathBuf {
     path
 }
 
-/// Fails a CWAL test that found a library built without CWAL when
-/// `ZOVA_REQUIRE_CWAL=1`, so that its early return cannot pass unnoticed.
-fn fail_if_cwal_required() {
-    assert!(
-        std::env::var("ZOVA_REQUIRE_CWAL").as_deref() != Ok("1"),
-        "ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL"
-    );
-}
-
 fn remove_set(path: &PathBuf) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.clone().into_os_string();
@@ -35,67 +26,21 @@ fn remove_set(path: &PathBuf) {
     }
 }
 
-fn create_plain(path: &PathBuf) -> Database {
-    Database::create_with_options(
-        path,
-        CreateOptions {
-            commit_protocol: CommitProtocol::PlainWal,
-            ..CreateOptions::default()
-        },
-    )
-    .unwrap()
-}
-
-#[test]
-fn create_makes_a_cwal_set_by_default_and_plain_wal_on_request() {
-    assert_eq!(
-        CreateOptions::default().commit_protocol,
-        CommitProtocol::Cwal
-    );
-    let default_path = temp_path("create-default");
-    let plain_path = temp_path("create-plain");
-    let default_protocol = {
-        let mut db = Database::create(&default_path).unwrap();
-        db.kv_put(b"n", b"k", b"v").unwrap();
-        db.commit_protocol().unwrap()
-    };
-    if default_protocol == CommitProtocol::PlainWal {
-        // Only a native library without CWAL creates plain WAL by default.
-        fail_if_cwal_required();
+/// The 1.x fixture the packaged crate carries.
+fn format_9_fixture() -> PathBuf {
+    let mut fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let packaged = fixture.join("tests/fixtures/format-9.zova");
+    if packaged.is_file() {
+        return packaged;
     }
-    {
-        let mut db = create_plain(&plain_path);
-        assert_eq!(db.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-    }
-    let mut reopened = Database::open(&default_path).unwrap();
-    assert_eq!(reopened.commit_protocol().unwrap(), default_protocol);
-    assert_eq!(
-        reopened.kv_get(b"n", b"k").unwrap().as_deref(),
-        Some(&b"v"[..])
-    );
-    drop(reopened);
-    let mut reopened = Database::open(&plain_path).unwrap();
-    assert_eq!(
-        reopened.commit_protocol().unwrap(),
-        CommitProtocol::PlainWal
-    );
-    drop(reopened);
-    remove_set(&default_path);
-    remove_set(&plain_path);
+    fixture.push("../../../tests/fixtures/format-9.zova");
+    fixture
 }
 
 #[test]
 fn a_1x_database_is_refused_with_migration_required_and_left_unchanged() {
-    // format-9 is the 1.x fixture the packaged crate carries.
-    let mut fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let packaged = fixture.join("tests/fixtures/format-9.zova");
-    if packaged.is_file() {
-        fixture = packaged;
-    } else {
-        fixture.push("../../../tests/fixtures/format-9.zova");
-    }
     let path = temp_path("format-9");
-    std::fs::copy(&fixture, &path).unwrap();
+    std::fs::copy(format_9_fixture(), &path).unwrap();
     let before = std::fs::read(&path).unwrap();
     let err = Database::open(&path).err().expect("a 1.x database opened");
     assert_eq!(err.status(), Some(Status::MigrationRequired));
@@ -110,14 +55,13 @@ fn a_1x_database_is_refused_with_migration_required_and_left_unchanged() {
 
 #[test]
 fn checkpoint_reports_wal_frames() {
-    let path = temp_path("checkpoint");
-    let mut db = create_plain(&path);
-    db.exec("pragma journal_mode=delete").unwrap();
-    let rollback = db.checkpoint(CheckpointMode::default()).unwrap();
+    let mut memory = Database::create_memory().unwrap();
+    let rollback = memory.checkpoint(CheckpointMode::default()).unwrap();
     assert_eq!(rollback[0].member, ProgressMember::Main);
     assert_eq!(rollback[0].wal_frames, 0);
 
-    db.exec("pragma journal_mode=wal").unwrap();
+    let path = temp_path("checkpoint");
+    let mut db = Database::create(&path).unwrap();
     db.exec("create table rows(x); insert into rows values(1)")
         .unwrap();
     let passive = db.checkpoint(CheckpointMode::Passive).unwrap();
@@ -133,47 +77,7 @@ fn checkpoint_reports_wal_frames() {
 }
 
 #[test]
-fn a_set_outside_cwal_reports_plain_wal() {
-    assert_eq!(CommitProtocol::Cwal.name(), "cwal");
-    assert_eq!(CommitProtocol::PlainWal.name(), "plain_wal");
-
-    let mut memory = Database::create_memory().unwrap();
-    assert_eq!(memory.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-    // An in-memory database cannot change its protocol.
-    match memory.set_commit_protocol(CommitProtocol::Cwal) {
-        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {}
-        Err(err) => {
-            assert_eq!(err.status(), Some(Status::Misuse));
-            assert!(err.to_string().contains("in-memory"), "{err}");
-        }
-        Ok(()) => panic!("an in-memory database switched to CWAL"),
-    }
-
-    let path = temp_path("plain");
-    {
-        let mut db = create_plain(&path);
-        assert_eq!(db.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-        let shared = SharedDatabase::open(&path).unwrap();
-        assert_eq!(shared.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-    }
-    {
-        let mut reader = Database::open_with_options(
-            &path,
-            OpenOptions {
-                read_only: true,
-                ..OpenOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(reader.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-    }
-    remove_set(&path);
-}
-
-/// Runs against any native library: one built without CWAL
-/// refuses both protocols, and a CWAL build switches a set and back.
-#[test]
-fn set_commit_protocol_switches_a_set_or_reports_an_unsupported_library() {
+fn commit_set_statuses_have_their_stable_values_and_names() {
     assert_eq!(
         Status::from_raw(zova_sys::ZOVA_MEMBER_OWNED),
         Status::MemberOwned
@@ -195,78 +99,8 @@ fn set_commit_protocol_switches_a_set_or_reports_an_unsupported_library() {
         Status::CommitSetNeedsRepair.name(),
         "ZOVA_COMMIT_SET_NEEDS_REPAIR"
     );
-
-    let dir = temp_path("commit-protocol-dir");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("set.zova");
-    {
-        let mut db = Database::create(&path).unwrap();
-        match db.set_commit_protocol(CommitProtocol::Cwal) {
-            Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-                let err = db
-                    .set_commit_protocol(CommitProtocol::PlainWal)
-                    .unwrap_err();
-                assert_eq!(err.status(), Some(Status::UnsupportedZovaVersion));
-                drop(db);
-                std::fs::remove_dir_all(&dir).unwrap();
-                fail_if_cwal_required();
-                return;
-            }
-            // CWAL switches every member to WAL mode itself.
-            result => result.unwrap(),
-        }
-        assert_eq!(db.commit_protocol().unwrap(), CommitProtocol::Cwal);
-        db.set_commit_protocol(CommitProtocol::PlainWal).unwrap();
-        assert_eq!(db.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-        // Switching back to plain WAL keeps every member in WAL mode.
-        assert_eq!(
-            count(
-                &mut db,
-                "select count(*) from pragma_journal_mode where journal_mode = 'wal'"
-            ),
-            1
-        );
-        // Asking for the protocol the set already has changes nothing.
-        db.set_commit_protocol(CommitProtocol::PlainWal).unwrap();
-        db.exec("create table rows(x); insert into rows values (1)")
-            .unwrap();
-
-        db.begin().unwrap();
-        let err = db.set_commit_protocol(CommitProtocol::Cwal).unwrap_err();
-        assert_eq!(err.status(), Some(Status::ObjectTransactionActive));
-        db.rollback().unwrap();
-
-        db.set_commit_protocol(CommitProtocol::Cwal).unwrap();
-        // A CWAL set admits several writers.
-        drop(Database::open(&path).unwrap());
-        {
-            let reader = Database::open_with_options(
-                &path,
-                OpenOptions {
-                    read_only: true,
-                    busy_timeout_ms: 0,
-                },
-            )
-            .unwrap();
-            drop(reader);
-        }
-        db.exec("insert into rows values (2)").unwrap();
-        db.set_commit_protocol(CommitProtocol::PlainWal).unwrap();
-    }
-    {
-        // A plain set again: two read-write handles open side by side.
-        let shared = SharedDatabase::open(&path).unwrap();
-        let mut second = Database::open(&path).unwrap();
-        second.exec("insert into rows values (3)").unwrap();
-        drop(second);
-        shared.set_commit_protocol(CommitProtocol::Cwal).unwrap();
-        assert_eq!(shared.commit_protocol().unwrap(), CommitProtocol::Cwal);
-        shared
-            .set_commit_protocol(CommitProtocol::PlainWal)
-            .unwrap();
-        assert_eq!(shared.commit_protocol().unwrap(), CommitProtocol::PlainWal);
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(Status::BusySnapshot.raw(), 19);
+    assert_eq!(Status::BusySnapshot.name(), "ZOVA_BUSY_SNAPSHOT");
 }
 
 /// Opens `path` and expects `status` with Zova's message for it.
@@ -277,41 +111,26 @@ fn expect_open_status(path: &std::path::Path, status: Status, text: &str) {
     assert!(err.to_string().contains(text), "{err}");
 }
 
-/// Skips on a native library built without CWAL. CWAL is not offered on
-/// Windows.
 #[cfg(unix)]
 #[test]
 fn cwal_reports_member_owned_and_needs_repair_with_messages() {
     let dir = temp_path("cwal-statuses-dir");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("owned.zova");
-    {
-        let mut db = Database::create(&path).unwrap();
-        match db.set_commit_protocol(CommitProtocol::Cwal) {
-            Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-                drop(db);
-                std::fs::remove_dir_all(&dir).unwrap();
-                fail_if_cwal_required();
-                return;
-            }
-            result => result.unwrap(),
-        }
-    }
+    drop(Database::create(&path).unwrap());
     // A member with a second hard link is refused while the link exists.
     let alias = dir.join("alias.zova");
     std::fs::hard_link(&path, &alias).unwrap();
     expect_open_status(&path, Status::MemberOwned, "hard link");
     std::fs::remove_file(&alias).unwrap();
 
-    // The CWAL flag in the header without CWAL's marker tables.
-    {
-        let mut db = Database::open(&path).unwrap();
-        db.set_commit_protocol(CommitProtocol::PlainWal).unwrap();
-        db.checkpoint(CheckpointMode::Truncate).unwrap();
-    }
+    // The CWAL flag in the header without CWAL's marker tables: a 1.x file
+    // with CWAL's application id, in WAL mode.
+    std::fs::copy(format_9_fixture(), &path).unwrap();
     {
         use std::os::unix::fs::FileExt;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[2, 2], 18).unwrap();
         file.write_all_at(&1_514_362_673u32.to_be_bytes(), 68)
             .unwrap();
     }
@@ -321,17 +140,10 @@ fn cwal_reports_member_owned_and_needs_repair_with_messages() {
 
 /// A CWAL set admits 64 read-write handles; the next read-write open fails
 /// with Busy and the writer-slot message, and a read-only open still works.
-/// Skips on a native library built without CWAL.
 #[test]
 fn cwal_refuses_a_read_write_open_past_the_writer_slot_limit() {
     let path = temp_path("cwal-writer-limit");
     let mut writers = vec![Database::create(&path).unwrap()];
-    if writers[0].commit_protocol().unwrap() != CommitProtocol::Cwal {
-        drop(writers);
-        remove_set(&path);
-        fail_if_cwal_required();
-        return;
-    }
     for _ in 1..64 {
         writers.push(Database::open(&path).unwrap());
     }
@@ -356,7 +168,6 @@ fn count(db: &mut Database, sql: &str) -> i64 {
     statement.column_i64(0).unwrap()
 }
 
-/// Skips on a native library built without CWAL.
 #[test]
 fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     let dir = temp_path("cwal-bound-dir");
@@ -364,8 +175,8 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
     let path = dir.join("main.zova");
     let store = dir.join("objects.zova");
     create_store(StoreRole::Object, &store).unwrap();
-    // Bound before the switch; the set changes its members live below.
-    create_plain(&path)
+    Database::create(&path)
+        .unwrap()
         .bind_store(StoreRole::Object, &store)
         .unwrap();
     let (kept, lost);
@@ -378,15 +189,6 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
             .map(|entry| entry.member)
             .collect();
         assert_eq!(members, [ProgressMember::Main, ProgressMember::ObjectStore]);
-        match db.set_commit_protocol(CommitProtocol::Cwal) {
-            Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-                drop(db);
-                std::fs::remove_dir_all(&dir).unwrap();
-                fail_if_cwal_required();
-                return;
-            }
-            result => result.unwrap(),
-        }
         // The set admits several writers, and changes its members while
         // another handle has it open; that handle sees each change.
         {
@@ -449,36 +251,12 @@ fn cwal_commits_a_transaction_across_main_and_a_bound_store() {
             assert_eq!(reader.get_object(kept).unwrap(), b"committed with the row");
             assert!(!reader.has_object(lost).unwrap());
         }
-        db.set_commit_protocol(CommitProtocol::PlainWal).unwrap();
     }
     let mut db = Database::open(&path).unwrap();
     assert_eq!(count(&mut db, "select count(*) from rows"), 1);
     assert!(db.has_object(kept).unwrap());
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn a_write_from_a_stale_wal_view_reports_busy_snapshot() {
-    let path = temp_path("busy-snapshot");
-    {
-        let mut writer = create_plain(&path);
-        writer.exec("create table t(x integer)").unwrap();
-        let mut stale = Database::open(&path).unwrap();
-
-        stale.begin().unwrap();
-        stale.exec("select count(*) from t").unwrap();
-        writer.exec("insert into t values (1)").unwrap();
-        let err = stale.exec("insert into t values (2)").unwrap_err();
-        assert_eq!(err.status(), Some(Status::BusySnapshot));
-        assert_eq!(Status::BusySnapshot.raw(), 19);
-        assert_eq!(Status::BusySnapshot.name(), "ZOVA_BUSY_SNAPSHOT");
-
-        // The transaction stays open; rolling back and running again works.
-        stale.rollback().unwrap();
-        stale.exec("insert into t values (2)").unwrap();
-    }
-    remove_set(&path);
 }
 
 /// #296: a read-write open of a main file this process cannot write is a

@@ -6,7 +6,6 @@ const createObjectStore = @import("zova.zig").createObjectStore;
 const createVectorStore = @import("zova.zig").createVectorStore;
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 test "bind and unbind graph store preserve external graph data" {
     var tmp = std.testing.tmpDir(.{});
@@ -18,7 +17,7 @@ test "bind and unbind graph store preserve external graph data" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "bind-graph-store.zova");
     try createGraphStore(store_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("deps");
@@ -40,7 +39,7 @@ test "graph binding rejects nonempty main storage and active transactions" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "graph-reject-store.zova");
     try createGraphStore(store_path);
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.createGraph("local");
     try std.testing.expectError(error.BoundStoreExists, db.bindGraphStore(store_path));
@@ -60,7 +59,7 @@ test "sequential object reader routes through a bound object store" {
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "reader-objects.zova");
     try createObjectStore(store_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -73,38 +72,6 @@ test "sequential object reader routes through a bound object store" {
     try std.testing.expectEqual(output.len, try reader.read(&output));
     try std.testing.expectEqualSlices(u8, payload, &output);
     try std.testing.expectEqual(@as(usize, 0), try reader.read(&output));
-}
-
-test "failed bound object epoch update rolls back the entire caller operation" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "epoch-failure-main.zova");
-    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "epoch-failure-store.zova");
-    try createObjectStore(store_path);
-
-    var db = try testingCreatePlain(main_path);
-    defer db.deinit();
-    try db.bindObjectStore(store_path);
-    try db.exec("create table caller_work (value text not null)");
-    try db.exec(
-        "create temp trigger reject_object_epoch before update of epoch " ++
-            "on main._zova_bound_stores begin select raise(abort, 'epoch update failed'); end",
-    );
-
-    try db.begin();
-    try db.exec("insert into caller_work values ('earlier work')");
-    const payload = "bound object whose epoch update fails";
-    try std.testing.expectError(error.Constraint, db.putObject(payload));
-    try std.testing.expect(!(try db.hasObject(@import("object.zig").objectId(payload))));
-
-    var count = try db.sqlite_db.prepare("select count(*) from caller_work");
-    defer count.deinit();
-    try std.testing.expect((try count.step()) == .row);
-    try std.testing.expectEqual(@as(i64, 1), count.columnInt64(0));
-    try db.rollback();
 }
 
 test "a bind of an already bound store returns BoundStoreExists and keeps the bound store" {
@@ -122,7 +89,7 @@ test "a bind of an already bound store returns BoundStoreExists and keeps the bo
 
     try createObjectStore(old_store_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(old_store_path);
 
@@ -158,7 +125,7 @@ test "object store binding changes are rejected inside active transactions" {
     try createObjectStore(store_one_path);
     try createObjectStore(store_two_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
 
     try db.begin();
@@ -184,7 +151,7 @@ test "object store files are not accepted as main databases" {
     try std.testing.expectError(error.BoundStoreInvalid, Database.open(store_path));
 }
 
-test "binding rows take the lowest free slot and count their own epoch" {
+test "binding rows take the lowest free slot, and the epoch is the store's own" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
@@ -196,7 +163,7 @@ test "binding rows take the lowest free slot and count their own epoch" {
     try @import("zova.zig").createVectorStore(vector_path);
     try createGraphStore(graph_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
 
     try db.bindObjectStore(object_path);
@@ -217,7 +184,7 @@ test "binding rows take the lowest free slot and count their own epoch" {
     var graph_info = (try db.boundGraphStore(std.testing.allocator)).?;
     defer graph_info.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 0), graph_info.graph_epoch);
-    try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|1,vector_store|default|2|0");
+    try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|1|0,vector_store|default|2|0");
 
     // Unbind frees a slot once its row is gone; the next bind takes the
     // lowest free one, whatever its kind held before.
@@ -230,48 +197,6 @@ test "binding rows take the lowest free slot and count their own epoch" {
     try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|2|0,vector_store|default|1|0");
 }
 
-test "a bind with every slot taken returns BoundStoreLimit and leaves the store untouched" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
-    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "limit-main.zova");
-    const graph_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "limit-graph.zova");
-    const object_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "limit-object.zova");
-    try createGraphStore(graph_path);
-    try createObjectStore(object_path);
-
-    var db = try testingCreatePlain(main_path);
-    defer db.deinit();
-    try db.bindGraphStore(graph_path);
-    // Fill slots 2-30 with rows of other names, without store files.
-    try db.exec(
-        \\with recursive n(slot) as (select 2 union all select slot + 1 from n where slot < 30)
-        \\insert into _zova_bound_stores (role, name, slot, path, store_id, bound_set_id, epoch, created_at_unix)
-        \\select 'graph_store', 'store_' || slot, slot, 'unused.zova', printf('%064d', slot), printf('%064d', slot), 0, 0 from n
-    );
-    try std.testing.expectEqual(@as(i64, 30), try scalarInt(&db, "select count(*) from _zova_bound_stores"));
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const before = try std.Io.Dir.cwd().readFileAlloc(io, object_path, std.testing.allocator, .limited(1 << 24));
-    defer std.testing.allocator.free(before);
-    try std.testing.expectError(error.BoundStoreLimit, db.bindObjectStore(object_path));
-    const after = try std.Io.Dir.cwd().readFileAlloc(io, object_path, std.testing.allocator, .limited(1 << 24));
-    defer std.testing.allocator.free(after);
-    try std.testing.expectEqualSlices(u8, before, after);
-
-    var split_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const split_path = try testingDbPath(&split_buffer, tmp.sub_path[0..], "limit-split.zova");
-    try std.testing.expectError(error.BoundStoreLimit, db.splitObjectStore(split_path));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, split_path, .{}));
-    try std.testing.expect((try db.boundObjectStore(std.testing.allocator)) == null);
-    try std.testing.expectEqual(@as(i64, 30), try scalarInt(&db, "select count(*) from _zova_bound_stores"));
-
-    // Freeing one slot makes room again.
-    try db.exec("delete from _zova_bound_stores where slot = 17");
-    try db.bindObjectStore(object_path);
-    try std.testing.expectEqual(@as(i64, 17), try scalarInt(&db, "select slot from _zova_bound_stores where role = 'object_store'"));
-}
-
 test "the format-16 binding table rejects bad slots, names and epochs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -280,7 +205,7 @@ test "the format-16 binding table rejects bad slots, names and epochs" {
     const graph_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "checks-graph.zova");
     try createGraphStore(graph_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(graph_path);
 
@@ -319,7 +244,7 @@ test "open refuses a binding table without the slot column" {
     const graph_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "no-slot-graph.zova");
     try createGraphStore(graph_path);
     {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         try db.bindGraphStore(graph_path);
     }
@@ -351,70 +276,6 @@ fn scalarInt(db: *Database, sql: [:0]const u8) !i64 {
     return stmt.columnInt64(0);
 }
 
-/// Main's binding-row epoch and the attached store's epoch for one store kind.
-fn boundEpochs(db: *Database, comptime kind: []const u8) ![2]i64 {
-    var stmt = try db.prepare("select (select epoch from _zova_bound_stores where role = '" ++ kind ++ "_store')," ++
-        " (select cast(value as integer) from " ++ kind ++ "_store._zova_meta where key = '" ++ kind ++ "_epoch')");
-    defer stmt.deinit();
-    try std.testing.expectEqual(.row, try stmt.step());
-    return .{ stmt.columnInt64(0), stmt.columnInt64(1) };
-}
-
-/// Overwrite a closed store's epoch, as a crash between the commits of main
-/// and the store can leave it.
-fn setStoreEpoch(path: [:0]const u8, comptime kind: []const u8, epoch: i64) !void {
-    var store = try @import("sqlite.zig").Database.open(path);
-    defer store.deinit();
-    var stmt = try store.prepare("update _zova_meta set value = ? where key = '" ++ kind ++ "_epoch'");
-    defer stmt.deinit();
-    var buffer: [24]u8 = undefined;
-    try stmt.bindText(1, try std.fmt.bufPrint(&buffer, "{d}", .{epoch}));
-    try stmt.expectDone();
-}
-
-test "a plain WAL bound set opens with store epochs apart from main, and one write realigns them" {
-    {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
-        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "epoch-gap-main.zova");
-        const object_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "epoch-gap-object.zova");
-        const graph_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "epoch-gap-graph.zova");
-        try createObjectStore(object_path);
-        try createGraphStore(graph_path);
-
-        var epochs: struct { object: i64, graph: i64 } = undefined;
-        {
-            var db = try testingCreatePlain(main_path);
-            defer db.deinit();
-            try db.bindObjectStore(object_path);
-            try db.bindGraphStore(graph_path);
-            _ = try db.putObject("before the crash");
-            try db.createGraph("g");
-            for ([_][]const u8{ "a", "b", "c" }) |node| try db.putGraphNode(.{ .graph_name = "g", .node_id = node, .kind = "n" });
-            epochs = .{ .object = (try boundEpochs(&db, "object"))[0], .graph = (try boundEpochs(&db, "graph"))[0] };
-        }
-
-        // The graph store is three bound writes behind main, the object store
-        // one ahead.
-        try setStoreEpoch(graph_path, "graph", epochs.graph - 3);
-        try setStoreEpoch(object_path, "object", epochs.object + 1);
-
-        var db = try Database.open(main_path);
-        defer db.deinit();
-        try std.testing.expect(try db.hasObject(@import("object.zig").objectId("before the crash")));
-        try std.testing.expect(try db.hasGraphNode("g", "c"));
-        try std.testing.expectEqual([2]i64{ epochs.graph, epochs.graph - 3 }, try boundEpochs(&db, "graph"));
-        try std.testing.expectEqual([2]i64{ epochs.object, epochs.object + 1 }, try boundEpochs(&db, "object"));
-
-        // The next bound write sets the store's epoch from main's row.
-        try db.putGraphNode(.{ .graph_name = "g", .node_id = "d", .kind = "n" });
-        _ = try db.putObject("after the crash");
-        try std.testing.expectEqual([2]i64{ epochs.graph + 1, epochs.graph + 1 }, try boundEpochs(&db, "graph"));
-        try std.testing.expectEqual([2]i64{ epochs.object + 1, epochs.object + 1 }, try boundEpochs(&db, "object"));
-    }
-}
-
 test "a store view gives only the calls of its store's kind" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -427,7 +288,7 @@ test "a store view gives only the calls of its store's kind" {
     try createVectorStore(vectors_path);
     try createGraphStore(graphs_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindNamedStore(.object, "docs", objects_path);
     try db.bindNamedStore(.vector, "images", vectors_path);
@@ -470,7 +331,7 @@ test "several stores of each kind are listed and reached through views" {
     try createObjectStore(object_docs);
     try createGraphStore(graph_social);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindNamedStore(.vector, "images", vector_images);
     try db.bindVectorStore(vector_default);
@@ -558,7 +419,7 @@ test "a transaction across two vector stores and main commits and rolls back ato
     try createVectorStore(default_path);
     try createVectorStore(images_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.exec("create table notes (body text not null)");
     try db.bindVectorStore(default_path);
@@ -608,7 +469,7 @@ test "thirty stores open, take a cross-store transaction, and refuse a thirty-fi
         if (i < 30) name_slices[i] = try std.fmt.bufPrint(&names[i], "s{d}", .{i});
     }
     {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         for (0..30) |i| try db.bindNamedStore(kinds[i % 3], name_slices[i], paths[i]);
         try std.testing.expectError(error.BoundStoreLimit, db.bindNamedStore(.object, "extra", paths[30]));
@@ -693,7 +554,7 @@ test "a set of default stores is still backed up into one file" {
     const backup_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "inline-backup.zova");
     try createVectorStore(vector_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindVectorStore(vector_path);
     try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
@@ -708,15 +569,10 @@ test "a set of default stores is still backed up into one file" {
 }
 
 test "an all-default set with an application table in a store file is refused inline and kept with store_files (#574)" {
-    try expectStoreFilesKeepApplicationTable(.plain_wal);
-    if (comptime @import("database/cwal_set.zig").available) try expectStoreFilesKeepApplicationTable(.cwal);
-}
-
-/// An all-`default` set whose vector store file holds a table Zova does not
-/// own: backup, compact and restore refuse the single-file copy, which would
-/// drop the table, and leave no destination; with `store_files` they copy
-/// each store into its own file and keep the table and its rows (#574).
-fn expectStoreFilesKeepApplicationTable(protocol: Database.CommitProtocol) !void {
+    // The vector store file holds a table Zova does not own: backup, compact
+    // and restore refuse the single-file copy, which would drop the table,
+    // and leave no destination; with `store_files` they copy each store into
+    // its own file and keep the table and its rows.
     const zova = @import("zova.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{});
@@ -735,12 +591,11 @@ fn expectStoreFilesKeepApplicationTable(protocol: Database.CommitProtocol) !void
     try createVectorStore(vector_path);
     try createGraphStore(graph_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(object_path);
     try db.bindVectorStore(vector_path);
     try db.bindGraphStore(graph_path);
-    if (protocol == .cwal) try db.setCommitProtocol(.cwal);
     const object_id = try db.putObject("payload");
     try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
     try db.createGraph("g");
@@ -809,7 +664,7 @@ test "SQL helpers read a named vector store and a named graph store" {
     try createVectorStore(vector_path);
     try createGraphStore(graph_path);
 
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindNamedStore(.vector, "images", vector_path);
     try db.bindNamedStore(.graph, "social", graph_path);

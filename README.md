@@ -30,8 +30,8 @@ explicit, copy-forward probe and migration surfaces (`zova format` and
 `zova_database_migrate` on the C ABI, and aligned APIs in the Rust, Python, Go,
 and JavaScript bindings). Migration writes only to a new, separately validated
 format-16 destination and never mutates the source. The destination uses the
-cross-file commit protocol (CWAL) by default, or plain WAL on request
-(`zova migrate --plain-wal`); a clean Zova 1.6.0 CWAL set migrates too.
+cross-file commit protocol (CWAL). A clean Zova 1.6.0 CWAL set migrates too, and
+so does a 2.0.0-alpha.1 database without CWAL, which Zova no longer opens.
 
 [API stability](API_STABILITY.md) defines the public contract, what 2.0 breaks
 in it, and which 2.0 features are still alpha.
@@ -547,8 +547,6 @@ database no longer opens until it has their new paths:
 
   On Windows, creating a symbolic link needs developer mode or an administrator;
   moving the files back to their recorded paths works as well.
-- On a plain-WAL database, `unbind` and then `bind` with the new path work
-  while the file is missing.
 
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. `bind`,
@@ -583,10 +581,9 @@ fail with `ZOVA_BOUND_STORE_EXISTS`, so unbind the store first. It also rejects
 a bind when the main file already contains rows of that kind, because that would
 hide existing data. Use `split` for that case. The main database records each
 store's identity and a bound-set id. Normal open rejects missing stores, wrong
-stores and marker mismatches instead of silently continuing. On a plain-WAL
-database, `doctor` and `check --deep` report those as `bound_store` diagnostics
-without mutating any file. On a CWAL set they open the whole set like any other
-handle, so a missing store makes them fail as the open does.
+stores and marker mismatches instead of silently continuing. `doctor` and
+`check --deep` open the whole set like any other handle, so a missing store
+makes them fail as the open does.
 
 `backup`, `compact`, and `restore` are bound-store-aware. When every bound
 store is named `default`, they copy its data back into the new destination so
@@ -623,12 +620,9 @@ per successful mutation or batch when a graph store is bound.
 Store management is still explicit: `bind` and `unbind` are rejected while the
 main database has an active transaction or savepoint.
 
-On a CWAL set, the default for new databases, a transaction that writes several
-files commits atomically across them, even across a crash, and a read
-transaction sees every file at one commit. A plain-WAL database gives up both:
-SQLite commits each attached file on its own in WAL mode, so a crash can leave
-some files with a transaction and others without it.
-[Bound stores](docs/concurrency.md#bound-stores) describes both protocols.
+A transaction that writes several files commits atomically across them, even
+across a crash, and a read transaction sees every file at one commit. See
+[Cross-file commit protocol](docs/concurrency.md#cross-file-commit-protocol).
 
 Replacing or restoring a single file of a set outside Zova's APIs is
 unsupported, and open does not detect it. Copy a set with `backup`.
@@ -1192,10 +1186,9 @@ While M is above zero the check is incomplete, never ok: `check --deep` prints
 with code 4, as for an issue. Constraints of Zova's own tables are named by
 their position in the table (`#1`, `#2`, ...), not by their expression.
 
-On a plain-WAL database plain `check` does not verify CHECK constraints. On a
-CWAL set the read-only handle is a query-only SQLite connection, which loads
-them, so there `quick_check` itself fails on a row that breaks one, in `check`,
-`check --deep` and `doctor`, without naming the constraint.
+The read-only handle of these commands is a query-only SQLite connection, which
+loads the CHECK constraints, so `quick_check` itself fails on a row that breaks
+one, in `check`, `check --deep` and `doctor`, without naming the constraint.
 
 `doctor` explains file health and suggests next actions. `salvage --dry-run`
 reports what appears recoverable. Real salvage writes readable, validated data
@@ -1458,9 +1451,8 @@ manifests, vectors, collection lists, and search results are owned by Zova and
 must be freed with the matching `zova_*_free` function.
 
 One `zova_database *` handle is internally serialized. Calls on the same handle
-run one at a time. Multiple handles are the path for true concurrency: a CWAL set
-admits several writers at once, and a plain-WAL database follows normal SQLite
-locking; see
+run one at a time. Multiple handles are the path for true concurrency: a database
+admits several writers at once; see
 [Concurrency with multiple handles](docs/concurrency.md).
 
 The v0.25 C ABI includes opaque-key graph batch mutation and lookup, keyed
@@ -1567,9 +1559,9 @@ contract, including operational rules and a recorded format-9 migration.
 
 Zova does not hide SQLite. SQL remains SQLite SQL, and PRAGMAs remain application
 policy, with one exception: `journal_mode`. Native databases use WAL mode, and
-Zova refuses to open one with a file in any other mode. A plain-WAL database keeps
-SQLite's locking; a CWAL set, the default, adds locks of its own so that several
-writers can commit at once. A CWAL set also refuses PRAGMAs that would take a file
+Zova refuses to open one with a file in any other mode. Its cross-file commit
+protocol adds locks of its own, so that several writers can commit at once. A
+native database also refuses PRAGMAs that would take a file
 out of its protocol, such as a change of `application_id`, which marks the set.
 
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11

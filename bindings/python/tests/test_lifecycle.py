@@ -1,4 +1,3 @@
-import os
 import sqlite3
 
 import pytest
@@ -410,10 +409,6 @@ def test_savepoint_context_ends_the_transaction_it_started(tmp_path):
             running.close()
             db.exec("insert into t values (1)")
         assert rows() == "11"
-
-        if db.commit_protocol != "cwal":
-            assert os.environ.get("ZOVA_REQUIRE_CWAL") != "1"
-            return
 
         def conflict():
             with pytest.raises(zova.ZovaError) as exc:
