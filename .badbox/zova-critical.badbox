@@ -228,6 +228,63 @@ rule zig/bind-without-left-wal-check for zig {
   }
 }
 
+# #751: an enable and a disable of replication recorded that they had begun, then
+# met a member file they could not write. The undo met it too, and no open could
+# go on until the file was writable.
+rule zig/transition-without-writable-check for zig {
+  summary "A replication transition starts without looking for files it cannot write"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\brollBackReplication$"
+  where group lacks any {
+    code(conn, what) `requireTransitionFiles(conn, what)`
+    code(conn, err) `unwritableTransitionDetail(conn, err)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `requireTransitionFiles` before the node state is written; an undo at open names the file with `unwritableTransitionDetail`"
+    evidence "transitions without the check"
+  }
+}
+
+# #707, #753: an enable or a disable of replication went by the set's member page
+# while it still listed the store of a bind that died. That store ended up
+# protected, listed by no database, and no other database could bind it.
+rule zig/transition-keeps-dead-bind for zig {
+  summary "A replication transition starts without undoing a dead bind"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\brequireTransitionFiles$"
+  where group lacks any {
+    code(conn) `undoDeadBind(conn)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `undoDeadBind` first; the member page can still list the store of a bind that died"
+    evidence "transitions without the undo"
+  }
+}
+
+# #754: a bind claimed whatever was at the path. A missing file was created empty,
+# where another database's store belonged, and that database then failed.
+rule zig/claim-without-file-check for zig {
+  summary "A bind claims a store file before looking at what is there"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)prepareStore$"
+  where group lacks any {
+    code(path, identity) `cwal_set.refuseOtherFile(path, identity)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `refuseOtherFile` first; the claim and SQLite's open create files at the path"
+    evidence "claims without the check"
+  }
+}
+
 # #716: a bind put the commit marker of a store that another set still listed back
 # to 0. The bind died, and that set's recovery dropped part of a commit.
 rule zig/marker-reset-without-list-check for zig {
@@ -279,6 +336,77 @@ rule zig/graph-rows-copied-without-key for zig {
     severity warning
     message "Applications store node and edge keys; copy the key column, first in the list"
     evidence "copies that number graph rows again"
+  }
+}
+
+# #738: a call opened its own savepoint, which started the transaction. After a
+# conflict it only rolled back to that savepoint, so the handle returned
+# `Conflict` for everything until the application rolled back.
+rule zig/own-savepoint-start-unseen for zig {
+  summary "A call opens its own savepoint without seeing whether that starts the transaction"
+  find code(db, name) `db.savepoint(name)`
+  where text(name) matches "^(\"|[a-z_]+_savepoint$)"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "After a conflict, a call has to end the transaction it started; use `startSavepoint` and `undoSavepoint`"
+    evidence "savepoints of the call's own"
+  }
+}
+
+# #749: `migrate` reserved its new names without looking for what a deleted
+# database left there. SQLite replayed that database's WAL into the migrated
+# file, and beside its prepares or replication state the new set did not open.
+rule zig/migration-name-without-left-check for zig {
+  summary "A migration takes a file name without checking what was left there"
+  find code(owner, args...) `owner.reserve(args)`
+  where text(owner) matches "\\bpublication\\b"
+  where group lacks any {
+    code(main) `copy_files.checkName(main, null)`
+    code(path, main) `@import("database/copy_files.zig").checkName(path, main)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A deleted database can have left a WAL, prepares or replication state here; call `copy_files.checkName` first"
+    evidence "names reserved without the check"
+  }
+}
+
+# #756: the copy's stores kept a pointer to main's name, and the call that gave
+# main another file freed that name. A second compact was refused by mistake.
+rule zig/shared-main-name-freed for zig {
+  summary "The copy's main file is replaced together with the name its stores point into"
+  find code(owner) `owner.main.deinit()`
+  # No pattern matches the assignment. A copy that ends drops its stores, too.
+  where group lacks any {
+    code(files) `files.dropStores()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The stores' `use` points into main's `final`; keep it, and replace only the unfinished file"
+    evidence "main's names freed while the copy goes on"
+  }
+}
+
+# #758: the copy of a vector store started a savepoint on the source to hold one
+# snapshot. Under CWAL that fails beside an open query, and so did the backup.
+rule zig/savepoint-on-copy-source for zig {
+  summary "A copy starts a savepoint on the database it reads"
+  find code(callee, name) `callee(name)`
+  where text(callee) matches "\\bsource\\.(savepoint|startSavepoint)$"
+  # Extension salvage starts one on purpose, to undo what a hook writes.
+  where text(name) matches "copy"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A savepoint fails beside an open query under CWAL; let the caller hold one read for the whole copy"
+    evidence "savepoints on the source"
   }
 }
 
@@ -383,6 +511,30 @@ test zig/bind-without-left-wal-check "accepts a bind that checks first" {
   input "fixtures/good.zig"
   expect findings 0
 }
+test zig/transition-without-writable-check "reports a transition without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/transition-without-writable-check "accepts a check first, and an undo that names the file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/transition-keeps-dead-bind "reports a transition without the undo" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/transition-keeps-dead-bind "accepts an undo first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/claim-without-file-check "reports a claim without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/claim-without-file-check "accepts a check first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
 test zig/marker-reset-without-list-check "reports a reset without the check" {
   input "fixtures/bad.zig"
   expect findings 1
@@ -404,6 +556,38 @@ test zig/graph-rows-copied-without-key "reports a copy that numbers rows again" 
   expect findings 1
 }
 test zig/graph-rows-copied-without-key "accepts a copy of the keys" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/own-savepoint-start-unseen "reports a savepoint whose start is not looked at" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/own-savepoint-start-unseen "accepts startSavepoint and the caller's savepoint" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/migration-name-without-left-check "reports a name taken without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-name-without-left-check "accepts a name that was checked" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/shared-main-name-freed "reports main replaced with its name" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/shared-main-name-freed "accepts main's name kept, and the end of the copy" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/savepoint-on-copy-source "reports a savepoint on the source" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/savepoint-on-copy-source "accepts a copy inside the caller's transaction" {
   input "fixtures/good.zig"
   expect findings 0
 }

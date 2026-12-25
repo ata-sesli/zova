@@ -77,7 +77,10 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
             if (other.kind == move.kind and std.mem.eql(u8, other.name, move.name)) return error.InvalidArgument;
         }
         if (!paths.isZovaPath(move.path)) return error.NotZovaPath;
-        try paths.ensurePathExists(move.path);
+        paths.ensurePathExists(move.path) catch |err| {
+            if (err == error.NotZovaDatabase) filesystem.setDetail(err, "there is no file at {s}; nothing was changed", .{move.path});
+            return err;
+        };
         try filesystem.requireWritableLocal(move.path);
         if (!filesystem.isWritable(move.path)) {
             filesystem.setDetail(error.ReadOnly, "{s} is not writable", .{move.path});

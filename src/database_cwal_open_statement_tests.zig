@@ -144,6 +144,16 @@ pub const Pair = struct {
             try h.putVector("v", "k", .{ .f32 = &.{ 1, 1 } });
         } else if (is(what, "has")) {
             return if (try h.hasVector("v", "a")) "yes" else "no";
+        } else if (is(what, "kv")) {
+            try h.kvPut("ns", "k", "v");
+        } else if (is(what, "keys")) {
+            try h.kvPutMany("ns", &.{ .{ .key = "k", .value = "v" }, .{ .key = "l", .value = "w" } });
+        } else if (is(what, "delete")) {
+            try h.deleteObject(@splat(7));
+        } else if (is(what, "trgm")) {
+            try h.installExtension("trgm");
+        } else if (is(what, "stuck")) {
+            return if (h.sqlite_db.conflicted()) "yes" else "no";
         } else if (is(what, "object")) {
             _ = try h.putObject("some bytes");
         } else if (is(what, "checkpoint")) {
@@ -1044,8 +1054,10 @@ const old_view_cases = [_]Case{
             Pair.Step{ 'a', "exec", "pragma ignore_check_constraints = on; create temp table chk(x check(call('a insert into r select 100 + count(*), ''a'' from vector_store.v'))); insert into chk values (1); pragma ignore_check_constraints = off", ok },
         } ++ left_open ++ .{
             other_commit,
-            // Its integrity check calls the function; the error is the function's.
-            Pair.Step{ 'a', "one", "pragma temp.integrity_check", "SqliteError" },
+            // Its integrity check calls the function in its own read, like a query (#653).
+            Pair.Step{ 'a', "one", "pragma temp.integrity_check", "Conflict" },
+            Pair.Step{ 'a', "one", "pragma temp.quick_check", "Conflict" },
+            Pair.Step{ 'a', "one", "select call('a insert into r select 100 + count(*), ''a'' from vector_store.v')", "Conflict" },
             Pair.Step{ 'a', "one", "select count(*) from r where n > 100", "0" },
         } ++ again),
         .want = "1- 2- 3- 103a",

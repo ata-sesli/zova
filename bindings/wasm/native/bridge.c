@@ -1528,6 +1528,7 @@ static int call_object_stream(int op, reader *r) {
 #ifdef ZOVA_WASM_OPFS
 /* Browser-private exports of the core (src/c_api.zig), not C ABI. */
 extern void *zova_wasm_sqlite_handle(zova_database *database);
+extern zova_status zova_wasm_import_copy(const char *path, zova_message *out_error_message);
 extern zova_status zova_wasm_verify_copy(const char *path, const struct zova_plugin_descriptor_v1 *const *plugins,
     size_t plugin_count, zova_message *out_error_message);
 
@@ -1738,6 +1739,13 @@ static int call_maintenance(int op, reader *r) {
             size_t count = 0;
             const struct zova_plugin_descriptor_v1 *const *plugins = zova_wasm_linked_plugins(&count);
             return zova_wasm_verify_copy("/db.zova", plugins, count, &message);
+        }
+        case 108: {
+            /* Turns an imported CWAL copy into a browser database; no database is open. */
+            PARSED;
+            if (db) return ZOVA_INVALID_ARGUMENT;
+            zova_message_free(&message);
+            return zova_wasm_import_copy("/db.zova", &message);
         }
         case 102: case 103: case 106: {
             /* Install, drop or check one extension. */

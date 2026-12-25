@@ -4355,7 +4355,7 @@ const CliIndexBuildRun = struct {
 
     fn run(self: *CliIndexBuildRun) void {
         defer self.done.store(true, .seq_cst);
-        self.result = runCli(&.{ "zova", "index", "build", "--json", self.path, "create index iv on t(v)" }) catch |err| blk: {
+        self.result = runCli(&.{ "zova", "index", "build", "--json", self.path, "create index iv on big(v)" }) catch |err| blk: {
             self.err = err;
             break :blk null;
         };
@@ -4373,8 +4373,12 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
         defer db.deinit();
         try db.exec(
             \\create table t(id integer primary key, v integer);
+            \\with recursive s(i) as (select 1 union all select i + 1 from s where i < 5000)
+            \\insert into t select i, i % 1009 from s;
+            \\-- Large enough that the stop signal arrives during its build.
+            \\create table big(id integer primary key, v integer);
             \\with recursive s(i) as (select 1 union all select i + 1 from s where i < 500000)
-            \\insert into t select i, i % 1009 from s
+            \\insert into big select i, i % 1009 from s
         );
         // Index builds need change tracking (the Zova SQLite helpers).
         db.trackTable("t", .{ .keys = 1 << 20, .bytes = 1 << 30 }) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
@@ -4445,7 +4449,7 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
     const builds = status_json.value.object.get("builds").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), builds.len);
     try expectJsonString(builds[0].object, "name", "iv");
-    try expectJsonString(builds[0].object, "table", "t");
+    try expectJsonString(builds[0].object, "table", "big");
     try expectJsonString(builds[0].object, "state", "incomplete");
 
     var one = try runCli(&.{ "zova", "index", "status", db_path, "iv" });
@@ -4482,7 +4486,7 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
     {
         var db = try zova.Database.open(db_path);
         defer db.deinit();
-        var stmt = try db.prepare("select group_concat(name, ',') from (select name from sqlite_schema where type = 'index' and tbl_name = 't' order by name)");
+        var stmt = try db.prepare("select group_concat(name, ',') from (select name from sqlite_schema where type = 'index' and tbl_name in ('t', 'big') order by name)");
         defer stmt.deinit();
         _ = try stmt.step();
         try std.testing.expectEqualStrings("ia,iv", stmt.columnText(0));
@@ -8126,6 +8130,46 @@ test "cli migrate explains why it refuses a Zova 2 source" {
     try expectPathMissing(dest_path);
 }
 
+test "cli migrate and its dry run convert a plain-WAL set with named stores (#687)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/set", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const source = try copyStateSet(allocator, dir, "alpha1-named-format-16", &.{ ".zova", ".objects.zova", ".archive.objects.zova", ".images.vectors.zova" });
+    defer allocator.free(source);
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "converted.zova");
+
+    // With plain-WAL output there is nothing to migrate.
+    var plain = try runCli(&.{ "zova", "migrate", "--dry-run", "--json", "--plain-wal", source, dest });
+    defer plain.deinit();
+    try std.testing.expectEqual(@as(u8, 3), plain.code);
+    var plain_json = try parseJson(plain.stdout);
+    defer plain_json.deinit();
+    try expectJsonString(plain_json.value.object, "failure", "NoMigrationPath");
+
+    var dry = try runCli(&.{ "zova", "migrate", "--dry-run", "--json", source, dest });
+    defer dry.deinit();
+    try expectCliCode(&dry, 0);
+    var dry_json = try parseJson(dry.stdout);
+    defer dry_json.deinit();
+    try expectJsonString(dry_json.value.object, "status", "ok");
+    try expectJsonString(dry_json.value.object, "preflight", "passed");
+    try std.testing.expect(dry_json.value.object.get("recovery_directory").? == .null);
+    try expectContains(dry.stdout, "converted.objects.archive.zova");
+    try expectContains(dry.stdout, "converted.vectors.images.zova");
+    try expectPathMissing(dest);
+
+    var text = try runCli(&.{ "zova", "migrate", source, dest });
+    defer text.deinit();
+    try expectCliCode(&text, 0);
+    try expectContains(text.stdout, "commit_protocol: cwal");
+    var check = try runCli(&.{ "zova", "check", "--deep", dest });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+}
+
 test "cli migrate handles unsupported formats and no-verify" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9864,7 +9908,8 @@ test "cli salvage of a healthy database copies everything that the report does n
         try objects.putObjectChunk(zova.objectChunkId("loose chunk"), "loose chunk");
         const large_chunk = try std.testing.allocator.alloc(u8, 1024 * 1024);
         defer std.testing.allocator.free(large_chunk);
-        var chunk_random = std.Random.DefaultPrng.init(712);
+        // Another seed than for `big`, whose first chunk this would be.
+        var chunk_random = std.Random.DefaultPrng.init(718);
         chunk_random.random().bytes(large_chunk);
         try objects.putObjectChunkWithOptions(zova.objectChunkId(large_chunk), large_chunk, .{ .profile = .streaming });
         source.setObjectCompression(.lz4);

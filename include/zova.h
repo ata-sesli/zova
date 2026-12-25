@@ -1111,7 +1111,8 @@ typedef struct zova_convert_sqlite_to_zova_request {
  *
  * Backup and compact write each file as "<its name>.<random>.unfinished" and
  * rename it once the whole copy is complete, the main file last. After a crash
- * such files can be deleted. When another file took a name meanwhile, the call
+ * such files can be deleted. Creating a database file and converting a SQLite
+ * file work the same way. When another file took a name meanwhile, the call
  * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
  * deleted database left a non-empty "-wal" or "-journal" file, or a "-zwal"
  * file with commits, at one of the names, or a "-prep" directory with an
@@ -1339,7 +1340,12 @@ typedef struct zova_database_set_commit_protocol_request {
  * ZOVA_PREPARED_MEMBER_CHANGED and changes nothing. If a deleted database
  * left a "-zwal" file with commits at the name of a file of the set, the call
  * returns ZOVA_COMMIT_SET_NEEDS_REPAIR, names that file in the message and
- * changes nothing. On an enabled set it does nothing.
+ * changes nothing. If this process cannot write a file or directory of the
+ * set, the call returns ZOVA_READ_ONLY, names it in the message and changes
+ * nothing. If another process died in a bind and that bind cannot be undone
+ * now, because a prepared transaction holds the main database, the call
+ * returns ZOVA_BUSY, names the store in the message and changes nothing. On an
+ * enabled set it does nothing.
  * options NULL selects every default. options->policy is a
  * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is
@@ -1350,8 +1356,9 @@ typedef struct zova_database_set_commit_protocol_request {
  *
  * zova_database_disable_replication discards the history, removes the
  * protection and returns the set to cwal-2, with the same preconditions;
- * ZOVA_BUSY while a prepared transaction is outstanding. On a CWAL set
- * without replication it does nothing; a plain WAL set returns ZOVA_MISUSE.
+ * ZOVA_BUSY while a prepared transaction is outstanding, and ZOVA_READ_ONLY
+ * as for the enable. On a CWAL set without replication it does nothing; a
+ * plain WAL set returns ZOVA_MISUSE.
  *
  * zova_database_set_replication_options replaces the policy and limits of an
  * enabled set durably, all of them: a field that is 0, or options NULL,
@@ -2281,7 +2288,9 @@ typedef struct zova_database_list_index_builds_request {
  * member's kind. It fails with ZOVA_BOUND_STORE_EXISTS when a store of that
  * kind and name is already bound, when the file is already bound, and, for
  * the first store of a kind, while the main database still holds data of
- * that kind; zova_database_split_store moves it instead.
+ * that kind; zova_database_split_store moves it instead. A path without a
+ * file, or with one that is no store of member's kind, returns
+ * ZOVA_NOT_ZOVA_DATABASE and is left as it was.
  *
  * zova_database_split_store creates a store file at path, moves the main
  * database's data of member's kind into it in one transaction, binds it as
@@ -2295,9 +2304,12 @@ typedef struct zova_database_list_index_builds_request {
  *
  * Bind, split and unbind need a read-write main database handle
  * (ZOVA_READ_ONLY) outside an explicit transaction
- * (ZOVA_OBJECT_TRANSACTION_ACTIVE), under either commit protocol, on a set
- * without replication (ZOVA_MISUSE). Changing an object store also needs no
- * live object writers or readers on the handle (ZOVA_MISUSE).
+ * (ZOVA_OBJECT_TRANSACTION_ACTIVE), under either commit protocol, with or
+ * without replication. Changing an object store also needs no live object
+ * writers or readers on the handle (ZOVA_MISUSE). In CWAL mode a
+ * bound store that was not writable when the handle opened the set can fail a
+ * bind and a split with ZOVA_READ_ONLY; the message names it and nothing is
+ * changed.
  *
  * zova_database_bound_store_info reports the binding of the store name of
  * member's kind, or returns ZOVA_BOUND_STORE_NOT_FOUND when there is none.

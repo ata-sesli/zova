@@ -184,7 +184,7 @@ impl Database {
     /// Bind, split and unbind need a read-write handle
     /// ([`crate::Status::ReadOnly`]) outside a transaction
     /// ([`crate::Status::ObjectTransactionActive`]), under either commit
-    /// protocol, on a set without replication ([`crate::Status::Misuse`]).
+    /// protocol, with or without replication.
     /// Changing the object store also needs no live object writers or readers
     /// on the handle ([`crate::Status::Misuse`]).
     pub fn bind_store(&mut self, role: StoreRole, path: impl AsRef<Path>) -> Result<()> {

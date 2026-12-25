@@ -763,6 +763,60 @@ test "beginImmediate maps busy when another connection holds write lock" {
     try std.testing.expectError(error.Busy, second.beginImmediate());
 }
 
+test "content PRAGMAs are recognised by name, however it is spelled" {
+    var db = try Database.open(":memory:");
+    defer db.deinit();
+    try db.exec("create table t(v); create index i on t(v)");
+    const Case = struct { []const u8, bool };
+    for ([_]Case{
+        .{ "pragma user_version", true },
+        .{ "PRAGMA User_Version;", true },
+        .{ "pragma main.user_version", true },
+        .{ "pragma \"main\".\"user_version\"", true },
+        .{ "pragma [main].[page_count]", true },
+        .{ "pragma `main` . 'freelist_count'", true },
+        .{ "-- a comment\n/* another */ pragma/**/main/* here */./**/schema_version -- end", true },
+        .{ ";; pragma application_id", true },
+        .{ "\xef\xbb\xbf;\xef\xbb\xbf pragma user_version", true },
+        .{ "pragma table_info(t)", true },
+        .{ "pragma main.table_info = t", true },
+        .{ "pragma table_info(user_version)", true },
+        .{ "pragma table_xinfo('t')", true },
+        .{ "pragma table_list", true },
+        .{ "pragma index_list(t)", true },
+        .{ "pragma index_info(i)", true },
+        .{ "pragma index_xinfo(\"i\")", true },
+        .{ "pragma foreign_key_list(t)", true },
+        .{ "pragma foreign_key_check(t)", true },
+        .{ "pragma integrity_check(1)", true },
+        .{ "pragma quick_check", true },
+        .{ "pragma user_version = 5", false },
+        .{ "pragma main.user_version(5)", false },
+        .{ "pragma application_id = 5", false },
+        .{ "pragma schema_version = 5", false },
+        .{ "pragma data_version", false },
+        .{ "pragma encoding", false },
+        .{ "pragma cache_size", false },
+        .{ "pragma max_page_count", false },
+        .{ "pragma database_list", false },
+        .{ "pragma wal_checkpoint", false },
+        .{ "pragma no_such_pragma(user_version)", false },
+        .{ "pragma user_version_", false },
+        .{ "explain pragma user_version", false },
+        .{ "select user_version from pragma_user_version", false },
+        .{ "select 'pragma user_version'", false },
+        .{ "insert into t values ('pragma user_version')", false },
+    }) |case| {
+        var buffer: [128]u8 = undefined;
+        var stmt = try db.prepare(try std.fmt.bufPrintSentinel(&buffer, "{s}", .{case[0]}, 0));
+        defer stmt.deinit();
+        std.testing.expectEqual(case[1], sqlite.isContentPragma(stmt.handle)) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 test "a query is recognised after everything SQLite accepts before its first word" {
     var db = try Database.open(":memory:");
     defer db.deinit();

@@ -103,13 +103,34 @@ const CurrentSet = struct {
 
 /// Zova 2.0 development sets with replication disabled: cwal-2 sets (#358),
 /// and a cwal-2 and a plain-WAL set with the format-16 state added after
-/// them (M-F16).
+/// them (M-F16). Then a plain-WAL set and a backup of 2.0.0-alpha.1 (#687).
 const current_sets = [_]CurrentSet{
     .{ .members = &.{"cwal2-one-format-16.zova"} },
     .{ .members = &.{ "cwal2-format-16.zova", "cwal2-format-16.objects.zova", "cwal2-format-16.vectors.zova", "cwal2-format-16.graphs.zova" } },
     .{ .members = &.{ "cwal2-state-format-16.zova", "cwal2-state-format-16.objects.zova", "cwal2-state-format-16.vectors.zova", "cwal2-state-format-16.graphs.zova", "cwal2-state-format-16.archive.objects.zova" } },
     .{ .members = &.{ "wal-state-format-16.zova", "wal-state-format-16.objects.zova", "wal-state-format-16.vectors.zova", "wal-state-format-16.graphs.zova" }, .plain_wal = true, .mode = "wal" },
+    .{ .members = &.{ "alpha1-named-format-16.zova", "alpha1-named-format-16.objects.zova", "alpha1-named-format-16.archive.objects.zova", "alpha1-named-format-16.images.vectors.zova" }, .plain_wal = true, .mode = "plain" },
+    .{ .members = &.{"alpha1-backup-format-16.zova"}, .plain_wal = true, .mode = "backup" },
 };
+
+/// A plain-WAL set in the current format migrates to a CWAL set (#687).
+fn checkConversion(allocator: std.mem.Allocator, check: *Check, set: CurrentSet, dir: []const u8, main_path: [:0]const u8) !void {
+    const hashes = try allocator.alloc([32]u8, set.members.len);
+    for (set.members, hashes) |name, *hash| hash.* = try fileSha256(allocator, try pathJoin(allocator, "{s}/{s}", .{ dir, name }));
+    const destination = try pathJoin(allocator, "{s}/converted.zova", .{dir});
+    zova.migrateDatabase(main_path, destination, .{}) catch |err| {
+        check.fail("{s}: migration to CWAL failed ({s})", .{ set.members[0], @errorName(err) });
+        return;
+    };
+    for (set.members, hashes) |name, hash| {
+        const after = try fileSha256(allocator, try pathJoin(allocator, "{s}/{s}", .{ dir, name }));
+        check.record(std.mem.eql(u8, &hash, &after), "{s}: source unchanged", .{name});
+    }
+    var db = try zova.Database.open(destination);
+    defer db.deinit();
+    const mode = try db.kvGet(allocator, "settings", "mode");
+    check.record(db.commitProtocol() == .cwal and mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: migrates to a CWAL set with its data", .{set.members[0]});
+}
 
 fn hasMember(set: MigrationSet, suffix: []const u8) bool {
     for (set.members[1..]) |name| {
@@ -323,6 +344,7 @@ fn elapsedMs(start: std.Io.Timestamp) f64 {
     return if (ns <= 0) 0 else @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_ms);
 }
 
+// badbox-ignore zig/allocations-inside-loop: every allocation is from the arena, which lives as long as the program
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
 
@@ -589,6 +611,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const mode = try db.kvGet(allocator, "settings", "mode");
         check.record(mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: reads its data", .{set.members[0]});
+        if (set.plain_wal and cwal_set.available) try checkConversion(allocator, &check, set, dir, main_path);
     }
 
     check.heading("refused sets", .{});

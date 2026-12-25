@@ -18,7 +18,6 @@ const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 /// A busy handler that reports the first time its handle waits for the
 /// write lock, then holds it there until the test lets it retry.
@@ -90,10 +89,11 @@ test "a bound object put counts an object another handle stored while it waited"
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "put-race-objects.zova");
     try createObjectStore(store_path);
 
+    // Plain WAL: under CWAL a handle waits for the writer lock itself, without
+    // SQLite's busy handler, so `Gate` never sees it wait.
     var first = try testingCreatePlain(main_path);
     defer first.deinit();
     try first.bindObjectStore(store_path);
-    _ = try testingUseWal(&first);
     var second = try Database.open(main_path);
     defer second.deinit();
     const before = try storeEpoch(&first, "object");
@@ -116,6 +116,8 @@ test "a bound graph write that fails inside a caller transaction leaves no part 
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "graph-scope-store.zova");
     try createGraphStore(store_path);
 
+    // Plain WAL: the write to main's binding row, which CWAL does not make,
+    // is what fails here.
     var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
@@ -146,9 +148,10 @@ test "an unbound vector put checks the collection another handle replaced while 
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&buffer, tmp.sub_path[0..], "vector-race-main.zova");
 
+    // Plain WAL: under CWAL a handle waits for the writer lock itself, without
+    // SQLite's busy handler, so `Gate` never sees it wait.
     var first = try testingCreatePlain(main_path);
     defer first.deinit();
-    _ = try testingUseWal(&first);
     try first.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
     var second = try Database.open(main_path);
     defer second.deinit();
@@ -178,7 +181,7 @@ test "an object writer advances its store's epoch once, at finish" {
     const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "writer-epoch-main.zova");
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "writer-epoch-objects.zova");
     try createObjectStore(store_path);
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -236,18 +239,12 @@ const CwalPaths = struct {
         self.graphs = try testingDbPath(&self.buffers[2], tmp.sub_path[0..], "cwal-graphs.zova");
         try createVectorStore(self.vectors);
         try createGraphStore(self.graphs);
-        {
-            var db = try testingCreatePlain(self.main);
-            defer db.deinit();
-            try db.bindVectorStore(self.vectors);
-            try db.bindGraphStore(self.graphs);
-            _ = try testingUseWal(&db);
-            try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-            try db.createGraph("g");
-        }
-        var db = try Database.open(self.main);
+        var db = try Database.create(self.main);
         defer db.deinit();
-        try db.setCommitProtocol(.cwal);
+        try db.bindVectorStore(self.vectors);
+        try db.bindGraphStore(self.graphs);
+        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+        try db.createGraph("g");
     }
 };
 
@@ -389,13 +386,10 @@ test "under CWAL calls route by the binding list read at open, and a bind routes
     const later_path = try testingDbPath(&later_buffer, tmp.sub_path[0..], "cwal-later.zova");
     try createVectorStore(later_path);
     {
-        // Membership changes only outside CWAL.
         var setup = try Database.open(paths.main);
         defer setup.deinit();
-        try setup.setCommitProtocol(.plain_wal);
         try setup.bindNamedStore(.vector, "extra", extra_path);
         try (try (try setup.storeView(.vector, "extra")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
-        try setup.setCommitProtocol(.cwal);
     }
     var db = try Database.open(paths.main);
     defer db.deinit();

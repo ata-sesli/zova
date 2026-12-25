@@ -127,19 +127,17 @@ pub fn copyObjectStorage(
     }
 }
 
+/// Inside a transaction of `source`, the caller's or one it began for the
+/// copy, so that the rows and their history are of one snapshot. When this
+/// fails, the caller rolls back what it wrote. A savepoint here would do
+/// neither better, and fails beside an open query under CWAL (#758).
 pub fn copyVectorStorage(
     source: *sqlite.Database,
     source_schema: vector_impl.StorageSchema,
     destination: *sqlite.Database,
     destination_schema: vector_impl.StorageSchema,
 ) Error!void {
-    // Keep row copying and its history/identity copy on one source snapshot.
-    try source.savepoint("zova_copy_vector_source");
-    var released = false;
-    defer if (!released) {
-        source.rollbackToSavepoint("zova_copy_vector_source") catch {};
-        source.releaseSavepoint("zova_copy_vector_source") catch {};
-    };
+    std.debug.assert(sqlite.c.sqlite3_get_autocommit(source.handle) == 0);
     if (source.handle != destination.handle) try @import("../vector_maintenance.zig").register(destination);
     var source_vectors = vector_impl.Database{
         .sqlite_db = source,
@@ -195,8 +193,6 @@ pub fn copyVectorStorage(
         // incarnation and retained coverage. A merge is a new destination view.
         if (!destination_has_collection) try copyVectorHistory(source, source_schema, destination, destination_schema, collection.name);
     }
-    try source.releaseSavepoint("zova_copy_vector_source");
-    released = true;
 }
 
 fn copyVectorHistory(source: *sqlite.Database, source_schema: vector_impl.StorageSchema, destination: *sqlite.Database, destination_schema: vector_impl.StorageSchema, name: []const u8) Error!void {

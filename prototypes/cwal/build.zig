@@ -46,9 +46,14 @@ pub fn build(b: *std.Build) void {
     module.addImport("cwal", cwal_module);
     // The bundled SQLite, unmodified, with Zova's production threading flag.
     // SQLITE_ENABLE_SNAPSHOT is not in Zova's build; snapshot reads need it.
-    // SQLITE_MAX_ATTACHED=31 lets a set reach 32 files.
+    // SQLITE_MAX_ATTACHED=31 lets a set reach 32 files. The integrated CWAL
+    // needs Zova's helpers, so it compiles the file that includes SQLite.
+    module.addIncludePath(sqlite_dir);
     module.addCSourceFile(.{
-        .file = b.path("../../vendor/sqlite3.53.4/sqlite3.c"),
+        .file = switch (impl) {
+            .prototype => b.path("../../vendor/sqlite3.53.4/sqlite3.c"),
+            .integrated => b.path("../../src/zova_sqlite.c"),
+        },
         .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_SNAPSHOT", "-DSQLITE_MAX_ATTACHED=31" },
     });
     const exe = b.addExecutable(.{ .name = "cwal", .root_module = module });

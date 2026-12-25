@@ -1,4 +1,5 @@
-//! A backup or compaction killed at each step (#675): a file at the copy's
+//! A backup, compaction, create or conversion killed at each step (#675,
+//! #687): a file at the copy's
 //! final name is a finished copy, and no file left behind opens the
 //! original's stores. Runs in the membership suite, whose build has the
 //! CWAL test hooks.
@@ -156,6 +157,106 @@ test "a copy killed at each step leaves a finished copy or none, and can be repe
             try copy.run(&db, try f.out(), null);
         }
     };
+}
+
+fn createChild(_: [:0]const u8, out: [:0]const u8) !void {
+    var db = try Database.create(out);
+    db.deinit();
+}
+
+fn convertChild(source: [:0]const u8, out: [:0]const u8) !void {
+    try zova.convertSqliteToZova(source, out);
+}
+
+test "a database whose create or conversion is killed at each step is complete or not there (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const steps = [_][]const u8{ "enable_key", "enable_markers", "enable_checkpoints", "enable_flag_commit" };
+    inline for (.{ createChild, convertChild }, .{ "create-initialized", "copy-verified" }) |child_main, first| {
+        for ([_][]const u8{first} ++ steps ++ [_][]const u8{"copy-main-renamed"}) |point| {
+            errdefer std.debug.print("{s}: killed at {s}\n", .{ first, point });
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+            const source = try testingDbPath(&buffers[0], tmp.sub_path[0..], "app.db");
+            const out = try testingDbPath(&buffers[1], tmp.sub_path[0..], "new.zova");
+            {
+                var raw = try sqlite.Database.open(source);
+                defer raw.deinit();
+                try raw.exec("create table t(x); insert into t values (1)");
+            }
+            var child = try cwal_child.spawn(child_main, .{ source, out }, .{ .env = &.{.{ "CWAL_KILL", point }} });
+            try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+
+            const finished = std.mem.eql(u8, point, "copy-main-renamed");
+            try testing.expectEqual(finished, if (tmp.dir.access(io, "new.zova", .{})) |_| true else |_| false);
+            // What is left does not stop a second try.
+            if (!finished) try child_main(source, out);
+            try testing.expect(try zova.probeCommitProtocol(out) == .cwal);
+            var db = try Database.open(out);
+            defer db.deinit();
+            try db.exec("create table if not exists t(x); insert into t values (2)");
+        }
+    }
+}
+
+fn migrateChild(main: [:0]const u8, out: [:0]const u8) !void {
+    try zova.migrateDatabase(main, out, .{});
+}
+
+test "a migration of a plain-WAL set killed at each step leaves a finished copy or none (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const points = [_][]const u8{ "copy-main-copied", "copy-stores-copied", "copy-verified", "enable_key", "enable_markers", "enable_checkpoints", "enable_flag_commit", "copy-finished", "copy-store-renamed", "copy-main-renamed" };
+    for (points) |point| {
+        errdefer std.debug.print("killed at {s}\n", .{point});
+        var f: Fixture = undefined;
+        try f.init(.plain_wal);
+        defer f.deinit();
+        var child = try cwal_child.spawn(migrateChild, .{ try f.main(), try f.out() }, .{ .env = &.{.{ "CWAL_KILL", point }} });
+        try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+
+        try f.tmp.dir.rename("src", f.tmp.dir, "moved", io);
+        try testing.expectEqual(std.mem.eql(u8, point, "copy-main-renamed"), try f.takeCopy());
+        try f.tmp.dir.rename("moved", f.tmp.dir, "src", io);
+
+        // The source is still the plain-WAL set, and migrates again.
+        try testing.expect(try zova.probeCommitProtocol(try f.main()) == .plain_wal);
+        try zova.migrateDatabase(try f.main(), try f.out(), .{});
+        try testing.expect(try f.takeCopy());
+    }
+}
+
+fn switchChild(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.setCommitProtocol(.cwal);
+}
+
+test "migrate and restore read a set whose switch to CWAL stopped before its commit (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "enable_key", "enable_markers", "enable_checkpoints", "enable_flag_commit" }) |point| {
+        errdefer std.debug.print("switch killed at {s}\n", .{point});
+        var f: Fixture = undefined;
+        try f.init(.plain_wal);
+        defer f.deinit();
+        var child = try cwal_child.spawn(switchChild, .{try f.main()}, .{ .env = &.{.{ "CWAL_KILL", point }} });
+        try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+
+        if (std.mem.eql(u8, point, "enable_flag_commit")) {
+            // The switch is committed: the next open for writing finishes it.
+            try testing.expectError(error.CommitSetNeedsRepair, zova.migrateDatabase(try f.main(), try f.out(), .{}));
+            try testing.expectError(error.CommitSetNeedsRepair, zova.restoreBackup(try f.main(), try f.out(), .{ .store_files = true }));
+            try testing.expect(!try f.takeCopy());
+            var db = try Database.open(try f.main());
+            defer db.deinit();
+            try testing.expect(db.commitProtocol() == .cwal);
+            try testing.expect(try db.hasObject(zova.objectId(saved)));
+            continue;
+        }
+        try zova.migrateDatabase(try f.main(), try f.out(), .{});
+        try testing.expect(try f.takeCopy());
+        try zova.restoreBackup(try f.main(), try f.out(), .{ .store_files = true });
+        try testing.expect(try f.takeCopy());
+    }
 }
 
 /// Makes the same copy with another handle while the first one runs.

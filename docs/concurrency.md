@@ -304,7 +304,8 @@ first read of the store, that reader sees the main file from before the commit
 and the store from after it. Each single call still sees only committed data.
 
 The cross-file commit protocol keeps both: a multi-file commit is atomic across
-a crash, and a read transaction sees every member at one commit. Use it, the
+a crash, and a read transaction sees every member at one commit. That holds for
+`BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and `RELEASE` in SQL text too. Use it, the
 default, when transactions must stay consistent across files; plain WAL is
 usable when concurrency matters more than cross-file consistency, with the two
 limits above. (Zova 1.x offered rollback-journal mode for a consistent set
@@ -616,6 +617,38 @@ begins and keeps it until the transaction ends:
   release can be tried again. After any other refusal the writes are gone and
   the transaction is still open: every commit and release fails, until you roll
   back the transaction, or roll back to the savepoint that started it.
+- **`PRAGMA` outside a transaction.** These read every member at one commit,
+  like a query, so they never return what a writer that died left behind:
+  `user_version`, `application_id`, `schema_version`, `page_count`,
+  `freelist_count`, `table_info`, `table_xinfo`, `table_list`, `index_list`,
+  `index_info`, `index_xinfo`, `foreign_key_list`, `foreign_key_check`,
+  `integrity_check` and `quick_check`, with or without a schema name. Inside a
+  transaction they read what the transaction reads. The `pragma_*`
+  table-valued functions are part of a query and follow its rule. Every other
+  `PRAGMA` runs as SQLite runs it: one that sets a value is a write; one that
+  reads a connection setting (`cache_size`, `foreign_keys`) or a property that
+  a commit does not change (`encoding`) has nothing to protect;
+  `wal_checkpoint` cannot run in a transaction; and `data_version` only says
+  that something changed, and may also change for a commit that is then rolled
+  back.
+- **An open `PRAGMA` keeps its view.** A listed `PRAGMA` whose rows are not all
+  read holds every member as it was when the `PRAGMA` started, like a query
+  left open after its transaction ended (see
+  [Statements that overlap on one handle](#statements-that-overlap-on-one-handle)).
+  The handle can still begin a transaction and write. But once another handle
+  has committed to any member since, reads on this handle do not see that
+  commit, and `begin`, `beginImmediate`, a savepoint, every write and
+  `backupTo` fail with `Conflict`; nothing has started then, so there is
+  nothing to roll back. Meanwhile no handle can empty a member's WAL, which
+  grows with every commit. Read the rows to the end, or reset or close the
+  `PRAGMA`, before you go on.
+- **A `PRAGMA` whose `CHECK` constraint writes.** `integrity_check` and
+  `quick_check` evaluate `CHECK` constraints. When one calls an application
+  function that writes on the same handle, that write follows the rules for a
+  write inside a query: if a statement left open keeps an older view and
+  another handle has committed since, the `PRAGMA` fails with `Conflict`, and
+  the function has written nothing. Earlier releases returned a generic SQLite
+  error.
 - **What an optimistic transaction reads.** A transaction started with
   `begin` counts every member of the set as read, because it opens one view of
   all of them. Two such transactions that overlap in time therefore conflict
@@ -634,10 +667,10 @@ begins and keeps it until the transaction ends:
   wait can be long while the stream lasts), or run as Zova calls or SQL
   statements outside a transaction, which count only the members they read.
 - **Choosing.** Use Zova calls outside a transaction for independent writes;
-  they never conflict. Use `beginImmediate` for a transaction that must not
-  fail with `Conflict` and may wait for every member instead. Use `begin` for
-  short transactions, and run them again on `Conflict`, when no other writer
-  commits continuously.
+  they never conflict, except beside an open `PRAGMA` (above). Use
+  `beginImmediate` for a transaction that must not fail with `Conflict` and
+  may wait for every member instead. Use `begin` for short transactions, and
+  run them again on `Conflict`, when no other writer commits continuously.
 - **The strategy never changes within a transaction.** A Zova call or a
   savepoint inside an optimistic transaction stays optimistic, and one inside
   an immediate transaction stays declared on every member.
@@ -673,8 +706,11 @@ On a CWAL set, also:
 - **While a write has rows left,** it keeps its reservations, whatever else runs
   on the handle, so another handle that writes the same member gets `Busy`.
   Another SQL write on the handle becomes a part of it: SQLite saves both when
-  the last of them ends. The write fails with `Conflict` at its end if another
-  handle changed something it read.
+  the last of them ends, all of it or nothing, also when they write different
+  members. The write fails with `Conflict` at its end if another handle changed
+  something it read. One statement that writes several members itself, through a
+  `TEMP` trigger, works here with `RETURNING`; without it, run it inside a
+  transaction, or it fails with `Misuse`.
 - **A query while a write has rows left** reads each member when it reaches it,
   not all of them at one commit. It fails with `Conflict` if another handle has
   changed a member that was read before.

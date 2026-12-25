@@ -2962,6 +2962,27 @@ fn keptOverrides(main: [:0]const u8) !usize {
     return node.override_count;
 }
 
+/// Once the override is dropped, main's database file alone, without its
+/// WAL, names the set's own store: the next open lists the stores from the
+/// file. An open also refuses the old source's store, by its owner (#710),
+/// so `AdoptFixture.check` alone would not see a file with the old path.
+fn expectFileRoutes(main: [:0]const u8) !void {
+    if (try keptOverrides(main) != 0) return;
+    var uri_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const uri = try std.fmt.bufPrintSentinel(&uri_buffer, "file:{s}?immutable=1", .{main}, 0);
+    var db: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(db);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(uri.ptr, &db, c.SQLITE_OPEN_READONLY | c.SQLITE_OPEN_URI, null));
+    var stmt: ?*c.sqlite3_stmt = null;
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "select path from _zova_bound_stores where name = 'vec'", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    var real: os.PathBuf = undefined;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const own = try std.fmt.bufPrint(&buffer, "{s}-stores/members/", .{os.realPath(main, &real).?});
+    if (!@import("zova_test_support.zig").testingPathStartsWith(std.mem.span(c.sqlite3_column_text(stmt, 0)), own)) return error.OldPathInFile;
+}
+
 extern "c" fn inotify_init1(flags: c_int) c_int;
 extern "c" fn inotify_add_watch(fd: c_int, path: [*:0]const u8, mask: u32) c_int;
 
@@ -3115,6 +3136,7 @@ fn sweepAdoptionRound(power_loss: bool, reader_first: bool, mutation: [:0]const 
                 .{ if (power_loss) "CWAL_POWERLOSS" else "CWAL_UNUSED", "1" },
             }, &job);
             if (outcome == .failed) return error.ChildFailed;
+            try expectFileRoutes(fixture.main);
             fixture.check(reader_first) catch |err| {
                 if (mutation.len == 0) std.debug.print("path adoption killed {d} events after its commit (power loss {}): {s}\n", .{ after, power_loss, @errorName(err) });
                 return err;
@@ -3258,9 +3280,7 @@ test "path adoption: a second promotion while an override is kept gives each set
 
 test "#416 mutations: an override dropped at the adoption's commit, or before main's database file is settled, is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    if (sweepAdoption(false, false, "path-adopt-drop-early")) |_| {
-        return error.MutationNotCaught;
-    } else |err| std.debug.print("path-adopt-drop-early caught: {s}\n", .{@errorName(err)});
+    try testing.expectError(error.OldPathInFile, sweepAdoption(false, false, "path-adopt-drop-early"));
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "path-adopt-unsettled";
     try expectCaught("path-adopt-unsettled", checkOverrideUntilSettled());
@@ -6287,6 +6307,8 @@ test "#716 a closed database that another program wrote, its store's marker rese
         const j = s.job(s.b);
         const env = [_][2][:0]const u8{ .{ "CWAL_MUTATE", "bind-over-listed" }, .{ "CWAL_KILL", "bind-prepared" } };
         if (!before_bind) try testing.expectEqual(Outcome.killed, runChild(&env, &j));
+        // Not in the same tick of the file system clock as the close (`FileStamp`).
+        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
         {
             // One commit over both files, of which only this one's part is
             // there, as a program that died in it leaves them.
@@ -6559,13 +6581,16 @@ test "#716 a store's marker of 0 without another database's record: the set stay
         try s.init(false, false);
         defer s.deinit();
         try ListedEnd.prepare(.closed, &s);
+        // The close recorded the files' times. A file system's clock may
+        // stand still for some milliseconds, and an edit in that time goes
+        // unseen (`FileStamp`).
+        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
         // As a store that lost its WAL before its first commit was copied.
         {
             var db = try @import("sqlite.zig").Database.openWithFlags(s.store, .read_write);
             defer db.deinit();
             try db.exec("update _zova_cwal_marker set txn = 0 where k = 0");
         }
-        try std.Io.sleep(testing.io, .fromMilliseconds(50), .awake);
         cwal_child.setHooks(&.{.{ "CWAL_MUTATE", mutation }});
         defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
         if (Database.open(s.a)) |opened| {
@@ -6914,6 +6939,11 @@ fn unfinishable(fault_kind: Unfinishable, listed: bool, disable: bool) !void {
         _ = try export_tests.cut(&db);
         for ([_]bool{ true, false }) |unbind| {
             _ = zova.takeErrorDetail(error.Busy);
+            if (builtin.os.tag == .windows and !unbind and fault_kind == .folder_missing) {
+                // On Windows, a bind first looks at the folder's file system.
+                try testing.expectError(error.CantOpen, db.bindNamedStore(.vector, "again", s.store));
+                continue;
+            }
             try testing.expectError(error.Busy, if (unbind) db.unbindNamedStore(.vector, "t") else db.bindNamedStore(.vector, "again", s.store));
             try expectDetail(error.Busy, &.{s.store});
         }
@@ -7229,6 +7259,102 @@ test "#707 a disable that cannot undo a dead bind now fails with Busy, names the
     _ = try export_tests.cut(&db);
     try db.disableReplication();
     try testing.expect(!try cwal_set.isProtected(s.store));
+}
+
+/// Bind the store with another handle of `a` open, killed at event `at`,
+/// enable replication on that handle, then use the store where it belongs:
+/// in `a` if the bind had committed, else in `b`.
+fn enableAfterDeadBind(at: usize, mutation: [:0]const u8) !Outcome {
+    var s: OwnerScenario = undefined;
+    try s.init(false, false);
+    defer s.deinit();
+    var listed = false;
+    var outcome: Outcome = undefined;
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        const job = s.job(s.a);
+        var at_buffer: [24]u8 = undefined;
+        outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", bind_loss_tags }, try crashAtEnv(&at_buffer, at) }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        {
+            cwal_child.setHooks(&.{.{ "CWAL_MUTATE", mutation }});
+            defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+            try db.enableReplication(.{});
+        }
+        if (db.storeView(.vector, "img")) |_| listed = true else |err| if (err != error.BoundStoreNotFound) return err;
+        try testing.expectEqual(listed, try cwal_set.isProtected(s.store));
+        try db.exec("create table after_enable(x)");
+        _ = try export_tests.cut(&db);
+    }
+    if (listed) return outcome;
+    _ = try s.bindB(.closed);
+    try s.checkB(.closed, null);
+    var db = try export_tests.open(s.a);
+    defer db.deinit();
+    try testing.expect(db.replicationEnabled());
+    try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+    return outcome;
+}
+
+test "#753 an enable after another handle's bind died: the store is plain and another database can bind it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (1..max_runs) |at| {
+        errdefer std.debug.print("#753 bind, then an enable, kill at event {d}\n", .{at});
+        if (try enableAfterDeadBind(at, "") == .finished) return testing.expect(at > 1);
+    }
+    return error.SweepTooLong;
+}
+
+/// An outstanding prepare that writes main, or only the store `spare`.
+fn enableOverPrepare(point: [:0]const u8, holds_main: bool) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(false, false);
+    defer s.deinit();
+    const xid: zova.PreparedXid = @splat(7);
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try db.exec("create table p(x)");
+        try db.bindNamedStore(.object, "spare", s.spare);
+        try s.kill(s.a, point);
+        const member: zova.PreparedMember = if (holds_main) .main else .{ .store = .{ .kind = .object, .name = "spare" } };
+        try db.beginPreparable(.{ .writes = &.{member} });
+        if (holds_main) try db.exec("insert into p values (1)") else _ = try (try (try db.storeView(.object, "spare")).objects()).putObject("prepared");
+        _ = try db.prepareTransaction(xid);
+        if (holds_main) {
+            _ = zova.takeErrorDetail(error.Busy);
+            try testing.expectError(error.Busy, db.enableReplication(.{}));
+            try expectDetail(error.Busy, &.{ s.store, "prepared transaction" });
+            try testing.expect(!db.replicationEnabled());
+            try testing.expect(!try cwal_set.isProtected(s.store));
+            // The handle still writes: it resolves the prepare.
+            _ = try db.resolvePrepared(xid, .commit);
+        }
+        try db.enableReplication(.{});
+        try testing.expect(!try cwal_set.isProtected(s.store));
+        if (!holds_main) _ = try db.resolvePrepared(xid, .commit);
+        try db.exec("insert into p values (2)");
+        _ = try export_tests.cut(&db);
+    }
+    _ = try s.bindB(.closed);
+    try s.checkB(.closed, null);
+}
+
+test "#753 an enable beside a prepared transaction undoes a dead bind, or fails with Busy and names the store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "bind-pending", "bind-attached" }) |point| for ([_]bool{ true, false }) |holds_main| {
+        errdefer std.debug.print("#753 bind dies at {s}, prepare holds main={}\n", .{ point, holds_main });
+        try enableOverPrepare(point, holds_main);
+    };
+}
+
+test "#753 mutation: an enable that keeps a dead bind is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (1..max_runs) |at| {
+        if ((enableAfterDeadBind(at, "enable-keeps-dead-bind") catch |err| return if (err == error.ChildFailed) err else {}) == .finished) return error.MutationNotCaught;
+    }
+    return error.SweepTooLong;
 }
 
 test "#706 and #707 mutations: a bind that ignores a left WAL and a disable that keeps a dead bind are caught" {

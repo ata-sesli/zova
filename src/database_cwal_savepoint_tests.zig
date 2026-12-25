@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const zova = @import("zova.zig");
+const membership = @import("database_cwal_membership_tests.zig");
 const sqlite = @import("sqlite.zig");
 const cwal = @import("cwal/cwal.zig");
 const statements = @import("database_cwal_open_statement_tests.zig");
@@ -258,11 +259,13 @@ fn refused(store: bool, how: Refusal, next: []const u8) !void {
     const conn = a.cwal_conn.?;
     const hooks: cwal.TrackingHooks = .{ .ctx = &pair, .commit = refuse, .rollback = ignore };
     if (how == .veto) conn.setTrackingHooks(&hooks);
-    if (how == .no_markers) {
-        try testing.expectError(error.Misuse, a.exec("release zz"));
-    } else if (a.releaseSavepoint("zz")) |_| return error.TestUnexpectedResult else |err| {
+    if (how == .no_markers) membership.setMutation("commit-unmarked");
+    defer membership.setMutation("");
+    if (a.releaseSavepoint("zz")) |_| return error.TestUnexpectedResult else |err| {
         try testing.expect((err == error.Conflict) == (how == .conflict));
+        try testing.expect((err == error.Misuse) == (how == .no_markers));
     }
+    membership.setMutation("");
     conn.setTrackingHooks(null);
     if (write) |*w| {
         w.deinit();

@@ -839,9 +839,7 @@ fn executeSalvage(
     // A store file holding application SQL objects (#574) stays a file of
     // its own, as a named store does.
     const store_files = plan.store_user_sql.len != 0 or try hasNamedStores(allocator, source);
-    // Binding a store needs plain WAL until #295.
-    const protocol: zova.Database.CommitProtocol = if (store_files) .plain_wal else .cwal;
-    var destination = try zova.Database.createWithOptionsAndExtensions(destination_path, .{ .commit_protocol = protocol, .page_size = try pageSize(allocator, source, "") }, registry);
+    var destination = try zova.Database.createWithOptionsAndExtensions(destination_path, .{ .page_size = try pageSize(allocator, source, "") }, registry);
     defer destination.deinit();
     if (store_files) try bindDestinationStores(allocator, source, &destination, destination_path);
 
