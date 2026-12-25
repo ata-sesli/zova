@@ -20,6 +20,7 @@ const testingChmod = @import("zova_test_support.zig").testingChmod;
 const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
 
 const Database = zova.Database;
+const gpa = std.testing.allocator;
 
 const Paths = struct {
     buffers: [5][std.fs.max_path_bytes]u8 = undefined,
@@ -461,7 +462,12 @@ const Unwritable = enum {
 
 /// Permissions are no barrier to root.
 fn skipIfRoot() !void {
-    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+    if (isRoot()) return error.SkipZigTest;
+}
+
+/// Root can write a read-only file.
+fn isRoot() bool {
+    return @import("builtin").os.tag != .windows and std.c.getuid() == 0;
 }
 
 /// The node state file, empty if there is none.
@@ -600,6 +606,161 @@ test "a bind or a split beside a store that was read-only at the open fails with
         defer db.deinit();
         try std.testing.expectEqual(@as(i64, 5), try queryCount(&db, "select count(*) from t"));
         try bind(&db, new, split);
+    };
+}
+
+/// The names in `dir`, sorted, with a hash of each file's bytes; of main's
+/// files the names only (a raw read would drop the locks of the open set).
+fn testingFolder(dir: std.Io.Dir) ![]u8 {
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        var hash: u64 = 0;
+        if (entry.kind == .file and !std.mem.startsWith(u8, entry.name, "main.zova")) {
+            const bytes = try dir.readFileAlloc(std.testing.io, entry.name, gpa, .limited(1 << 26));
+            defer gpa.free(bytes);
+            hash = std.hash.Wyhash.hash(0, bytes);
+        }
+        try names.append(gpa, try std.fmt.allocPrint(gpa, "{s} {t} {x}", .{ entry.name, entry.kind, hash }));
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    return std.mem.join(gpa, "\n", names.items);
+}
+
+/// What is at the path that a call is given instead of a store's file.
+const NotAStore = enum {
+    missing,
+    missing_folder,
+    folder,
+    empty,
+    short,
+    text,
+    sqlite,
+    /// Its WAL has a commit that is not in the file.
+    other_kind,
+    main_database,
+    read_only,
+    dangling_link,
+
+    fn name(self: NotAStore) [:0]const u8 {
+        return if (self == .missing_folder) "nowhere/new.zova" else "new.zova";
+    }
+
+    fn make(self: NotAStore, dir: std.Io.Dir, path: [:0]const u8, kind: zova.StoreKind) !void {
+        const file = std.fs.path.basename(path);
+        switch (self) {
+            .missing, .missing_folder => {},
+            .folder => try dir.createDir(std.testing.io, file, .default_dir),
+            .empty => try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "" }),
+            .short => try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "hello" }),
+            .text => try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = &@as([8192]u8, @splat('z')) }),
+            .sqlite => {
+                var db = try sqlite.Database.open(path);
+                defer db.deinit();
+                try db.exec("create table a(x)");
+            },
+            .other_kind => {
+                if (kind == .graph) try zova.createVectorStore(path) else try zova.createGraphStore(path);
+                var db = try sqlite.Database.open(path);
+                defer db.deinit();
+                try db.exec("pragma journal_mode=wal; pragma user_version=0");
+                _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+            },
+            .main_database => {
+                var db = try Database.create(path);
+                db.deinit();
+            },
+            .read_only => {
+                try testingCreateStore(kind, path);
+                try testingSetReadOnly(path, true);
+            },
+            .dangling_link => try dir.symLink(std.testing.io, "nowhere.zova", file, .{}),
+        }
+    }
+};
+
+fn testingCreateStore(kind: zova.StoreKind, path: [:0]const u8) !void {
+    switch (kind) {
+        .object => try zova.createObjectStore(path),
+        .vector => try zova.createVectorStore(path),
+        .graph => try zova.createGraphStore(path),
+    }
+}
+
+/// A call that is given `what` as a store's file of `kind`: whether it left
+/// the folder as it was.
+fn refusedAsItWas(enabled: bool, kind: zova.StoreKind, call: enum { bind, split, relocate }, what: NotAStore) !bool {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const new = try testingDbPath(&buffers[1], tmp.sub_path[0..], what.name());
+    const old = try testingDbPath(&buffers[2], tmp.sub_path[0..], "old.zova");
+    {
+        var db = try Database.create(main);
+        defer db.deinit();
+        try db.setCommitProtocol(.cwal);
+        if (call == .relocate) {
+            try testingCreateStore(kind, old);
+            try db.bindNamedStore(kind, "s", old);
+        }
+        if (enabled) try db.enableReplication(.{});
+    }
+    try what.make(tmp.dir, new, kind);
+    defer if (what == .read_only) testingSetReadOnly(new, false) catch {};
+
+    var db: ?Database = if (call == .relocate) null else try Database.open(main);
+    defer if (db) |*open| open.deinit();
+    const before = try testingFolder(tmp.dir);
+    defer gpa.free(before);
+    const err = if (switch (call) {
+        .bind => db.?.bindNamedStore(kind, "s", new),
+        .split => if (db.?.splitNamedStore(kind, "s", new)) |_| {} else |err| err,
+        .relocate => if (Database.relocateStores(main, &.{.{ .kind = kind, .name = "s", .path = new }}, .{})) |_| {} else |err| err,
+    }) |_| return error.NotRefused else |err| err;
+    const after = try testingFolder(tmp.dir);
+    defer gpa.free(after);
+    errdefer std.debug.print("{t}, before:\n{s}\nafter:\n{s}\n", .{ err, before, after });
+
+    const expected: zova.Error = switch (what) {
+        .missing_folder, .folder => error.CantOpen,
+        .read_only => error.ReadOnly,
+        .missing => error.NotZovaDatabase,
+        else => switch (call) {
+            .bind => error.NotZovaDatabase,
+            .split => error.DestinationExists,
+            .relocate => if (what == .dangling_link) error.NotZovaDatabase else error.BoundStoreInvalid,
+        },
+    };
+    try std.testing.expectEqual(expected, err);
+    if (expected != error.CantOpen) {
+        const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+        try std.testing.expect(testingDetailHas(detail, new));
+    }
+    if (db) |*open| try open.exec("create table goes_on(x)");
+    return std.mem.eql(u8, before, after);
+}
+
+test "a bind, split or relocation given a file that is no store of the kind leaves the folder as it was (#754)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |enabled| for (std.enums.values(NotAStore)) |what| {
+        if (@import("builtin").os.tag == .windows and what == .dangling_link) continue;
+        if (what == .read_only and isRoot()) continue;
+        for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| {
+            errdefer std.debug.print("{t} {t}, enabled: {}\n", .{ kind, what, enabled });
+            try std.testing.expect(try refusedAsItWas(enabled, kind, .bind, what));
+            // A split creates a missing file.
+            if (what != .missing) try std.testing.expect(try refusedAsItWas(enabled, kind, .split, what));
+            try std.testing.expect(try refusedAsItWas(enabled, kind, .relocate, what));
+        }
     };
 }
 

@@ -3725,8 +3725,9 @@ pub const Database = struct {
     /// moves it instead). Fails with `InvalidArgument` for a name outside
     /// `[a-z][a-z0-9_]{0,31}`, `BoundStoreExists` when `(kind, name)` is
     /// bound or the file is already bound to this database, and
-    /// `BoundStoreLimit` when every slot is taken. The store is attached as
-    /// schema `<kind>_store` for `default` and `<kind>_store_<name>`
+    /// `BoundStoreLimit` when every slot is taken. A path without a file, or
+    /// with one that is no store of `kind`, fails with `NotZovaDatabase` and
+    /// is left as it was. The store is attached as schema `<kind>_store` for `default` and `<kind>_store_<name>`
     /// otherwise. On a CWAL set a bound store that was not writable when this
     /// handle opened the set can fail a bind and a split with `ReadOnly`, the
     /// store named and nothing changed.
@@ -4702,6 +4703,13 @@ pub const Database = struct {
         }
     };
 
+    /// Step 5 of `bindStoreCwal`. A file this call did not create is checked
+    /// before anything is created beside it (#754).
+    fn takeStore(conn: anytype, slot: u8, path: [:0]const u8, identity: StoreIdentityCheck, created: bool) Error!void {
+        if (!created) try cwal_set.refuseOtherFile(path, identity);
+        try cwal_set.prepareStore(conn, slot, path, identity);
+    }
+
     /// Bind (`.bind`) or split out (`.split`) a store of a CWAL set while
     /// other handles keep the set open and writing (#295,
     /// notes/cwal-live-membership.md sections 4.3, 4.4 and 4.6). The named
@@ -4766,10 +4774,10 @@ pub const Database = struct {
         const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
         defer std.heap.c_allocator.free(stored_path);
         const existing = mode == .split and !created;
-        cwal_set.prepareStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind, .unused = existing }) catch |err| {
+        takeStore(conn, slot, stored_path, StoreIdentityCheck{ .db = self, .kind = kind, .unused = existing }, created) catch |err| {
             // Of an existing file, only an unused store is taken.
             if (existing) switch (err) {
-                error.DestinationExists, error.MemberOwned, error.BoundStoreExists => return splitDestinationInUse(path),
+                error.DestinationExists, error.MemberOwned, error.BoundStoreExists, error.NotZovaDatabase => return splitDestinationInUse(path),
                 else => {},
             };
             return err;

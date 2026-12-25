@@ -2288,7 +2288,9 @@ typedef struct zova_database_list_index_builds_request {
  * member's kind. It fails with ZOVA_BOUND_STORE_EXISTS when a store of that
  * kind and name is already bound, when the file is already bound, and, for
  * the first store of a kind, while the main database still holds data of
- * that kind; zova_database_split_store moves it instead.
+ * that kind; zova_database_split_store moves it instead. A path without a
+ * file, or with one that is no store of member's kind, returns
+ * ZOVA_NOT_ZOVA_DATABASE and is left as it was.
  *
  * zova_database_split_store creates a store file at path, moves the main
  * database's data of member's kind into it in one transaction, binds it as

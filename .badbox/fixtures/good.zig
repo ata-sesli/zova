@@ -74,6 +74,7 @@ fn acquireMember(conn: *Conn, path: []const u8, id: []const u8) Error!c_int {
 
 fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
     try cwal_set.refuseLeftStoreWal(path);
+    try cwal_set.refuseOtherFile(path, identity);
     try cwal_set.prepareStore(conn, path);
     try cwal_set.writePendingKey(&self.sqlite_db, path);
 }

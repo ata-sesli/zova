@@ -3257,6 +3257,14 @@ pub fn hasFrames(path: []const u8) Error!bool {
     return @max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size;
 }
 
+/// Whether a set ever claimed the store at `path`: a claim creates its
+/// owner file, which stays.
+pub fn wasClaimed(path: []const u8) bool {
+    var buf: [1100]u8 = undefined;
+    const own = bufPrintZ(&buf, "{s}-cwal-own", .{path}) catch return false;
+    return os.exists(own);
+}
+
 /// A connection to a database that no handle has open, which sees its WAL
 /// and changes no file (`ownMember`). Busy if another connection has it open.
 pub fn readAlone(path: [:0]const u8) Error!*c.sqlite3 {

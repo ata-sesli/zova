@@ -2033,6 +2033,63 @@ fn slotBit(slot: i64) Error!u32 {
     return @as(u32, 1) << @intCast(slot);
 }
 
+/// Before bind step 5: refuse a file at `path` that is not the store the
+/// bind expects while the refusal still leaves no trace (#754). The claim
+/// creates lock files beside the path, and SQLite's open creates a missing
+/// database: an empty file where another database's store is missing makes
+/// that database fail as a damaged set. Changes no file. A store that was
+/// claimed before has its lock files, so `prepareStore` checks it instead,
+/// with the store claimed; so it does with one that another connection
+/// keeps busy.
+pub fn refuseOtherFile(path: [:0]const u8, identity: anytype) Error!void {
+    if (mutated("bind-claims-any-file")) return;
+    const magic = "SQLite format 3\x00";
+    var header: [magic.len]u8 = undefined;
+    switch (try readDatabaseBytes(path, &header, 0)) {
+        .missing => {
+            // `CantOpen` where the directory is missing too.
+            const err = if (paths.ensurePathExists(path)) |_| error.NotZovaDatabase else |err| err;
+            filesystem.setDetail(err, "there is no file at {s}; nothing was bound and nothing was changed", .{path});
+            return err;
+        },
+        .short => return otherFile(path),
+        .full => if (!std.mem.eql(u8, &header, magic)) return otherFile(path),
+    }
+    if (try isProtected(path) or cwal.wasClaimed(path)) return;
+    while (true) {
+        const frames = cwal.hasFrames(path) catch |err| return mapError(err);
+        checkQuietly(path, identity) catch |err| switch (err) {
+            error.Busy, error.Locked => return,
+            else => {
+                // Without frames the file was read without locks. Another
+                // connection may have begun to write it meanwhile.
+                if (!frames and cwal.hasFrames(path) catch false) continue;
+                return err;
+            },
+        };
+        break;
+    }
+    if (filesystem.isWritable(path)) return;
+    filesystem.setDetail(error.ReadOnly, "{s} is not writable; nothing was bound and nothing was changed", .{path});
+    return error.ReadOnly;
+}
+
+fn checkQuietly(path: [:0]const u8, identity: anytype) Error!void {
+    var store = try openQuietly(path);
+    defer store.deinit();
+    try checkIdentity(&store, path, identity);
+}
+
+/// `identity.check`, naming the file it refuses.
+fn checkIdentity(store: *sqlite.Database, path: []const u8, identity: anytype) Error!void {
+    identity.check(store) catch |err| return if (err == error.NotZovaDatabase) otherFile(path) else err;
+}
+
+fn otherFile(path: []const u8) Error {
+    filesystem.setDetail(error.NotZovaDatabase, "{s} is not a Zova store of the kind to bind; nothing was bound", .{path});
+    return error.NotZovaDatabase;
+}
+
 /// Bind step 5 (section 4.3): claim the store file at `path` for `slot`
 /// (`MemberOwned` when another set owns it), then, through a plain
 /// connection outside the set, put it in WAL mode with an empty WAL and its
@@ -2050,7 +2107,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     if (try isProtected(path)) try repairOrphan(conn, slot, path, identity) else try refuseListedStore(conn, slot, path);
     var store = try sqlite.Database.open(path);
     defer store.deinit();
-    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try identity.check(&store);
+    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try checkIdentity(&store, path, identity);
     conn.recordClaim(slot, path) catch |err| return mapError(err);
     try syncFully(&store);
     if (mutated("no-prepare-truncate")) return;
@@ -2201,7 +2258,7 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     {
         var store = try openImmutable(path);
         defer store.deinit();
-        try identity.check(&store);
+        try checkIdentity(&store, path, identity);
     }
     conn.recordClaim(slot, path) catch |err| return mapError(err);
     protect.unprotect(path, null) catch |err| return mapProtectError(err);
