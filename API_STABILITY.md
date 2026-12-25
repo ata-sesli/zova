@@ -27,7 +27,8 @@ below except where it breaks 1.x on purpose:
 - The Go module path ends in `/v2`.
 
 The [2.0.0-alpha.1 release notes](.github/release-notes/v2.0.0-alpha.1.md) list
-every change. Replication, prepared transactions, change tracking and online
+every change, and [Migrating from Zova 1.x to 2.0](docs/migrating-to-2.0.md) says
+what to do about each one and lists every removed symbol. Replication, prepared transactions, change tracking and online
 index builds are alpha surfaces, described below.
 
 The separate `zova-wasm` browser package was experimental from rc.3 through

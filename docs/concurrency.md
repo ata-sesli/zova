@@ -570,6 +570,57 @@ begins and keeps it until the transaction ends:
   [Pool: writers and readers](#pool-writers-and-readers). Its writers follow
   these same rules.
 
+#### Running a transaction again
+
+After a `Conflict`, roll back and run the whole transaction again, its reads
+included: what it read may have changed. For example in Python:
+
+```python
+def move_points(db, source, target, points, attempts=10):
+    for attempt in range(attempts):
+        try:
+            db.begin()
+            db.exec(f"update accounts set points = points - {int(points)} where id = {int(source)}")
+            db.exec(f"update accounts set points = points + {int(points)} where id = {int(target)}")
+            db.commit()
+            return
+        except zova.ZovaError as error:
+            try:
+                db.rollback()
+            except zova.ZovaError:
+                pass  # begin failed, so no transaction was open
+            if error.status_name not in ("ZOVA_CONFLICT", "ZOVA_BUSY") or attempt + 1 == attempts:
+                raise
+```
+
+Limit the attempts, and use `beginImmediate` for a transaction that keeps losing.
+A `Conflict` from `begin` itself means that an older query is still open on the
+handle; trying again does not help until that query is finished or closed.
+
+#### What CWAL costs
+
+Measured for the 2.0 pre-releases on one Linux computer (btrfs on an SSD) against
+the same database in plain WAL mode, which works like 1.x's WAL mode. Take them
+as proportions, not as promises:
+
+| | CWAL | Plain WAL |
+| --- | --- | --- |
+| Small commit, one file | 4.8 ms | 4.9 ms |
+| Commit of 1,000 writes, one file | 9.4 ms | 9.8 ms |
+| Open, one file, no other handle open | 8 to 9 ms | about 3 to 5 ms |
+| Open after a crash, one file | about twice plain WAL | |
+| Open after a crash, 30 stores | 224 ms | 48 ms |
+
+- **Commits.** Each file that a transaction writes is synced to disk once, under
+  both protocols. A write to a bound store syncs that store only; plain WAL also
+  syncs the main file.
+- **Opening** syncs a small shared file once when no other handle has the database
+  open. Keep a handle open, or use a pool, instead of opening the database for
+  each operation.
+- **macOS.** Each of these syncs is an `F_FULLFSYNC`, which also empties the
+  drive's own cache and is slower than an ordinary `fsync`.
+- **Windows** has not been measured.
+
 ### Statements that overlap on one handle
 
 One handle can step a statement while another has rows left: a write inside a
