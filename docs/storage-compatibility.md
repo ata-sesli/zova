@@ -1106,18 +1106,25 @@ main and in each store file.
 
 ### Names a deleted database used
 
-A database that was deleted without its companion files can leave commits at
-its name. `backupTo`, `compactTo` and `restoreBackup` fail with
-`DestinationExists` (`ZOVA_DESTINATION_EXISTS`) before they write anything when
-one of these is there:
+A database that was deleted without its companion files can leave commits, or
+the state of its replication, at its name. `backupTo`, `compactTo` and
+`restoreBackup` fail with `DestinationExists` (`ZOVA_DESTINATION_EXISTS`) before
+they write anything when one of these is there:
 
 - a non-empty `-wal` or `-journal` at the name of any new file,
 - a `-zwal` with commits, the WAL of a replicating database, at the name of any
-  new file, or
+  new file,
 - a `-prep/` directory with a prepared transaction that was neither committed
-  nor rolled back (`<id>.zprep`), at the name of the new main file.
+  nor rolled back (`<id>.zprep`), at the name of the new main file,
+- a `-cwal-own` at the name of a new store file, when it names another database
+  than the copy's as the one the deleted store belonged to, or
+- a `-node` file, a `-repl/` directory or a `-standby/` directory at the name of
+  the new main file. A replicating database leaves the first two, also when it
+  was closed cleanly, and a standby leaves the third. A copy beside them would
+  not open, or not read-only.
 
-`convertSqliteToZova` fails in the same way for the last two. The message names
+`convertSqliteToZova` writes no store file. It fails in the same way for a
+`-zwal`, a `-prep/` directory and the files of the last item. The message names
 the file or directory, and Zova never changes or deletes it. Delete it if you no
 longer need what it holds, or use another name.
 
@@ -1127,9 +1134,11 @@ A `-prep/` directory that is empty or holds only finished prepares, and a
 held them: without that file Zova cannot tell. A `-prep/` directory that Zova
 cannot read fails with `CantOpen`.
 
-`Database.create` does not make these two checks. Beside unresolved prepared
-transactions it fails with `CommitSetNeedsRepair`. Beside a `-zwal` with
-commits it succeeds, but `enableReplication` on that database fails with
+`Database.create` fails with `DestinationExists`, too, but only beside what
+would stop the new database from opening: unresolved prepared transactions, a
+`-standby/` directory, or a `-repl/` directory without its `-node` file. It
+leaves no file then. (2.0.0-alpha.1 failed with other errors and left the new
+file behind.) Beside a `-zwal` with commits it succeeds, but `enableReplication` on that database fails with
 `CommitSetNeedsRepair` and changes nothing until the leftover file is moved
 away or deleted. So does a bind of a store at such a name into a
 replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no

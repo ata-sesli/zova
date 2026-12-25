@@ -639,8 +639,10 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// The destination gets its name once it is complete, as `backupTo` describes.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
-/// database left a `-prep` directory with an unresolved prepared transaction
-/// or a `-zwal` with commits at `dest_path`, as `Database.backupTo` does.
+/// database left a `-prep` directory with an unresolved prepared transaction,
+/// a `-zwal` with commits, or the `-node`, `-repl` or `-standby` of a
+/// replicating database or standby at `dest_path`, as `Database.backupTo`
+/// does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
     var files: CopyFiles = try .init(dest_path, .convert);
     defer files.deinit();
@@ -1236,6 +1238,11 @@ pub const Database = struct {
     /// database instead of a file-backed one. No database, WAL, or journal
     /// file is created, and the database is reclaimed when its lifetime ends.
     /// Prefer the idiomatic `createMemory` family for that mode.
+    ///
+    /// Fails with `DestinationExists`, and leaves no file, when a deleted
+    /// database left something at `path` beside which the new one would not
+    /// open: a `-prep` directory with an unresolved prepared transaction, a
+    /// `-standby`, or a `-repl` without its `-node`. The message names it.
     pub fn createWithOptionsAndExtensions(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
         try registry.validate();
         try validateCreateOptions(options);
@@ -3285,8 +3292,10 @@ pub const Database = struct {
     /// `DestinationExists`. It fails the same way, before it writes anything,
     /// when a deleted database left a non-empty `-wal` or `-journal`, or a
     /// `-zwal` with commits, at one of the names, or a `-prep` directory
-    /// with an unresolved prepared transaction at `destination_path`; the
-    /// message names it, and Zova never deletes it.
+    /// with an unresolved prepared transaction or the `-node`, `-repl` or
+    /// `-standby` of a replicating database or standby at
+    /// `destination_path`, or at a store's name a `-cwal-own` that names
+    /// another database; the message names it, and Zova never deletes it.
     ///
     /// Fails with `Busy`, before it touches a file, while a write outside a
     /// transaction still runs on this handle, such as an `insert` whose
