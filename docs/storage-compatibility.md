@@ -1154,6 +1154,11 @@ they write anything when one of these is there:
 the file or directory, and Zova never changes or deletes it. Delete it if you no
 longer need what it holds, or use another name.
 
+`zova migrate` of formats 9 through 15 fails in the same way, and its dry run
+reports the failure. Earlier releases did not look: the first open could then
+replay the left `-wal` into the migrated file, whose contents were those of the
+deleted database.
+
 A `-prep/` directory that is empty or holds only finished prepares, and a
 `-zwal` file that is empty or has only its 32-byte header, are not refused. A
 `-zwal` file with commits always is, also when the deleted database file already

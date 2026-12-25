@@ -282,6 +282,26 @@ rule zig/graph-rows-copied-without-key for zig {
   }
 }
 
+# #749: `migrate` reserved its new names without looking for what a deleted
+# database left there. SQLite replayed that database's WAL into the migrated
+# file, and beside its prepares or replication state the new set did not open.
+rule zig/migration-name-without-left-check for zig {
+  summary "A migration takes a file name without checking what was left there"
+  find code(owner, args...) `owner.reserve(args)`
+  where text(owner) matches "\\bpublication\\b"
+  where group lacks any {
+    code(main) `copy_files.checkName(main, null)`
+    code(path, main) `@import("database/copy_files.zig").checkName(path, main)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A deleted database can have left a WAL, prepares or replication state here; call `copy_files.checkName` first"
+    evidence "names reserved without the check"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -404,6 +424,14 @@ test zig/graph-rows-copied-without-key "reports a copy that numbers rows again" 
   expect findings 1
 }
 test zig/graph-rows-copied-without-key "accepts a copy of the keys" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/migration-name-without-left-check "reports a name taken without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-name-without-left-check "accepts a name that was checked" {
   input "fixtures/good.zig"
   expect findings 0
 }

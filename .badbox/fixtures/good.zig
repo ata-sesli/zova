@@ -101,3 +101,8 @@ fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
     , .{schema.prefix()});
     defer insert.deinit();
 }
+
+fn reserveNames(publication: *Publication, main: [:0]const u8) Error!void {
+    try copy_files.checkName(main, null);
+    try publication.reserve(0, main);
+}

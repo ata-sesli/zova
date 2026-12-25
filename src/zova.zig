@@ -939,7 +939,11 @@ pub fn migrateDatabaseInternal(
         try filesystem.requireWritableLocal(main_final.?);
         const cwal_output = options.commit_protocol == .cwal and cwal_set.available;
         if (cwal_output) try filesystem.requireCwal(main_final.?, .main);
-        try ensureDestinationZovaPathAvailable(main_final.?);
+        // Like a copy, a migrated file does not go beside what a deleted
+        // database left: SQLite would replay its WAL into the file, and
+        // beside its prepares or replication state the set does not open.
+        // The reserved names keep new files away until publication.
+        try @import("database/copy_files.zig").checkName(main_final.?, null);
         publication = try @import("database/migration_publication.zig").Publication.init(allocator, destination_path);
         try publication.?.reserve(0, main_final.?);
         for (bindings[0..binding_count], 1..) |*binding, index| {
@@ -947,6 +951,7 @@ pub fn migrateDatabaseInternal(
             allocator.free(binding.final_path);
             binding.final_path = sibling;
             if (cwal_output) try filesystem.requireCwal(sibling, .store);
+            try @import("database/copy_files.zig").checkName(sibling, main_final.?);
             try publication.?.reserve(index, binding.final_path);
         }
         if (fault_hook) |hook| try hook(.after_destination_reservation);

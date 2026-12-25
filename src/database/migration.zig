@@ -972,8 +972,9 @@ pub fn planMigrationSet(
     errdefer allocator.free(recovery_directory);
     const recovery_directory_exists = pathExists(recovery_directory);
     for (members.items, 0..) |*member, index| {
-        ensureDestinationZovaPathAvailable(member.destination_path) catch |err| {
-            if (err == error.DestinationExists) member.destination_exists = true;
+        copy_files.checkName(member.destination_path, if (index == 0) null else destination_path) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            member.destination_exists = pathExists(member.destination_path);
             if (failure == null) failure = err;
         };
         if (index == 0 and recovery_directory_exists and failure == null) failure = error.DestinationExists;
