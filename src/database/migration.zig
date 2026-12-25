@@ -16,6 +16,7 @@ const MigrationStep = @import("types.zig").MigrationStep;
 const backupMainDatabaseReporting = @import("backup.zig").backupMainDatabaseReporting;
 const commit_protocol = @import("commit_protocol.zig");
 const copy_files = @import("copy_files.zig");
+const wal_mode = @import("wal.zig");
 const cwal_set = @import("cwal_set.zig");
 const bound_stores = @import("bound_stores.zig");
 const ProgressCallback = @import("types.zig").ProgressCallback;
@@ -578,8 +579,8 @@ pub fn migrationSiblingPath(allocator: std.mem.Allocator, destination_path: []co
 
 /// How a migration reads its source members.
 pub const SourceAccess = enum {
-    /// Ordinary read-only connections. A 1.x plain source is locked by
-    /// `BEGIN IMMEDIATE` on main, which every 1.x writer takes on each write.
+    /// Ordinary read-only connections, with SQLite's locks on main and every
+    /// store (`SourceLocks`): a 1.x write locks only the files it changes.
     read_only,
     /// `immutable=1` connections, for a clean cwal-1 set: they never read a
     /// WAL, never checkpoint and take no locks, so nothing is written beside
@@ -602,11 +603,12 @@ pub fn convertsToCwal(protocol: @import("types.zig").CommitProtocol) bool {
     return protocol == .cwal and cwal_set.available and !@import("paths.zig").wasm_opfs;
 }
 
-/// SQLite's write lock on main and every store of a format-16 source without
-/// CWAL, in that order, each on a connection of its own: a write there takes
-/// only the lock of the files it changes, and plain WAL commits no file
-/// together with another. Taking the lock also rolls back a rollback journal
-/// that a crash left.
+/// SQLite's write lock on main and every store of a source without CWAL, in
+/// that order, each on a connection of its own: a write there takes only the
+/// lock of the files it changes, and plain WAL commits no file together with
+/// another. Taking the lock also rolls back a rollback journal that a crash
+/// left. `acquire` is for a format-16 source; a 1.x source's stores are locked
+/// one by one with `lockLegacy`.
 pub const SourceLocks = struct {
     held: [1 + @import("types.zig").max_bound_store_slot]sqlite.Database = undefined,
     count: usize = 0,
@@ -629,13 +631,35 @@ pub const SourceLocks = struct {
         errdefer db.deinit();
         // SQLite opens a file that this process cannot write for reading, and
         // BEGIN IMMEDIATE then takes no lock and reports nothing.
-        if (sqlite.c.sqlite3_db_readonly(db.handle, "main") == 1) {
-            @import("filesystem.zig").setDetail(error.ReadOnly, "{s} is not writable, so a migration cannot keep other programs from writing to the set while it copies", .{path});
-            return error.ReadOnly;
-        }
+        if (sqlite.c.sqlite3_db_readonly(db.handle, "main") == 1) return refuseReadOnly(path);
         try db.beginImmediate();
         self.held[self.count] = db;
         self.count += 1;
+    }
+
+    /// Lock one file of a 1.x source, whatever its journal mode. A file that
+    /// this process cannot write is locked too when it uses the rollback
+    /// journal: BEGIN IMMEDIATE then holds a shared lock, and every commit
+    /// waits for that one. In WAL mode no commit does, so it is refused.
+    pub fn lockLegacy(self: *SourceLocks, path: [:0]const u8) Error!void {
+        if (isReadOnlyWal(path)) return refuseReadOnly(path);
+        var db = try sqlite.Database.openWithFlags(path, .read_write);
+        errdefer db.deinit();
+        try setCheckpointOnClose(&db, false);
+        try db.beginImmediate();
+        // Another program can have changed the journal mode before the lock.
+        if (sqlite.c.sqlite3_db_readonly(db.handle, "main") == 1 and try wal_mode.isWal(&db, "main")) return refuseReadOnly(path);
+        // With no commit in the WAL, closing changes nothing in the file and
+        // removes the `-wal` and `-shm` that reading the source made.
+        const wal = sqlite.c.sqlite3_filename_wal(sqlite.c.sqlite3_db_filename(db.handle, "main"));
+        if (try isEmptyOrMissing(std.mem.span(wal))) try setCheckpointOnClose(&db, true);
+        self.held[self.count] = db;
+        self.count += 1;
+    }
+
+    fn setCheckpointOnClose(db: *sqlite.Database, on: bool) Error!void {
+        const rc = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, @intFromBool(!on)), @as(?*c_int, null));
+        if (rc != sqlite.c.SQLITE_OK) return error.SqliteError;
     }
 
     pub fn release(self: *SourceLocks) void {
@@ -646,6 +670,18 @@ pub const SourceLocks = struct {
         }
     }
 };
+
+/// A file in WAL mode that this process cannot write. False for a file that
+/// cannot be read, which its open reports.
+pub fn isReadOnlyWal(path: []const u8) bool {
+    if (@import("filesystem.zig").isWritable(path)) return false;
+    return wal_mode.fileIsWal(path) catch false;
+}
+
+fn refuseReadOnly(path: []const u8) Error {
+    @import("filesystem.zig").setDetail(error.ReadOnly, "{s} is not writable, so a migration cannot keep other programs from writing to the set while it copies", .{path});
+    return error.ReadOnly;
+}
 
 pub fn openMigrationSource(path: [:0]const u8, access: SourceAccess) Error!sqlite.Database {
     return switch (access) {
@@ -703,11 +739,15 @@ pub fn requireCwal1Source(main_path: [:0]const u8) Error!void {
 pub fn requireEmptyWal(member_path: []const u8) Error!void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const wal = std.fmt.bufPrint(&buffer, "{s}-wal", .{member_path}) catch return error.CantOpen;
-    const stat = std.Io.Dir.cwd().statFile(defaultIo(), wal, .{}) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return error.CantOpen,
+    if (!try isEmptyOrMissing(wal)) return error.NoMigrationPath;
+}
+
+fn isEmptyOrMissing(path: []const u8) Error!bool {
+    const stat = std.Io.Dir.cwd().statFile(defaultIo(), path, .{}) catch |err| return switch (err) {
+        error.FileNotFound => true,
+        else => error.CantOpen,
     };
-    if (stat.size != 0) return error.NoMigrationPath;
+    return stat.size == 0;
 }
 
 /// Main's `commit_protocol` metadata value, read through `access`. Another
@@ -735,14 +775,15 @@ fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
 /// The 1.6.0 writer exclusion of a cwal-1 set: an exclusive `flock` on
 /// `<main>-cwal-writer`, which every 1.6.0 writer handle holds while open.
 /// Holding it keeps a 1.6.0 writer out across the cleanliness check and the
-/// copy. A read-only filesystem that has no lock file can have no writer.
+/// copy. Where this process can make no lock file, a program with more rights
+/// still can: `requireNoWriter` tells after the copy.
 pub const Cwal1WriterLock = struct {
     file: ?std.Io.File = null,
 
     pub fn acquire(main_path: []const u8) Error!Cwal1WriterLock {
         const io = defaultIo();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrint(&buffer, "{s}-cwal-writer", .{main_path}) catch return error.CantOpen;
+        const path = try lockPath(&buffer, main_path);
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |open_err| switch (open_err) {
             error.FileNotFound => std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false, .exclusive = false }) catch |create_err| switch (create_err) {
                 error.ReadOnlyFileSystem, error.AccessDenied, error.PermissionDenied => return .{},
@@ -754,6 +795,19 @@ pub const Cwal1WriterLock = struct {
         const locked = file.tryLock(io, .exclusive) catch return error.CantOpen;
         if (!locked) return error.Busy;
         return .{ .file = file };
+    }
+
+    fn lockPath(buffer: []u8, main_path: []const u8) Error![]const u8 {
+        return std.fmt.bufPrint(buffer, "{s}-cwal-writer", .{main_path}) catch error.CantOpen;
+    }
+
+    /// After the copy: `Busy` if a 1.6.0 writer opened the set meanwhile. It
+    /// makes the lock file before it writes and never deletes it, so without
+    /// a file there was no writer.
+    pub fn requireNoWriter(self: *const Cwal1WriterLock, main_path: []const u8) Error!void {
+        if (self.file != null) return;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        if (pathExists(try lockPath(&buffer, main_path))) return error.Busy;
     }
 
     pub fn release(self: *Cwal1WriterLock) void {
@@ -934,6 +988,8 @@ pub fn planMigrationSet(
     requireMigratable(info.compatibility) catch |err| {
         if (failure == null) failure = err;
     };
+    // As `SourceLocks.lockLegacy` refuses it, here and before the preflight.
+    if (failure == null and access == .read_only and isReadOnlyWal(source_path)) failure = error.ReadOnly;
 
     var bindings: [3]MigrateBindingPlan = undefined;
     var binding_count: usize = 0;
@@ -990,7 +1046,13 @@ pub fn planMigrationSet(
     }
 
     var preflight: MigrationPreflight = .skipped;
-    if (info.compatibility == .migratable and bindings_collected) {
+    const locked = access == .immutable or for (bindings[0..binding_count]) |binding| {
+        if (isReadOnlyWal(binding.store_path)) break false;
+    } else true;
+    if (info.compatibility == .migratable and bindings_collected and !locked) {
+        preflight = .failed;
+        if (failure == null) failure = error.ReadOnly;
+    } else if (info.compatibility == .migratable and bindings_collected) {
         if (preflightMigrationSet(source_path, access, info.format_version, bindings[0..binding_count])) |_| {
             preflight = .passed;
         } else |err| {

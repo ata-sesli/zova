@@ -758,7 +758,9 @@ pub fn restoreBackupToMemoryWithExtensions(source_path: [:0]const u8, options: R
 /// stores are published before the destination main database, and the
 /// destination main is published last as the commit marker. Any ordinary
 /// failure removes every file the attempt created. The caller must keep the
-/// source set offline; the source main is locked for the duration of the copy.
+/// source set offline; main and every store are locked for the duration of the
+/// copy. A 1.x source file in WAL mode that this process cannot write cannot
+/// be locked and gives `ReadOnly`; `takeErrorDetail` names it.
 ///
 /// The destination is storage format 16 in WAL mode, with the CWAL commit
 /// protocol unless `options.commit_protocol` is `.plain_wal` (builds without
@@ -863,7 +865,9 @@ pub fn migrateDatabaseInternal(
 
     // Fast classification before touching destinations so unsupported sources
     // are rejected without creating anything.
-    const early = try classifyMigrationSource(source_path, access);
+    // A read-only file in WAL mode is refused whatever its format: read it
+    // without the `-wal` and `-shm` that an ordinary connection leaves there.
+    const early = try classifyMigrationSource(source_path, if (access == .read_only and migration_impl.isReadOnlyWal(source_path)) .immutable else access);
     if (early.compatibility == .current and access == .read_only and migration_impl.convertsToCwal(options.commit_protocol)) {
         return migrateWithoutCwal(source_path, destination_path, options, registry);
     }
@@ -898,7 +902,8 @@ pub fn migrateDatabaseInternal(
     // writer can unbind or rebind a store between planning and copying:
     // concurrent writers receive Busy/Locked instead of a torn snapshot. The
     // lock lives on its own connection so the backup reads below never
-    // contend with it.
+    // contend with it. Every store gets a lock of its own before it is read:
+    // a 1.x write that changes only stores does not take main's (#770).
     //
     // Destination reservation happens under the same lock; existing
     // destinations are still rejected before anything is copied.
@@ -907,26 +912,17 @@ pub fn migrateDatabaseInternal(
     // the 1.6.0 writer exclusion instead, and checked clean under it: every
     // member's `-wal` absent or empty (2.0 has no cwal-1 recovery).
     {
-        var lock: ?sqlite.Database = null;
+        var locks: migration_impl.SourceLocks = .{};
+        defer locks.release();
         var cwal1_lock: migration_impl.Cwal1WriterLock = .{};
         defer cwal1_lock.release();
         switch (access) {
-            .read_only => {
-                lock = try sqlite.Database.open(source_path);
-                lock.?.beginImmediate() catch |err| {
-                    lock.?.deinit();
-                    return err;
-                };
-            },
+            .read_only => try locks.lockLegacy(source_path),
             .immutable => {
                 cwal1_lock = try migration_impl.Cwal1WriterLock.acquire(source_path);
                 try migration_impl.requireEmptyWal(source_path);
             },
         }
-        defer if (lock) |*held| {
-            held.rollback() catch {};
-            held.deinit();
-        };
 
         // Plan from the locked stable state.
         try collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count);
@@ -956,7 +952,16 @@ pub fn migrateDatabaseInternal(
         }
         if (fault_hook) |hook| try hook(.after_destination_reservation);
 
-        // Preflight the whole set under the lock: exact source schema plus
+        if (access == .read_only) for (bindings[0..binding_count]) |binding| {
+            locks.lockLegacy(binding.store_path) catch |err| {
+                // The preflight says what is wrong with a missing or invalid
+                // store.
+                if (err != error.ReadOnly) try preflightMigrationSet(source_path, access, source_format_version, bindings[0..binding_count]);
+                return err;
+            };
+        };
+
+        // Preflight the whole set under the locks: exact source schema plus
         // every recorded store's identity, role, epoch, schema, and
         // cross-checked IDs.
         try preflightMigrationSet(source_path, access, source_format_version, bindings[0..binding_count]);
@@ -997,6 +1002,7 @@ pub fn migrateDatabaseInternal(
             try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
+        if (access == .immutable) try cwal1_lock.requireNoWriter(source_path);
     }
 
     // Verify the staged set with bindings pointing at staging paths, then
@@ -1059,6 +1065,7 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
 /// single-file source into `destination_path` in the same pool and emit no
 /// publish events; the browser runtime publishes the verified copy over the
 /// source in one journaled SQLite transaction. Bound-store sets are rejected.
+// badbox-ignore zig/migration-store-unlocked: a source with stores is refused, and main is locked
 fn migrateOpfsStaging(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,

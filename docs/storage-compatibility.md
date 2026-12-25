@@ -330,14 +330,23 @@ reads instead of the row.
 Every 1.x format-9 to format-15 file is a source, whatever its journal mode:
 
 - a rollback-journal (DELETE) or plain-WAL set migrates as before. Migration
-  reads it through a read-only connection under the source write lock.
+  reads it through read-only connections while it holds SQLite's write lock on
+  main and every store. A write that runs elsewhere, to any of them, gives
+  `Busy`. A set with a rollback journal can be read-only for this process:
+  migration then holds SQLite's shared lock, which keeps every commit out as
+  well. A file in WAL mode that this process cannot write gives `ReadOnly`,
+  with a message that names the file, because no lock that this process could
+  take would keep a commit out. Copy the set to a place where you can write it
+  while no program has it open, or migrate it as a user who can write it.
 - a Zova 1.6.0 CWAL set (`commit_protocol = 'cwal-1'`, made by a build with
   `-Dexperimental-cwal`) migrates only when it is clean: no member has a
   non-empty `-wal` file. Migration takes the 1.6.0 writer lock
   (`<main>-cwal-writer`) for the cleanliness check and the copy, so a 1.6.0
   writer still holding the set gives `Busy`. It reads every member through
   SQLite's `immutable=1` mode, never writing a source file. The lock file is
-  created beside the source if it is missing. The `cwal-1` key, marker tables
+  created beside the source if it is missing. Where this process cannot create
+  it, the set still migrates, and gives `Busy` if a 1.6.0 writer created the
+  file during the copy. The `cwal-1` key, marker tables
   and `application_id` are removed in the copy before the format-16 step.
 - a `cwal-1` set with unrecovered transactions (a member with a non-empty
   `-wal`) is refused with `NoMigrationPath` (`ZOVA_NO_MIGRATION_PATH`, `38`)
@@ -499,9 +508,10 @@ running a migration.
   without publishing a destination. Budget free space roughly equal to the size
   of the whole source set. The recovery directory is removed after success.
 - **The source is locked while staging runs.** Migration takes a write lock on
-  the source before planning the bound set, so no writer can unbind or rebind a
-  store mid-flight. Concurrent writers receive `Busy`/`Locked` rather than
-  causing a torn snapshot.
+  main before planning the bound set, so no writer can unbind or rebind a
+  store mid-flight, and on every store before it reads one, so no commit over
+  several files is copied in part. Concurrent writers receive `Busy`/`Locked`
+  rather than causing a torn snapshot.
 - **Publication is ordered.** Bound stores are published first and the main
   database last, as the commit marker. A published main database can therefore
   never be missing or half-migrated stores.
