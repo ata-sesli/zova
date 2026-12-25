@@ -170,7 +170,8 @@ pub const Registry = struct {
     pub fn validate(self: Registry) Error!void {
         for (self.recoveries, 0..) |item, i| {
             _ = self.find(item.name) orelse return error.ExtensionUnavailable;
-            if (item.rebuild == null and item.salvage == null) return error.ExtensionInvalid;
+            if (item.rebuild == null and item.rebuild_hook == null and item.salvage == null) return error.ExtensionInvalid;
+            if (item.rebuild != null and item.rebuild_hook != null) return error.ExtensionInvalid;
             for (self.recoveries[0..i]) |previous| if (std.mem.eql(u8, previous.name, item.name)) return error.ExtensionInvalid;
         }
         for (self.compatibilities, 0..) |item, i| {
@@ -354,6 +355,8 @@ pub const Upgrade = struct {
 pub const Recovery = struct {
     name: []const u8,
     rebuild: ?@import("extension_plugin_api.zig").RebuildHook = null,
+    /// The same for an extension in Zig, such as a bundled one. Not both.
+    rebuild_hook: ?Hook = null,
     salvage: ?@import("extension_plugin_api.zig").SalvageHook = null,
 };
 
@@ -371,10 +374,15 @@ pub fn rebuild(allocator: std.mem.Allocator, db: *sqlite.Database, registry: Reg
     defer installed.deinit(allocator);
     const target = registry.find(name) orelse return error.ExtensionUnavailable;
     try ensureManifestMatchesInstalled(registry, target.manifest, installed);
-    const hook = (registry.recovery(name) orelse return error.ExtensionUnavailable).rebuild orelse return error.ExtensionUnavailable;
+    const recovery = registry.recovery(name) orelse return error.ExtensionUnavailable;
+    if (recovery.rebuild == null and recovery.rebuild_hook == null) return error.ExtensionUnavailable;
     var before = try listSchemaObjects(allocator, db);
     defer before.deinit(allocator);
-    try plugin.invokeRebuild(hook, db, target.manifest.storage_prefix, installed.version);
+    if (recovery.rebuild) |hook| {
+        try plugin.invokeRebuild(hook, db, target.manifest.storage_prefix, installed.version);
+    } else {
+        try recovery.rebuild_hook.?(db, target.manifest);
+    }
     try registry.invokeVersion(target, db, .register_sql, installed.version);
     try registry.invoke(target, db, .check);
     try validateNewSchemaObjectsOwnedBy(allocator, db, before.names, target.manifest.storage_prefix);
