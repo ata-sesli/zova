@@ -15,10 +15,11 @@ const SalvagePlan = @import("types.zig").SalvagePlan;
 const SalvageRecoverability = @import("types.zig").SalvageRecoverability;
 const UserSqlCopyResult = @import("types.zig").UserSqlCopyResult;
 const UserSqlRowCopyResult = @import("types.zig").UserSqlRowCopyResult;
+const SalvageFinding = @import("types.zig").SalvageFinding;
+const SalvageFindings = @import("types.zig").SalvageFindings;
 const StoreUserSql = @import("types.zig").StoreUserSql;
 const freeStoreUserSql = @import("types.zig").freeStoreUserSql;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
-const buildInsertAllSql = @import("common.zig").buildInsertAllSql;
 const cli_json_version = @import("common.zig").cli_json_version;
 const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
@@ -148,13 +149,18 @@ pub fn salvageCommand(
     };
 
     var plan = buildSalvagePlan(summary, report);
+    plan.recoverable.user_tables = countUserTables(allocator, &db, "") catch plan.recoverable.user_tables;
     plan.recoverable.user_schema_objects = countUserSchemaObjects(allocator, &db, "") catch 0;
     plan.recoverable.user_rows = countUserRows(allocator, &db, "") catch 0;
-    plan.store_user_sql = storeUserSql(allocator, &db, null) catch |err| {
+    plan.store_user_sql = storeUserSql(allocator, &db, null, &plan.findings) catch |err| {
         plan.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
     plan.left_out = leftOut(allocator, &db, summary) catch |err| {
+        plan.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    listUnfinishedIndexes(allocator, &db, &plan.findings) catch |err| {
         plan.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
@@ -348,6 +354,7 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
 
     try writeStoreUserSqlText(writer, plan.store_user_sql, "recoverable");
     try writeLeftOutText(writer, plan.left_out);
+    try writeFindingsText(writer, plan.findings);
     try writer.writeAll("issues:\n");
     if (plan.report.issues.len == 0) {
         if (plan.report.issue_count == 0) {
@@ -395,6 +402,7 @@ fn writeSalvageDryRunJson(writer: *std.Io.Writer, source_path: []const u8, plan:
     try writer.writeAll(",\n  \"store_user_sql\": ");
     try writeStoreUserSqlJson(writer, plan.store_user_sql, "recoverable");
     try writeLeftOutJson(writer, plan.left_out);
+    try writeFindingsJson(writer, plan.findings);
     try writer.print(",\n  \"issue_count\": {d},\n", .{plan.report.issue_count});
     try writer.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(writer, plan.report.issue_counts);
@@ -487,6 +495,7 @@ fn writeSalvageExecutionText(
     try writeGraphCountsText(writer, "skipped", result.plan.skipped);
     try writeStoreUserSqlText(writer, result.plan.store_user_sql, "copied");
     try writeLeftOutText(writer, result.plan.left_out);
+    try writeFindingsText(writer, result.plan.findings);
     try writer.writeAll("issues:\n");
     if (result.plan.report.issues.len == 0) {
         if (result.plan.report.issue_count == 0) {
@@ -548,6 +557,7 @@ fn writeSalvageExecutionJson(
     try writer.writeAll(",\n  \"store_user_sql\": ");
     try writeStoreUserSqlJson(writer, result.plan.store_user_sql, "copied");
     try writeLeftOutJson(writer, result.plan.left_out);
+    try writeFindingsJson(writer, result.plan.findings);
     try writer.print(",\n  \"issue_count\": {d},\n", .{result.plan.report.issue_count});
     try writer.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(writer, result.plan.report.issue_counts);
@@ -626,6 +636,57 @@ fn writeLeftOutJson(writer: *std.Io.Writer, left_out: std.EnumSet(SalvageLeftOut
     var first = true;
     while (items.next()) |item| : (first = false) try writer.print("{s}\"{t}\"", .{ if (first) "" else ", ", item });
     try writer.writeAll("]");
+}
+
+/// What the report names one by one (#712): the application tables, indexes,
+/// views and triggers that lost something, the tables whose copied rows
+/// refer to a row that the copy does not have, and the unfinished indexes.
+fn writeFindingsText(writer: *std.Io.Writer, findings: SalvageFindings) !void {
+    inline for (.{ .{ "lost_user_sql", "rows" }, .{ "foreign_key_violations", "violations" } }) |entry| {
+        const items = @field(findings, entry[0]).items;
+        try writer.writeAll(entry[0] ++ ":\n");
+        if (items.len == 0) try writer.writeAll("  none\n");
+        for (items) |item| {
+            try writer.print("  {s}=", .{item.kind});
+            try writeJsonString(writer, item.name);
+            if (item.store) |store| try writer.print(" store={s}", .{store});
+            if (item.count) |count| try writer.print(" {s}={d}", .{ entry[1], count });
+            try writer.writeAll("\n");
+        }
+    }
+    try writer.writeAll("unfinished_indexes:\n");
+    if (findings.unfinished_indexes.items.len == 0) try writer.writeAll("  none\n");
+    for (findings.unfinished_indexes.items) |index| {
+        try writer.writeAll("  index=");
+        try writeJsonString(writer, index.name);
+        try writer.writeAll(" sql=");
+        try writeJsonString(writer, index.sql);
+        try writer.writeAll("\n");
+    }
+}
+
+fn writeFindingsJson(writer: *std.Io.Writer, findings: SalvageFindings) !void {
+    inline for (.{ .{ "lost_user_sql", "rows" }, .{ "foreign_key_violations", "violations" } }) |entry| {
+        const items = @field(findings, entry[0]).items;
+        try writer.writeAll(",\n  \"" ++ entry[0] ++ "\": [");
+        for (items, 0..) |item, index| {
+            try writer.print("{s}\n    {{ \"type\": \"{s}\", \"name\": ", .{ if (index == 0) "" else ",", item.kind });
+            try writeJsonString(writer, item.name);
+            try writer.writeAll(", \"store\": ");
+            if (item.store) |store| try writeJsonString(writer, store) else try writer.writeAll("null");
+            if (item.count) |count| try writer.print(", \"{s}\": {d} }}", .{ entry[1], count }) else try writer.writeAll(", \"" ++ entry[1] ++ "\": null }");
+        }
+        try writer.writeAll(if (items.len == 0) "]" else "\n  ]");
+    }
+    try writer.writeAll(",\n  \"unfinished_indexes\": [");
+    for (findings.unfinished_indexes.items, 0..) |item, index| {
+        try writer.print("{s}\n    {{ \"name\": ", .{if (index == 0) "" else ","});
+        try writeJsonString(writer, item.name);
+        try writer.writeAll(", \"sql\": ");
+        try writeJsonString(writer, item.sql);
+        try writer.writeAll(" }");
+    }
+    try writer.writeAll(if (findings.unfinished_indexes.items.len == 0) "]" else "\n  ]");
 }
 
 fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
@@ -763,13 +824,13 @@ fn executeSalvage(
     const store_files = plan.store_user_sql.len != 0 or try hasNamedStores(allocator, source);
     // Binding a store needs plain WAL until #295.
     const protocol: zova.Database.CommitProtocol = if (store_files) .plain_wal else .cwal;
-    var destination = try zova.Database.createWithOptionsAndExtensions(destination_path, .{ .commit_protocol = protocol }, registry);
+    var destination = try zova.Database.createWithOptionsAndExtensions(destination_path, .{ .commit_protocol = protocol, .page_size = try pageSize(allocator, source, "") }, registry);
     defer destination.deinit();
     if (store_files) try bindDestinationStores(allocator, source, &destination, destination_path);
 
     var result_plan = plan.*;
     var copied = SalvageCounts{};
-    const user_sql = try copyUserSql(allocator, source, &destination, "");
+    const user_sql = try copyUserSql(allocator, source, &destination, "", null, &plan.findings);
     copied.user_tables = user_sql.copied_tables;
     copied.user_schema_objects = user_sql.copied_schema_objects;
     copied.user_rows = user_sql.copied_rows;
@@ -779,11 +840,12 @@ fn executeSalvage(
     result_plan.recoverable.user_tables = copied.user_tables;
     result_plan.recoverable.user_schema_objects = copied.user_schema_objects;
     result_plan.recoverable.user_rows = copied.user_rows;
-    const kv_rows = try copyKvRows(allocator, source, &destination, plan.recoverable.kv_entries);
+    // One by one, as the application's rows (#712).
+    const kv_rows = try copyTableRows(allocator, source, &destination, "", "_zova_kv", plan.recoverable.kv_entries);
     copied.kv_entries = kv_rows.copied_rows;
     result_plan.skipped.kv_entries = kv_rows.skipped_rows;
     result_plan.recoverable.kv_entries = kv_rows.copied_rows;
-    const store_user_sql = try storeUserSql(allocator, source, &destination);
+    const store_user_sql = try storeUserSql(allocator, source, &destination, &plan.findings);
     errdefer freeStoreUserSql(allocator, store_user_sql);
     var source_objects_buffer: [zova.max_bound_store_slot]ObjectPlace = undefined;
     const source_objects = try storePlaces(zova.ObjectStoreView, source, &source_objects_buffer);
@@ -838,6 +900,7 @@ fn executeSalvage(
     // past this point, so the caller frees either the plan or the result.
     freeStoreUserSql(allocator, result_plan.store_user_sql);
     result_plan.store_user_sql = store_user_sql;
+    result_plan.findings = plan.findings;
     refreshSalvageRecoverability(&result_plan);
     return .{
         .plan = result_plan,
@@ -944,58 +1007,174 @@ fn createSqlIn(allocator: std.mem.Allocator, sql: []const u8, prefix: []const u8
     return null;
 }
 
+/// The name of the schema `prefix` names (a schema name and a dot, or empty
+/// for main).
+fn schemaName(prefix: []const u8) []const u8 {
+    return if (prefix.len == 0) "main" else prefix[0 .. prefix.len - 1];
+}
+
+fn pageSize(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8) !u32 {
+    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}page_size", .{prefix}, 0);
+    defer allocator.free(sql);
+    return std.math.cast(u32, try scalarU64(db, sql)) orelse error.Corrupt;
+}
+
+/// The application tables of a schema: name, SQL, whether it is a virtual
+/// table, and whether its rows are its own. The tables in which FTS5 or
+/// R-Tree keep a virtual table's data ("shadow" tables) belong to that
+/// table and are not listed (#712). A virtual table without any computes
+/// its rows (fts5vocab), so it has none to copy.
+fn userTablesSql(allocator: std.mem.Allocator, prefix: []const u8) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(allocator,
+        \\select m.name, m.sql, l.type = 'virtual', l.type != 'virtual' or exists (
+        \\  select 1 from pragma_table_list s where s.schema = l.schema and s.type = 'shadow' and {s}
+        \\)
+        \\from {s}sqlite_schema m join pragma_table_list l on l.name = m.name
+        \\where m.type = 'table' and m.sql is not null and l.schema = '{s}' and l.type != 'shadow'
+        \\  and lower(substr(m.name, 1, 6)) != '_zova_'
+        \\  and lower(substr(m.name, 1, 7)) != 'sqlite_'
+        \\order by l.type = 'virtual', m.name
+    , .{ shadow_of_l, prefix, schemaName(prefix) }, 0);
+}
+
+/// SQLite's own rule: a shadow table is named after its virtual table, an
+/// underscore, and a word without one.
+const shadow_of_l = "substr(s.name, 1, length(l.name) + 1) = l.name || '_' and instr(substr(s.name, length(l.name) + 2), '_') = 0";
+
 /// Copy the application tables, their rows, and the indexes, views and
 /// triggers of the schema `prefix` names (a schema name and a dot, or empty
-/// for main) into the same schema of the destination.
-fn copyUserSql(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, prefix: []const u8) !UserSqlCopyResult {
-    const tables_sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select name, sql
-        \\from {s}sqlite_master
-        \\where type = 'table'
-        \\  and sql is not null
-        \\  and lower(substr(name, 1, 6)) != '_zova_'
-        \\  and lower(substr(name, 1, 7)) != 'sqlite_'
-        \\order by name asc
-    , .{prefix}, 0);
+/// for main) into the same schema of the destination. What is lost, and
+/// what refers to a lost row, goes into `findings` by name; `store` is the
+/// store's name in the report, null for main.
+fn copyUserSql(
+    allocator: std.mem.Allocator,
+    source: *zova.Database,
+    destination: *zova.Database,
+    prefix: []const u8,
+    store: ?[]const u8,
+    findings: *SalvageFindings,
+) !UserSqlCopyResult {
+    const tables_sql = try userTablesSql(allocator, prefix);
     defer allocator.free(tables_sql);
     var tables = try source.prepare(tables_sql);
     defer tables.deinit();
 
+    // A row may refer to one that is copied after it, so the references are
+    // checked once all rows are there.
+    try destination.exec("pragma foreign_keys = off");
     var result = UserSqlCopyResult{};
     while ((try tables.step()) == .row) {
         const table_name = try allocator.dupe(u8, tables.columnText(0));
         defer allocator.free(table_name);
-        const source_row_count = countRowsInUserTable(allocator, source, prefix, table_name) catch 0;
-        const schema_sql = (try createSqlIn(allocator, tables.columnText(1), prefix)) orelse {
-            result.skipped_tables += 1;
-            result.skipped_rows += source_row_count;
-            continue;
+        const virtual = tables.columnInt64(2) != 0;
+        const has_rows = tables.columnInt64(3) != 0;
+        const counted: ?u64 = if (has_rows) countRowsInUserTable(allocator, source, prefix, table_name) catch null else null;
+        const source_row_count = counted orelse 0;
+        const created = created: {
+            const schema_sql = (try createSqlIn(allocator, tables.columnText(1), prefix)) orelse break :created false;
+            defer allocator.free(schema_sql);
+            destination.exec(schema_sql) catch break :created false;
+            break :created true;
         };
-        defer allocator.free(schema_sql);
-
-        destination.exec(schema_sql) catch {
-            result.skipped_tables += 1;
-            result.skipped_rows += source_row_count;
-            continue;
-        };
-        const rows = copyUserTableRows(allocator, source, destination, prefix, table_name, source_row_count) catch {
-            result.skipped_tables += 1;
-            result.skipped_rows += source_row_count;
-            continue;
-        };
+        const rows: UserSqlRowCopyResult = if (!created)
+            .{ .skipped_rows = source_row_count }
+        else if (virtual)
+            copyVirtualTable(allocator, source, destination, prefix, table_name, source_row_count) catch .{ .skipped_rows = source_row_count }
+        else
+            copyTableRows(allocator, source, destination, prefix, table_name, source_row_count) catch .{ .skipped_rows = source_row_count };
         result.copied_rows += rows.copied_rows;
         result.skipped_rows += rows.skipped_rows;
-        if (rows.skipped_rows != 0) result.skipped_tables += 1;
-        result.copied_tables += 1;
+        if (created) result.copied_tables += 1;
+        if (!created or rows.skipped_rows != 0) {
+            result.skipped_tables += 1;
+            try findings.add(allocator, .lost_user_sql, store, "table", table_name, if (counted == null) null else rows.skipped_rows);
+        }
     }
+    try destination.exec("pragma foreign_keys = on");
+    // Without any, the destination may have no file for the store.
+    if (result.copied_tables != 0) try listForeignKeyViolations(allocator, destination, prefix, store, findings);
 
     try copySequences(allocator, source, destination, prefix);
     result.user_version = try copyUserVersion(allocator, source, destination, prefix);
 
-    const schema_objects = try copyUserSchemaObjects(allocator, source, destination, prefix);
+    const schema_objects = try copyUserSchemaObjects(allocator, source, destination, prefix, store, findings);
     result.copied_schema_objects = schema_objects.copied_schema_objects;
     result.skipped_schema_objects = schema_objects.skipped_schema_objects;
     return result;
+}
+
+/// Name the tables with rows whose foreign key finds no row in the copy.
+/// The rows stay: they are the application's data, and the source may have
+/// had them so.
+fn listForeignKeyViolations(
+    allocator: std.mem.Allocator,
+    destination: *zova.Database,
+    prefix: []const u8,
+    store: ?[]const u8,
+    findings: *SalvageFindings,
+) !void {
+    // The table-valued form reads main only.
+    const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}foreign_key_check", .{prefix}, 0);
+    defer allocator.free(sql);
+    var stmt = try destination.prepare(sql);
+    defer stmt.deinit();
+    var table: ?[]u8 = null;
+    defer if (table) |name| allocator.free(name);
+    var count: u64 = 0;
+    // SQLite goes table by table. It refuses the check when a foreign key
+    // names columns that are not unique in the parent; such a key works in
+    // the source as little.
+    while ((stmt.step() catch .done) == .row) {
+        const name = stmt.columnText(0);
+        if (table) |last| if (!std.mem.eql(u8, last, name)) {
+            try findings.add(allocator, .foreign_key_violations, store, "table", last, count);
+            table = null;
+            allocator.free(last);
+            count = 0;
+        };
+        if (table == null) table = try allocator.dupe(u8, name);
+        count += 1;
+    }
+    if (table) |last| try findings.add(allocator, .foreign_key_violations, store, "table", last, count);
+}
+
+/// Copy a virtual table's data as it is stored, its shadow tables' rows, all
+/// or none. Reading the virtual table itself would miss what only they hold:
+/// a contentless FTS5 table's index, and rowids.
+fn copyVirtualTable(
+    allocator: std.mem.Allocator,
+    source: *zova.Database,
+    destination: *zova.Database,
+    prefix: []const u8,
+    table_name: []const u8,
+    source_row_count: u64,
+) !UserSqlRowCopyResult {
+    const sql = try std.fmt.allocPrintSentinel(allocator,
+        \\select s.name from pragma_table_list s join pragma_table_list l on l.schema = s.schema
+        \\where s.schema = '{s}' and s.type = 'shadow' and l.type = 'virtual' and l.name = ?1 and {s}
+        \\order by s.name
+    , .{ schemaName(prefix), shadow_of_l }, 0);
+    defer allocator.free(sql);
+    var shadows = try source.prepare(sql);
+    defer shadows.deinit();
+    try shadows.bindText(1, table_name);
+
+    try destination.begin();
+    errdefer destination.rollback() catch {};
+    while (try shadows.step() == .row) {
+        const name = try allocator.dupe(u8, shadows.columnText(0));
+        defer allocator.free(name);
+        const quoted = try quoteSqlIdentifierAlloc(allocator, name);
+        defer allocator.free(quoted);
+        // The rows of the new, empty virtual table.
+        const clear = try std.fmt.allocPrintSentinel(allocator, "delete from {s}{s}", .{ prefix, quoted }, 0);
+        defer allocator.free(clear);
+        try destination.exec(clear);
+        const rows = try insertTableRows(allocator, source, destination, prefix, name, try countRowsInUserTable(allocator, source, prefix, name));
+        if (rows.skipped_rows != 0) return error.Corrupt;
+    }
+    try destination.commit();
+    return .{ .copied_rows = source_row_count };
 }
 
 /// Carry the AUTOINCREMENT counters of the copied tables over (#712). The
@@ -1059,21 +1238,15 @@ fn copyUserVersion(allocator: std.mem.Allocator, source: *zova.Database, destina
     return version;
 }
 
-/// Copy the key-value entries one by one, in one transaction (#712).
-fn copyKvRows(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, source_row_count: u64) !UserSqlRowCopyResult {
-    try destination.begin();
-    errdefer destination.rollback() catch {};
-    const result = try copyUserTableRows(allocator, source, destination, "", "_zova_kv", source_row_count);
-    try destination.commit();
-    return result;
-}
-
 /// The condition that keeps the placeholder of an unfinished online index
 /// build, `create index ... where 0`, from passing for the index (#712).
 fn finishedIndexes(allocator: std.mem.Allocator, source: *zova.Database, prefix: []const u8) ![]const u8 {
     if (prefix.len != 0 or !try hasTable(allocator, source, "", "_zova_index_builds")) return "";
     return "\n  and (type != 'index' or name collate nocase not in (select name from _zova_index_builds))";
 }
+
+/// The page size of a file that Zova creates.
+const default_page_size = 4096;
 
 /// What the source has that salvage leaves out on purpose (#712).
 fn leftOut(allocator: std.mem.Allocator, source: *zova.Database, summary: DatabaseSummary) !std.EnumSet(SalvageLeftOut) {
@@ -1095,6 +1268,21 @@ fn leftOut(allocator: std.mem.Allocator, source: *zova.Database, summary: Databa
     return result;
 }
 
+/// The name and SQL of each index whose online build had not finished, so
+/// that it can be created again (#712).
+fn listUnfinishedIndexes(allocator: std.mem.Allocator, source: *zova.Database, findings: *SalvageFindings) !void {
+    if (!try hasTable(allocator, source, "", "_zova_index_builds")) return;
+    var builds = try source.prepare("select name, target_sql from _zova_index_builds order by name");
+    defer builds.deinit();
+    while (try builds.step() == .row) {
+        const name = try allocator.dupe(u8, builds.columnText(0));
+        errdefer allocator.free(name);
+        const sql = try allocator.dupe(u8, builds.columnText(1));
+        errdefer allocator.free(sql);
+        try findings.unfinished_indexes.append(allocator, .{ .name = name, .sql = sql });
+    }
+}
+
 fn leftOutOfFile(allocator: std.mem.Allocator, source: *zova.Database, prefix: []const u8, result: *std.EnumSet(SalvageLeftOut)) !void {
     if (try hasTable(allocator, source, prefix, "sqlite_stat1")) result.insert(.planner_statistics);
     const objects = try std.fmt.allocPrintSentinel(allocator,
@@ -1113,11 +1301,24 @@ fn leftOutOfFile(allocator: std.mem.Allocator, source: *zova.Database, prefix: [
     if (try stmt.step() != .row) return;
     const id = stmt.columnInt64(0);
     if (id != 0 and id != cwal_application_id) result.insert(.application_id);
+    // Main's page size is kept (`executeSalvage`).
+    if (prefix.len != 0 and try pageSize(allocator, source, prefix) != default_page_size) result.insert(.page_size);
+    if (prefix.len != 0) return;
+    var encoding = try source.prepare("pragma encoding");
+    defer encoding.deinit();
+    if (try encoding.step() == .row and !std.mem.eql(u8, encoding.columnText(0), "UTF-8")) result.insert(.encoding);
 }
 
-fn copyUserSchemaObjects(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, prefix: []const u8) !UserSqlCopyResult {
+fn copyUserSchemaObjects(
+    allocator: std.mem.Allocator,
+    source: *zova.Database,
+    destination: *zova.Database,
+    prefix: []const u8,
+    store: ?[]const u8,
+    findings: *SalvageFindings,
+) !UserSqlCopyResult {
     const objects_sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select sql
+        \\select sql, type, name
         \\from {s}sqlite_master
         \\where type in ('index', 'view', 'trigger')
         \\  and sql is not null
@@ -1135,29 +1336,29 @@ fn copyUserSchemaObjects(allocator: std.mem.Allocator, source: *zova.Database, d
 
     var result = UserSqlCopyResult{};
     while ((try objects.step()) == .row) {
-        const schema_sql = (try createSqlIn(allocator, objects.columnText(0), prefix)) orelse {
-            result.skipped_schema_objects += 1;
-            continue;
+        const created = created: {
+            const schema_sql = (try createSqlIn(allocator, objects.columnText(0), prefix)) orelse break :created false;
+            defer allocator.free(schema_sql);
+            destination.exec(schema_sql) catch break :created false;
+            break :created true;
         };
-        defer allocator.free(schema_sql);
-        destination.exec(schema_sql) catch {
-            result.skipped_schema_objects += 1;
+        if (created) {
+            result.copied_schema_objects += 1;
             continue;
-        };
-        result.copied_schema_objects += 1;
+        }
+        result.skipped_schema_objects += 1;
+        const kind: []const u8 = inline for (.{ "index", "view" }) |kind| {
+            if (std.mem.eql(u8, objects.columnText(1), kind)) break kind;
+        } else "trigger";
+        try findings.add(allocator, .lost_user_sql, store, kind, objects.columnText(2), null);
     }
     return result;
 }
 
 fn countUserTables(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8) !u64 {
-    const sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select count(*)
-        \\from {s}sqlite_master
-        \\where type = 'table'
-        \\  and sql is not null
-        \\  and lower(substr(name, 1, 6)) != '_zova_'
-        \\  and lower(substr(name, 1, 7)) != 'sqlite_'
-    , .{prefix}, 0);
+    const tables_sql = try userTablesSql(allocator, prefix);
+    defer allocator.free(tables_sql);
+    const sql = try std.fmt.allocPrintSentinel(allocator, "select count(*) from ({s})", .{tables_sql}, 0);
     defer allocator.free(sql);
     return try scalarU64(db, sql);
 }
@@ -1178,21 +1379,14 @@ fn countUserSchemaObjects(allocator: std.mem.Allocator, db: *zova.Database, pref
 }
 
 fn countUserRows(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8) !u64 {
-    const tables_sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select name
-        \\from {s}sqlite_master
-        \\where type = 'table'
-        \\  and sql is not null
-        \\  and lower(substr(name, 1, 6)) != '_zova_'
-        \\  and lower(substr(name, 1, 7)) != 'sqlite_'
-        \\order by name asc
-    , .{prefix}, 0);
+    const tables_sql = try userTablesSql(allocator, prefix);
     defer allocator.free(tables_sql);
     var tables = try db.prepare(tables_sql);
     defer tables.deinit();
 
     var count: u64 = 0;
     while ((try tables.step()) == .row) {
+        if (tables.columnInt64(3) == 0) continue;
         const table_name = try allocator.dupe(u8, tables.columnText(0));
         defer allocator.free(table_name);
         count += countRowsInUserTable(allocator, db, prefix, table_name) catch 0;
@@ -1225,7 +1419,7 @@ fn countUserSql(allocator: std.mem.Allocator, db: *zova.Database, prefix: []cons
 /// file (#574): copied into the destination's store of the same kind and
 /// name when `destination` is given, else counted for a dry run. Lists only
 /// stores that hold such objects; the caller owns the result.
-fn storeUserSql(allocator: std.mem.Allocator, source: *zova.Database, destination: ?*zova.Database) ![]StoreUserSql {
+fn storeUserSql(allocator: std.mem.Allocator, source: *zova.Database, destination: ?*zova.Database, findings: *SalvageFindings) ![]StoreUserSql {
     var stores: std.ArrayList(StoreUserSql) = .empty;
     errdefer {
         for (stores.items) |store| allocator.free(store.name);
@@ -1240,8 +1434,10 @@ fn storeUserSql(allocator: std.mem.Allocator, source: *zova.Database, destinatio
         for (try storePlaces(entry[0], source, &places_buffer)) |*place| {
             // Main's own tables are copied by the main pass.
             const name = place.name() orelse continue;
+            const label = try std.fmt.allocPrint(allocator, "{t}:{s}", .{ entry[1], name });
+            defer allocator.free(label);
             const counts = if (destination) |target|
-                try copyUserSql(allocator, source, target, place.prefix())
+                try copyUserSql(allocator, source, target, place.prefix(), label, findings)
             else
                 try countUserSql(allocator, source, place.prefix());
             if (counts.copied_tables + counts.skipped_tables + counts.copied_schema_objects + counts.skipped_schema_objects == 0 and counts.user_version == 0) continue;
@@ -1253,7 +1449,63 @@ fn storeUserSql(allocator: std.mem.Allocator, source: *zova.Database, destinatio
     return stores.toOwnedSlice(allocator);
 }
 
-fn copyUserTableRows(
+/// Copy a table's rows one by one, in one transaction.
+fn copyTableRows(
+    allocator: std.mem.Allocator,
+    source: *zova.Database,
+    destination: *zova.Database,
+    prefix: []const u8,
+    table_name: []const u8,
+    source_row_count: u64,
+) !UserSqlRowCopyResult {
+    try destination.begin();
+    errdefer destination.rollback() catch {};
+    const result = try insertTableRows(allocator, source, destination, prefix, table_name, source_row_count);
+    try destination.commit();
+    return result;
+}
+
+/// The columns to copy: a rowid that a query can name, and every column but
+/// the generated ones, which SQLite computes (#712).
+fn copiedColumns(allocator: std.mem.Allocator, source: *zova.Database, prefix: []const u8, table_name: []const u8) !std.ArrayList([]u8) {
+    var columns: std.ArrayList([]u8) = .empty;
+    errdefer freeColumns(allocator, &columns);
+    var info = try source.prepare("select name from pragma_table_xinfo(?1, ?2) where hidden = 0 order by cid");
+    defer info.deinit();
+    try info.bindText(1, table_name);
+    try info.bindText(2, schemaName(prefix));
+    // A column may have one of the rowid's names, and hides it then.
+    var rowid_names = [_]?[]const u8{ "rowid", "_rowid_", "oid" };
+    while (try info.step() == .row) {
+        for (&rowid_names) |*name| {
+            if (name.*) |value| if (std.ascii.eqlIgnoreCase(value, info.columnText(0))) {
+                name.* = null;
+            };
+        }
+        const quoted = try quoteSqlIdentifierAlloc(allocator, info.columnText(0));
+        errdefer allocator.free(quoted);
+        try columns.append(allocator, quoted);
+    }
+    var list = try source.prepare("select wr from pragma_table_list where schema = ?1 and name = ?2");
+    defer list.deinit();
+    try list.bindText(1, schemaName(prefix));
+    try list.bindText(2, table_name);
+    if (try list.step() != .row or list.columnInt64(0) != 0) return columns;
+    for (rowid_names) |name| if (name) |value| {
+        const owned = try allocator.dupe(u8, value);
+        errdefer allocator.free(owned);
+        try columns.insert(allocator, 0, owned);
+        break;
+    };
+    return columns;
+}
+
+fn freeColumns(allocator: std.mem.Allocator, columns: *std.ArrayList([]u8)) void {
+    for (columns.items) |column| allocator.free(column);
+    columns.deinit(allocator);
+}
+
+fn insertTableRows(
     allocator: std.mem.Allocator,
     source: *zova.Database,
     destination: *zova.Database,
@@ -1263,24 +1515,31 @@ fn copyUserTableRows(
 ) !UserSqlRowCopyResult {
     const quoted_name = try quoteSqlIdentifierAlloc(allocator, table_name);
     defer allocator.free(quoted_name);
-    const qualified_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, quoted_name });
-    defer allocator.free(qualified_name);
+    var columns = try copiedColumns(allocator, source, prefix, table_name);
+    defer freeColumns(allocator, &columns);
+    const column_list = try std.mem.join(allocator, ", ", columns.items);
+    defer allocator.free(column_list);
 
-    const select_sql = try std.fmt.allocPrintSentinel(allocator, "select * from {s}", .{qualified_name}, 0);
+    const select_sql = try std.fmt.allocPrintSentinel(allocator, "select {s} from {s}{s}", .{ column_list, prefix, quoted_name }, 0);
     defer allocator.free(select_sql);
-
     var read_rows = try source.prepare(select_sql);
     defer read_rows.deinit();
 
-    const column_count = read_rows.columnCount();
-    const insert_sql = try buildInsertAllSql(allocator, qualified_name, @intCast(column_count));
+    const column_count: c_int = @intCast(columns.items.len);
+    const placeholders = try allocator.alloc(u8, columns.items.len * 2);
+    defer allocator.free(placeholders);
+    for (0..columns.items.len) |index| placeholders[index * 2 ..][0..2].* = "?,".*;
+    // `or abort`: a table's own conflict rule could drop or replace a row
+    // without an error.
+    const insert_sql = try std.fmt.allocPrintSentinel(allocator, "insert or abort into {s}{s} ({s}) values ({s})", .{ prefix, quoted_name, column_list, placeholders[0 .. placeholders.len - 1] }, 0);
     defer allocator.free(insert_sql);
 
     var insert_row = destination.prepare(insert_sql) catch return .{ .skipped_rows = source_row_count };
     defer insert_row.deinit();
 
     var result = UserSqlRowCopyResult{};
-    while ((try read_rows.step()) == .row) {
+    // Rows behind a place that cannot be read count as skipped, below.
+    while ((read_rows.step() catch .done) == .row) {
         var column_index: c_int = 0;
         var row_failed = false;
         while (column_index < column_count) : (column_index += 1) {
@@ -1310,6 +1569,7 @@ fn copyUserTableRows(
         insert_row.reset() catch {};
         insert_row.clearBindings() catch {};
     }
+    result.skipped_rows = @max(result.skipped_rows, source_row_count -| result.copied_rows);
     return result;
 }
 
@@ -1443,7 +1703,20 @@ fn copyValidGraphs(
     copied: *SalvageCounts,
 ) !void {
     const prefix = place.prefix();
-    const graphs_sql = try std.fmt.allocPrintSentinel(allocator, "select name from {s}_zova_graphs order by created_order, name", .{prefix}, 0);
+    // The keys and the order are the source's: an application may keep a
+    // node's or an edge's key (#712). The put functions give out new ones,
+    // so each row gets its own back before the next one is put.
+    try destination.db.begin();
+    errdefer destination.db.rollback() catch {};
+    var destination_prefix_buffer: [128]u8 = undefined;
+    const destination_prefix = try std.fmt.bufPrint(&destination_prefix_buffer, "{s}.", .{(try destination.storageSchema()).sqliteName()});
+    var keep_graph = try prepareKeepKey(allocator, destination.db, destination_prefix, "_zova_graphs", "graph_key", "name = ?3");
+    defer keep_graph.deinit();
+    var keep_node = try prepareKeepKey(allocator, destination.db, destination_prefix, "_zova_graph_nodes", "node_key", "graph_key = ?3 and node_id = ?4");
+    defer keep_node.deinit();
+    var keep_edge = try prepareKeepKey(allocator, destination.db, destination_prefix, "_zova_graph_edges", "edge_key", "edge_key = ?3");
+    defer keep_edge.deinit();
+    const graphs_sql = try std.fmt.allocPrintSentinel(allocator, "select name, graph_key, created_order from {s}_zova_graphs order by created_order, name", .{prefix}, 0);
     defer allocator.free(graphs_sql);
     var graphs = try source.prepare(graphs_sql);
     defer graphs.deinit();
@@ -1451,11 +1724,14 @@ fn copyValidGraphs(
         const graph_name = graphs.columnText(0);
         if (!isValidGraphAsciiName(graph_name, 128)) continue;
         destination.createGraph(graph_name) catch continue;
+        try keep_graph.reset();
+        try keep_graph.bindText(3, graph_name);
+        try keepKey(&keep_graph, graphs.columnInt64(1), graphs.columnInt64(2));
         copied.graphs += 1;
     }
 
     const nodes_sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select g.name, n.node_id, n.kind, n.target_type, n.target_namespace, n.target_ref
+        \\select g.name, n.node_id, n.kind, n.target_type, n.target_namespace, n.target_ref, n.node_key, n.created_order, n.graph_key
         \\from {s}_zova_graph_nodes n
         \\join {s}_zova_graphs g on g.graph_key = n.graph_key
         \\order by n.created_order, g.name, n.node_id
@@ -1489,11 +1765,15 @@ fn copyValidGraphs(
             .target_namespace = target_namespace,
             .target_ref = target_ref,
         }) catch continue;
+        try keep_node.reset();
+        try keep_node.bindInt64(3, nodes.columnInt64(8));
+        try keep_node.bindText(4, node_id);
+        try keepKey(&keep_node, nodes.columnInt64(6), nodes.columnInt64(7));
         copied.graph_nodes += 1;
     }
 
     const edges_sql = try std.fmt.allocPrintSentinel(allocator,
-        \\select g.name, from_node.node_id, et.name, to_node.node_id, e.payload
+        \\select g.name, from_node.node_id, et.name, to_node.node_id, e.payload, e.edge_key, e.created_order
         \\from {s}_zova_graph_edges e
         \\join {s}_zova_graphs g on g.graph_key = e.graph_key
         \\join {s}_zova_graph_edge_types et on et.graph_key=e.graph_key and et.edge_type_key=e.edge_type_key
@@ -1527,8 +1807,24 @@ fn copyValidGraphs(
             try destination.deleteGraphEdge(edge);
             continue;
         };
+        try keep_edge.reset();
+        try keep_edge.bindInt64(3, edge_key[0]);
+        try keepKey(&keep_edge, edges.columnInt64(5), edges.columnInt64(6));
         copied.graph_edges += 1;
     }
+    try destination.db.commit();
+}
+
+fn prepareKeepKey(allocator: std.mem.Allocator, db: *zova.Database, prefix: []const u8, table: []const u8, key: []const u8, condition: []const u8) !zova.sqlite.Statement {
+    const sql = try std.fmt.allocPrintSentinel(allocator, "update {s}{s} set {s} = ?1, created_order = ?2 where {s}", .{ prefix, table, key, condition }, 0);
+    defer allocator.free(sql);
+    return db.prepare(sql);
+}
+
+fn keepKey(stmt: *zova.sqlite.Statement, key: i64, created_order: i64) !void {
+    try stmt.bindInt64(1, key);
+    try stmt.bindInt64(2, created_order);
+    try stmt.expectDone();
 }
 
 /// Graph targets name no store, so a target is available when any

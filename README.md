@@ -1207,12 +1207,27 @@ tables, rows, indexes, views and triggers an application created in a store
 file, into the salvaged store of the same kind and name; a set whose store
 files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. Key-value entries are copied one by one and counted
-(`kv_entries`), and `PRAGMA user_version` and the `AUTOINCREMENT` counters come
-along. What salvage leaves out on purpose is named under `left_out`:
-replication, change tracking, unfinished index builds, planner statistics
-(`ANALYZE`), an application's `application_id`, and an application's indexes and
-triggers on Zova's own tables. Since v1.0.0, salvage is
+copy as skipped.
+
+An application's rows keep their rowids, graph nodes and edges keep their keys,
+and FTS5 and R-Tree tables are copied with their index; the internal tables of
+such a table are not counted. Key-value entries are copied one by one and
+counted (`kv_entries`), and `PRAGMA user_version`, the `AUTOINCREMENT` counters
+and main's page size come along. The report names, with the store they are in:
+
+- `lost_user_sql`: every table that lost rows, with their number, and every
+  table, index, view and trigger that could not be created. The number is
+  missing (`null` in JSON) when nothing could be counted.
+- `foreign_key_violations`: every table with rows that refer to a row that the
+  copy does not have. Those rows are kept.
+- `unfinished_indexes`: the name and SQL of each index whose online build had
+  not finished, to create it again.
+
+What salvage leaves out on purpose is named under `left_out`: replication,
+change tracking, unfinished index builds, planner statistics (`ANALYZE`), an
+application's `application_id`, an application's indexes and triggers on Zova's
+own tables, a store file's page size, and a text encoding other than UTF-8. As
+after `compact`, `auto_vacuum` is `incremental` in the copy. Since v1.0.0, salvage is
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
