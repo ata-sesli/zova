@@ -4780,6 +4780,36 @@ test "#575 bind killed at each event while another handle has the set open: the 
     try testing.expect(stats.killed > 0);
 }
 
+test "#705 bind killed at each event: another open handle still disables and enables replication" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: BindScenario.Context = .{};
+    var killed: usize = 0;
+    for (1..max_runs) |at| {
+        var s: BindScenario = undefined;
+        try s.init(&context);
+        defer s.deinit();
+        const job = s.job();
+        var db = try export_tests.open(s.set.main);
+        defer db.deinit();
+        var at_buffer: [24]u8 = undefined;
+        const outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", bind_loss_tags }, try crashAtEnv(&at_buffer, at) }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        errdefer std.debug.print("bind, then an enable, kill at event {d}\n", .{at});
+        try db.disableReplication();
+        // The dead bind's store may still have a WAL of its own: it is not
+        // one that a deleted database left.
+        try db.enableReplication(.{});
+        try testing.expect(db.replicationEnabled());
+        try export_tests.write(&db, 1);
+        if (outcome == .finished) {
+            std.debug.print("bind, then an enable, kill: {d} killed\n", .{killed});
+            return testing.expect(killed > 0);
+        }
+        killed += 1;
+    }
+    return error.SweepTooLong;
+}
+
 test "#575 mutations: a candidate left protected by an undo or by the reconcile of an abandoned bind, a store bound unprotected and a cut that skips the new store are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     const context: BindScenario.Context = .{};

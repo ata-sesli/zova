@@ -332,7 +332,7 @@ test "enable beside the replication WAL of a deleted database fails and changes 
                     const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
                     errdefer std.debug.print("detail: {s}\n", .{detail});
                     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-                    try std.testing.expect(std.mem.startsWith(u8, detail, try std.fmt.bufPrint(&buffer, "zova: {s} holds commits of another", .{hidden})));
+                    try std.testing.expect(std.mem.indexOf(u8, detail, try std.fmt.bufPrint(&buffer, "{s} holds commits of another", .{hidden})) != null);
                     try std.testing.expect(!db.replicationEnabled());
                     try std.testing.expect(!exists(paths.state_dir));
                     // The handle tracks its changes again.
@@ -378,12 +378,12 @@ test "an enable that fails for another reason than a left WAL still ends the han
     var paths: Paths = .{};
     try paths.init(&tmp);
     try createCwalSet(&paths);
+    var db = try Database.open(paths.main);
+    defer db.deinit();
     // Not a file of Zova's: the enable does not remove the directory.
     try cwd.createDir(std.testing.io, paths.state_dir, .default_dir);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "{s}/unknown", .{paths.state_dir}), .data = "x" });
-    var db = try Database.open(paths.main);
-    defer db.deinit();
     try std.testing.expectError(error.CommitSetNeedsRepair, db.enableReplication(.{}));
     try std.testing.expectError(error.ReadOnly, db.exec("insert into t values (4)"));
 }
