@@ -551,7 +551,9 @@ database no longer opens until it has their new paths:
   while the file is missing.
 
 A database can bind up to 30 stores, several of one kind, each under a name of
-1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. `bind`,
+1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. [Named
+bound stores](docs/named-stores.md) explains names and how to reach one store from
+each language. `bind`,
 `unbind`, `info` and `split` take `--name <name>` and act on the store named
 `default` without it. `zova info` lists every bound store. The read commands (`objects`, `object`,
 `chunks`, `chunk`, `vectors`, `vector-collection`, `graphs`, `graph`,
@@ -1561,6 +1563,9 @@ and it fails the release if a promised migration path is missing.
 
 [docs/storage-compatibility.md](docs/storage-compatibility.md) is the normative
 contract, including operational rules and a recorded format-9 migration.
+
+[Migrating from Zova 1.x to 2.0](docs/migrating-to-2.0.md) lists what else changes
+for an application that moves from 1.x.
 
 ## SQLite Policy
 
