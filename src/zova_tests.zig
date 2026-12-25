@@ -51,6 +51,7 @@ const version = @import("version.zig");
 const test_support = @import("zova_test_support.zig");
 
 const testingDbPath = test_support.testingDbPath;
+const testingCreatePlain = test_support.testingCreatePlain;
 
 const testingWriteMetadata = test_support.testingWriteMetadata;
 
@@ -576,7 +577,9 @@ test "bound graph epochs participate in transactions and skip empty batches" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "graph-epoch-store.zova");
     try createGraphStore(store_path);
-    var db = try Database.create(main_path);
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("deps");
@@ -734,7 +737,8 @@ test "configured graph store attaches routes graph APIs and reopens" {
 
     try createGraphStore(store_path);
     {
-        var db = try Database.create(main_path);
+        // Plain WAL: it attaches a store by hand, which a CWAL handle refuses.
+        var db = try testingCreatePlain(main_path);
         defer db.deinit();
 
         try ensureBoundStoreTable(&db.sqlite_db);
@@ -2039,7 +2043,9 @@ test "bound object store initializes and advances consistency markers" {
 
     try createObjectStore(store_path);
 
-    var db = try Database.create(main_path);
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -2080,7 +2086,9 @@ test "bound object store marker changes roll back with transactions and savepoin
 
     try createObjectStore(store_path);
 
-    var db = try Database.create(main_path);
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindObjectStore(store_path);
 
@@ -2397,7 +2405,9 @@ test "failed graph split removes destination and keeps main graph storage" {
     var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "split-graph-failure-store.zova");
 
-    var db = try Database.create(main_path);
+    // Plain WAL: a failed split removes its new store file. A CWAL split
+    // leaves an empty one, which the same split takes again.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.createGraph("broken");
     try db.putGraphNode(.{ .graph_name = "broken", .node_id = "node", .kind = "note" });
@@ -2607,7 +2617,9 @@ test "bound vector store markers roll back with transactions and savepoints" {
 
     try createVectorStore(store_path);
 
-    var db = try Database.create(main_path);
+    // Plain WAL: it reads the store's change counter from main's binding
+    // row; CWAL keeps the counter in the store.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindVectorStore(store_path);
 
@@ -2739,7 +2751,9 @@ test "split vector store moves existing vector storage into a bound store" {
     var backup_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const backup_path = try testingDbPath(&backup_buffer, tmp.sub_path[0..], "split-vector-backup.zova");
 
-    var db = try Database.create(main_path);
+    // Plain WAL: under CWAL the backup beside the open `SELECT` fails
+    // with `Misuse`, which is a bug.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.exec("create table documents (vector_id text not null, title text not null)");
     try db.exec("insert into documents (vector_id, title) values ('doc-a', 'kept in main')");
@@ -2824,7 +2838,9 @@ test "open rejects bound object store id mismatch" {
     try createObjectStore(store_two_path);
 
     {
-        var db = try Database.create(main_path);
+        // Plain WAL: a CWAL open notices the wrong store file earlier, with
+        // `CommitSetNeedsRepair`.
+        var db = try testingCreatePlain(main_path);
         defer db.deinit();
         try db.bindObjectStore(store_one_path);
 

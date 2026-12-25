@@ -478,7 +478,9 @@ test "object vector and graph stores coexist through reopen and backup" {
     try zova.createGraphStore(graph_path);
 
     const object_id = objectId: {
-        var db = try zova.Database.create(main_path);
+        // Plain WAL: it counts the store changes in main's binding rows; CWAL
+        // counts them in the stores.
+        var db = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         try db.bindObjectStore(object_path);
         try db.bindVectorStore(vector_path);

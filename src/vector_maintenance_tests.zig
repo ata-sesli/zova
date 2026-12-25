@@ -150,7 +150,6 @@ test "vector maintenance main and bound WAL readers keep their caller snapshots"
             try zova.createVectorStore(store);
             try writer.bindVectorStore(store);
         }
-        if (bound) try writer.exec("pragma vector_store.journal_mode=wal");
         try writer.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         const prefix = if (bound) "vector_store." else "main.";
         const initial = try maintenance.view(&writer.sqlite_db, prefix, "v");
@@ -261,7 +260,9 @@ test "bound vector epoch failures roll back a single source operation inside cal
     defer a.free(main);
     const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/epoch-vectors.zova", .{tmp.sub_path}, 0);
     defer a.free(store);
-    var db = try zova.Database.create(main);
+    // Plain WAL: the update of main's binding row, which CWAL does not make,
+    // is what fails here.
+    var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try zova.createVectorStore(store);
     try db.bindVectorStore(store);

@@ -355,7 +355,9 @@ test "extension_plugin live source cursors reject interleaved graph writes" {
         defer a.free(main);
         const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph.zova", .{tmp.sub_path}, 0);
         defer a.free(store);
-        var db = try zova.Database.create(main);
+        // Plain WAL: under CWAL the SQL text `commit` cannot commit writes to
+        // main and a store together (#659).
+        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
         defer db.deinit();
         if (bound) {
             try zova.createGraphStore(store);

@@ -17,7 +17,7 @@ const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
+const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 /// A busy handler that reports the first time its handle waits for the
 /// write lock, then holds it there until the test lets it retry.
@@ -89,10 +89,11 @@ test "a bound object put counts an object another handle stored while it waited"
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "put-race-objects.zova");
     try createObjectStore(store_path);
 
-    var first = try Database.create(main_path);
+    // Plain WAL: under CWAL a handle waits for the writer lock itself, without
+    // SQLite's busy handler, so `Gate` never sees it wait.
+    var first = try testingCreatePlain(main_path);
     defer first.deinit();
     try first.bindObjectStore(store_path);
-    _ = try testingUseWal(&first);
     var second = try Database.open(main_path);
     defer second.deinit();
     const before = try storeEpoch(&first, "object");
@@ -115,7 +116,9 @@ test "a bound graph write that fails inside a caller transaction leaves no part 
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "graph-scope-store.zova");
     try createGraphStore(store_path);
 
-    var db = try Database.create(main_path);
+    // Plain WAL: the write to main's binding row, which CWAL does not make,
+    // is what fails here.
+    var db = try testingCreatePlain(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("g");
@@ -145,9 +148,10 @@ test "an unbound vector put checks the collection another handle replaced while 
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&buffer, tmp.sub_path[0..], "vector-race-main.zova");
 
-    var first = try Database.create(main_path);
+    // Plain WAL: under CWAL a handle waits for the writer lock itself, without
+    // SQLite's busy handler, so `Gate` never sees it wait.
+    var first = try testingCreatePlain(main_path);
     defer first.deinit();
-    _ = try testingUseWal(&first);
     try first.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
     var second = try Database.open(main_path);
     defer second.deinit();
@@ -239,7 +243,6 @@ const CwalPaths = struct {
         defer db.deinit();
         try db.bindVectorStore(self.vectors);
         try db.bindGraphStore(self.graphs);
-        _ = try testingUseWal(&db);
         try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         try db.createGraph("g");
     }
