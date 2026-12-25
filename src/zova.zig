@@ -297,6 +297,7 @@ const batch_mutation_savepoint = @import("database/types.zig").batch_mutation_sa
 const BatchMutationScope = @import("database/types.zig").BatchMutationScope;
 
 const bundled_extensions = @import("database/types.zig").bundled_extensions;
+const bundled_recoveries = @import("database/types.zig").bundled_recoveries;
 
 const bound_stores_schema_sql = @import("database/types.zig").bound_stores_schema_sql;
 
@@ -1150,7 +1151,7 @@ fn abandonNotifications(db: *sqlite.Database, hub: *notify_impl.Hub) void {
 }
 
 pub fn bundledExtensionRegistry() ExtensionRegistry {
-    return ExtensionRegistry.init(&bundled_extensions);
+    return .{ .extensions = &bundled_extensions, .recoveries = &bundled_recoveries };
 }
 
 pub fn salvageInstalledExtensions(
@@ -2695,7 +2696,9 @@ pub const Database = struct {
         try extension_impl.upgrade(std.heap.c_allocator, &self.sqlite_db, self.extension_registry, name, validateExtensionLifecycleCore);
     }
 
-    /// Explicit plugin repair at the installed data version; no implicit upgrade.
+    /// Explicit repair at the installed data version; no implicit upgrade. It
+    /// may delete data that cannot be repaired: for `trgm`, documents that lost
+    /// trigrams or are otherwise invalid (#673).
     pub fn rebuildExtension(self: *Database, name: []const u8) Error!void {
         try extension_impl.rebuild(std.heap.c_allocator, &self.sqlite_db, self.extension_registry, name, validateExtensionLifecycleCore);
     }

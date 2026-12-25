@@ -927,6 +927,24 @@ test "cli extension diagnostics keep trgm indexed text private" {
     try expectContains(check.stderr, "trgm_check_failed");
     try std.testing.expect(std.mem.indexOf(u8, check.stderr, sensitive_text) == null);
     try std.testing.expect(std.mem.indexOf(u8, check.stderr, "create table") == null);
+
+    // #673: nothing repairs the index until the command does.
+    var refused = try runCli(&.{ "zova", "info", db_path });
+    defer refused.deinit();
+    try std.testing.expectEqual(@as(u8, 4), refused.code);
+    var rebuild = try runCli(&.{ "zova", "extension", "rebuild", "--json", db_path, "trgm" });
+    defer rebuild.deinit();
+    try std.testing.expectEqual(@as(u8, 0), rebuild.code);
+    try expectContains(rebuild.stdout, "extension-rebuild");
+    var checked = try runCli(&.{ "zova", "check", "--json", "--deep", db_path });
+    defer checked.deinit();
+    try std.testing.expectEqual(@as(u8, 0), checked.code);
+    var db = try zova.Database.open(db_path);
+    defer db.deinit();
+    var kept = try db.prepare("select document_id from zova_trgm_search where index_name = 'docs' and query = 'midnight sunflower'");
+    defer kept.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try kept.step());
+    try std.testing.expectEqualStrings("doc:secret", kept.columnText(0));
 }
 
 test "cli graph commands inspect graphs nodes neighbors and walks" {

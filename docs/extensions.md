@@ -359,6 +359,23 @@ over byte trigrams and orders ties by `document_id`.
 completely or not at all. After an error, inside a transaction too, the index is
 as it was before the call.
 
+Zova 1.6.1, 2.0.0-alpha.1 and older versions did not do that: a write that
+failed or was killed there could leave an index that does not match itself. The
+database then does not open, with `ExtensionInvalid`. This command repairs it:
+
+```sh
+zova extension rebuild app.zova trgm
+```
+
+It rebuilds the counts, and it **deletes** each document that has lost trigrams
+or is otherwise invalid. The index has no copy of the text, so such a document
+cannot be repaired. Other documents keep their trigrams and scores. Then put
+again every document that may be missing; to be sure, put all of them. The
+command does not list the documents that it deletes, and a stopped write can have
+removed a document without a trace. The repair happens completely or not at all.
+Opening a database never does it by itself. If the extension's tables or metadata
+are missing, the command fails with `ExtensionInvalid` and changes nothing.
+
 `target_namespace` and `target_ref` may be null for app-owned targets such as
 `record`, `entity`, `fact`, `concept`, and `external`. Zova-owned targets
 (`object`, `object_chunk`, `vector`, and `graph`) require enough reference data

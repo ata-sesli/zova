@@ -448,12 +448,19 @@ test "#709: the check still refuses every damaged trigram index" {
     try putWithBoundArgs(&db, "i", "gone", "vector", "c", "v", "attachment upload failed");
     try db.deleteVector("c", "v");
     try db.exec("pragma ignore_check_constraints = on; pragma foreign_keys = off");
-    for (damages) |sql| {
+    for (damages, 0..) |sql, i| {
         errdefer std.debug.print("#709: damage {s}\n", .{sql});
         try db.checkExtension("trgm");
         try db.exec("begin");
         try db.exec(sql);
         try std.testing.expectError(error.ExtensionInvalid, db.checkExtension("trgm"));
+        // #673: a rebuild repairs the rows, but not missing tables or metadata.
+        if (i < damages.len - 2) {
+            try db.rebuildExtension("trgm");
+            try db.checkExtension("trgm");
+        } else {
+            try std.testing.expectError(error.ExtensionInvalid, db.rebuildExtension("trgm"));
+        }
         try db.exec("rollback");
     }
 }
@@ -1277,6 +1284,209 @@ test "#673: a trigram index drop happens completely or not at all (CWAL)" {
 
 test "#673: a trigram index drop happens completely or not at all (plain WAL)" {
     try tripEveryWrite(.plain_wal, trgm_drop_one);
+}
+
+/// Every row of the trigram tables that a rebuild may change.
+const trgm_index_rows =
+    \\select coalesce((select group_concat(name, ' ' order by name) from _zova_ext_trgm_indexes), '') || '; '
+    \\  || coalesce((select group_concat(concat_ws(',', index_name, document_id, target_ref, normalized_len, hex(text_hash), term_count), ' ' order by index_name, document_id) from _zova_ext_trgm_documents), '') || '; '
+    \\  || coalesce((select group_concat(concat_ws(',', index_name, document_id, hex(term), count), ' ' order by index_name, document_id, term) from _zova_ext_trgm_postings), '') || '; '
+    \\  || coalesce((select group_concat(concat_ws(',', index_name, hex(term), document_count), ' ' order by index_name, term) from _zova_ext_trgm_terms), '')
+;
+
+/// Index `z` holds the text that a put into `x` was writing when it stopped.
+fn createTrgmToDamage(path: [:0]const u8) !void {
+    var db = try zova.Database.create(path);
+    defer db.deinit();
+    try db.installExtension("trgm");
+    try db.sqlite_db.exec(
+        \\select zova_trgm_create_index('x'), zova_trgm_create_index('z');
+        \\select zova_trgm_put('x', 'a', 'record', 'm', '1', 'abcd');
+        \\select zova_trgm_put('x', 'b', 'record', 'm', '2', 'bcd');
+        \\select zova_trgm_put('x', 'empty', 'record', 'm', '3', '');
+        \\select zova_trgm_put('z', 'a', 'record', 'm', '1', 'bcxyz');
+    );
+}
+
+fn openTrgmForRebuild(path: [:0]const u8) !zova.Database {
+    return zova.Database.openForExtensionUpgradeWithExtensions(path, .{}, zova.bundledExtensionRegistry());
+}
+
+fn trgmRowsAfter(call: [:0]const u8) ![]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "expected.zova");
+    try createTrgmToDamage(path);
+    var db = try zova.Database.open(path);
+    defer db.deinit();
+    try db.sqlite_db.exec(call);
+    return textAlloc(&db, trgm_index_rows);
+}
+
+/// Runs the first writes of `steps`, as a build without the fix of #673 did
+/// one by one, and rebuilds. `expected[i]` is the index after i writes.
+fn rebuildAfterEveryStep(steps: []const [:0]const u8, opens: []const bool, expected: []const []const u8) !void {
+    for (0..steps.len + 1) |done| {
+        errdefer std.debug.print("#673: rebuild after {d} of {d} writes\n", .{ done, steps.len });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "damaged.zova");
+        try createTrgmToDamage(path);
+        {
+            var db = try zova.Database.open(path);
+            defer db.deinit();
+            for (steps[0..done]) |sql| try db.sqlite_db.exec(sql);
+        }
+        if (opens[done]) {
+            var db = try zova.Database.open(path);
+            db.deinit();
+        } else {
+            // An open refuses the damage and repairs nothing.
+            for (0..2) |_| try std.testing.expectError(error.ExtensionInvalid, zova.Database.open(path));
+        }
+        {
+            var db = try openTrgmForRebuild(path);
+            defer db.deinit();
+            try db.rebuildExtension("trgm");
+        }
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        const got = try textAlloc(&db, trgm_index_rows);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(expected[done], got);
+    }
+}
+
+const trgm_stopped_removal = [_][:0]const u8{
+    "delete from _zova_ext_trgm_postings where index_name = 'x' and document_id = 'a'",
+    "delete from _zova_ext_trgm_documents where index_name = 'x' and document_id = 'a'",
+};
+const trgm_stopped_counts = [_][:0]const u8{
+    "delete from _zova_ext_trgm_terms where index_name = 'x'",
+    "insert into _zova_ext_trgm_terms select index_name, term, count(*) from _zova_ext_trgm_postings where index_name = 'x' group by index_name, term",
+};
+
+test "#673: a rebuild repairs an index after a put that stopped at any write" {
+    const row =
+        \\insert into _zova_ext_trgm_documents
+        \\select 'x', document_id, target_type, target_namespace, target_ref, normalized_len, text_hash, term_count, updated_at_unix
+        \\from _zova_ext_trgm_documents where index_name = 'z'
+    ;
+    const trigram = "insert into _zova_ext_trgm_postings select 'x', term, document_id, count from _zova_ext_trgm_postings p where index_name = 'z' and not exists (select 1 from _zova_ext_trgm_postings where index_name = 'x' and term = p.term and document_id = 'a') order by term limit 1";
+    const trigrams: [7][:0]const u8 = @splat(trigram);
+    const steps = trgm_stopped_removal ++ [_][:0]const u8{row} ++ trigrams ++ trgm_stopped_counts;
+    const untouched = try trgmRowsAfter("select 1");
+    defer std.testing.allocator.free(untouched);
+    const gone = try trgmRowsAfter("select zova_trgm_delete('x', 'a')");
+    defer std.testing.allocator.free(gone);
+    const replaced = try trgmRowsAfter("select zova_trgm_put('x', 'a', 'record', 'm', '1', 'bcxyz')");
+    defer std.testing.allocator.free(replaced);
+    var opens: [steps.len + 1]bool = @splat(false);
+    opens[0] = true;
+    opens[steps.len] = true;
+    var expected: [steps.len + 1][]const u8 = @splat(gone);
+    expected[0] = untouched;
+    // From the last trigram on, only the counts are wrong: nothing is lost.
+    for (expected[trgm_stopped_removal.len + 1 + trigrams.len ..]) |*rows| rows.* = replaced;
+    try rebuildAfterEveryStep(&steps, &opens, &expected);
+}
+
+test "#673: a rebuild repairs an index after a delete or a drop that stopped at any write" {
+    const untouched = try trgmRowsAfter("select 1");
+    defer std.testing.allocator.free(untouched);
+    const gone = try trgmRowsAfter("select zova_trgm_delete('x', 'a')");
+    defer std.testing.allocator.free(gone);
+    try rebuildAfterEveryStep(&(trgm_stopped_removal ++ trgm_stopped_counts), &.{ true, false, false, false, true }, &.{ untouched, gone, gone, gone, gone });
+
+    // `empty` has no trigrams to lose, so it stays until its row is deleted.
+    const only_empty = try trgmRowsAfter("select zova_trgm_delete('x', 'a'), zova_trgm_delete('x', 'b')");
+    defer std.testing.allocator.free(only_empty);
+    const no_documents = try trgmRowsAfter("select zova_trgm_delete('x', 'a'), zova_trgm_delete('x', 'b'), zova_trgm_delete('x', 'empty')");
+    defer std.testing.allocator.free(no_documents);
+    const dropped = try trgmRowsAfter("select zova_trgm_drop_index('x')");
+    defer std.testing.allocator.free(dropped);
+    try rebuildAfterEveryStep(&.{
+        "delete from _zova_ext_trgm_postings where index_name = 'x'",
+        "delete from _zova_ext_trgm_terms where index_name = 'x'",
+        "delete from _zova_ext_trgm_documents where index_name = 'x'",
+        "delete from _zova_ext_trgm_indexes where name = 'x'",
+    }, &.{ true, false, false, true, true }, &.{ untouched, only_empty, only_empty, no_documents, dropped });
+}
+
+test "#673: a rebuild deletes the document whose count an earlier salvage lowered, and no other" {
+    var db = try zova.Database.createMemory();
+    defer db.deinit();
+    try db.installExtension("trgm");
+    try execSql(&db, "select zova_trgm_create_index('i')");
+    try execSql(&db, "select zova_trgm_put('i', 'short', 'record', 'm', '1', 'attachment upload failed')");
+    try execSql(&db, "select zova_trgm_put('i', 'whole', 'record', 'm', '2', 'attachment upload failed')");
+    try db.exec(
+        \\delete from _zova_ext_trgm_postings where document_id = 'short' and term = (select min(term) from _zova_ext_trgm_postings);
+        \\update _zova_ext_trgm_documents set term_count = term_count - 1 where document_id = 'short';
+        \\update _zova_ext_trgm_terms set document_count = 1 where term = (select min(term) from _zova_ext_trgm_terms);
+        \\update _zova_ext_trgm_documents set updated_at_unix = -1 where document_id = 'whole'
+    );
+    // The check cannot tell, but the scores of this document are wrong.
+    try db.checkExtension("trgm");
+    try db.rebuildExtension("trgm");
+    try expectSearchIds(&db, "i", "attachment upload failed", 10, 0.0, &.{"whole"});
+}
+
+test "#673: a rebuild happens completely or not at all" {
+    var at: usize = 1;
+    while (true) : (at += 1) {
+        try std.testing.expect(at < 100);
+        var writes: usize = 0;
+        for ([_]bool{ false, true }) |kill| {
+            errdefer std.debug.print("#673: rebuild stopped at write {d}, kill {}\n", .{ at, kill });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "t.zova");
+            var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const copy = try testingDbPath(&copy_buffer, tmp.sub_path[0..], "k.zova");
+            var trip: Trip = .{ .at = at, .copy = if (kill) tmp.dir else null };
+            try createTrgmToDamage(path);
+            var db = try openTrgmForRebuild(path);
+            defer db.deinit();
+            // One document loses a trigram, one trigram has no document and all counts are gone.
+            try db.sqlite_db.exec(
+                \\delete from _zova_ext_trgm_postings where index_name = 'x' and document_id = 'a' and term = (select min(term) from _zova_ext_trgm_postings where index_name = 'x' and document_id = 'a');
+                \\delete from _zova_ext_trgm_documents where index_name = 'z';
+                \\delete from _zova_ext_trgm_terms where index_name = 'x';
+            );
+            const damaged = try textAlloc(&db, trgm_index_rows);
+            defer std.testing.allocator.free(damaged);
+            _ = sqlite.c.sqlite3_create_function_v2(db.sqlite_db.handle, "trip", 0, sqlite.c.SQLITE_UTF8, &trip, Trip.hit, null, null, null);
+            var buf: [500]u8 = undefined;
+            for ([_][]const u8{ "documents", "postings", "terms" }) |table| for ([_][]const u8{ "insert", "delete" }) |change| {
+                try db.sqlite_db.exec(try std.fmt.bufPrintSentinel(&buf, "create temp trigger {s}_{s} before {s} on main._zova_ext_trgm_{s} when trip() begin select raise(abort, 'trip'); end", .{ change, table, change, table }, 0));
+            };
+            const result = db.rebuildExtension("trgm");
+            writes = trip.count;
+            if (writes >= at and !kill) {
+                try std.testing.expectError(error.Constraint, result);
+                const got = try textAlloc(&db, trgm_index_rows);
+                defer std.testing.allocator.free(got);
+                try std.testing.expectEqualStrings(damaged, got);
+            } else {
+                try result;
+                try db.checkExtension("trgm");
+            }
+            if (writes < at or !kill) continue;
+            var killed = try openTrgmForRebuild(copy);
+            defer killed.deinit();
+            const got = try textAlloc(&killed, trgm_index_rows);
+            defer std.testing.allocator.free(got);
+            try std.testing.expectEqualStrings(damaged, got);
+            try killed.rebuildExtension("trgm");
+            try killed.checkExtension("trgm");
+        }
+        if (writes < at) break;
+    }
+    try std.testing.expect(at > 10);
 }
 
 test "an aggregate over several trgm searches keeps the right text (#674)" {
