@@ -240,6 +240,52 @@ test "trgm validates object and vector targets routed through bound stores" {
     }
 }
 
+test "#709: a database opens after a store with trigram targets is unbound, and after a split into a named store" {
+    for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| for ([_]bool{ false, true }) |unbind| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("#709: {t}, unbind {}, replicated {}\n", .{ kind, unbind, replicated });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "store.zova");
+        const backup_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "backup.zova");
+        {
+            var db = try zova.Database.create(path);
+            defer db.deinit();
+            try db.installExtension("trgm");
+            try execSql(&db, "select zova_trgm_create_index('i')");
+            if (replicated) try db.enableReplication(.{});
+            var hex_buffer: [64]u8 = undefined;
+            switch (kind) {
+                .object => try putWithBoundArgs(&db, "i", "doc", "object", null, try hexObjectId(&hex_buffer, try db.putObject("attachment bytes")), "attachment upload failed"),
+                .vector => {
+                    try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .cosine });
+                    try db.putVector("c", "v", .{ .f32 = &.{ 1.0, 0.0 } });
+                    try putWithBoundArgs(&db, "i", "doc", "vector", "c", "v", "attachment upload failed");
+                },
+                .graph => {
+                    try db.createGraph("g");
+                    try db.putGraphNode(.{ .graph_name = "g", .node_id = "n", .kind = "message" });
+                    try putWithBoundArgs(&db, "i", "doc", "graph", "g", "n", "attachment upload failed");
+                },
+            }
+            const name = if (unbind) "default" else "archive";
+            _ = try db.splitNamedStore(kind, name, store_path);
+            if (unbind) try db.unbindNamedStore(kind, name);
+            try db.checkExtension("trgm");
+        }
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try zova.Database.openWithOptions(path, .{ .read_only = read_only });
+            defer db.deinit();
+            try expectSearchIds(&db, "i", "attachment", 5, 0.2, &.{"doc"});
+            if (!read_only) try db.backupTo(backup_path, .{});
+        }
+        var backup = try zova.Database.open(backup_path);
+        defer backup.deinit();
+        try expectSearchIds(&backup, "i", "attachment", 5, 0.2, &.{"doc"});
+    };
+}
+
 const DeletedTarget = enum { object, object_chunk, vector, vector_collection, graph_node, whole_graph };
 
 test "#709: a database opens after the target of a trigram document is deleted" {
@@ -672,7 +718,8 @@ test "trgm salvage copies valid subset when one document is unrecoverable" {
         try db.installExtension("trgm");
         try execSql(&db, "select zova_trgm_create_index('docs')");
         try execSql(&db, "select zova_trgm_put('docs', 'doc:good', 'record', 'messages', 'good', 'alpha attachment receipt')");
-        try execSql(&db, "select zova_trgm_put('docs', 'doc:bad', 'record', 'messages', 'bad', 'zzzzzyyyyyxxxxx')");
+        try execSql(&db, "select zova_trgm_put('docs', 'doc:gone', 'record', 'messages', 'gone', 'zzzzzyyyyyxxxxx')");
+        try execSql(&db, "select zova_trgm_put('docs', 'doc:bad', 'record', 'messages', 'bad', 'wwwwwvvvvvuuuuu')");
     }
     {
         var raw = try sqlite.Database.open(source_path);
@@ -682,8 +729,10 @@ test "trgm salvage copies valid subset when one document is unrecoverable" {
             \\set target_type = 'vector',
             \\    target_namespace = 'missing',
             \\    target_ref = 'missing'
-            \\where document_id = 'doc:bad'
+            \\where document_id = 'doc:gone'
         );
+        // A vector reference without a vector id is malformed.
+        try raw.exec("update _zova_ext_trgm_documents set target_type = 'vector', target_namespace = 'missing', target_ref = null where document_id = 'doc:bad'");
     }
 
     try copyTrgmSalvage(source_path, destination_path, 1, 0);
@@ -691,9 +740,84 @@ test "trgm salvage copies valid subset when one document is unrecoverable" {
     var destination = try zova.Database.open(destination_path);
     defer destination.deinit();
     try destination.checkExtension("trgm");
-    try std.testing.expectEqual(@as(i64, 1), try countSqlRows(&destination.sqlite_db, "select count(*) from _zova_ext_trgm_documents"));
+    try std.testing.expectEqual(@as(i64, 2), try countSqlRows(&destination.sqlite_db, "select count(*) from _zova_ext_trgm_documents"));
     try expectSearchIds(&destination, "docs", "alpha attachment", 1, 0.0, &.{"doc:good"});
-    try expectSearchIds(&destination, "docs", "zzzzzyyyyyxxxxx", 1, 0.80, &.{});
+    try expectSearchIds(&destination, "docs", "zzzzzyyyyyxxxxx", 1, 0.80, &.{"doc:gone"});
+    try expectSearchIds(&destination, "docs", "wwwwwvvvvvuuuuu", 1, 0.80, &.{});
+}
+
+test "#708: salvage leaves out a trigram document that lost trigrams" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const postings = " from _zova_ext_trgm_postings where document_id = 'lost' and term in (select min(term) from _zova_ext_trgm_postings where document_id = 'lost')";
+    const lowered = "update _zova_ext_trgm_documents set term_count = (select count(*) from _zova_ext_trgm_postings where document_id = 'lost') where document_id = 'lost'; ";
+    const terms = "delete from _zova_ext_trgm_terms; insert into _zova_ext_trgm_terms select index_name, term, count(*) from _zova_ext_trgm_postings group by 1, 2; ";
+    const cases = [_]struct { damage: [:0]const u8, skipped: u64, valid: bool = false }{
+        // A process died during the put (#673).
+        .{ .damage = "delete" ++ postings, .skipped = 1 },
+        // An earlier salvage lowered term_count: the check cannot tell.
+        .{ .damage = "delete" ++ postings ++ "; " ++ lowered ++ terms, .skipped = 1, .valid = true },
+        .{ .damage = "delete from _zova_ext_trgm_postings where document_id = 'lost'", .skipped = 1 },
+        .{ .damage = "update _zova_ext_trgm_postings set count = count + 1 where document_id = 'lost'", .skipped = 1, .valid = true },
+        .{ .damage = "update _zova_ext_trgm_postings set count = 9223372036854775807 where document_id = 'lost'", .skipped = 1, .valid = true },
+        .{ .damage = "update _zova_ext_trgm_documents set term_count = term_count + 1 where document_id = 'lost'", .skipped = 1 },
+        // Only the counts per trigram are wrong: they are rebuilt.
+        .{ .damage = "select 1", .skipped = 0, .valid = true },
+        .{ .damage = "delete from _zova_ext_trgm_terms", .skipped = 0 },
+        .{ .damage = "update _zova_ext_trgm_terms set document_count = document_count + 1", .skipped = 0 },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("#708: damage {s}\n", .{case.damage});
+        var name_buffer: [32]u8 = undefined;
+        var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const source_path = try testingDbPath(&source_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "source-{d}.zova", .{index}));
+        {
+            var db = try zova.Database.create(source_path);
+            defer db.deinit();
+            try db.installExtension("trgm");
+            try execSql(&db, "select zova_trgm_create_index('docs')");
+            try execSql(&db, "select zova_trgm_put('docs', 'lost', 'record', null, '1', 'attachment upload failed, attachment gone')");
+            try execSql(&db, "select zova_trgm_put('docs', 'other', 'record', null, '2', 'aaaaaaaa upload')");
+            try execSql(&db, "select zova_trgm_put('docs', 'empty', 'record', null, '3', '  ')");
+            try execSql(&db, "select zova_trgm_put('docs', 'letter', 'record', null, '4', 'q')");
+        }
+        {
+            var raw = try sqlite.Database.open(source_path);
+            defer raw.deinit();
+            try raw.exec(case.damage);
+        }
+        if (case.valid) {
+            var db = try zova.Database.open(source_path);
+            defer db.deinit();
+            try db.checkExtension("trgm");
+        } else try std.testing.expectError(error.ExtensionInvalid, zova.Database.open(source_path));
+
+        const destination_path = try testingDbPath(&source_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "copy-{d}.zova", .{index}));
+        {
+            const registry = zova.bundledExtensionRegistry();
+            var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            var source = try sqlite.Database.open(try testingDbPath(&path_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "source-{d}.zova", .{index})));
+            defer source.deinit();
+            var destination = try zova.Database.createWithExtensions(destination_path, registry);
+            defer destination.deinit();
+            for ([_]?*sqlite.Database{ null, &destination.sqlite_db }) |to| {
+                const result = try zova.salvageInstalledExtensions(std.testing.allocator, &source, to, registry, if (to == null) .plan else .copy);
+                try std.testing.expectEqual(@as(u64, 1), result.copied_extensions);
+                try std.testing.expectEqual(4 - case.skipped, result.copied_documents);
+                try std.testing.expectEqual(case.skipped, result.skipped_documents);
+            }
+        }
+        var copy = try zova.Database.open(destination_path);
+        defer copy.deinit();
+        try copy.checkExtension("trgm");
+        const left: i64 = @intCast(4 - case.skipped);
+        try std.testing.expectEqual(left, try countSqlRows(&copy.sqlite_db, "select count(*) from _zova_ext_trgm_documents"));
+        try std.testing.expectEqual(@as(i64, 0), try countSqlRows(&copy.sqlite_db, "select count(*) from _zova_ext_trgm_postings where document_id not in (select document_id from _zova_ext_trgm_documents)"));
+        // Every document that is left scores right.
+        try expectSearchIds(&copy, "docs", "attachment upload failed, attachment gone", 5, 1.0, if (case.skipped == 0) &.{"lost"} else &.{});
+        try expectSearchIds(&copy, "docs", "aaaaaaaa upload", 5, 1.0, &.{"other"});
+        try expectSearchIds(&copy, "docs", "q", 5, 1.0, &.{"letter"});
+    }
 }
 
 test "trgm salvage skips a source row that violates a destination constraint" {
