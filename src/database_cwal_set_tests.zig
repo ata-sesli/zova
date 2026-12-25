@@ -8,6 +8,7 @@ const commit_protocol = @import("database/commit_protocol.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingIsWal = @import("zova_test_support.zig").testingIsWal;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
