@@ -7397,6 +7397,18 @@ pub const Conn = struct {
         }
     }
 
+    /// Whether this handle can only read the wal-index of member `m`, as
+    /// for a file that was read-only when SQLite made its `-shm`. A declared
+    /// transaction that reads the member then ends in `Busy`: `shmOf` does
+    /// not take a wal-index it cannot write.
+    pub fn indexReadOnly(conn: *Conn, m: usize) bool {
+        const f = conn.member_db[m] orelse return false;
+        if (f.shm0 != null) return false;
+        var region: ?*volatile anyopaque = null;
+        // Or its extended code READONLY_CANTINIT, when no other process has it.
+        return realMethods(f).xShmMap.?(f.real, 0, shm_region_size, 0, &region) & 0xff == c.SQLITE_READONLY;
+    }
+
     fn needRebuild(conn: *Conn, m: usize) Error {
         conn.log("member {d}: wal-index needs a rebuild", .{m});
         conn.rebuild |= slotBit(m);

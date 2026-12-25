@@ -2244,6 +2244,19 @@ pub fn refuseBindDuringExport(conn: *Conn) Error!void {
     }
 }
 
+/// A bind reads every member under reservations, which a member with a
+/// read-only wal-index refuses however often it is tried (#751): `ReadOnly`,
+/// its detail naming the file. One that became read-only after this handle
+/// opened it does not mind.
+pub fn refuseBindBesideReadOnly(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    for (0..cwal.max_members) |slot| {
+        if (!conn.has(slot) or !conn.indexReadOnly(slot)) continue;
+        filesystem.setDetail(error.ReadOnly, "{s} was not writable when this handle opened the set; no store was bound and nothing was changed; make it, its -wal and its -shm writable, then open the set again", .{conn.paths[slot]});
+        return error.ReadOnly;
+    }
+}
+
 /// An unbind on a replication-enabled set (#594): `Busy` while a bootstrap
 /// export copies, so the export's members stay its cut's.
 pub fn refuseUnbindDuringExport(conn: *Conn) Error!void {

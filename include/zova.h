@@ -2301,7 +2301,10 @@ typedef struct zova_database_list_index_builds_request {
  * (ZOVA_READ_ONLY) outside an explicit transaction
  * (ZOVA_OBJECT_TRANSACTION_ACTIVE), under either commit protocol, on a set
  * without replication (ZOVA_MISUSE). Changing an object store also needs no
- * live object writers or readers on the handle (ZOVA_MISUSE).
+ * live object writers or readers on the handle (ZOVA_MISUSE). In CWAL mode a
+ * bound store that was not writable when the handle opened the set can fail a
+ * bind and a split with ZOVA_READ_ONLY; the message names it and nothing is
+ * changed.
  *
  * zova_database_bound_store_info reports the binding of the store name of
  * member's kind, or returns ZOVA_BOUND_STORE_NOT_FOUND when there is none.

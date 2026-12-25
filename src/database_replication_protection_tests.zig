@@ -536,6 +536,73 @@ test "enable and disable of replication beside a file this process cannot write 
     };
 }
 
+test "a bind or a split beside a store that was read-only at the open fails with ReadOnly and changes nothing (#751)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows gives the `-shm` that SQLite makes no read-only attribute.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try skipIfRoot();
+    for ([_]bool{ false, true }) |enabled| for ([_]bool{ false, true }) |split| for ([_]enum { before, held, shm_there }{ .before, .held, .shm_there }) |when| {
+        errdefer std.debug.print("enabled: {}, split: {}, {t}\n", .{ enabled, split, when });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        if (enabled) try createEnabledSet(&paths) else try createCwalSet(&paths);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const new = try testingDbPath(&buffer, tmp.sub_path[0..], "graph.zova");
+        if (split) {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            try db.createGraph("g");
+        } else try zova.createGraphStore(new);
+        const bind = struct {
+            fn bind(db: *Database, to: [:0]const u8, is_split: bool) !void {
+                if (is_split) _ = try db.splitGraphStore(to) else try db.bindGraphStore(to);
+            }
+        }.bind;
+
+        defer testingSetReadOnly(paths.store, false) catch {};
+        {
+            // Its `-shm` is writable, and is there for the next handle.
+            var first: ?Database = if (when == .shm_there) try Database.open(paths.main) else null;
+            defer if (first) |*db| db.deinit();
+            if (first) |*db| _ = try db.hasVectorCollection("c");
+            if (when != .held) try testingSetReadOnly(paths.store, true);
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            try std.testing.expect(!db.isReadOnly());
+            if (when == .held) try testingSetReadOnly(paths.store, true);
+            if (when != .before) {
+                try bind(&db, new, split);
+                continue;
+            }
+            for (0..2) |_| {
+                _ = zova.takeErrorDetail(error.ReadOnly);
+                try std.testing.expectError(error.ReadOnly, bind(&db, new, split));
+                try expectReadOnlyDetail(error.ReadOnly, paths.store);
+            }
+            try std.testing.expectEqual(!split, exists(new));
+            if (!split) try std.testing.expect(!try cwal_set.isProtected(new));
+            try std.testing.expectEqual(@as(i64, 0), try queryCount(&db, "select count(*) from _zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'"));
+            // The handle goes on, and so does another one.
+            try db.exec("insert into t values (4)");
+            var other = try Database.open(paths.main);
+            defer other.deinit();
+            try other.exec("insert into t values (5)");
+        }
+        // SQLite gave the files it made the mode of the store.
+        for ([_][]const u8{ "", "-wal", "-zwal", "-shm" }) |suffix| {
+            var side: [std.fs.max_path_bytes]u8 = undefined;
+            const file = try std.fmt.bufPrintSentinel(&side, "{s}{s}", .{ paths.store, suffix }, 0);
+            if (exists(file)) try testingSetReadOnly(file, false);
+        }
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try std.testing.expectEqual(@as(i64, 5), try queryCount(&db, "select count(*) from t"));
+        try bind(&db, new, split);
+    };
+}
+
 test "an open that cannot undo an interrupted enable or disable names the file it cannot write (#751)" {
     if (!cwal_set.available) return error.SkipZigTest;
     try skipIfRoot();

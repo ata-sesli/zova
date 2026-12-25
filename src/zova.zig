@@ -3725,7 +3725,9 @@ pub const Database = struct {
     /// bound or the file is already bound to this database, and
     /// `BoundStoreLimit` when every slot is taken. The store is attached as
     /// schema `<kind>_store` for `default` and `<kind>_store_<name>`
-    /// otherwise.
+    /// otherwise. On a CWAL set a bound store that was not writable when this
+    /// handle opened the set can fail a bind and a split with `ReadOnly`, the
+    /// store named and nothing changed.
     pub fn bindNamedStore(self: *Database, kind: StoreKind, name: []const u8, path: [:0]const u8) Error!void {
         return switch (kind) {
             inline else => |k| self.bindStore(k, name, path),
@@ -4736,6 +4738,7 @@ pub const Database = struct {
         // A slot whose store was unbound since the last durable cut keeps
         // its stream until a cut ends it (#594).
         if (replicated) try cwal_set.refuseBindIntoDepartedSlot(conn, slot);
+        try cwal_set.refuseBindBesideReadOnly(conn);
         const schema = kind.schema(name, slot);
 
         // Step 5.
