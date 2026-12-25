@@ -718,7 +718,7 @@ fn nRounds(conn: *Conn, mode: cwal.Mode, first_k: i64, step: i64, rounds: u64, r
 fn multiCommit(conn: *Conn, key: *i64, key_files: usize, txn: *u64, mask: u32, count: usize, size: u32, files: []const usize, taken: bool) cwal.Error!void {
     // An optimistic begin recovers a member fenced before it; one fenced
     // after it fails the transaction with Fenced (nRounds runs it again).
-    if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement();
+    if (@hasDecl(Conn, "beginWriteStatement")) try conn.beginWriteStatement(true);
     try conn.exec("begin");
     errdefer conn.rollbackOpen();
     if (key_files != 0) {

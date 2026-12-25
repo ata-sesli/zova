@@ -301,7 +301,7 @@ test "object vector and graph stores coexist through reopen and backup" {
     {
         var backup = try zova.Database.open(backup_path);
         defer backup.deinit();
-        try std.testing.expectEqual(@as(i64, 1), try countSqlRows(&backup.sqlite_db, "select count(*) from pragma_database_list"));
+        try std.testing.expectEqual(@as(i64, 1), try countSqlRows(&backup.sqlite_db, "select count(*) from pragma_database_list where name <> 'temp'"));
         try std.testing.expectEqual(@as(?zova.BoundObjectStoreInfo, null), try backup.boundObjectStore(std.testing.allocator));
         try std.testing.expectEqual(@as(?zova.BoundVectorStoreInfo, null), try backup.boundVectorStore(std.testing.allocator));
         try std.testing.expectEqual(@as(?zova.BoundGraphStoreInfo, null), try backup.boundGraphStore(std.testing.allocator));
@@ -931,8 +931,6 @@ test "#673: a trigram put, delete or index drop happens completely or not at all
         "zova_trgm_delete('x', 'a')",
         "zova_trgm_drop_index('x')",
     }) |call| for ([_]TrgmCall{ .select, .trigger, .insert_select, .values, .update }) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
-        // On CWAL the function's writes end the outer write (#657).
-        if (protocol == .cwal and by != .select and by != .trigger and !in_transaction) continue;
         var at: usize = 1;
         var bad: usize = 0;
         while (true) : (at += 1) {
