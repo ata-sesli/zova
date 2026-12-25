@@ -245,6 +245,9 @@ and `ZOVA_BUSY_SNAPSHOT` (19) in C, and the same status in each binding
   there, such as an `insert` whose `returning` rows are not all read. Waiting
   does not help: read the rows or reset the statement, then copy again. See
   [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
+  A reclaim of free space, every change-tracking call but a consumer's expiry,
+  and an online index build return `Busy` there too, in an in-memory database
+  as well, and change nothing.
 
 On a CWAL set (see below), four more errors can occur:
 
