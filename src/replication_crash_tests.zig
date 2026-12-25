@@ -6028,7 +6028,7 @@ test "#716 only a path where nothing is lets the bind go ahead: any other file t
         defer s.deinit();
         try ListedEnd.prepare(.closed, &s);
         const cwd = std.Io.Dir.cwd();
-        if (case == .no_permission) {
+        if (builtin.os.tag != .windows and case == .no_permission) {
             try cwd.setFilePermissions(testing.io, s.a, .fromMode(0), .{});
             // The superuser reads it all the same.
             if (cwd.openFile(testing.io, s.a, .{})) |file| {
@@ -6064,9 +6064,10 @@ test "#716 only a path where nothing is lets the bind go ahead: any other file t
         const after = try storeFiles(testing.allocator, s.store);
         defer testing.allocator.free(after);
         try testing.expect(std.mem.eql(u8, before, after));
-        if (case != .no_permission) continue;
-        try cwd.setFilePermissions(testing.io, s.a, .fromMode(0o600), .{});
-        try s.checkPair();
+        if (builtin.os.tag != .windows and case == .no_permission) {
+            try cwd.setFilePermissions(testing.io, s.a, .fromMode(0o600), .{});
+            try s.checkPair();
+        }
     };
 }
 
