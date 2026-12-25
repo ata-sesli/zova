@@ -31,3 +31,7 @@ test "database_copy_crash_tests suite" {
 test "database_cwal_joined_write_tests suite" {
     _ = @import("database_cwal_joined_write_tests.zig");
 }
+
+test "database_cwal_failed_call_tests suite" {
+    _ = @import("database_cwal_failed_call_tests.zig");
+}

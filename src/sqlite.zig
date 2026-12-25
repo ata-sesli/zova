@@ -817,6 +817,28 @@ pub const Database = struct {
         try self.execSavepoint("savepoint", name);
     }
 
+    /// `savepoint` for one of Zova's own calls. Returns whether it started a
+    /// transaction, which is then the call's own to end: the caller had none
+    /// open, at most a query (#738).
+    pub fn startSavepoint(self: *Database, name: []const u8) Error!bool {
+        const starts = c.sqlite3_get_autocommit(self.handle) != 0;
+        try self.savepoint(name);
+        return starts;
+    }
+
+    /// Undo a failed call's savepoint, from `startSavepoint`, as far as
+    /// possible. A `Conflict` ended the transaction and blocks the handle
+    /// until a rollback: the call's own when it `started` the transaction,
+    /// else the caller's.
+    pub fn undoSavepoint(self: *Database, name: []const u8, started: bool) void {
+        if (started and self.conflicted()) {
+            self.rollback() catch {};
+            return;
+        }
+        self.rollbackToSavepoint(name) catch {};
+        self.releaseSavepoint(name) catch {};
+    }
+
     /// Roll back changes made after a named SQLite savepoint.
     ///
     /// SQLite keeps the savepoint active after `ROLLBACK TO`; call
