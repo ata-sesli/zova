@@ -2328,7 +2328,44 @@ MSIZES = {"bind": [(4, 2), (30, 29)], "unbind": [(4, 3), (30, 30)], "split": [(1
 
 
 def mrun(args, env=None, timeout=120):
-    return subprocess.run([MBIN] + [str(a) for a in args], env=_env(env), capture_output=True, text=True, timeout=timeout)
+    args = [MBIN] + [str(a) for a in args]
+    p = subprocess.Popen(args, env=_env(env), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        mlate(p, args, timeout)
+        raise
+    except BaseException:
+        p.kill()
+        raise
+    return subprocess.CompletedProcess(args, p.returncode, out, err)
+
+
+def mlate(p, args, timeout, more=480):
+    """Print what tells a slow run from a hung one: the files the run at
+    `args` writes, and whether it ends within `more` seconds. The caller
+    fails either way."""
+    def files():
+        now, found = time.time(), []
+        for a in args[1:]:
+            for root, _, names in os.walk(a) if os.path.isdir(a) else ():
+                for n in names:
+                    try:
+                        found.append((round(now - os.stat(os.path.join(root, n)).st_mtime, 1), n))
+                    except OSError:
+                        pass
+        return f"{len(found)} files, last written (age in s): {sorted(found)[:4]}"
+
+    print(f"TIMEOUT {timeout}s {' '.join(args[1:])}: {files()}", flush=True)
+    start = time.time()
+    try:
+        out, err = p.communicate(timeout=more)
+        print(f"    it ended {time.time() - start:.0f}s later: rc={p.returncode} {(out + err)[-600:]!r}", flush=True)
+    except subprocess.TimeoutExpired:
+        print(f"    it still runs {more}s later: {files()}", flush=True)
+        p.kill()
+        out, err = p.communicate()
+        print(f"    its output: {(out + err)[-600:]!r}", flush=True)
 
 
 def mpopen(args, out, env=None):

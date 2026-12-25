@@ -165,6 +165,123 @@ rule zig/error-after-membership-commit for zig {
   }
 }
 
+# #704: a set on read-only media is CWAL but opens without a CWAL connection.
+# Its copies kept the protocol state of the source, and did not open.
+rule zig/protocol-state-kept-without-connection for zig {
+  summary "Protocol state is cleared only when there is a CWAL connection"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(clearCommitProtocol|removeLeftovers)$"
+  # No pattern matches an `if`, so this looks at the whole function.
+  where group has any {
+    code(db) `db.cwal_conn != null`
+  }
+  where group lacks any {
+    code(db) `db.commitProtocol()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A CWAL set can be open without a connection; ask `commitProtocol()`, or clear the state always"
+    evidence "clears in a function that asks for the connection"
+  }
+}
+
+# #710: an opener wrote its own name into a store's owner file before it read
+# whose it was. An old list named a store that another database had bound since,
+# and the open took that database's commits.
+rule zig/claim-before-owner-record for zig {
+  summary "A store's owner record is written without being read"
+  find code(callee, base, suffix) `callee(base, suffix)`
+  where text(callee) matches "(^|\\.)openSideFile$"
+  where text(suffix) matches "^\"own\"$"
+  where group has any {
+    code(fd, id, len, at) `os.pwrite(fd, id, len, at)`
+  }
+  where group lacks any {
+    code(conn, fd, id) `conn.recordedSet(fd, id)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The store may be another set's by now; read its owner record before writing it"
+    evidence "owner files written unread"
+  }
+}
+
+# #706: a bind protected its store and then found a deleted database's WAL at the
+# protected name. Neither the bind nor its undo could go on, and no open could.
+rule zig/bind-without-left-wal-check for zig {
+  summary "A bind lists its store without looking for a left replication WAL"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\bwritePendingKey$"
+  where group lacks any {
+    code(path) `cwal_set.refuseLeftStoreWal(path)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `refuseLeftStoreWal` before the bind creates or writes anything"
+    evidence "binds without the check"
+  }
+}
+
+# #716: a bind put the commit marker of a store that another set still listed back
+# to 0. The bind died, and that set's recovery dropped part of a commit.
+rule zig/marker-reset-without-list-check for zig {
+  summary "A store's commit marker is reset without asking who lists the store"
+  find code(db, sql) `db.exec(sql)`
+  where text(sql) matches "insert or replace into _zova_cwal_marker values \\(0, 0, 0\\)"
+  where group lacks any {
+    code(conn, slot, path) `refuseListedStore(conn, slot, path)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Another database may still list the store; call `refuseListedStore` before resetting its marker"
+    evidence "markers reset without the check"
+  }
+}
+
+# #730: an unbind's repair opened a connection to the store and checkpointed it
+# at once. SQLite opens the WAL at the first read, so it did nothing, returned
+# OK with -1 frames, and the database never opened for writing again.
+rule zig/checkpoint-on-unread-connection for zig {
+  summary "A new connection checkpoints without a look at the frame count"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)sqlite3_wal_checkpoint(_v2)?$"
+  where group has any {
+    code(open, rest...) `sqlite.c.sqlite3_open_v2(open, rest)`
+    code(open, rest...) `c.sqlite3_open_v2(open, rest)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Read once on the new connection, then use `checkpointTruncate`, which takes -1 frames for a failure"
+    evidence "checkpoints on a connection opened here"
+  }
+}
+
+# #717: a split and a one-file copy inserted graph nodes and edges without their
+# keys. SQLite numbered them again, and keys that applications had stored named
+# other nodes.
+rule zig/graph-rows-copied-without-key for zig {
+  summary "Graph rows are copied without the keys they had"
+  find code(sql, args) `prepareSchemaSql(destination, sql, args)`
+  where text(sql) matches "insert into \\{s\\}_zova_graph(s[\\s\\\\]*\\(name|(_nodes|_edges|_edge_types)[\\s\\\\]*\\(graph_key)\\b"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Applications store node and edge keys; copy the key column, first in the list"
+    evidence "copies that number graph rows again"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -236,6 +353,57 @@ test zig/error-after-membership-commit "reports an error after the commit" {
   expect findings 1
 }
 test zig/error-after-membership-commit "accepts a list read whose error is not the change's" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/protocol-state-kept-without-connection "reports a condition on the connection" {
+  input "fixtures/bad.zig"
+  expect {
+    findings 1
+    count 1
+  }
+}
+test zig/protocol-state-kept-without-connection "accepts the set's protocol as the condition" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/claim-before-owner-record "reports a record written unread" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/claim-before-owner-record "accepts a claim that reads the record first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/bind-without-left-wal-check "reports a bind without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/bind-without-left-wal-check "accepts a bind that checks first" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/marker-reset-without-list-check "reports a reset without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/marker-reset-without-list-check "accepts a reset after the check" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/checkpoint-on-unread-connection "reports a checkpoint right after the open" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/checkpoint-on-unread-connection "accepts a read and a checked checkpoint" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/graph-rows-copied-without-key "reports a copy that numbers rows again" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/graph-rows-copied-without-key "accepts a copy of the keys" {
   input "fixtures/good.zig"
   expect findings 0
 }

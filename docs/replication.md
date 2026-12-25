@@ -72,7 +72,16 @@ nothing.
 
 `disable` discards the history, removes the protection and returns the set to
 ordinary CWAL, with the same preconditions. Existing standbys cannot follow
-the set after that.
+the set after that. If another process died in the middle of binding a store,
+`disable` first undoes that bind, which returns the store file to the ordinary
+layout. If another program has the store file open, or it cannot be written,
+`disable` returns `ZOVA_BUSY` with a message that names the file, and
+replication stays enabled.
+
+A bind or a split on a replication-enabled set fails with
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, and changes nothing, when a deleted database
+left a `-zwal` file with commits at the store's name. Move that file away, or
+delete it if you do not need its commits.
 
 An enable or a disable that a crash or a power loss interrupts is finished or
 rolled back by the next read-write open that has the set alone. One state
@@ -80,6 +89,12 @@ from earlier 2.0 pre-releases is not: a power loss inside their disable could
 leave a member's header plain beside a `-zwal` file that still holds frames.
 Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
 copy out what the files hold with `zova salvage`.
+
+A deleted replicating database can leave its `-zwal` file behind. If one with
+commits is at the name of a file of the set, `enable` fails with
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, names the file and changes nothing: the set
+stays in use without replication. Move the file away, or delete it if you do
+not need its commits, and enable again.
 
 While replication is enabled, the set stays in CWAL mode. It can bind new
 stores, also by a split, and unbind them. A bind or an unbind returns
@@ -91,18 +106,38 @@ before that cut. Standbys that follow the history add the store when they
 apply the envelope and need no new export. Binding one of the set's files to
 another database is refused with `ZOVA_BOUND_STORE_INVALID`.
 
-An unbound store leaves the history at the next cut: that envelope has no
-entry for it, and a standby that applies the envelope deletes the store's
-file. A standby reader that still has the store open keeps reading it until
-it lists its members again. On the source, the unbound file becomes a plain
-store again, as after an unbind without replication, once no handle of any
-set still holds it; until then it keeps its protected layout, and the next
-read-write open, bind or unbind finishes it. An unbind returns `ZOVA_BUSY`
-while a prepared transaction holds the store, and while an earlier unbind's
-file is not plain yet. A bind takes the lowest free slot; into the slot of a
-store unbound since the last cut, it returns `ZOVA_BUSY` until the next cut,
-so unbinding a store and binding another in its place needs a cut between
-them.
+An unbound store leaves the history at the next cut: that envelope has no entry
+for it, and a standby that applies the envelope deletes the store's file. A
+standby reader that still has the store open keeps reading it until it lists
+its members again. On the source, the unbound file becomes a plain store again,
+as after an unbind without replication, once no handle of any set still holds
+it; until then it keeps its protected layout, and the next read-write open,
+bind or unbind finishes it. A store file that is missing, damaged or read-only
+by then does not keep the database from opening: every later read-write open
+tries again. Only after a crash in the middle of the unbind can a damaged file
+still stop the open, as any member's can; move it away then. An unbind returns
+`ZOVA_BUSY` while a prepared transaction holds the store, and while an earlier
+unbind's file is not plain yet; the message names that file. So does a bind or
+a split at that file's path. If you do not need the unbound store any more,
+delete its file and the `-zwal` file beside it; the next unbind then goes
+ahead. The store counts as deleted only if its folder can be read and has
+neither the file nor its `-zwal` or `-wal` file. A bind takes the lowest free slot; into the slot of a store unbound
+since the last cut, it returns `ZOVA_BUSY` until the next cut, so unbinding a
+store and binding another in its place needs a cut between them.
+
+**A store at the top of a removable drive.** While the drive is not mounted,
+its mount point is an empty folder, so such a store looks deleted. If an
+unbind of it was interrupted, connect the drive and open the database once
+before you unbind, bind or split anything else. If another unbind went ahead
+without the drive, the database does not finish the first one any more, and
+the store keeps its protected layout when the drive comes back. If its
+`-zwal` file has no commits, bind the store to the same database again, and
+unbind it. If it has commits, that bind fails with `ZOVA_BOUND_STORE_INVALID`
+and names both files, and no command of this version, `zova salvage`
+included, can read the store: keep the store file and its `-zwal` file.
+Opening the store by itself fails with `NotZovaDatabase` in both cases. A
+store in a folder on the drive is not affected, because that folder is
+missing while the drive is away.
 
 `zova replication set` changes the policy and limits of an enabled set; every
 handle applies them from its next write or checkpoint. `zova replication
@@ -333,7 +368,7 @@ and the `<main>-repl/` and `<main>-prep/` directories. Without `<main>-prep/`
 the copy silently loses its outstanding prepared transactions; with it, a
 read-write open of the copy is refused while any is outstanding
 ([Copies of a set with prepared transactions](concurrency.md#copies-of-a-set-with-prepared-transactions-fail-closed)).
-`zova backup` and `zova compact` write an ordinary set with no history.
+`zova backup` and `zova compact` write an ordinary CWAL set with no history.
 [Storage compatibility](storage-compatibility.md) describes the layout and the
 enable and disable steps in detail.
 

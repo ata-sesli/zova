@@ -224,7 +224,8 @@ pub const Set = struct {
         {
             var db = try set.open();
             defer db.deinit();
-            try cwal_set.enableReplication(db.cwal_conn.?, &db.sqlite_db, .{});
+            var left_wal = false;
+            try cwal_set.enableReplication(db.cwal_conn.?, &db.sqlite_db, .{}, &left_wal);
         }
         try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
         try set.expectOriginals(2);
@@ -821,7 +822,8 @@ test "invalidation: the open that finds the discontinuity leaves every prepare r
             var db = try set.open();
             defer db.deinit();
             _ = try db.resolvePrepared(on_main, .abort);
-            try cwal_set.enableReplication(db.cwal_conn.?, &db.sqlite_db, .{});
+            var left_wal = false;
+            try cwal_set.enableReplication(db.cwal_conn.?, &db.sqlite_db, .{}, &left_wal);
             const foreign: [16]u8 = @splat(0xf0);
             try db.sqlite_db.beginDeclared(sqlite.Footprint.member(0));
             try replication_identity.write(&db.sqlite_db, &foreign);

@@ -79,6 +79,14 @@ const Fixture = struct {
         defer dir.close(io);
         const finished = if (dir.access(io, "copy.zova", .{})) |_| true else |_| false;
         if (finished) {
+            // A copy at its final name is a CWAL set of its own (#687).
+            try testing.expect(try zova.probeCommitProtocol(try self.out()) == .cwal);
+            // Its first open can be read-only.
+            {
+                var reader = try Database.openWithOptions(try self.out(), .{ .read_only = true });
+                defer reader.deinit();
+                try testing.expect(try reader.hasObject(zova.objectId(saved)));
+            }
             var copy = try Database.open(try self.out());
             defer copy.deinit();
             try testing.expect(try copy.hasObject(zova.objectId(saved)));
@@ -119,6 +127,11 @@ test "a copy killed at each step leaves a finished copy or none, and can be repe
         .{ .name = "copy-main-copied" },
         .{ .name = "copy-stores-copied", .files_only = true },
         .{ .name = "copy-verified" },
+        // `cwal_set.enable`, whose steps have these names.
+        .{ .name = "enable_key" },
+        .{ .name = "enable_markers" },
+        .{ .name = "enable_checkpoints" },
+        .{ .name = "enable_flag_commit" },
         .{ .name = "copy-finished" },
         .{ .name = "copy-store-renamed", .files_only = true },
         .{ .name = "copy-main-renamed", .finished = true },

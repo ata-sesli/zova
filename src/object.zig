@@ -2126,7 +2126,9 @@ pub const Database = struct {
         return sorted_chunks;
     }
 
-    /// Load and verify a stored object chunk by chunk hash.
+    /// Load and verify a stored object chunk by chunk hash, whichever profile
+    /// stored it: a loose chunk belongs to no object, so any size the format
+    /// allows is valid (#718).
     ///
     /// Missing chunks return `error.ObjectChunkNotFound`. Malformed or
     /// hash-mismatched private chunk rows return `error.ObjectCorrupt`.
@@ -2135,7 +2137,7 @@ pub const Database = struct {
         allocator: std.mem.Allocator,
         hash: ObjectChunkId,
     ) Error!ObjectChunkData {
-        return self.getObjectChunkWithPolicy(allocator, hash, .fastcdc);
+        return self.getObjectChunkWithPolicy(allocator, hash, .fixed_1m);
     }
 
     fn getObjectChunkWithPolicy(
