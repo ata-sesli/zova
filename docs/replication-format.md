@@ -1028,8 +1028,8 @@ bind or an unbind) finishes a listed file and deletes the key; while one is
 listed, another unbind returns `Busy`, and so does a bind or a split at the
 listed path. A file that is missing or cannot be read or changed stays
 listed, and the open goes on without it; an unbind, bind or split that would
-be refused drops the key instead if the file's folder is there and neither
-the file nor its hidden WAL is in it. An open fails with
+be refused drops the key instead if the file's folder can be read and has
+neither the file nor a WAL of it, hidden or plain. An open fails with
 `BoundStoreInvalid` on a malformed value. A copy of the set drops the key,
 as it drops `history_id`.
 

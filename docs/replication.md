@@ -120,9 +120,24 @@ still stop the open, as any member's can; move it away then. An unbind returns
 unbind's file is not plain yet; the message names that file. So does a bind or
 a split at that file's path. If you do not need the unbound store any more,
 delete its file and the `-zwal` file beside it; the next unbind then goes
-ahead. A bind takes the lowest free slot; into the slot of a store unbound
+ahead. The store counts as deleted only if its folder can be read and has
+neither the file nor its `-zwal` or `-wal` file. A bind takes the lowest free slot; into the slot of a store unbound
 since the last cut, it returns `ZOVA_BUSY` until the next cut, so unbinding a
 store and binding another in its place needs a cut between them.
+
+**A store at the top of a removable drive.** While the drive is not mounted,
+its mount point is an empty folder, so such a store looks deleted. If an
+unbind of it was interrupted, connect the drive and open the database once
+before you unbind, bind or split anything else. If another unbind went ahead
+without the drive, the database does not finish the first one any more, and
+the store keeps its protected layout when the drive comes back. If its
+`-zwal` file has no commits, bind the store to the same database again, and
+unbind it. If it has commits, that bind fails with `ZOVA_BOUND_STORE_INVALID`
+and names both files, and no command of this version, `zova salvage`
+included, can read the store: keep the store file and its `-zwal` file.
+Opening the store by itself fails with `NotZovaDatabase` in both cases. A
+store in a folder on the drive is not affected, because that folder is
+missing while the drive is away.
 
 `zova replication set` changes the policy and limits of an enabled set; every
 handle applies them from its next write or checkpoint. `zova replication
