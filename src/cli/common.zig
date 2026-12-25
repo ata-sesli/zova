@@ -220,29 +220,6 @@ pub fn quoteSqlIdentifierAlloc(allocator: std.mem.Allocator, name: []const u8) !
     return out;
 }
 
-pub fn buildInsertAllSql(allocator: std.mem.Allocator, quoted_name: []const u8, column_count: usize) ![:0]u8 {
-    if (column_count == 0) {
-        return std.fmt.allocPrintSentinel(allocator, "insert into {s} default values", .{quoted_name}, 0);
-    }
-
-    const placeholders_len = column_count + (column_count - 1) * 2;
-    const placeholders = try allocator.alloc(u8, placeholders_len);
-    defer allocator.free(placeholders);
-
-    var index: usize = 0;
-    for (0..column_count) |column_index| {
-        if (column_index != 0) {
-            placeholders[index] = ',';
-            placeholders[index + 1] = ' ';
-            index += 2;
-        }
-        placeholders[index] = '?';
-        index += 1;
-    }
-
-    return std.fmt.allocPrintSentinel(allocator, "insert into {s} values ({s})", .{ quoted_name, placeholders }, 0);
-}
-
 /// One place that holds data of a kind: a bound store, or main's own
 /// tables while no store of that kind is bound (`Database.kindViews`).
 pub fn StorePlace(comptime View: type) type {

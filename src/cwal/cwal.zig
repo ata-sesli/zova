@@ -9597,7 +9597,7 @@ pub const Conn = struct {
     /// virtual table is being connected, SQLite would only mark the schemas:
     /// no constructor begins a transaction, and this checks that they are
     /// gone.
-    fn dropSchemas(conn: *Conn) Error!void {
+    pub fn dropSchemas(conn: *Conn) Error!void {
         const was_internal = conn.internal;
         conn.internal = true;
         defer conn.internal = was_internal;
