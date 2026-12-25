@@ -8043,7 +8043,6 @@ test "cli migrate and its dry run convert a plain-WAL set with named stores (#68
     var plain_json = try parseJson(plain.stdout);
     defer plain_json.deinit();
     try expectJsonString(plain_json.value.object, "failure", "NoMigrationPath");
-    if (try zova.classifyCommitProtocol("tests/fixtures/cwal2-one-format-16.zova") == .unsupported) return;
 
     var dry = try runCli(&.{ "zova", "migrate", "--dry-run", "--json", source, dest });
     defer dry.deinit();
