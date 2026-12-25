@@ -364,6 +364,10 @@ as it was before the call.
 (`object`, `object_chunk`, `vector`, and `graph`) require enough reference data
 for Zova to validate the target.
 
+`zova_trgm_put` fails if a Zova-owned target does not exist. Deleting a target
+does not delete its documents from the index: the database stays valid, and a
+search can still return such a document. To remove it, call `zova_trgm_delete`.
+
 Object and vector targets may live in bound object/vector stores. `trgm` follows
 normal Zova target validation through the opened database, while the extension
 registry and `_zova_ext_trgm_*` index tables remain in the main database.
