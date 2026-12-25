@@ -615,3 +615,14 @@ int zova_release_ends(sqlite3 *db, const char *zName){
   sqlite3_mutex_leave(db->mutex);
   return ends;
 }
+
+/* Commit markers (#659): what sqlite3_changes64 and sqlite3_total_changes64
+** return from now on, so that an update which the application did not make
+** leaves its counts alone. */
+void zova_set_changes(sqlite3 *db, sqlite3_int64 nChange, sqlite3_int64 nTotalChange){
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.nChange, nTotalChange. */
+  db->nChange = nChange;
+  db->nTotalChange = nTotalChange;
+  sqlite3_mutex_leave(db->mutex);
+}

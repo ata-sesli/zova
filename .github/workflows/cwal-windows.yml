@@ -13,11 +13,12 @@ on:
   workflow_dispatch:
     inputs:
       group:
-        description: Group to run (one job each); long is allevents-31-* and membership-*
+        description: Group to run (one job each); long is allevents-31-* and membership-*, bind-unbind is membership-bind-* and membership-unbind-*
         type: choice
         options:
           - all
           - long
+          - bind-unbind
           - t1
           - t6
           - core
@@ -35,7 +36,11 @@ on:
           - allevents-31-2
           - membership-bind-1
           - membership-bind-2
-          - membership-unbind
+          - membership-bind-3
+          - membership-bind-4
+          - membership-unbind-1
+          - membership-unbind-2
+          - membership-unbind-3
           - membership-split
           - membership-rest
           - mutations
@@ -59,7 +64,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        group: ${{ fromJSON(inputs.group == 'all' && '["t1","t6","core","readers","writers","failures","nfiles-small","nfiles-31","nsem-2","nsem-3","nsem-8","allevents-3","allevents-8","allevents-31-1","allevents-31-2","membership-bind-1","membership-bind-2","membership-unbind","membership-split","membership-rest","mutations"]' || inputs.group == 'long' && '["allevents-31-1","allevents-31-2","membership-bind-1","membership-bind-2","membership-unbind","membership-split","membership-rest"]' || format('["{0}"]', inputs.group)) }}
+        group: ${{ fromJSON(inputs.group == 'all' && '["t1","t6","core","readers","writers","failures","nfiles-small","nfiles-31","nsem-2","nsem-3","nsem-8","allevents-3","allevents-8","allevents-31-1","allevents-31-2","membership-bind-1","membership-bind-2","membership-bind-3","membership-bind-4","membership-unbind-1","membership-unbind-2","membership-unbind-3","membership-split","membership-rest","mutations"]' || inputs.group == 'long' && '["allevents-31-1","allevents-31-2","membership-bind-1","membership-bind-2","membership-bind-3","membership-bind-4","membership-unbind-1","membership-unbind-2","membership-unbind-3","membership-split","membership-rest"]' || inputs.group == 'bind-unbind' && '["membership-bind-1","membership-bind-2","membership-bind-3","membership-bind-4","membership-unbind-1","membership-unbind-2","membership-unbind-3"]' || format('["{0}"]', inputs.group)) }}
     env:
       GROUP: ${{ matrix.group }}
       LOGS: ${{ github.workspace }}\cwal-windows-logs

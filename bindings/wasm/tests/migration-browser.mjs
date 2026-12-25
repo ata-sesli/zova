@@ -65,6 +65,41 @@ export async function testMigration(context, base, formats) {
       nativeDumps[format] = result.nativeDump;
     }
 
+    // The import makes a native CWAL copy a browser database (#687): bytes
+    // and stream give the same file, which no longer says WAL or CWAL.
+    const adopted = await page.evaluate(async () => {
+      const { Database } = zova;
+      const bytes = await h.fetchBytes("/native/format-15.zova");
+      const header = data => [data[18], data[19], new DataView(data.buffer, data.byteOffset).getUint32(68)];
+      const results = [];
+      for (const data of [bytes, new Response(bytes).body]) {
+        const name = "adopted-" + crypto.randomUUID();
+        let db = await Database.importPersistent(name, data);
+        await db.exec("CREATE TABLE written(value); INSERT INTO written VALUES(1)");
+        await db.close();
+        db = await Database.openPersistent(name);
+        const leftovers = (await db.query("SELECT (SELECT count(*) FROM sqlite_schema WHERE name LIKE '_zova_cwal%') + (SELECT count(*) FROM _zova_meta WHERE key = 'commit_protocol'), (SELECT value FROM written)")).rows[0].map(String);
+        results.push({ header: header(await db.export()), leftovers });
+        await db.close();
+      }
+      const history = await h.fetchBytes("/native/history-format-15.zova");
+      const refused = [];
+      for (const data of [history, new Response(history).body]) {
+        const name = "refused-" + crypto.randomUUID();
+        try { await Database.importPersistent(name, data); refused.push("imported"); }
+        catch (error) { refused.push(error.code + ": " + error.message); }
+        const listed = (await Database.listPersistent()).some(entry => entry.name === name);
+        if (listed) refused.push("still listed");
+      }
+      return { native: header(bytes), results, refused };
+    });
+    assert(JSON.stringify(adopted.native) === JSON.stringify([2, 2, 0x5a435731]), `the native copy is not a CWAL file: ${adopted.native}`);
+    for (const { header, leftovers } of adopted.results) {
+      assert(JSON.stringify(header) === "[1,1,0]" && JSON.stringify(leftovers) === '["0","1"]', `imported CWAL copy: ${JSON.stringify({ header, leftovers })}`);
+    }
+    assert(adopted.refused.length === 2 && adopted.refused.every(text => text.startsWith("ZOVA_UNSUPPORTED_ZOVA_VERSION") && text.includes("history_id") && text.includes("zova backup")),
+      `import of a file with a replication history: ${JSON.stringify(adopted.refused)}`);
+
     // A database written by the published previous package.
     const previous = await open("/previous");
     const legacyName = "legacy-" + Date.now();

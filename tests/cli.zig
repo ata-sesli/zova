@@ -4355,7 +4355,7 @@ const CliIndexBuildRun = struct {
 
     fn run(self: *CliIndexBuildRun) void {
         defer self.done.store(true, .seq_cst);
-        self.result = runCli(&.{ "zova", "index", "build", "--json", self.path, "create index iv on t(v)" }) catch |err| blk: {
+        self.result = runCli(&.{ "zova", "index", "build", "--json", self.path, "create index iv on big(v)" }) catch |err| blk: {
             self.err = err;
             break :blk null;
         };
@@ -4373,8 +4373,12 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
         defer db.deinit();
         try db.exec(
             \\create table t(id integer primary key, v integer);
+            \\with recursive s(i) as (select 1 union all select i + 1 from s where i < 5000)
+            \\insert into t select i, i % 1009 from s;
+            \\-- Large enough that the stop signal arrives during its build.
+            \\create table big(id integer primary key, v integer);
             \\with recursive s(i) as (select 1 union all select i + 1 from s where i < 500000)
-            \\insert into t select i, i % 1009 from s
+            \\insert into big select i, i % 1009 from s
         );
         // Index builds need change tracking (the Zova SQLite helpers).
         db.trackTable("t", .{ .keys = 1 << 20, .bytes = 1 << 30 }) catch |err| return if (err == error.UnsupportedZovaVersion) error.SkipZigTest else err;
@@ -4445,7 +4449,7 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
     const builds = status_json.value.object.get("builds").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), builds.len);
     try expectJsonString(builds[0].object, "name", "iv");
-    try expectJsonString(builds[0].object, "table", "t");
+    try expectJsonString(builds[0].object, "table", "big");
     try expectJsonString(builds[0].object, "state", "incomplete");
 
     var one = try runCli(&.{ "zova", "index", "status", db_path, "iv" });
@@ -4482,7 +4486,7 @@ test "cli index build, status, resume, cancel and a stop signal (#419)" {
     {
         var db = try zova.Database.open(db_path);
         defer db.deinit();
-        var stmt = try db.prepare("select group_concat(name, ',') from (select name from sqlite_schema where type = 'index' and tbl_name = 't' order by name)");
+        var stmt = try db.prepare("select group_concat(name, ',') from (select name from sqlite_schema where type = 'index' and tbl_name in ('t', 'big') order by name)");
         defer stmt.deinit();
         _ = try stmt.step();
         try std.testing.expectEqualStrings("ia,iv", stmt.columnText(0));

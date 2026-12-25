@@ -1,4 +1,5 @@
-//! A backup or compaction killed at each step (#675): a file at the copy's
+//! A backup, compaction, create or conversion killed at each step (#675,
+//! #687): a file at the copy's
 //! final name is a finished copy, and no file left behind opens the
 //! original's stores. Runs in the membership suite, whose build has the
 //! CWAL test hooks.
@@ -156,6 +157,46 @@ test "a copy killed at each step leaves a finished copy or none, and can be repe
             try copy.run(&db, try f.out(), null);
         }
     };
+}
+
+fn createChild(_: [:0]const u8, out: [:0]const u8) !void {
+    var db = try Database.create(out);
+    db.deinit();
+}
+
+fn convertChild(source: [:0]const u8, out: [:0]const u8) !void {
+    try zova.convertSqliteToZova(source, out);
+}
+
+test "a database whose create or conversion is killed at each step is complete or not there (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const steps = [_][]const u8{ "enable_key", "enable_markers", "enable_checkpoints", "enable_flag_commit" };
+    inline for (.{ createChild, convertChild }, .{ "create-initialized", "copy-verified" }) |child_main, first| {
+        for ([_][]const u8{first} ++ steps ++ [_][]const u8{"copy-main-renamed"}) |point| {
+            errdefer std.debug.print("{s}: killed at {s}\n", .{ first, point });
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+            const source = try testingDbPath(&buffers[0], tmp.sub_path[0..], "app.db");
+            const out = try testingDbPath(&buffers[1], tmp.sub_path[0..], "new.zova");
+            {
+                var raw = try sqlite.Database.open(source);
+                defer raw.deinit();
+                try raw.exec("create table t(x); insert into t values (1)");
+            }
+            var child = try cwal_child.spawn(child_main, .{ source, out }, .{ .env = &.{.{ "CWAL_KILL", point }} });
+            try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+
+            const finished = std.mem.eql(u8, point, "copy-main-renamed");
+            try testing.expectEqual(finished, if (tmp.dir.access(io, "new.zova", .{})) |_| true else |_| false);
+            // What is left does not stop a second try.
+            if (!finished) try child_main(source, out);
+            try testing.expect(try zova.probeCommitProtocol(out) == .cwal);
+            var db = try Database.open(out);
+            defer db.deinit();
+            try db.exec("create table if not exists t(x); insert into t values (2)");
+        }
+    }
 }
 
 /// Makes the same copy with another handle while the first one runs.
