@@ -7109,6 +7109,102 @@ test "#707 a disable that cannot undo a dead bind now fails with Busy, names the
     try testing.expect(!try cwal_set.isProtected(s.store));
 }
 
+/// Bind the store with another handle of `a` open, killed at event `at`,
+/// enable replication on that handle, then use the store where it belongs:
+/// in `a` if the bind had committed, else in `b`.
+fn enableAfterDeadBind(at: usize, mutation: [:0]const u8) !Outcome {
+    var s: OwnerScenario = undefined;
+    try s.init(false, false);
+    defer s.deinit();
+    var listed = false;
+    var outcome: Outcome = undefined;
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        const job = s.job(s.a);
+        var at_buffer: [24]u8 = undefined;
+        outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", bind_loss_tags }, try crashAtEnv(&at_buffer, at) }, &job);
+        if (outcome == .failed) return error.ChildFailed;
+        {
+            cwal_child.setHooks(&.{.{ "CWAL_MUTATE", mutation }});
+            defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+            try db.enableReplication(.{});
+        }
+        if (db.storeView(.vector, "img")) |_| listed = true else |err| if (err != error.BoundStoreNotFound) return err;
+        try testing.expectEqual(listed, try cwal_set.isProtected(s.store));
+        try db.exec("create table after_enable(x)");
+        _ = try export_tests.cut(&db);
+    }
+    if (listed) return outcome;
+    _ = try s.bindB(.closed);
+    try s.checkB(.closed, null);
+    var db = try export_tests.open(s.a);
+    defer db.deinit();
+    try testing.expect(db.replicationEnabled());
+    try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+    return outcome;
+}
+
+test "#753 an enable after another handle's bind died: the store is plain and another database can bind it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (1..max_runs) |at| {
+        errdefer std.debug.print("#753 bind, then an enable, kill at event {d}\n", .{at});
+        if (try enableAfterDeadBind(at, "") == .finished) return testing.expect(at > 1);
+    }
+    return error.SweepTooLong;
+}
+
+/// An outstanding prepare that writes main, or only the store `spare`.
+fn enableOverPrepare(point: [:0]const u8, holds_main: bool) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(false, false);
+    defer s.deinit();
+    const xid: zova.PreparedXid = @splat(7);
+    {
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try db.exec("create table p(x)");
+        try db.bindNamedStore(.object, "spare", s.spare);
+        try s.kill(s.a, point);
+        const member: zova.PreparedMember = if (holds_main) .main else .{ .store = .{ .kind = .object, .name = "spare" } };
+        try db.beginPreparable(.{ .writes = &.{member} });
+        if (holds_main) try db.exec("insert into p values (1)") else _ = try (try (try db.storeView(.object, "spare")).objects()).putObject("prepared");
+        _ = try db.prepareTransaction(xid);
+        if (holds_main) {
+            _ = zova.takeErrorDetail(error.Busy);
+            try testing.expectError(error.Busy, db.enableReplication(.{}));
+            try expectDetail(error.Busy, &.{ s.store, "prepared transaction" });
+            try testing.expect(!db.replicationEnabled());
+            try testing.expect(!try cwal_set.isProtected(s.store));
+            // The handle still writes: it resolves the prepare.
+            _ = try db.resolvePrepared(xid, .commit);
+        }
+        try db.enableReplication(.{});
+        try testing.expect(!try cwal_set.isProtected(s.store));
+        if (!holds_main) _ = try db.resolvePrepared(xid, .commit);
+        try db.exec("insert into p values (2)");
+        _ = try export_tests.cut(&db);
+    }
+    _ = try s.bindB(.closed);
+    try s.checkB(.closed, null);
+}
+
+test "#753 an enable beside a prepared transaction undoes a dead bind, or fails with Busy and names the store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "bind-pending", "bind-attached" }) |point| for ([_]bool{ true, false }) |holds_main| {
+        errdefer std.debug.print("#753 bind dies at {s}, prepare holds main={}\n", .{ point, holds_main });
+        try enableOverPrepare(point, holds_main);
+    };
+}
+
+test "#753 mutation: an enable that keeps a dead bind is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (1..max_runs) |at| {
+        if ((enableAfterDeadBind(at, "enable-keeps-dead-bind") catch |err| return if (err == error.ChildFailed) err else {}) == .finished) return error.MutationNotCaught;
+    }
+    return error.SweepTooLong;
+}
+
 test "#706 and #707 mutations: a bind that ignores a left WAL and a disable that keeps a dead bind are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     {

@@ -4230,7 +4230,7 @@ test "c api reports a bind with every slot taken as BOUND_STORE_LIMIT with its m
 
     try std.testing.expectEqual(zova_status.OK, ci.zova_database_create_store(&.{ .member = object_member, .path = store_path, .out_error_message = null }));
     {
-        var setup = try zova.Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
+        var setup = try zova.Database.create(db_path);
         defer setup.deinit();
         for (0..30) |i| {
             var graph_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -4436,15 +4436,10 @@ test "c abi fresh build on a CWAL set commits main and the store with one marker
     const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "vectors.zova");
     try zova.createVectorStore(store_path);
     {
-        var setup = try zova.Database.createWithOptions(main_path, .{ .commit_protocol = .plain_wal });
+        var setup = try zova.Database.create(main_path);
         defer setup.deinit();
         try setup.bindVectorStore(store_path);
         try setup.exec("create table records(id integer primary key, body text not null)");
-    }
-    {
-        var setup = try zova.Database.open(main_path);
-        defer setup.deinit();
-        try setup.setCommitProtocol(.cwal);
     }
 
     var db: ?*zova_database = null;
@@ -4735,7 +4730,8 @@ test "c api migrate writes CWAL by default, plain WAL on request, and explains r
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, dst, .{}));
     }
 
-    // A Zova 2 source is refused with a message that names the alternative.
+    // A plain-WAL source with plain-WAL output is refused with a message that
+    // names the alternative.
     {
         var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dst = try std.fmt.bufPrintSentinel(&dst_buf, ".zig-cache/tmp/{s}/again.zova", .{tmp.sub_path[0..]}, 0);
@@ -4743,7 +4739,7 @@ test "c api migrate writes CWAL by default, plain WAL on request, and explains r
         const plain = try std.fmt.bufPrintSentinel(&plain_buf, ".zig-cache/tmp/{s}/plain.zova", .{tmp.sub_path[0..]}, 0);
         var msg = zova_message{ .data = null, .len = 0 };
         defer zova_message_free(&msg);
-        try std.testing.expectEqual(zova_status.NO_MIGRATION_PATH, zova_database_migrate(&.{ .source_path = plain, .destination_path = dst, .flags = 0, .out_error_message = &msg }));
+        try std.testing.expectEqual(zova_status.NO_MIGRATION_PATH, zova_database_migrate(&.{ .source_path = plain, .destination_path = dst, .flags = c_api_internal.ZOVA_MIGRATE_PLAIN_WAL, .out_error_message = &msg }));
         try std.testing.expect(std.mem.indexOf(u8, msg.data.?[0..msg.len], "already a Zova 2 database") != null);
     }
 

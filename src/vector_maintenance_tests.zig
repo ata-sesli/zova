@@ -144,15 +144,12 @@ test "vector maintenance main and bound WAL readers keep their caller snapshots"
         defer a.free(main);
         const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/vectors.zova", .{tmp.sub_path}, 0);
         defer a.free(store);
-        // A new database is in WAL mode already. Binding a store needs
-        // plain WAL until #295.
-        var writer = try zova.Database.createWithOptions(main, .{ .commit_protocol = if (bound) .plain_wal else .cwal });
+        var writer = try zova.Database.create(main);
         defer writer.deinit();
         if (bound) {
             try zova.createVectorStore(store);
             try writer.bindVectorStore(store);
         }
-        if (bound) try writer.exec("pragma vector_store.journal_mode=wal");
         try writer.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         const prefix = if (bound) "vector_store." else "main.";
         const initial = try maintenance.view(&writer.sqlite_db, prefix, "v");
@@ -211,8 +208,7 @@ test "vector split preserves history coverage and source identity" {
     defer a.free(main);
     const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/split-vectors.zova", .{tmp.sub_path}, 0);
     defer a.free(store);
-    // Store bind and split need plain WAL until #295.
-    var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main);
     defer db.deinit();
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     const base = try maintenance.view(&db.sqlite_db, "main.", "v");
@@ -264,7 +260,8 @@ test "bound vector epoch failures roll back a single source operation inside cal
     defer a.free(main);
     const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/epoch-vectors.zova", .{tmp.sub_path}, 0);
     defer a.free(store);
-    // Store bind and split need plain WAL until #295.
+    // Plain WAL: the update of main's binding row, which CWAL does not make,
+    // is what fails here.
     var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
     defer db.deinit();
     try zova.createVectorStore(store);
@@ -300,8 +297,7 @@ test "vector split keeps the source floor token when the copied revision lands o
     defer a.free(main);
     const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/floor-vectors.zova", .{tmp.sub_path}, 0);
     defer a.free(store);
-    // Store bind and split need plain WAL until #295.
-    var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main);
     defer db.deinit();
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     // 4,351 live vectors plus one replacement: the copy rebuilds revision

@@ -351,8 +351,10 @@ impl Database {
     /// Outstanding prepared transactions stay prepared and held, and resolve
     /// in the new history; if the members of one are no longer what it
     /// prepared, the call fails with
-    /// [`crate::Status::PreparedMemberChanged`] and changes nothing. An
-    /// enabled set is left as it is.
+    /// [`crate::Status::PreparedMemberChanged`] and changes nothing. If this
+    /// process cannot write a file or directory of the set, the call fails
+    /// with [`crate::Status::ReadOnly`], names it in the message and changes
+    /// nothing. An enabled set is left as it is.
     pub fn enable_replication(&mut self, options: ReplicationOptions) -> Result<()> {
         let options = options.to_raw();
         let request = zova_sys::zova_database_enable_replication_request {
@@ -366,7 +368,8 @@ impl Database {
     /// Disable replication: discard the history, remove the protection of the
     /// member files and return the set to `cwal-2`, with the preconditions of
     /// [`Database::enable_replication`]; [`crate::Status::Busy`] while a
-    /// prepared transaction is outstanding. A CWAL set without replication
+    /// prepared transaction is outstanding, and [`crate::Status::ReadOnly`]
+    /// as for the enable. A CWAL set without replication
     /// is left as it is.
     pub fn disable_replication(&mut self) -> Result<()> {
         let db = self.raw_ptr();

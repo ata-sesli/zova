@@ -74,8 +74,23 @@ fn acquireMember(conn: *Conn, path: []const u8, id: []const u8) Error!c_int {
 
 fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
     try cwal_set.refuseLeftStoreWal(path);
+    try cwal_set.refuseOtherFile(path, identity);
     try cwal_set.prepareStore(conn, path);
     try cwal_set.writePendingKey(&self.sqlite_db, path);
+}
+
+fn endReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (try replicationLayout(conn, db) == .disabled) return;
+    try undoDeadBind(conn);
+    try requireTransitionFiles(conn, .disable);
+    try rollBackReplication(conn, db);
+}
+
+fn undoReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    rollBackReplication(conn, db) catch |err| {
+        _ = unwritableTransitionDetail(conn, err);
+        return err;
+    };
 }
 
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
@@ -110,4 +125,26 @@ fn installRows(db: *sqlite.Database) Error!void {
 
 fn callerSavepoint(self: *Database, name: []const u8) Error!void {
     try self.sqlite_db.savepoint(name);
+}
+
+fn reserveNames(publication: *Publication, main: [:0]const u8) Error!void {
+    try copy_files.checkName(main, null);
+    try publication.reserve(0, main);
+}
+
+fn replaceMain(self: *CopyFiles, file: File) void {
+    self.main.remove();
+    allocator.free(self.main.unfinished);
+    self.main.unfinished = file.unfinished;
+    allocator.free(file.final);
+}
+
+fn endCopy(self: *CopyFiles) void {
+    self.main.deinit();
+    self.dropStores();
+}
+
+fn copyVectors(source: *sqlite.Database, destination: *sqlite.Database) Error!void {
+    std.debug.assert(sqlite.c.sqlite3_get_autocommit(source.handle) == 0);
+    try copyRows(source, destination);
 }

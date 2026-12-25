@@ -1,5 +1,6 @@
 //! 2.0 migrate (#297): 1.x sources, including Zova 1.6.0 cwal-1 sets, to a
-//! format-16 destination that is CWAL by default or plain WAL on request.
+//! format-16 destination that is CWAL by default or plain WAL on request; and
+//! format-16 sources without CWAL to a CWAL destination (#687).
 //!
 //! Every test copies retained fixtures into a temporary directory. Sources
 //! must stay byte-identical, and a cwal-1 source gains no `-wal`.
@@ -280,7 +281,7 @@ test "migrate holds off a cwal-1 set whose 1.6.0 writer is open" {
     try set.expectUnchanged();
 }
 
-test "migrate refuses a format-16 source as already a Zova 2 database" {
+test "migrate refuses a format-16 source that is already what it would write" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     inline for (.{ CommitProtocol.cwal, CommitProtocol.plain_wal }) |protocol| {
@@ -294,7 +295,7 @@ test "migrate refuses a format-16 source as already a Zova 2 database" {
             defer db.deinit();
             if (cwal_set.available) try db.setCommitProtocol(protocol);
         }
-        try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(path, destination, .{}));
+        try std.testing.expectError(error.NoMigrationPath, zova.migrateDatabase(path, destination, .{ .commit_protocol = protocol }));
         try std.testing.expectEqual(zova.MigrationRefusal.zova2, zova.migrationRefusal(path).?);
         try std.testing.expect(!exists(destination));
     }
@@ -302,6 +303,223 @@ test "migrate refuses a format-16 source as already a Zova 2 database" {
         "already a Zova 2 database; use setCommitProtocol to change its commit protocol",
         zova.MigrationRefusal.zova2.message(),
     );
+}
+
+const PlainSource = struct {
+    stem: []const u8,
+    /// `<stem><suffix>` is a store file.
+    stores: []const []const u8 = &.{},
+    /// The value of KV `settings/mode`.
+    mode: []const u8,
+    /// The number of rows in `user_documents`.
+    documents: []const u8 = "3",
+};
+
+/// Format-16 databases without CWAL: a set of the development series, and a
+/// set with named stores and a backup that 2.0.0-alpha.1 wrote.
+const plain_sources = [_]PlainSource{
+    .{ .stem = "wal-state-format-16", .stores = &.{ ".objects.zova", ".vectors.zova", ".graphs.zova" }, .mode = "wal", .documents = "14" },
+    .{ .stem = "alpha1-named-format-16", .stores = &.{ ".objects.zova", ".archive.objects.zova", ".images.vectors.zova" }, .mode = "plain" },
+    .{ .stem = "alpha1-backup-format-16", .mode = "backup" },
+};
+const named_source = plain_sources[1];
+
+/// Copy `source` into `<tmp>/<label>/` with its store rows naming the
+/// copies. `rollback_journal` gives every file the browser's journal mode.
+fn setUpPlain(tmp: *std.testing.TmpDir, label: []const u8, source: PlainSource, rollback_journal: bool) !Set {
+    var set = try setUp(tmp, label, .{ .stem = source.stem }, &.{});
+    errdefer set.deinit();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (source.stores) |suffix| try copyFixture(&set, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ source.stem, suffix }));
+    // A database without stores has no table of them.
+    if (source.stores.len != 0) {
+        var raw = try sqlite.Database.open(set.main);
+        defer raw.deinit();
+        var update = try raw.prepare("update _zova_bound_stores set path = ?1 || '/' || path");
+        defer update.deinit();
+        try update.bindText(1, set.dir);
+        _ = try update.step();
+    }
+    if (rollback_journal) for (set.files.items) |file| {
+        var raw = try sqlite.Database.open(file);
+        defer raw.deinit();
+        try raw.exec("pragma journal_mode=delete");
+        const header = try std.Io.Dir.cwd().readFileAlloc(io(), file, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(header);
+        try std.testing.expectEqual(@as(u8, 1), header[18]);
+    };
+    try set.snapshot();
+    return set;
+}
+
+/// Every copy that `source` can become has its data and its own stores.
+fn expectConverted(db: *Database, source: PlainSource) !void {
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("ok", try scalarText(db, "pragma quick_check", &buffer));
+    try std.testing.expectEqualStrings(source.documents, try scalarText(db, "select count(*) from user_documents", &buffer));
+    var mode = try db.kvGet(std.testing.allocator, "settings", "mode");
+    defer mode.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(source.mode, mode.value);
+    if (!std.mem.eql(u8, source.stem, named_source.stem)) return;
+    try std.testing.expect(try db.hasObject(zova.objectId("object of the default store")));
+    const archive = try (try db.storeView(.object, "archive")).objects();
+    try std.testing.expect(try archive.hasObject(zova.objectId("object of the archive store")));
+    const images = try (try db.storeView(.vector, "images")).vectors();
+    try std.testing.expect(try images.hasVector("pictures", "p"));
+}
+
+test "migrate converts a format-16 set without CWAL and leaves it as it was (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (plain_sources) |source| inline for (.{ false, true }) |rollback_journal| {
+        errdefer std.debug.print("{s}, rollback journal: {}\n", .{ source.stem, rollback_journal });
+        var set = try setUpPlain(&tmp, source.stem ++ (if (rollback_journal) "-journal" else "-wal"), source, rollback_journal);
+        defer set.deinit();
+
+        var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
+        defer plan.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?zova.Error, null), plan.failure);
+        try std.testing.expectEqual(zova.MigrationPreflight.passed, plan.preflight);
+        try std.testing.expectEqual(1 + source.stores.len, plan.members.len);
+        try std.testing.expectEqual(@as(u32, 16), plan.target_format);
+        for (plan.members) |member| {
+            try std.testing.expect(member.sizes != null);
+            try std.testing.expect(!exists(member.destination_path));
+        }
+
+        try zova.migrateDatabase(set.main, set.destination, .{});
+        try set.expectUnchanged();
+        try std.testing.expect(try zova.probeCommitProtocol(set.destination) == .cwal);
+        // The plan named the files the migration wrote.
+        for (plan.members) |member| try std.testing.expect(exists(member.destination_path));
+
+        // The copy does not use a file of the source.
+        for (set.files.items) |file| try std.Io.Dir.cwd().deleteFile(io(), file);
+        var db = try Database.open(set.destination);
+        defer db.deinit();
+        try expectConverted(&db, source);
+        try db.kvPut("settings", "mode", "written");
+    };
+}
+
+test "migrate keeps an application's table in a store file (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set = try setUpPlain(&tmp, "labels", named_source, false);
+    defer set.deinit();
+    try zova.migrateDatabase(set.main, set.destination, .{});
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var store = try sqlite.Database.openWithFlags(try std.fmt.bufPrintSentinel(&buffer, "{s}/migrated.objects.archive.zova", .{set.dir}, 0), .read_only);
+    defer store.deinit();
+    var labels = try store.prepare("select x from labels");
+    defer labels.deinit();
+    try std.testing.expectEqual(sqlite.Step.row, try labels.step());
+    try std.testing.expectEqualStrings("kept", labels.columnText(0));
+}
+
+test "restore reads a format-16 file without CWAL, also a browser export (#687)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (plain_sources) |source| inline for (.{ false, true }) |rollback_journal| {
+        errdefer std.debug.print("{s}, rollback journal: {}\n", .{ source.stem, rollback_journal });
+        var set = try setUpPlain(&tmp, source.stem ++ (if (rollback_journal) "-journal" else "-wal"), source, rollback_journal);
+        defer set.deinit();
+        {
+            try zova.restoreBackup(set.main, set.destination, .{ .store_files = true });
+            var db = try Database.open(set.destination);
+            defer db.deinit();
+            try expectConverted(&db, source);
+        }
+        // Memory holds the stores inline, which leaves no place for the
+        // application's table in one.
+        if (comptime std.mem.eql(u8, source.stem, named_source.stem)) {
+            try std.testing.expectError(error.Misuse, zova.restoreBackupToMemory(set.main, .{}));
+        } else {
+            var db = try zova.restoreBackupToMemory(set.main, .{});
+            defer db.deinit();
+            var mode = try db.kvGet(std.testing.allocator, "settings", "mode");
+            defer mode.deinit(std.testing.allocator);
+            try std.testing.expectEqualStrings(source.mode, mode.value);
+        }
+        try set.expectUnchanged();
+    };
+}
+
+test "migrate of a format-16 set waits for no writer and creates no missing store (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set = try setUpPlain(&tmp, "refused", named_source, false);
+    defer set.deinit();
+    for (set.files.items) |file| {
+        errdefer std.debug.print("writer in {s}\n", .{file});
+        var writer = try sqlite.Database.open(file);
+        defer writer.deinit();
+        try writer.beginImmediate();
+        try std.testing.expectError(error.Busy, zova.migrateDatabase(set.main, set.destination, .{}));
+        try std.testing.expect(!exists(set.destination));
+        try writer.rollback();
+    }
+
+    const store = set.files.items[2];
+    try std.Io.Dir.cwd().deleteFile(io(), store);
+    try std.testing.expectError(error.BoundStoreNotFound, zova.migrateDatabase(set.main, set.destination, .{}));
+    var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
+    defer plan.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?zova.Error, error.BoundStoreNotFound), plan.failure);
+    try std.testing.expectEqual(zova.MigrationPreflight.failed, plan.preflight);
+    try std.testing.expect(!exists(store));
+    try std.testing.expect(!exists(set.destination));
+}
+
+test "migrate of a format-16 set refuses a file whose write lock it cannot take (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Permissions are no barrier to root.
+    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+    const setReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // SQLite gives the `-shm` it makes beside a read-only file the same
+    // permissions, so each case has a set of its own.
+    inline for (0..1 + named_source.stores.len) |index| {
+        var set = try setUpPlain(&tmp, std.fmt.comptimePrint("read-only-{d}", .{index}), named_source, false);
+        defer set.deinit();
+        const file = set.files.items[index];
+        errdefer std.debug.print("read-only: {s}\n", .{file});
+        try setReadOnly(file, true);
+        defer setReadOnly(file, false) catch {};
+        // SQLite opens the file for reading, and BEGIN IMMEDIATE then takes
+        // no lock and reports nothing: another process could go on writing.
+        try std.testing.expectError(error.ReadOnly, zova.migrateDatabase(set.main, set.destination, .{}));
+        const detail = zova.takeErrorDetail(error.ReadOnly) orelse return error.NoDetail;
+        try std.testing.expect(std.mem.indexOf(u8, detail, std.fs.path.basename(file)) != null);
+        var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
+        defer plan.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?zova.Error, error.ReadOnly), plan.failure);
+        try std.testing.expect(!exists(set.destination));
+    }
+}
+
+test "migrate of a format-16 set never replaces a file at a store's new name (#687)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set = try setUpPlain(&tmp, "existing", named_source, false);
+    defer set.deinit();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const taken = try std.fmt.bufPrint(&buffer, "{s}/migrated.vectors.images.zova", .{set.dir});
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = taken, .data = "mine" });
+    var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
+    defer plan.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?zova.Error, error.DestinationExists), plan.failure);
+    for (plan.members) |member| try std.testing.expectEqual(std.mem.eql(u8, member.destination_path, taken), member.destination_exists);
+    try std.testing.expectError(error.DestinationExists, zova.migrateDatabase(set.main, set.destination, .{}));
+    try std.testing.expect(!exists(set.destination));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io(), taken, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("mine", kept);
 }
 
 test "a 1.x source that migrates has no refusal to explain" {

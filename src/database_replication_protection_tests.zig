@@ -16,8 +16,11 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
+const testingChmod = @import("zova_test_support.zig").testingChmod;
+const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
 
 const Database = zova.Database;
+const gpa = std.testing.allocator;
 
 const Paths = struct {
     buffers: [5][std.fs.max_path_bytes]u8 = undefined,
@@ -418,6 +421,382 @@ test "a set stuck in an enable beside the WAL of a deleted database names both c
     }
     try cwd.deleteFile(std.testing.io, paths.main_hidden);
     try expectDisabled(&paths, 3);
+}
+
+/// A file or directory of a set that a test takes the write permission of.
+const Unwritable = enum {
+    main,
+    store,
+    main_wal,
+    store_wal,
+    /// What Windows does not replace or delete while it is read-only.
+    node,
+    state,
+    dir,
+    state_dir,
+
+    /// `null` where this platform does not mind it, or `enabled` says the
+    /// set has no such file.
+    fn path(what: Unwritable, paths: *const Paths, enabled: bool, buffer: []u8) !?[]const u8 {
+        const windows = @import("builtin").os.tag == .windows;
+        const wal = if (enabled) "-zwal" else "-wal";
+        return switch (what) {
+            .main => paths.main,
+            .store => paths.store,
+            .main_wal => try std.fmt.bufPrint(buffer, "{s}{s}", .{ paths.main, wal }),
+            .store_wal => try std.fmt.bufPrint(buffer, "{s}{s}", .{ paths.store, wal }),
+            .node => if (windows and enabled) try std.fmt.bufPrint(buffer, "{s}-node", .{paths.main}) else null,
+            .state => if (windows and enabled) try std.fmt.bufPrint(buffer, "{s}/state", .{paths.state_dir}) else null,
+            .dir => std.fs.path.dirname(paths.main).?,
+            .state_dir => if (enabled) paths.state_dir else null,
+        };
+    }
+
+    fn set(what: Unwritable, file: []const u8, on: bool) !void {
+        switch (what) {
+            .dir, .state_dir => try testingChmod(file, if (on) 0o555 else 0o755),
+            else => try testingSetReadOnly(file, on),
+        }
+    }
+};
+
+/// Permissions are no barrier to root.
+fn skipIfRoot() !void {
+    if (isRoot()) return error.SkipZigTest;
+}
+
+/// Root can write a read-only file.
+fn isRoot() bool {
+    return @import("builtin").os.tag != .windows and std.c.getuid() == 0;
+}
+
+/// The node state file, empty if there is none.
+fn nodeBytes(paths: *const Paths) ![]u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}-node", .{paths.main});
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else err;
+}
+
+fn expectReadOnlyDetail(err: zova.Error, file: []const u8) !void {
+    const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+    errdefer std.debug.print("no \"{s}\" in: {s}\n", .{ file, detail });
+    try std.testing.expect(testingDetailHas(detail, file));
+    try std.testing.expect(testingDetailHas(detail, "writable"));
+}
+
+test "enable and disable of replication beside a file this process cannot write fail with ReadOnly and change nothing (#751)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try skipIfRoot();
+    for ([_]bool{ false, true }) |enabled| for (std.enums.values(Unwritable)) |what| {
+        errdefer std.debug.print("{t}, enabled: {}\n", .{ what, enabled });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        if (enabled) try createEnabledSet(&paths) else try createCwalSet(&paths);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const file = try what.path(&paths, enabled, &buffer) orelse continue;
+        {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            // Makes every WAL.
+            try db.exec("insert into t values (4)");
+            try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+            const before = try nodeBytes(&paths);
+            defer std.testing.allocator.free(before);
+            try what.set(file, true);
+            {
+                defer what.set(file, false) catch {};
+                for (0..2) |_| {
+                    _ = zova.takeErrorDetail(error.ReadOnly);
+                    try std.testing.expectError(error.ReadOnly, if (enabled) db.disableReplication() else db.enableReplication(.{}));
+                    try expectReadOnlyDetail(error.ReadOnly, file);
+                }
+                try std.testing.expectEqual(enabled, db.replicationEnabled());
+                const after = try nodeBytes(&paths);
+                defer std.testing.allocator.free(after);
+                try std.testing.expectEqualSlices(u8, before, after);
+                for ([_][:0]const u8{ paths.main, paths.store }) |member| try std.testing.expectEqual(enabled, try cwal_set.isProtected(member));
+                try std.testing.expectEqual(enabled, exists(paths.state_dir));
+                if (what == .store) {
+                    // Another handle opens the set as before the call.
+                    var other = try Database.open(paths.main);
+                    defer other.deinit();
+                    try std.testing.expectEqual(enabled, other.replicationEnabled());
+                    try std.testing.expect(!other.isReadOnly());
+                }
+            }
+            // The handle writes and tracks its changes again.
+            try std.testing.expect(db.tracker != null and db.tracker_error == null);
+            try db.exec("insert into t values (5)");
+        }
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(paths.main, .{ .read_only = read_only });
+            defer db.deinit();
+            try std.testing.expectEqual(enabled, db.replicationEnabled());
+            try std.testing.expectEqual(@as(i64, 5), try queryCount(&db, "select count(*) from t"));
+            if (read_only) continue;
+            if (enabled) try db.disableReplication() else try db.enableReplication(.{});
+        }
+        if (enabled) try expectDisabled(&paths, 5) else try expectProtectedFiles(&paths);
+    };
+}
+
+test "a bind or a split beside a store that was read-only at the open fails with ReadOnly and changes nothing (#751)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows gives the `-shm` that SQLite makes no read-only attribute.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try skipIfRoot();
+    for ([_]bool{ false, true }) |enabled| for ([_]bool{ false, true }) |split| for ([_]enum { before, held, shm_there }{ .before, .held, .shm_there }) |when| {
+        errdefer std.debug.print("enabled: {}, split: {}, {t}\n", .{ enabled, split, when });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        if (enabled) try createEnabledSet(&paths) else try createCwalSet(&paths);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const new = try testingDbPath(&buffer, tmp.sub_path[0..], "graph.zova");
+        if (split) {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            try db.createGraph("g");
+        } else try zova.createGraphStore(new);
+        const bind = struct {
+            fn bind(db: *Database, to: [:0]const u8, is_split: bool) !void {
+                if (is_split) _ = try db.splitGraphStore(to) else try db.bindGraphStore(to);
+            }
+        }.bind;
+
+        defer testingSetReadOnly(paths.store, false) catch {};
+        {
+            // Its `-shm` is writable, and is there for the next handle.
+            var first: ?Database = if (when == .shm_there) try Database.open(paths.main) else null;
+            defer if (first) |*db| db.deinit();
+            if (first) |*db| _ = try db.hasVectorCollection("c");
+            if (when != .held) try testingSetReadOnly(paths.store, true);
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            try std.testing.expect(!db.isReadOnly());
+            if (when == .held) try testingSetReadOnly(paths.store, true);
+            if (when != .before) {
+                try bind(&db, new, split);
+                continue;
+            }
+            for (0..2) |_| {
+                _ = zova.takeErrorDetail(error.ReadOnly);
+                try std.testing.expectError(error.ReadOnly, bind(&db, new, split));
+                try expectReadOnlyDetail(error.ReadOnly, paths.store);
+            }
+            try std.testing.expectEqual(!split, exists(new));
+            if (!split) try std.testing.expect(!try cwal_set.isProtected(new));
+            try std.testing.expectEqual(@as(i64, 0), try queryCount(&db, "select count(*) from _zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'"));
+            // The handle goes on, and so does another one.
+            try db.exec("insert into t values (4)");
+            var other = try Database.open(paths.main);
+            defer other.deinit();
+            try other.exec("insert into t values (5)");
+        }
+        // SQLite gave the files it made the mode of the store.
+        for ([_][]const u8{ "", "-wal", "-zwal", "-shm" }) |suffix| {
+            var side: [std.fs.max_path_bytes]u8 = undefined;
+            const file = try std.fmt.bufPrintSentinel(&side, "{s}{s}", .{ paths.store, suffix }, 0);
+            if (exists(file)) try testingSetReadOnly(file, false);
+        }
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        try std.testing.expectEqual(@as(i64, 5), try queryCount(&db, "select count(*) from t"));
+        try bind(&db, new, split);
+    };
+}
+
+/// The names in `dir`, sorted, with a hash of each file's bytes; of main's
+/// files the names only (a raw read would drop the locks of the open set).
+fn testingFolder(dir: std.Io.Dir) ![]u8 {
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        var hash: u64 = 0;
+        if (entry.kind == .file and !std.mem.startsWith(u8, entry.name, "main.zova")) {
+            const bytes = try dir.readFileAlloc(std.testing.io, entry.name, gpa, .limited(1 << 26));
+            defer gpa.free(bytes);
+            hash = std.hash.Wyhash.hash(0, bytes);
+        }
+        try names.append(gpa, try std.fmt.allocPrint(gpa, "{s} {t} {x}", .{ entry.name, entry.kind, hash }));
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    return std.mem.join(gpa, "\n", names.items);
+}
+
+/// What is at the path that a call is given instead of a store's file.
+const NotAStore = enum {
+    missing,
+    missing_folder,
+    folder,
+    empty,
+    short,
+    text,
+    sqlite,
+    /// Its WAL has a commit that is not in the file.
+    other_kind,
+    main_database,
+    read_only,
+    dangling_link,
+
+    fn name(self: NotAStore) [:0]const u8 {
+        return if (self == .missing_folder) "nowhere/new.zova" else "new.zova";
+    }
+
+    fn make(self: NotAStore, dir: std.Io.Dir, path: [:0]const u8, kind: zova.StoreKind) !void {
+        const file = std.fs.path.basename(path);
+        switch (self) {
+            .missing, .missing_folder => {},
+            .folder => try dir.createDir(std.testing.io, file, .default_dir),
+            .empty => try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "" }),
+            .short => try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = "hello" }),
+            .text => try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = &@as([8192]u8, @splat('z')) }),
+            .sqlite => {
+                var db = try sqlite.Database.open(path);
+                defer db.deinit();
+                try db.exec("create table a(x)");
+            },
+            .other_kind => {
+                if (kind == .graph) try zova.createVectorStore(path) else try zova.createGraphStore(path);
+                var db = try sqlite.Database.open(path);
+                defer db.deinit();
+                try db.exec("pragma journal_mode=wal; pragma user_version=0");
+                _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+            },
+            .main_database => {
+                var db = try Database.create(path);
+                db.deinit();
+            },
+            .read_only => {
+                try testingCreateStore(kind, path);
+                try testingSetReadOnly(path, true);
+            },
+            .dangling_link => try dir.symLink(std.testing.io, "nowhere.zova", file, .{}),
+        }
+    }
+};
+
+fn testingCreateStore(kind: zova.StoreKind, path: [:0]const u8) !void {
+    switch (kind) {
+        .object => try zova.createObjectStore(path),
+        .vector => try zova.createVectorStore(path),
+        .graph => try zova.createGraphStore(path),
+    }
+}
+
+/// A call that is given `what` as a store's file of `kind`: whether it left
+/// the folder as it was.
+fn refusedAsItWas(enabled: bool, kind: zova.StoreKind, call: enum { bind, split, relocate }, what: NotAStore) !bool {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const new = try testingDbPath(&buffers[1], tmp.sub_path[0..], what.name());
+    const old = try testingDbPath(&buffers[2], tmp.sub_path[0..], "old.zova");
+    {
+        var db = try Database.create(main);
+        defer db.deinit();
+        try db.setCommitProtocol(.cwal);
+        if (call == .relocate) {
+            try testingCreateStore(kind, old);
+            try db.bindNamedStore(kind, "s", old);
+        }
+        if (enabled) try db.enableReplication(.{});
+    }
+    try what.make(tmp.dir, new, kind);
+    defer if (what == .read_only) testingSetReadOnly(new, false) catch {};
+
+    var db: ?Database = if (call == .relocate) null else try Database.open(main);
+    defer if (db) |*open| open.deinit();
+    const before = try testingFolder(tmp.dir);
+    defer gpa.free(before);
+    const err = if (switch (call) {
+        .bind => db.?.bindNamedStore(kind, "s", new),
+        .split => if (db.?.splitNamedStore(kind, "s", new)) |_| {} else |err| err,
+        .relocate => if (Database.relocateStores(main, &.{.{ .kind = kind, .name = "s", .path = new }}, .{})) |_| {} else |err| err,
+    }) |_| return error.NotRefused else |err| err;
+    const after = try testingFolder(tmp.dir);
+    defer gpa.free(after);
+    errdefer std.debug.print("{t}, before:\n{s}\nafter:\n{s}\n", .{ err, before, after });
+
+    const expected: zova.Error = switch (what) {
+        .missing_folder, .folder => error.CantOpen,
+        .read_only => error.ReadOnly,
+        .missing => error.NotZovaDatabase,
+        else => switch (call) {
+            .bind => error.NotZovaDatabase,
+            .split => error.DestinationExists,
+            .relocate => if (what == .dangling_link) error.NotZovaDatabase else error.BoundStoreInvalid,
+        },
+    };
+    try std.testing.expectEqual(expected, err);
+    if (expected != error.CantOpen) {
+        const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+        try std.testing.expect(testingDetailHas(detail, new));
+    }
+    if (db) |*open| try open.exec("create table goes_on(x)");
+    return std.mem.eql(u8, before, after);
+}
+
+test "a bind, split or relocation given a file that is no store of the kind leaves the folder as it was (#754)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |enabled| for (std.enums.values(NotAStore)) |what| {
+        if (@import("builtin").os.tag == .windows and what == .dangling_link) continue;
+        if (what == .read_only and isRoot()) continue;
+        for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| {
+            errdefer std.debug.print("{t} {t}, enabled: {}\n", .{ kind, what, enabled });
+            try std.testing.expect(try refusedAsItWas(enabled, kind, .bind, what));
+            // A split creates a missing file.
+            if (what != .missing) try std.testing.expect(try refusedAsItWas(enabled, kind, .split, what));
+            try std.testing.expect(try refusedAsItWas(enabled, kind, .relocate, what));
+        }
+    };
+}
+
+test "an open that cannot undo an interrupted enable or disable names the file it cannot write (#751)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try skipIfRoot();
+    // As a build before #751 left the set.
+    for ([_]cwal_set.Step{ .repl_enable_protect_store, .repl_disable_checkpoints }) |step| for ([_]Unwritable{ .main, .store }) |what| {
+        errdefer std.debug.print("{t}, {t}\n", .{ step, what });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        const disable = step == .repl_disable_checkpoints;
+        if (disable) try createEnabledSet(&paths) else try createCwalSet(&paths);
+        {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            cwal_set.test_stop = step;
+            try std.testing.expectError(error.Interrupt, if (disable) db.disableReplication() else db.enableReplication(.{}));
+        }
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const file = (try what.path(&paths, disable, &buffer)).?;
+        try what.set(file, true);
+        {
+            defer what.set(file, false) catch {};
+            // A main that cannot be written opens as a reader's.
+            const err: zova.Error = if (what == .main) error.CommitSetNeedsRepair else error.CantOpen;
+            _ = zova.takeErrorDetail(err);
+            try std.testing.expectError(err, Database.open(paths.main));
+            try expectReadOnlyDetail(err, file);
+            try std.testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(paths.main, .{ .read_only = true }));
+            try expectReadOnlyDetail(error.CommitSetNeedsRepair, file);
+        }
+        try expectDisabled(&paths, 3);
+    };
 }
 
 test "a disable stopped at each step is completed by the next read-write open" {

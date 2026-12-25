@@ -111,8 +111,9 @@ A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
 
 `enableReplication` runs on a CWAL writer with the set alone. If a deleted
 database left a `-zwal` file with commits at the name of a file of the set, it
-fails with `CommitSetNeedsRepair` and changes nothing. Otherwise it goes on in
-this order:
+fails with `CommitSetNeedsRepair` and changes nothing. If the process cannot
+write a file or directory of the set, it fails with `ReadOnly` and changes
+nothing. Otherwise it goes on in this order:
 
 1. Remove any leftover `<main>-repl/` directory.
 2. Write the node state `<main>-node` with role `enabling` and a new history
@@ -132,11 +133,13 @@ then the node state accepts main's id if it is `current` or `base`.
 A bind or a split on a replication-enabled set makes the same check for the
 store's file before it creates or writes anything.
 
-`disableReplication` first undoes a bind that died (its store is protected and
-listed only by the pending key), or fails with `Busy` and leaves replication
-on. Then it writes role `disabling`, removes `<main>-repl/` (the
-history ends there), checkpoints every member, removes the protection of each
-store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
+`enableReplication` first undoes a bind that died (its store is listed only by
+the pending key), or fails with `Busy` and leaves replication off.
+
+`disableReplication` does the same (the store is then protected as well), or
+fails with `Busy` and leaves replication on. Then it writes role `disabling`,
+removes `<main>-repl/` (the history ends there), checkpoints every member,
+removes the protection of each store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
 sync the file, rename `-zwal` to `-wal`, sync the directory), and writes
 role `disabled`. The `-zwal` file is synced before the header because the
 checkpoint truncated it without a sync. Earlier 2.0 pre-releases wrote the
@@ -267,9 +270,11 @@ It runs the same classification, destination and source/bound-store preflight
 checks as a real migration, using the same code, and reports:
 
 - every file the migration would write (the main database and each bound store
-  as `<destination stem>.<objects|vectors|graphs>.zova`), whether each
-  destination or the `<destination>.migration-recovery` directory already
-  exists;
+  as `<destination stem>.<objects|vectors|graphs>.zova`, with the store's name
+  before `.zova` for a format-16 source), whether each destination or the
+  `<destination>.migration-recovery` directory already exists. A format-16
+  source uses no such directory: `recovery_directory` is `null` with `--json`,
+  and an empty string in Zig;
 - each member's SQLite `page_size`, `page_count` and `freelist_count`, the bytes
   the copy writes (`page_count × page_size`), and the free space on the
   destination filesystem (`unknown` on platforms other than macOS and 64-bit
@@ -339,10 +344,28 @@ Every 1.x format-9 to format-15 file is a source, whatever its journal mode:
   and nothing is written. Open it once with the Zova 1.6.0 build that created
   it, close it cleanly, then migrate.
 
-A Zova 2 (format 16) source is refused with `NoMigrationPath` as well: change
-its protocol with `setCommitProtocol` instead. For both refusals the C ABI
-error message, the bindings' error message and the CLI say which case it is
-and what to do. In Zig, `zova.migrationRefusal(source)` returns the
+A Zova 2 (format 16) database without CWAL is a source too, for a CWAL
+destination: a plain-WAL set or a backup that 2.0.0-alpha.1 wrote, or a
+database file exported by the browser package.
+
+- It can have up to 30 stores under any name. The destination has each one in
+  a file of its own, `<destination stem>.<objects|vectors|graphs>.<name>.zova`,
+  with every table that was in the store file.
+- Migration takes SQLite's write lock on main and every store while it copies.
+  A write that runs elsewhere gives `Busy`. The source must be writable, and
+  its files keep their bytes. A file of it that this process cannot write gives
+  `ReadOnly`, since its lock cannot be taken.
+- A set whose switch to CWAL committed but was interrupted right after gives
+  `CommitSetNeedsRepair`: open it once for writing, which finishes the switch.
+- There is no recovery directory. A migration that is interrupted leaves files
+  whose names end in `.unfinished`, which can be deleted, and possibly finished
+  store files, but no destination main file; delete those before you repeat it.
+
+A CWAL set of format 16 is refused with `NoMigrationPath`, and so is a source
+without CWAL when the destination would have none either: change the protocol
+with `setCommitProtocol` instead. For both `NoMigrationPath` refusals the C ABI
+error message, the bindings' error message and the CLI say which case it is and
+what to do. In Zig, `zova.migrationRefusal(source)` returns the
 `MigrationRefusal` (`zova2` or `unrecovered_cwal`, each with a `message()`)
 after `NoMigrationPath`, or null for any other failure.
 
@@ -1046,6 +1069,10 @@ replaced in the copy.
   to a drive that is not NTFS, such as an exFAT USB stick. Opening it there
   fails with `ZOVA_UNSUPPORTED_FILESYSTEM`; copied to an NTFS drive it opens.
 
+A restore also reads a file without CWAL: a backup or a plain-WAL set of
+2.0.0-alpha.1, and a database file exported by the browser package. The
+restored file is a CWAL set.
+
 Other handles can commit while a set is copied. A copy of a CWAL set holds one
 committed state of every member. A copy of a plain-WAL set can hold main and
 each store at different commits
@@ -1134,17 +1161,31 @@ they write anything when one of these is there:
 the file or directory, and Zova never changes or deletes it. Delete it if you no
 longer need what it holds, or use another name.
 
+`zova migrate` of formats 9 through 15 fails in the same way, and its dry run
+reports the failure. Earlier releases did not look: the first open could then
+replay the left `-wal` into the migrated file, whose contents were those of the
+deleted database.
+
 A `-prep/` directory that is empty or holds only finished prepares, and a
 `-zwal` file that is empty or has only its 32-byte header, are not refused. A
 `-zwal` file with commits always is, also when the deleted database file already
 held them: without that file Zova cannot tell. A `-prep/` directory that Zova
 cannot read fails with `CantOpen`.
 
-`Database.create` fails with `DestinationExists`, too, but only beside what
-would stop the new database from opening: unresolved prepared transactions, a
-`-standby/` directory, or a `-repl/` directory without its `-node` file. It
-leaves no file then. (2.0.0-alpha.1 failed with other errors and left the new
-file behind.) Beside a `-zwal` with commits it succeeds, but `enableReplication` on that database fails with
+`Database.create` fails with `DestinationExists`, too, but only beside:
+
+- unresolved prepared transactions,
+- a `-standby/` directory,
+- a `-repl/` directory, with or without its `-node` file, or
+- a `-node` file together with a `-zwal` with commits, which a replicating
+  database leaves when it is killed.
+
+It writes nothing then, and the message names what is there. The new database
+would not open beside most of these, and its first open would delete a `-repl/`
+directory that has its `-node` file, with the archived history in it.
+(2.0.0-alpha.1 did that, or failed with other errors and left the new file
+behind.) Beside a `-zwal` with commits but no
+`-node` it succeeds, but `enableReplication` on that database fails with
 `CommitSetNeedsRepair` and changes nothing until the leftover file is moved
 away or deleted. So does a bind of a store at such a name into a
 replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no
@@ -1200,6 +1241,11 @@ completed online index, and two interrupted online builds with their
 retained: a prepare's sidecar is node-local, as replication node state is.
 After these fixtures, a format-16 storage change needs explicit
 authorization.
+`alpha1-named-format-16.*` and `alpha1-backup-format-16` were written by the
+unmodified `v2.0.0-alpha.1` tag, through
+`scripts/export-format-16-alpha1-fixtures.sh`: a plain-WAL set with the named
+stores `archive` (an object store with a table of an application) and `images`
+(a vector store), and a backup, which that release wrote in plain WAL mode.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:
@@ -1212,7 +1258,8 @@ authorization.
   up to the current format;
 - every promised format migrates to the current format and reopens, with its
   source left byte-identical;
-- every retained current-format set opens as it is; and
+- every retained current-format set opens as it is, and one without CWAL
+  migrates to a CWAL set, with its source left byte-identical; and
 - every migratable main database is covered by the migration matrix.
 
 The check derives expectations from the declared policy, so removing a
