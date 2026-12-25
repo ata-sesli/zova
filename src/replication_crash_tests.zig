@@ -78,12 +78,13 @@ pub const Outcome = cwal_child.Outcome;
 /// the WAL after an invalidation, `F<n>` n injected failures; in a
 /// `prepare_cycle`, `Q<n>` its step n done. A write survives the kill.
 pub const Job = struct {
-    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle },
+    kind: enum { apply, recover, ship, create, enable, disable, remint, source_cut, source_auto_truncate, source_invalidate, source_retain, source_state, promote, export_bootstrap, open, adopt, adopt_enable, prepare_cycle, bind_cycle, unbind_cycle, torn_unbind },
     main: [:0]const u8,
     progress: [:0]const u8 = "",
     envelopes: []const []u8 = &.{},
     bootstrap: [:0]const u8 = "",
-    /// A `bind_cycle`'s store file; an `unbind_cycle`'s second store.
+    /// A `bind_cycle`'s store file; an `unbind_cycle`'s second store; the
+    /// store a `torn_unbind` binds first, empty if it is bound already.
     store: [:0]const u8 = "",
     /// An apply stores each envelope in a segment of its own, so that it
     /// starts and prunes segments (#369 A2).
@@ -177,6 +178,20 @@ pub const Job = struct {
             .prepare_cycle => try job.prepareCycle(),
             .bind_cycle => try job.bindCycle(),
             .unbind_cycle => try job.unbindCycle(),
+            // Die in the unbind's commit, with main's part of it written
+            // and store `t`'s not.
+            .torn_unbind => {
+                var pin: ?Pin = null;
+                defer if (pin) |*reader| reader.deinit();
+                // A reader of an older snapshot keeps the store's row out of
+                // main's database file.
+                if (job.store.len != 0) pin = try Pin.init(job.main);
+                var db = try export_tests.open(job.main);
+                defer db.deinit();
+                if (job.store.len != 0) try OwnerScenario.fillPair(&db, job.store);
+                cwal_child.setHooks(&.{.{ "CWAL_KILL", "sync-m0" }});
+                try db.unbindNamedStore(.vector, "img");
+            },
             .promote => {
                 var handle = try replication.Standby.open(a, job.main);
                 for (job.envelopes) |bytes| handle.receive(bytes) catch |err| {
@@ -320,10 +335,9 @@ pub const Job = struct {
         const view = try (try db.storeView(.vector, "img")).vectors();
         try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
         try view.putVector("img", "r0", .{ .f32 = &.{ 1, 2 } });
-        job.note('K', (try db.commitToken()).k);
+        if (db.replicationEnabled()) job.note('K', (try db.commitToken()).k);
         job.note('Q', 2);
-        const k = try export_tests.cut(&db);
-        job.note('C', k);
+        if (db.replicationEnabled()) job.note('C', try export_tests.cut(&db));
         job.note('Q', 3);
     }
 
@@ -4600,11 +4614,11 @@ test "S1 prepare sidecars mutation: a sidecar left unsynced is caught" {
 
 /// The bind's named steps (`cwal_set.hit`), the stream start's, and the
 /// cut's.
-const bind_points = "bind-gate,bind-prepared,bind-pending,bind-protected,bind-attached,bind-window,bind-committed,bind-checkpointed,repl-cut-started," ++ cut_loss_points;
+const bind_points = "bind-gate,bind-recorded,bind-prepared,bind-pending,bind-protected,bind-attached,bind-window,bind-committed,bind-checkpointed,repl-cut-started," ++ cut_loss_points;
 /// Every durable write and sync of the bind and the cut: SQLite's commits
 /// and checkpoints, the store's bytes 18/19 and its WAL renames
 /// (raw-file-*, raw-dir-*), the archives, the cut log and the state.
-const bind_fail_tags = transition_fail_tags ++ "," ++ cellTags("archive") ++ "," ++ cellTags("segment") ++ ",repl-state-write,repl-state-sync";
+const bind_fail_tags = transition_fail_tags ++ "," ++ cellTags("archive") ++ "," ++ cellTags("segment") ++ ",repl-state-write,repl-state-sync," ++ cellTags("own");
 const bind_loss_tags = bind_fail_tags ++ "," ++ bind_points;
 
 /// `Job.bindCycle` on the export tests' set after round 0 and a cut, with
@@ -4808,6 +4822,784 @@ test "#705 bind killed at each event: another open handle still disables and ena
         killed += 1;
     }
     return error.SweepTooLong;
+}
+
+// ---------------------------------------------------------------------------
+// A store that a dead bind or a stale list names, bound to another database
+// since (#710)
+// ---------------------------------------------------------------------------
+
+/// Two databases, `a` and `b`, and one store file that both bind in turn.
+const OwnerScenario = struct {
+    cell: Cell,
+    buffers: [4][std.Io.Dir.max_path_bytes]u8,
+    a: [:0]const u8,
+    b: [:0]const u8,
+    store: [:0]const u8,
+    spare: [:0]const u8,
+
+    /// How `b` ended after it bound the store.
+    const End = enum { committed, checkpointed, closed, open };
+
+    fn init(s: *OwnerScenario, a_replicates: bool, b_replicates: bool) !void {
+        try s.cell.init();
+        errdefer s.cell.deinit();
+        const dir = s.cell.tmp.sub_path[0..];
+        s.a = try testingDbPath(&s.buffers[0], dir, "a.zova");
+        s.b = try testingDbPath(&s.buffers[1], dir, "b.zova");
+        s.store = try testingDbPath(&s.buffers[2], dir, "img.zova");
+        s.spare = try testingDbPath(&s.buffers[3], dir, "spare.zova");
+        try zova.createVectorStore(s.store);
+        try zova.createObjectStore(s.spare);
+        for ([_][:0]const u8{ s.a, s.b }, [_]bool{ a_replicates, b_replicates }) |path, replicates| {
+            var db = try Database.create(path);
+            defer db.deinit();
+            if (replicates) try db.enableReplication(.{});
+        }
+    }
+    fn deinit(s: *OwnerScenario) void {
+        s.cell.deinit();
+    }
+    fn job(s: *const OwnerScenario, main: [:0]const u8) Job {
+        return .{ .kind = .bind_cycle, .main = main, .store = s.store, .progress = s.cell.progress };
+    }
+    fn kill(s: *const OwnerScenario, main: [:0]const u8, point: [:0]const u8) !void {
+        const j = s.job(main);
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &j));
+    }
+    /// Move the marker numbers of the database at `path` past the other's.
+    fn advance(s: *const OwnerScenario, path: [:0]const u8) !void {
+        var db = try export_tests.open(path);
+        defer db.deinit();
+        for (0..6) |_| {
+            try db.bindNamedStore(.object, "spare", s.spare);
+            try db.unbindNamedStore(.object, "spare");
+            if (db.replicationEnabled()) _ = try export_tests.cut(&db);
+        }
+    }
+    /// `b` binds the store and ends as `end` says. The handle if it stays
+    /// open.
+    fn bindB(s: *const OwnerScenario, end: End) !?Database {
+        switch (end) {
+            .committed => try s.kill(s.b, "bind-committed"),
+            .checkpointed => try s.kill(s.b, "bind-checkpointed"),
+            .closed, .open => {
+                var db = try export_tests.open(s.b);
+                errdefer db.deinit();
+                try db.bindNamedStore(.vector, "img", s.store);
+                const view = try (try db.storeView(.vector, "img")).vectors();
+                // The first database may have written it before its death.
+                if (!try view.hasVectorCollection("img")) try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+                try view.putVector("img", "r0", .{ .f32 = &.{ 1, 2 } });
+                if (end == .open) return db;
+                db.deinit();
+            },
+        }
+        return null;
+    }
+    /// `b` has the store, with what it wrote, and still writes it.
+    fn checkB(s: *const OwnerScenario, end: End, live: ?*Database) !void {
+        var own: ?Database = null;
+        defer if (own) |*db| db.deinit();
+        const db = live orelse blk: {
+            own = try export_tests.open(s.b);
+            break :blk &own.?;
+        };
+        const view = try (try db.storeView(.vector, "img")).vectors();
+        if (end == .closed or end == .open) {
+            try testing.expect(try view.hasVector("img", "r0"));
+        } else try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+        try view.putVector("img", "r1", .{ .f32 = &.{ 3, 4 } });
+        try testing.expect(try view.hasVector("img", "r1"));
+        try testing.expectEqual(db.replicationEnabled(), try cwal_set.isProtected(s.store));
+    }
+    /// Bind the store as `img`, and commit over it and store `t`, whose
+    /// marker names it then: an unbind of `img` writes `t` as well.
+    fn fillPair(db: *Database, store: [:0]const u8) !void {
+        try db.bindNamedStore(.vector, "img", store);
+        const img = try (try db.storeView(.vector, "img")).vectors();
+        const other = try (try db.storeView(.vector, "t")).vectors();
+        try img.createVectorCollection("mine", .{ .dimensions = 2, .metric = .l2 });
+        try db.begin();
+        try img.putVector("mine", "r", .{ .f32 = &.{ 1, 2 } });
+        try other.putVector("mine", "r", .{ .f32 = &.{ 1, 2 } });
+        try db.commit();
+    }
+    /// Give `a` store `t`, and with `bound` the shared store as well
+    /// (`fillPair`).
+    fn addPair(s: *const OwnerScenario, bound: bool) !void {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "t.zova");
+        try zova.createVectorStore(path);
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        try db.bindNamedStore(.vector, "t", path);
+        try (try (try db.storeView(.vector, "t")).vectors()).createVectorCollection("mine", .{ .dimensions = 2, .metric = .l2 });
+        if (bound) try fillPair(&db, s.store);
+        if (db.replicationEnabled()) _ = try export_tests.cut(&db);
+    }
+    /// `a`'s unbind dies half written; not `bound`: after it bound the
+    /// store, all in main's WAL.
+    fn tearUnbind(s: *const OwnerScenario, bound: bool) !void {
+        const j: Job = .{ .kind = .torn_unbind, .main = s.a, .store = if (bound) "" else s.store, .progress = s.cell.progress };
+        try testing.expectEqual(Outcome.killed, runChild(&.{}, &j));
+    }
+    /// `a` still has the store and what it wrote to it, and writes both.
+    fn checkPair(s: *const OwnerScenario) !void {
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(s.a, .{ .read_only = read_only, .busy_timeout_ms = 5000 });
+            defer db.deinit();
+            const img = try (try db.storeView(.vector, "img")).vectors();
+            const other = try (try db.storeView(.vector, "t")).vectors();
+            try testing.expect(try img.hasVector("mine", "r") and try other.hasVector("mine", "r"));
+            if (read_only) continue;
+            try db.begin();
+            try img.putVector("mine", "r2", .{ .f32 = &.{ 1, 2 } });
+            try other.putVector("mine", "r2", .{ .f32 = &.{ 1, 2 } });
+            try db.commit();
+            try testing.expectEqual(db.replicationEnabled(), try cwal_set.isProtected(s.store));
+        }
+    }
+    /// `a` lists the store, which is another database's: every open is
+    /// refused, names the store and leaves its files alone.
+    fn checkRefused(s: *const OwnerScenario) !void {
+        const before = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(before);
+        for ([_]bool{ true, false, true, false }) |read_only| {
+            _ = zova.takeErrorDetail(error.MemberOwned);
+            if (Database.openWithOptions(s.a, .{ .read_only = read_only, .busy_timeout_ms = 5000 })) |opened| {
+                var db = opened;
+                db.deinit();
+                return error.NotRefused;
+            } else |err| if (err != error.MemberOwned) return err;
+            try expectDetail(error.MemberOwned, &.{s.store});
+        }
+        const after = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(after);
+        try testing.expect(std.mem.eql(u8, before, after));
+    }
+    /// `a` opens read-only and for writing without the store, and binds
+    /// another one.
+    fn checkA(s: *const OwnerScenario) !void {
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(s.a, .{ .read_only = read_only, .busy_timeout_ms = 5000 });
+            defer db.deinit();
+            try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+            if (read_only) continue;
+            try db.exec("create table if not exists after_a(x)");
+            try db.bindNamedStore(.object, "spare2", s.spare);
+            try db.unbindNamedStore(.object, "spare2");
+        }
+    }
+};
+
+/// The bytes of every file of the store at `path`, for a comparison.
+fn storeFiles(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for ([_][]const u8{ "", "-wal", cwal_set.hidden_wal_suffix, "-cwal-own" }) |suffix| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, suffix });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(testing.io, name, a, .limited(64 << 20)) catch |err| switch (err) {
+            error.FileNotFound => {
+                try out.appendSlice(a, "absent;");
+                continue;
+            },
+            else => return err,
+        };
+        defer a.free(bytes);
+        try out.print(a, "{s} {d};", .{ suffix, bytes.len });
+        try out.appendSlice(a, bytes);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn expectUnchangedByA(s: *const OwnerScenario) !void {
+    const before = try storeFiles(testing.allocator, s.store);
+    defer testing.allocator.free(before);
+    try s.checkA();
+    const after = try storeFiles(testing.allocator, s.store);
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.eql(u8, before, after));
+}
+
+/// `a`'s bind dies at `point`, `b` binds the store and ends as `end`, then
+/// `a` opens.
+fn deadBindThenOther(a_replicates: bool, b_replicates: bool, point: [:0]const u8, end: OwnerScenario.End) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(a_replicates, b_replicates);
+    defer s.deinit();
+    try s.advance(s.b);
+    try s.kill(s.a, point);
+    var live = try s.bindB(end);
+    defer if (live) |*db| db.deinit();
+    try expectUnchangedByA(&s);
+    try s.checkB(end, if (live) |*db| db else null);
+}
+
+const all_ends = [_]OwnerScenario.End{ .committed, .checkpointed, .closed, .open };
+
+test "#710 a dead bind's store bound to another database since: neither database loses it, and both open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for ([_]bool{ false, true }) |a_replicates| for ([_]bool{ false, true }) |b_replicates| {
+        // After `bind-committed` the first database's WAL has the store's
+        // row: the caller bound the same file twice, and the later bind wins.
+        for ([_][:0]const u8{ "bind-pending", "bind-attached", "bind-window", "bind-committed" }) |point| {
+            // A replicating database protected the store by then, so nobody
+            // else can bind it before that database's next open.
+            if (a_replicates and !std.mem.eql(u8, point, "bind-pending")) continue;
+            for (all_ends) |end| deadBindThenOther(a_replicates, b_replicates, point, end) catch |err| {
+                failed += 1;
+                std.debug.print("#710 a replicates={} b replicates={} a dies at {s}, b {t}: {t}\n", .{ a_replicates, b_replicates, point, end, err });
+            };
+        }
+    };
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "#710 an unbound store bound to another database since: the first database's stale list does not touch it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for ([_]bool{ false, true }) |b_replicates| for (all_ends) |end| {
+        var s: OwnerScenario = undefined;
+        try s.init(false, b_replicates);
+        defer s.deinit();
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            try db.bindNamedStore(.vector, "img", s.store);
+        }
+        try s.advance(s.b);
+        const j: Job = .{ .kind = .unbind_cycle, .main = s.a, .store = s.store, .progress = s.cell.progress };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "unbind-committed" }}, &j));
+        var live = try s.bindB(end);
+        defer if (live) |*db| db.deinit();
+        const result = if (expectUnchangedByA(&s)) |_| s.checkB(end, if (live) |*db| db else null) else |err| err;
+        result catch |err| {
+            failed += 1;
+            std.debug.print("#710 unbind, b replicates={} b {t}: {t}\n", .{ b_replicates, end, err });
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "#710 an unbind that died with its store plain again: the next open leaves another database's protected store alone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (all_ends) |end| {
+        var s: OwnerScenario = undefined;
+        try s.init(true, true);
+        defer s.deinit();
+        {
+            var db = try export_tests.open(s.a);
+            defer db.deinit();
+            try db.bindNamedStore(.vector, "img", s.store);
+        }
+        const j: Job = .{ .kind = .unbind_cycle, .main = s.a, .store = s.store, .progress = s.cell.progress };
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "unbind-unprotected" }}, &j));
+        errdefer std.debug.print("#710 unbind-unprotected, b {t}\n", .{end});
+        var live = try s.bindB(end);
+        defer if (live) |*db| db.deinit();
+        try expectUnchangedByA(&s);
+        try s.checkB(end, if (live) |*db| db else null);
+    }
+}
+
+fn unbindJob(s: *const OwnerScenario) Job {
+    return .{ .kind = .unbind_cycle, .main = s.a, .store = s.store, .progress = s.cell.progress };
+}
+
+test "#710 a torn unbind, its store bound to another database since: the first one is refused, names the store and changes nothing of it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for ([_]bool{ false, true }) |b_replicates| for (all_ends) |end| {
+        var s: OwnerScenario = undefined;
+        try s.init(false, b_replicates);
+        defer s.deinit();
+        try s.addPair(true);
+        try s.advance(s.b);
+        // This database's own copy of the store, for the way back.
+        const own = try std.Io.Dir.cwd().readFileAlloc(testing.io, s.store, testing.allocator, .limited(64 << 20));
+        defer testing.allocator.free(own);
+        try s.tearUnbind(true);
+        var live = try s.bindB(end);
+        const refused = s.checkRefused();
+        const kept = s.checkB(end, if (live) |*db| db else null);
+        if (live) |*db| db.deinit();
+        const back = if (moveDatabase(s.store, s.spare, false)) |_| blk: {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = s.store, .data = own });
+            break :blk s.checkPair();
+        } else |err| err;
+        for ([_]anyerror!void{ refused, kept, back }, [_][]const u8{ "a refused", "b", "a with its own copy" }) |result, what| result catch |err| {
+            failed += 1;
+            std.debug.print("#710 torn unbind, b replicates={} b {t}, {s}: {t}\n", .{ b_replicates, end, what, err });
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "#710 a finished unbind that wrote another store too, its store bound to another database since: both open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for ([_]bool{ false, true }) |b_replicates| for (all_ends) |end| {
+        var s: OwnerScenario = undefined;
+        try s.init(false, b_replicates);
+        defer s.deinit();
+        try s.addPair(true);
+        try s.advance(s.b);
+        const j = unbindJob(&s);
+        try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", "unbind-committed" }}, &j));
+        var live = try s.bindB(end);
+        defer if (live) |*db| db.deinit();
+        const result = if (expectUnchangedByA(&s)) |_| s.checkB(end, if (live) |*db| db else null) else |err| err;
+        result catch |err| {
+            failed += 1;
+            std.debug.print("#710 unbind over a pair, b replicates={} b {t}: {t}\n", .{ b_replicates, end, err });
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "#710 a torn unbind that nobody followed: the first database keeps the store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for ([_]enum { stays, renamed, copied }{ .stays, .renamed, .copied }) |moves| for ([_]bool{ false, true }) |unlisted| {
+        var s: OwnerScenario = undefined;
+        try s.init(false, false);
+        defer s.deinit();
+        try s.addPair(!unlisted);
+        try s.tearUnbind(!unlisted);
+        try testing.expectEqual(!unlisted, try listsInFile(s.a));
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (moves != .stays) {
+            const moved = try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "moved.zova");
+            try moveDatabase(s.a, moved, moves == .copied);
+            s.a = moved;
+        }
+        cwal.last_recovery = "";
+        const result = s.checkPair();
+        try testing.expectEqualStrings("rollback", cwal.last_recovery);
+        result catch |err| {
+            failed += 1;
+            std.debug.print("#710 torn unbind alone, {t}, only in the WAL={}: {t}\n", .{ moves, unlisted, err });
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "#710 an unbind of a replicating database that died: no other database can bind the store before it is plain again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |b_replicates| for ([_][:0]const u8{ "sync-m0", "unbind-window", "unbind-committed", "unbind-checkpointed" }) |point| {
+        const torn = std.mem.eql(u8, point, "sync-m0");
+        errdefer std.debug.print("#710 replicating unbind dies at {s}, b replicates={}\n", .{ point, b_replicates });
+        var s: OwnerScenario = undefined;
+        try s.init(true, b_replicates);
+        defer s.deinit();
+        try s.addPair(true);
+        const j = unbindJob(&s);
+        if (torn) try s.tearUnbind(true) else try testing.expectEqual(Outcome.killed, runChild(&.{.{ "CWAL_KILL", point }}, &j));
+        // The store keeps the replicating layout until the unbind is final.
+        try testing.expect(try cwal_set.isProtected(s.store));
+        const before = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(before);
+        _ = zova.takeErrorDetail(error.BoundStoreInvalid);
+        try testing.expectError(error.BoundStoreInvalid, s.bindB(.closed));
+        try expectDetail(error.BoundStoreInvalid, &.{ s.store, "replication-enabled set" });
+        const after = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(after);
+        try testing.expect(std.mem.eql(u8, before, after));
+        if (torn or std.mem.eql(u8, point, "unbind-window")) {
+            try s.checkPair();
+            continue;
+        }
+        {
+            var a = try export_tests.open(s.a);
+            defer a.deinit();
+            try testing.expectError(error.BoundStoreNotFound, a.storeView(.vector, "img"));
+        }
+        try testing.expect(!try cwal_set.isProtected(s.store));
+        _ = try s.bindB(.closed);
+        try s.checkB(.closed, null);
+    };
+}
+
+/// `a`'s bind dies at an event, or loses power there. `b` binds the store
+/// next, and then `a` opens. What `a` had reported as bound, it may lose to
+/// `b`, which the caller bound the same file to; nothing of `b`'s is lost,
+/// and `a` opens unless its database file lists the store.
+const TakenScenario = struct {
+    s: OwnerScenario,
+
+    const Context = struct { a_replicates: bool, b_replicates: bool, survivor: bool = false };
+
+    fn init(t: *TakenScenario, context: *const Context) !void {
+        try t.s.init(context.a_replicates, context.b_replicates);
+        errdefer t.s.deinit();
+        try t.s.advance(t.s.b);
+    }
+    fn deinit(t: *TakenScenario) void {
+        t.s.deinit();
+    }
+    fn job(t: *const TakenScenario) Job {
+        return t.s.job(t.s.a);
+    }
+    fn check(t: *TakenScenario, context: *const Context, complete: bool) !bool {
+        const s = &t.s;
+        if (complete) return true;
+        const before = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(before);
+        const bound = if (s.bindB(.closed)) |_| true else |err| switch (err) {
+            // `a` had protected it.
+            error.BoundStoreInvalid => false,
+            else => return err,
+        };
+        if (!bound) {
+            try testing.expect(context.a_replicates);
+            const after = try storeFiles(testing.allocator, s.store);
+            defer testing.allocator.free(after);
+            // A refused bind changes nothing, its owner record included.
+            try testing.expect(std.mem.eql(u8, before, after));
+            // Closed again before the next bind: the handle may keep the
+            // store until main's checkpoint.
+            const listed = blk: {
+                var a = try export_tests.open(s.a);
+                defer a.deinit();
+                break :blk if (a.storeView(.vector, "img")) |_| true else |err| switch (err) {
+                    error.BoundStoreNotFound => false,
+                    else => return err,
+                };
+            };
+            try testing.expectEqual(listed, try cwal_set.isProtected(s.store));
+            if ((try Reported.read(s.cell.progress)).cycle >= 1) try testing.expect(listed);
+            if (listed) return true;
+            _ = try s.bindB(.closed);
+        } else {
+            const taken = try storeFiles(testing.allocator, s.store);
+            defer testing.allocator.free(taken);
+            if (s.checkA()) |_| {} else |err| switch (err) {
+                // Its bind had finished, so it lists a store of `b`.
+                error.MemberOwned => try testing.expect(try listsInFile(s.a)),
+                else => return err,
+            }
+            const after = try storeFiles(testing.allocator, s.store);
+            defer testing.allocator.free(after);
+            try testing.expect(std.mem.eql(u8, taken, after));
+        }
+        try s.checkB(.closed, null);
+        return false;
+    }
+};
+
+/// Whether the database file at `path`, without its WAL, has the store's
+/// row, or is part old and part new after a kill in the checkpoint that
+/// writes it.
+fn listsInFile(path: [:0]const u8) !bool {
+    var db = try cwal_set.openImmutable(path);
+    defer db.deinit();
+    var stmt = db.prepare("select count(*) from _zova_bound_stores where name = 'img'") catch |err| return if (err == error.Corrupt) true else err;
+    defer stmt.deinit();
+    _ = stmt.step() catch |err| return if (err == error.Corrupt) true else err;
+    return stmt.columnInt64(0) != 0;
+}
+
+test "#710 a bind killed or without power at each event, its store bound elsewhere next: the first database's open changes no byte of the store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |a_replicates| {
+        const context: TakenScenario.Context = .{ .a_replicates = a_replicates, .b_replicates = !a_replicates };
+        const kills = try sweepCellKills(TakenScenario, &context, "taken store", bind_loss_tags);
+        const losses = try sweepCellPowerLoss(TakenScenario, &context, "taken store", bind_loss_tags, "");
+        std.debug.print("taken store, a replicates={}: {d} kills, {d} power losses\n", .{ a_replicates, kills.killed, losses.killed });
+        try testing.expect(kills.killed > 0 and losses.killed > 0);
+    }
+}
+
+/// `a`'s dead bind left its key, and `b`'s own bind of the store dies at an
+/// event, or loses power there. Both open next, `a` first: every step `b`
+/// reported is there, and the store is protected exactly while `b`
+/// replicates and has it.
+const TakerScenario = struct {
+    s: OwnerScenario,
+
+    const Context = TakenScenario.Context;
+
+    fn init(t: *TakerScenario, context: *const Context) !void {
+        try t.s.init(context.a_replicates, context.b_replicates);
+        errdefer t.s.deinit();
+        try t.s.advance(t.s.a);
+        try t.s.kill(t.s.a, "bind-pending");
+    }
+    fn deinit(t: *TakerScenario) void {
+        t.s.deinit();
+    }
+    fn job(t: *const TakerScenario) Job {
+        return t.s.job(t.s.b);
+    }
+    fn check(t: *TakerScenario, _: *const Context, complete: bool) !bool {
+        const s = &t.s;
+        const done = (try Reported.read(s.cell.progress)).cycle;
+        if (complete) try testing.expectEqual(@as(u64, 3), done);
+        if (done >= 1) try expectUnchangedByA(s) else try s.checkA();
+        var db = try export_tests.open(s.b);
+        defer db.deinit();
+        const listed = if (db.storeView(.vector, "img")) |_| true else |err| switch (err) {
+            error.BoundStoreNotFound => false,
+            else => return err,
+        };
+        if (done >= 1) try testing.expect(listed);
+        if (!listed) {
+            try testing.expect(!try cwal_set.isProtected(s.store));
+            try db.bindNamedStore(.vector, "img", s.store);
+        }
+        try testing.expectEqual(db.replicationEnabled(), try cwal_set.isProtected(s.store));
+        const view = try (try db.storeView(.vector, "img")).vectors();
+        if (done >= 2) try testing.expect(try view.hasVector("img", "r0"));
+        if (!try view.hasVectorCollection("img")) try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+        try view.putVector("img", "r1", .{ .f32 = &.{ 3, 4 } });
+        return done == 3;
+    }
+};
+
+test "#710 the second database's bind killed or without power at each event: it loses no reported step to the first one's open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |b_replicates| {
+        const context: TakerScenario.Context = .{ .a_replicates = !b_replicates, .b_replicates = b_replicates };
+        const kills = try sweepCellKills(TakerScenario, &context, "taking bind", bind_loss_tags);
+        const losses = try sweepCellPowerLoss(TakerScenario, &context, "taking bind", bind_loss_tags, "");
+        std.debug.print("taking bind, b replicates={}: {d} kills, {d} power losses\n", .{ b_replicates, kills.killed, losses.killed });
+        try testing.expect(kills.killed > 0 and losses.killed > 0);
+        const faults = try sweepCellFailures(TakerScenario, &context, "taking bind", bind_fail_tags);
+        try testing.expect(faults > 0);
+    }
+}
+
+test "#710 another handle of the first database survives its bind's death: it goes on without the store once another database bound it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |follow_first| {
+        var at: u64 = 1;
+        while (at <= max_runs) : (at += 1) {
+            var s: OwnerScenario = undefined;
+            try s.init(false, true);
+            defer s.deinit();
+            try s.advance(s.b);
+            errdefer std.debug.print("#710 survivor, follows first={}, kill at event {d}\n", .{ follow_first, at });
+            var outcome: Outcome = undefined;
+            var bound = false;
+            {
+                var w = try export_tests.open(s.a);
+                defer w.deinit();
+                const j = s.job(s.a);
+                var at_buffer: [24]u8 = undefined;
+                outcome = runChild(&.{ .{ "CWAL_CRASH_TAG", bind_loss_tags }, try crashAtEnv(&at_buffer, at) }, &j);
+                if (outcome == .failed) return error.ChildFailed;
+                if (follow_first) try w.exec("create table w1(x)");
+                bound = if (s.bindB(.closed)) |_| true else |err| switch (err) {
+                    // The survivor has the store attached.
+                    error.MemberOwned => false,
+                    else => return err,
+                };
+                const before = try storeFiles(testing.allocator, s.store);
+                defer testing.allocator.free(before);
+                if (w.exec("create table w2(x)")) |_| {} else |err| {
+                    // The first database had the store's row by then; a new
+                    // open drops it, below.
+                    if (!bound or err != error.SqliteError) return err;
+                }
+                if (bound) {
+                    const after = try storeFiles(testing.allocator, s.store);
+                    defer testing.allocator.free(after);
+                    try testing.expect(std.mem.eql(u8, before, after));
+                }
+            }
+            if (bound) {
+                if (expectUnchangedByA(&s)) |_| {} else |err| if (err != error.MemberOwned or !try listsInFile(s.a)) return err;
+                try s.checkB(.closed, null);
+            }
+            if (outcome == .finished) break;
+        } else return error.SweepTooLong;
+    }
+}
+
+test "#710 a database moved after its bind died" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |a_replicates| for ([_]bool{ false, true }) |copied| {
+        for ([_][:0]const u8{ "bind-pending", "bind-protected", "bind-attached", "bind-window" }) |point| {
+            if (!a_replicates and std.mem.eql(u8, point, "bind-protected")) continue;
+            errdefer std.debug.print("#710 moved a, replicates={} copied={} a dies at {s}\n", .{ a_replicates, copied, point });
+            var s: OwnerScenario = undefined;
+            try s.init(a_replicates, false);
+            defer s.deinit();
+            try s.kill(s.a, point);
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const moved = try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "moved.zova");
+            try moveDatabase(s.a, moved, copied);
+            s.a = moved;
+            // Nobody else took the store: the bind is undone as at the old
+            // path, and the store can be bound again.
+            try s.checkA();
+            try testing.expect(!try cwal_set.isProtected(s.store));
+            _ = try s.bindB(.closed);
+            try expectUnchangedByA(&s);
+            try s.checkB(.closed, null);
+        }
+    };
+}
+
+test "#710 a database and its store moved together after the bind died: the store can be bound at its new place" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "bind-pending", "bind-protected", "bind-attached", "bind-window" }) |point| {
+        errdefer std.debug.print("#710 moved a and store, a dies at {s}\n", .{point});
+        var s: OwnerScenario = undefined;
+        try s.init(true, false);
+        defer s.deinit();
+        try s.kill(s.a, point);
+        var buffers: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+        const a = try testingDbPath(&buffers[0], s.cell.tmp.sub_path[0..], "moved.zova");
+        const store = try testingDbPath(&buffers[1], s.cell.tmp.sub_path[0..], "moved-img.zova");
+        try moveDatabase(s.a, a, false);
+        try moveDatabase(s.store, store, false);
+        s.a = a;
+        s.store = store;
+        try s.checkA();
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, "img", s.store);
+        const view = try (try db.storeView(.vector, "img")).vectors();
+        try view.createVectorCollection("img", .{ .dimensions = 2, .metric = .l2 });
+    }
+}
+
+/// Rename every file of the database at `from`, or copy them to new files
+/// and delete the old ones, as a move across file systems does.
+fn moveDatabase(from: []const u8, to: []const u8, copied: bool) !void {
+    const cwd = std.Io.Dir.cwd();
+    const dir_path = std.fs.path.dirname(from).?;
+    var dir = try cwd.openDir(testing.io, dir_path, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| testing.allocator.free(name);
+        names.deinit(testing.allocator);
+    }
+    const base = std.fs.path.basename(from);
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| if (std.mem.startsWith(u8, entry.name, base)) try names.append(testing.allocator, try testing.allocator.dupe(u8, entry.name));
+    for (names.items) |name| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const target = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ std.fs.path.basename(to), name[base.len..] });
+        const stat = try dir.statFile(testing.io, name, .{});
+        if (copied and stat.kind == .file) {
+            try dir.copyFile(name, dir, target, testing.io, .{});
+            try dir.deleteFile(testing.io, name);
+        } else try dir.rename(name, dir, target, testing.io);
+    }
+}
+
+/// `a`'s open dies in the recovery that drops its torn unbind and lists its
+/// stores again; the next open finishes it.
+const TornScenario = struct {
+    s: OwnerScenario,
+
+    const Context = struct { bound: bool };
+
+    fn init(t: *TornScenario, context: *const Context) !void {
+        try t.s.init(false, false);
+        errdefer t.s.deinit();
+        try t.s.addPair(context.bound);
+        try t.s.tearUnbind(context.bound);
+    }
+    fn deinit(t: *TornScenario) void {
+        t.s.deinit();
+    }
+    fn job(t: *const TornScenario) Job {
+        return .{ .kind = .open, .main = t.s.a, .progress = t.s.cell.progress };
+    }
+    fn check(t: *TornScenario, _: *const Context, _: bool) !bool {
+        try t.s.checkPair();
+        return true;
+    }
+};
+
+const torn_tags = "recover-begin,recover-truncate,recover-fsync,recover-reset-shm";
+
+test "#710 the recovery of a torn unbind killed or without power at each event: the next open finishes it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |bound| {
+        const context: TornScenario.Context = .{ .bound = bound };
+        const kills = try sweepCellKills(TornScenario, &context, "torn unbind", torn_tags);
+        const losses = try sweepCellPowerLoss(TornScenario, &context, "torn unbind", torn_tags, "");
+        std.debug.print("torn unbind, in main's file={}: {d} kills, {d} power losses\n", .{ bound, kills.killed, losses.killed });
+        try testing.expect(kills.killed >= 5 and losses.killed >= 5);
+    }
+}
+
+test "#710 mutation: the list of a torn unbind kept is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var s: OwnerScenario = undefined;
+    try s.init(false, false);
+    defer s.deinit();
+    try s.addPair(false);
+    try s.tearUnbind(false);
+    {
+        cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "torn-list-kept" }});
+        defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(s.a));
+    }
+    try s.checkPair();
+}
+
+test "#710 mutations: a claim before the record is read, a record that is not synced and a dead activation kept are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: TakerScenario.Context = .{ .a_replicates = false, .b_replicates = true };
+    try expectPowerLossCaught(TakerScenario, &context, bind_loss_tags, "claim-record-unsynced");
+    for ([_]struct { [:0]const u8, [:0]const u8 }{
+        .{ "claim-before-record", "bind-pending" },
+        .{ "taken-activation-kept", "bind-committed" },
+    }) |case| {
+        const mutation, const point = case;
+        var s: OwnerScenario = undefined;
+        try s.init(false, false);
+        defer s.deinit();
+        try s.advance(s.b);
+        try s.kill(s.a, point);
+        _ = try s.bindB(.closed);
+        const before = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(before);
+        const open_job: Job = .{ .kind = .open, .main = s.a, .progress = s.cell.progress };
+        const outcome = runChild(&.{.{ "CWAL_MUTATE", mutation }}, &open_job);
+        const after = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(after);
+        if (outcome == .finished and std.mem.eql(u8, before, after)) {
+            std.debug.print("mutation {s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A bind beside a deleted database's WAL (#706), and a disable after a dead
+// bind (#707)
+// ---------------------------------------------------------------------------
+
+/// A WAL with frames at the replication name of `path`, as a deleted
+/// replicating database leaves one.
+fn leaveWal(path: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, cwal_set.hidden_wal_suffix });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = name, .data = &@as([4096]u8, @splat(7)) });
+}
+
+fn deleteLeftWal(path: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.Io.Dir.cwd().deleteFile(testing.io, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, cwal_set.hidden_wal_suffix }));
+}
+
+fn expectDetail(err: anyerror, parts: []const []const u8) !void {
+    const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+    for (parts) |part| if (std.mem.indexOf(u8, detail, part) == null) {
+        std.debug.print("no \"{s}\" in: {s}\n", .{ part, detail });
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "#575 mutations: a candidate left protected by an undo or by the reconcile of an abandoned bind, a store bound unprotected and a cut that skips the new store are caught" {

@@ -253,7 +253,7 @@ On a CWAL set (see below), four more errors can occur:
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. If a query of an ended transaction is still open, finish or close it first ([overlapping statements](#statements-that-overlap-on-one-handle)). |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
-| `MemberOwned` | A member file belongs to another open set. Close that set first. |
+| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back. |
 
 ## Bound stores
 
@@ -440,6 +440,14 @@ with the calls below.
   `CommitSetBroken` only when that recovery cannot finish; a set that cannot be repaired safely fails with
   `CommitSetNeedsRepair`; a member file that another open set owns fails with
   `MemberOwned`.
+- **A store bound to two databases.** Nothing stops a second database from
+  binding a store that a closed database already lists, and the later bind
+  wins. The first database then leaves the store's files alone (#710): it
+  opens without the store if only an interrupted bind or a finished unbind
+  still names it, or if the bind had not left main's WAL, and fails with
+  `MemberOwned` otherwise. If the database that claimed the store last is no
+  longer at its path and the store does not show whose it is, the open fails
+  with `CommitSetNeedsRepair`, names the store and changes nothing.
 - The browser package does not offer CWAL.
 
 ### CWAL on Windows

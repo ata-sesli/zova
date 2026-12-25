@@ -4432,7 +4432,7 @@ pub const Database = struct {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         // A file of a replication-enabled set is refused before anything
         // is written, its owner file included (#359).
-        try cwal_set.refuseProtectedBind(path);
+        try cwal_set.refuseProtectedBind(self.cwal_conn, path);
         if (self.cwal_conn != null) {
             _ = try self.bindStoreCwal(kind, name, path, .bind);
             return;

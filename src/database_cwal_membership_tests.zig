@@ -1051,10 +1051,10 @@ test "section 9.3: a store main's file still lists but another set claimed after
     // The removal committed but main's database file still has the row:
     // the listing is stale, and the set opens without the store.
     try std.testing.expectEqual(@as(?anyerror, null), try openAfterClaim(.unbind, "unbind-committed"));
-    // Still a member (row), or a bind's candidate whose key main still
-    // has: the other set holds this set's store.
+    // Still a member (row): the other set holds this set's store.
     try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.unbind, "unbind-gate"));
-    try std.testing.expectEqual(@as(?anyerror, error.MemberOwned), try openAfterClaim(.bind, "bind-pending"));
+    // Only a dead bind's key lists it: the store is the other set's (#710).
+    try std.testing.expectEqual(@as(?anyerror, null), try openAfterClaim(.bind, "bind-pending"));
 }
 
 test "section 3.3: a bind undone after its pending key keeps the store until main's checkpoint" {

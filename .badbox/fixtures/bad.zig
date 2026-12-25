@@ -47,3 +47,10 @@ fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
 fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
     if (self.cwal_conn != null) try clearCommitProtocol(copy);
 }
+
+fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
+    const fd = try openSideFile(path, "own");
+    if (!lock(fd, .exclusive, .no_wait)) return error.MemberOwned;
+    if (os.pwrite(fd, id.ptr, id.len, 0) < 0) return error.Io;
+    return fd;
+}

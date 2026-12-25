@@ -84,6 +84,8 @@ const Members = struct {
     missing: u32 = 0,
     /// A standby's list: the apply record's `cut_generation` it is from.
     cut_generation: u64 = 0,
+    /// Main's file could not be read (`mainOnly`).
+    rows_unread: bool = false,
 
     fn deinit(self: *Members) void {
         for (self.paths[0..self.len], self.schemas[0..self.len]) |path, schema| {
@@ -316,6 +318,7 @@ fn mainOnly(main_path: [:0]const u8) Error!Members {
     errdefer members.deinit();
     // The protocol row is unreadable; main's protection tells (`readMembers`).
     members.replication = try isProtected(main_path);
+    members.rows_unread = true;
     try members.add(main_path, "main", 0);
     return members;
 }
@@ -399,11 +402,27 @@ fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) bool {
     return true;
 }
 
+/// `cwal.Options.peek` (#710): the id of the store's last binding, and its
+/// marker.
+fn peekStore(path: [:0]const u8, owner: ?*sqlite.c.sqlite3, out: *cwal.Peek) cwal.Error!void {
+    // The owner's connection stays the engine's.
+    var db: sqlite.Database = if (owner) |handle| .{ .handle = handle } else openImmutable(path) catch return error.Sqlite;
+    defer if (owner == null) db.deinit();
+    out.marker = try cwal.markerOf(db.handle);
+    // Not a store: it has no binding.
+    var stmt = db.prepare("select value from _zova_meta where key = 'bound_set_id'") catch return;
+    defer stmt.deinit();
+    if ((stmt.step() catch return error.Sqlite) != .row) return;
+    const value = stmt.columnText(0);
+    if (isValidStoreId(value)) out.binding = value[0..64].*;
+}
+
 /// `cwal.Resolver` for a Zova set: main's binding rows and a bind's pending
 /// key, read on the handle's own connection, so the committed frames in
 /// main's WAL count too (#295 section 4.2): in a snapshot of main at a cut
 /// (`Conn.listMembers`, #644), or, before recovery, on the connection that
 /// owns main (`Conn.addWalListed`).
+// badbox-ignore zig/raw-sqlite-operation-bypass: it runs inside the engine's begin, which a wrapper's step would start again
 fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     const was_internal = conn.internal;
     conn.internal = true;
@@ -434,6 +453,8 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
                     .path = columnText(statement, 3),
                 }, &path_buffer) catch return error.Io;
                 try out.set(@intCast(slot), path, schema);
+                const binding = columnText(statement, 5);
+                if (isValidStoreId(binding)) out.bindings[@intCast(slot)] = binding[0..64].*;
             }
         } else if (!std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
     }
@@ -565,6 +586,10 @@ pub fn ensureRegistered() void {
 }
 
 pub fn mapError(err: anyerror) Error {
+    if (available and err == error.ProtocolViolation) if (cwal.unclaimed.take()) |path| {
+        filesystem.setDetail(error.CommitSetNeedsRepair, "a bind of {s} was interrupted, and the database that claimed this store last is no longer at its path, so Zova cannot tell whether the store is still this database's; nothing was changed; if the store is another database's, or you do not need it, move its file away and open this database again", .{path});
+    };
+    if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     return switch (err) {
         error.Sqlite => error.SqliteError,
         error.Io => error.CantOpen,
@@ -800,6 +825,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
             .ctr_floor = markerFloor(routing),
             .missing = members.missing,
             .relocation = if (relocation) |r| &r.engine else null,
+            .peek = if (is_standby) null else peekStore,
+            .rows_unread = members.rows_unread,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
@@ -912,16 +939,24 @@ fn reconcileOpen(conn: *Conn) Error!void {
 /// The open left out stores that main's database file lists but another
 /// set owns (#295 section 9.3). Main's SQL, which sees its WAL, decides:
 /// a store it no longer lists (the removal or the undo committed, or the
-/// key is gone) is stale, and the open goes on without it; one it still
-/// lists, by row or by pending key, belongs to this set: `MemberOwned`.
+/// key is gone) is stale, and the open goes on without it, as with one
+/// that only a dead bind's pending key lists (#710); one with a row belongs
+/// to this set: `MemberOwned`.
 fn checkOwnedElsewhere(conn: *Conn) Error!void {
     var listing: cwal.Listing = .{};
     defer listing.deinit();
     _ = conn.listMembers(&listing) catch |err| return mapError(err);
     for (1..cwal.max_members) |slot| {
         if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) == 0) continue;
-        if (listing.paths[slot] != null) return error.MemberOwned;
+        const path = listing.paths[slot] orelse continue;
+        if (listing.pending & (@as(u32, 1) << @intCast(slot)) != 0) continue;
+        ownedElsewhereDetail(path);
+        return error.MemberOwned;
     }
+}
+
+fn ownedElsewhereDetail(path: []const u8) void {
+    filesystem.setDetail(error.MemberOwned, "{s}, which this database lists as its store, is bound to another database; unbind it there, or put this database's own copy of the store back", .{path});
 }
 
 /// Under the gate, so no membership change is in progress: bring the
@@ -966,9 +1001,21 @@ pub fn reconcile(conn: *Conn) Error!void {
     if (abandoned != 0 and conn.role == .writer) {
         // A replication-enabled set protected the candidate (#575): undo
         // that first, while the key still lists it.
+        var claim: ?c_int = null;
+        defer if (claim) |fd| cwal.os.close(fd);
         if (replicationEnabled(conn) and !mutated("reconcile-keeps-protection")) {
             const slot: u8 = @intCast(@ctz(abandoned));
-            if (!unprotectCandidate(conn, slot, listing.paths[slot].?)) return error.Busy;
+            const path = listing.paths[slot].?;
+            // The store may be another set's by now (#710).
+            const ours = conn.has(slot) or !cwal.os.exists(path) or blk: {
+                claim = conn.claimDeadBind(path) catch |err| {
+                    return mapError(err);
+                };
+                break :blk claim != null;
+            };
+            if (ours and !unprotectCandidate(conn, slot, path)) {
+                return error.Busy;
+            }
         }
         var db = connection(conn);
         try deletePendingKey(&db);
@@ -1966,11 +2013,13 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
         else => mapError(err),
     };
     errdefer conn.releaseClaim(slot, .release);
-    if (mutated("no-prepare-truncate")) return;
+    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity);
     var store = try sqlite.Database.open(path);
     defer store.deinit();
     if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try identity.check(&store);
+    conn.recordClaim(slot, path) catch |err| return mapError(err);
     try syncFully(&store);
+    if (mutated("no-prepare-truncate")) return;
     {
         var stmt = try store.prepare("pragma journal_mode=wal");
         defer stmt.deinit();
@@ -1986,6 +2035,29 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
         try store.exec("commit");
     }
     try checkpointTruncate(&store, "main");
+}
+
+/// A bind found its store in the protected layout, although no set lists it
+/// here: a bind on a replication-enabled set that died, whose database was
+/// moved together with the store, or lost its key (#707, #710). Give it the
+/// plain layout, if the store shows that it is no set's: `BoundStoreInvalid`
+/// otherwise, with nothing changed.
+fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Error!void {
+    const found = conn.claimedOrphan(slot, path) catch |err| return mapError(err);
+    // `prepareStore` left the marker at 0. A store that was bound before
+    // still has that binding's id, so only the record can tell.
+    const unbound = !found.frames and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
+    if (!unbound) {
+        filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
+        return error.BoundStoreInvalid;
+    }
+    {
+        var store = try openImmutable(path);
+        defer store.deinit();
+        try identity.check(&store);
+    }
+    conn.recordClaim(slot, path) catch |err| return mapError(err);
+    protect.unprotect(path, null) catch |err| return mapProtectError(err);
 }
 
 /// Bind step 6: list the bind's store in main in a main-only commit. Other
@@ -2107,18 +2179,25 @@ pub fn finishPendingUnbind(conn: *Conn) Error!void {
             _ = conn.checkpointMainFull() catch {};
             conn.releaseRetained();
         }
-        const unowned = (Conn.acquireUnowned(path) catch |err| return mapError(err)) orelse {
-            filesystem.setDetail(error.Busy, "the unbound store {s} keeps its protected layout while a handle still holds it", .{pending.path});
-            return error.Busy;
-        };
-        defer unowned.release();
-        try checkpointDeparted(path);
-        hit("unbind-departed-checkpointed");
-        protect.unprotect(path, null) catch |err| {
-            if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
-            return mapProtectError(err);
-        };
-        hit("unbind-unprotected");
+        switch (conn.acquireUnowned(path) catch |err| return mapError(err)) {
+            .held => {
+                filesystem.setDetail(error.Busy, "the unbound store {s} keeps its protected layout while a handle still holds it", .{pending.path});
+                return error.Busy;
+            },
+            // The unbind had finished with the file, and died before it
+            // deleted the key: another set bound the store since (#710).
+            .other => {},
+            .unowned => |unowned| {
+                defer unowned.release();
+                try checkpointDeparted(path);
+                hit("unbind-departed-checkpointed");
+                protect.unprotect(path, null) catch |err| {
+                    if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
+                    return mapProtectError(err);
+                };
+                hit("unbind-unprotected");
+            },
+        }
     }
     try db.beginDeclared(Footprint.main);
     errdefer db.rollback() catch {};
@@ -3860,9 +3939,12 @@ fn rollBackReplication(conn: *Conn, db: *sqlite.Database) Error!void {
 }
 
 /// Refuse to bind `path` if it is a file of a replication-enabled set (F9):
-/// checked before anything is written, the owner file included.
-pub fn refuseProtectedBind(path: []const u8) Error!void {
+/// checked before anything is written, the owner file included. A store that
+/// a dead bind left protected passes: `prepareStore` decides, with the store
+/// claimed (`repairOrphan`).
+pub fn refuseProtectedBind(conn: ?*Conn, path: []const u8) Error!void {
     if (try isProtected(path)) {
+        if (conn) |own| if (own.maybeOrphan(path) catch |err| return mapError(err)) return;
         filesystem.setDetail(error.BoundStoreInvalid, "{s} belongs to a replication-enabled set and cannot be bound into another set", .{path});
         return error.BoundStoreInvalid;
     }

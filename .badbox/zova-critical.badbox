@@ -187,6 +187,29 @@ rule zig/protocol-state-kept-without-connection for zig {
   }
 }
 
+# #710: an opener wrote its own name into a store's owner file before it read
+# whose it was. An old list named a store that another database had bound since,
+# and the open took that database's commits.
+rule zig/claim-before-owner-record for zig {
+  summary "A store's owner record is written without being read"
+  find code(callee, base, suffix) `callee(base, suffix)`
+  where text(callee) matches "(^|\\.)openSideFile$"
+  where text(suffix) matches "^\"own\"$"
+  where group has any {
+    code(fd, id, len, at) `os.pwrite(fd, id, len, at)`
+  }
+  where group lacks any {
+    code(conn, fd, id) `conn.recordedSet(fd, id)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The store may be another set's by now; read its owner record before writing it"
+    evidence "owner files written unread"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -269,6 +292,14 @@ test zig/protocol-state-kept-without-connection "reports a condition on the conn
   }
 }
 test zig/protocol-state-kept-without-connection "accepts the set's protocol as the condition" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/claim-before-owner-record "reports a record written unread" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/claim-before-owner-record "accepts a claim that reads the record first" {
   input "fixtures/good.zig"
   expect findings 0
 }
