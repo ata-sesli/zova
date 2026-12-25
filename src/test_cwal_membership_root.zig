@@ -19,3 +19,7 @@ test "database_cwal_open_statement_tests suite" {
 test "database_cwal_temp_write_tests suite" {
     _ = @import("database_cwal_temp_write_tests.zig");
 }
+
+test "database_copy_crash_tests suite" {
+    _ = @import("database_copy_crash_tests.zig");
+}

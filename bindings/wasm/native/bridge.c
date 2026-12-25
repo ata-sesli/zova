@@ -1224,6 +1224,14 @@ static int call_database(int op, reader *r) {
             zova_statement_parameter_index_request request = {statement, name, &number};
             return zova_statement_parameter_index(&request);
         }
+        case 69: {
+            uint8_t open = 0;
+            PARSED;
+            zova_database_in_transaction_request request = {db, &open};
+            int status = zova_database_in_transaction(&request);
+            number = open;
+            return status;
+        }
         case 67: PARSED; return statement ? zova_statement_reset(statement) : ZOVA_INVALID_ARGUMENT;
         case 68: PARSED; return statement ? zova_statement_clear_bindings(statement) : ZOVA_INVALID_ARGUMENT;
         default: return ZOVA_INVALID_ARGUMENT;

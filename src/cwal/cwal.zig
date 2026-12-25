@@ -4205,7 +4205,8 @@ pub const Conn = struct {
 
     // Reservations held, EX and SH. Of the EX ones: taken by the gate for
     // SQLite's own wal-index rebuild (`temp_r`), and for a write outside a
-    // transaction of this module (`stmt_r`).
+    // transaction of this module or beside a query, until its commit
+    // (`stmt_r`).
     r_ex: u32 = 0,
     r_sh: u32 = 0,
     temp_r: u32 = 0,
@@ -4866,8 +4867,9 @@ pub const Conn = struct {
     /// Run `sql` with the authorizer's marker-table checks suspended, for a
     /// caller that maintains the marker tables itself (disabling CWAL).
     pub fn execInternal(conn: *Conn, sql: [:0]const u8) Error!void {
+        const was_internal = conn.internal;
         conn.internal = true;
-        defer conn.internal = false;
+        defer conn.internal = was_internal;
         try conn.exec(sql);
     }
 
@@ -7242,6 +7244,7 @@ pub const Conn = struct {
     fn firstWrite(conn: *Conn, m: u8) bool {
         const b = slotBit(m);
         const first = conn.r_ex | conn.r_sh == 0;
+        const held = conn.r_ex & b != 0;
         if (conn.stmt_occ) return conn.statementOccWrite(m, first);
         (if (first) conn.acquireFirst(m) else conn.acquireR(m, true, false)) catch |err| {
             conn.stats.gate_refusals += 1;
@@ -7273,6 +7276,9 @@ pub const Conn = struct {
             return false;
         }
         conn.occ_fails[m] = 0;
+        // Inside a query's own read. If SQLite refuses the write, the
+        // reservation goes with its write lock, not at the query's end.
+        if (conn.statement_read != null and !held) conn.stmt_r |= b;
         return true;
     }
 
@@ -8484,8 +8490,9 @@ pub const Conn = struct {
     /// protocol's statement, not the caller's: the caller's authorizer
     /// does not see it.
     fn pinMembers(conn: *Conn, gap_us: u32) Error!void {
+        const was_internal = conn.internal;
         conn.internal = true;
-        defer conn.internal = false;
+        defer conn.internal = was_internal;
         for (0..max_members) |i| {
             if (!conn.inCut(i)) continue;
             if (i != 0 and gap_us != 0) os.sleepUs(gap_us);
@@ -9388,6 +9395,8 @@ pub const Conn = struct {
     /// `settleInRead`, after reading SQLite's message of an error.
     pub fn commitInRead(conn: *Conn, reopen: bool) Error!void {
         conn.keep_read = reopen;
+        // What this commits stays reserved until the query ends.
+        conn.stmt_r = 0;
         try conn.writeMarkers();
         defer conn.endCommit();
         try conn.stepCached(&conn.commit_stmt, "commit", null);
@@ -9857,7 +9866,12 @@ pub const Conn = struct {
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         conn.rolled_back = true;
-        if (conn.writer) |stmt| conn.writer_rolled_back = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
+        if (conn.writer) |stmt| {
+            // Raw SQLite calls can finalize a statement unseen.
+            var listed = c.sqlite3_next_stmt(conn.db, null);
+            while (listed != null and listed != stmt) listed = c.sqlite3_next_stmt(conn.db, listed);
+            if (listed != null) conn.writer_rolled_back = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
+        }
         if (conn.tracking) |t| t.rollback(t.ctx);
         conn.failedCommit();
     }
@@ -9945,6 +9959,14 @@ pub const Conn = struct {
         recordFence(d, entry, entry.wmask);
         conn.pageCommit(false);
         conn.stats.fenced_failed += 1;
+    }
+
+    /// Main's live wal-index header, which every commit to main changes.
+    /// Null while it is not readable, as before the first read after a crash.
+    pub fn mainHeader(conn: *Conn) ?[48]u8 {
+        var header: [48]u8 = undefined;
+        conn.liveHeader(0, &header, false) catch return null;
+        return header;
     }
 
     /// Before `VACUUM` of one member on this writer. `sqlite3RunVacuum`

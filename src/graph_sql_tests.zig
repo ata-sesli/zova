@@ -5,6 +5,7 @@ const test_support = @import("zova_test_support.zig");
 const zova = @import("zova.zig");
 
 const Database = zova.Database;
+const expectAggregatesKeepText = test_support.expectAggregatesKeepText;
 const expectSqlPrepareOrStepError = test_support.expectSqlPrepareOrStepError;
 const testingDbPath = test_support.testingDbPath;
 const default_graph_name = "default";
@@ -324,4 +325,26 @@ fn seedGraphSqlFixture(db: *Database) !void {
     try db.putGraphEdge(.{ .from_node_id = "message:1", .edge_type = "replies_to", .to_node_id = "message:2" });
     try db.putGraphEdge(.{ .from_node_id = "message:1", .edge_type = "has_attachment", .to_node_id = "attachment:1" });
     try db.putGraphEdge(.{ .from_node_id = "message:1", .edge_type = "mentions", .to_node_id = "entity:zova" });
+}
+
+test "an aggregate over several graph searches keeps the right text (#674)" {
+    var db = try Database.create(":memory:");
+    defer db.deinit();
+    try db.createGraph("g");
+    const nodes = [_][]const u8{ "message:number-0-of-three", "message:number-1-of-three", "message:number-2-of-three", "message:number-3-of-three" };
+    for (nodes, [_][]const u8{ "kind-number-0", "kind-number-1", "kind-number-2", "kind-number-3" }) |id, kind|
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = id, .kind = kind });
+    for ([_][2]usize{ .{ 0, 3 }, .{ 1, 2 }, .{ 2, 1 } }, [_][]const u8{ "edge-type-number-3", "edge-type-number-1", "edge-type-number-2" }) |edge, edge_type|
+        try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = nodes[edge[0]], .to_node_id = nodes[edge[1]], .edge_type = edge_type });
+    try db.exec("create table starts(id integer primary key, node); insert into starts(node) values ('message:number-0-of-three'), ('message:number-1-of-three'), ('message:number-2-of-three')");
+
+    const neighbors = "starts q, zova_graph_neighbors s where s.graph_name = 'g' and s.source_node_id = q.node and s.direction = 'outgoing' and s.\"limit\" = 5";
+    try expectAggregatesKeepText(&db, "s.node_id", neighbors, nodes[3]);
+    try expectAggregatesKeepText(&db, "s.kind", neighbors, "kind-number-3");
+    try expectAggregatesKeepText(&db, "s.edge_type", neighbors, "edge-type-number-3");
+    const walk = "starts q, zova_graph_walk s where s.graph_name = 'g' and s.start_node_id = q.node and s.max_depth = 2 and s.\"limit\" = 5";
+    try expectAggregatesKeepText(&db, "s.node_id", walk, nodes[3]);
+    try expectAggregatesKeepText(&db, "s.kind", walk, "kind-number-3");
+    try expectAggregatesKeepText(&db, "s.predecessor_node_id", walk ++ " and s.depth > 0", nodes[2]);
+    try expectAggregatesKeepText(&db, "s.edge_type", walk ++ " and s.depth > 0", "edge-type-number-3");
 }

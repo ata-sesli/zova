@@ -191,6 +191,9 @@ pub(crate) struct SharedDatabaseInner {
 struct ScopeCleanup<'db> {
     inner: &'db SharedDatabaseInner,
     name: Option<&'db str>,
+    /// Whether the scope started its transaction, so nothing of it may stay
+    /// open.
+    owned: bool,
     armed: bool,
 }
 
@@ -199,14 +202,16 @@ impl<'db> ScopeCleanup<'db> {
         Self {
             inner,
             name: None,
+            owned: true,
             armed: true,
         }
     }
 
-    fn savepoint(inner: &'db SharedDatabaseInner, name: &'db str) -> Self {
+    fn savepoint(inner: &'db SharedDatabaseInner, name: &'db str, owned: bool) -> Self {
         Self {
             inner,
             name: Some(name),
+            owned,
             armed: true,
         }
     }
@@ -234,7 +239,13 @@ impl Drop for ScopeCleanup<'_> {
                 let released = self
                     .inner
                     .savepoint_locked(name, zova_sys::zova_database_release_savepoint);
-                rolled_back.and(released)
+                // A write left running blocks the release, and a `Conflict`
+                // waits for a rollback.
+                if self.owned && matches!(self.inner.in_transaction_locked(), Ok(true)) {
+                    self.inner.rollback_locked()
+                } else {
+                    rolled_back.and(released)
+                }
             }
         };
         if result.is_err() {
@@ -1195,6 +1206,13 @@ impl SharedDatabase {
         let status = unsafe { zova_sys::zova_database_compact_with_progress(&request) };
         let result = self.inner.status_locked(status);
         bridge.finish(result)
+    }
+
+    /// See [`Database::in_transaction`](crate::Database::in_transaction).
+    #[doc(hidden)]
+    pub fn in_transaction(&self) -> Result<bool> {
+        let _guard = self.inner.enter()?;
+        self.inner.in_transaction_locked()
     }
 
     pub fn set_busy_timeout(&self, milliseconds: u32) -> Result<()> {
@@ -2848,11 +2866,12 @@ impl SharedDatabaseGuard<'_> {
         f: impl FnOnce(&mut SharedDatabaseGuard<'_>) -> Result<T>,
     ) -> Result<T> {
         self.inner.ensure_usable()?;
+        let owned = !self.inner.in_transaction_locked()?;
         self.savepoint(name)?;
 
         // Armed for the whole scope so a panic in `f` rolls back to the
         // savepoint instead of leaving its writes pending in the caller scope.
-        let mut cleanup = ScopeCleanup::savepoint(self.inner, name);
+        let mut cleanup = ScopeCleanup::savepoint(self.inner, name, owned);
         match f(self) {
             Ok(value) => {
                 self.release_savepoint(name)?;
@@ -3855,6 +3874,16 @@ impl SharedDatabaseInner {
         };
         self.status_locked(unsafe { zova_sys::zova_database_changes(&request) })?;
         Ok(changes)
+    }
+
+    fn in_transaction_locked(&self) -> Result<bool> {
+        let mut open = 0;
+        let request = zova_sys::zova_database_in_transaction_request {
+            db: self.raw_ptr(),
+            out_open: &mut open,
+        };
+        self.status_locked(unsafe { zova_sys::zova_database_in_transaction(&request) })?;
+        Ok(open != 0)
     }
 
     fn total_changes_locked(&self) -> Result<i64> {

@@ -182,6 +182,95 @@ describe("Database and Statement", () => {
     database.close();
   });
 
+  test("savepoint callback undoes a failed release", () => {
+    const path = temporaryDatabasePath();
+    const database = Database.create(path);
+    database.exec("PRAGMA foreign_keys = ON");
+    database.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+    database.exec(
+      "CREATE TABLE child(parent INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+    );
+
+    // The release is the commit, and the foreign key fails it.
+    expect(() =>
+      database.savepoint("sp", (savepoint) => {
+        savepoint.exec("INSERT INTO child VALUES (99)");
+      }),
+    ).toThrow("FOREIGN KEY");
+    database.exec("INSERT INTO parent VALUES (1)");
+
+    // Another handle sees the later write and nothing of the failed call.
+    const other = Database.open(path);
+    const counts = other.prepare(
+      "SELECT (SELECT count(*) FROM parent), (SELECT count(*) FROM child)",
+    );
+    expect(counts.step()).toBe(Step.Row);
+    expect(counts.columnInteger(0)).toBe(1n);
+    expect(counts.columnInteger(1)).toBe(0n);
+    counts.close();
+    other.close();
+    database.close();
+  });
+
+  test("savepoint callback ends the transaction it started", () => {
+    const path = temporaryDatabasePath();
+    const database = Database.create(path);
+    database.exec("CREATE TABLE t(v INTEGER)");
+    const other = Database.open(path);
+    const rows = () => {
+      const statement = other.prepare("SELECT group_concat(v, '') FROM t");
+      expect(statement.step()).toBe(Step.Row);
+      const text = statement.columnText(0);
+      statement.close();
+      return text;
+    };
+
+    // SQLite releases no savepoint while a write still runs.
+    for (const fail of [false, true]) {
+      let running: ReturnType<Database["prepare"]> | undefined;
+      expect(() =>
+        database.savepoint("sp", (savepoint) => {
+          running = savepoint.prepare("INSERT INTO t VALUES (7), (8) RETURNING v");
+          expect(running.step()).toBe(Step.Row);
+          if (fail) {
+            throw new RangeError("callback");
+          }
+        }),
+      ).toThrow();
+      running?.close();
+      database.exec("INSERT INTO t VALUES (1)");
+    }
+    expect(rows()).toBe("11");
+
+    if (database.commitProtocol() === "cwal") {
+      const conflict = () =>
+        expect(() =>
+          database.savepoint("sp", (savepoint) => {
+            savepoint.exec("SELECT count(*) FROM t");
+            other.exec("INSERT INTO t VALUES (2)");
+            savepoint.exec("INSERT INTO t VALUES (100)");
+          }),
+        ).toThrow(expect.objectContaining({ code: "ZOVA_CONFLICT" }));
+      conflict();
+      database.exec("INSERT INTO t VALUES (3)");
+      expect(rows()).toBe("1123");
+
+      // The caller's transaction waits for the caller's rollback.
+      database.begin();
+      conflict();
+      expect(() => database.exec("INSERT INTO t VALUES (100)")).toThrow(
+        expect.objectContaining({ code: "ZOVA_CONFLICT" }),
+      );
+      database.rollback();
+      database.exec("INSERT INTO t VALUES (4)");
+      expect(rows()).toBe("112324");
+    } else {
+      expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
+    }
+    other.close();
+    database.close();
+  });
+
   test("read-only open preserves reads and rejects writes", () => {
     const path = temporaryDatabasePath();
     const writable = Database.create(path);

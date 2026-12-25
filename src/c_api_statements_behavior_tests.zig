@@ -410,3 +410,46 @@ test "c abi finalize returns the error of the commit that it makes" {
     try std.testing.expectEqual(@as(i64, 2), count);
     try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
 }
+
+test "#688: c abi: a statement refused as busy keeps its error and its bindings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/c-api-refused.zova", .{tmp.sub_path[0..]}, 0);
+    var a: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_create(&.{ .path = db_path, .out_db = &a, .out_error_message = null }));
+    defer _ = zova_database_close(a);
+    var b: ?*zova_database = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_open(&.{ .path = db_path, .out_db = &b, .out_error_message = null }));
+    defer _ = zova_database_close(b);
+    const exec = struct {
+        fn exec(db: ?*zova_database, sql: [*:0]const u8) !void {
+            try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = sql }));
+        }
+    }.exec;
+    try exec(a, "create table t(x)");
+
+    var step_result: zova_step_result = undefined;
+    // What ends the refused statement, and what it returns.
+    for ([_]enum { step, reset, finalize }{ .step, .reset, .finalize }) |end| {
+        try exec(a, "delete from t");
+        var stmt: ?*zova_statement = null;
+        try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = a, .sql = "insert into t values (?)", .out_statement = &stmt }));
+        try std.testing.expectEqual(zova_status.OK, zova_statement_bind_int64(&.{ .statement = stmt, .index = 1, .value = 7 }));
+        try exec(b, "begin immediate");
+        try std.testing.expectEqual(zova_status.BUSY, zova_statement_step(&.{ .statement = stmt, .out_result = &step_result }));
+        try std.testing.expectEqualStrings("database is locked", std.mem.span(zova_database_last_error_message(a)));
+        try exec(b, "commit");
+        try exec(a, "insert into t values (9)");
+        if (end == .reset) try std.testing.expectEqual(zova_status.OK, zova_statement_reset(stmt));
+        if (end != .finalize) try std.testing.expectEqual(zova_status.OK, zova_statement_step(&.{ .statement = stmt, .out_result = &step_result }));
+        try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
+
+        try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = b, .sql = "select total(x) from t", .out_statement = &stmt }));
+        try std.testing.expectEqual(zova_status.OK, zova_statement_step(&.{ .statement = stmt, .out_result = &step_result }));
+        var sum: i64 = 0;
+        try std.testing.expectEqual(zova_status.OK, zova_statement_column_int64(&.{ .statement = stmt, .index = 0, .out_value = &sum }));
+        try std.testing.expectEqual(@as(i64, if (end == .finalize) 9 else 16), sum);
+        try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(stmt));
+    }
+}

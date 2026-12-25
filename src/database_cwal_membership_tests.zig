@@ -352,6 +352,64 @@ test "a split moves main's graph into a new store while a reader keeps the set o
     try expectHealthy(&r);
 }
 
+test "a split takes an existing file only when it is an unused store of its kind (#672)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const File = enum { unused, with_row, with_table, was_bound, bound_elsewhere, other_kind, plain_database, not_a_database };
+    for (std.enums.values(File)) |file| {
+        errdefer std.debug.print("existing file: {t}\n", .{file});
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        const objects = try d.path("objects.zova");
+        const elsewhere = try d.path("elsewhere.zova");
+        switch (file) {
+            .unused => try zova.createObjectStore(objects),
+            .with_table => {
+                try zova.createObjectStore(objects);
+                var store = try sqlite.Database.open(objects);
+                defer store.deinit();
+                try store.exec("create table mine(x)");
+            },
+            .with_row, .was_bound, .bound_elsewhere => {
+                try zova.createObjectStore(objects);
+                var other = try Database.createWithOptions(elsewhere, .{ .commit_protocol = .cwal });
+                defer other.deinit();
+                try other.bindObjectStore(objects);
+                if (file == .with_row) _ = try other.putObject("a row of the other set");
+                if (file != .bound_elsewhere) try other.unbindObjectStore();
+            },
+            .other_kind => try zova.createVectorStore(objects),
+            .plain_database => {
+                var plain = try sqlite.Database.open(objects);
+                defer plain.deinit();
+                try plain.exec("create table mine(x)");
+            },
+            .not_a_database => try d.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "objects.zova", .data = &@as([4096]u8, @splat('x')) }),
+        }
+
+        var a = try Database.createWithOptions(main, .{ .commit_protocol = .cwal });
+        defer a.deinit();
+        const id = try a.putObject("a row of main");
+        if (file == .unused) {
+            _ = try a.splitObjectStore(objects);
+            try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+        } else {
+            const before = try d.tmp.dir.readFileAlloc(std.testing.io, "objects.zova", gpa, .limited(16 << 20));
+            defer gpa.free(before);
+            _ = zova.takeErrorDetail(error.DestinationExists);
+            try std.testing.expectError(error.DestinationExists, a.splitObjectStore(objects));
+            const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+            try std.testing.expect(std.mem.indexOf(u8, detail, "main still has every row") != null);
+            const after = try d.tmp.dir.readFileAlloc(std.testing.io, "objects.zova", gpa, .limited(16 << 20));
+            defer gpa.free(after);
+            try std.testing.expectEqualSlices(u8, before, after);
+            try std.testing.expectEqual(@as(usize, 0), try storeCount(&a));
+        }
+        try std.testing.expect(try a.hasObject(id));
+        try expectHealthy(&a);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Child processes: crashes at each membership step, partial and whole
 // ---------------------------------------------------------------------------
@@ -558,6 +616,14 @@ fn verifyInner(case: *const Case, expect: Expect) !void {
             defer db.deinit();
             db.bindNamedStore(.vector, "extra", case.extra) catch |err| return fail("rebind after crash: {s}", .{@errorName(err)});
         }
+    }
+    // The same split can be repeated: it takes the file the first one left,
+    // if any (#672).
+    if (case.op == .split and !changed) {
+        var db = try Database.open(case.main);
+        defer db.deinit();
+        _ = db.splitNamedStore(.graph, "default", case.extra) catch |err| return fail("split again after crash: {s}", .{@errorName(err)});
+        if (!try db.hasGraphNode("g", "n1")) return fail("graph node lost by the second split", .{});
     }
 }
 
@@ -2139,10 +2205,11 @@ test "#305 mutation rollback-cut-first: a new handle cannot open the set" {
 
 /// A commit to main and the store that dies at each CWAL event in turn, then
 /// a query through a reader and a writer that were open before. The query
-/// starts with `start` and must see the commit whole or not at all, and never
-/// one that recovery rolls back. Returns how many saw anything else, on the
-/// reader and on the writer.
-fn deadCommitQueries(start: []const u8) ![2]usize {
+/// starts with `start`, in the transaction that the SQL `begin` starts if
+/// any, and must see the commit whole or not at all, and never one that
+/// recovery rolls back. Returns how many saw anything else, on the reader
+/// and on the writer.
+fn deadCommitQueries(begin: ?[:0]const u8, start: []const u8) ![2]usize {
     const write = struct {
         fn write(main: [:0]const u8, at: [:0]const u8) !void {
             var db = try Database.open(main);
@@ -2177,6 +2244,8 @@ fn deadCommitQueries(start: []const u8) ![2]usize {
                 .killed => {},
             }
             for ([_]*Database{ &r, &w }, &seen) |db, *rows| {
+                if (begin) |text| try db.exec(text);
+                defer if (begin != null) db.exec("rollback") catch {};
                 var sql: [160]u8 = undefined;
                 var stmt = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&sql, "{s}select (select count(*) from t), (select count(*) - 1 from vector_store._zova_vectors)", .{start}, 0));
                 defer stmt.deinit();
@@ -2194,7 +2263,7 @@ fn deadCommitQueries(start: []const u8) ![2]usize {
         }
     }
     try std.testing.expect(rolled_back != 0);
-    std.debug.print("a query that starts with \"{f}\": {d} deaths, {d} rolled back, wrong rows: {d} reader, {d} writer\n", .{ std.zig.fmtString(start), at - 1, rolled_back, wrong[0], wrong[1] });
+    std.debug.print("a query after \"{f}\" that starts with \"{f}\": {d} deaths, {d} rolled back, wrong rows: {d} reader, {d} writer\n", .{ std.zig.fmtString(begin orelse ""), std.zig.fmtString(start), at - 1, rolled_back, wrong[0], wrong[1] });
     return wrong;
 }
 
@@ -2202,8 +2271,244 @@ test "#656: a query sees no commit that died, whatever stands before its first w
     if (!cwal_set.available) return error.SkipZigTest;
     var wrong: usize = 0;
     for ([_][]const u8{ "", "-- c\n", ";", "\xef\xbb\xbf", "\xef\xbb\xbf /* c */ ;;\n" }) |start| {
-        const counts = try deadCommitQueries(start);
+        const counts = try deadCommitQueries(null, start);
         wrong += counts[0] + counts[1];
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// A commit of main and the store by another process that dies or pauses on
+/// the way, started before a copy or when the copy's `VACUUM INTO` starts,
+/// which is after the copy's earlier reads of the set.
+const CommitBesideCopy = struct {
+    main: [:0]const u8,
+    dir: [:0]const u8,
+    /// `CWAL_CRASH_AT` or `CWAL_PAUSE`, and its value.
+    hook: [2][:0]const u8,
+    child: ?test_child.Child = null,
+    ended: ?Outcome = null,
+    failed: ?anyerror = null,
+
+    const Copy = struct {
+        compact: bool = false,
+        files: bool = false,
+        at_vacuum: bool = false,
+
+        const all = [_]Copy{
+            .{},
+            .{ .files = true },
+            .{ .compact = true },
+            .{ .compact = true, .files = true },
+            // A copy into store files runs no `VACUUM INTO` on the set.
+            .{ .compact = true, .at_vacuum = true },
+        };
+    };
+
+    fn commit(main: [:0]const u8, hook: [:0]const u8, value: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        cwal_child.setHooks(&.{.{ hook, value }});
+        try db.begin();
+        try db.exec("insert into t values (1)");
+        try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
+        try db.commit();
+    }
+
+    /// Returns once the process has ended, or paused.
+    fn start(self: *CommitBesideCopy) !void {
+        self.child = try cwal_child.spawn(commit, .{ self.main, self.hook[0], self.hook[1] }, .{ .env = &.{ .{ "CWAL_PAUSE_DIR", self.dir }, .{ "CWAL_LABEL", "w" } } });
+        if (std.mem.eql(u8, self.hook[0], "CWAL_CRASH_AT")) {
+            self.ended = try cwal_child.outcome(&self.child.?);
+            return;
+        }
+        var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const reached = try std.fmt.bufPrintSentinel(&buffer, "{s}/w.{s}.reached", .{ self.dir, self.hook[1] }, 0);
+        var waited: usize = 0;
+        while (!os.exists(reached)) : (waited += 1) {
+            if (waited > 15_000) return error.Timeout;
+            sleepMs(1);
+        }
+    }
+
+    fn deinit(self: *CommitBesideCopy) void {
+        if (self.child) |*child| child.kill();
+    }
+
+    /// Let a paused process finish its commit.
+    fn finish(self: *CommitBesideCopy) !void {
+        var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const go = try std.fmt.bufPrintSentinel(&buffer, "{s}/w.{s}.go", .{ self.dir, self.hook[1] }, 0);
+        os.close(try os.open(go, .{ .access = .write, .create = true }));
+        try std.testing.expectEqual(Outcome.finished, try cwal_child.outcome(&self.child.?));
+    }
+
+    fn onStatement(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, sql: ?*anyopaque) callconv(.c) c_int {
+        const self: *CommitBesideCopy = @ptrCast(@alignCast(context.?));
+        const text: [*:0]const u8 = @ptrCast(sql.?);
+        if (self.child == null and self.failed == null and std.mem.startsWith(u8, std.mem.span(text), "vacuum into"))
+            self.start() catch |err| {
+                self.failed = err;
+            };
+        return 0;
+    }
+
+    /// Copy `db`, which was open before the other process started. Returns
+    /// which members of the copy hold the commit: main, the store.
+    fn run(self: *CommitBesideCopy, db: *Database, copy: Copy, out: [:0]const u8) ![2]bool {
+        if (copy.at_vacuum) {
+            _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT, onStatement, self);
+        } else try self.start();
+        const copied = if (copy.compact)
+            db.compactTo(out, .{ .verify = false, .store_files = copy.files })
+        else
+            db.backupTo(out, .{ .verify = false, .store_files = copy.files });
+        _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+        if (self.failed) |err| return err;
+        try std.testing.expect(self.child != null);
+        try copied;
+        var check = try Database.open(out);
+        defer check.deinit();
+        try std.testing.expect(try check.hasVector("v", "a"));
+        return holds(&check);
+    }
+
+    fn holds(db: *Database) ![2]bool {
+        var stmt = try db.sqlite_db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try std.testing.expect(try stmt.step() == .row);
+        return .{ stmt.columnInt64(0) == 1, try db.hasVector("v", "b") };
+    }
+};
+
+test "a copy holds no commit that died, whichever step it died at (#655)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (CommitBesideCopy.Copy.all) |copy| {
+        var wrong: usize = 0;
+        var rolled_back: usize = 0;
+        var at: u64 = 1;
+        while (true) : (at += 1) {
+            var d = Dir.init();
+            defer d.deinit();
+            const main = try d.path("main.zova");
+            try createSet(main, try d.path("store.zova"));
+            var at_buf: [24]u8 = undefined;
+            var beside: CommitBesideCopy = .{ .main = main, .dir = ".", .hook = .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&at_buf, "{d}", .{at}, 0) } };
+            defer beside.deinit();
+            const copied = copied: {
+                var db = try Database.open(main);
+                defer db.deinit();
+                try db.exec("create table t(x)");
+                break :copied beside.run(&db, copy, try d.path("copy.zova")) catch |err| {
+                    std.debug.print("{any}: death at event {d}: {t}\n", .{ copy, at, err });
+                    return err;
+                };
+            };
+            switch (beside.ended.?) {
+                .finished => break,
+                .failed => return error.TestUnexpectedResult,
+                .killed => {},
+            }
+            var db = try Database.open(main);
+            defer db.deinit();
+            const kept = try CommitBesideCopy.holds(&db);
+            try std.testing.expectEqual(kept[0], kept[1]);
+            if (!kept[0]) rolled_back += 1;
+            // A commit durable but not yet published appears at recovery.
+            if (copied[0] != copied[1] or (copied[0] and !kept[0])) wrong += 1;
+        }
+        std.debug.print("{any}: {d} deaths, {d} rolled back, {d} wrong copies\n", .{ copy, at - 1, rolled_back, wrong });
+        try std.testing.expect(rolled_back != 0);
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+    }
+}
+
+test "a copy holds nothing of a commit that has published main but not the set (#655)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // sync-m1: main is published and the store is not. phase2: both are, and
+    // the commit does not count for the set yet.
+    for ([_][:0]const u8{ "sync-m1", "phase2" }) |point| for (CommitBesideCopy.Copy.all) |copy| {
+        // Compacting starts with a write to the set, which waits for the
+        // other commit to end.
+        if (copy.compact and !copy.files and !copy.at_vacuum) continue;
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try createSet(main, try d.path("store.zova"));
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try std.fmt.bufPrintSentinel(&dir_buf, ".zig-cache/tmp/{s}", .{d.tmp.sub_path[0..]}, 0);
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        var beside: CommitBesideCopy = .{ .main = main, .dir = dir, .hook = .{ "CWAL_PAUSE", point } };
+        defer beside.deinit();
+        const copied = beside.run(&db, copy, try d.path("copy.zova")) catch |err| {
+            std.debug.print("{any}: writer paused at {s}: {t}\n", .{ copy, point, err });
+            return err;
+        };
+        try std.testing.expectEqual([2]bool{ false, false }, copied);
+        try beside.finish();
+        try std.testing.expectEqual([2]bool{ true, true }, try CommitBesideCopy.holds(&db));
+    };
+}
+
+test "#683, #684: an SQL transaction sees no commit that died, whatever stands before its first word" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for ([_][:0]const u8{ "begin", "\xef\xbb\xbfbegin", ";/* c */savepoint s" }) |begin| {
+        const counts = try deadCommitQueries(begin, "");
+        wrong += counts[0] + counts[1];
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+var stop_handle: ?*sqlite.c.sqlite3 = null;
+var stop_reached = false;
+
+fn stopStatement(_: ?*anyopaque) callconv(.c) c_int {
+    return 1;
+}
+
+/// Interrupts every later statement of `stop_handle` once a bind's commit
+/// is published.
+fn stopAfterBindCommit(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "bind-committed")) return;
+    stop_reached = true;
+    sqlite.c.sqlite3_progress_handler(stop_handle, 1, stopStatement, null);
+}
+
+test "a bind or split whose store list cannot be read after the commit reports success (#677)" {
+    for ([_]bool{ false, true }) |split| {
+        errdefer std.debug.print("split: {}\n", .{split});
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        const objects = try d.path("objects.zova");
+        var a = try Database.createWithOptions(main, .{ .commit_protocol = .cwal });
+        defer a.deinit();
+        if (split) _ = try a.putObject("old") else try zova.createObjectStore(objects);
+
+        stop_handle = a.sqlite_db.handle;
+        stop_reached = false;
+        cwal.test_delay.point_hook = stopAfterBindCommit;
+        const outcome = if (split) changed: {
+            const result = a.splitObjectStore(objects) catch |err| break :changed @as(zova.Error!void, err);
+            try std.testing.expectEqual(result.copied, result.cleared);
+            break :changed @as(zova.Error!void, {});
+        } else a.bindObjectStore(objects);
+        cwal.test_delay.point_hook = null;
+        sqlite.c.sqlite3_progress_handler(stop_handle, 0, null, null);
+        try std.testing.expect(stop_reached);
+        try outcome;
+
+        // The same handle and a new one use the store.
+        try std.testing.expectEqual(split, try a.hasObject(zova.objectId("old")));
+        const id = try a.putObject("new");
+        try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+        var fresh = try Database.open(main);
+        defer fresh.deinit();
+        try std.testing.expect(try fresh.hasObject(id));
+        try std.testing.expectEqual(split, try fresh.hasObject(zova.objectId("old")));
+        try std.testing.expectEqual(@as(i64, 1), try rowCount(&fresh));
+        try expectHealthy(&a);
+    }
 }

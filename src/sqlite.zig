@@ -86,12 +86,12 @@ pub fn sqlAfterTrivia(sql: []const u8) []const u8 {
 
 /// The words of one SQL statement, comments skipped: an identifier or
 /// keyword, a quoted name with its quotes, or any other byte.
-const SqlWords = struct {
+pub const SqlWords = struct {
     rest: []const u8,
 
     /// The words of `statement` from its first keyword: SQLite accepts empty
     /// statements before it.
-    fn of(statement: *c.sqlite3_stmt) SqlWords {
+    pub fn of(statement: *c.sqlite3_stmt) SqlWords {
         var words: SqlWords = .{ .rest = std.mem.span(c.sqlite3_sql(statement) orelse return .{ .rest = "" }) };
         while (true) {
             const before = words;
@@ -120,7 +120,7 @@ const SqlWords = struct {
     }
 
     /// Skip the next word if it is `keyword`.
-    fn skip(self: *SqlWords, keyword: []const u8) bool {
+    pub fn skip(self: *SqlWords, keyword: []const u8) bool {
         var after = self.*;
         if (!std.ascii.eqlIgnoreCase(after.next() orelse return false, keyword)) return false;
         self.* = after;
@@ -162,6 +162,18 @@ pub const SavepointStatement = union(enum) {
     }
 };
 
+/// Whether `statement` is a `VACUUM` that rebuilds main in place:
+/// `VACUUM INTO` and one of another schema are not.
+fn vacuumsMain(statement: *c.sqlite3_stmt) bool {
+    if (c.sqlite3_stmt_readonly(statement) != 0) return false;
+    var words = SqlWords.of(statement);
+    if (!words.skip("vacuum")) return false;
+    if (words.skip("into")) return false;
+    const schema = words.next() orelse return true;
+    if (schema[0] == ';') return true;
+    return !words.skip("into") and savepointNameEql(schema, "main");
+}
+
 /// Whether two spellings name the same savepoint: quotes do not count, nor
 /// does ASCII case.
 pub fn savepointNameEql(a: []const u8, b: []const u8) bool {
@@ -200,7 +212,10 @@ pub fn version() []const u8 {
     return std.mem.span(c.sqlite3_libversion());
 }
 
-/// Return UTF-8 text from a SQLite scalar function callback.
+/// Return UTF-8 text from a SQLite scalar function or virtual table callback.
+///
+/// SQLite can keep a virtual table's text past the cursor's next search, inside
+/// an aggregate, so a pointer into the cursor's rows is not enough (#674).
 ///
 /// Zig cannot safely use SQLite's `SQLITE_TRANSIENT` function-pointer macro
 /// directly, so this makes a SQLite-owned copy and asks SQLite to free it.
@@ -586,7 +601,9 @@ pub const Database = struct {
 
     /// Execute SQL that does not need bound parameters or returned rows.
     pub fn exec(self: *Database, sql: [:0]const u8) Error!void {
-        if (self.coordinator() != null or observerOf(self.handle) != null) return self.execStatements(sql);
+        // `Statement.step` checks a `VACUUM` before it runs (vacuum_guard.zig).
+        if (self.coordinator() != null or observerOf(self.handle) != null or
+            std.ascii.findIgnoreCase(sql, "vacuum") != null) return self.execStatements(sql);
         const rc = c.sqlite3_exec(self.handle, sql.ptr, null, null, null);
         if (rc == c.SQLITE_OK) return;
         return connectionError(self.handle, rc);
@@ -1252,6 +1269,9 @@ pub const Statement = struct {
                     if (isQuery(self.handle)) {
                         try coord.begin_statement_read(coord.context, self.handle);
                     } else if (try coord.begin_statement_write(coord.context, self.handle)) return .done;
+                } else if (vacuumsMain(self.handle)) {
+                    var db: Database = .{ .handle = connection_handle };
+                    try @import("vacuum_guard.zig").check(&db);
                 }
             }
             if (co) |coord| coord.depth += 1;
@@ -1274,6 +1294,12 @@ pub const Statement = struct {
             return .row;
         }
         var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
+        // SQLite leaves a statement that it refused as busy running, to be
+        // stepped again. No later write on the connection commits while one
+        // that writes is running, and ending it would undo that write (#688).
+        // Such a statement has returned no row: a new step starts it again,
+        // with its bindings.
+        if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
             if (rc == c.SQLITE_DONE) result = err;
         };

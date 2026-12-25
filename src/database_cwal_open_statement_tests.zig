@@ -148,6 +148,12 @@ pub const Pair = struct {
             _ = try h.putObject("some bytes");
         } else if (is(what, "checkpoint")) {
             _ = try h.checkpoint(.passive);
+        } else if (is(what, "reclaim")) {
+            _ = try h.reclaimSpace(.{});
+        } else if (is(what, "vacuum")) {
+            try h.vacuum();
+        } else if (is(what, "changed")) {
+            return if (try h.hasChanged()) "yes" else "no";
         } else if (is(what, "bind")) {
             const path = try self.d.path("extra.zova");
             zova.createVectorStore(path) catch {};
@@ -158,7 +164,8 @@ pub const Pair = struct {
             self.copies += 1;
             var buf: [40]u8 = undefined;
             const out = try self.d.path(try std.fmt.bufPrint(&buf, "out{d}.zova", .{self.copies}));
-            if (what[0] == 'b') try h.backupTo(out, .{}) else try h.compactTo(out, .{});
+            const files = self.store != null;
+            if (what[0] == 'b') try h.backupTo(out, .{ .store_files = files }) else try h.compactTo(out, .{ .store_files = files });
         } else return error.UnknownStep;
         return "ok";
     }
@@ -258,6 +265,13 @@ const betweens = [_]Between{
     .{ .what = "bind", .got = "ObjectTransactionActive" },
     .{ .what = "unbind", .got = "ObjectTransactionActive" },
     .{ .what = "exec", .sql = "vacuum", .got = "SqliteError" },
+    .{ .what = "vacuum", .got = "Busy" },
+    .{ .what = "backup", .got = "Busy" },
+    .{ .what = "compact", .got = "Busy" },
+    .{ .what = "reclaim" },
+    .{ .what = "changed", .got = "yes" },
+    .{ .what = "exec", .sql = ";commit", .got = "SqliteError" },
+    .{ .what = "exec", .sql = "\xef\xbb\xbf/* x */ end", .got = "SqliteError" },
     // Zova's calls from a SQL function: the function returns their error.
     .{ .what = "one", .sql = "select call('a !vector')", .got = "SqliteError" },
     .{ .what = "one", .sql = "select call('a !bind')", .got = "SqliteError" },
@@ -538,6 +552,16 @@ const query_cases = [_]Case{
         .{ 'a', "next", "", "row" },
         .{ 'a', "done", "", ok },
     }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a refused write keeps no file from others", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'b', "exec", "insert into r values (19, 'b')", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", "Conflict" },
+        .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+    }, .want = "1- 2- 3- 10a 19b 20b 21b" },
     .{ .name = "begin, and rollback, undo only what came after", .steps = &.{
         .{ 'a', "open", "select n from r", "row" },
         .{ 'a', "exec", "insert into r values (9, 'a')", ok },
@@ -1138,6 +1162,35 @@ test "#658: the files written beside two queries stay reserved until the second 
     try std.testing.expect(!try play(true, case.steps, all_rows, case.want, true));
 }
 
+test "#658: maintenance calls beside an open query lose nothing and take nothing over" {
+    const Call = struct { what: []const u8, file: []const u8 = "SqliteError", set: []const u8 = "SqliteError" };
+    const calls = [_]Call{
+        .{ .what = "vacuum" },
+        .{ .what = "backup", .file = ok, .set = ok },
+        // `VACUUM INTO` runs alone; a set with files of its own copies pages.
+        .{ .what = "compact", .set = ok },
+        .{ .what = "reclaim", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
+        .{ .what = "checkpoint", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
+        .{ .what = "changed", .file = "yes", .set = "yes" },
+    };
+    for ([_]bool{ false, true }) |store| for (calls) |call| for ([_]bool{ false, true }) |wrote| {
+        const got = if (store) call.set else call.file;
+        errdefer std.debug.print("^ store {}, {s}, after a write {}\n", .{ store, call.what, wrote });
+        try expectPlay(store, &.{
+            .{ 'a', "open", "select n from r", "row" },
+            .{ 'a', "exec", if (wrote) "insert into r values (9, 'a')" else "select 1", ok },
+            .{ 'a', call.what, "", got },
+            .{ 'a', "next", "", "row" },
+            .{ 'a', "column", "", "2" },
+            .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+            .{ 'b', "exec", "insert into r values (19, 'b')", "Busy" },
+            .{ 'a', "done", "", ok },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+            .{ 'a', "exec", "insert into r values (11, 'a')", ok },
+        }, all_rows, if (wrote) "1- 2- 3- 9a 10a 11a 20b" else "1- 2- 3- 10a 11a 20b");
+    };
+}
+
 test "#658: a handle that closes beside its open query lets its files go" {
     var pair: Pair = undefined;
     try pair.init(false);
@@ -1155,6 +1208,44 @@ test "#658: a handle that closes beside its open query lets its files go" {
     }
     try pair.b.exec("insert into r values (20, 'b')");
     try std.testing.expectEqualStrings("1- 2- 3- 9h 20b", try Pair.value(&pair.b, all_rows));
+}
+
+// A caller of `sqlite_db` can open a blob for writing. SQLite runs it as a
+// statement that writes, and ends it without the protocol.
+test "#657: a write statement that raw SQLite calls end is forgotten" {
+    const c = sqlite.c;
+    var p: Pair = undefined;
+    try p.init(true);
+    defer p.d.deinit();
+    defer p.closeHandles();
+    const db = p.a.sqlite_db.handle;
+    try p.a.begin();
+    var blob: ?*c.sqlite3_blob = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_blob_open(db, "main", "r", "w", 1, 1, &blob));
+    try p.a.rollback();
+    // The blob is still open, and SQLite commits this when it is closed.
+    try p.a.exec("insert into r values (9, 'i')");
+    try std.testing.expectError(error.Busy, p.b.exec("insert into r values (19, 'b')"));
+    const conn = p.a.cwal_conn.?;
+    try std.testing.expect(conn.writer != null);
+    var fails: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "insert into r select 20, 'x' union all select abs(-9223372036854775807 - 1), 'x'", -1, &fails, null));
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_blob_close(blob));
+    // No protocol call since: a rollback must not look at the blob's
+    // statement. This one was prepared before, so it is not at its address.
+    try std.testing.expect(c.sqlite3_step(fails) != c.SQLITE_DONE);
+    _ = c.sqlite3_finalize(fails);
+    try std.testing.expectEqual(-1, conn.writer_rolled_back);
+    // The handle keeps its files until its next call.
+    try std.testing.expectEqualStrings("1- 2- 3- 9i", try Pair.value(&p.a, all_rows));
+    try std.testing.expectEqual(null, conn.writer);
+    try p.b.exec("insert into r values (19, 'b')");
+    try p.a.begin();
+    try std.testing.expectEqualStrings("5", try Pair.value(&p.a, "select count(*) from r"));
+    try p.a.exec("insert into r values (10, 'i')");
+    try p.a.commit();
+    try p.b.exec("insert into r values (20, 'b')");
+    try std.testing.expectEqualStrings("7", try Pair.value(&p.a, "select count(*) from r"));
 }
 
 test "#658: a write is saved, and the query keeps its view, when its read cannot go on" {
@@ -1468,4 +1559,157 @@ test "#657: the last checks: no page of a file another handle may write, no lost
     try std.testing.expect(try unowned());
     setMutation("open-write-released,no-owner-guard");
     try std.testing.expect(!try unowned());
+}
+
+const refused_cases = [_]struct { name: []const u8, store: bool = false, steps: []const Pair.Step, want: []const u8 }{
+    .{ .name = "a write after a refused one", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "copy", "select count(*) from r where n = 9", "1" },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a transaction after a refused write", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "begin", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "commit", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a write to the other file after a Conflict and a rollback", .store = true, .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "exec", "insert into r values (7, 'b')", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into vector_store.v values (9)", ok },
+        .{ 'b', "one", "select count(*) from vector_store.v where a = 9", "1" },
+    }, .want = "1- 2- 3- 7b" },
+    .{ .name = "a write after a Conflict and a rollback", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "exec", "insert into r values (7, 'b')", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+    }, .want = "1- 2- 3- 7b 9a" },
+    .{ .name = "a refused write with rows to return", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a'), (9, 'a') returning n", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (7, 'a')", ok },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "column", "", "8" },
+        .{ 'a', "next", "", "row" },
+        .{ 'a', "column", "", "9" },
+        .{ 'a', "next", "", "done" },
+    }, .want = "1- 2- 3- 7a 8a 9a" },
+    .{ .name = "a write refused inside another statement's function", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "open", "insert into r values (8, 'a')", "Busy" },
+        .{ 'a', "one", "select call('a !next')", "SqliteError" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "Zova's own write calls", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'a', "object", "", "Busy" },
+        .{ 'b', "commit", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "object", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+};
+
+test "#688: a write after a refused statement is saved, whether or not that one was reset" {
+    for (refused_cases) |case| for ([_][]const u8{ "", "reset", "drop" }) |end| {
+        errdefer std.debug.print("^ {s} {s}\n", .{ case.name, end });
+        const opened = for (case.steps) |step| {
+            if (std.mem.eql(u8, step[1], "open")) break true;
+        } else false;
+        if (end.len != 0 and !opened) continue;
+        var steps: [12]Pair.Step = undefined;
+        @memcpy(steps[0..case.steps.len], case.steps);
+        steps[case.steps.len] = .{ 'a', end, "", ok };
+        try expectPlay(case.store, steps[0 .. case.steps.len + @intFromBool(end.len != 0)], all_rows, case.want);
+    };
+}
+
+test "#688: a refused statement keeps its bindings and its error, and runs again from its start" {
+    for ([_][]const u8{ "step", "reset", "finalize" }) |end| {
+        errdefer std.debug.print("^ {s}\n", .{end});
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        var st = try pair.a.prepare("insert into r values (?, ?)");
+        try st.bindInt64(1, 8);
+        try st.bindText(2, "a");
+        try pair.b.beginImmediate();
+        const db = &pair.a.sqlite_db;
+        for (0..2) |_| {
+            try std.testing.expectError(error.Busy, st.step());
+            // SQLite's own report of the refusal is still there.
+            try std.testing.expectEqualStrings("database is locked", db.errorMessage());
+            try std.testing.expectEqual(sqlite.c.SQLITE_BUSY, sqlite.c.sqlite3_extended_errcode(db.handle));
+            try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_busy(st.handle));
+        }
+        try pair.b.commit();
+        if (std.mem.eql(u8, end, "finalize")) {
+            try st.finalize();
+        } else {
+            if (std.mem.eql(u8, end, "reset")) try st.reset();
+            try std.testing.expectEqual(.done, try st.step());
+            st.deinit();
+        }
+        try pair.finish(all_rows, if (std.mem.eql(u8, end, "finalize")) "1- 2- 3-" else "1- 2- 3- 8a");
+    }
+}
+
+test "#688: a prepared COMMIT that fails on a foreign key leaves its transaction open" {
+    for ([_]enum { step, reset, rollback, finalize }{ .step, .reset, .rollback, .finalize }) |end| {
+        errdefer std.debug.print("^ {s}\n", .{@tagName(end)});
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        try pair.a.exec("pragma foreign_keys = on; create table p(k primary key); create table f(k references p deferrable initially deferred)");
+        try pair.a.exec("begin; insert into f values (1); insert into r values (9, 'a')");
+        var st = try pair.a.prepare("commit");
+        try std.testing.expectError(error.Constraint, st.step());
+        try std.testing.expectEqualStrings("FOREIGN KEY constraint failed", pair.a.sqlite_db.errorMessage());
+        try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_busy(st.handle));
+        // Only the step reports it.
+        if (end == .reset) try st.reset();
+        if (end == .finalize) try st.finalize();
+        try std.testing.expectEqual(0, sqlite.c.sqlite3_get_autocommit(pair.a.sqlite_db.handle));
+        try std.testing.expectEqualStrings("3", try Pair.value(&pair.b, "select count(*) from r"));
+        if (end == .rollback) {
+            try pair.a.exec("rollback");
+        } else {
+            try pair.a.exec("insert into p values (1)");
+            if (end == .finalize) try pair.a.exec("commit") else try std.testing.expectEqual(.done, try st.step());
+        }
+        if (end != .finalize) st.deinit();
+        // The next write is saved on its own.
+        try pair.a.exec("insert into r values (10, 'a')");
+        try pair.finish(all_rows, if (end == .rollback) "1- 2- 3- 10a" else "1- 2- 3- 9a 10a");
+    }
+}
+
+test "#688: a query that fails after some rows says so until it is stepped again" {
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    defer pair.closeHandles();
+    var failure: sqlite.Failure = .{};
+    pair.a.sqlite_db.recordFailures(&failure);
+    var st = try pair.a.prepare("select abs(case n when 2 then -9223372036854775807 - 1 else n end) from r");
+    defer st.deinit();
+    try std.testing.expectEqual(.row, try st.step());
+    try std.testing.expectError(error.SqliteError, st.step());
+    try std.testing.expectEqualStrings("integer overflow", failure.buffer[0..failure.len]);
+    // SQLite ended it itself, so its error is not cleared for it.
+    try std.testing.expectError(error.SqliteError, st.reset());
+    try std.testing.expectEqual(.row, try st.step());
+    try std.testing.expectEqual(1, st.columnInt64(0));
 }
