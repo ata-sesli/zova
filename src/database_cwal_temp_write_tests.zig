@@ -268,6 +268,12 @@ test "#654: what runs beside a TEMP write that still has rows to return" {
         .{ "commit", &.{ .{ 'a', "exec", "commit", "SqliteError" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "a savepoint", &.{ .{ 'a', "exec", "savepoint x", "Busy" }, .{ 'a', "savepoint", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "a call that writes", &.{ .{ 'a', "vector", "", "Busy" }, .{ 'a', "object", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
+        .{ "vacuum", &.{ .{ 'a', "vacuum", "", "SqliteError" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
+        .{ "backup", &.{ .{ 'a', "backup", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
+        .{ "compact", &.{ .{ 'a', "compact", "", "Busy" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
+        .{ "reclaim", &.{ .{ 'a', "reclaim", "", "ObjectTransactionActive" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
+        .{ "checkpoint", &.{ .{ 'a', "checkpoint", "", "ObjectTransactionActive" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
+        .{ "changed", &.{ .{ 'a', "changed", "", "yes" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "a call that reads", &.{ .{ 'a', "has", "", "yes" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
     }) |case| {
         errdefer std.debug.print("^ {s}\n", .{case[0]});
