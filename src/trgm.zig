@@ -548,7 +548,7 @@ fn checkInternal(db: *sqlite.Database, manifest: extension_impl.Manifest) Error!
         const target_type = try parseTargetType(documents.columnText(2));
         const target_namespace = if (documents.columnType(3) == .null) null else documents.columnText(3);
         const target_ref = if (documents.columnType(4) == .null) null else documents.columnText(4);
-        try validateTarget(db, target_type, target_namespace, target_ref);
+        try validateTargetForm(target_type, target_namespace, target_ref);
         if (documents.columnInt64(5) < 0) return error.ExtensionInvalid;
         if (documents.columnInt64(6) != documents.columnInt64(5)) return error.ExtensionInvalid;
     }
@@ -1365,22 +1365,36 @@ fn parseTargetType(value: []const u8) Error!TargetType {
     return error.TrgmInvalid;
 }
 
+/// The target must exist. A put requires it; the check does not (#709),
+/// because deleting a target leaves its document in the index.
 fn validateTarget(db: *sqlite.Database, target_type: TargetType, target_namespace: ?[]const u8, target_ref: ?[]const u8) Error!void {
+    try validateTargetForm(target_type, target_namespace, target_ref);
+    switch (target_type) {
+        .record, .entity, .fact, .concept, .external => {},
+        .object => try validateObjectTarget(db, target_ref.?, "_zova_objects"),
+        .object_chunk => try validateObjectTarget(db, target_ref.?, "_zova_chunks"),
+        .vector => try validateVectorTarget(db, target_namespace.?, target_ref.?),
+        .graph => try validateGraphTarget(db, target_namespace orelse graph.default_graph_name, target_ref.?),
+    }
+}
+
+/// A reference that no target of its type can have is malformed, whether or
+/// not a target exists.
+fn validateTargetForm(target_type: TargetType, target_namespace: ?[]const u8, target_ref: ?[]const u8) Error!void {
     if (target_namespace) |value| try validateOptionalText(value);
 
     switch (target_type) {
         .record, .entity, .fact, .concept, .external => {
             if (target_ref) |ref| try validateOptionalText(ref);
         },
-        .object => try validateObjectTarget(db, try requiredTargetRef(target_ref), "_zova_objects"),
-        .object_chunk => try validateObjectTarget(db, try requiredTargetRef(target_ref), "_zova_chunks"),
+        .object, .object_chunk => _ = try decodeHex32(try requiredTargetRef(target_ref)),
         .vector => {
-            const collection = target_namespace orelse return error.TrgmInvalid;
-            try validateVectorTarget(db, collection, try requiredTargetRef(target_ref));
+            _ = try requiredTargetRef(target_namespace);
+            _ = try requiredTargetRef(target_ref);
         },
         .graph => {
-            const graph_name = target_namespace orelse graph.default_graph_name;
-            try validateGraphTarget(db, graph_name, try requiredTargetRef(target_ref));
+            if (target_namespace) |value| _ = try requiredTargetRef(value);
+            _ = try requiredTargetRef(target_ref);
         },
     }
 }

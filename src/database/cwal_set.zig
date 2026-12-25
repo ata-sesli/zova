@@ -1216,8 +1216,10 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     var db = connection(conn);
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
         // Inside a query's own read, releasing this savepoint would not end
-        // the transaction, and that query's end would release it early.
-        if (inQueryRead(conn)) return error.Misuse;
+        // the transaction, and that query's end would release it early. A
+        // function or table that the query runs (a plugin's) ends its
+        // savepoint before the query does: it is a part of that read.
+        if (inQueryRead(conn)) return if (inStatement(coordination)) db.execKept(sql) else error.Misuse;
         try db.execKept(sql);
         coordination.savepoints.push(savepointName(sql), false);
         return;
@@ -1535,6 +1537,12 @@ fn inQueryRead(conn: *Conn) bool {
     return conn.txn == .read or mutated("ended-read-commits");
 }
 
+/// Whether the call comes from a function or table that a running statement
+/// calls, so that it returns before that statement does.
+fn inStatement(coordination: *const Coordination) bool {
+    return coordination.coordinator.depth != 0;
+}
+
 /// Hand a query's open read to the caller. False when there is none (a
 /// recorded owner whose transaction already ended is cleared).
 fn adoptStatementRead(conn: *Conn) bool {
@@ -1547,8 +1555,10 @@ fn prepareCommit(context: *anyopaque, release: ?[]const u8) sqlite.Error!void {
     const conn = connFrom(context);
     if (coordinationFrom(context).conflicted) return error.Conflict;
     // The open transaction is a query's own read, not the caller's: as
-    // without CWAL, there is no transaction to commit.
-    if (inQueryRead(conn)) return error.SqliteError;
+    // without CWAL, there is no transaction to commit. A savepoint within
+    // the query (`savepoint`) commits nothing: what was written in it is
+    // committed as the query's other writes are (`commitStatements`).
+    if (inQueryRead(conn)) return if (release != null and inStatement(coordinationFrom(context))) {} else error.SqliteError;
     if (conn.role != .writer) return;
     // A release inside the transaction commits nothing: its markers would
     // be rewritten by the commit that ends it.
