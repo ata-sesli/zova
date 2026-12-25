@@ -298,6 +298,61 @@ rule zig/own-savepoint-start-unseen for zig {
   }
 }
 
+# #749: `migrate` reserved its new names without looking for what a deleted
+# database left there. SQLite replayed that database's WAL into the migrated
+# file, and beside its prepares or replication state the new set did not open.
+rule zig/migration-name-without-left-check for zig {
+  summary "A migration takes a file name without checking what was left there"
+  find code(owner, args...) `owner.reserve(args)`
+  where text(owner) matches "\\bpublication\\b"
+  where group lacks any {
+    code(main) `copy_files.checkName(main, null)`
+    code(path, main) `@import("database/copy_files.zig").checkName(path, main)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A deleted database can have left a WAL, prepares or replication state here; call `copy_files.checkName` first"
+    evidence "names reserved without the check"
+  }
+}
+
+# #756: the copy's stores kept a pointer to main's name, and the call that gave
+# main another file freed that name. A second compact was refused by mistake.
+rule zig/shared-main-name-freed for zig {
+  summary "The copy's main file is replaced together with the name its stores point into"
+  find code(owner) `owner.main.deinit()`
+  # No pattern matches the assignment. A copy that ends drops its stores, too.
+  where group lacks any {
+    code(files) `files.dropStores()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The stores' `use` points into main's `final`; keep it, and replace only the unfinished file"
+    evidence "main's names freed while the copy goes on"
+  }
+}
+
+# #758: the copy of a vector store started a savepoint on the source to hold one
+# snapshot. Under CWAL that fails beside an open query, and so did the backup.
+rule zig/savepoint-on-copy-source for zig {
+  summary "A copy starts a savepoint on the database it reads"
+  find code(callee, name) `callee(name)`
+  where text(callee) matches "\\bsource\\.(savepoint|startSavepoint)$"
+  # Extension salvage starts one on purpose, to undo what a hook writes.
+  where text(name) matches "copy"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A savepoint fails beside an open query under CWAL; let the caller hold one read for the whole copy"
+    evidence "savepoints on the source"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -428,6 +483,30 @@ test zig/own-savepoint-start-unseen "reports a savepoint whose start is not look
   expect findings 1
 }
 test zig/own-savepoint-start-unseen "accepts startSavepoint and the caller's savepoint" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/migration-name-without-left-check "reports a name taken without the check" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-name-without-left-check "accepts a name that was checked" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/shared-main-name-freed "reports main replaced with its name" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/shared-main-name-freed "accepts main's name kept, and the end of the copy" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/savepoint-on-copy-source "reports a savepoint on the source" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/savepoint-on-copy-source "accepts a copy inside the caller's transaction" {
   input "fixtures/good.zig"
   expect findings 0
 }

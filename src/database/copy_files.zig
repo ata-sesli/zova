@@ -126,11 +126,13 @@ pub const CopyFiles = struct {
         for (self.stores[0..self.count]) |*store| try store.create();
     }
 
-    /// Take `file`, a `File.sibling` of main, as main's file.
+    /// Take `file`, a `File.sibling` of main, as main's file. Main's `final`
+    /// stays: every store's `use` points into it (#756).
     pub fn replaceMain(self: *CopyFiles, file: File) void {
         self.main.remove();
-        self.main.deinit();
-        self.main = file;
+        allocator.free(self.main.unfinished);
+        self.main.unfinished = file.unfinished;
+        allocator.free(file.final);
     }
 
     /// Start again without any file. `create` comes next.
@@ -139,12 +141,10 @@ pub const CopyFiles = struct {
         paths.deleteDestinationFile(self.main.unfinished);
     }
 
-    /// Add one bound store and check its final name,
-    /// `<main's stem>.<kind>s.<name>.zova`.
+    /// Add one bound store and check its final name (`storePath`).
     pub fn addStore(self: *CopyFiles, kind: bound_stores.StoreKind, name: []const u8) Error!void {
-        const stem = self.main.final[0 .. self.main.final.len - ".zova".len];
         const store = &self.stores[self.count];
-        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory, .{ .copied_store = self.main.final });
+        store.* = try .init(try storePath(allocator, self.main.final, kind, name), .{ .copied_store = self.main.final });
         store.kind = kind;
         store.name = store.final[store.final.len - ".zova".len - name.len ..][0..name.len];
         self.count += 1;
@@ -201,6 +201,12 @@ pub const CopyFiles = struct {
     }
 };
 
+/// The file of a copied store, `<main's stem>.<kind>s.<name>.zova`.
+pub fn storePath(gpa: std.mem.Allocator, main_path: []const u8, kind: bound_stores.StoreKind, name: []const u8) Error![:0]u8 {
+    const stem = main_path[0 .. main_path.len - ".zova".len];
+    return std.fmt.allocPrintSentinel(gpa, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch error.OutOfMemory;
+}
+
 /// What a file is for, which decides what a deleted database may have left
 /// at its final name. `create` and `convert` delete a WAL or journal, as
 /// SQLite does with one beside an empty database file.
@@ -215,6 +221,14 @@ pub const Use = union(enum) {
         return self == .convert or self == .create;
     }
 };
+
+/// What `CopyFiles` checks before it writes a copy whose main file or store
+/// file gets the name `final`; `main` is the copy's main for a store of it,
+/// null for main itself.
+pub fn checkName(final: [:0]const u8, main: ?[]const u8) Error!void {
+    try paths.ensureDestinationZovaPathAvailable(final);
+    if (!paths.wasm_opfs) try refuseLeft(final, if (main) |path| .{ .copied_store = path } else .copy);
+}
 
 /// Fails with `DestinationExists` when a deleted database left something at
 /// `final` that `use` does not go beside.
@@ -284,9 +298,11 @@ fn leftWal(final: []const u8, buffer: []u8) Error!?[]const u8 {
 /// (#705). A directory without a live prepare, or a WAL without a frame,
 /// does not count. Writes nothing.
 ///
-/// `create` is refused only where the new database would not open (#740): it
-/// goes beside a replication WAL, and beside a `-node`, which its first open
-/// renews, also with the `-repl` of the same database.
+/// `create` is refused where the new database would not open, or where its
+/// first open would delete the archives of the old one (#740). It goes beside
+/// a replication WAL, and beside a `-node`, which that open renews, but not
+/// beside both: the open would take the new main for a protected file of an
+/// interrupted enable.
 ///
 /// A copied store fails as well beside a `-cwal-own` that names another
 /// database: its new marker would look like one that this database's bind
@@ -317,13 +333,15 @@ fn refuseLeftCommits(final: []const u8, use: Use) Error!void {
 }
 
 /// The part of `refuseLeftCommits` for the state of a replicating database or
-/// a standby (`create`: only the part that stops one). The message names
-/// everything there is.
+/// a standby (`create`: only the part it does not go beside). The message
+/// names everything there is.
 fn refuseLeftReplication(final: []const u8, create: bool) Error!void {
-    var names: [3 * std.Io.Dir.max_path_bytes]u8 = undefined;
+    const wal = create and try cwal_set.leftReplicationWal(final);
+    var names: [4 * std.Io.Dir.max_path_bytes]u8 = undefined;
     var len: usize = 0;
-    var found: [3]bool = @splat(false);
-    for ([_][]const u8{ sidecar.dir_suffix, repl_state.dir_suffix, node_state.suffix }, &found) |suffix, *there| {
+    var found: [4]bool = @splat(false);
+    for ([_][]const u8{ sidecar.dir_suffix, repl_state.dir_suffix, node_state.suffix, cwal_set.hidden_wal_suffix }, &found, 0..) |suffix, *there, i| {
+        if (i == 3 and !wal) break;
         const start = if (len == 0) 0 else len + 2;
         if (len != 0) names[len..][0..2].* = ", ".*;
         const path = std.fmt.bufPrint(names[start..], "{s}{s}", .{ final, suffix }) catch return error.CantOpen;
@@ -334,8 +352,8 @@ fn refuseLeftReplication(final: []const u8, create: bool) Error!void {
         len = start + path.len;
         there.* = true;
     }
-    const standby, _, const node = found;
-    if (len == 0 or create and node and !standby) return;
+    const standby, const repl, const node, _ = found;
+    if (len == 0 or create and !standby and !repl and !(node and wal)) return;
     filesystem.setDetail(error.DestinationExists, "{s} left by a replicating database or standby that was at {s}; delete what it left, or use another name", .{ names[0..len], final });
     return error.DestinationExists;
 }

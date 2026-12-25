@@ -89,3 +89,19 @@ fn installRows(db: *sqlite.Database) Error!void {
     }
     try insertRows(db);
 }
+
+fn reserveNames(publication: *Publication, main: [:0]const u8) Error!void {
+    try publication.reserve(0, main);
+}
+
+fn replaceMain(self: *CopyFiles, file: File) void {
+    self.main.remove();
+    self.main.deinit();
+    self.main = file;
+}
+
+fn copyVectors(source: *sqlite.Database, destination: *sqlite.Database) Error!void {
+    const started = try source.startSavepoint(copy_name);
+    errdefer source.undoSavepoint(copy_name, started);
+    try copyRows(source, destination);
+}

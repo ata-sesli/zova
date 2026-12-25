@@ -8130,6 +8130,46 @@ test "cli migrate explains why it refuses a Zova 2 source" {
     try expectPathMissing(dest_path);
 }
 
+test "cli migrate and its dry run convert a plain-WAL set with named stores (#687)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/set", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const source = try copyStateSet(allocator, dir, "alpha1-named-format-16", &.{ ".zova", ".objects.zova", ".archive.objects.zova", ".images.vectors.zova" });
+    defer allocator.free(source);
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "converted.zova");
+
+    // With plain-WAL output there is nothing to migrate.
+    var plain = try runCli(&.{ "zova", "migrate", "--dry-run", "--json", "--plain-wal", source, dest });
+    defer plain.deinit();
+    try std.testing.expectEqual(@as(u8, 3), plain.code);
+    var plain_json = try parseJson(plain.stdout);
+    defer plain_json.deinit();
+    try expectJsonString(plain_json.value.object, "failure", "NoMigrationPath");
+
+    var dry = try runCli(&.{ "zova", "migrate", "--dry-run", "--json", source, dest });
+    defer dry.deinit();
+    try expectCliCode(&dry, 0);
+    var dry_json = try parseJson(dry.stdout);
+    defer dry_json.deinit();
+    try expectJsonString(dry_json.value.object, "status", "ok");
+    try expectJsonString(dry_json.value.object, "preflight", "passed");
+    try std.testing.expect(dry_json.value.object.get("recovery_directory").? == .null);
+    try expectContains(dry.stdout, "converted.objects.archive.zova");
+    try expectContains(dry.stdout, "converted.vectors.images.zova");
+    try expectPathMissing(dest);
+
+    var text = try runCli(&.{ "zova", "migrate", source, dest });
+    defer text.deinit();
+    try expectCliCode(&text, 0);
+    try expectContains(text.stdout, "commit_protocol: cwal");
+    var check = try runCli(&.{ "zova", "check", "--deep", dest });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+}
+
 test "cli migrate handles unsupported formats and no-verify" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

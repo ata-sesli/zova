@@ -15,7 +15,9 @@ const Error = @import("types.zig").Error;
 const MigrationStep = @import("types.zig").MigrationStep;
 const backupMainDatabaseReporting = @import("backup.zig").backupMainDatabaseReporting;
 const commit_protocol = @import("commit_protocol.zig");
+const copy_files = @import("copy_files.zig");
 const cwal_set = @import("cwal_set.zig");
+const bound_stores = @import("bound_stores.zig");
 const ProgressCallback = @import("types.zig").ProgressCallback;
 const ProgressMember = @import("types.zig").ProgressMember;
 const bound_graph_store_role = @import("types.zig").bound_graph_store_role;
@@ -594,6 +596,51 @@ pub fn sourceAccess(source_path: [:0]const u8) Error!SourceAccess {
     return if (cwal_set.available) .immutable else error.UnsupportedZovaVersion;
 }
 
+/// Whether a migration to `protocol` converts a format-16 source without
+/// CWAL. Otherwise such a source is already what the output would be.
+pub fn convertsToCwal(protocol: @import("types.zig").CommitProtocol) bool {
+    return protocol == .cwal and cwal_set.available and !@import("paths.zig").wasm_opfs;
+}
+
+/// SQLite's write lock on main and every store of a format-16 source without
+/// CWAL, in that order, each on a connection of its own: a write there takes
+/// only the lock of the files it changes, and plain WAL commits no file
+/// together with another. Taking the lock also rolls back a rollback journal
+/// that a crash left.
+pub const SourceLocks = struct {
+    held: [1 + @import("types.zig").max_bound_store_slot]sqlite.Database = undefined,
+    count: usize = 0,
+
+    pub fn acquire(self: *SourceLocks, main_path: [:0]const u8) Error!void {
+        try self.lock(main_path);
+        var rows = try bound_stores.loadBoundStoreRows(std.heap.c_allocator, &self.held[0]);
+        defer rows.deinit(std.heap.c_allocator);
+        for (rows.items) |row| {
+            const path = std.heap.c_allocator.dupeSentinel(u8, row.path, 0) catch return error.OutOfMemory;
+            defer std.heap.c_allocator.free(path);
+            self.lock(path) catch |err| return if (err == error.CantOpen) error.BoundStoreNotFound else err;
+        }
+    }
+
+    fn lock(self: *SourceLocks, path: [:0]const u8) Error!void {
+        var db = try sqlite.Database.openWithFlags(path, .read_write);
+        // The source keeps its bytes: closing copies no WAL into it.
+        _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        errdefer db.deinit();
+        try db.beginImmediate();
+        self.held[self.count] = db;
+        self.count += 1;
+    }
+
+    pub fn release(self: *SourceLocks) void {
+        while (self.count > 0) {
+            self.count -= 1;
+            self.held[self.count].rollback() catch {};
+            self.held[self.count].deinit();
+        }
+    }
+};
+
 pub fn openMigrationSource(path: [:0]const u8, access: SourceAccess) Error!sqlite.Database {
     return switch (access) {
         .read_only => cwal_set.openReadOnly(path),
@@ -811,6 +858,8 @@ pub const MigrationPlan = struct {
     compatibility: FormatCompatibility,
     verify: bool,
     members: []MigrationPlanMember,
+    /// Empty when the migration uses none: a format-16 source is copied as
+    /// `Database.backupTo` does it.
     recovery_directory: [:0]u8,
     recovery_directory_exists: bool,
     extensions: []MigrationPlanExtension,
@@ -846,6 +895,8 @@ pub const MigrationPlan = struct {
 /// are returned; every later check is recorded in `failure`.
 ///
 /// The source is not locked, so the plan describes the set as it is now.
+/// `check_source` opens a format-16 source without CWAL as the migration
+/// would, and is null when that migration is refused (`convertsToCwal`).
 pub fn planMigrationSet(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,
@@ -853,6 +904,7 @@ pub fn planMigrationSet(
     verify: bool,
     registry: Registry,
     bundled_registry: Registry,
+    check_source: ?*const fn ([:0]const u8, Registry) Error!void,
 ) Error!MigrationPlan {
     if (!isZovaPath(source_path)) return error.NotZovaPath;
     if (!isZovaPath(destination_path)) return error.NotZovaPath;
@@ -869,6 +921,9 @@ pub fn planMigrationSet(
         };
     }
     const info = try classifyMigrationSource(source_path, access);
+    if (info.compatibility == .current and access == .read_only) if (check_source) |check| {
+        return planWithoutCwal(allocator, source_path, destination_path, info, verify, registry, bundled_registry, check);
+    };
 
     requireMigratable(info.compatibility) catch |err| {
         if (failure == null) failure = err;
@@ -917,8 +972,9 @@ pub fn planMigrationSet(
     errdefer allocator.free(recovery_directory);
     const recovery_directory_exists = pathExists(recovery_directory);
     for (members.items, 0..) |*member, index| {
-        ensureDestinationZovaPathAvailable(member.destination_path) catch |err| {
-            if (err == error.DestinationExists) member.destination_exists = true;
+        copy_files.checkName(member.destination_path, if (index == 0) null else destination_path) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            member.destination_exists = pathExists(member.destination_path);
             if (failure == null) failure = err;
         };
         if (index == 0 and recovery_directory_exists and failure == null) failure = error.DestinationExists;
@@ -953,6 +1009,100 @@ pub fn planMigrationSet(
         .members = member_slice,
         .recovery_directory = recovery_directory,
         .recovery_directory_exists = recovery_directory_exists,
+        .extensions = extensions,
+        .preflight = preflight,
+        .failure = failure,
+    };
+}
+
+/// `planMigrationSet` for a format-16 source without CWAL, with the checks
+/// of `migrateWithoutCwal` in their order.
+fn planWithoutCwal(
+    allocator: std.mem.Allocator,
+    source_path: [:0]const u8,
+    destination_path: [:0]const u8,
+    info: DatabaseFormatInfo,
+    verify: bool,
+    registry: Registry,
+    bundled_registry: Registry,
+    check_source: *const fn ([:0]const u8, Registry) Error!void,
+) Error!MigrationPlan {
+    const filesystem = @import("filesystem.zig");
+    var failure: ?Error = null;
+    filesystem.requireWritableLocal(destination_path) catch |err| {
+        failure = err;
+    };
+    if (failure == null) filesystem.requireCwal(destination_path, .main) catch |err| {
+        failure = err;
+    };
+    var rows: bound_stores.BoundStoreRows = .{};
+    defer rows.deinit(std.heap.c_allocator);
+    {
+        var raw = try openMigrationSource(source_path, .read_only);
+        defer raw.deinit();
+        rows = bound_stores.loadBoundStoreRows(std.heap.c_allocator, &raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // `check_source` meets it, too.
+            else => .{},
+        };
+    }
+
+    var preflight: MigrationPreflight = .passed;
+    // As `SourceLocks` reports it.
+    const missing = for (rows.items) |row| {
+        if (!pathExists(row.path)) break true;
+    } else false;
+    if (if (missing) error.BoundStoreNotFound else check_source(source_path, registry)) |_| {} else |err| {
+        if (err == error.OutOfMemory) return err;
+        preflight = .failed;
+        if (failure == null) failure = err;
+    }
+
+    var members: std.ArrayList(MigrationPlanMember) = .empty;
+    defer {
+        for (members.items) |*member| member.deinit(allocator);
+        members.deinit(allocator);
+    }
+    try members.ensureTotalCapacity(allocator, 1 + rows.items.len);
+    for (0..1 + rows.items.len) |index| {
+        const row = if (index == 0) null else &rows.items[index - 1];
+        const source = try allocator.dupeSentinel(u8, if (row) |store| store.path else source_path, 0);
+        errdefer allocator.free(source);
+        const destination = if (row) |store|
+            try copy_files.storePath(allocator, destination_path, store.kind, store.name)
+        else
+            try allocator.dupeSentinel(u8, destination_path, 0);
+        members.appendAssumeCapacity(.{
+            .role = if (row) |store| switch (store.kind) {
+                inline else => |kind| @tagName(kind) ++ "s",
+            } else "main",
+            .source_path = source,
+            .destination_path = destination,
+        });
+        const member = &members.items[index];
+        member.sizes = readMemberSizes(member.source_path, .read_only) catch null;
+        copy_files.checkName(destination, if (row == null) null else destination_path) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            member.destination_exists = pathExists(destination);
+            if (failure == null) failure = err;
+        };
+    }
+
+    const extensions = try planExtensions(allocator, source_path, .read_only, registry, bundled_registry, verify, &failure);
+    errdefer {
+        for (extensions) |*item| item.deinit(allocator);
+        allocator.free(extensions);
+    }
+    const recovery_directory = try allocator.dupeSentinel(u8, "", 0);
+    errdefer allocator.free(recovery_directory);
+    return .{
+        .source_format = info.format_version,
+        .target_format = info.format_version,
+        .compatibility = info.compatibility,
+        .verify = verify,
+        .members = try members.toOwnedSlice(allocator),
+        .recovery_directory = recovery_directory,
+        .recovery_directory_exists = false,
         .extensions = extensions,
         .preflight = preflight,
         .failure = failure,
