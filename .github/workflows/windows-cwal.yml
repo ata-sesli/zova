@@ -65,6 +65,7 @@ jobs:
           - { name: replication crash 2 and online index crash, steps: test-replication-crash-2 test-online-index-crash }
           - { name: replication crash 3, steps: test-replication-crash-3 }
           - { name: replication crash 4, steps: test-replication-crash-4 }
+          - { name: replication crash 5, steps: test-replication-crash-5 }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

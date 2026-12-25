@@ -411,7 +411,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
         half: [1, 2]
         include:
-          - { half: 1, steps: test-cwal test-cwal-membership test-replication-crash-1 }
+          - { half: 1, steps: test-cwal test-cwal-membership test-replication-crash-1 test-replication-crash-5 }
           - { half: 2, steps: test-replication-crash-2 test-replication-crash-3 test-replication-crash-4 test-replicated-prepare }
     steps:
       - uses: actions/checkout@v4
