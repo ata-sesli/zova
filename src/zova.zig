@@ -2908,7 +2908,11 @@ pub const Database = struct {
         try self.sqlite_db.rollbackToSavepoint(name);
     }
 
-    /// Release a named SQLite savepoint.
+    /// Release a named SQLite savepoint. Releasing the one that started the
+    /// transaction commits it. When that commit is refused, either what it
+    /// wrote is still there and the release can be tried again, or it is
+    /// gone: then `commit` and `releaseSavepoint` fail until `rollback`, or
+    /// `rollbackToSavepoint` of that same savepoint.
     pub fn releaseSavepoint(self: *Database, name: []const u8) Error!void {
         try self.sqlite_db.releaseSavepoint(name);
     }
