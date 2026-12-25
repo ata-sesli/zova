@@ -128,3 +128,9 @@ fn createThing(path: [:0]const u8) Error!void {
     defer raw.deinit();
     try initializeZovaSchema(&raw);
 }
+
+fn copySet(source: *sqlite.Database, bindings: []const Binding) Error!void {
+    try source.beginImmediate();
+    try copyForwardMember(source, "main");
+    for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
+}

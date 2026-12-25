@@ -529,3 +529,236 @@ test "a 1.x source that migrates has no refusal to explain" {
     defer set.deinit();
     try std.testing.expectEqual(@as(?zova.MigrationRefusal, null), zova.migrationRefusal(set.main));
 }
+
+/// Another program that commits one transaction over the objects and the
+/// vectors store of a 1.x set at the progress event `at`, without main.
+const StoreWriter = struct {
+    db: sqlite.Database,
+    at: usize = 0,
+    seen: usize = 0,
+    /// Null until the event came.
+    committed: ?bool = null,
+
+    /// Opened before a file becomes read-only, it can still write it.
+    fn open(set: *Set) !StoreWriter {
+        for (set.files.items[1..3]) |file| {
+            var store = try sqlite.Database.open(file);
+            defer store.deinit();
+            try store.exec("create table app(x)");
+        }
+        var db = try sqlite.Database.openWithFlags(set.files.items[1], .read_write);
+        errdefer db.deinit();
+        {
+            var attach = try db.prepare("attach ?1 as other");
+            defer attach.deinit();
+            try attach.bindText(1, set.files.items[2]);
+            _ = try attach.step();
+        }
+        return .{ .db = db };
+    }
+
+    fn write(self: *StoreWriter) sqlite.Error!void {
+        errdefer self.db.exec("rollback") catch {};
+        try self.db.exec("begin; insert into main.app values (1); insert into other.app values (1); commit");
+    }
+
+    fn report(context: ?*anyopaque, _: zova.Progress) zova.Error!void {
+        const self: *StoreWriter = @ptrCast(@alignCast(context.?));
+        defer self.seen += 1;
+        if (self.seen != self.at) return;
+        self.committed = if (self.write()) |_| true else |err| switch (err) {
+            error.Busy, error.Locked => false,
+            else => return err,
+        };
+    }
+};
+
+fn rowsIn(path: [:0]const u8) !i64 {
+    var db = try sqlite.Database.openWithFlags(path, .read_only);
+    defer db.deinit();
+    var stmt = try db.prepare("select count(*) from app");
+    defer stmt.deinit();
+    try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+    return stmt.columnInt64(0);
+}
+
+fn setSourceReadOnly(set: *Set, on: bool) !void {
+    for (set.files.items) |file| try @import("zova_test_support.zig").testingSetReadOnly(file, on);
+}
+
+/// Migrate `stem` once for each progress event, with a commit over two stores
+/// at that event. The copy has all of it or nothing.
+fn expectNoHalfCommit(tmp: *std.testing.TmpDir, comptime stem: []const u8, comptime read_only: bool) !void {
+    var refused: usize = 0;
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var label: [96]u8 = undefined;
+        var set = try setUp(tmp, try std.fmt.bufPrint(&label, "{s}-{d}{s}", .{ stem, at, if (read_only) "-ro" else "" }), .{ .stem = stem, .stores = &.{ objects, vectors, graphs } }, &.{});
+        defer set.deinit();
+        errdefer std.debug.print("{s}, read-only {}, a commit at event {d}\n", .{ stem, read_only, at });
+        var writer = try StoreWriter.open(&set);
+        defer writer.db.deinit();
+        writer.at = at;
+        if (read_only) try setSourceReadOnly(&set, true);
+        defer if (read_only) setSourceReadOnly(&set, false) catch {};
+        try zova.migrateDatabase(set.main, set.destination, .{ .verify = false, .progress = .{ .context = &writer, .report = StoreWriter.report } });
+        // Past the last event: every one had its turn.
+        const committed = writer.committed orelse break;
+        if (!committed) refused += 1;
+
+        var buffer: [2][std.fs.max_path_bytes]u8 = undefined;
+        const copied = try rowsIn(try std.fmt.bufPrintSentinel(&buffer[0], "{s}/migrated.objects.zova", .{set.dir}, 0));
+        const other = try rowsIn(try std.fmt.bufPrintSentinel(&buffer[1], "{s}/migrated.vectors.zova", .{set.dir}, 0));
+        try std.testing.expectEqual(copied, other);
+        // Once the files are free, the program writes again.
+        try writer.write();
+    }
+    // Copying main and three stores alone has more events than this.
+    try std.testing.expect(refused >= 4);
+}
+
+test "migrate of a 1.x set copies no half of a commit over two stores (#770)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The locks do not depend on the format, only on the journal mode.
+    inline for (.{ "bound-main-format-15", "bound-wal-format-15" }) |stem|
+        try expectNoHalfCommit(&tmp, stem, false);
+}
+
+test "migrate of a read-only 1.x set with a rollback journal copies no half of a commit either (#770)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Permissions are no barrier to root.
+    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expectNoHalfCommit(&tmp, "bound-main-format-15", true);
+}
+
+fn entryCount(dir_path: []const u8) !usize {
+    var dir = try std.Io.Dir.cwd().openDir(io(), dir_path, .{ .iterate = true });
+    defer dir.close(io());
+    var entries = dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(io())) |_| count += 1;
+    return count;
+}
+
+test "migrate of a 1.x set in WAL mode refuses a file that is read-only (#770)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+    const setReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (0..4) |index| {
+        var set = try setUp(&tmp, std.fmt.comptimePrint("wal-read-only-{d}", .{index}), .{ .stem = "bound-wal-format-15", .stores = &.{ objects, vectors, graphs } }, &.{});
+        defer set.deinit();
+        const file = set.files.items[index];
+        errdefer std.debug.print("read-only: {s}\n", .{file});
+        try setReadOnly(file, true);
+        defer setReadOnly(file, false) catch {};
+        const before = try entryCount(set.dir);
+        try std.testing.expectError(error.ReadOnly, zova.migrateDatabase(set.main, set.destination, .{}));
+        const detail = zova.takeErrorDetail(error.ReadOnly) orelse return error.NoDetail;
+        try std.testing.expect(std.mem.indexOf(u8, detail, std.fs.path.basename(file)) != null);
+        try std.testing.expectEqual(before, try entryCount(set.dir));
+        try set.expectUnchanged();
+        var plan = try zova.planMigration(std.testing.allocator, set.main, set.destination, .{}, zova.bundledExtensionRegistry());
+        defer plan.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?zova.Error, error.ReadOnly), plan.failure);
+        _ = try zova.probeDatabaseFormat(set.main);
+        // None of these left a `-shm` that is read-only, too.
+        try setReadOnly(file, false);
+        try zova.migrateDatabase(set.main, set.destination, .{});
+    }
+}
+
+test "migrate leaves nothing beside a 1.x source in WAL mode (#770)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set = try setUp(&tmp, "wal-beside", .{ .stem = "bound-wal-format-15", .stores = &.{ objects, vectors, graphs } }, &.{});
+    defer set.deinit();
+    try zova.migrateDatabase(set.main, set.destination, .{});
+    try std.testing.expectEqual(2 * set.files.items.len, try entryCount(set.dir));
+    try set.expectUnchanged();
+}
+
+test "migrate copies the commits in a 1.x source's WAL and leaves them there (#770)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set = try setUp(&tmp, "wal-commits", .{ .stem = "bound-wal-format-15", .stores = &.{ objects, vectors, graphs } }, &.{});
+    defer set.deinit();
+    for (0..2) |index| {
+        // As a program that died leaves it.
+        var db = try sqlite.Database.open(set.files.items[index]);
+        defer db.deinit();
+        _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        try db.exec("create table app(x); insert into app values (1)");
+        const wal = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}-wal", .{set.files.items[index]}, 0);
+        errdefer std.testing.allocator.free(wal);
+        try set.files.append(std.testing.allocator, wal);
+    }
+    try set.snapshot();
+    try zova.migrateDatabase(set.main, set.destination, .{});
+    try set.expectUnchanged();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqual(1, try rowsIn(set.destination));
+    try std.testing.expectEqual(1, try rowsIn(try std.fmt.bufPrintSentinel(&buffer, "{s}/migrated.objects.zova", .{set.dir}, 0)));
+}
+
+/// Another program with more rights: between the copies of the two stores it
+/// writes both as Zova 1.6.0 does, which first makes the lock file that the
+/// migration could not.
+const LockFileWriter = struct {
+    set: *Set,
+    writes: bool,
+    seen: bool = false,
+
+    fn report(context: ?*anyopaque, event: zova.Progress) zova.Error!void {
+        const self: *LockFileWriter = @ptrCast(@alignCast(context.?));
+        if (self.seen or event.member != .object_store or event.phase != .migrate) return;
+        self.seen = true;
+        if (self.writes) self.write() catch return error.SqliteError;
+    }
+
+    fn write(self: *LockFileWriter) !void {
+        const chmod = @import("zova_test_support.zig").testingChmod;
+        try chmod(self.set.dir, 0o755);
+        defer chmod(self.set.dir, 0o555) catch {};
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const lock = try std.Io.Dir.cwd().createFile(io(), try std.fmt.bufPrint(&buffer, "{s}-cwal-writer", .{self.set.main}), .{ .read = true, .truncate = false });
+        defer lock.close(io());
+        // Closing checkpoints it into the two store files.
+        var writer = try StoreWriter.open(self.set);
+        defer writer.db.deinit();
+        try writer.write();
+    }
+};
+
+test "migrate of a cwal-1 set sees a 1.6.0 writer where it can make no lock file (#770)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+    const chmod = @import("zova_test_support.zig").testingChmod;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ false, true }) |writes| {
+        var set = try setUp(&tmp, "no-lock-file-" ++ (if (writes) "writer" else "quiet"), .{ .stem = "cwal1-clean", .stores = &.{ objects, vectors }, .cwal1 = true }, &.{});
+        defer set.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const destination = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/out-{}.zova", .{ tmp.sub_path[0..], writes }, 0);
+        try chmod(set.dir, 0o555);
+        defer chmod(set.dir, 0o755) catch {};
+        var writer: LockFileWriter = .{ .set = &set, .writes = writes };
+        const result = zova.migrateDatabase(set.main, destination, .{ .progress = .{ .context = &writer, .report = LockFileWriter.report } });
+        if (writes) {
+            try std.testing.expectError(error.Busy, result);
+            try std.testing.expect(!exists(destination));
+        } else {
+            try result;
+            try set.expectUnchanged();
+        }
+        try std.testing.expect(writer.seen);
+    }
+}
