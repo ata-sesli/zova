@@ -2745,6 +2745,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             }
             cn.read_touched |= slotBit(f.member);
             cn.noteView(f.member);
+            if (hooks) test_delay.hitm("read-m", f.member);
             if ((cn.txn == .none or cn.cut_mask & slotBit(f.member) == 0) and !cn.readsFinal(f)) cn.rawRead();
         }
     }
@@ -4406,6 +4407,9 @@ pub const Conn = struct {
     /// (`setInnerAuthorizer`).
     inner_authorizer: ?Authorizer = null,
     inner_context: ?*anyopaque = null,
+    /// Why `authorize` refused the last statement, if it says more than
+    /// SQLite's "not authorized" (`takeDeniedReason`).
+    denied_reason: ?[:0]const u8 = null,
     /// The statement whose autocommit read transaction this handle started
     /// (database/cwal_set.zig), ended when that statement finishes.
     statement_read: ?*anyopaque = null,
@@ -4660,12 +4664,19 @@ pub const Conn = struct {
     /// Statements the application may not run on a CWAL handle: writes to
     /// the marker tables, dropping or altering them or putting triggers on
     /// them, pragmas that would take a member out of the protocol (journal
-    /// mode, locking mode, sync level, writable schema), and ATTACH or
-    /// DETACH, which would change the set this handle commits. What these
-    /// checks allow, the inner authorizer then decides.
+    /// mode, locking mode, sync level, writable schema, and the application
+    /// id, which marks main as a CWAL file, #713), and ATTACH or DETACH,
+    /// which would change the set this handle commits. What these checks
+    /// allow, the inner authorizer then decides.
     fn authorize(arg: ?*anyopaque, action: c_int, a1: [*c]const u8, a2: [*c]const u8, db_name: [*c]const u8, trigger: [*c]const u8) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         if (conn.internal) return c.SQLITE_OK;
+        conn.denied_reason = null;
+        if (action == c.SQLITE_PRAGMA and a2 != null and isName(a1, "application_id") and !fault.mutated("no-authorizer")) {
+            conn.log("authorizer denied a change of application_id", .{});
+            conn.denied_reason = "application_id cannot be changed: Zova marks a CWAL database with it";
+            return c.SQLITE_DENY;
+        }
         const deny = !fault.mutated("no-authorizer") and switch (action) {
             c.SQLITE_INSERT, c.SQLITE_UPDATE, c.SQLITE_DELETE, c.SQLITE_DROP_TABLE, c.SQLITE_DROP_TEMP_TABLE => isMarker(a1),
             c.SQLITE_ALTER_TABLE, c.SQLITE_CREATE_TRIGGER, c.SQLITE_CREATE_TEMP_TRIGGER => isMarker(a2),
@@ -4683,6 +4694,12 @@ pub const Conn = struct {
         }
         const inner = conn.inner_authorizer orelse return c.SQLITE_OK;
         return inner(conn.inner_context, action, a1, a2, db_name, trigger);
+    }
+
+    /// The reason for the last refusal, once: the caller reports it.
+    pub fn takeDeniedReason(conn: *Conn) ?[:0]const u8 {
+        defer conn.denied_reason = null;
+        return conn.denied_reason;
     }
 
     /// Set (or, with null, clear) the authorizer consulted after CWAL's own
@@ -9927,9 +9944,25 @@ pub const Conn = struct {
     /// released, and the statement goes on as before.
     pub fn joinImmediate(conn: *Conn) Error!void {
         const had = conn.r_ex;
-        errdefer for (0..max_members) |m| {
+        try conn.reserveAll(false);
+        errdefer conn.dropTaken(had);
+        conn.joined = true;
+        try conn.exec("begin");
+    }
+
+    fn dropTaken(conn: *Conn, had: u32) void {
+        for (0..max_members) |m| {
             if ((conn.r_ex & ~had) & slotBit(m) != 0) conn.dropR(m);
-        };
+        }
+    }
+
+    /// Reserve every member for the transaction a write is running in, and
+    /// check that what it read is unchanged: in a query's own read
+    /// (`in_read`), that is every member. A failure leaves the reservations
+    /// as they were.
+    pub fn reserveAll(conn: *Conn, in_read: bool) Error!void {
+        const had = conn.r_ex;
+        errdefer conn.dropTaken(had);
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         for (0..max_members) |m| {
             const b = slotBit(m);
@@ -9942,17 +9975,15 @@ pub const Conn = struct {
                 sleep_us = @min(sleep_us * 2, 10_000);
             }
         }
-        conn.joined = true;
         const masks = conn.pageMasks();
         // A member reserved before counts too: the write that asked for it
         // may have been refused because it had changed.
-        const read = conn.read_touched & conn.present & ~(if (fault.mutated("join-skips-reserved")) had else 0);
+        const read = conn.present & (if (in_read) conn.present else conn.read_touched) & ~(if (fault.mutated("join-skips-reserved")) had else 0);
         if (masks.fence & conn.present != 0) return error.Fenced;
         for (0..max_members) |m| {
             if (read & slotBit(m) != 0 and (conn.cut_win & slotBit(m) != 0 or conn.pageVer(m) != conn.cut_ver[m])) return error.Conflict;
         }
         if (conn.membershipStale(conn.pageMembers().generation)) return error.Conflict;
-        try conn.exec("begin");
     }
 
     /// Commit what statements of a caller in autocommit mode wrote inside a

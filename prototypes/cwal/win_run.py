@@ -6,7 +6,7 @@ of that workflow are t1_native.py and t6_run.py.
 
 usage: win_run.py GROUP LOGDIR WORKDIR
 env:   CWAL_BIN (required: an integrated build with -Dtest-hooks=true),
-       MEMBERSHIP_BIN and ZOVA_CLI (group membership; see torture.py), JOBS
+       MEMBERSHIP_BIN and ZOVA_CLI (the membership groups; see torture.py), JOBS
        (default: CPU count), SECTION_TIMEOUT seconds per step (default 9000).
 Exits non-zero when a step fails, reports no runs, or misses a mutation.
 """
@@ -33,8 +33,21 @@ GROUPS = {
     "nsem-8": [(["nsem"], [8]), (["nsemcrash"], [8])],
     "allevents-3": [(["allevents", "recchain"], [3])],
     "allevents-8": [(["allevents", "recchain"], [8])],
-    "allevents-31": [(["allevents"], [31])],
-    "membership": [(["bind"], []), (["unbind"], []), (["split"], []), (["dirsync"], []), (["churn"], [])],
+    "allevents-31-1": [(["allevents"], [31])],
+    "allevents-31-2": [(["allevents"], [31])],
+    "membership-bind-1": [(["bind"], [])],
+    "membership-bind-2": [(["bind"], [])],
+    "membership-unbind": [(["unbind"], [])],
+    "membership-split": [(["split"], [])],
+    "membership-rest": [(["dirsync"], []), (["churn"], [])],
+}
+
+# Halves of a section that needs more than SECTION_TIMEOUT on a slow runner.
+SHARDS = {
+    "allevents-31-1": "1/2",
+    "allevents-31-2": "2/2",
+    "membership-bind-1": "1/2",
+    "membership-bind-2": "2/2",
 }
 
 # A mutation and the torture.py sections and options that catch it, in at most
@@ -77,8 +90,9 @@ def main():
     timeout = int(os.environ.get("SECTION_TIMEOUT") or 9000)
     r = Runs(sys.argv[2], sys.argv[3], [], timeout)
     say(f"GROUP {group} BIN {binary} jobs={jobs} timeout={timeout}s")
+    part = ["--shard", SHARDS[group]] if group in SHARDS else []
     for sections, files in GROUPS.get(group, []):
-        r.opts = ["--jobs", jobs] + (["--files", *map(str, files)] if files else [])
+        r.opts = ["--jobs", jobs, *part] + (["--files", *map(str, files)] if files else [])
         r.step(f"{sections[0]}.log", sections, files=files)
     if group == "mutations":
         for mutation, sections, opts in MUTATIONS:

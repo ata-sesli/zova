@@ -504,6 +504,42 @@ pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []co
     report.issues = try issues.toOwnedSlice(allocator);
 }
 
+/// The trigram documents that salvage left out (#708), so that the
+/// application can put their text again. At most `issue_limit` names.
+pub fn addLeftOutDocumentsIssue(allocator: std.mem.Allocator, source: *zova.Database, destination: *zova.Database, count: u64, report: *DiagnosticReport) !void {
+    var detail: std.Io.Writer.Allocating = .init(allocator);
+    defer detail.deinit();
+    const writer = &detail.writer;
+    try writer.print("{d} trigram document(s) are left out, because they are incomplete or malformed; put their text again:", .{count});
+
+    var documents = try source.prepare("select index_name, document_id from _zova_ext_trgm_documents order by index_name, document_id");
+    defer documents.deinit();
+    var copied = try destination.prepare("select 1 from _zova_ext_trgm_documents where index_name = ? and document_id = ?");
+    defer copied.deinit();
+    var named: usize = 0;
+    while (named < report.issue_limit and try documents.step() == .row) {
+        const index_name = documents.columnText(0);
+        const document_id = documents.columnText(1);
+        if (!std.unicode.utf8ValidateSlice(index_name) or !std.unicode.utf8ValidateSlice(document_id)) continue;
+        try copied.reset();
+        try copied.bindText(1, index_name);
+        try copied.bindText(2, document_id);
+        if (try copied.step() == .row) continue;
+        try writer.print(" {s} (index {s})", .{ document_id, index_name });
+        named += 1;
+    }
+    if (named < count) try writer.print(" and {d} more", .{count - named});
+
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    try addDiagnosticIssue(allocator, report, &issues, .extension, "trgm_documents_left_out", detail.written(), null, null, null, null, null);
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
 /// Row 0 of a member's `_zova_cwal_marker`, or null without one.
 fn memberMarkerTxn(allocator: std.mem.Allocator, db: *zova.Database, schema: []const u8) !?i64 {
     const sql = try std.fmt.allocPrintSentinel(allocator, "select txn from {s}._zova_cwal_marker where k = 0", .{schema}, 0);

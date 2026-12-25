@@ -274,8 +274,14 @@ a single file included, with `BoundStoreInvalid` and a message naming the
 member and its journal mode, and it changes no file. Such a set was not
 written by a supported native build; recreate it, for example by migrating
 its 1.x original or restoring a backup made by a supported build. The
-browser package keeps its own journal mode and is not checked. `zova info` reports the set's
-commit protocol.
+browser package keeps its own journal mode and is not checked.
+
+A CWAL handle refuses to change `journal_mode`, with SQLite's `not
+authorized` error. It refuses to change `application_id` in the same way, and
+the error message says why: Zova marks the main file of a CWAL set with it.
+Without the mark the set would open as plain WAL, or not at all with
+replication enabled. Reading `application_id` works. `zova info` reports the
+set's commit protocol.
 
 Without the cross-file commit protocol, a plain-WAL set gives up two
 guarantees that the protocol keeps:
@@ -669,6 +675,15 @@ On a CWAL set, also:
   transaction, as in SQLite. `BEGIN IMMEDIATE` waits up to the busy timeout for
   the other members; if it fails, the write goes on. Zova write calls and
   savepoints fail with `Busy` there.
+- **A write to `TEMP` tables only** that reads the set, such as
+  `create temp table … as select …`, reads every member at one commit, as a query
+  does, and other handles can go on writing. With `RETURNING`, it keeps that view
+  until it ends: a SQL write on the handle, or `BEGIN IMMEDIATE`, fails with
+  `Conflict` if another handle has committed to a member it needs since the
+  statement started. A SQL write that succeeds becomes a part of the statement,
+  which then fails with `Conflict` at its end if another handle changed any
+  member. Zova calls that write, and savepoints, fail with `Busy` there. To
+  avoid all of this, read the rows to the end before you write.
 - **A rollback while a write has rows left** undoes that write, but the statement
   stays open: also after a `Conflict` ended the transaction, and whether the
   write started before or after `BEGIN`. The handle keeps its reservations, a

@@ -310,6 +310,11 @@ the mutations it lists, for
 no runs on a file count it was given, or when a mutation is not caught. It
 also runs on Linux and macOS.
 
+`torture.py --shard I/N` runs part I of N of the N-file crash points and of
+`bind`, `unbind` and `split`. All N parts together test what one run without
+it does. `win_run.py` halves the sections that are too long for one Windows
+job that way.
+
 `zig-out/bin/cwal` commands: `seed`, `writer`, `reader`, `check`, `recover`,
 `state` (prints the seqlock page), `bench`, `benchrw`, and for sets of 2 to
 32 files (`--files N`) `nseed`, `nwriter`, `nwriters` (competing writer
