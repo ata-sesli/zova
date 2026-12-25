@@ -2304,9 +2304,9 @@ typedef struct zova_database_list_index_builds_request {
  *
  * Bind, split and unbind need a read-write main database handle
  * (ZOVA_READ_ONLY) outside an explicit transaction
- * (ZOVA_OBJECT_TRANSACTION_ACTIVE), under either commit protocol, on a set
- * without replication (ZOVA_MISUSE). Changing an object store also needs no
- * live object writers or readers on the handle (ZOVA_MISUSE). In CWAL mode a
+ * (ZOVA_OBJECT_TRANSACTION_ACTIVE), under either commit protocol, with or
+ * without replication. Changing an object store also needs no live object
+ * writers or readers on the handle (ZOVA_MISUSE). In CWAL mode a
  * bound store that was not writable when the handle opened the set can fail a
  * bind and a split with ZOVA_READ_ONLY; the message names it and nothing is
  * changed.

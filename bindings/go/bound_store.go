@@ -169,7 +169,7 @@ func RelocateStores(path string, moves []StoreMove, busyTimeoutMS uint32) ([]int
 //
 // BindStore, SplitStore and UnbindStore need a read-write handle
 // (StatusReadOnly) outside a transaction (StatusObjectTransactionActive),
-// under either commit protocol, on a set without replication (StatusMisuse).
+// under either commit protocol, with or without replication.
 // Changing an object store also needs no open object writers or readers
 // (StatusMisuse).
 func (db *DB) BindStore(role StoreRole, path string) error {
