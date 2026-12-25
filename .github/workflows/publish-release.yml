@@ -65,6 +65,21 @@ jobs:
           test "$version" = "$javascript_version"
           test "$version" = "$(node -p "require('./bindings/wasm/package.json').version")"
 
+      # The process-kill, macOS and optimized suites run only in a full run of
+      # CI: gh workflow run ci.yml --ref <release branch>
+      - name: Require a successful full CI run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$(git rev-parse HEAD)" --status success --json databaseId,event,headBranch \
+            --jq 'map(select(.event == "workflow_dispatch" or (.event == "push" and (.headBranch | startswith("release/")))))[0].databaseId // empty')"
+          if [ -z "$run" ]; then
+            echo "no successful full CI run of $(git rev-parse HEAD)" >&2
+            exit 1
+          fi
+          echo "full CI run $run"
+
       - name: Require successful browser-verified artifact run
         env:
           GH_TOKEN: ${{ github.token }}
