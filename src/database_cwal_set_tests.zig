@@ -1830,3 +1830,60 @@ test "switching a CWAL set to plain WAL writes each store's epoch into main" {
     try std.testing.expectEqual(cwal_epoch + 1, try storeEpoch(&db));
     try std.testing.expectEqual(@as(i64, @intCast(cwal_epoch + 1)), try mainBindingEpoch(&db));
 }
+
+test "a checkpoint names a query that an ended transaction left open (#702)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |set| {
+        for ([_][:0]const u8{ "commit", "rollback" }) |end| {
+            errdefer std.debug.print("#702: a set {}, after {s}\n", .{ set, end });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var paths: Paths = .{};
+            try paths.init(&tmp);
+            if (set) try createCwalSet(&paths) else {
+                var created = try Database.create(paths.main);
+                defer created.deinit();
+                try created.exec("create table t(x)");
+            }
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            var other = try Database.open(paths.main);
+            defer other.deinit();
+            try db.exec("insert into t values (1), (2); create temp table kept(x); insert into kept values (1), (2)");
+            {
+                try db.exec("begin");
+                var query = try db.prepare("select x from t order by rowid");
+                defer query.deinit();
+                try std.testing.expectEqual(.row, try query.step());
+                try db.exec(end);
+                for ([_]bool{ false, true }) |committed| {
+                    if (committed) try other.exec("insert into t values (3)");
+                    inline for (std.meta.tags(zova.CheckpointMode)) |mode| {
+                        try std.testing.expectError(error.ObjectTransactionActive, db.checkpoint(mode));
+                        try std.testing.expectEqualStrings("zova: this call cannot run while a query is running on this handle; reset or finish it first", zova.takeErrorDetail(error.ObjectTransactionActive) orelse "");
+                    }
+                }
+                // The query goes on, at its own commit.
+                try std.testing.expectEqual(.row, try query.step());
+                try std.testing.expectEqual(@as(i64, 2), query.columnInt64(0));
+                try std.testing.expectEqual(.done, try query.step());
+            }
+            {
+                // So does any query, one of a TEMP table too: SQLite then
+                // keeps the read of each file that the transaction read.
+                try db.exec("begin");
+                try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
+                var temp = try db.prepare("select x from kept");
+                defer temp.deinit();
+                try std.testing.expectEqual(.row, try temp.step());
+                try db.exec(end);
+                try std.testing.expectError(error.ObjectTransactionActive, db.checkpoint(.passive));
+                try std.testing.expectEqual(.row, try temp.step());
+            }
+            const done = try db.checkpoint(.truncate);
+            try std.testing.expectEqual(@as(usize, if (set) 2 else 1), done.count);
+            for (done.entries[0..done.count]) |entry| try std.testing.expect(!entry.busy);
+            try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
+        }
+    }
+}

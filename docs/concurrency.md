@@ -1094,8 +1094,8 @@ database is written only through its own worker connection.
 - Checkpoint modes are `passive` (the default), `full`, `restart` and
   `truncate`. Members not in WAL mode report zero frames. A member whose
   checkpoint another handle kept from finishing reports `busy` instead of
-  failing the call. A checkpoint fails inside a transaction
-  (`ObjectTransactionActive`).
+  failing the call. A checkpoint fails inside a transaction, and while a query
+  on the same handle is running (`ObjectTransactionActive`).
 - The browser package keeps every writable database in `delete` mode and does
   not offer these calls.
 

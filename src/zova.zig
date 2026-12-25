@@ -3505,12 +3505,19 @@ pub const Database = struct {
     /// mode report zero frames. A member whose
     /// checkpoint could not finish because another handle held a lock reports
     /// `busy` instead of failing the call. Fails with
-    /// `ObjectTransactionActive` inside a transaction.
+    /// `ObjectTransactionActive` inside a transaction, and while a query on
+    /// this handle still reads one of the files.
     // badbox-ignore zig/autocommit-is-not-idle: `refreshStores` finds nothing to change beside a running write, which keeps other handles from changing the stores
     pub fn checkpoint(self: *Database, mode: CheckpointMode) Error!CheckpointResult {
         if (sqlite.c.sqlite3_get_autocommit(self.sqlite_db.handle) == 0) return transactionActive(&self.sqlite_db);
-        try self.refreshStores();
         var buffer: [max_set_members]wal_mode.Member = undefined;
+        // A query left open by a transaction that has ended still reads its
+        // files, and SQLite does not checkpoint a file that this connection
+        // reads (#702).
+        for (self.setMembers(&buffer)) |member| {
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
+        }
+        try self.refreshStores();
         var result: CheckpointResult = .{};
         // A CWAL writer checkpoints through the engine; a CWAL reader's
         // direct checkpoint is refused by the VFS and reports busy.
