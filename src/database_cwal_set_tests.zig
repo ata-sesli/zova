@@ -747,7 +747,7 @@ test "raw SQL VACUUM on a CWAL handle fails and leaves the set valid" {
     try crossCommit(&db, 2);
 }
 
-test "a refused cross-file commit returns Misuse through exec and through a statement" {
+test "COMMIT in SQL text saves both files; one statement that writes two is refused, through exec and through a statement" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -757,21 +757,38 @@ test "a refused cross-file commit returns Misuse through exec and through a stat
 
     var db = try Database.open(paths.main);
     defer db.deinit();
-    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-    for (0..2) |way| {
-        try db.exec("begin");
-        try db.exec("insert into t values (1)");
-        try db.putVector("v", "1", .{ .f32 = &.{ 1, 2 } });
-        if (way == 0) {
-            try std.testing.expectError(error.Misuse, db.exec("commit"));
-        } else {
-            var commit = try db.sqlite_db.prepare("commit");
-            defer commit.deinit();
-            try std.testing.expectError(error.Misuse, commit.step());
+    var other = try Database.open(paths.main);
+    defer other.deinit();
+    const run = struct {
+        fn run(on: *Database, sql: [:0]const u8, prepared: bool) !void {
+            if (!prepared) return on.exec(sql);
+            var stmt = try on.sqlite_db.prepare(sql);
+            defer stmt.deinit();
+            try std.testing.expectEqual(.done, try stmt.step());
         }
+    }.run;
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    for ([_]bool{ false, true }, [_][:0]const u8{ "1", "2" }, 1..) |prepared, id, i| {
+        try db.exec("begin");
+        try db.exec(if (prepared) "insert into t values (2)" else "insert into t values (1)");
+        try db.putVector("v", id, .{ .f32 = &.{ 1, 2 } });
+        try run(&db, "commit", prepared);
         try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
-        try std.testing.expect(!try expectWhole(&db, 1));
+        try std.testing.expect(try expectWhole(&other, @intCast(i)));
     }
+
+    // Outside a transaction, nothing can write the markers before this commit.
+    try db.exec("create table vector_store.copies(x); create temp trigger copy after insert on t begin insert into copies values (new.x); end");
+    for ([_]bool{ false, true }) |prepared| {
+        try std.testing.expectError(error.Misuse, run(&db, "insert into t values (3)", prepared));
+        try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+        for ([_]*Database{ &db, &other }) |handle| {
+            try std.testing.expectEqual(0, try queryCount(handle, "select (select count(*) from t where x = 3) + (select count(*) from vector_store.copies)"));
+        }
+    }
+    // The same write in a transaction is saved.
+    try db.exec("begin; insert into t values (3); commit");
+    try std.testing.expectEqual(2, try queryCount(&other, "select (select count(*) from t where x = 3) + (select count(*) from vector_store.copies)"));
 }
 
 fn expectIntegrity(db: *Database) !void {
