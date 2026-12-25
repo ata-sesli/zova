@@ -347,7 +347,7 @@ fn migrateDryRun(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !u8 {
-    var plan = zova.planMigration(allocator, source_z, dest_z, .{ .verify = parsed.verify }, ctx.registry) catch |err| {
+    var plan = zova.planMigration(allocator, source_z, dest_z, .{ .verify = parsed.verify, .commit_protocol = if (parsed.plain_wal) .plain_wal else .cwal }, ctx.registry) catch |err| {
         return openErrorFormat(stderr, "migrate", parsed.format, err);
     };
     defer plan.deinit(allocator);
@@ -417,7 +417,7 @@ fn writeMigrateDryRun(
                 if (member.destination_exists) try writer.writeAll(" [destination exists]");
                 try writer.writeAll("\n");
             }
-            try writer.print("recovery_directory: {s}{s}\n", .{ plan.recovery_directory, if (plan.recovery_directory_exists) " [exists]" else "" });
+            if (plan.recovery_directory.len > 0) try writer.print("recovery_directory: {s}{s}\n", .{ plan.recovery_directory, if (plan.recovery_directory_exists) " [exists]" else "" });
             try writer.print("copy_bytes: {d}\n", .{copy_bytes});
             if (free_bytes) |available| {
                 try writer.print("destination_free_bytes: {d}\n", .{available});
@@ -472,7 +472,7 @@ fn writeMigrateDryRun(
             }
             try writer.writeAll(if (plan.members.len == 0) "],\n" else "\n  ],\n");
             try writer.writeAll("  \"recovery_directory\": ");
-            try writeJsonString(writer, plan.recovery_directory);
+            if (plan.recovery_directory.len > 0) try writeJsonString(writer, plan.recovery_directory) else try writer.writeAll("null");
             try writer.print(",\n  \"recovery_directory_exists\": {},\n", .{plan.recovery_directory_exists});
             try writer.print("  \"copy_bytes\": {d},\n", .{copy_bytes});
             try writer.print("  \"reclaimable_bytes\": {d},\n", .{reclaimable});

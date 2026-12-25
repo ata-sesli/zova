@@ -136,12 +136,10 @@ pub const CopyFiles = struct {
         paths.deleteDestinationFile(self.main.unfinished);
     }
 
-    /// Add one bound store and check its final name,
-    /// `<main's stem>.<kind>s.<name>.zova`.
+    /// Add one bound store and check its final name (`storePath`).
     pub fn addStore(self: *CopyFiles, kind: bound_stores.StoreKind, name: []const u8) Error!void {
-        const stem = self.main.final[0 .. self.main.final.len - ".zova".len];
         const store = &self.stores[self.count];
-        store.* = try .init(std.fmt.allocPrintSentinel(allocator, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch return error.OutOfMemory, .copied_store);
+        store.* = try .init(try storePath(allocator, self.main.final, kind, name), .copied_store);
         store.kind = kind;
         store.name = store.final[store.final.len - ".zova".len - name.len ..][0..name.len];
         self.count += 1;
@@ -198,6 +196,12 @@ pub const CopyFiles = struct {
     }
 };
 
+/// The file of a copied store, `<main's stem>.<kind>s.<name>.zova`.
+pub fn storePath(gpa: std.mem.Allocator, main_path: []const u8, kind: bound_stores.StoreKind, name: []const u8) Error![:0]u8 {
+    const stem = main_path[0 .. main_path.len - ".zova".len];
+    return std.fmt.allocPrintSentinel(gpa, "{s}.{t}s.{s}.zova", .{ stem, kind, name }, 0) catch error.OutOfMemory;
+}
+
 /// What a file is for, which decides what a deleted database may have left
 /// at its final name. `create` and `convert` delete a WAL or journal, as
 /// SQLite does with one beside an empty database file.
@@ -211,6 +215,13 @@ pub const Use = enum {
         return self == .convert or self == .create;
     }
 };
+
+/// What `CopyFiles` checks before it writes a copy whose main file or store
+/// file gets the name `final`.
+pub fn checkName(final: [:0]const u8, main: bool) Error!void {
+    try paths.ensureDestinationZovaPathAvailable(final);
+    if (!paths.wasm_opfs) try refuseLeft(final, if (main) .copy else .copied_store);
+}
 
 /// Fails with `DestinationExists` when a deleted database left something at
 /// `final` that `use` does not go beside.

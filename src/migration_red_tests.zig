@@ -99,6 +99,16 @@ const format_16_state_fixtures = [_][]const u8{
     "wal-state-format-16.graphs.zova",
 };
 
+/// Files without CWAL that Zova 2.0.0-alpha.1 wrote (#687), from
+/// scripts/export-format-16-alpha1-fixtures.sh.
+const format_16_alpha1_fixtures = [_][]const u8{
+    "alpha1-named-format-16.zova",
+    "alpha1-named-format-16.objects.zova",
+    "alpha1-named-format-16.archive.objects.zova",
+    "alpha1-named-format-16.images.vectors.zova",
+    "alpha1-backup-format-16.zova",
+};
+
 const legacy_fixtures = [_][]const u8{
     "empty-format-7.zova",
     "format-8.zova",
@@ -110,7 +120,7 @@ const legacy_fixtures = [_][]const u8{
 
 /// Every retained fixture, and therefore every entry the pinned manifest must
 /// contain.
-const all_declared_fixtures = format_9_main_fixtures ++ format_9_store_fixtures ++ format_10_main_fixtures ++ format_10_store_fixtures ++ format_11_fixtures ++ format_12_fixtures ++ format_13_fixtures ++ format_14_fixtures ++ format_15_fixtures ++ format_15_cwal_fixtures ++ format_16_fixtures ++ format_16_state_fixtures ++ legacy_fixtures;
+const all_declared_fixtures = format_9_main_fixtures ++ format_9_store_fixtures ++ format_10_main_fixtures ++ format_10_store_fixtures ++ format_11_fixtures ++ format_12_fixtures ++ format_13_fixtures ++ format_14_fixtures ++ format_15_fixtures ++ format_15_cwal_fixtures ++ format_16_fixtures ++ format_16_state_fixtures ++ format_16_alpha1_fixtures ++ legacy_fixtures;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();

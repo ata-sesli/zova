@@ -267,9 +267,11 @@ It runs the same classification, destination and source/bound-store preflight
 checks as a real migration, using the same code, and reports:
 
 - every file the migration would write (the main database and each bound store
-  as `<destination stem>.<objects|vectors|graphs>.zova`), whether each
-  destination or the `<destination>.migration-recovery` directory already
-  exists;
+  as `<destination stem>.<objects|vectors|graphs>.zova`, with the store's name
+  before `.zova` for a format-16 source), whether each destination or the
+  `<destination>.migration-recovery` directory already exists. A format-16
+  source uses no such directory: `recovery_directory` is `null` with `--json`,
+  and an empty string in Zig;
 - each member's SQLite `page_size`, `page_count` and `freelist_count`, the bytes
   the copy writes (`page_count × page_size`), and the free space on the
   destination filesystem (`unknown` on platforms other than macOS and 64-bit
@@ -339,10 +341,27 @@ Every 1.x format-9 to format-15 file is a source, whatever its journal mode:
   and nothing is written. Open it once with the Zova 1.6.0 build that created
   it, close it cleanly, then migrate.
 
-A Zova 2 (format 16) source is refused with `NoMigrationPath` as well: change
-its protocol with `setCommitProtocol` instead. For both refusals the C ABI
-error message, the bindings' error message and the CLI say which case it is
-and what to do. In Zig, `zova.migrationRefusal(source)` returns the
+A Zova 2 (format 16) database without CWAL is a source too, for a CWAL
+destination: a plain-WAL set or a backup that 2.0.0-alpha.1 wrote, or a
+database file exported by the browser package.
+
+- It can have up to 30 stores under any name. The destination has each one in
+  a file of its own, `<destination stem>.<objects|vectors|graphs>.<name>.zova`,
+  with every table that was in the store file.
+- Migration takes SQLite's write lock on main and every store while it copies.
+  A write that runs elsewhere gives `Busy`. The source must be writable, and
+  its files keep their bytes.
+- A set whose switch to CWAL committed but was interrupted right after gives
+  `CommitSetNeedsRepair`: open it once for writing, which finishes the switch.
+- There is no recovery directory. A migration that is interrupted leaves files
+  whose names end in `.unfinished`, which can be deleted, and possibly finished
+  store files, but no destination main file; delete those before you repeat it.
+
+A CWAL set of format 16 is refused with `NoMigrationPath`, and so is a source
+without CWAL when the destination would have none either: change the protocol
+with `setCommitProtocol` instead. For both `NoMigrationPath` refusals the C ABI
+error message, the bindings' error message and the CLI say which case it is and
+what to do. In Zig, `zova.migrationRefusal(source)` returns the
 `MigrationRefusal` (`zova2` or `unrecovered_cwal`, each with a `message()`)
 after `NoMigrationPath`, or null for any other failure.
 
@@ -1043,6 +1062,10 @@ replaced in the copy.
   to a drive that is not NTFS, such as an exFAT USB stick. Opening it there
   fails with `ZOVA_UNSUPPORTED_FILESYSTEM`; copied to an NTFS drive it opens.
 
+A restore also reads a file without CWAL: a backup or a plain-WAL set of
+2.0.0-alpha.1, and a database file exported by the browser package. The
+restored file is a CWAL set.
+
 Other handles can commit while a set is copied. A copy of a CWAL set holds one
 committed state of every member. A copy of a plain-WAL set can hold main and
 each store at different commits
@@ -1185,6 +1208,11 @@ completed online index, and two interrupted online builds with their
 retained: a prepare's sidecar is node-local, as replication node state is.
 After these fixtures, a format-16 storage change needs explicit
 authorization.
+`alpha1-named-format-16.*` and `alpha1-backup-format-16` were written by the
+unmodified `v2.0.0-alpha.1` tag, through
+`scripts/export-format-16-alpha1-fixtures.sh`: a plain-WAL set with the named
+stores `archive` (an object store with a table of an application) and `images`
+(a vector store), and a backup, which that release wrote in plain WAL mode.
 
 `zig build check-storage-compat` is a release gate. It runs in
 `scripts/check-release.sh` and in CI, and it verifies that:
@@ -1197,7 +1225,8 @@ authorization.
   up to the current format;
 - every promised format migrates to the current format and reopens, with its
   source left byte-identical;
-- every retained current-format set opens as it is; and
+- every retained current-format set opens as it is, and one without CWAL
+  migrates to a CWAL set, with its source left byte-identical; and
 - every migratable main database is covered by the migration matrix.
 
 The check derives expectations from the declared policy, so removing a
