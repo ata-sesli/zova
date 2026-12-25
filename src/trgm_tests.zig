@@ -301,7 +301,7 @@ test "object vector and graph stores coexist through reopen and backup" {
     {
         var backup = try zova.Database.open(backup_path);
         defer backup.deinit();
-        try std.testing.expectEqual(@as(i64, 1), try countSqlRows(&backup.sqlite_db, "select count(*) from pragma_database_list"));
+        try std.testing.expectEqual(@as(i64, 1), try countSqlRows(&backup.sqlite_db, "select count(*) from pragma_database_list where name <> 'temp'"));
         try std.testing.expectEqual(@as(?zova.BoundObjectStoreInfo, null), try backup.boundObjectStore(std.testing.allocator));
         try std.testing.expectEqual(@as(?zova.BoundVectorStoreInfo, null), try backup.boundVectorStore(std.testing.allocator));
         try std.testing.expectEqual(@as(?zova.BoundGraphStoreInfo, null), try backup.boundGraphStore(std.testing.allocator));
