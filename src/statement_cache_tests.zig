@@ -326,3 +326,36 @@ test "bound vector store write statements are disposed before unbind" {
     defer a.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(f32, &.{ 5, 6 }, a.values.f32);
 }
+
+test "#688: a cached statement that was refused goes back idle and unbound" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try testingDbPath(&buffer, &tmp.sub_path, "refused.db");
+    var a = try sqlite.Database.open(path);
+    defer a.deinit();
+    try a.exec("create table t(x); insert into t values (7)");
+    var b = try sqlite.Database.open(path);
+    defer b.deinit();
+    var cache: statement_cache.Cache = .{};
+    defer cache.deinit();
+    const tag: statement_cache.Tag = @fromBackingInt(@intCast(0));
+    const sql = "select x from {s}.t where x = ?";
+    try b.exec("begin exclusive");
+    {
+        var lease = try statement_cache.acquire(&cache, &a, tag, 0, sql, "main");
+        defer lease.release();
+        try lease.statement.bindInt64(1, 7);
+        try std.testing.expectError(error.Busy, lease.statement.step());
+    }
+    try std.testing.expectEqual(1, cache.retained());
+    try b.exec("commit");
+    var lease = try statement_cache.acquire(&cache, &a, tag, 0, sql, "main");
+    defer lease.release();
+    try std.testing.expectEqual(1, cache.reuses);
+    // Nothing of the refused use is left.
+    try std.testing.expectEqual(sqlite.Step.done, try lease.statement.step());
+    try lease.statement.reset();
+    try lease.statement.bindInt64(1, 7);
+    try std.testing.expectEqual(sqlite.Step.row, try lease.statement.step());
+}

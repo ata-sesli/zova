@@ -110,6 +110,103 @@ describe("several writers on a CWAL set", () => {
     }
   });
 
+  // Closing a write with rows left commits it, and that can fail (#666).
+  test.each(["cwal", "plain_wal"])("closing a write early says why it was not saved (%s)", (protocol) => {
+    let path = cwalSet();
+    if (path === undefined) return;
+    if (protocol === "plain_wal") {
+      path = join(directory(), "plain.zova");
+      Database.createWithOptions(path, { commitProtocol: "plain_wal" }).close();
+    }
+    const db = Database.open(path);
+    try {
+      db.exec("PRAGMA foreign_keys = ON; CREATE TABLE p(a PRIMARY KEY); CREATE TABLE c(a REFERENCES p DEFERRABLE INITIALLY DEFERRED)");
+      const broken = "INSERT INTO c VALUES (1), (2) RETURNING a";
+      const write = db.prepare(broken);
+      expect(write.step()).toBe("row");
+      expect(codeOf(() => write.close())).toBe("ZOVA_CONSTRAINT");
+      expect(write.closed).toBe(true);
+      write.close();
+      // An error that a step or a reset returned is not thrown again.
+      for (const end of ["step", "reset"] as const) {
+        const again = db.prepare(broken);
+        again.step();
+        if (end === "step") again.step();
+        expect(codeOf(() => again[end]())).toBe("ZOVA_CONSTRAINT");
+        again.close();
+      }
+      const saved = db.prepare("INSERT INTO c VALUES (NULL), (NULL) RETURNING a");
+      expect(saved.step()).toBe("row");
+      saved.close();
+      expect(count(db, "SELECT count(*) FROM c")).toBe(2n);
+    } finally {
+      db.close();
+    }
+  });
+
+  // A statement refused as busy keeps its bindings and its error, runs again
+  // from its start, and takes no later write with it (#688).
+  test("a refused statement runs again and loses no write", () => {
+    const path = cwalSet();
+    if (path === undefined) return;
+    const a = Database.open(path, { busyTimeoutMs: 50 });
+    const b = Database.open(path, { busyTimeoutMs: 50 });
+    try {
+      const refused = a.prepare("INSERT INTO t VALUES (?), (?) RETURNING x");
+      refused.bindInteger(1, 7n);
+      refused.bindInteger(2, 8n);
+      b.beginImmediate();
+      expect(() => refused.step()).toThrow("database is locked");
+      b.commit();
+      a.exec("INSERT INTO t VALUES (9)");
+      expect(count(b, "SELECT count(*) FROM t WHERE x = 9")).toBe(1n);
+      for (const want of [7n, 8n]) {
+        expect(refused.step()).toBe("row");
+        expect(refused.columnInteger(0)).toBe(want);
+      }
+      expect(refused.step()).toBe("done");
+      b.beginImmediate();
+      expect(codeOf(() => refused.step())).toBe("ZOVA_BUSY");
+      b.commit();
+      refused.reset();
+      refused.close();
+      expect(count(b, "SELECT count(*) FROM t")).toBe(3n);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
+  // A write with rows left keeps its member and is saved at its end, and a
+  // write beside an open query is saved at once (#657, #658).
+  test("statements that overlap on a handle lose no write", () => {
+    const path = cwalSet();
+    if (path === undefined) return;
+    const a = Database.open(path, { busyTimeoutMs: 50 });
+    const b = Database.open(path, { busyTimeoutMs: 50 });
+    try {
+      const write = a.prepare("INSERT INTO t VALUES (1), (2) RETURNING x");
+      expect(write.step()).toBe("row");
+      expect(count(a, "SELECT count(*) FROM t")).toBe(2n);
+      expect(codeOf(() => b.exec("INSERT INTO t VALUES (9)"))).toBe("ZOVA_BUSY");
+      expect(write.step()).toBe("row");
+      expect(write.step()).toBe("done");
+      write.close();
+      b.exec("INSERT INTO t VALUES (3)");
+
+      const query = a.prepare("SELECT x FROM t");
+      expect(query.step()).toBe("row");
+      a.exec("INSERT INTO t VALUES (4)");
+      expect(count(b, "SELECT count(*) FROM t")).toBe(4n);
+      putVector(b, "beside");
+      query.close();
+      expect(count(b, "SELECT count(*) FROM t")).toBe(4n);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
   test("a forced conflict throws ZOVA_CONFLICT until the rollback", () => {
     const path = cwalSet();
     if (path === undefined) return;

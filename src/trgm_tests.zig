@@ -931,8 +931,6 @@ test "#673: a trigram put, delete or index drop happens completely or not at all
         "zova_trgm_delete('x', 'a')",
         "zova_trgm_drop_index('x')",
     }) |call| for ([_]TrgmCall{ .select, .trigger, .insert_select, .values, .update }) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
-        // On CWAL the function's writes end the outer write (#657).
-        if (protocol == .cwal and by != .select and by != .trigger and !in_transaction) continue;
         var at: usize = 1;
         var bad: usize = 0;
         while (true) : (at += 1) {

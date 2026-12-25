@@ -255,7 +255,8 @@ await select.finalize();
 `prepare()` compiles one statement and reports `parameterCount` and `columns`.
 `query()` rebinds, runs to completion and returns every row. `iterate()` fetches
 rows in batches (256 by default) and resets the statement when the loop ends
-or is abandoned. A statement has one cursor: do not start a second `query()` or
+or is abandoned. If it writes (`INSERT … RETURNING`), read it to the end: an
+abandoned loop does not report that the write could not be saved. A statement has one cursor: do not start a second `query()` or
 `iterate()` on the same statement before the first finishes. Rows not yet
 fetched reflect later writes on the same database as SQLite defines. Statements
 prepared inside a transaction remain usable after it. `finalize()` is idempotent;

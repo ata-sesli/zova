@@ -3826,6 +3826,18 @@ zova_status zova_database_migrate_with_progress(const zova_database_migrate_prog
  * Parameter indexes are 1-based. Column indexes are 0-based. Text and blob
  * bind inputs are borrowed for the call; column text/blob outputs are owned by
  * Zova and must be freed with zova_text_free or zova_buffer_free.
+ *
+ * A write that returns rows (RETURNING) is saved once its last step returned
+ * ZOVA_STEP_DONE, or by zova_statement_reset or zova_statement_finalize
+ * before that. An error from any of them means that it is not saved. Finalize
+ * releases the statement even when it returns an error.
+ *
+ * A statement that is refused before its first row (ZOVA_BUSY,
+ * ZOVA_BUSY_SNAPSHOT, ZOVA_CONFLICT) is already reset and keeps its bindings:
+ * the next step runs it from its start, and zova_statement_reset returns
+ * ZOVA_OK. So is a COMMIT that fails on a deferred foreign key: only the step
+ * returns ZOVA_CONSTRAINT, not a later reset or finalize, and the transaction
+ * stays open.
  */
 zova_status zova_statement_finalize(zova_statement *statement);
 zova_status zova_statement_step(const zova_statement_step_request *request);

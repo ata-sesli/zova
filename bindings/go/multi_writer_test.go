@@ -235,3 +235,105 @@ func TestAPlainWALPoolKeepsOneWriter(t *testing.T) {
 		t.Fatalf("WriterCount = %d, want 1", pool.WriterCount())
 	}
 }
+
+// A write with rows left keeps its member and is saved at its end, and a
+// write beside an open query is saved at once (#657, #658).
+func TestStatementsThatOverlapOnAHandleLoseNoWrite(t *testing.T) {
+	path := cwalSet(t)
+	a := openWriter(t, path, 50)
+	b := openWriter(t, path, 50)
+	step := func(stmt *Stmt, want Step) {
+		t.Helper()
+		if got, err := stmt.Step(); err != nil || got != want {
+			t.Fatalf("Step = %v, %v; want %v", got, err, want)
+		}
+	}
+	write, err := a.Prepare("insert into t values (1), (2) returning x")
+	must(t, err)
+	step(write, StepRow)
+	if got := queryInt(t, a, "select count(*) from t"); got != 2 {
+		t.Fatalf("rows on the writing handle = %d, want 2", got)
+	}
+	wantStatus(t, b.Exec("insert into t values (9)"), StatusBusy, "a write beside another handle's open write")
+	step(write, StepRow)
+	step(write, StepDone)
+	must(t, write.Close())
+	must(t, b.Exec("insert into t values (3)"))
+
+	query, err := a.Prepare("select x from t")
+	must(t, err)
+	step(query, StepRow)
+	must(t, a.Exec("insert into t values (4)"))
+	if got := queryInt(t, b, "select count(*) from t"); got != 4 {
+		t.Fatalf("rows while the query is open = %d, want 4", got)
+	}
+	must(t, putVector(b, "beside"))
+	must(t, query.Close())
+	if got := queryInt(t, b, "select count(*) from t"); got != 4 {
+		t.Fatalf("rows = %d, want 4", got)
+	}
+
+	// Closing a write early saves it, or says that it did not.
+	write, err = a.Prepare("insert into t select count(*) from t returning x")
+	must(t, err)
+	step(write, StepRow)
+	must(t, write.Close())
+	if got := queryInt(t, b, "select count(*) from t"); got != 5 {
+		t.Fatalf("rows after an early close = %d, want 5", got)
+	}
+
+	must(t, a.Exec("pragma foreign_keys = on; create table p(a primary key); create table c(a references p deferrable initially deferred)"))
+	write, err = a.Prepare("insert into c values (1), (2) returning a")
+	must(t, err)
+	step(write, StepRow)
+	wantStatus(t, write.Close(), StatusConstraint, "closing a write that breaks a foreign key")
+	if err := write.Close(); err == nil {
+		t.Fatal("the statement is still open after a failed close")
+	}
+	if got := queryInt(t, a, "select count(*) from c"); got != 0 {
+		t.Fatalf("rows = %d, want 0", got)
+	}
+}
+
+// A statement refused as busy keeps its bindings and its error, runs again
+// from its start, and takes no later write with it (#688).
+func TestARefusedStatementRunsAgainAndLosesNoWrite(t *testing.T) {
+	path := cwalSet(t)
+	a := openWriter(t, path, 50)
+	b := openWriter(t, path, 50)
+	refused, err := a.Prepare("insert into t values (?), (?) returning x")
+	must(t, err)
+	must(t, refused.BindInt64(1, 7))
+	must(t, refused.BindInt64(2, 8))
+	must(t, b.BeginImmediate())
+	_, err = refused.Step()
+	wantStatus(t, err, StatusBusy, "a write beside another handle's transaction")
+	if !strings.Contains(err.Error(), "database is locked") {
+		t.Fatalf("error = %q, want SQLite's message", err)
+	}
+	must(t, b.Commit())
+	must(t, a.Exec("insert into t values (9)"))
+	if got := queryInt(t, b, "select count(*) from t where x = 9"); got != 1 {
+		t.Fatalf("rows written after the refused statement = %d, want 1", got)
+	}
+	for _, want := range []int64{7, 8} {
+		if step, err := refused.Step(); err != nil || step != StepRow {
+			t.Fatalf("Step = %v, %v; want a row", step, err)
+		}
+		if got, err := refused.ColumnInt64(0); err != nil || got != want {
+			t.Fatalf("x = %d, %v; want %d", got, err, want)
+		}
+	}
+	if step, err := refused.Step(); err != nil || step != StepDone {
+		t.Fatalf("Step = %v, %v; want done", step, err)
+	}
+	must(t, b.BeginImmediate())
+	_, err = refused.Step()
+	wantStatus(t, err, StatusBusy, "a second refusal")
+	must(t, b.Commit())
+	must(t, refused.Reset())
+	must(t, refused.Close())
+	if got := queryInt(t, b, "select count(*) from t"); got != 3 {
+		t.Fatalf("rows = %d, want 3", got)
+	}
+}
