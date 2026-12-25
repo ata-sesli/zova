@@ -35,19 +35,18 @@ GROUPS = {
     "allevents-8": [(["allevents", "recchain"], [8])],
     "allevents-31-1": [(["allevents"], [31])],
     "allevents-31-2": [(["allevents"], [31])],
-    "membership-bind-1": [(["bind"], [])],
-    "membership-bind-2": [(["bind"], [])],
-    "membership-unbind": [(["unbind"], [])],
+    **{f"membership-bind-{i}": [(["bind"], [])] for i in range(1, 5)},
+    **{f"membership-unbind-{i}": [(["unbind"], [])] for i in range(1, 4)},
     "membership-split": [(["split"], [])],
     "membership-rest": [(["dirsync"], []), (["churn"], [])],
 }
 
-# Halves of a section that needs more than SECTION_TIMEOUT on a slow runner.
+# Parts of a section that needs more than SECTION_TIMEOUT on a slow runner.
 SHARDS = {
     "allevents-31-1": "1/2",
     "allevents-31-2": "2/2",
-    "membership-bind-1": "1/2",
-    "membership-bind-2": "2/2",
+    **{f"membership-bind-{i}": f"{i}/4" for i in range(1, 5)},
+    **{f"membership-unbind-{i}": f"{i}/3" for i in range(1, 4)},
 }
 
 # A mutation and the torture.py sections and options that catch it, in at most
