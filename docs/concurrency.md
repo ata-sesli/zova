@@ -684,6 +684,57 @@ begins and keeps it until the transaction ends:
   [Pool: writers and readers](#pool-writers-and-readers). Its writers follow
   these same rules.
 
+#### Running a transaction again
+
+After a `Conflict`, roll back and run the whole transaction again, its reads
+included: what it read may have changed. For example in Python:
+
+```python
+def move_points(db, source, target, points, attempts=10):
+    for attempt in range(attempts):
+        try:
+            db.begin()
+            db.exec(f"update accounts set points = points - {int(points)} where id = {int(source)}")
+            db.exec(f"update accounts set points = points + {int(points)} where id = {int(target)}")
+            db.commit()
+            return
+        except zova.ZovaError as error:
+            try:
+                db.rollback()
+            except zova.ZovaError:
+                pass  # begin failed, so no transaction was open
+            if error.status_name not in ("ZOVA_CONFLICT", "ZOVA_BUSY") or attempt + 1 == attempts:
+                raise
+```
+
+Limit the attempts, and use `beginImmediate` for a transaction that keeps losing.
+A `Conflict` from `begin` itself means that an older query is still open on the
+handle; trying again does not help until that query is finished or closed.
+
+#### What CWAL costs
+
+Measured for the 2.0 pre-releases on one Linux computer (btrfs on an SSD) against
+the same database in plain WAL mode, which works like 1.x's WAL mode. Take them
+as proportions, not as promises:
+
+| | CWAL | Plain WAL |
+| --- | --- | --- |
+| Small commit, one file | 4.8 ms | 4.9 ms |
+| Commit of 1,000 writes, one file | 9.4 ms | 9.8 ms |
+| Open, one file, no other handle open | 8 to 9 ms | about 3 to 5 ms |
+| Open after a crash, one file | about twice plain WAL | |
+| Open after a crash, 30 stores | 224 ms | 48 ms |
+
+- **Commits.** Each file that a transaction writes is synced to disk once, under
+  both protocols. A write to a bound store syncs that store only; plain WAL also
+  syncs the main file.
+- **Opening** syncs a small shared file once when no other handle has the database
+  open. Keep a handle open, or use a pool, instead of opening the database for
+  each operation.
+- **macOS.** Each of these syncs is an `F_FULLFSYNC`, which also empties the
+  drive's own cache and is slower than an ordinary `fsync`.
+- **Windows** has not been measured.
+
 ### Statements that overlap on one handle
 
 One handle can step a statement while another has rows left: a write inside a
@@ -792,8 +843,9 @@ size leaves the transaction in doubt.
    usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
    and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
-   success its changes are durable but invisible, and every member it wrote
-   is held until the transaction is resolved. Without an open preparable
+   success its changes are durable but invisible, and every member it
+   declared, for reading or writing, is held until the transaction is
+   resolved: see [Holds and Busy](#holds-and-busy). Without an open preparable
    transaction it fails with `Misuse`, and any other open transaction stays
    open.
 3. `resolvePrepared(xid, commit | abort)` records the decision and releases
@@ -972,7 +1024,16 @@ unresolved prepared transaction is never discarded.
 
 ### Holds and Busy
 
-While a transaction is prepared, the members it wrote are held.
+While a transaction is prepared, every member it declared is held, also one
+that it did not write. Declare a member only when the transaction needs it:
+declaring main as a read, for example, stops every write to main until the
+transaction is resolved.
+
+| Beside a prepared transaction | A member it wrote | A member it declared but did not write |
+|---|---|---|
+| Reads | go on, and see the last committed state | go on |
+| Writes | `Busy` | `Busy` |
+| Preparing another transaction that declared the member and did not write it | `Busy` | goes on |
 
 - A prepared-member write refusal returns ZOVA_BUSY immediately, regardless of the configured busy timeout.
 - The transaction remains open and may continue operating on other members, subject to normal isolation checks.
