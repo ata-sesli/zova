@@ -1601,6 +1601,7 @@ const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
     .{ .name = "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again", .part = 5 },
     .{ .name = "A2: power loss at every event of an enable and a disable leaves the set wholly enabled or wholly disabled", .part = 5 },
     .{ .name = "retention killed at every event: acknowledgements, forgets and expiries are durable before any segment goes, and no segment a standby needs is lost", .part = 5 },
+    .{ .name = "#710 the second database's bind killed or without power at each event: it loses no reported step to the first one's open", .part = 5 },
     .{ .name = "#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store", .part = 1 },
     .{ .name = "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on", .part = 2 },
     .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 4 },

@@ -86,6 +86,9 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
             filesystem.setDetail(error.ReadOnly, "{s} is not writable", .{move.path});
             return error.ReadOnly;
         }
+        // Reads the file, so it refuses a directory, which has several links on
+        // most file systems, before the link count does.
+        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseMemberOutOfWal(move.path, "rollback");
         const file = cwal.fileId(move.path) orelse return error.CantOpen;
         if (file.links > 1) {
             filesystem.setDetail(error.MemberOwned, "{s} has more than one hard link", .{move.path});
@@ -94,7 +97,6 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
         for (moves[0..i]) |other| {
             if (cwal.fileId(other.path)) |o| if (o.same(file)) return error.InvalidArgument;
         }
-        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseMemberOutOfWal(move.path, "rollback");
     }
     // Main's database file, without its WAL, can lack the row of a new bind;
     // `verify` reads through the WAL. Either file can also be torn by an
