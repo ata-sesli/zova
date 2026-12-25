@@ -1232,6 +1232,10 @@ graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
 
+A salvage inserts graph nodes and edges again, so they get new keys. An
+application that has stored node or edge keys must read them again from the
+salvaged database. A split, a backup, a compact and a restore keep the keys.
+
 Diagnostics also include extension health. Unknown `_zova_ext_*` storage and
 corrupt `trgm` private tables are
 reported as extension issues without printing indexed text or private schema
