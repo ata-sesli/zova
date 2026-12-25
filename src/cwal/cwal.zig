@@ -10514,6 +10514,8 @@ pub const Conn = struct {
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         conn.rolled_back = true;
+        // What follows is not the transaction that declared it (#739).
+        conn.declared = null;
         if (conn.writer) |stmt| {
             // Raw SQLite calls can finalize a statement unseen.
             var listed = c.sqlite3_next_stmt(conn.db, null);

@@ -1,5 +1,6 @@
 //! A Zova call that fails on a CWAL handle leaves the handle as it was: no
-//! transaction is open that the caller would have to roll back (#738). Built
+//! transaction is open that the caller would have to roll back (#738), and
+//! what the call declared does not bind what comes after it (#739). Built
 //! with CWAL's test hooks (build.zig: test-cwal-membership-2).
 
 const std = @import("std");
@@ -76,4 +77,30 @@ test "#738: a call that fails with Conflict in the caller's transaction still bl
             }), "1- 2- 3- 8a 9b");
         };
     }
+}
+
+test "#739: what a failed call declared does not bind the next statements" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const in_store = "insert into vector_store.v values (9)";
+    try expectPlay(&.{
+        .{ 'a', "delete", "", "ObjectNotFound" },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", in_store, ok },
+        .{ 'a', "drop", "", ok },
+        .{ 'b', "one", "select count(*) from vector_store.v", "3" },
+    }, "1- 2- 3-");
+    // No transaction is open: this panicked in Debug.
+    try expectPlay(&.{
+        .{ 'a', "delete", "", "ObjectNotFound" },
+        .{ 'a', "one", "select count(*) from vector_store.v", "2" },
+        .{ 'a', "commit", "", "SqliteError" },
+    }, "1- 2- 3-");
+    // In SQL text, and for a transaction that the caller rolls back.
+    try expectPlay(&.{
+        .{ 'a', "immediate", "", ok },
+        .{ 'a', "exec", "insert into r values (7, 'a'); rollback", ok },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", in_store, ok },
+        .{ 'a', "drop", "", ok },
+    }, "1- 2- 3-");
 }
