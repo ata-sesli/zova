@@ -274,8 +274,14 @@ a single file included, with `BoundStoreInvalid` and a message naming the
 member and its journal mode, and it changes no file. Such a set was not
 written by a supported native build; recreate it, for example by migrating
 its 1.x original or restoring a backup made by a supported build. The
-browser package keeps its own journal mode and is not checked. `zova info` reports the set's
-commit protocol.
+browser package keeps its own journal mode and is not checked.
+
+A CWAL handle refuses to change `journal_mode`, with SQLite's `not
+authorized` error. It refuses to change `application_id` in the same way, and
+the error message says why: Zova marks the main file of a CWAL set with it.
+Without the mark the set would open as plain WAL, or not at all with
+replication enabled. Reading `application_id` works. `zova info` reports the
+set's commit protocol.
 
 Without the cross-file commit protocol, a plain-WAL set gives up two
 guarantees that the protocol keeps:

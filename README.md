@@ -1534,7 +1534,8 @@ Zova does not hide SQLite. SQL remains SQLite SQL, and PRAGMAs remain applicatio
 policy, with one exception: `journal_mode`. Native databases use WAL mode, and
 Zova refuses to open one with a file in any other mode. A plain-WAL database keeps
 SQLite's locking; a CWAL set, the default, adds locks of its own so that several
-writers can commit at once.
+writers can commit at once. A CWAL set also refuses PRAGMAs that would take a file
+out of its protocol, such as a change of `application_id`, which marks the set.
 
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11
 private graph and vector cascades remain enforced. Files Zova creates use

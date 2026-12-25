@@ -315,6 +315,9 @@ pub const Coordinator = struct {
     /// gate refused for being outside the open transaction's declared
     /// footprint (#313), written into `buffer`, or null for another misuse.
     footprint_violation: *const fn (context: *anyopaque, buffer: []u8) ?[]const u8,
+    /// After SQLITE_AUTH: why the protocol refused the statement, or null
+    /// when it did not or has nothing to add to SQLite's message.
+    denied_reason: *const fn (context: *anyopaque) ?[:0]const u8,
     /// Set the authorizer the protocol consults after its own checks.
     set_authorizer: *const fn (context: *anyopaque, callback: ?Authorizer, user: ?*anyopaque) void,
     /// Run a `savepoint` statement, `sql`, which starts a transaction when
@@ -464,6 +467,11 @@ fn failed(handle: *c.sqlite3, rc: c_int) Error {
         if (coordinatorOf(handle)) |co| {
             var buffer: [256]u8 = undefined;
             if (co.footprint_violation(co.context, &buffer)) |text| return recordFailureText(handle, error.Misuse, text);
+        }
+    }
+    if (rc & 0xff == c.SQLITE_AUTH) {
+        if (coordinatorOf(handle)) |co| {
+            if (co.denied_reason(co.context)) |text| _ = c.sqlite3_set_errmsg(handle, rc, text);
         }
     }
     return recordFailure(handle, mapResultCode(rc));
