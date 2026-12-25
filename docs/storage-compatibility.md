@@ -111,8 +111,9 @@ A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
 
 `enableReplication` runs on a CWAL writer with the set alone. If a deleted
 database left a `-zwal` file with commits at the name of a file of the set, it
-fails with `CommitSetNeedsRepair` and changes nothing. Otherwise it goes on in
-this order:
+fails with `CommitSetNeedsRepair` and changes nothing. If the process cannot
+write a file or directory of the set, it fails with `ReadOnly` and changes
+nothing. Otherwise it goes on in this order:
 
 1. Remove any leftover `<main>-repl/` directory.
 2. Write the node state `<main>-node` with role `enabling` and a new history

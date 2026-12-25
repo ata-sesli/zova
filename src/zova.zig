@@ -1748,7 +1748,7 @@ pub const Database = struct {
         // the sidecar's (#363): the layout does not apply to it.
         if (!cwal_set.isStandby(conn) and try cwal_set.replicationLayout(conn, &raw) == .interrupted) {
             if (!cwal_set.isWriter(conn)) {
-                filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
+                if (!cwal_set.unwritableTransitionDetail(conn, error.CommitSetNeedsRepair)) filesystem.setDetail(error.CommitSetNeedsRepair, "an enable or disable of replication was interrupted; open the set read-write once, with no other handle open, to roll it back", .{});
                 return error.CommitSetNeedsRepair;
             }
             if (cwal_set.mutated("reenable-before-rollback")) try cwal_set.translatePrepares(conn);
@@ -2081,7 +2081,9 @@ pub const Database = struct {
     /// or repair the set. A `<file>-zwal` with commits that a deleted
     /// database left at the name of a member also fails it before anything
     /// changes (`CommitSetNeedsRepair`, with a detail naming the file): move
-    /// that file away. Nothing to do on an enabled set. A crash at any step is rolled back by the
+    /// that file away. So does a file or directory of the set that this
+    /// process cannot write (`ReadOnly`, with a detail naming it). Nothing to
+    /// do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         // First: once the transition has begun, the handle has no tracker.
@@ -2092,7 +2094,7 @@ pub const Database = struct {
         cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &left_wal) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged or left_wal;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.ReadOnly or left_wal;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -2104,7 +2106,9 @@ pub const Database = struct {
     /// every file, and return main to `commit_protocol = 'cwal-2'`; then
     /// open the set again through this handle. Preconditions as
     /// `enableReplication`, and `Busy` while a prepared transaction is
-    /// outstanding. Nothing to do on a set without replication.
+    /// outstanding. A file or directory of the set that this process cannot
+    /// write fails it before anything changes (`ReadOnly`, with a detail
+    /// naming it). Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
@@ -2113,7 +2117,8 @@ pub const Database = struct {
         cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
             // `Busy` after the disable began (Windows, a file another program
             // keeps open): the next read-write open finishes it.
-            if (err == error.Busy and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
+            const refused = err == error.Busy or err == error.ReadOnly;
+            if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
         try self.reopenAfterTransition(path, reopen);

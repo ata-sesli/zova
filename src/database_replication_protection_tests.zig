@@ -16,6 +16,8 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
+const testingChmod = @import("zova_test_support.zig").testingChmod;
+const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
 
 const Database = zova.Database;
 
@@ -418,6 +420,155 @@ test "a set stuck in an enable beside the WAL of a deleted database names both c
     }
     try cwd.deleteFile(std.testing.io, paths.main_hidden);
     try expectDisabled(&paths, 3);
+}
+
+/// A file or directory of a set that a test takes the write permission of.
+const Unwritable = enum {
+    main,
+    store,
+    main_wal,
+    store_wal,
+    /// What Windows does not replace or delete while it is read-only.
+    node,
+    state,
+    dir,
+    state_dir,
+
+    /// `null` where this platform does not mind it, or `enabled` says the
+    /// set has no such file.
+    fn path(what: Unwritable, paths: *const Paths, enabled: bool, buffer: []u8) !?[]const u8 {
+        const windows = @import("builtin").os.tag == .windows;
+        const wal = if (enabled) "-zwal" else "-wal";
+        return switch (what) {
+            .main => paths.main,
+            .store => paths.store,
+            .main_wal => try std.fmt.bufPrint(buffer, "{s}{s}", .{ paths.main, wal }),
+            .store_wal => try std.fmt.bufPrint(buffer, "{s}{s}", .{ paths.store, wal }),
+            .node => if (windows and enabled) try std.fmt.bufPrint(buffer, "{s}-node", .{paths.main}) else null,
+            .state => if (windows and enabled) try std.fmt.bufPrint(buffer, "{s}/state", .{paths.state_dir}) else null,
+            .dir => std.fs.path.dirname(paths.main).?,
+            .state_dir => if (enabled) paths.state_dir else null,
+        };
+    }
+
+    fn set(what: Unwritable, file: []const u8, on: bool) !void {
+        switch (what) {
+            .dir, .state_dir => try testingChmod(file, if (on) 0o555 else 0o755),
+            else => try testingSetReadOnly(file, on),
+        }
+    }
+};
+
+/// Permissions are no barrier to root.
+fn skipIfRoot() !void {
+    if (@import("builtin").os.tag != .windows and std.c.getuid() == 0) return error.SkipZigTest;
+}
+
+/// The node state file, empty if there is none.
+fn nodeBytes(paths: *const Paths) ![]u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "{s}-node", .{paths.main});
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else err;
+}
+
+fn expectReadOnlyDetail(err: zova.Error, file: []const u8) !void {
+    const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+    errdefer std.debug.print("no \"{s}\" in: {s}\n", .{ file, detail });
+    try std.testing.expect(testingDetailHas(detail, file));
+    try std.testing.expect(testingDetailHas(detail, "writable"));
+}
+
+test "enable and disable of replication beside a file this process cannot write fail with ReadOnly and change nothing (#751)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try skipIfRoot();
+    for ([_]bool{ false, true }) |enabled| for (std.enums.values(Unwritable)) |what| {
+        errdefer std.debug.print("{t}, enabled: {}\n", .{ what, enabled });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        if (enabled) try createEnabledSet(&paths) else try createCwalSet(&paths);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const file = try what.path(&paths, enabled, &buffer) orelse continue;
+        {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            // Makes every WAL.
+            try db.exec("insert into t values (4)");
+            try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+            const before = try nodeBytes(&paths);
+            defer std.testing.allocator.free(before);
+            try what.set(file, true);
+            {
+                defer what.set(file, false) catch {};
+                for (0..2) |_| {
+                    _ = zova.takeErrorDetail(error.ReadOnly);
+                    try std.testing.expectError(error.ReadOnly, if (enabled) db.disableReplication() else db.enableReplication(.{}));
+                    try expectReadOnlyDetail(error.ReadOnly, file);
+                }
+                try std.testing.expectEqual(enabled, db.replicationEnabled());
+                const after = try nodeBytes(&paths);
+                defer std.testing.allocator.free(after);
+                try std.testing.expectEqualSlices(u8, before, after);
+                for ([_][:0]const u8{ paths.main, paths.store }) |member| try std.testing.expectEqual(enabled, try cwal_set.isProtected(member));
+                try std.testing.expectEqual(enabled, exists(paths.state_dir));
+                if (what == .store) {
+                    // Another handle opens the set as before the call.
+                    var other = try Database.open(paths.main);
+                    defer other.deinit();
+                    try std.testing.expectEqual(enabled, other.replicationEnabled());
+                    try std.testing.expect(!other.isReadOnly());
+                }
+            }
+            // The handle writes and tracks its changes again.
+            try std.testing.expect(db.tracker != null and db.tracker_error == null);
+            try db.exec("insert into t values (5)");
+        }
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(paths.main, .{ .read_only = read_only });
+            defer db.deinit();
+            try std.testing.expectEqual(enabled, db.replicationEnabled());
+            try std.testing.expectEqual(@as(i64, 5), try queryCount(&db, "select count(*) from t"));
+            if (read_only) continue;
+            if (enabled) try db.disableReplication() else try db.enableReplication(.{});
+        }
+        if (enabled) try expectDisabled(&paths, 5) else try expectProtectedFiles(&paths);
+    };
+}
+
+test "an open that cannot undo an interrupted enable or disable names the file it cannot write (#751)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try skipIfRoot();
+    // As a build before #751 left the set.
+    for ([_]cwal_set.Step{ .repl_enable_protect_store, .repl_disable_checkpoints }) |step| for ([_]Unwritable{ .main, .store }) |what| {
+        errdefer std.debug.print("{t}, {t}\n", .{ step, what });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        const disable = step == .repl_disable_checkpoints;
+        if (disable) try createEnabledSet(&paths) else try createCwalSet(&paths);
+        {
+            var db = try Database.open(paths.main);
+            defer db.deinit();
+            cwal_set.test_stop = step;
+            try std.testing.expectError(error.Interrupt, if (disable) db.disableReplication() else db.enableReplication(.{}));
+        }
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const file = (try what.path(&paths, disable, &buffer)).?;
+        try what.set(file, true);
+        {
+            defer what.set(file, false) catch {};
+            // A main that cannot be written opens as a reader's.
+            const err: zova.Error = if (what == .main) error.CommitSetNeedsRepair else error.CantOpen;
+            _ = zova.takeErrorDetail(err);
+            try std.testing.expectError(err, Database.open(paths.main));
+            try expectReadOnlyDetail(err, file);
+            try std.testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(paths.main, .{ .read_only = true }));
+            try expectReadOnlyDetail(error.CommitSetNeedsRepair, file);
+        }
+        try expectDisabled(&paths, 3);
+    };
 }
 
 test "a disable stopped at each step is completed by the next read-write open" {

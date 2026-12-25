@@ -78,6 +78,19 @@ fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Erro
     try cwal_set.writePendingKey(&self.sqlite_db, path);
 }
 
+fn endReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    if (try replicationLayout(conn, db) == .disabled) return;
+    try requireTransitionFiles(conn, .disable);
+    try rollBackReplication(conn, db);
+}
+
+fn undoReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    rollBackReplication(conn, db) catch |err| {
+        _ = unwritableTransitionDetail(conn, err);
+        return err;
+    };
+}
+
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
     try conn.claimMember(slot, path);
     try refuseListedStore(conn, slot, path);

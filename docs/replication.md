@@ -405,7 +405,10 @@ The costs that follow from the design are:
   copy-lag limit (1 GiB by default) not yet copied.
 - **Latency to standbys:** a commit reaches an envelope after up to the
   minimum cut interval, plus the producer's copy, plus your transport.
-- **Source restrictions:** enable, disable and remint need the set alone; the
+- **Source restrictions:** enable, disable and remint need the set alone;
+  enable and disable also need every file and directory of the set to be
+  writable, and otherwise fail with `ReadOnly`, name the file and change
+  nothing; the
   set cannot leave CWAL while replication is enabled; a bind or an unbind
   returns busy while a bootstrap export copies, and a bind into the slot of a
   store unbound since the last cut returns busy until the next cut.
