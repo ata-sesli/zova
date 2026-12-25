@@ -1197,13 +1197,10 @@ fn tripTrgm(protocol: zova.Database.CommitProtocol, call: [:0]const u8, by: Trgm
     return trip.count < at;
 }
 
-test "#673: a trigram put, delete or index drop happens completely or not at all" {
+/// `call` with each of its writes failing in turn, however it is called.
+fn tripEveryWrite(protocol: zova.Database.CommitProtocol, call: [:0]const u8) !void {
     var wrong: usize = 0;
-    for ([_]zova.Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| for ([_][:0]const u8{
-        "zova_trgm_put('x', 'a', 'record', 'm', '1', 'bcxyz')",
-        "zova_trgm_delete('x', 'a')",
-        "zova_trgm_drop_index('x')",
-    }) |call| for ([_]TrgmCall{ .select, .trigger, .insert_select, .values, .update }) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
+    for (std.enums.values(TrgmCall)) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
         var at: usize = 1;
         var bad: usize = 0;
         while (true) : (at += 1) {
@@ -1219,6 +1216,36 @@ test "#673: a trigram put, delete or index drop happens completely or not at all
         wrong += bad;
     };
     try std.testing.expectEqual(0, wrong);
+}
+
+const trgm_put_again = "zova_trgm_put('x', 'a', 'record', 'm', '1', 'bcxyz')";
+const trgm_delete_one = "zova_trgm_delete('x', 'a')";
+const trgm_drop_one = "zova_trgm_drop_index('x')";
+
+// One test each: together they need more than 10 minutes on a slow Windows
+// runner, the limit for one test there.
+test "#673: a trigram put happens completely or not at all (CWAL)" {
+    try tripEveryWrite(.cwal, trgm_put_again);
+}
+
+test "#673: a trigram put happens completely or not at all (plain WAL)" {
+    try tripEveryWrite(.plain_wal, trgm_put_again);
+}
+
+test "#673: a trigram delete happens completely or not at all (CWAL)" {
+    try tripEveryWrite(.cwal, trgm_delete_one);
+}
+
+test "#673: a trigram delete happens completely or not at all (plain WAL)" {
+    try tripEveryWrite(.plain_wal, trgm_delete_one);
+}
+
+test "#673: a trigram index drop happens completely or not at all (CWAL)" {
+    try tripEveryWrite(.cwal, trgm_drop_one);
+}
+
+test "#673: a trigram index drop happens completely or not at all (plain WAL)" {
+    try tripEveryWrite(.plain_wal, trgm_drop_one);
 }
 
 test "an aggregate over several trgm searches keeps the right text (#674)" {

@@ -4561,8 +4561,9 @@ pub const Conn = struct {
     /// the marker tables, dropping or altering them or putting triggers on
     /// them, pragmas that would take a member out of the protocol (journal
     /// mode, locking mode, sync level, writable schema, and the application
-    /// id, which marks main as a CWAL file, #713), and ATTACH or DETACH, which would change the set this handle commits. What these
-    /// checks allow, the inner authorizer then decides.
+    /// id, which marks main as a CWAL file, #713), and ATTACH or DETACH,
+    /// which would change the set this handle commits. What these checks
+    /// allow, the inner authorizer then decides.
     fn authorize(arg: ?*anyopaque, action: c_int, a1: [*c]const u8, a2: [*c]const u8, db_name: [*c]const u8, trigger: [*c]const u8) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         if (conn.internal) return c.SQLITE_OK;
