@@ -74,6 +74,11 @@ nothing.
 ordinary CWAL, with the same preconditions. Existing standbys cannot follow
 the set after that.
 
+A bind or a split on a replication-enabled set fails with
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, and changes nothing, when a deleted database
+left a `-zwal` file with commits at the store's name. Move that file away, or
+delete it if you do not need its commits.
+
 An enable or a disable that a crash or a power loss interrupts is finished or
 rolled back by the next read-write open that has the set alone. One state
 from earlier 2.0 pre-releases is not: a power loss inside their disable could

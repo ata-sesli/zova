@@ -2357,6 +2357,9 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     if (conn.has(slot)) {
         if (!(conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch false)) return false;
     }
+    // Never protected: the frames of the hidden name are a deleted
+    // database's (#706). A candidate has none there while its header is plain.
+    if ((leftReplicationWal(path) catch return false) and !(isProtected(path) catch return false) and !mutated("undo-stops-at-left-wal")) return true;
     protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return false;
@@ -3136,6 +3139,15 @@ fn refuseLeftReplicationWals(conn: *Conn, found: *bool) Error!void {
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s}" ++ hidden_wal_suffix ++ " holds commits of another replicating database, probably a deleted one that was at {s}; replication was not enabled and nothing was changed; move that file away, or delete it if you do not need its commits, then enable replication again", .{ path, path });
         return error.CommitSetNeedsRepair;
     }
+}
+
+/// `refuseLeftReplicationWals` for the store a bind or split is about to
+/// take, before it creates or writes anything (#706). A protected file's
+/// WAL is its own (`refuseProtectedBind`).
+pub fn refuseLeftStoreWal(path: []const u8) Error!void {
+    if (mutated("bind-ignores-left-wal") or !try leftReplicationWal(path) or try isProtected(path)) return;
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s}" ++ hidden_wal_suffix ++ " holds commits of another replicating database, probably a deleted one that was at {s}; the store was not bound and nothing was changed; move that file away, or delete it if you do not need its commits, then bind the store again", .{ path, path });
+    return error.CommitSetNeedsRepair;
 }
 
 /// Steps 4 to 6 of `enableReplication`.

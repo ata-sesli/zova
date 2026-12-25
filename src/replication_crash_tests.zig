@@ -6422,6 +6422,70 @@ test "#710 a refused open after a torn unbind: the second open gives the same re
     }
 }
 
+test "#706 a bind or a split beside the replication WAL of a deleted database fails and changes nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]enum { bind, split }{ .bind, .split }) |op| {
+        errdefer std.debug.print("#706 {t}\n", .{op});
+        var s: OwnerScenario = undefined;
+        try s.init(true, false);
+        defer s.deinit();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = if (op == .bind) s.store else try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "new.zova");
+        try leaveWal(path);
+        const before = try storeFiles(testing.allocator, path);
+        defer testing.allocator.free(before);
+        var db = try export_tests.open(s.a);
+        defer db.deinit();
+        for (0..2) |_| {
+            _ = zova.takeErrorDetail(error.CommitSetNeedsRepair);
+            try testing.expectError(error.CommitSetNeedsRepair, if (op == .bind) db.bindNamedStore(.vector, "img", path) else if (db.splitVectorStore(path)) |_| {} else |err| err);
+            try expectDetail(error.CommitSetNeedsRepair, &.{ path, cwal_set.hidden_wal_suffix, "the store was not bound" });
+            const after = try storeFiles(testing.allocator, path);
+            defer testing.allocator.free(after);
+            try testing.expect(std.mem.eql(u8, before, after));
+            // The set goes on.
+            try db.exec("create table if not exists after_a(x)");
+            _ = try export_tests.cut(&db);
+        }
+        try deleteLeftWal(path);
+        if (op == .bind) try db.bindNamedStore(.vector, "img", path) else _ = try db.splitVectorStore(path);
+        try testing.expect(try cwal_set.isProtected(path));
+    }
+}
+
+test "#706 a database that an earlier version left with a dead bind beside such a WAL opens, and binds once the WAL is gone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var s: OwnerScenario = undefined;
+    try s.init(true, false);
+    defer s.deinit();
+    try s.kill(s.a, "bind-pending");
+    try leaveWal(s.store);
+    const open_job: Job = .{ .kind = .open, .main = s.a, .progress = s.cell.progress };
+    try testing.expectEqual(Outcome.failed, runChild(&.{.{ "CWAL_MUTATE", "undo-stops-at-left-wal" }}, &open_job));
+    try s.checkA();
+    try deleteLeftWal(s.store);
+    var db = try export_tests.open(s.a);
+    defer db.deinit();
+    try db.bindNamedStore(.vector, "img", s.store);
+}
+
+test "#706 mutation: a bind that ignores a left WAL is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    {
+        var s: OwnerScenario = undefined;
+        try s.init(true, false);
+        defer s.deinit();
+        try leaveWal(s.store);
+        const before = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(before);
+        const job = s.job(s.a);
+        _ = runChild(&.{.{ "CWAL_MUTATE", "bind-ignores-left-wal" }}, &job);
+        const after = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(after);
+        try testing.expect(!std.mem.eql(u8, before, after));
+    }
+}
+
 test "#575 mutations: a candidate left protected by an undo or by the reconcile of an abandoned bind, a store bound unprotected and a cut that skips the new store are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     const context: BindScenario.Context = .{};

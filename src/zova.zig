@@ -4697,6 +4697,7 @@ pub const Database = struct {
         const schema = kind.schema(name, slot);
 
         // Step 5.
+        if (replicated) try cwal_set.refuseLeftStoreWal(path);
         var created = false;
         if (mode == .split) {
             if (storage.create(path)) |_| {

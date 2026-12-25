@@ -55,6 +55,11 @@ fn acquireMember(path: []const u8, id: []const u8) Error!c_int {
     return fd;
 }
 
+fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Error!void {
+    try cwal_set.prepareStore(conn, path);
+    try cwal_set.writePendingKey(&self.sqlite_db, path);
+}
+
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
     try conn.claimMember(slot, path);
     try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");

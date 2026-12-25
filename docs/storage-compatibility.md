@@ -129,6 +129,9 @@ No step writes a page of main: `commit_protocol` stays `cwal-2`. Main adopts
 the new `history_id` later, in a commit of its own that never waits; until
 then the node state accepts main's id if it is `current` or `base`.
 
+A bind or a split on a replication-enabled set makes the same check for the
+store's file before it creates or writes anything.
+
 `disableReplication` writes role `disabling`, removes `<main>-repl/` (the
 history ends there), checkpoints every member, removes the protection of each
 store and then main (sync the `-zwal` file, write `2` into bytes 18/19 and
@@ -1123,7 +1126,8 @@ cannot read fails with `CantOpen`.
 transactions it fails with `CommitSetNeedsRepair`. Beside a `-zwal` with
 commits it succeeds, but `enableReplication` on that database fails with
 `CommitSetNeedsRepair` and changes nothing until the leftover file is moved
-away or deleted. In 2.0.0-alpha.1 the failed call leaves a database that no
+away or deleted. So does a bind of a store at such a name into a
+replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no
 open accepts; it opens again once the leftover file is moved away.
 
 ## What a migration preserves
