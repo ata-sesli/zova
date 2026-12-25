@@ -1052,15 +1052,19 @@ pub fn build(b: *std.Build) void {
             const module = createZigTestModule(b, "src/test_cwal_root.zig", target, optimize, zova_build_options, plugin_fixture_options, sqlite_lib);
             if (cwal.sys) |sys| module.addImport("cwal_sys", sys);
             module.addOptions("cwal_options", cwal_options);
-            const cwal_tests = addSpawningTest(b, .{ .name = if (test_hooks) "test-cwal-hooks" else "test-cwal", .root_module = module });
-            cwal_test_step.dependOn(&(if (test_hooks) addHookedRun(b, cwal_tests) else b.addRunArtifact(cwal_tests)).step);
+            const name = if (test_hooks) "test-cwal-hooks" else "test-cwal";
+            // With the hooks one process needs up to 17 minutes for all of
+            // them, so they run in their parts, beside each other.
+            if (!test_hooks) cwal_test_step.dependOn(&b.addRunArtifact(addSpawningTest(b, .{ .name = name, .root_module = module })).step);
             for (cwal_part_steps, 0..) |part_step, part| {
                 const part_tests = addSpawningTest(b, .{
-                    .name = b.fmt("{s}-{d}", .{ cwal_tests.name, part + 1 }),
+                    .name = b.fmt("{s}-{d}", .{ name, part + 1 }),
                     .root_module = module,
                     .filters = cwalTestPart(b, part),
                 });
-                part_step.dependOn(&(if (test_hooks) addHookedRun(b, part_tests) else b.addRunArtifact(part_tests)).step);
+                const run = if (test_hooks) addHookedRun(b, part_tests) else b.addRunArtifact(part_tests);
+                part_step.dependOn(&run.step);
+                if (test_hooks) cwal_test_step.dependOn(&run.step);
             }
         }
         // Live membership (#295): the Zova sources with CWAL's test hooks
