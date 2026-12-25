@@ -99,3 +99,9 @@ fn replaceMain(self: *CopyFiles, file: File) void {
     self.main.deinit();
     self.main = file;
 }
+
+fn copyVectors(source: *sqlite.Database, destination: *sqlite.Database) Error!void {
+    const started = try source.startSavepoint(copy_name);
+    errdefer source.undoSavepoint(copy_name, started);
+    try copyRows(source, destination);
+}

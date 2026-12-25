@@ -1799,6 +1799,69 @@ test "a second copy with store files to the name of a deleted one succeeds (#756
     };
 }
 
+test "a copy beside an open query of the handle has the set at the query's commit (#758)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "store.zova");
+    try zova.createVectorStore(store_path);
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.bindVectorStore(store_path);
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    try db.exec("create table t(x); insert into t values (1), (2)");
+    try db.putVector("v", "1", .{ .f32 = &.{ 1, 2 } });
+    var other = try Database.open(main_path);
+    defer other.deinit();
+    var copies: usize = 0;
+    // The query runs on its own, in a transaction, or since one that ended.
+    for ([_]enum { alone, inside, after }{ .alone, .inside, .after }) |query| for ([_]bool{ false, true }) |compact| for ([_]bool{ false, true }) |files| {
+        errdefer std.debug.print("{t}, compact {}, store files {}\n", .{ query, compact, files });
+        copies += 1;
+        var name: [40]u8 = undefined;
+        const out = try testingDbPath(&buffers[2], tmp.sub_path[0..], try std.fmt.bufPrint(&name, "copy{d}.zova", .{copies}));
+        const rows = try queryCount(&db, "select count(*) from t");
+        if (query != .alone) try db.begin();
+        {
+            var select = try db.prepare("select x from t");
+            defer select.deinit();
+            try std.testing.expectEqual(sqlite.Step.row, try select.step());
+            if (query == .after) try db.commit();
+            // Not in the copy: neither the row nor the vector.
+            if (query == .alone) {
+                try other.begin();
+                try other.exec("insert into t values (3)");
+                try other.putVector("v", "late", .{ .f32 = &.{ 3, 4 } });
+                try other.commit();
+            }
+            const result = if (compact) db.compactTo(out, .{ .store_files = files }) else db.backupTo(out, .{ .store_files = files });
+            // `VACUUM INTO` runs neither beside a query nor in a transaction,
+            // and starts nothing over an outdated view.
+            if (compact and !files) {
+                try std.testing.expectError(switch (query) {
+                    .alone => error.Conflict,
+                    .inside => error.ObjectTransactionActive,
+                    .after => error.SqliteError,
+                }, result);
+            } else {
+                try result;
+                var copy = try Database.open(out);
+                defer copy.deinit();
+                try std.testing.expectEqual(rows, try queryCount(&copy, "select count(*) from t"));
+                try std.testing.expect(try copy.hasVector("v", "1"));
+                try std.testing.expect(!try copy.hasVector("v", "late"));
+            }
+            // The query goes on.
+            try std.testing.expectEqual(sqlite.Step.row, try select.step());
+        }
+        if (query == .inside) try db.commit();
+        if (query == .alone) try other.deleteVector("v", "late");
+        try db.exec("insert into t values (4)");
+    };
+}
+
 test "compactTo on the writer writes a standalone CWAL copy" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

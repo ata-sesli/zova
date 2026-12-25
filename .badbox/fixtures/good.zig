@@ -128,3 +128,8 @@ fn endCopy(self: *CopyFiles) void {
     self.main.deinit();
     self.dropStores();
 }
+
+fn copyVectors(source: *sqlite.Database, destination: *sqlite.Database) Error!void {
+    std.debug.assert(sqlite.c.sqlite3_get_autocommit(source.handle) == 0);
+    try copyRows(source, destination);
+}
