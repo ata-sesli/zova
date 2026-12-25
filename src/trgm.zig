@@ -232,6 +232,46 @@ fn salvage(context: extension_impl.SalvageContext, manifest: extension_impl.Mani
     }
 }
 
+/// Repair a damaged index with what is left of it (#673). The index holds no
+/// text, so a document that lost trigrams cannot be repaired: it is deleted,
+/// because its scores would be wrong without an error. The caller holds a
+/// savepoint and runs the check afterwards.
+pub fn rebuild(db: *sqlite.Database, manifest: extension_impl.Manifest) extension_impl.Error!void {
+    try extension_impl.validateManifest(manifest);
+    if (!try hasRecoverableStorage(db, manifest)) return error.ExtensionInvalid;
+    try deleteIncompleteDocuments(db);
+    try db.exec(
+        \\delete from _zova_ext_trgm_postings
+        \\where typeof(term) != 'blob' or length(term) != 3 or typeof(count) != 'integer' or count <= 0
+        \\  or not exists (
+        \\    select 1 from _zova_ext_trgm_documents d
+        \\    where d.index_name = _zova_ext_trgm_postings.index_name
+        \\      and d.document_id = _zova_ext_trgm_postings.document_id
+        \\  )
+    );
+    try db.exec("delete from _zova_ext_trgm_terms");
+    try rebuildCopiedTerms(db);
+}
+
+fn deleteIncompleteDocuments(db: *sqlite.Database) extension_impl.Error!void {
+    var incomplete: std.ArrayList(i64) = .empty;
+    defer incomplete.deinit(allocator);
+    {
+        var documents = try db.prepare(documents_to_verify);
+        defer documents.deinit();
+        while (try documents.step() == .row) {
+            if (!try isDocumentComplete(db, &documents)) try incomplete.append(allocator, documents.columnInt64(11));
+        }
+    }
+    var delete = try db.prepare("delete from _zova_ext_trgm_documents where rowid = ?");
+    defer delete.deinit();
+    for (incomplete.items) |rowid| {
+        try delete.bindInt64(1, rowid);
+        try delete.expectDone();
+        try delete.reset();
+    }
+}
+
 fn hasRecoverableStorage(db: *sqlite.Database, manifest: extension_impl.Manifest) extension_impl.Error!bool {
     for (required_private_tables) |table_name| {
         if (!try salvageTableExists(db, table_name)) return false;
@@ -283,27 +323,30 @@ fn copySalvageIndexes(source: *sqlite.Database, destination: *sqlite.Database) e
     }
 }
 
+/// Every document, for `isDocumentComplete`. Only valid postings count: salvage
+/// copies no others, and a rebuild deletes them. sum() would fail when damaged
+/// counts overflow it.
+const documents_to_verify =
+    \\select d.index_name, d.document_id, d.target_type, d.target_namespace, d.target_ref,
+    \\       d.normalized_len, d.text_hash, d.term_count, d.updated_at_unix,
+    \\       coalesce(p.terms, 0), coalesce(p.trigrams, 0), d.rowid
+    \\from _zova_ext_trgm_documents d
+    \\left join (
+    \\  select index_name, document_id, count(*) as terms, cast(total(count) as integer) as trigrams
+    \\  from _zova_ext_trgm_postings
+    \\  where typeof(term) = 'blob' and length(term) = 3 and typeof(count) = 'integer' and count > 0
+    \\  group by index_name, document_id
+    \\) p on p.index_name = d.index_name and p.document_id = d.document_id
+    \\order by d.index_name, d.document_id
+;
+
 const SalvagedDocuments = struct { copied: u64 = 0, skipped: u64 = 0 };
 
 /// Copy the valid documents of `source`, without their postings, or only
 /// count them when there is no destination.
 // badbox-ignore zig/copying-text-binds-inside-loop: salvage runs once, and each row binds its own five texts
 fn salvageDocuments(source: *sqlite.Database, destination: ?*sqlite.Database) extension_impl.Error!SalvagedDocuments {
-    // Only postings that copySalvagePostings copies count here. sum() would
-    // fail when damaged counts overflow it.
-    var source_rows = try source.prepare(
-        \\select d.index_name, d.document_id, d.target_type, d.target_namespace, d.target_ref,
-        \\       d.normalized_len, d.text_hash, d.term_count, d.updated_at_unix,
-        \\       coalesce(p.terms, 0), coalesce(p.trigrams, 0)
-        \\from _zova_ext_trgm_documents d
-        \\left join (
-        \\  select index_name, document_id, count(*) as terms, cast(total(count) as integer) as trigrams
-        \\  from _zova_ext_trgm_postings
-        \\  where typeof(term) = 'blob' and length(term) = 3 and typeof(count) = 'integer' and count > 0
-        \\  group by index_name, document_id
-        \\) p on p.index_name = d.index_name and p.document_id = d.document_id
-        \\order by d.index_name, d.document_id
-    );
+    var source_rows = try source.prepare(documents_to_verify);
     defer source_rows.deinit();
 
     var documents: SalvagedDocuments = .{};
@@ -357,8 +400,15 @@ fn salvageDocuments(source: *sqlite.Database, destination: ?*sqlite.Database) ex
     return documents;
 }
 
-/// `db` holds the indexes and targets the document needs.
 fn isSalvageDocumentValid(db: *sqlite.Database, row: *sqlite.Statement) extension_impl.Error!bool {
+    if (row.columnType(6) != .blob or row.columnBlob(6).len != 32) return false;
+    if (row.columnType(8) != .integer or row.columnInt64(8) < 0) return false;
+    return isDocumentComplete(db, row);
+}
+
+/// `db` holds the indexes the document needs. False only for a document that
+/// searches would score wrong or the check refuses: a rebuild deletes it.
+fn isDocumentComplete(db: *sqlite.Database, row: *sqlite.Statement) extension_impl.Error!bool {
     const index_name = row.columnText(0);
     validateIndexName(index_name) catch return false;
     validateDocumentId(row.columnText(1)) catch return false;
@@ -372,9 +422,7 @@ fn isSalvageDocumentValid(db: *sqlite.Database, row: *sqlite.Statement) extensio
     validateTargetForm(target_type, target_namespace, target_ref) catch return false;
 
     if (row.columnType(5) != .integer or row.columnInt64(5) < 0) return false;
-    if (row.columnType(6) != .blob or row.columnBlob(6).len != 32) return false;
     if (row.columnType(7) != .integer or row.columnInt64(7) < 0) return false;
-    if (row.columnType(8) != .integer or row.columnInt64(8) < 0) return false;
     // A document that lost trigrams scores wrong in every search (#708).
     // term_count alone cannot tell: an earlier salvage may have lowered it to
     // the trigrams left. But extractTermCounts takes `normalized_len + 2`
