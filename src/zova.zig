@@ -2082,8 +2082,10 @@ pub const Database = struct {
     /// database left at the name of a member also fails it before anything
     /// changes (`CommitSetNeedsRepair`, with a detail naming the file): move
     /// that file away. So does a file or directory of the set that this
-    /// process cannot write (`ReadOnly`, with a detail naming it). Nothing to
-    /// do on an enabled set. A crash at any step is rolled back by the
+    /// process cannot write (`ReadOnly`, with a detail naming it), and so does
+    /// a bind that died and cannot be undone now, because a prepared
+    /// transaction holds main (`Busy`, with a detail naming the store).
+    /// Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
         // First: once the transition has begun, the handle has no tracker.

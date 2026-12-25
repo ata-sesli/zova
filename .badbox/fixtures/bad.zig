@@ -94,3 +94,9 @@ fn installRows(db: *sqlite.Database) Error!void {
     }
     try insertRows(db);
 }
+
+fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+    const layout = try replicationLayout(conn, db);
+    if (layout == .disabled) return;
+    try requireTransitionFiles(conn, .disable);
+}

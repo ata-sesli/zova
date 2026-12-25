@@ -80,6 +80,7 @@ fn listCandidate(self: *Database, conn: *cwal_set.Conn, path: [:0]const u8) Erro
 
 fn endReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     if (try replicationLayout(conn, db) == .disabled) return;
+    try undoDeadBind(conn);
     try requireTransitionFiles(conn, .disable);
     try rollBackReplication(conn, db);
 }

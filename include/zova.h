@@ -1342,7 +1342,10 @@ typedef struct zova_database_set_commit_protocol_request {
  * returns ZOVA_COMMIT_SET_NEEDS_REPAIR, names that file in the message and
  * changes nothing. If this process cannot write a file or directory of the
  * set, the call returns ZOVA_READ_ONLY, names it in the message and changes
- * nothing. On an enabled set it does nothing.
+ * nothing. If another process died in a bind and that bind cannot be undone
+ * now, because a prepared transaction holds the main database, the call
+ * returns ZOVA_BUSY, names the store in the message and changes nothing. On an
+ * enabled set it does nothing.
  * options NULL selects every default. options->policy is a
  * zova_replication_policy value, 0 meaning
  * ZOVA_REPLICATION_POLICY_INVALIDATE; any other value is

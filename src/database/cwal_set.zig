@@ -1026,7 +1026,11 @@ pub fn reconcile(conn: *Conn) Error!void {
             }
         }
         var db = connection(conn);
-        try deletePendingKey(&db);
+        deletePendingKey(&db) catch |err| {
+            // Main is written, and a prepared transaction may hold it.
+            if (err == error.Busy) filesystem.setDetail(error.Busy, "a bind of {s} was interrupted, and undoing it writes the main database, which a prepared transaction holds or another writer is using; resolve that transaction, or try again", .{listing.paths[@ctz(abandoned)].?});
+            return err;
+        };
         change.remove |= abandoned & page.present;
     }
     if (change.grow | change.remove | change.activate != 0) {
@@ -3162,10 +3166,12 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// it adopts the new history later (`adopt`). Steps, each durable before
 /// the next:
 ///
-/// 1. Hold `-alive` exclusively (`Conn.holdAloneOverPrepares`); refuse a set
-///    with a file this process cannot write (`requireTransitionFiles`); undo
-///    an interrupted transition (`rollBackReplication`); refuse a hidden WAL a
-///    deleted database left (`refuseLeftReplicationWals`); check every
+/// 1. Hold `-alive` exclusively (`Conn.holdAloneOverPrepares`); undo a bind
+///    that died (`undoDeadBind`), as any open does, so what follows sees only
+///    members; refuse a set with a file this process cannot write
+///    (`requireTransitionFiles`); undo an interrupted transition
+///    (`rollBackReplication`); refuse a hidden WAL a deleted database left
+///    (`refuseLeftReplicationWals`); check every
 ///    outstanding prepare (`checkOutstandingPrepares`, #416), which the
 ///    enable carries along with its hold; remove a `<main>-repl/` a crashed
 ///    enable or disable left, never reusing it.
@@ -3197,6 +3203,7 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
     defer conn.releaseAlone() catch {};
     const layout = try replicationLayout(conn, db);
     if (layout == .enabled) return;
+    if (layout == .disabled and !mutated("enable-keeps-dead-bind")) try undoDeadBind(conn);
     try requireTransitionFiles(conn, .enable);
     if (layout == .interrupted) try rollBackReplication(conn, db);
     try refuseLeftReplicationWals(conn, left_wal);
@@ -3233,6 +3240,17 @@ pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: Replicatio
         if (err == error.Busy) rollBackReplication(conn, db) catch {};
         return err;
     };
+}
+
+/// Before an enable or a disable of replication, for a handle that has the
+/// set alone: finish or undo the membership change of a process that died
+/// (`reconcile`). The page still lists the store of a dead bind, so an
+/// enable would protect it (#753) and a disable would leave it protected
+/// (#707), and no other database could bind it.
+fn undoDeadBind(conn: *Conn) Error!void {
+    try lockGate(conn);
+    defer unlockGate(conn);
+    try reconcile(conn);
 }
 
 /// Fails with `CommitSetNeedsRepair` when a deleted replicating database
@@ -4172,11 +4190,7 @@ pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
     defer conn.releaseAlone() catch {};
     const layout = try replicationLayout(conn, db);
     if (layout == .disabled) return;
-    if (layout == .enabled and !mutated("disable-keeps-dead-bind")) {
-        try lockGate(conn);
-        defer unlockGate(conn);
-        try reconcile(conn);
-    }
+    if (layout == .enabled and !mutated("disable-keeps-dead-bind")) try undoDeadBind(conn);
     try requireTransitionFiles(conn, .disable);
     try rollBackReplication(conn, db);
     // No history is left to need them (#411).

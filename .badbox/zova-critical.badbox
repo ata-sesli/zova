@@ -248,6 +248,25 @@ rule zig/transition-without-writable-check for zig {
   }
 }
 
+# #707, #753: an enable or a disable of replication went by the set's member page
+# while it still listed the store of a bind that died. That store ended up
+# protected, listed by no database, and no other database could bind it.
+rule zig/transition-keeps-dead-bind for zig {
+  summary "A replication transition starts without undoing a dead bind"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\brequireTransitionFiles$"
+  where group lacks any {
+    code(conn) `undoDeadBind(conn)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call `undoDeadBind` first; the member page can still list the store of a bind that died"
+    evidence "transitions without the undo"
+  }
+}
+
 # #716: a bind put the commit marker of a store that another set still listed back
 # to 0. The bind died, and that set's recovery dropped part of a commit.
 rule zig/marker-reset-without-list-check for zig {
@@ -424,6 +443,14 @@ test zig/transition-without-writable-check "reports a transition without the che
   expect findings 1
 }
 test zig/transition-without-writable-check "accepts a check first, and an undo that names the file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/transition-keeps-dead-bind "reports a transition without the undo" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/transition-keeps-dead-bind "accepts an undo first" {
   input "fixtures/good.zig"
   expect findings 0
 }
