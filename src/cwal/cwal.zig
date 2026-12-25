@@ -10776,6 +10776,15 @@ pub const Conn = struct {
 
     const HoldCheck = enum { free, held, overlap };
 
+    /// The id of a prepared transaction whose hold refuses a write of `m`
+    /// now, or null.
+    pub fn preparedHolder(conn: *Conn, m: usize) ?Xid {
+        for (conn.holdsNow()) |h| {
+            if (h.state == 2 and (h.wmask | h.rmask) & slotBit(m) != 0) return h.xid;
+        }
+        return null;
+    }
+
     fn holdOf(holds: *const [max_holds]Hold, xid: *const Xid) ?usize {
         for (holds, 0..) |h, i| {
             if (h.state != 0 and std.mem.eql(u8, &h.xid, xid)) return i;

@@ -4820,7 +4820,7 @@ pub const Database = struct {
         var grown = false;
         var undo = true;
         errdefer if (undo) {
-            cwal_set.undoBind(conn, &self.sqlite_db, slot, if (replicated) path else null, key_written, grown);
+            cwal_set.undoBind(conn, slot, path, replicated, key_written, grown);
             if (created and !key_written) deleteDestinationFile(path);
             self.syncStores() catch {};
         };
