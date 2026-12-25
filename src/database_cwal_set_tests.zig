@@ -416,6 +416,36 @@ test "only the commit that ends a transaction writes markers, not a release insi
     try std.testing.expect(try db.hasVector("v", "c"));
 }
 
+test "#659: a commit's markers don't count as the application's changes" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    try paths.init(&tmp);
+    try createCwalSet(&paths);
+
+    var db = try Database.open(paths.main);
+    defer db.deinit();
+    try db.exec("create table vector_store.notes(a)");
+    for (0..4) |end| {
+        const first = (try marker(&db, "main"))[0];
+        const total = try queryCount(&db, "select total_changes()");
+        if (end < 2) try db.begin() else try db.savepoint("s");
+        try db.exec("insert into t values (1)");
+        try db.exec("insert into vector_store.notes(rowid, a) select max(ifnull(rowid, 0)) + 1, 1 from vector_store.notes");
+        try db.exec("insert into vector_store.notes values (2), (3)");
+        const rowid = try queryCount(&db, "select last_insert_rowid()");
+        // With an update that finds no row, `changes()` is 0.
+        const last: i64 = if (end % 2 == 0) 2 else 0;
+        if (last == 0) try db.exec("update t set rowid = rowid where rowid < 0");
+        if (end < 2) try db.commit() else try db.releaseSavepoint("s");
+        _ = try expectNewMarker(&db, first);
+        try std.testing.expectEqual(last, try queryCount(&db, "select changes()"));
+        try std.testing.expectEqual(total + 4, try queryCount(&db, "select total_changes()"));
+        try std.testing.expectEqual(rowid, try queryCount(&db, "select last_insert_rowid()"));
+    }
+}
+
 test "a cross-file write committed by SQL text is refused and rolled back" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
