@@ -160,11 +160,10 @@ pub fn read(db: *sqlite.Database, prefix: []const u8, r: *const api.VectorChange
     if (r.struct_size < @sizeOf(api.VectorChangesRequest) or r.reserved != 0 or r.row == null or r.since.revision < 0 or r.after_revision < 0) return error.InvalidArgument;
     if (r.row_limit == 0 or r.row_limit > data.max_rows or r.byte_limit == 0 or r.byte_limit > data.max_bytes) return error.InvalidArgument;
     const name = try data.bytes(r.name);
-    try db.savepoint("zova_vector_history_read");
+    const started = try db.startSavepoint("zova_vector_history_read");
     var released = false;
     defer if (!released) {
-        db.rollbackToSavepoint("zova_vector_history_read") catch {};
-        db.releaseSavepoint("zova_vector_history_read") catch {};
+        db.undoSavepoint("zova_vector_history_read", started);
     };
     const state = try load(db, prefix, name);
     if (!std.mem.eql(u8, &state.view.incarnation, &r.since.incarnation) or r.since.revision > state.view.revision) return error.SourceChanged;

@@ -636,6 +636,7 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// it is a CWAL set, and its `application_id` is the protocol's, not the
 /// source's. Source schema objects with `_zova_` names are rejected because
 /// that namespace is reserved for Zova-owned metadata inside `.zova` files.
+/// The destination gets its name once it is complete, as `backupTo` describes.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
 /// database left a `-prep` directory with an unresolved prepared transaction,
@@ -643,10 +644,8 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// replicating database or standby at `dest_path`, as `Database.backupTo`
 /// does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
-    try @import("database/paths.zig").ensureDestinationZovaPathAvailable(dest_path);
-    try @import("database/copy_files.zig").refuseLeftCommits(dest_path, null);
-    try reserveDestinationZovaFile(dest_path);
-    errdefer deleteDestinationFile(dest_path);
+    var files: CopyFiles = try .init(dest_path, .convert);
+    defer files.deinit();
 
     try ensureSourcePathExists(source_path);
 
@@ -655,8 +654,9 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
 
     try rejectReservedZovaNames(&source);
 
+    try files.create();
     {
-        var dest = try sqlite.Database.open(dest_path);
+        var dest = try sqlite.Database.open(files.main.unfinished);
         defer dest.deinit();
 
         try backupMainDatabase(&source, &dest);
@@ -667,11 +667,13 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
     }
 
     {
-        var validated = try Database.open(dest_path);
+        var validated = try Database.openPath(files.main.unfinished, .{}, true, bundledExtensionRegistry(), .enforce);
         defer validated.deinit();
     }
-    // Last, so that no coordination file is written here.
-    if (comptime cwal_set.available) try cwal_set.enableStaged(dest_path, &.{});
+    cwal_set.hit("copy-verified");
+    try files.enableCwal();
+    cwal_set.hit("copy-finished");
+    try files.publish();
 }
 
 /// Restore a backup `.zova` file into a new destination `.zova` file.
@@ -1210,8 +1212,10 @@ pub const Database = struct {
     /// Create a new initialized `.zova` database.
     ///
     /// This never overwrites an existing file. The file is initialized with the
-    /// private `_zova_meta` table, format version `12`, and the required
-    /// object, vector, graph, key-value, and extension registry schemas.
+    /// private `_zova_meta` table, the current format version, and the required
+    /// object, vector, graph, key-value, and extension registry schemas. A
+    /// native file is written as `<its name>.<random>.unfinished` and renamed
+    /// once it is complete; a crash can leave such a file, which can be deleted.
     pub fn create(path: [:0]const u8) Error!Database {
         return createWithOptionsAndExtensions(path, .{}, bundledExtensionRegistry());
     }
@@ -1234,6 +1238,11 @@ pub const Database = struct {
     /// database instead of a file-backed one. No database, WAL, or journal
     /// file is created, and the database is reclaimed when its lifetime ends.
     /// Prefer the idiomatic `createMemory` family for that mode.
+    ///
+    /// Fails with `DestinationExists`, and leaves no file, when a deleted
+    /// database left something at `path` beside which the new one would not
+    /// open: a `-prep` directory with an unresolved prepared transaction, a
+    /// `-standby`, or a `-repl` without its `-node`. The message names it.
     pub fn createWithOptionsAndExtensions(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
         try registry.validate();
         try validateCreateOptions(options);
@@ -1245,18 +1254,8 @@ pub const Database = struct {
             try filesystem.requireWritableLocal(path);
             if (options.commit_protocol == .cwal and cwal_set.available) try filesystem.requireCwal(path, .main);
 
-            if (@import("database/paths.zig").wasm_opfs) {
-                try @import("database/paths.zig").reserveDestinationZovaFile(path);
-            } else {
-                const io = defaultIo();
-                var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-                    error.PathAlreadyExists => return error.DestinationExists,
-                    else => return error.CantOpen,
-                };
-                file.close(io);
-
-                errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-            }
+            if (!@import("database/paths.zig").wasm_opfs) return createNative(path, options, registry);
+            try @import("database/paths.zig").reserveDestinationZovaFile(path);
         }
 
         var raw = try sqlite.Database.open(path);
@@ -1268,10 +1267,6 @@ pub const Database = struct {
         try enableIncrementalAutoVacuum(&raw);
         try enableForeignKeys(&raw);
         try initializeZovaSchema(&raw);
-        // Every native 2.0 database is in WAL mode; the browser package
-        // keeps its own journal mode.
-        const native_file = !memory and !@import("database/paths.zig").wasm_opfs;
-        if (native_file) try migration_impl.setStagedWal(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
         try extension_impl.registerSqlForInstalled(&raw, registry);
@@ -1284,16 +1279,30 @@ pub const Database = struct {
             .reopen = if (memory) null else .{ .options = .{}, .extension_mode = .enforce },
         };
         raw_owned = false;
-        // A one-member CWAL set by default (#293). A build without CWAL
-        // creates plain WAL either way.
-        if (native_file and options.commit_protocol == .cwal and cwal_set.available) {
-            db.setCommitProtocol(.cwal) catch |err| {
-                db.deinit();
-                return err;
-            };
-        }
         db.attachTracker();
         return db;
+    }
+
+    /// Create a database file: under a temporary name until it is complete,
+    /// so a crash leaves nothing at `path` that looks like a database (#687).
+    /// It is in WAL mode, and by default a one-member CWAL set (#293); a
+    /// build without CWAL creates plain WAL either way.
+    fn createNative(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
+        var files: CopyFiles = try .init(path, .create);
+        defer files.deinit();
+        try files.create();
+        {
+            var raw = try sqlite.Database.open(files.main.unfinished);
+            defer raw.deinit();
+            try applyCreateOptions(&raw, options);
+            try enableIncrementalAutoVacuum(&raw);
+            try initializeZovaSchema(&raw);
+            try migration_impl.setStagedWal(&raw);
+        }
+        cwal_set.hit("create-initialized");
+        if (options.commit_protocol == .cwal) try files.enableCwal();
+        try files.publish();
+        return openWithOptionsAndExtensions(path, .{}, registry);
     }
 
     /// Create a new initialized volatile in-memory database.
@@ -3310,7 +3319,7 @@ pub const Database = struct {
     /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
-        var files: CopyFiles = try .init(destination_path);
+        var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
         try self.copySetPages(&files, options.store_files, options.progress);
         try self.finishCopy(&files, options.verify, options.progress);
@@ -3406,7 +3415,7 @@ pub const Database = struct {
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refreshStores();
-        var files: CopyFiles = try .init(destination_path);
+        var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
         if (self.copiesToFiles(options.store_files)) return self.compactToFiles(&files, options);
         {
@@ -4259,8 +4268,7 @@ pub const Database = struct {
     /// transaction, else a transaction declared with `footprint` (#313).
     fn beginBatchMutation(self: *Database, footprint: Footprint) Error!BatchMutationScope {
         if (hasActiveTransaction(&self.sqlite_db)) {
-            try self.sqlite_db.savepoint(batch_mutation_savepoint);
-            return .savepoint;
+            return .{ .savepoint = try self.sqlite_db.startSavepoint(batch_mutation_savepoint) };
         }
         try self.sqlite_db.beginDeclared(footprint);
         return .transaction;
@@ -4276,7 +4284,9 @@ pub const Database = struct {
     fn rollbackBatchMutation(self: *Database, scope: BatchMutationScope) Error!void {
         switch (scope) {
             .transaction => try self.sqlite_db.rollback(),
-            .savepoint => {
+            .savepoint => |started| {
+                // As `undoSavepoint`, but it never releases what it could not undo.
+                if (started and self.sqlite_db.conflicted()) return self.sqlite_db.rollback();
                 try self.sqlite_db.rollbackToSavepoint(batch_mutation_savepoint);
                 try self.sqlite_db.releaseSavepoint(batch_mutation_savepoint);
             },

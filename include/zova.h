@@ -1111,7 +1111,8 @@ typedef struct zova_convert_sqlite_to_zova_request {
  *
  * Backup and compact write each file as "<its name>.<random>.unfinished" and
  * rename it once the whole copy is complete, the main file last. After a crash
- * such files can be deleted. When another file took a name meanwhile, the call
+ * such files can be deleted. Creating a database file and converting a SQLite
+ * file work the same way. When another file took a name meanwhile, the call
  * returns ZOVA_DESTINATION_EXISTS. It does so before it writes anything when a
  * deleted database left a non-empty "-wal" or "-journal" file, or a "-zwal"
  * file with commits, at one of the names, or a "-prep" directory with an

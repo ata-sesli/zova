@@ -80,3 +80,12 @@ fn copyNodes(destination: *sqlite.Database, schema: Schema) Error!void {
     , .{schema.prefix()});
     defer insert.deinit();
 }
+
+fn installRows(db: *sqlite.Database) Error!void {
+    try db.savepoint("extension_lifecycle");
+    errdefer {
+        db.rollbackToSavepoint("extension_lifecycle") catch {};
+        db.releaseSavepoint("extension_lifecycle") catch {};
+    }
+    try insertRows(db);
+}

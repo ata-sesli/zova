@@ -7,7 +7,7 @@ import { testMigration } from "./migration-browser.mjs";
 import { testObjectStreaming } from "./object-stream-browser.mjs";
 import { testMaintenance } from "./maintenance-browser.mjs";
 import { testTransfer } from "./transfer-browser.mjs";
-import { mkdtemp } from "node:fs/promises";
+import { copyFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { Database as SQLite } from "bun:sqlite";
 
@@ -29,15 +29,18 @@ const fixtures = new URL("../../../tests/fixtures/", import.meta.url).pathname;
 const migrationFormats = [9, 10, 11, 12, 13, 14, 15];
 const nativeMigrated = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "zova-native-migrated-"));
 for (const format of migrationFormats) {
-  // Native migration writes CWAL by default, which the browser cannot open.
-  // Ask for plain WAL and return the copy to a rollback journal, as the
-  // browser keeps its databases, before the browser imports it.
+  // Native migration writes CWAL; the browser's import makes the copy a
+  // browser database (#687).
   const destination = join(nativeMigrated, `format-${format}.zova`);
-  const migrated = Bun.spawnSync([nativeCli, "migrate", "--plain-wal", join(fixtures, `format-${format}.zova`), destination], { stderr: "inherit" });
+  const migrated = Bun.spawnSync([nativeCli, "migrate", join(fixtures, `format-${format}.zova`), destination], { stderr: "inherit" });
   if (migrated.exitCode !== 0) throw new Error(`Native migration of format ${format} failed`);
-  const copy = new SQLite(destination);
-  copy.exec("pragma journal_mode=delete");
-  copy.close();
+}
+// Not a finished copy: it names a replication history.
+{
+  await copyFile(join(nativeMigrated, "format-15.zova"), join(nativeMigrated, "history-format-15.zova"));
+  const history = new SQLite(join(nativeMigrated, "history-format-15.zova"));
+  history.exec("insert into _zova_meta(key, value) values ('history_id', '00112233445566778899aabbccddeeff')");
+  history.close();
 }
 // An ordinary SQLite database for Database.convertSqliteToPersistent.
 const plainSqlite = join(nativeMigrated, "plain.sqlite");
@@ -67,7 +70,7 @@ const server = Bun.serve({
     if (path === "/previous") return new Response('<script type="module">import * as zova from "/previous/dist/index.js"; globalThis.previous = zova;</script>', { headers: { "Content-Type": "text/html" } });
     if (/^\/previous\/(?:dist\/[a-z-]+\.(?:js|mjs)|zova\.(?:mjs|wasm))$/.test(path)) return new Response(Bun.file(join(resolve(previousPackage), path.slice(10))));
     if (/^\/fixtures\/(?:bound-main-)?format-\d+\.zova$/.test(path)) return new Response(Bun.file(join(fixtures, path.slice(10))));
-    if (/^\/native\/format-\d+\.zova$/.test(path)) return new Response(Bun.file(join(nativeMigrated, path.slice(8))));
+    if (/^\/native\/(?:history-)?format-\d+\.zova$/.test(path)) return new Response(Bun.file(join(nativeMigrated, path.slice(8))));
     if (path === "/seed.mjs") return new Response(`
       import init from '/package/zova.mjs';
       onmessage = async ({data}) => {

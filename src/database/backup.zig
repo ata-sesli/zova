@@ -134,11 +134,10 @@ pub fn copyVectorStorage(
     destination_schema: vector_impl.StorageSchema,
 ) Error!void {
     // Keep row copying and its history/identity copy on one source snapshot.
-    try source.savepoint("zova_copy_vector_source");
+    const started = try source.startSavepoint("zova_copy_vector_source");
     var released = false;
     defer if (!released) {
-        source.rollbackToSavepoint("zova_copy_vector_source") catch {};
-        source.releaseSavepoint("zova_copy_vector_source") catch {};
+        source.undoSavepoint("zova_copy_vector_source", started);
     };
     if (source.handle != destination.handle) try @import("../vector_maintenance.zig").register(destination);
     var source_vectors = vector_impl.Database{

@@ -304,7 +304,8 @@ first read of the store, that reader sees the main file from before the commit
 and the store from after it. Each single call still sees only committed data.
 
 The cross-file commit protocol keeps both: a multi-file commit is atomic across
-a crash, and a read transaction sees every member at one commit. Use it, the
+a crash, and a read transaction sees every member at one commit. That holds for
+`BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and `RELEASE` in SQL text too. Use it, the
 default, when transactions must stay consistent across files; plain WAL is
 usable when concurrency matters more than cross-file consistency, with the two
 limits above. (Zova 1.x offered rollback-journal mode for a consistent set
@@ -698,8 +699,11 @@ On a CWAL set, also:
 - **While a write has rows left,** it keeps its reservations, whatever else runs
   on the handle, so another handle that writes the same member gets `Busy`.
   Another SQL write on the handle becomes a part of it: SQLite saves both when
-  the last of them ends. The write fails with `Conflict` at its end if another
-  handle changed something it read.
+  the last of them ends, all of it or nothing, also when they write different
+  members. The write fails with `Conflict` at its end if another handle changed
+  something it read. One statement that writes several members itself, through a
+  `TEMP` trigger, works here with `RETURNING`; without it, run it inside a
+  transaction, or it fails with `Misuse`.
 - **A query while a write has rows left** reads each member when it reaches it,
   not all of them at one commit. It fails with `Conflict` if another handle has
   changed a member that was read before.

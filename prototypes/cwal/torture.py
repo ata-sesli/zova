@@ -2372,12 +2372,18 @@ def mpopen(args, out, env=None):
     return subprocess.Popen([MBIN] + [str(a) for a in args], env=_env(env), stdout=open(out, "w"), stderr=subprocess.STDOUT)
 
 
+# Seconds each `mcreate` took since the last report.
+mcreate_s = []
+
+
 def mcreate(d, op, files, bound):
     rmset(d)
     os.makedirs(d)
+    start = time.time()
     r = mrun(["create-split", d, files] if op == "split" else ["create", d, files, bound])
     if r.returncode != 0:
         raise RuntimeError(f"create {d}: {r.stdout.strip()}")
+    mcreate_s.append(time.time() - start)
 
 
 def mtarget(op, files, bound):
@@ -2545,6 +2551,8 @@ def membership_section(work, op, jobs, powerloss_seeds, plcap):
         for r in fails[:5]:
             print(f"    seed {r['seed']} at {r['at']}: {r['err']}", flush=True)
         failed |= bool(fails)
+        print(f"{op} {files} files: {len(mcreate_s)} sets created in {sorted(mcreate_s)[len(mcreate_s) // 2]:.1f} s (median), {max(mcreate_s):.1f} s (longest)", flush=True)
+        mcreate_s.clear()
     return failed
 
 
