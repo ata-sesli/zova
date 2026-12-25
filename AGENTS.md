@@ -194,5 +194,11 @@ ABI, SQLite, and storage-format identities live in `src/version.zig`.
   history, commit, push, merge, tag, publish, or trigger release workflows
   unless the user explicitly requests that action or the CI-fix authorization
   above applies.
-- When release publication is requested, require the exact release commit's CI
-  and artifact workflow to succeed before running the publish workflow.
+- Pull requests and `main` run a short CI. The process-kill suites, macOS Zig
+  suites, ReleaseSafe passes, SQLite invariants and most packaging checks run
+  only in a full run, started by hand:
+  `gh workflow run ci.yml --ref <branch>`. Start one per batch that touches the
+  engine.
+- When release publication is requested, require a full CI run and the artifact
+  workflow of the exact release commit to succeed before running the publish
+  workflow, which checks both.

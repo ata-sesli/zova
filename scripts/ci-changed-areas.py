@@ -8,8 +8,9 @@ Prints one `<job>=true|false` line per job group, for $GITHUB_OUTPUT.
 Documentation enables none: the checks that read it (check-versions.sh and
 test_python_platform_matrix.py) run in the CI job that always runs. Any other
 path outside bindings/ counts as core and enables every job, because the Zig
-core, scripts and workflows can affect any binding. --all enables every job,
-for pushes.
+core, scripts and workflows can affect any binding. Only the packaging checks
+leave out src/ and tests/: they are long, and the full run has them. --all
+enables every job, for the full run.
 """
 
 import sys
@@ -19,7 +20,10 @@ JOBS = ("native", "rust", "rust_artifact", "python", "javascript", "go", "plugin
 # Which job groups a change under each prefix needs. Python and JavaScript
 # wrap the safe Rust crate, and the plugin packages exercise every native
 # binding.
+ENGINE = set(JOBS) - {"rust_artifact", "plugin_packages"}
 AREAS = {
+    "src/": ENGINE,
+    "tests/": ENGINE,
     "bindings/rust/": {"rust", "rust_artifact", "python", "javascript", "plugin_packages"},
     "bindings/python/": {"python", "plugin_packages"},
     "bindings/javascript/": {"javascript", "plugin_packages"},
