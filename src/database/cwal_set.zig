@@ -1261,10 +1261,11 @@ fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     conn.declare(null);
 }
 
-/// Before the first step of a query in autocommit mode: SQLite would start
-/// each member's read as the query reaches it, so a commit can land between
-/// them. Read every member at one point instead, in a transaction that ends
-/// with the query.
+/// Before the first step of a query or a content PRAGMA in autocommit mode:
+/// SQLite would start each member's read as the statement reaches it, so a
+/// commit can land between them, and a dead commit's is not rolled back
+/// (#653). Read every member at one point instead, in a transaction that
+/// ends with the query, or at the PRAGMA's first row.
 fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
@@ -1531,7 +1532,7 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqli
     conn.endStatement();
     const owner = conn.statement_read == @as(?*anyopaque, statement);
     const between = coordination.coordinator.depth == 0;
-    const committed: sqlite.Error!void = if (owner) endQueryRead(coordination) else if (between and coordination.coordinator.wrote) commitStatements(context) else {};
+    const committed: sqlite.Error!void = if (owner) endQueryRead(coordination, statement) else if (between and coordination.coordinator.wrote) commitStatements(context) else {};
     const kept = checkKept(conn, statement);
     try committed;
     try kept;
@@ -1539,7 +1540,7 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqli
 
 /// The query that owns the open read ended.
 // badbox-ignore zig/swallowed-commit-error: `sqlite3_txn_state` says that nothing was written there
-fn endQueryRead(coordination: *Coordination) sqlite.Error!void {
+fn endQueryRead(coordination: *Coordination, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const conn = coordination.conn;
     const reading = inQueryRead(conn);
     conn.statement_read = null;
@@ -1559,6 +1560,9 @@ fn endQueryRead(coordination: *Coordination) sqlite.Error!void {
     if (goes_on) return;
     // It only read: a failed commit loses nothing.
     conn.exec("commit") catch conn.rollbackOpen();
+    // An interrupt fails both while a content PRAGMA is at its first row. The
+    // read stays the PRAGMA's, whose reset clears the interrupt and ends it.
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0 and sqlite.c.sqlite3_stmt_busy(statement) != 0) conn.statement_read = statement;
 }
 
 /// A `ROLLBACK` or `COMMIT` can end a query's read while the query still has
