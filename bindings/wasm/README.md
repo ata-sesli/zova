@@ -432,6 +432,14 @@ as incomplete: an import stopped by a closed tab or worker is not listed, and
 the next open of the name removes it. Split databases with bound stores do not
 exist in browser storage and cannot be imported.
 
+`importPersistent` also accepts a finished copy of a native database, which
+uses the CWAL commit protocol: a file that `zova backup`, `zova compact` or
+`zova migrate` wrote without store files, with no `-wal` file beside it. The
+import removes what belongs to CWAL from its own copy. A file with a
+replication history or an interrupted bind or unbind is not a finished copy
+and rejects with `ZOVA_UNSUPPORTED_ZOVA_VERSION`; import a backup of that
+database instead.
+
 `listPersistent()` lists stored names with their storage use in bytes. A
 database open in another tab or worker is listed with `inUse: true` and no size.
 `deletePersistent(name)` takes the name's lock first, so a database open

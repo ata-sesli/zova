@@ -101,6 +101,15 @@ pub fn wasmVerifyCopy(
     return .OK;
 }
 
+/// WASM-only: `commit_protocol.importCopy` on an imported file, before the
+/// browser package opens it.
+pub fn wasmImportCopy(path: ?[*:0]const u8, out_error_message: ?*zova_message) callconv(.c) zova_status {
+    const errors = @import("c_api/errors.zig");
+    const source = path orelse return errors.failMessage(out_error_message, error.InvalidArgument);
+    @import("database/commit_protocol.zig").importCopy(std.mem.span(source)) catch |err| return errors.failMessage(out_error_message, err);
+    return .OK;
+}
+
 pub const FreshBuildCacheDiagnostics = @import("c_api/handles.zig").FreshBuildCacheDiagnostics;
 
 /// Internal benchmark control. This is intentionally not exported through the C ABI.
