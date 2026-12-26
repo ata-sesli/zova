@@ -2102,9 +2102,12 @@ def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000, hold_us=50
     at random. Returns (overlapping intervals, opened, refused, errors)."""
     ps = [subprocess.Popen([BIN, "nown", d1, "--files", str(n1), "--dir-b", d2, "--files-b", str(n2), "--threads", str(threads), "--duration-ms", str(ms), "--hold-us", str(hold_us), "--gap-us", "2000"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env()) for _ in range(procs)]
+    # All at once: a process whose pipe is full can stop with a set's gate held,
+    # and the others then never end.
+    with cf.ThreadPoolExecutor(procs) as pool:
+        outputs = list(pool.map(lambda p: p.communicate(timeout=ms / 1000 + 60), ps))
     intervals, totals, samples = [], Counter(), []
-    for p in ps:
-        out, err = p.communicate(timeout=ms / 1000 + 60)
+    for p, (out, err) in zip(ps, outputs):
         for line in out.splitlines():
             f = line.split()
             if len(f) == 3 and f[0] in ("A", "B"):
