@@ -1633,6 +1633,9 @@ def enforce_journal_and_meta(work):
     out = []
     for m in ENF_MEMBERS:
         d, acked = enforce_set(work, f"jm-{m}")
+        # Windows gives file times in steps of up to 16 ms: a write in the step
+        # of the last close leaves the store the time that close recorded.
+        time.sleep(0.02)
         r = plain_sql(os.path.join(d, m), "pragma journal_mode=delete")
         if m != "main.db":
             outcome, detail = enforce_reopen(d, acked)
@@ -2159,8 +2162,14 @@ def ownership_tests(work):
         if joins:
             ok = overlaps > 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] == 0
         else:
-            ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] > 0
+            # On Windows an open waits up to a second for the other set's
+            # handles, longer than these are held; the next case has refusals.
+            ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and (WINDOWS or t["refused"] > 0)
         rows.append((label, ok, f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
+    if WINDOWS:
+        overlaps, t, samples = ownership_race(work, da, 3, db, 2, ms=8000, hold_us=3000000)
+        rows.append(("race: A vs B, held for longer than an open waits", overlaps == 0 and t["errors"] == 0 and t["refused"] > 0,
+                     f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
     for d, n in ((da, 3), (db, 2)):
         cerr, _ = ncheck(d, n, "cwal", [])
         rows.append((f"{os.path.basename(d)} intact after the races", cerr is None, cerr or "check ok"))
