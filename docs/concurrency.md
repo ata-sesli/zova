@@ -371,9 +371,12 @@ Commits cost the same as without the protocol, and opening a database costs more
 CWAL works on Windows x86_64 from Windows 10 version 1607 and Windows Server
 2016 on, with these limits.
 
-- **Not fully qualified against crashes and power loss yet.** Windows passes
-  the same functional tests as Linux and macOS. The crash and power-loss
-  suites run there too since 2.0.0-alpha.1, but not all of them have completed.
+- **Not qualified against crashes and power loss yet.** Windows passes the
+  same functional tests as Linux and macOS. Since 2.0.0-alpha.1, the suites
+  that kill a process in the middle of a commit, a bind, an unbind, a
+  replication step or an index build run there too, and so do the suites that
+  simulate a power loss. The simulated power loss has not been run to the end
+  for every case, and power was never really cut.
 - **NTFS only.** On any other file system (exFAT, FAT32, ReFS) create,
   migrate, bind and an open fail with `ZOVA_UNSUPPORTED_FILESYSTEM`. A backup,
   compact copy or restored file can be written there, but opens only once it
