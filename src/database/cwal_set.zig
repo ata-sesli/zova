@@ -2662,6 +2662,13 @@ pub fn setMemberOp(conn: *Conn, activate: bool, slot: u8, point: ?[]const u8) vo
     conn.setMemberOp(if (activate) .activate else .remove, slot, point);
 }
 
+/// Before an unbind's removal commit: `-cwal-snap` says nothing more of the
+/// store's file (#631). `stays` once that commit failed.
+pub fn forgetDeparting(conn: *Conn, slot: u8, stays: bool) Error!void {
+    if (!available) unreachable;
+    conn.liveDepart(slot, stays) catch |err| return mapError(err);
+}
+
 /// Inside an unbind's removal transaction, which holds R[m] EX on every
 /// member: the stores whose marker names `slot` (fix B, section 4.5). The
 /// commit writes its own marker into each.

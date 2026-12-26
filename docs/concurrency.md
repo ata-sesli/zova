@@ -298,20 +298,28 @@ into the file when it closes.
 Put the store's own file back. If the file at the path is the one to use,
 accept it with `zova relocate-stores` and its present path. Name every store
 that was changed: a relocation that leaves one out fails too, names it and
-changes nothing.
+changes nothing. If the relocation is killed, repeat it.
+
+The check stays until the store is back: an open or a command that fails
+because the file is missing or cannot be used, such as `zova doctor`, does not
+end it.
 
 If the changed file has a WAL with commits beside it (`<store>-wal`, or
-`<store>-zwal` with replication), the relocation fails with
-`CommitSetNeedsRepair` and names the WAL. Its commits belong to the store's own
-file and would damage an older copy, and Zova cannot tell which of the two the
-file is:
+`<store>-zwal` with replication), at its recorded path or at a new one, the
+relocation fails with `CommitSetNeedsRepair`, names the WAL and changes nothing.
+The commits may belong to another copy of the store, and would then damage this
+one. Zova cannot tell:
 
-- If the file is an **older copy**, move the WAL away and relocate again.
-- If it is the store's **own file**, which was only copied, touched or
-  checkpointed by another program, keep the WAL. Close every program that uses
-  the set, delete `<main>-cwal-snap`, and open the set, or relocate the store if
-  it was also moved. Zova creates the file again. Do not do this with an older
-  copy: without the file, no check stops it.
+- Best, put the store's own file back **together with its own WAL and its
+  modification time** (`mv`, or `cp -p`). Such a file is not a changed one, and
+  is accepted at its recorded path and by a relocation to a new one.
+- To use this file **without those commits**, an older copy for example, move
+  the WAL away and relocate again. The commits are gone from the set then.
+- If this is the store's own file with its own WAL, and only its modification
+  time is lost, close every program that uses the set, delete
+  `<main>-cwal-snap`, and open the set, or relocate the store if it was also
+  moved. Zova creates the file again. Be sure of it: without the file no check
+  stops an older copy, which the WAL then damages.
 
 A relocation also fails, with `CommitSetNeedsRepair`, if the last commit
 that the file lacks wrote other files too: then only the store's own file, or a
@@ -328,9 +336,10 @@ An open does **not** detect:
   during a checkpoint of that file. If the store's last commit also wrote
   another file, recovery can take it for an interrupted one and discard it in
   the other files too;
-- a store file replaced after such an end, if the store was bound, or replication
-  was enabled or disabled, and neither a checkpoint of the store nor a clean
-  close followed;
+- a store file replaced after such an end, if the store was bound, an unbind of
+  it failed, or replication was enabled or disabled, and neither a checkpoint of
+  the store nor a clean close followed;
+- a store file deleted or replaced while a program has the set open;
 - an older copy that was given the recorded size and modification time;
 - a replacement made while the main file had another name, or before the first
   open after a change of its path, except on a replication source: Zova may have
@@ -339,7 +348,7 @@ An open does **not** detect:
 - the main file replaced as well, by a copy of another age;
 - any replacement if `<main>-cwal-snap` was deleted, if the set was last closed by
   2.0.0-alpha.1, or last used by a process of 2.0.0-alpha.2 or earlier that was
-  killed, or if the last close left commits in a file's WAL.
+  killed.
 
 Copy and restore a set only as a whole, with `zova backup`.
 

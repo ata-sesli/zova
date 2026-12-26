@@ -209,7 +209,7 @@ fn checkChangedWal(conn: *cwal.Conn, move: StoreMove, slot: usize) Error!void {
     if (!conn.keepsWalFrames(slot) or mutated("relocate-changed-wal")) return;
     var wal_buffer: [max_path_bytes + 8]u8 = undefined;
     const wal = try cwal_set.walPath(&wal_buffer, move.path);
-    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} holds commits, and the {s} \"{s}\" at {s} was changed or replaced outside Zova; nothing was changed. If the file is an older copy, these commits would damage it: move {s} away, then relocate the store again. If it is the store's own file, only copied, touched or checkpointed by another program, close every program that uses the set, delete {s}-cwal-snap and open the set again", .{ wal, move.kind.role(), move.name, move.path, wal, conn.paths[0] });
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova, and {s} holds commits that may belong to another copy of the {s} \"{s}\" and would then damage this one; nothing was changed. Put the store's own file back together with its own WAL and its modification time; or, to use this file without those commits, move {s} away, then relocate the store again", .{ move.path, wal, move.kind.role(), move.name, wal });
     return error.CommitSetNeedsRepair;
 }
 
@@ -258,6 +258,7 @@ fn checkOldPath(conn: *cwal.Conn, move: StoreMove, old: []const u8, store_id: []
 /// another handle has the set open or a prepared transaction holds main.
 pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Relocation) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
+    cwal_set.hit("relocate-opened");
     if (!(conn.holdAloneOverPrepares() catch |err| return cwal_set.mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     saveRows(db, relocation.moves) catch |err| {
@@ -267,6 +268,7 @@ pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Reloc
         };
         return err;
     };
+    conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
     cwal_set.hit("relocate-committed");
     _ = conn.checkpointMember(0) catch false;
     cwal_set.hit("relocate-checkpointed");

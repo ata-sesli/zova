@@ -4,6 +4,7 @@
 //! (#631). Runs in the membership suite, whose build has the CWAL test hooks.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
@@ -670,7 +671,7 @@ test "#631 a relocation that fails to save accepts nothing" {
 
 test "#631 mutation changed-stamp-lost: a failed relocation accepts the file" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try testing.expectError(error.ChangedStoreOpened, failedAcceptance("changed-stamp-lost"));
+    try testing.expectError(error.ChangedStoreOpened, failedAcceptance("changed-stamp-lost,live-accepted-early"));
 }
 
 /// `images` was moved, the older object store is at its path, and the
@@ -865,24 +866,31 @@ test "#631 a store that was touched, or written by another program, is refused a
 }
 
 /// The last close left frames in the images store's WAL, so that store got
-/// no stamp, and then nothing is said about another store's file, which was
-/// touched.
-fn touchedWithoutStamp() !void {
+/// no stamp. Its file cannot be refused for that, and another store's file is
+/// compared all the same.
+fn closedWithoutStamp(touched: ?[]const u8) !void {
     var set = try Set.init();
     defer set.deinit();
     _ = try relocate_tests.moveWithKeptWal(&set, .prepared_store, true);
     try set.rename("images.zova", "stores/images.zova");
     try set.rename("images.zova-wal", "stores/images.zova-wal");
-    try touch(&set, "objects.zova");
+    if (touched) |name| {
+        try touch(&set, name);
+        try testing.expectError(error.CommitSetNeedsRepair, hasObject(&set, "payload"));
+        return expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(name), "older copy" });
+    }
     try testing.expect(try hasObject(&set, "payload"));
 }
 
-test "#631 a close that left a store no stamp proves nothing" {
+test "#631 a close that left a store no stamp says nothing of that store alone" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try touchedWithoutStamp();
+    try closedWithoutStamp(null);
+    try closedWithoutStamp("objects.zova");
+    // Its last checkpoint left it one in `live`.
+    try closedWithoutStamp("stores/images.zova");
     setMutation("changed-no-stamp");
     defer setMutation("");
-    try testing.expectError(error.CommitSetNeedsRepair, touchedWithoutStamp());
+    try testing.expectError(error.CommitSetNeedsRepair, closedWithoutStamp(null));
 }
 
 /// The third OS page of `-cwal-snap`, which has the stamps.
@@ -922,6 +930,8 @@ fn earlierRelease(sum: ?u64) !void {
     defer set.deinit();
     const fd = try cwal.os.open(try set.path("main.zova-cwal-snap"), .{ .access = .read_write });
     defer cwal.os.close(fd);
+    const layout: u32 = 10;
+    try testing.expectEqual(@as(isize, 4), @as(isize, @intCast(cwal.os.pwrite(fd, std.mem.asBytes(&layout), 4, @offsetOf(cwal.SnapPage, "layout")))));
     const at = @offsetOf(cwal.SnapPage, "stamps_sum");
     if (sum) |value| try testing.expectEqual(@as(isize, 8), @as(isize, @intCast(cwal.os.pwrite(fd, std.mem.asBytes(&value), 8, at))));
     try touch(&set, "objects.zova");
@@ -1741,26 +1751,64 @@ fn olderBesideWal(set: *Set, source: bool) !void {
     try expectChanged(set);
 }
 
+/// Move the object store with its WAL to `moved.zova`.
+fn moveObjects(set: *Set) ![:0]const u8 {
+    try set.rename("objects.zova", "moved.zova");
+    for (all_wal_files) |suffix| try renameSuffix(set, "objects.zova", "moved.zova", suffix);
+    return set.path("moved.zova");
+}
+
 test "#631 an older store beside the WAL of its own file is not accepted" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |source| {
-        errdefer std.debug.print("#631 replication {}\n", .{source});
+    for ([_]bool{ false, true }) |source| for ([_]bool{ false, true }) |moved| {
+        errdefer std.debug.print("#631 replication {}, moved {}\n", .{ source, moved });
         var set = try Set.init();
         defer set.deinit();
         try olderBesideWal(&set, source);
-        const wal = try hiddenOrPlainWal(&set);
+        var wal = try hiddenOrPlainWal(&set);
+        var path = set.objects;
+        if (moved) {
+            wal = if (source) "moved.zova-zwal" else "moved.zova-wal";
+            path = try moveObjects(&set);
+        }
         const before = try read(&set, wal);
         defer a.free(before);
-        try testing.expectError(error.CommitSetNeedsRepair, acceptObjects(&set));
-        try expectDetail(error.CommitSetNeedsRepair, &.{ wal, "older copy", "main.zova-cwal-snap" });
+        try testing.expectError(error.CommitSetNeedsRepair, Database.relocateStores(set.main, &.{.{ .kind = .object, .path = path }}, .{}));
+        try expectDetail(error.CommitSetNeedsRepair, &.{ wal, "another copy", "its own WAL and its modification time", "without those commits" });
         const after = try read(&set, wal);
         defer a.free(after);
         try testing.expectEqualSlices(u8, before, after);
+        if (moved) {
+            try set.rename("moved.zova", "objects.zova");
+            for (all_wal_files) |suffix| try renameSuffix(&set, "moved.zova", "objects.zova", suffix);
+        }
         // Its own file is still good.
         try putNewest(&set, false);
         try testing.expect(try hasObject(&set, "later"));
         try expectSound(&set);
-    }
+    };
+}
+
+test "#631 a store that was moved with its WAL after a kill is accepted, moved or copied with its time" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| for ([_]bool{ false, true }) |copied| {
+        errdefer std.debug.print("#631 replication {}, copied {}\n", .{ source, copied });
+        var set = try Set.init();
+        defer set.deinit();
+        try killed(commitPastCheckpoint, .{ set.main, source }, &.{});
+        const path = try moveObjects(&set);
+        if (copied) {
+            try copyWithTime(&set, "moved.zova", "copy.zova");
+            try delete(&set, "moved.zova");
+            try set.rename("copy.zova", "moved.zova");
+        }
+        // An open meanwhile finds no file.
+        try expectOpenFails(&set, true);
+        _ = try Database.relocateStores(set.main, &.{.{ .kind = .object, .path = path }}, .{});
+        try testing.expect(try hasObject(&set, "later"));
+        try expectSound(&set);
+        if (source) try testing.expect(!try historyInvalidated(&set));
+    };
 }
 
 test "#631 an older store is accepted once the WAL of its own file is moved away" {
@@ -1889,7 +1937,8 @@ test "#631 mutations live-with-main and live-restored-kept: a set restored whole
     defer setMutation("");
     for ([_][]const u8{ "live-with-main", "live-restored-kept" }) |mutation| {
         setMutation(mutation);
-        try testing.expectError(error.CommitSetNeedsRepair, harmlessAfterKill(.restored_whole, true));
+        // A clean close in between would give every store a stamp again.
+        try testing.expectError(error.CommitSetNeedsRepair, harmlessAfterKill(.restored_whole, std.mem.eql(u8, mutation, "live-with-main")));
     }
 }
 
@@ -2451,20 +2500,30 @@ fn acceptAndDie(main: [:0]const u8, path: [:0]const u8) !void {
     _ = try Database.relocateStores(main, &.{.{ .kind = .object, .path = path }}, .{});
 }
 
-/// A relocation that accepted the older store dies before it closes.
-fn acceptedAndDied(mutation: []const u8) !void {
+/// A relocation that accepted the older store dies at `kill`, once its commit
+/// is durable.
+fn acceptedAndDied(mutation: []const u8, kill: []const u8) !void {
     var set = try Set.init();
     defer set.deinit();
     try olderAfterKill(&set, .{});
     try expectChanged(&set);
-    try killed(acceptAndDie, .{ set.main, set.objects }, &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", "closed" } });
+    try killed(acceptAndDie, .{ set.main, set.objects }, &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", kill } });
+    if (std.mem.eql(u8, kill, "closed")) {
+        // Before the page forgets the file that was replaced: the same call
+        // has to be repeated.
+        try expectChanged(&set);
+        try testing.expect(try acceptObjects(&set) != 0);
+    }
     try testing.expect(!try hasObject(&set, "later"));
 }
 
 test "#631 an older store that was accepted stays accepted if the relocation dies" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try acceptedAndDied("");
-    try testing.expectError(error.CommitSetNeedsRepair, acceptedAndDied("live-accepted-kept"));
+    for ([_][]const u8{ "closed", "relocate-committed" }) |kill| {
+        errdefer std.debug.print("#631 killed at '{s}'\n", .{kill});
+        try acceptedAndDied("", kill);
+    }
+    try testing.expectError(error.CommitSetNeedsRepair, acceptedAndDied("live-accepted-kept", "relocate-committed"));
 }
 
 /// Child: a replication source that dies with a commit.
@@ -2574,4 +2633,409 @@ test "#631 a standby whose store file was replaced after a kill is refused, and 
     var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
     defer db.deinit();
     try testing.expect(try (try (try db.storeView(.vector, "one")).vectors()).hasVector("one", "b"));
+}
+
+// ---------------------------------------------------------------------------
+// What `-cwal-snap` shows of a store outlives the opens without it: one that
+// finds the file missing or unusable must not lose it (#631)
+// ---------------------------------------------------------------------------
+
+const Absent = enum {
+    missing,
+    /// Its file has no rights.
+    no_rights,
+    /// Another file is at its path.
+    text_file,
+    /// Another set's file is.
+    other_store,
+    /// A second link to its file, which no set may have.
+    hard_link,
+
+    fn possible(what: Absent) bool {
+        return switch (what) {
+            .missing, .text_file, .other_store => true,
+            // Root reads a file without rights.
+            .no_rights => builtin.os.tag != .windows and std.posix.system.getuid() != 0,
+            .hard_link => builtin.os.tag != .windows,
+        };
+    }
+};
+
+const Before = enum { clean, killed, killed_checkpointed, killed_cross };
+
+const Case = struct {
+    before: Before,
+    absent: Absent = .missing,
+    source: bool = false,
+    /// The images store is lost too.
+    both: bool = false,
+};
+
+fn enableSource(set: *Set) !void {
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try db.enableReplication(.{});
+}
+
+fn objectsMode(set: *Set, mode: std.posix.mode_t) !void {
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(set.objects, mode));
+}
+
+/// The set ended as in `case`, and the object store's own file is
+/// `newest.zova` with its WAL, for `absent` with something else at its path.
+fn loseObjects(set: *Set, case: Case) !void {
+    if (case.source) try enableSource(set);
+    {
+        // The other files' newest marker names no lost store: recovery would
+        // refuse the set for that, and nothing would get to the close.
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        if (case.both) {
+            const third = try set.path("third.zova");
+            try zova.createVectorStore(third);
+            try db.bindNamedStore(.vector, "third", third);
+        }
+        const images = try (try db.storeView(.vector, if (case.both) "third" else "images")).vectors();
+        try db.begin();
+        errdefer db.rollback() catch {};
+        try db.exec("create table without_objects(x)");
+        try images.createVectorCollection("without_objects", .{ .dimensions = 2, .metric = .l2 });
+        try db.commit();
+    }
+    try copy(set, "objects.zova", "older.zova");
+    try copy(set, "stores/images.zova", "older-images.zova");
+    switch (case.before) {
+        .clean => if (case.both) try commitBoth(set.main) else try commitObject(set, "later"),
+        .killed, .killed_checkpointed => if (case.both) try killed(commitBothAndDie, .{set.main}, &.{}) else try killed(commitAndDie, .{ set.main, Kill{ .checkpoint = case.before == .killed_checkpointed } }, &.{}),
+        .killed_cross => try killed(commitAndDie, .{ set.main, Kill{ .cross = true } }, &.{}),
+    }
+    if (case.both) {
+        try set.rename("stores/images.zova", "newest-images.zova");
+        for (all_wal_files) |suffix| try renameSuffix(set, "stores/images.zova", "newest-images.zova", suffix);
+    }
+    switch (case.absent) {
+        .no_rights => return objectsMode(set, 0),
+        .hard_link => return testing.expectEqual(@as(c_int, 0), std.c.link(set.objects, try set.path("second.zova"))),
+        else => {},
+    }
+    try set.rename("objects.zova", "newest.zova");
+    for (all_wal_files) |suffix| try renameSuffix(set, "objects.zova", "newest.zova", suffix);
+    switch (case.absent) {
+        .text_file => try set.tmp.dir.writeFile(testing.io, .{ .sub_path = "objects.zova", .data = "no database" }),
+        .other_store => {
+            var db = try Database.create(set.objects);
+            db.deinit();
+            // Its record of the set that owns it goes with the file.
+            try delete(set, "objects.zova-cwal-own");
+        },
+        else => {},
+    }
+}
+
+/// A commit to each store alone.
+fn commitBoth(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    _ = try db.putObject("later");
+    try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("later", .{ .dimensions = 2, .metric = .l2 });
+}
+
+fn commitBothAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    _ = try db.putObject("later");
+    try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("later", .{ .dimensions = 2, .metric = .l2 });
+    return die();
+}
+
+const all_wal_files = [_][]const u8{ "-wal", "-shm", "-zwal", "-zshm" };
+
+fn renameSuffix(set: *Set, from: []const u8, to: []const u8, suffix: []const u8) !void {
+    var buffers: [2][64]u8 = undefined;
+    set.rename(try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ from, suffix }), try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ to, suffix })) catch |err| if (err != error.FileNotFound) return err;
+}
+
+/// The older copy is put in the lost store's place.
+fn restoreOlder(set: *Set, case: Case) !void {
+    switch (case.absent) {
+        .no_rights => {
+            try objectsMode(set, 0o644);
+            try set.rename("objects.zova", "newest.zova");
+        },
+        .hard_link => {
+            try delete(set, "second.zova");
+            try set.rename("objects.zova", "newest.zova");
+        },
+        else => try delete(set, "objects.zova"),
+    }
+    for (all_wal_files) |suffix| {
+        if (case.absent == .no_rights or case.absent == .hard_link) {
+            try renameSuffix(set, "objects.zova", "newest.zova", suffix);
+        } else {
+            var buffer: [64]u8 = undefined;
+            try delete(set, try std.fmt.bufPrint(&buffer, "objects.zova{s}", .{suffix}));
+        }
+    }
+    try copyWithTime(set, "older.zova", "objects.zova");
+    if (case.both) try copyWithTime(set, "older-images.zova", "stores/images.zova");
+}
+
+fn expectOpenFails(set: *Set, read_only: bool) !void {
+    if (Database.openWithOptions(set.main, .{ .read_only = read_only })) |opened| {
+        var db = opened;
+        db.deinit();
+        return error.OpenedWithoutStore;
+    } else |_| {}
+}
+
+fn olderAfterAbsence(case: Case, opens: []const bool) !void {
+    errdefer std.debug.print("#631 {any}, opens read-only: {any}\n", .{ case, opens });
+    var set = try Set.init();
+    defer set.deinit();
+    try loseObjects(&set, case);
+    for (opens) |read_only| try expectOpenFails(&set, read_only);
+    try restoreOlder(&set, case);
+    try expectChanged(&set);
+    // Its own file is still good.
+    try delete(&set, "objects.zova");
+    try set.rename("newest.zova", "objects.zova");
+    for (all_wal_files) |suffix| try renameSuffix(&set, "newest.zova", "objects.zova", suffix);
+    if (case.both) {
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+        try expectDetail(error.CommitSetNeedsRepair, &.{"images.zova"});
+        try delete(&set, "stores/images.zova");
+        try set.rename("newest-images.zova", "stores/images.zova");
+        for (all_wal_files) |suffix| try renameSuffix(&set, "newest-images.zova", "stores/images.zova", suffix);
+    }
+    if (case.before == .killed_cross) try expectRows(set.main, 2) else try testing.expect(try hasObject(&set, "later"));
+    if (case.source) try testing.expect(!try historyInvalidated(&set));
+}
+
+test "#631 an older copy is refused after opens that could not use the store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(Absent)) |absent| {
+        if (!absent.possible()) continue;
+        for (std.enums.values(Before)) |before| for ([_]bool{ false, true }) |source| {
+            for ([_][]const bool{ &.{true}, &.{false}, &.{ true, false, false } }) |opens| {
+                try olderAfterAbsence(.{ .before = before, .absent = absent, .source = source }, opens);
+            }
+        };
+    }
+}
+
+test "#631 older copies of two lost stores are refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Before{ .clean, .killed }) |before| for ([_]bool{ false, true }) |source| {
+        try olderAfterAbsence(.{ .before = before, .source = source, .both = true }, &.{ true, false });
+    };
+}
+
+test "#631 a source that accepts an older copy after an open without the store has its history interrupted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Before{ .clean, .killed, .killed_checkpointed }) |before| {
+        errdefer std.debug.print("#631 {t}\n", .{before});
+        var set = try Set.init();
+        defer set.deinit();
+        const case: Case = .{ .before = before, .source = true };
+        try loseObjects(&set, case);
+        try expectOpenFails(&set, true);
+        try restoreOlder(&set, case);
+        try testing.expectEqual(@as(u32, 1), try acceptObjects(&set));
+        try testing.expect(try historyInvalidated(&set));
+        try testing.expect(!try hasObject(&set, "later"));
+    }
+}
+
+/// Child: an open that fails.
+fn openWithoutStore(main: [:0]const u8) !void {
+    var db = Database.open(main) catch return;
+    db.deinit();
+    return error.OpenedWithoutStore;
+}
+
+test "#631 an older copy is refused after an open without the store that ended at any event" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const tags = "open-alive,open-create,recover-begin,recover-reset-shm,snap-synced,reset-held,ckpt-reset,write-db,write-other,sync,sync-done,truncate,delete";
+    for ([_]Before{ .clean, .killed }) |before| for ([_]bool{ false, true }) |power| {
+        var at: usize = 1;
+        while (at < 400) : (at += 1) {
+            errdefer std.debug.print("#631 {t}, power loss {}, event {d}\n", .{ before, power, at });
+            var set = try Set.init();
+            defer set.deinit();
+            const case: Case = .{ .before = before };
+            try loseObjects(&set, case);
+            var buffer: [24]u8 = undefined;
+            const env = [_][2][]const u8{
+                .{ "CWAL_CRASH_TAG", tags },
+                .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffer, "{d}", .{at}) },
+                .{ "CWAL_POWERLOSS", "1" },
+                .{ "CWAL_SEED", "7" },
+            };
+            var child = try cwal_child.spawn(openWithoutStore, .{set.main}, .{ .env = env[0..if (power) 4 else 2] });
+            const outcome = try cwal_child.outcome(&child);
+            try expectOpenFails(&set, false);
+            try restoreOlder(&set, case);
+            try expectChanged(&set);
+            if (outcome == .finished) break;
+        } else return error.SweepTooLong;
+        std.debug.print("#631 {t}, power loss {}: {d} events\n", .{ before, power, at });
+    };
+}
+
+/// Child: the images store is unbound, and the process dies. A reader keeps
+/// that commit out of main's file, which still lists the store.
+fn unbindAndDie(main: [:0]const u8) !void {
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    defer reader.deinit();
+    try reader.exec("begin; select count(*) from t");
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.unbindNamedStore(.vector, "images");
+    return die();
+}
+
+test "#631 the file of a store that was unbound before a kill may change" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        errdefer std.debug.print("#631 replication {}\n", .{source});
+        var set = try Set.init();
+        defer set.deinit();
+        if (source) try enableSource(&set);
+        try killed(unbindAndDie, .{set.main}, &.{});
+        try testing.expect((try set.tmp.dir.statFile(testing.io, if (source) "main.zova-zwal" else "main.zova-wal", .{})).size > 32);
+        try touch(&set, "stores/images.zova");
+        try testing.expect(try hasObject(&set, "payload"));
+        try commitObject(&set, "later");
+    }
+}
+
+test "#631 mutation live-departed-kept: an unbound store's changed file is refused after a kill" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(unbindAndDie, .{set.main}, &.{.{ "CWAL_MUTATE", "live-departed-kept" }});
+    try touch(&set, "stores/images.zova");
+    try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+}
+
+/// The older copy is accepted after an open without the store.
+fn olderOpensAfterAbsence(case: Case, page: []const [2]u32) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try loseObjects(&set, case);
+    for (page) |field| try patchPage(&set, field[0], field[1]);
+    try expectOpenFails(&set, false);
+    try restoreOlder(&set, case);
+    try expectChanged(&set);
+}
+
+const layout_field = @offsetOf(cwal.SnapPage, "layout");
+
+test "#631 mutation absent-stamp-unread: an open without the store lets the older copy in" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("absent-stamp-unread");
+    defer setMutation("");
+    for ([_]bool{ false, true }) |source| {
+        try testing.expectError(error.ChangedStoreOpened, olderOpensAfterAbsence(.{ .before = .killed, .source = source }, &.{}));
+    }
+}
+
+test "#631 an older copy is refused after opens without the store of a set that 2.0.0-alpha.2 closed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Absent{ .missing, .no_rights, .text_file }) |absent| {
+        if (!absent.possible()) continue;
+        try olderOpensAfterAbsence(.{ .before = .clean, .absent = absent }, &.{.{ layout_field, 10 }});
+        // The open dies after recovery began: only `live` is left.
+        if (absent != .missing) continue;
+        var set = try Set.init();
+        defer set.deinit();
+        const case: Case = .{ .before = .clean, .absent = absent };
+        try loseObjects(&set, case);
+        try patchPage(&set, layout_field, @as(u32, 10));
+        try killed(openWithoutStore, .{set.main}, &.{.{ "CWAL_KILL", "snap-synced" }});
+        try restoreOlder(&set, case);
+        try expectChanged(&set);
+    }
+}
+
+/// The page is from a clean close of 2.0.0-alpha.2, and the open without the
+/// store dies.
+fn carriedStamps(mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    const case: Case = .{ .before = .clean };
+    try loseObjects(&set, case);
+    try patchPage(&set, layout_field, @as(u32, 10));
+    try killed(openWithoutStore, .{set.main}, &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", "snap-synced" } });
+    try restoreOlder(&set, case);
+    try expectChanged(&set);
+}
+
+test "#631 mutation stamps-not-carried: a killed open loses what the clean close recorded" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try carriedStamps("");
+    try testing.expectError(error.ChangedStoreOpened, carriedStamps("stamps-not-carried"));
+}
+
+/// An earlier release used the set after a kill and changed the object store's
+/// file, and died too. Then the file is away for one open.
+fn earlierReleaseThenAway() !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try loseObjects(&set, .{ .before = .killed_checkpointed });
+    try patchPage(&set, @offsetOf(cwal.SnapPage, "clean"), @as(u32, 0));
+    try touch(&set, "newest.zova");
+    try expectOpenFails(&set, false);
+    try set.rename("newest.zova", "objects.zova");
+    try testing.expect(try hasObject(&set, "later"));
+}
+
+test "#631 a store that an earlier release changed is not refused after an open without it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try earlierReleaseThenAway();
+    setMutation("absent-live-kept");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, earlierReleaseThenAway());
+}
+
+/// A relocation of the older store, at a new path, fails to save or dies
+/// before that (`kill`). It accepts nothing: back at its recorded path the
+/// older file is refused, and the store's own file opens.
+fn failedAcceptanceAfter(died: bool, kill: []const u8, mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try copyWithTime(&set, "objects.zova", "older.zova");
+    if (died) try killed(commitAndDie, .{ set.main, Kill{ .checkpoint = true } }, &.{}) else try commitObject(&set, "later");
+    try putOlder(&set, true);
+    try expectChanged(&set);
+    try set.rename("objects.zova", "moved.zova");
+    const moved = try set.path("moved.zova");
+    if (kill.len == 0) {
+        var child = try cwal_child.spawn(relocateFails, .{ set.main, moved }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        try testing.expect(try cwal_child.outcome(&child) == .finished);
+    } else try killed(acceptAndDie, .{ set.main, moved }, &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", kill } });
+    try set.rename("moved.zova", "objects.zova");
+    try expectChanged(&set);
+    try putNewest(&set, true);
+    try testing.expect(try hasObject(&set, "later"));
+}
+
+test "#631 a relocation that fails or dies before it is saved accepts nothing, after a kill too" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |died| for ([_][]const u8{ "", "changed-accepted", "relocate-opened" }) |kill| {
+        errdefer std.debug.print("#631 died before {}, relocation killed at '{s}'\n", .{ died, kill });
+        try failedAcceptanceAfter(died, kill, "");
+    };
+}
+
+test "#631 mutation live-accepted-early: a relocation that fails or dies after a kill accepts the file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "relocate-opened" }) |kill| {
+        try testing.expectError(error.ChangedStoreOpened, failedAcceptanceAfter(true, kill, "live-accepted-early"));
+    }
+}
+
+test "#631 mutation changed-stamp-stale: a failed relocation after a kill brings an earlier close's stamp back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.ChangedStoreOpened, failedAcceptanceAfter(true, "", "changed-stamp-stale"));
 }

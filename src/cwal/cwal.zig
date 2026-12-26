@@ -282,8 +282,16 @@ pub const fault = struct {
     /// stamps count after another name's commits), "live-restored-kept" (an
     /// open keeps a stamp its file does not match), and stamps that outlive a
     /// slot's store ("live-slot-kept"), a relocation ("live-accepted-kept"), a
+    /// store's unbind ("live-departed-kept"), a
     /// protection change ("live-protection-kept") and a standby's new
-    /// incarnation ("live-incarnation-kept"). "live-by-repair" (the repair of a
+    /// incarnation ("live-incarnation-kept"). What shows that a store which was
+    /// away, or whose relocation failed, came back as an older copy:
+    /// "absent-stamp-unread" (after a clean close `live` is not asked),
+    /// "stamps-not-carried" (an open that dies loses a clean close's stamps),
+    /// "live-accepted-early" (a relocation drops the stamp before it is saved),
+    /// "changed-stamp-stale" (one that fails after a death leaves an earlier
+    /// close's stamp); "absent-live-kept" (a stamp from before an earlier
+    /// release used the set stays). "live-by-repair" (the repair of a
     /// store's marker leaves them). "main-stamp-unread" (main's
     /// file cannot be asked) and "live-main-unread" (and counts as unchanged).
     pub var mutate: []const u8 = "";
@@ -7068,9 +7076,24 @@ pub const Conn = struct {
         // The stamps of another layout's page are no stamps. They are gone
         // from the disk before `clean` can say that they count.
         if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) p.live = @splat(.{});
+        // An earlier release cleared the flag and may have changed any file:
+        // `settleLive` compares the members' stamps, and another store's goes.
+        if (ended == .unknown and !fault.mutated("absent-live-kept")) for (&p.live, 0..) |*stamp, i| {
+            if (!conn.has(i)) try conn.liveUnknown(stamp);
+        };
         if ((clean or fault.mutated("reset-unclean")) and conn.relocation == null and (conn.unrecorded | conn.owned_elsewhere != 0 or fault.mutated("reset-without-record"))) try conn.restoreReset();
         // `acceptChanged` clears the flag for a store that was changed.
         const kept = conn.changed != 0 and !fault.mutated("changed-flag-early");
+        if (!kept and clean) {
+            carryStamps(p);
+            // So that `live` counts from here, not only once this open ends
+            // well. The rest of the page is as in layout 10, whose stamps in
+            // `live` must be gone from the disk first.
+            if (@atomicLoad(u32, &p.layout, .seq_cst) == 10) {
+                try conn.syncSnap();
+                @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
+            }
+        }
         if (!kept) @atomicStore(u32, &p.clean, if (conn.changed != 0) 0 else conn.openedClean(), .seq_cst);
         // The cleared flag reaches the disk before any commit can take a
         // number (#561). The page is a shared mapping: writeback stores its
@@ -7134,8 +7157,8 @@ pub const Conn = struct {
         const p = conn.snap.?;
         conn.changed |= switch (conn.ended) {
             .unknown => 0,
-            .closed => conn.changedOutside(p),
-            .died => conn.changedSinceDeath(p),
+            .closed => conn.changedStores(p, true),
+            .died => conn.changedStores(p, false),
         };
         if (conn.changed == 0 or conn.relocation != null) return;
         store_changed.set(conn.paths[@ctz(conn.changed)]);
@@ -7151,47 +7174,55 @@ pub const Conn = struct {
         return if (live or fault.mutated("live-early")) stamps_live else 0;
     }
 
-    /// The stores whose file has another size or modification time than the
-    /// last handle left it with, although main has the same: something other
-    /// than Zova changed or replaced that file alone, perhaps with an older
-    /// copy, which nothing else would show (#631). A restore of the whole set
-    /// changes main too, or keeps all times. None if main cannot be asked, or
-    /// if the last close is no proof: not every member got a stamp, or the
-    /// stamps are not that close's (`stamps_sum`). A store that another set
-    /// claimed since is not among the members yet (`acquireMembers`).
-    fn changedOutside(conn: *Conn, page: *const SnapPage) u32 {
-        if (page.stamps_sum != stampsSum(&page.stamps) and !fault.mutated("changed-any-stamps")) return 0;
-        var changed: u32 = 0;
-        for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
-            const then = page.stamps[i];
-            if (then.size == 0 and !fault.mutated("changed-no-stamp")) return 0;
-            const now = (if (i == 0 and fault.mutated("main-stamp-unread")) null else os.fileStamp(conn.paths[i].ptr)) orelse {
-                if (i == 0 and !fault.mutated("changed-main-unread")) return 0;
-                continue;
-            };
-            if (if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then)) continue;
-            if (i == 0 and !fault.mutated("changed-with-main")) return 0;
-            if (i != 0) changed |= slotBit(i);
-        }
-        return if (fault.mutated("changed-unseen")) 0 else changed;
-    }
-
-    /// `changedOutside` of a set whose last process died: the stores whose
-    /// file differs from its stamp in `live`, although main's equals its own.
-    /// None if main cannot be asked. A stamp that is unknown shows nothing:
-    /// its file was being checkpointed.
-    fn changedSinceDeath(conn: *Conn, page: *const SnapPage) u32 {
-        const main = if (fault.mutated("main-stamp-unread")) null else os.fileStamp(conn.paths[0].ptr);
-        const same = if (main) |now| page.live[0].known() and page.live[0].shows(now) else fault.mutated("live-main-unread");
-        if (!same and !fault.mutated("live-with-main")) return 0;
+    /// The stores whose file has another size or modification time than Zova
+    /// left it with, although main has the same: something other than Zova
+    /// changed or replaced that file alone, perhaps with an older copy, which
+    /// nothing else would show (#631). A restore of the whole set changes main
+    /// too, or keeps all times. None if main cannot be asked. A store that the
+    /// page says nothing of is left out, and so is one that another set
+    /// claimed since, which is not among the members yet (`acquireMembers`).
+    fn changedStores(conn: *Conn, page: *const SnapPage, closed: bool) u32 {
+        const main = if (fault.mutated("main-stamp-unread")) null else conn.asLeft(page, closed, 0);
+        const same = main orelse fault.mutated(if (closed) "changed-main-unread" else "live-main-unread");
+        if (!same and !fault.mutated(if (closed) "changed-with-main" else "live-with-main")) return 0;
         var changed: u32 = 0;
         for (1..max_members) |i| {
-            if (!conn.has(i) or !page.live[i].known()) continue;
-            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
-            if (!page.live[i].shows(now)) changed |= slotBit(i);
+            if (conn.has(i) and !(conn.asLeft(page, closed, i) orelse true)) changed |= slotBit(i);
         }
-        return if (fault.mutated("live-unseen")) 0 else changed;
+        return if (fault.mutated(if (closed) "changed-unseen" else "live-unseen")) 0 else changed;
+    }
+
+    /// Whether member `i`'s file is as Zova left it, or null if the page or
+    /// the file cannot tell. A clean close's stamp counts first. It gives none
+    /// to a store that the last handle did not have, because the file was
+    /// missing or unusable: `live` still shows what a checkpoint left of it.
+    fn asLeft(conn: *Conn, page: *const SnapPage, closed: bool, i: usize) ?bool {
+        const now = os.fileStamp(conn.paths[i].ptr) orelse return null;
+        const then = page.stamps[i];
+        if (closed and stampsCount(page) and (then.size != 0 or fault.mutated("changed-no-stamp"))) {
+            return if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then);
+        }
+        if (closed and fault.mutated("absent-stamp-unread")) return null;
+        const live = &page.live[i];
+        if (@atomicLoad(u32, &page.layout, .seq_cst) != snap_layout or !live.known()) return null;
+        return live.shows(now);
+    }
+
+    /// Whether `stamps` are those of the last clean close, and synced.
+    fn stampsCount(page: *const SnapPage) bool {
+        return page.stamps_sum == stampsSum(&page.stamps) or fault.mutated("changed-any-stamps");
+    }
+
+    /// Before the page stops saying that the set was closed cleanly: what that
+    /// close left of each file goes to `live`, also of a store that this handle
+    /// does not have. So neither a death nor a close loses it before the store
+    /// is back.
+    fn carryStamps(page: *SnapPage) void {
+        if (!stampsCount(page) or fault.mutated("stamps-not-carried")) return;
+        for (&page.live, page.stamps) |*live, then| {
+            if (then.size == 0 or live.known() and live.shows(then)) continue;
+            live.* = .of(then, live.who);
+        }
     }
 
     /// Member `i`'s database file is about to change: a checkpoint holds its
@@ -7250,6 +7281,17 @@ pub const Conn = struct {
         }
     }
 
+    /// Before the commit that takes slot `s` out of the set: main's file can
+    /// still list the store after a death, but what is in the store's file is
+    /// no longer this set's business. No checkpoint gives it a stamp again.
+    /// `stays` once the commit failed: its next checkpoint does.
+    pub fn liveDepart(conn: *Conn, s: usize, stays: bool) Error!void {
+        const p = conn.snap orelse return;
+        if (fault.mutated("live-departed-kept") or fault.mutated("live-slot-kept")) return;
+        if (!stays) try conn.liveUnknown(&p.live[s]);
+        p.live[s].who = if (stays) LiveStamp.whoOf(conn.paths[s]) else 0;
+    }
+
     /// The checkpoint of `f`'s member ends with copied pages that SQLite did
     /// not sync, since a reader kept it from copying every frame. Sync them,
     /// or a death would leave the file without a stamp. If that fails, a later
@@ -7301,14 +7343,24 @@ pub const Conn = struct {
             r.invalidate(.discontinuity, @ctz(conn.changed)) catch return error.Io;
         };
         test_delay.hit("changed-accepted");
-        for (0..max_members) |i| {
-            if (conn.changed & slotBit(i) != 0 and !fault.mutated("live-accepted-kept")) try conn.liveForget(i, conn.paths[i]);
-        }
         const p = conn.snap.?;
+        // `live` refuses the file until the relocation is saved
+        // (`acceptedSaved`), also after a death or a failure.
+        if (conn.began_clean) carryStamps(p);
+        if (fault.mutated("live-accepted-early")) try conn.acceptedSaved();
         @atomicStore(u32, &p.clean, 0, .seq_cst);
         try conn.syncSnap();
         @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
         if (hooks) snap_model.written(conn.snap_fd, p);
+    }
+
+    /// The relocation that takes the changed stores is saved: what
+    /// `-cwal-snap` still says of the files before them goes. A death before
+    /// this leaves them refused, and the same relocation can be repeated.
+    pub fn acceptedSaved(conn: *Conn) Error!void {
+        for (0..max_members) |i| {
+            if (conn.changed & slotBit(i) != 0 and !fault.mutated("live-accepted-kept")) try conn.liveForget(i, conn.paths[i]);
+        }
     }
 
     /// Write `-cwal-snap`'s mapping to the disk.
@@ -7589,7 +7641,7 @@ pub const Conn = struct {
             // The other set's bind and this change the stores, and a death
             // leaves the clean-close flag, or `stamps_live` a little later:
             // the next open must not take that for a change outside Zova
-            // (`changedOutside`, `changedSinceDeath`).
+            // (`changedStores`).
             const page = conn.snap.?;
             @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
             if (@atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-by-repair")) voidLive(page);
@@ -7650,12 +7702,17 @@ pub const Conn = struct {
     /// store whose file is missing keeps its stamp (#629), which shows a
     /// relocation that the file it is given is as that close left it. Only
     /// if the set was closed cleanly before: after a crash, the stamp can be
-    /// older than the store's last commits.
+    /// older than the store's last commits. `live` then still shows whether
+    /// the file is another one (`asLeft`).
     fn stampMembers(conn: *Conn, page: *SnapPage) bool {
         const stamps = &page.stamps;
         var lasting = true;
         for (0..max_members) |i| {
-            if (conn.has(i) and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) continue;
+            if (conn.has(i) and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) {
+                // After a death only `live` shows the change.
+                if (!conn.began_clean and !fault.mutated("changed-stamp-stale")) stamps[i] = .{};
+                continue;
+            }
             const before = stamps[i];
             if (!conn.has(i) and conn.began_clean and conn.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
             stamps[i] = .{};
