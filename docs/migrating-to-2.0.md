@@ -1,9 +1,9 @@
 # Migrating from Zova 1.x to 2.0
 
 This guide is for applications that use Zova 1.5 or 1.6. It lists what to do
-with existing databases and what to change in code. The
-[2.0.0-alpha.1 release notes](../.github/release-notes/v2.0.0-alpha.1.md) list
-the new features.
+with existing databases and what to change in code. The release notes of
+[2.0.0-alpha.1](../.github/release-notes/v2.0.0-alpha.1.md) and
+[2.0.0-alpha.2](../.github/release-notes/v2.0.0-alpha.2.md) list the new features.
 
 2.0 is in pre-release. Its API, ABI and storage format can still change before
 2.0.0, so keep your 1.x databases and backups.
