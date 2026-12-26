@@ -1087,3 +1087,213 @@ test "#631 a refused open of a store as a database of its own does not change it
         try expectRows(set.main, 1);
     }
 }
+
+/// Main is renamed and used under the other name, whose last commit writes
+/// the object store alone, and gets its own name back. Ends before main is
+/// opened again.
+fn underAnotherName(set: *Set) !void {
+    try commitObject(set, "first");
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try set.rename("main.zova", "away.zova");
+    {
+        var db = try Database.open(try set.path("away.zova"));
+        defer db.deinit();
+        _ = try db.putObject("there");
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try set.rename("away.zova", "main.zova");
+}
+
+test "#631 a store that this set wrote while main had another name opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try underAnotherName(&set);
+    try testing.expect(try hasObject(&set, "there"));
+    try commitAll(set.main);
+    try expectRows(set.main, 2);
+    // The check goes on from the next clean close.
+    try commitObject(&set, "later");
+    try touch(&set, "objects.zova");
+    try expectChanged(&set);
+}
+
+test "#631 mutation changed-elsewhere: a store that this set wrote under another name is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try underAnotherName(&set);
+    setMutation("changed-elsewhere");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+}
+
+/// The directory of a replication source is moved, a store is touched, and
+/// a relocation accepts the stores at their new paths. Whether the history is
+/// interrupted then.
+fn movedAndTouched() !bool {
+    var set = try Set.init();
+    defer set.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        _ = try db.putObject("first");
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try set.tmp.dir.createDir(testing.io, "moved", .default_dir);
+    var dir = try set.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| {
+        if (!std.mem.eql(u8, entry.name, "moved")) try names.append(set.arena.allocator(), try set.arena.allocator().dupe(u8, entry.name));
+    }
+    for (names.items) |name| try set.rename(name, try std.fmt.allocPrint(set.arena.allocator(), "moved/{s}", .{name}));
+    set.main = try set.path("moved/main.zova");
+    try touch(&set, "moved/objects.zova");
+    _ = try Database.relocateStores(set.main, &.{
+        .{ .kind = .object, .path = try set.path("moved/objects.zova") },
+        .{ .kind = .vector, .name = "images", .path = try set.path("moved/stores/images.zova") },
+    }, .{});
+    return historyInvalidated(&set);
+}
+
+test "#631 a store that was changed after a source's directory was moved interrupts the history" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try movedAndTouched());
+}
+
+test "#631 mutation changed-after-move: the history of a moved source goes on over a changed store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("changed-after-move");
+    defer setMutation("");
+    try testing.expect(!try movedAndTouched());
+}
+
+/// End the first open after `underAnotherName` at its event `at`, by a kill
+/// or a power loss: the record that showed the other name is replaced early.
+/// False if the open finished first.
+fn elsewhereEnds(mutation: []const u8, at: usize, seed: ?u64) !bool {
+    const tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+    var buffers: [2][24]u8 = undefined;
+    const env = [_][2][]const u8{
+        .{ "CWAL_MUTATE", mutation },
+        .{ "CWAL_CRASH_TAG", tags },
+        .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffers[0], "{d}", .{at}) },
+        .{ "CWAL_POWERLOSS", "1" },
+        .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{seed orelse 0}) },
+    };
+    var set = try Set.init();
+    defer set.deinit();
+    try underAnotherName(&set);
+    var child = try cwal_child.spawn(commitAll, .{set.main}, .{ .env = env[0..if (seed == null) 3 else 5] });
+    const outcome = try cwal_child.outcome(&child);
+    try testing.expect(outcome != .failed);
+    try testing.expect(try hasObject(&set, "there"));
+    try commitAll(set.main);
+    return outcome != .finished;
+}
+
+test "#631 a store written under another name opens after a kill or a power loss at every event of the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]?u64{ null, 3 }) |base| {
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            const seed = if (base) |value| value + at else null;
+            errdefer std.debug.print("#631 the open after another name ended at event {d}, seed {?d}\n", .{ at, seed });
+            if (!try elsewhereEnds("", at, seed)) break;
+            if (at == 1000) return error.SweepTooLong;
+        }
+        std.debug.print("#631 after another name, {s}: {d} ends, no refusal\n", .{ if (base == null) "kill" else "power loss", at - 1 });
+        try testing.expect(at > 5);
+    }
+}
+
+test "#631 mutation forgotten-unsynced: a power loss brings the stamps from before the other name back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The first event comes after the new record and before recovery.
+    for (0..24) |seed| try testing.expect(try elsewhereEnds("", 1, seed));
+    for (0..24) |seed| {
+        _ = elsewhereEnds("forgotten-unsynced", 1, seed) catch |err| {
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
+            return;
+        };
+    }
+    return error.MutationNotCaught;
+}
+
+test "#631 a store that was unbound, used by another database and bound back opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "images");
+    }
+    const second = try set.path("second.zova");
+    {
+        var db = try Database.create(second);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, "images", set.images);
+        const images = try (try db.storeView(.vector, "images")).vectors();
+        try images.createVectorCollection("second", .{ .dimensions = 2, .metric = .l2 });
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try commitObject(&set, "without images");
+    {
+        var db = try Database.open(second);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "images");
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.bindNamedStore(.vector, "images", set.images);
+    }
+    try commitAll(set.main);
+    try expectRows(set.main, 2);
+}
+
+fn createWithImages(second: [:0]const u8, images: [:0]const u8) !void {
+    var db = try Database.create(second);
+    defer db.deinit();
+    try db.bindNamedStore(.vector, "images", images);
+}
+
+// Another database binds a store of this one while main has another name,
+// and dies at each event. The set opens, or the refusal is about the bind,
+// never about a change outside Zova.
+test "#631 another database's bind that died while main was away is no change outside Zova" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+    var opens: usize = 0;
+    var refusals: usize = 0;
+    var at: usize = 1;
+    while (at < 1000) : (at += 1) {
+        var buffer: [24]u8 = undefined;
+        var set = try Set.init();
+        defer set.deinit();
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        try set.rename("main.zova", "away.zova");
+        var child = try cwal_child.spawn(createWithImages, .{ try set.path("second.zova"), set.images }, .{ .env = &.{ .{ "CWAL_CRASH_TAG", tags }, .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffer, "{d}", .{at}) } } });
+        const outcome = try cwal_child.outcome(&child);
+        try testing.expect(outcome != .failed);
+        errdefer std.debug.print("#631 the bind ended at event {d}\n", .{at});
+        try set.rename("away.zova", "main.zova");
+        if (Database.open(set.main)) |opened| {
+            var db = opened;
+            db.deinit();
+            opens += 1;
+        } else |err| {
+            if (err != error.CommitSetNeedsRepair and err != error.MemberOwned) return err;
+            try expectDetail(err, &.{ "images.zova", "another database" });
+            refusals += 1;
+        }
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    std.debug.print("#631 a dead bind elsewhere: {d} opens, {d} refusals\n", .{ opens, refusals });
+    try testing.expect(opens > 0 and refusals > 0);
+}

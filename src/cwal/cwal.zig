@@ -6129,11 +6129,7 @@ pub const Conn = struct {
         }
         conn.alive_fd = try conn.openLockFile("alive");
         conn.lock_fd = try conn.openLockFile("lock");
-        conn.snap_fd = try conn.openLockFile("snap");
-        const snap_size = fileSize(conn.snap_fd) orelse return error.Io;
-        if (snap_size < snap_page_size) os.truncate(conn.snap_fd, snap_page_size) catch return error.Io;
-        conn.snap = @ptrCast(os.mapShared(conn.snap_fd, snap_page_size) orelse return error.Io);
-        if (hooks) snap_model.opened(conn.paths[0], conn.snap_fd, conn.snap.?, snap_size < snap_page_size);
+        try conn.mapSnap();
 
         fault.event("open-alive");
         if (lock(conn.alive_fd, .exclusive, .no_wait)) {
@@ -6171,6 +6167,16 @@ pub const Conn = struct {
         }
         if (conn.role == .writer) try conn.claimWriterSlot();
         test_delay.hit("open-sqlite");
+    }
+
+    /// Open and map `-cwal-snap`, if this handle has not done it yet.
+    fn mapSnap(conn: *Conn) Error!void {
+        if (conn.snap != null) return;
+        if (conn.snap_fd < 0) conn.snap_fd = try conn.openLockFile("snap");
+        const snap_size = fileSize(conn.snap_fd) orelse return error.Io;
+        if (snap_size < snap_page_size) os.truncate(conn.snap_fd, snap_page_size) catch return error.Io;
+        conn.snap = @ptrCast(os.mapShared(conn.snap_fd, snap_page_size) orelse return error.Io);
+        if (hooks) snap_model.opened(conn.paths[0], conn.snap_fd, conn.snap.?, snap_size < snap_page_size);
     }
 
     /// Take the first free writer slot whose page entry is inactive. An
@@ -6524,6 +6530,34 @@ pub const Conn = struct {
         }
     }
 
+    /// Whether the record in `fd` names a database at another path, which so
+    /// claimed the store since the last close here: another set, or this one
+    /// while main had another name. Its handles stamped the store in the
+    /// `-cwal-snap` of that path, and the stamps in this one no longer show
+    /// what the store's file must be (#631). That is recorded before this
+    /// set's name replaces the evidence. A replicated set is used under
+    /// another name only together with its side files, so its stamps stay
+    /// right, and a change they show must interrupt its history. The caller
+    /// holds the store's ownership exclusively.
+    fn claimedElsewhere(conn: *Conn, fd: c_int) Error!bool {
+        var buf: [1300]u8 = undefined;
+        const text = try readRecord(fd, &buf) orelse return false;
+        const record = OwnerRecord.parse(text) orelse return false;
+        if (std.mem.eql(u8, record.path, conn.paths[0])) return false;
+        if (conn.archives and !fault.mutated("changed-after-move")) return true;
+        if (fault.mutated("changed-elsewhere")) return true;
+        try conn.mapSnap();
+        const page = conn.snap.?;
+        if (@atomicLoad(u32, &page.layout, .seq_cst) != snap_layout or @atomicLoad(u32, &page.clean, .seq_cst) != 1) return true;
+        if (@atomicLoad(u64, &page.stamps_sum, .seq_cst) == 0) return true;
+        conn.log("a store was claimed by {s} since the last close", .{record.path});
+        @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
+        if (!fault.mutated("forgotten-unsynced")) {
+            try conn.syncSnap();
+        } else if (hooks) snap_model.written(conn.snap_fd, page);
+        return true;
+    }
+
     fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
@@ -6545,13 +6579,17 @@ pub const Conn = struct {
                     },
                     .yes => if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
                         refused.* = .unrecorded;
+                        _ = try conn.claimedElsewhere(fd);
                         return fd;
                     },
                 },
             };
+            const elsewhere_since = try conn.claimedElsewhere(fd);
             const wrote = os.pwrite(fd, id.ptr, id.len, 0);
             if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
             os.truncate(fd, id.len) catch return error.Io;
+            // So that the next open at the other path finds this one.
+            if (elsewhere_since) os.sync(fd, .full) catch return error.Io;
             // flock(2) converts by unlocking first; openers wait at the gate.
             if (!lock(fd, .shared, .wait)) return error.Io;
             return fd;
