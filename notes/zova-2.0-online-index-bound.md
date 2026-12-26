@@ -89,8 +89,11 @@ the number of batches should fall and holds stay near 20 ms.
 
 ## Measurement
 
-`zova_online_index_benchmark <btrfs folder> 1000000 3 40 all gate 50 trace`, ReleaseFast, real fsync, quiet
-PC: ff0fc642, then the change, in the same window. Reported from the trace: bound, append and hold per
+`zova_online_index_benchmark <btrfs folder> 1000000 1 40 <shape> gate 50 trace`, ReleaseFast, real fsync,
+quiet PC. One pass of one shape is one run, and ff0fc642 and the change take turns, so both see the same
+conditions and no run is long. Three such pairs for `unique` (the shape traced on #484) and three for
+`composite`. Scaled from the trial below, one pass should take 8 to 10 minutes: about 20 minutes for a pair and 2 hours for
+all six pairs, which can be spread over several windows. Reported from the trace: bound, append and hold per
 merge batch (mean, p50, p99), the merged entries per batch, the hold divided by its estimate (#484's tail),
 and the whole G4 table for both.
 
