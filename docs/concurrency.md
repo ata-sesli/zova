@@ -177,8 +177,7 @@ The errors are `error.Busy` and `error.Conflict` in Zig, `ZOVA_BUSY` (10) and
 (`Status::Busy` and `Status::Conflict` in Rust, `StatusBusy` and
 `StatusConflict` in Go, the status name in Python and JavaScript).
 `BusySnapshot` (`ZOVA_BUSY_SNAPSHOT`, 19) reported a write from an old view in
-1.6.x and on databases without CWAL. A CWAL set reports that case as
-`Conflict`.
+1.6.x. A native database on files now reports that case as `Conflict`.
 
 - **"Run the transaction again"** means repeating its reads as well as its
   writes, so the decision belongs to the caller; Zova never retries a
@@ -372,9 +371,9 @@ Commits cost the same as without the protocol, and opening a database costs more
 CWAL works on Windows x86_64 from Windows 10 version 1607 and Windows Server
 2016 on, with these limits.
 
-- **Not qualified against crashes and power loss yet.** The 2.0.0 alpha
-  passes the same functional tests on Windows as on Linux and macOS, but the
-  crash and power-loss suites do not run there yet.
+- **Not fully qualified against crashes and power loss yet.** Windows passes
+  the same functional tests as Linux and macOS. The crash and power-loss
+  suites run there too since 2.0.0-alpha.1, but not all of them have completed.
 - **NTFS only.** On any other file system (exFAT, FAT32, ReFS) create,
   migrate, bind and an open fail with `ZOVA_UNSUPPORTED_FILESYSTEM`. A backup,
   compact copy or restored file can be written there, but opens only once it

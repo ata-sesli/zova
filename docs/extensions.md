@@ -981,8 +981,8 @@ already received. Return `CANCELED` or `OUT_OF_MEMORY` from a callback to stop.
 Related calls in one hook use a host-owned savepoint with pinned main and bound
 source snapshots. It joins a caller transaction, sees its earlier writes and
 never commits it. A failed hook rolls back only hook work. Source mutations and
-service reentry during callbacks are forbidden. Views are pinned per attached
-database; this does not promise simultaneous cross-file WAL visibility.
+service reentry during callbacks are forbidden. The pinned view shows main and
+every bound store at one commit.
 
 The adapter performs set-wise indexed reads, not one prepared query per input
 key. Integer keys remain borrowed. Vector-ID batches allocate only 16-byte
@@ -1056,8 +1056,8 @@ to 1 MiB (including Value records). It does not bound the algorithm's total CPU
 or private working memory. See the header for precise pointer/count and status
 contracts. Callbacks use authorized query/data/private-storage services on the
 already-owned connection; they never reacquire public handle mutexes or expose
-SQLite handles. Source reads keep the SQL cursor's snapshot, including bound
-stores; this is not a simultaneous snapshot across separate WAL files.
+SQLite handles. Source reads keep the SQL cursor's snapshot, which shows main
+and every bound store at one commit.
 
 Operations are read-only unless a scalar declares `MUTATING`. Mutating scalars
 are called through a standalone SELECT and may write only their private tables
@@ -1181,8 +1181,10 @@ callback, whole-HNSW copying or full-index persistence is introduced.
 
 The journal lives with vectors, including in bound vector stores. Whole-collection
 backup/restore/split preserves identity and retained history; merges establish
-new destination views. Plugin generations remain in main. Main and a bound WAL
-source are **not** cross-file crash-atomic. Always validate persisted generation
+new destination views. Plugin generations remain in main. A transaction that
+writes main and a bound source commits both or neither, across a crash too. A
+later transaction can still change the source without the generation, so always
+validate persisted generation
 coverage against the visible source-local journal before reuse. Compatible older
 generations can reconcile forward; missing/incompatible coverage requires
 reconstruction or a clear error. A main commit marker alone cannot prove freshness.
