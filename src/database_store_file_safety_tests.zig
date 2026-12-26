@@ -827,6 +827,22 @@ test "#631 mutation changed-with-main: a set that was restored whole is refused"
     try testing.expectError(error.CommitSetNeedsRepair, restoreWhole(false));
 }
 
+/// A store was touched, and main's file cannot be asked at the next open.
+fn touchedWithMainUnread(mutations: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try touch(&set, "objects.zova");
+    setMutation(mutations);
+    defer setMutation("");
+    try commitAll(set.main);
+}
+
+test "#631 a store that changed is not refused if main's file cannot be asked" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try touchedWithMainUnread("main-stamp-unread");
+    try testing.expectError(error.CommitSetNeedsRepair, touchedWithMainUnread("main-stamp-unread,changed-main-unread"));
+}
+
 test "#631 a store that was touched, or written by another program, is refused and can be accepted" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |written| {
