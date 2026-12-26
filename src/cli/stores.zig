@@ -258,17 +258,15 @@ fn storeAction(
         .info => {
             var db = openDatabaseWithOptions(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);
             defer db.deinit();
+            var stores = try db.listStoresWithoutEpochs(allocator);
+            defer stores.deinit(allocator);
             if (parsed.name != null) {
-                var maybe_info = try db.namedStoreInfo(allocator, kind, name);
-                if (maybe_info) |*info| {
-                    defer info.deinit(allocator);
-                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, name);
-                } else {
-                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, name);
-                }
+                for (stores.items) |store| {
+                    if (store.kind != kind or !std.mem.eql(u8, store.name, name)) continue;
+                    try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, store.path, store.store_id, false, true, name);
+                    break;
+                } else try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, null, null, false, false, name);
             } else {
-                var stores = try db.listStores(allocator);
-                defer stores.deinit(allocator);
                 try writeStoreListSuccess(stdout, parsed.format, command_name, main_path, kind, stores.items);
             }
         },
@@ -393,7 +391,7 @@ const bound_store_limit_message = "every bound-store slot is taken: a database b
 /// `kind`, which `zova split` moves; otherwise the store, or its file, is
 /// already bound.
 fn kindHasStore(db: *zova.Database, allocator: std.mem.Allocator, kind: zova.StoreKind) !bool {
-    var stores = try db.listStores(allocator);
+    var stores = try db.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     for (stores.items) |store| {
         if (store.kind == kind) return true;

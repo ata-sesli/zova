@@ -438,7 +438,7 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
 /// The stores that main lists and `db`, opened for salvage, left out because
 /// another database's bind took them (#716).
 pub fn leftOutStores(db: *zova.Database) !usize {
-    var stores = try db.listStores(std.heap.c_allocator);
+    var stores = try db.listStoresWithoutEpochs(std.heap.c_allocator);
     defer stores.deinit(std.heap.c_allocator);
     var stmt = db.prepare("select count(*) from main._zova_bound_stores") catch return 0;
     defer stmt.deinit();
@@ -449,7 +449,7 @@ pub fn leftOutStores(db: *zova.Database) !usize {
 /// One `bound_store` issue per such store: salvage copies nothing of it.
 pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
     if (try leftOutStores(db) == 0) return;
-    var stores = try db.listStores(allocator);
+    var stores = try db.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
     report.issues = &.{};
@@ -634,7 +634,7 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
     // mismatch on a plain WAL set, so check reports it as a warning there.
     const cwal = usesCwal(db);
     const plain_wal = try isPlainWalSet(db);
-    var stores = try db.listStores(allocator);
+    var stores = try db.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     for (stores.items) |*store| {
         const warning: *bool = switch (store.kind) {
@@ -657,20 +657,11 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
                 @tagName(kind) ++ "_epoch_unreadable",
                 @tagName(kind) ++ "_epoch_invalid",
                 @tagName(kind) ++ "_epoch_mismatch",
-                if (cwal) null else try mainEpoch(db, store.slot),
+                if (cwal) null else store.epoch,
                 if (plain_wal) warning else null,
             ),
         }
     }
-}
-
-/// The epoch main's binding row records for the store in `slot`.
-fn mainEpoch(db: *zova.Database, slot: u8) !u64 {
-    var stmt = try db.prepare("select epoch from main._zova_bound_stores where slot = ?1");
-    defer stmt.deinit();
-    try stmt.bindInt64(1, slot);
-    if (try stmt.step() != .row) return error.BoundStoreInvalid;
-    return std.math.cast(u64, stmt.columnInt64(0)) orelse error.BoundStoreInvalid;
 }
 
 fn validateOneBoundStore(
@@ -746,6 +737,11 @@ fn validateOneBoundStore(
         try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     };
+    // Zova reads such a store, but refuses every write to it.
+    if (epoch >= std.math.maxInt(i64)) {
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
+        return;
+    }
     if (epoch != expected_epoch orelse return) {
         if (epoch_mismatch_warning) |warning| {
             warning.* = true;

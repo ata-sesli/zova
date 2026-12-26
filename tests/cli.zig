@@ -3029,18 +3029,13 @@ test "cli doctor validates bound graph store identity and epoch" {
 }
 
 test "cli doctor categorizes every bound graph store marker failure" {
-    // `code` 3: the open refuses the set. 4: the open accepts a store whose
-    // epoch is broken, and a later diagnostic step fails on it.
-    const cases = [_]struct { name: []const u8, sql: [:0]const u8, code: u8, failure: []const u8 }{
-        .{ .name = "magic", .sql = "update _zova_meta set value = 'wrong' where key = 'magic'", .code = 3, .failure = "NotZovaDatabase" },
-        .{ .name = "format", .sql = "update _zova_meta set value = '999' where key = 'format_version'", .code = 3, .failure = "UnsupportedZovaVersion" },
-        .{ .name = "role", .sql = "update _zova_meta set value = 'object_store' where key = 'store_role'", .code = 3, .failure = "NotZovaDatabase" },
-        .{ .name = "store-id", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'", .code = 3, .failure = "BoundStoreInvalid" },
-        .{ .name = "bound-set", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'bound_set_id'", .code = 3, .failure = "BoundStoreInvalid" },
-        .{ .name = "epoch-missing", .sql = "delete from _zova_meta where key = 'graph_epoch'", .code = 4, .failure = "BoundStoreInvalid" },
-        .{ .name = "epoch-unreadable", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .code = 4, .failure = "SqliteError" },
-        .{ .name = "epoch-text", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'graph_epoch'", .code = 4, .failure = "BoundStoreInvalid" },
-        .{ .name = "epoch-negative", .sql = "update _zova_meta set value = '-1' where key = 'graph_epoch'", .code = 4, .failure = "BoundStoreInvalid" },
+    // The open refuses the set.
+    const cases = [_]struct { name: []const u8, sql: [:0]const u8, failure: []const u8 }{
+        .{ .name = "magic", .sql = "update _zova_meta set value = 'wrong' where key = 'magic'", .failure = "NotZovaDatabase" },
+        .{ .name = "format", .sql = "update _zova_meta set value = '999' where key = 'format_version'", .failure = "UnsupportedZovaVersion" },
+        .{ .name = "role", .sql = "update _zova_meta set value = 'object_store' where key = 'store_role'", .failure = "NotZovaDatabase" },
+        .{ .name = "store-id", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'", .failure = "BoundStoreInvalid" },
+        .{ .name = "bound-set", .sql = "update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'bound_set_id'", .failure = "BoundStoreInvalid" },
     };
 
     inline for (cases) |case| {
@@ -3062,11 +3057,113 @@ test "cli doctor categorizes every bound graph store marker failure" {
         var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
         defer doctor.deinit();
         errdefer std.debug.print("case {s}: {s}\n", .{ case.name, doctor.stderr });
-        try std.testing.expectEqual(case.code, doctor.code);
+        try std.testing.expectEqual(@as(u8, 3), doctor.code);
         try expectContains(doctor.stderr, case.failure);
-        if (case.code == 4) try expectContains(doctor.stderr, "diagnostic check failed");
         try std.testing.expectEqual(main_before, try fileSha256(main_path));
         try std.testing.expectEqual(store_before, try fileSha256(store_path));
+    }
+}
+
+test "cli doctor and check --deep name the malformed epoch of each store, on a CWAL set and on one without CWAL (#466)" {
+    // Per store: how its epoch is broken, and the kind that names it.
+    const cases = [_]struct { kind: zova.StoreKind, name: []const u8, sql: [:0]const u8, issue: []const u8 }{
+        .{ .kind = .object, .name = "default", .sql = "delete from _zova_meta where key = 'object_epoch'", .issue = "missing_object_epoch" },
+        .{ .kind = .vector, .name = "default", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'vector_epoch'", .issue = "vector_epoch_invalid" },
+        .{ .kind = .vector, .name = "images", .sql = "update _zova_meta set value = '-1' where key = 'vector_epoch'", .issue = "vector_epoch_invalid" },
+        .{ .kind = .vector, .name = "huge", .sql = "update _zova_meta set value = '9223372036854775807' where key = 'vector_epoch'", .issue = "vector_epoch_invalid" },
+        .{ .kind = .graph, .name = "default", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .issue = "graph_epoch_unreadable" },
+    };
+    for ([_]bool{ false, true }) |plain| {
+        if (plain and !try cwalBuild()) continue;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "epoch-main.zova");
+        var path_buffers: [cases.len][std.fs.max_path_bytes]u8 = undefined;
+        var paths: [cases.len + 1][:0]const u8 = undefined;
+        paths[0] = main_path;
+        {
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            for (cases, 0..) |case, index| {
+                var name_buffer: [64]u8 = undefined;
+                const file = try std.fmt.bufPrint(&name_buffer, "epoch-{s}-{s}.zova", .{ @tagName(case.kind), case.name });
+                const store_path = try testingDbPath(&path_buffers[index], tmp.sub_path[0..], file);
+                paths[index + 1] = store_path;
+                switch (case.kind) {
+                    .object => try zova.createObjectStore(store_path),
+                    .vector => try zova.createVectorStore(store_path),
+                    .graph => try zova.createGraphStore(store_path),
+                }
+                try db.bindNamedStore(case.kind, case.name, store_path);
+            }
+        }
+        if (plain) try makePlain(&paths);
+        for (cases, paths[1..]) |case, store_path| try changeStoreFile(main_path, store_path, case.sql);
+        var before: [paths.len][32]u8 = undefined;
+        for (paths, &before) |path, *digest| digest.* = try fileSha256(path);
+
+        // Without CWAL only doctor reads the set: check refuses it (#687).
+        const commands: []const []const []const u8 = if (plain)
+            &.{&.{ "zova", "doctor", "--json", main_path }}
+        else
+            &.{ &.{ "zova", "doctor", "--json", main_path }, &.{ "zova", "check", "--deep", "--json", main_path } };
+        for (commands) |args| {
+            var result = try runCli(args);
+            defer result.deinit();
+            errdefer std.debug.print("plain={} {s}: {s}\n", .{ plain, args[1], result.stderr });
+            try expectCliCode(&result, 4);
+            var json = try parseJson(result.stderr);
+            defer json.deinit();
+            const root = json.value.object;
+            try std.testing.expectEqual(@as(i64, cases.len), try jsonObjectInt(root, "issue_counts", "bound_store"));
+            const issues = (root.get("issues") orelse return error.MissingJsonField).array.items;
+            try std.testing.expectEqual(cases.len, issues.len);
+            for (cases, issues) |case, issue| {
+                try expectJsonString(issue.object, "area", "bound_store");
+                try expectJsonString(issue.object, "kind", case.issue);
+                try expectJsonString(issue.object, "store", case.name);
+            }
+        }
+        for (paths, before) |path, digest| try std.testing.expectEqual(digest, try fileSha256(path));
+        if (plain) continue;
+
+        // The open and a quick check accept such a store, and `info` shows no
+        // epoch.
+        for ([_][]const []const u8{ &.{ "zova", "check", main_path }, &.{ "zova", "info", main_path } }) |args| {
+            var result = try runCli(args);
+            defer result.deinit();
+            errdefer std.debug.print("{s}: {s}\n", .{ args[1], result.stderr });
+            try expectCliCode(&result, 0);
+        }
+        // Binding a store again gives it a new epoch. The one whose metadata
+        // table is broken is left out: that is no epoch problem.
+        for (cases, paths[1..]) |case, store_path| {
+            errdefer std.debug.print("{s} {s}\n", .{ @tagName(case.kind), case.name });
+            const group = switch (case.kind) {
+                inline else => |kind| @tagName(kind) ++ "-store",
+            };
+            for ([_][]const []const u8{ &.{ "zova", group, "info", main_path }, &.{ "zova", group, "info", "--name", case.name, main_path } }) |args| {
+                var info = try runCli(args);
+                defer info.deinit();
+                try expectCliCode(&info, 0);
+                try expectContains(info.stdout, store_path);
+            }
+            if (case.kind == .graph) continue;
+            var unbind = try runCli(&.{ "zova", group, "unbind", "--name", case.name, main_path });
+            defer unbind.deinit();
+            try expectCliCode(&unbind, 0);
+            var bind = try runCli(&.{ "zova", group, "bind", "--name", case.name, main_path, store_path });
+            defer bind.deinit();
+            try expectCliCode(&bind, 0);
+        }
+        var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
+        defer doctor.deinit();
+        try expectCliCode(&doctor, 4);
+        var json = try parseJson(doctor.stderr);
+        defer json.deinit();
+        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(json.value.object, "issue_counts", "bound_store"));
+        try expectContains(doctor.stderr, "graph_epoch_unreadable");
     }
 }
 

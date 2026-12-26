@@ -476,13 +476,40 @@ pub fn updateBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const 
     try stmt.expectDone();
 }
 
+/// A store whose epoch has reached this cannot be written: the counter stays
+/// in the range of an SQLite integer, as in 1.6.
+const epoch_limit: u64 = std.math.maxInt(i64);
+
+/// The store's own epoch. An error names the store: the rest of it can be
+/// read, so nothing else shows which one is damaged (#466).
+pub fn readBoundEpoch(db: *sqlite.Database, kind: StoreKind, schema: *const Schema) Error!u64 {
+    return attachedMetadataU64(db, schema.sqliteName(), kind.epochKey()) catch |err| switch (err) {
+        error.BoundStoreInvalid => invalidEpoch(kind, schema),
+        error.SqliteError => {
+            filesystem.setDetail(err, "the {s} of the {s} \"{s}\" cannot be read: {s}", .{ kind.epochKey(), kind.role(), schemaStoreName(kind, schema), db.errorMessage() });
+            return err;
+        },
+        else => err,
+    };
+}
+
+fn invalidEpoch(kind: StoreKind, schema: *const Schema) error{BoundStoreInvalid} {
+    filesystem.setDetail(error.BoundStoreInvalid, "the {s} of the {s} \"{s}\" is missing, not a whole number, negative or too large; unbind the store and bind it again to reset it", .{ kind.epochKey(), kind.role(), schemaStoreName(kind, schema) });
+    return error.BoundStoreInvalid;
+}
+
+/// The store name in `StoreKind.schema`'s schema name.
+fn schemaStoreName(kind: StoreKind, schema: *const Schema) []const u8 {
+    const text = schema.sqliteName();
+    return if (text.len == kind.role().len) default_store_name else text[kind.role().len + 1 ..];
+}
+
 /// Advance by one the epoch of the store attached as `schema`: the store's
 /// own `_zova_meta.<kind>_epoch`. Main is neither read nor written, so a
 /// store write commits that store alone (#310).
 pub fn incrementBoundEpoch(db: *sqlite.Database, kind: StoreKind, schema: *const Schema) Error!void {
-    const epoch = try attachedMetadataU64(db, schema.sqliteName(), kind.epochKey());
-    // Kept in the range of an SQLite integer, as in 1.6.
-    if (epoch >= std.math.maxInt(i64)) return error.BoundStoreInvalid;
+    const epoch = try readBoundEpoch(db, kind, schema);
+    if (epoch >= epoch_limit) return invalidEpoch(kind, schema);
     var epoch_buffer: [32]u8 = undefined;
     const epoch_text = std.fmt.bufPrint(&epoch_buffer, "{d}", .{epoch + 1}) catch return error.BoundStoreInvalid;
     return setAttachedMetadataValue(db, schema.sqliteName(), kind.epochKey(), epoch_text);
