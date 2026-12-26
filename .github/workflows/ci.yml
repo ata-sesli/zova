@@ -174,8 +174,8 @@ jobs:
   # (#305). Three jobs per system: the replication suite alone
   # takes about 90 minutes of a Debug step on an ARM64 runner, against a
   # 60-minute limit, so each job runs a third of it (build.zig's
-  # `replication_crash_pinned`; the first job runs parts 1 and 5, the third
-  # parts 3 and 4). The second
+  # `replicationCrashPart`; the first job runs parts 1 and 5, the second
+  # parts 2 and 4, the third parts 3 and 6). The second
   # job also runs the other two suites, at the same time as its third.
   zig-crash:
     name: Zig crash suites ${{ matrix.part }} (${{ matrix.os }})
@@ -195,9 +195,9 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1 test-replication-crash-5' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1 test-replication-crash-5' || matrix.part == '2' && 'test-replication-crash-2 test-replication-crash-4 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-6' }} --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1 test-replication-crash-5' || matrix.part == '2' && 'test-replication-crash-2 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-4' }} -Doptimize=ReleaseSafe --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1 test-replication-crash-5' || matrix.part == '2' && 'test-replication-crash-2 test-replication-crash-4 test-cwal-membership test-online-index-crash' || 'test-replication-crash-3 test-replication-crash-6' }} -Doptimize=ReleaseSafe --summary all
         if: needs.changes.outputs.full == 'true'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       - uses: actions/upload-artifact@v4
