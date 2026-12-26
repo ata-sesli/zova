@@ -529,7 +529,7 @@ database no longer opens until it has their new paths:
   a set that still has another copy of the store at the recorded path, and a
   copy that a commit across several files shows to be older. The other copy may
   stay if it belongs to the database that this one is a
-  [file copy of](docs/concurrency.md#cross-file-commit-protocol). It cannot
+  [file copy of](docs/concurrency.md#cross-file-commit-protocol). The command cannot
   recognize an older copy when only commits of that one store followed; then
   it prints `proven=false` and a warning for that file, as it does for any file
   whose size or modification time differs from the last clean close, or whose
@@ -537,6 +537,11 @@ database no longer opens until it has their new paths:
   modification time of the newest file prints `proven=true`: one made within the
   same clock tick (15.6 ms on some Windows versions) as the last write, or one
   whose modification time was set to match.
+
+  If the database refuses to open because a store file was changed or replaced
+  outside Zova, and that file is the one to use, give the command the file's
+  present path. On a replication source, accepting a file that was changed
+  since the last clean close interrupts the replication history.
 
   While a prepared transaction holds the main database, the command fails with
   `Busy` and changes nothing. Then put a symbolic link to each moved file at its
@@ -635,7 +640,9 @@ some files with a transaction and others without it.
 [Bound stores](docs/concurrency.md#bound-stores) describes both protocols.
 
 Replacing or restoring a single file of a set outside Zova's APIs is
-unsupported, and open does not detect it. Copy a set with `backup`.
+unsupported. An open refuses [some
+cases](docs/concurrency.md#a-store-file-that-was-replaced), but not one after a
+power loss or a killed process. Copy a set with `backup`.
 
 This is local, manual storage placement. It is not distributed storage or cloud
 sync, and Zova does not look for a moved store file by itself.

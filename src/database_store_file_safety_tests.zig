@@ -1,15 +1,19 @@
 //! Store files that something other than Zova copied or replaced
 //! (notes/cwal-store-file-safety.md): a file copy of main meets the
-//! original's stores (#632). Runs in the membership suite, whose build has
-//! the CWAL test hooks.
+//! original's stores (#632), and a store was replaced while the set was closed
+//! (#631). Runs in the membership suite, whose build has the CWAL test hooks.
 
 const std = @import("std");
+const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const support = @import("zova_test_support.zig");
 const Set = @import("database_moved_store_tests.zig").Set;
+const replication = @import("replication.zig");
+const standby_tests = if (cwal_set.available) @import("replication_standby_tests.zig") else struct {};
+const relocate_tests = @import("database_relocate_tests.zig");
 
 const Database = zova.Database;
 const StoreMove = zova.StoreMove;
@@ -537,4 +541,487 @@ test "#632 a set whose process is killed at any event keeps its stores from a co
         if (outcome == .finished) return;
     }
     return error.TestUnexpectedResult;
+}
+
+// ---------------------------------------------------------------------------
+// A store file that something other than Zova replaced while the set was
+// closed (#631)
+// ---------------------------------------------------------------------------
+
+/// One object in the object store alone, which leaves main as it is, by
+/// design (#310).
+fn commitObject(set: *Set, text: []const u8) !void {
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    _ = try db.putObject(text);
+}
+
+fn hasObject(set: *Set, text: []const u8) !bool {
+    var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+    defer db.deinit();
+    return db.hasObject(zova.objectId(text));
+}
+
+const member_files = [_][]const u8{ "main.zova", "objects.zova", "stores/images.zova" };
+
+/// Both opens refuse the set because of `objects.zova`, twice, and change no
+/// database file.
+fn expectChanged(set: *Set) !void {
+    var before: [member_files.len][]u8 = undefined;
+    var read_count: usize = 0;
+    defer for (before[0..read_count]) |bytes| a.free(bytes);
+    for (member_files) |name| {
+        before[read_count] = try read(set, name);
+        read_count += 1;
+    }
+    for ([_]bool{ false, true, false, true }) |read_only| {
+        if (Database.openWithOptions(set.main, .{ .read_only = read_only })) |opened| {
+            var db = opened;
+            db.deinit();
+            return error.ChangedStoreOpened;
+        } else |err| if (err != error.CommitSetNeedsRepair) return err;
+        try expectDetail(error.CommitSetNeedsRepair, &.{ "objects.zova", "older copy", "zova relocate-stores" });
+    }
+    for (member_files, before) |name, bytes| {
+        const now = try read(set, name);
+        defer a.free(now);
+        try testing.expectEqualSlices(u8, bytes, now);
+    }
+}
+
+/// The set was closed, a copy of `objects.zova` made, then `later` committed,
+/// and the copy put in the store's place. Its own file is `newest.zova`.
+fn olderObjects(set: *Set, later: enum { store, all }) !void {
+    try copy(set, "objects.zova", "older.zova");
+    switch (later) {
+        .store => try commitObject(set, "later"),
+        .all => try commitAll(set.main),
+    }
+    try set.rename("objects.zova", "newest.zova");
+    try set.rename("older.zova", "objects.zova");
+}
+
+fn acceptObjects(set: *Set) !u32 {
+    const result = try Database.relocateStores(set.main, &.{.{ .kind = .object, .path = set.objects }}, .{});
+    return result.unproven;
+}
+
+test "#631 an older copy of a store at its path is refused after a clean close, and its own file put back opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |all| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        try olderObjects(&set, if (all) .all else .store);
+        try expectChanged(&set);
+        try set.rename("newest.zova", "objects.zova");
+        if (all) try expectRows(set.main, 2) else try testing.expect(try hasObject(&set, "later"));
+    }
+}
+
+test "#631 mutation changed-unseen: the set opens without the later object" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try olderObjects(&set, .store);
+    setMutation("changed-unseen");
+    defer setMutation("");
+    try testing.expect(!try hasObject(&set, "later"));
+}
+
+test "#631 relocateStores with the present path accepts the file, as unproven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try olderObjects(&set, .store);
+    try expectChanged(&set);
+    try testing.expectEqual(@as(u32, 1), try acceptObjects(&set));
+    try testing.expect(!try hasObject(&set, "later"));
+    try testing.expect(try hasObject(&set, "payload"));
+    try commitAll(set.main);
+    try expectRows(set.main, 2);
+    // Nothing is left to accept.
+    try testing.expectEqual(@as(u32, 0), try acceptObjects(&set));
+}
+
+/// Child: relocate the object store, whose commit to main cannot be written.
+fn relocateFails(main: [:0]const u8, path: [:0]const u8) !void {
+    cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", "write-wal" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "full" } });
+    _ = Database.relocateStores(main, &.{.{ .kind = .object, .path = path }}, .{}) catch return;
+    return error.TestUnexpectedResult;
+}
+
+/// The older file is at a new path, and its relocation fails: it is accepted
+/// nowhere.
+fn failedAcceptance(mutation: []const u8) !void {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try olderObjects(&set, .store);
+    try set.rename("objects.zova", "moved.zova");
+    var child = try cwal_child.spawn(relocateFails, .{ set.main, try set.path("moved.zova") }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+    try testing.expect(try cwal_child.outcome(&child) == .finished);
+    try set.rename("moved.zova", "objects.zova");
+    try expectChanged(&set);
+}
+
+test "#631 a relocation that fails to save accepts nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try failedAcceptance("");
+}
+
+test "#631 mutation changed-stamp-lost: a failed relocation accepts the file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.ChangedStoreOpened, failedAcceptance("changed-stamp-lost"));
+}
+
+/// What changes a store's file but not its contents or its size and time.
+fn harmless(change: enum { renamed, linked, rights, copied }) !void {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try commitObject(&set, "later");
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    switch (change) {
+        .renamed => {
+            try set.rename("objects.zova", "away.zova");
+            try set.rename("away.zova", "objects.zova");
+        },
+        .linked => {
+            try set.tmp.dir.hardLink("objects.zova", set.tmp.dir, "link.zova", testing.io, .{});
+            try delete(&set, "link.zova");
+        },
+        .rights => {
+            if (@import("builtin").os.tag == .windows) return;
+            for ([_]u32{ 0o600, 0o644 }) |mode| {
+                const file = try set.tmp.dir.openFile(testing.io, "objects.zova", .{});
+                defer file.close(testing.io);
+                try file.setPermissions(testing.io, .fromMode(mode));
+            }
+        },
+        .copied => {
+            try copyWithTime(&set, "objects.zova", "same.zova");
+            try delete(&set, "objects.zova");
+            try set.rename("same.zova", "objects.zova");
+        },
+    }
+    try testing.expect(try hasObject(&set, "later"));
+    try commitAll(set.main);
+    try expectRows(set.main, 2);
+}
+
+fn touch(set: *Set, name: []const u8) !void {
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    const file = try set.tmp.dir.openFile(testing.io, name, .{ .mode = .read_write });
+    defer file.close(testing.io);
+    try file.setTimestampsNow(testing.io);
+}
+
+fn copyWithTime(set: *Set, from: []const u8, to: []const u8) !void {
+    try copy(set, from, to);
+    const stat = try set.tmp.dir.statFile(testing.io, from, .{});
+    const file = try set.tmp.dir.openFile(testing.io, to, .{ .mode = .read_write });
+    defer file.close(testing.io);
+    try file.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = stat.mtime } });
+}
+
+test "#631 a store that was renamed, linked, copied with its time or given other rights opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try harmless(.renamed);
+    try harmless(.linked);
+    try harmless(.rights);
+    try harmless(.copied);
+}
+
+test "#631 mutation changed-by-identity: a store that was copied with its time is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("changed-by-identity");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, harmless(.copied));
+}
+
+/// The whole set as it was before its last commit, as a file backup gives it.
+fn restoreWhole(with_times: bool) !void {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    const backups = [_][]const u8{ "b-main.zova", "b-objects.zova", "b-images.zova" };
+    for (member_files, backups) |name, backup| try copyWithTime(&set, name, backup);
+    try commitAll(set.main);
+    for (member_files, backups) |name, backup| {
+        try delete(&set, name);
+        try (if (with_times) copyWithTime(&set, backup, name) else copy(&set, backup, name));
+    }
+    try expectRows(set.main, 1);
+    try commitAll(set.main);
+    try expectRows(set.main, 2);
+}
+
+test "#631 a set that was restored whole opens, with and without its files' times" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |with_times| try restoreWhole(with_times);
+}
+
+test "#631 mutation changed-with-main: a set that was restored whole is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("changed-with-main");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, restoreWhole(false));
+}
+
+test "#631 a store that was touched, or written by another program, is refused and can be accepted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |written| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        if (written) {
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            var db = try sqlite.Database.open(set.objects);
+            defer db.deinit();
+            try db.exec("create table other_program(x)");
+        } else {
+            try touch(&set, "objects.zova");
+        }
+        try expectChanged(&set);
+        _ = try acceptObjects(&set);
+        try commitAll(set.main);
+        try expectRows(set.main, 2);
+    }
+}
+
+/// The last close left frames in the images store's WAL, so that store got
+/// no stamp, and then nothing is said about another store's file, which was
+/// touched.
+fn touchedWithoutStamp() !void {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    _ = try relocate_tests.moveWithKeptWal(&set, .prepared_store, true);
+    try set.rename("images.zova", "stores/images.zova");
+    try set.rename("images.zova-wal", "stores/images.zova-wal");
+    try touch(&set, "objects.zova");
+    try testing.expect(try hasObject(&set, "payload"));
+}
+
+test "#631 a close that left a store no stamp proves nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try touchedWithoutStamp();
+    setMutation("changed-no-stamp");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, touchedWithoutStamp());
+}
+
+/// The third OS page of `-cwal-snap`, which has the stamps.
+fn stampsPage(set: *Set, bytes: *[4096]u8, comptime write: bool) !void {
+    const fd = try cwal.os.open(try set.path("main.zova-cwal-snap"), .{ .access = .read_write });
+    defer cwal.os.close(fd);
+    const n = if (write) cwal.os.pwrite(fd, bytes, bytes.len, 8192) else cwal.os.pread(fd, bytes, bytes.len, 8192);
+    try testing.expectEqual(@as(isize, bytes.len), @as(isize, @intCast(n)));
+}
+
+/// A power loss after a clean close kept the first page of `-cwal-snap`, with
+/// the flag, and an earlier close's stamps.
+fn olderStamps() !void {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try commitObject(&set, "first");
+    var page: [4096]u8 = undefined;
+    try stampsPage(&set, &page, false);
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try commitObject(&set, "second");
+    try stampsPage(&set, &page, true);
+    try testing.expect(try hasObject(&set, "second"));
+}
+
+test "#631 stamps that a power loss left older than the clean close refuse nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try olderStamps();
+    setMutation("changed-any-stamps");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, olderStamps());
+}
+
+/// 2.0.0-alpha.1 closed the set last: it writes stamps, and leaves the bytes
+/// of their sum as it finds them.
+fn earlierRelease(sum: ?u64) !void {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    const fd = try cwal.os.open(try set.path("main.zova-cwal-snap"), .{ .access = .read_write });
+    defer cwal.os.close(fd);
+    const at = @offsetOf(cwal.SnapPage, "stamps_sum");
+    if (sum) |value| try testing.expectEqual(@as(isize, 8), @as(isize, @intCast(cwal.os.pwrite(fd, std.mem.asBytes(&value), 8, at))));
+    try touch(&set, "objects.zova");
+    try expectRows(set.main, 1);
+}
+
+test "#631 the stamps of an earlier release refuse nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try earlierRelease(0);
+    try earlierRelease(12345);
+    try testing.expectError(error.CommitSetNeedsRepair, earlierRelease(null));
+}
+
+/// Two sessions: a commit over all files, then one of the object store alone.
+fn twoSessions(main: [:0]const u8) !void {
+    for (0..2) |session| {
+        var db = try Database.open(main);
+        defer db.deinit();
+        if (session == 0) try commitWith(&db) else _ = try db.putObject("later");
+    }
+}
+
+/// End the two sessions at each event, by a kill or a power loss. Zova alone
+/// wrote the set, so every open and every session after it works.
+fn sessionSweep(seed: ?u64) !void {
+    // All events but the locks and barriers of the shared memory, which leave
+    // the files as they are.
+    const tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+    var ended: usize = 0;
+    var at: usize = 1;
+    while (at < 3000) : (at += 1) {
+        if (at % 50 == 0) std.debug.print("#631 event {d}\n", .{at});
+        var buffers: [2][24]u8 = undefined;
+        const env = [_][2][]const u8{
+            .{ "CWAL_CRASH_TAG", tags },
+            .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffers[0], "{d}", .{at}) },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{(seed orelse 0) + at}) },
+        };
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        var child = try cwal_child.spawn(twoSessions, .{set.main}, .{ .env = env[0..if (seed == null) 2 else 4] });
+        const outcome = try cwal_child.outcome(&child);
+        try testing.expect(outcome != .failed);
+        errdefer std.debug.print("#631 sessions ended at event {d}, seed {?d}\n", .{ at, seed });
+        for (0..2) |_| {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try commitWith(&db);
+        }
+        if (outcome == .finished) break;
+        ended += 1;
+    } else return error.SweepTooLong;
+    std.debug.print("#631 {s}: {d} ends, no refusal\n", .{ if (seed == null) "kill" else "power loss", ended });
+    try testing.expect(ended > 20);
+}
+
+test "#631 a set that only Zova wrote opens after a kill at every event of two sessions" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sessionSweep(null);
+}
+
+test "#631 a set that only Zova wrote opens after a power loss at every event of two sessions" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try sessionSweep(11);
+}
+
+/// Child: accept the older object store.
+fn acceptIn(main: [:0]const u8, path: [:0]const u8) !void {
+    _ = try Database.relocateStores(main, &.{.{ .kind = .object, .path = path }}, .{});
+}
+
+fn historyInvalidated(set: *Set) !bool {
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    const status = try db.replicationStatus(a);
+    return status.invalidated;
+}
+
+/// A source whose object store was replaced by an older copy, accepted by a
+/// process that dies at `kill`. Whether its history is interrupted then.
+fn sourceAccepts(mutation: []const u8, kill: []const u8) !bool {
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try db.exec("insert into t values (2)");
+    }
+    try testing.expect(!try historyInvalidated(&set));
+    try olderObjects(&set, .store);
+    try expectChanged(&set);
+    var child = try cwal_child.spawn(acceptIn, .{ set.main, set.objects }, .{ .env = &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", kill } } });
+    const outcome = try cwal_child.outcome(&child);
+    try testing.expect(if (kill.len == 0) outcome == .finished else outcome == .killed);
+    if (kill.len != 0) {
+        // Not accepted yet, or accepted with the history interrupted.
+        if (expectChanged(&set)) |_| {
+            _ = try acceptObjects(&set);
+        } else |err| if (err != error.ChangedStoreOpened) return err;
+    }
+    try testing.expect(!try hasObject(&set, "later"));
+    return historyInvalidated(&set);
+}
+
+test "#631 a replication source that accepts an older store has its history interrupted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "recover-begin", "changed-accepted", "open-sqlite", "closed" }) |kill| {
+        errdefer std.debug.print("#631 killed at '{s}'\n", .{kill});
+        try testing.expect(try sourceAccepts("", kill));
+    }
+}
+
+test "#631 mutations changed-history-goes-on and changed-flag-early: the history goes on over an older store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(!try sourceAccepts("changed-history-goes-on", ""));
+    // Dead between the cleared flag and the recorded interruption.
+    try testing.expect(!try sourceAccepts("changed-flag-early", "recover-begin"));
+}
+
+/// Put `put` in place of the only store file of a standby, which is moved to
+/// `take`.
+fn swapStandbyStore(fixture: *standby_tests.ZovaStandby, file: []const u8, put: []const u8, take: []const u8) !void {
+    try fixture.tmp.dir.rename(file, fixture.tmp.dir, take, testing.io);
+    try fixture.tmp.dir.rename(put, fixture.tmp.dir, file, testing.io);
+}
+
+test "#631 a standby whose store file was replaced is refused, and goes on with its own file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    const file = blk: {
+        var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer db.deinit();
+        var stmt = try db.sqlite_db.prepare("select file from pragma_database_list where name not in ('main', 'temp')");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        const path = stmt.columnText(0);
+        const at = std.mem.indexOf(u8, path, &fixture.tmp.sub_path).?;
+        break :blk try a.dupe(u8, path[at + fixture.tmp.sub_path.len + 1 ..]);
+    };
+    defer a.free(file);
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try fixture.tmp.dir.copyFile(file, fixture.tmp.dir, "older", testing.io, .{});
+    for ([_][]const u8{ "b", "c" }, 0..) |id, round| {
+        try standby_tests.sourcePut(&fixture, "one", id);
+        const envelope = try fixture.source.cut();
+        defer a.free(envelope);
+        {
+            var handle = try replication.Standby.open(a, fixture.main);
+            defer handle.close();
+            try handle.receive(envelope);
+            try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+        }
+        if (round == 1) break;
+        try swapStandbyStore(&fixture, file, "older", "newest");
+        for (0..2) |_| {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+            try expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(file), "create this standby again" });
+            try testing.expectError(error.CommitSetNeedsRepair, replication.Standby.open(a, fixture.main));
+        }
+        try swapStandbyStore(&fixture, file, "newest", "older");
+    }
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer db.deinit();
+    const vectors = try (try db.storeView(.vector, "one")).vectors();
+    for ([_][]const u8{ "a", "b", "c" }) |id| try testing.expect(try vectors.hasVector("one", id));
+}
+
+test "#631 a refused open of a store as a database of its own does not change it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    for ([_]bool{ true, false }) |read_only| {
+        try testing.expectError(error.BoundStoreInvalid, Database.openWithOptions(set.objects, .{ .read_only = read_only }));
+        try expectRows(set.main, 1);
+    }
 }

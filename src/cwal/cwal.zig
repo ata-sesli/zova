@@ -3101,6 +3101,12 @@ pub const FileStamp = extern struct {
     fn same(a: FileStamp, b: FileStamp) bool {
         return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
     }
+
+    /// The same size and modification time. A rename keeps both; so does a
+    /// copy that preserves times.
+    fn sameContent(a: FileStamp, b: FileStamp) bool {
+        return a.size == b.size and a.mtime_sec == b.mtime_sec and a.mtime_nsec == b.mtime_nsec;
+    }
 };
 
 /// Header and checkpoint info of a member's wal-index (`-shm`), read raw:
@@ -3646,7 +3652,12 @@ pub const SnapPage = extern struct {
     /// committed yet (#295 section 4.1): attached by every handle, routed
     /// by none. Changes with `generation`.
     pending: u32,
-    reserved: [8]u8,
+    /// `stampsSum` of `stamps` when they show what a store's file must be
+    /// (#631), 0 otherwise; written before `clean`, in the same disk sector.
+    /// After a power loss the OS page of the stamps can be older than this
+    /// one, and an older build leaves the sum as it finds it: then the sums
+    /// differ, and the stamps only save reading the markers.
+    stamps_sum: u64,
     data: [2]Data,
     /// Per slot, its member file as the last handle left it, written before
     /// `clean` is set. A write outside the protocol changes it. See `recover`.
@@ -3678,6 +3689,7 @@ comptime {
     std.debug.assert(@offsetOf(SnapPage, "present") == 40);
     std.debug.assert(@offsetOf(SnapPage, "layout") == 44);
     std.debug.assert(@offsetOf(SnapPage, "clean") == 48);
+    std.debug.assert(@offsetOf(SnapPage, "stamps_sum") == 56);
     std.debug.assert(@offsetOf(SnapPage, "data") == 64);
     std.debug.assert(@sizeOf(FileStamp) == 56);
     std.debug.assert(@offsetOf(Data, "ver") == 8);
@@ -4514,9 +4526,13 @@ pub const Conn = struct {
     relocation: ?*Relocation = null,
     /// The set was closed cleanly before this handle recovered it alone.
     began_clean: bool = false,
+    /// Stores whose file something other than Zova changed since that close
+    /// (`changedOutside`), which a relocation accepts.
+    changed: u32 = 0,
     /// Slots a relocation found unproven (`Relocation.unchanged`) and has
-    /// not saved the path of: a close leaves them no stamp, so that the next
-    /// relocation finds them unproven too.
+    /// not saved the path of: a close leaves them the stamp they had, if
+    /// `changed` has them, or none, so that the next relocation finds them
+    /// unproven too.
     unsaved: u32 = 0,
     /// `Options.store_id`, and the store identities `prepare` captured for
     /// its write members (`captureMember` writes them).
@@ -4635,6 +4651,7 @@ pub const Conn = struct {
             try conn.acquireMembers();
             try conn.openCoordination();
             if (options.replication) conn.repl = repl_source.Source.open(conn.paths[0], &conn.snap.?.repl) catch return error.Io;
+            if (conn.changed != 0) try conn.acceptChanged();
         }
         try conn.openSqlite(options);
         if (options.mode == .cwal and try conn.aloneAfterMapping()) {
@@ -5051,7 +5068,7 @@ pub const Conn = struct {
         // opener that is alone may skip reading the markers if no member
         // file changed since (`recover`).
         if (conn.alone_held) if (conn.snap) |page| {
-            if (conn.stampMembers(&page.stamps)) @atomicStore(u32, &page.clean, 1, .seq_cst);
+            if (conn.stampMembers(page)) @atomicStore(u32, &page.clean, 1, .seq_cst);
             if (hooks) snap_model.written(conn.snap_fd, page);
         };
         if (conn.snap) |page| {
@@ -6850,8 +6867,17 @@ pub const Conn = struct {
         // until this handle's last close, a death leaves it clear.
         const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
         conn.began_clean = clean;
+        conn.changed = if (clean) conn.changedOutside(p) else 0;
+        if (conn.changed != 0 and conn.relocation == null) {
+            // The flag stays, so that the next open answers the same.
+            store_changed.set(conn.paths[@ctz(conn.changed)]);
+            store_changed_standby = conn.replica;
+            return conn.refuseRecovery("a store's file was changed outside Zova", @atomicLoad(u64, &p.ctr, .seq_cst));
+        }
         if ((clean or fault.mutated("reset-unclean")) and conn.relocation == null and (conn.unrecorded | conn.owned_elsewhere != 0 or fault.mutated("reset-without-record"))) try conn.restoreReset();
-        @atomicStore(u32, &p.clean, 0, .seq_cst);
+        // `acceptChanged` clears the flag for a store that was changed.
+        const kept = conn.changed != 0 and !fault.mutated("changed-flag-early");
+        if (!kept) @atomicStore(u32, &p.clean, 0, .seq_cst);
         // The cleared flag reaches the disk before any commit can take a
         // number (#561). The page is a shared mapping: writeback stores its
         // OS pages in any order, so a power loss could otherwise keep an
@@ -6861,7 +6887,7 @@ pub const Conn = struct {
         // it set only after this session's own last close wrote it; if that
         // close's stamps or flag did not reach the disk, recovery reads the
         // markers.
-        if (!fault.mutated("snap-clean-unsynced")) {
+        if (!kept and !fault.mutated("snap-clean-unsynced")) {
             try conn.syncSnap();
             test_delay.hit("snap-synced");
         }
@@ -6902,6 +6928,44 @@ pub const Conn = struct {
         conn.generation = 0;
         if (hooks) snap_model.written(conn.snap_fd, p);
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+    }
+
+    /// The stores whose file has another size or modification time than the
+    /// last handle left it with, although main has the same: something other
+    /// than Zova changed or replaced that file alone, perhaps with an older
+    /// copy, which nothing else would show (#631). A restore of the whole set
+    /// changes main too, or keeps all times. None if the last close is no
+    /// proof: not every member got a stamp, or the stamps are not that
+    /// close's (`stamps_sum`). A store that another set claimed since is not
+    /// among the members yet (`acquireMembers`).
+    fn changedOutside(conn: *Conn, page: *const SnapPage) u32 {
+        if (page.stamps_sum != stampsSum(&page.stamps) and !fault.mutated("changed-any-stamps")) return 0;
+        var changed: u32 = 0;
+        for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            const then = page.stamps[i];
+            if (then.size == 0 and !fault.mutated("changed-no-stamp")) return 0;
+            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
+            if (if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then)) continue;
+            if (i == 0 and !fault.mutated("changed-with-main")) return 0;
+            if (i != 0) changed |= slotBit(i);
+        }
+        return if (fault.mutated("changed-unseen")) 0 else changed;
+    }
+
+    /// A relocation takes stores that something other than Zova changed, and
+    /// checked them. A source history cannot go on from them: the standbys
+    /// may have commits that such a file lacks (F10). The interruption is
+    /// recorded before the evidence, the clean-close flag, goes.
+    fn acceptChanged(conn: *Conn) Error!void {
+        if (conn.repl) |r| if (!fault.mutated("changed-history-goes-on")) {
+            _ = r.lock(true) catch return error.Io;
+            defer r.unlock();
+            r.invalidate(.discontinuity, @ctz(conn.changed)) catch return error.Io;
+        };
+        test_delay.hit("changed-accepted");
+        @atomicStore(u32, &conn.snap.?.clean, 0, .seq_cst);
+        try conn.syncSnap();
     }
 
     /// Write `-cwal-snap`'s mapping to the disk.
@@ -7175,6 +7239,13 @@ pub const Conn = struct {
             markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
             if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
         }
+        if (reset != 0 and !fault.mutated("changed-by-repair")) {
+            // This changes the stores, and a death leaves the clean-close
+            // flag: the next open must not take that for a change outside
+            // Zova (`changedOutside`).
+            @atomicStore(u64, &conn.snap.?.stamps_sum, 0, .seq_cst);
+            try conn.syncSnap();
+        }
         for (0..max_members) |i| {
             if (reset & slotBit(i) == 0) continue;
             // The newest commit that names it. Without one, no commit that
@@ -7231,26 +7302,38 @@ pub const Conn = struct {
     /// relocation that the file it is given is as that close left it. Only
     /// if the set was closed cleanly before: after a crash, the stamp can be
     /// older than the store's last commits.
-    fn stampMembers(conn: *Conn, stamps: *[max_members]FileStamp) bool {
+    fn stampMembers(conn: *Conn, page: *SnapPage) bool {
+        const stamps = &page.stamps;
+        var lasting = true;
         for (0..max_members) |i| {
+            if (conn.has(i) and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) continue;
+            const before = stamps[i];
             if (!conn.has(i) and conn.began_clean and conn.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
             stamps[i] = .{};
             if (!conn.has(i) or conn.unsaved & slotBit(i) != 0) continue;
             if (conn.keepsWalFrames(i) and !fault.mutated("kept-wal-stamped")) continue;
             stamps[i] = os.fileStamp(conn.paths[i].ptr) orelse return false;
+            // A stamp that outlives its file's time in a power loss would
+            // show a change that nobody made. Main's can only show less.
+            if (i != 0 and !stamps[i].sameContent(before) and !os.keepStamp(conn.paths[i].ptr)) lasting = false;
         }
+        page.stamps_sum = if (lasting) stampsSum(stamps) else 0;
         return true;
     }
 
+    /// Never 0.
+    fn stampsSum(stamps: *const [max_members]FileStamp) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(stamps)) | 1;
+    }
+
     /// The members whose file has the size and modification time of its
-    /// stamp. A rename keeps both; so does a copy that preserves times.
+    /// stamp.
     fn sameContent(conn: *Conn, stamps: *const [max_members]FileStamp) u32 {
         var same: u32 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
             const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
-            const then = &stamps[i];
-            if (now.size == then.size and now.mtime_sec == then.mtime_sec and now.mtime_nsec == then.mtime_nsec) same |= slotBit(i);
+            if (now.sameContent(stamps[i])) same |= slotBit(i);
         }
         return same;
     }
@@ -12901,6 +12984,13 @@ pub threadlocal var shared: StorePath = .{};
 /// `ProtocolViolation`: another set's bind reset its marker, and a commit
 /// that names it may be torn (#716).
 pub threadlocal var marker_reset: StorePath = .{};
+
+/// The store that made this thread's last recovery fail with
+/// `ProtocolViolation`: something other than Zova changed its file since the
+/// set was closed (#631).
+pub threadlocal var store_changed: StorePath = .{};
+/// Whether that set is a standby.
+pub threadlocal var store_changed_standby: bool = false;
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

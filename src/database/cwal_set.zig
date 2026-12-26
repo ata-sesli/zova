@@ -592,6 +592,10 @@ pub fn mapError(err: anyerror) Error {
     if (available and err == error.ProtocolViolation) if (cwal.marker_reset.take()) |path| {
         filesystem.setDetail(error.CommitSetNeedsRepair, "another database's bind of {s}, a store of this database, was interrupted or failed after this database stopped without closing, so Zova cannot tell whether this database's last commit is whole; nothing was changed; copy out what the files hold with zova salvage", .{path});
     };
+    if (available and err == error.ProtocolViolation) if (cwal.store_changed.take()) |path| {
+        const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database was closed, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
+    };
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
     return switch (err) {

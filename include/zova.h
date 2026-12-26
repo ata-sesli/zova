@@ -2389,10 +2389,16 @@ typedef struct zova_store_move {
  * "-wal" file, if it has one, must be beside its new file. Calling it again
  * with the same moves changes nothing.
  *
+ * The present path of a store may be given too: that accepts a file which
+ * was changed or replaced outside Zova, for which an open fails with
+ * ZOVA_COMMIT_SET_NEEDS_REPAIR.
+ *
  * ZOVA_BOUND_STORE_INVALID: a file is not the store this set has bound.
  * ZOVA_BOUND_STORE_EXISTS: another copy of the store is at its recorded
- * path. ZOVA_COMMIT_SET_NEEDS_REPAIR: commits were left behind at the
- * recorded path, a crash interrupted a commit, or a file is an older copy.
+ * path, and no other database uses that file. ZOVA_MEMBER_OWNED: the store
+ * would still be shared with the database that this one is a file copy of.
+ * ZOVA_COMMIT_SET_NEEDS_REPAIR: commits were left behind at the recorded
+ * path, a crash interrupted a commit, or a file is an older copy.
  * ZOVA_BUSY also while a prepared transaction holds main.
  * ZOVA_REPLICATION_STANDBY for a standby; ZOVA_MISUSE for a set in plain WAL
  * mode, whose stores are bound again instead. The message says what to do. A

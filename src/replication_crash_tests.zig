@@ -6583,9 +6583,38 @@ test "#716 the repair of a store's marker killed or without power at each event:
     try testing.expect(kills.killed >= 3 and losses.killed >= 3);
 }
 
+test "#631 mutation changed-by-repair: a killed repair of a store's marker looks like a replaced store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const context: ResetScenario.Context = .{};
+    for ([_][:0]const u8{ "", "changed-by-repair" }) |mutation| {
+        // Dead at each step of recording the store as this set's again, and
+        // just after it.
+        var refused: usize = 0;
+        for (1..9) |at| {
+            var t: ResetScenario = undefined;
+            try t.init(&context);
+            defer t.deinit();
+            var buffer: [24]u8 = undefined;
+            const j = t.job();
+            _ = runChild(&.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_CRASH_TAG", reset_tags }, try crashAtEnv(&buffer, at) }, &j);
+            if (Database.open(t.s.a)) |opened| {
+                var db = opened;
+                db.deinit();
+            } else |err| {
+                try testing.expectEqual(error.CommitSetNeedsRepair, err);
+                try expectDetail(err, &.{"changed or replaced outside Zova"});
+                refused += 1;
+            }
+        }
+        try testing.expectEqual(mutation.len != 0, refused != 0);
+    }
+}
+
 test "#716 a store's marker of 0 without another database's record: the set stays refused" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_][:0]const u8{ "", "reset-without-record" }) |mutation| {
+    // Without the check that the store's file is as the close left it (#631),
+    // which refuses first.
+    for ([_][:0]const u8{ "changed-unseen", "changed-unseen,reset-without-record" }, [_]bool{ false, true }) |mutation, opens| {
         var s: OwnerScenario = undefined;
         try s.init(false, false);
         defer s.deinit();
@@ -6605,10 +6634,10 @@ test "#716 a store's marker of 0 without another database's record: the set stay
         if (Database.open(s.a)) |opened| {
             var db = opened;
             db.deinit();
-            try testing.expect(mutation.len != 0);
+            try testing.expect(opens);
         } else |err| {
             try testing.expectEqual(error.CommitSetNeedsRepair, err);
-            try testing.expect(mutation.len == 0);
+            try testing.expect(!opens);
         }
     }
 }

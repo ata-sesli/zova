@@ -107,9 +107,10 @@ handle commits in between and an ordinary transaction does not meet a `Conflict`
 - **Moving store files.** Unbind a store before you move its file. If it was
   moved already, `zova relocate-stores` saves the new path.
 - **Replacing one file of a database.** Restoring or replacing only the main file
-  or only one store file, outside Zova, is not supported and not detected. The
-  next open can then discard the newest commit from the other files as if it had
-  been interrupted. Copy a database only as a whole, with `zova backup` or the
+  or only one store file, outside Zova, is not supported. An open refuses [some
+  cases](concurrency.md#a-store-file-that-was-replaced). In the others it can
+  discard the newest commit from the other files as if it had been interrupted.
+  Copy a database only as a whole, with `zova backup` or the
   backup API.
 - **A store's epoch** now comes from the store's own counter. It still grows by
   one for each change or batch.
