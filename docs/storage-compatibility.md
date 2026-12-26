@@ -763,7 +763,9 @@ preflight has already checked against the store. A store whose own epoch is
 missing or not a whole number from 0 to 9223372036854775807 takes the row's
 value in the migrated copy, and the source stays as it is. A valid epoch that
 differs from the row's still stops the migration with `BoundStoreInvalid`. Store
-files otherwise change only in their `format_version`. A file without bound stores changes only in
+files otherwise change only in their `format_version`. `zova migrate` does the
+same for a format-16 set without CWAL. `zova salvage` needs no epoch: its new
+stores count from their own. A file without bound stores changes only in
 `_zova_meta.format_version`.
 
 Zova 1.x releases classify format 16 as `unsupported_future` and refuse it

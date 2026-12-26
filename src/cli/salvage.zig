@@ -936,7 +936,7 @@ fn bindDestinationStores(
     destination: *zova.Database,
     destination_path: [:0]const u8,
 ) !void {
-    var stores = try source.listStores(allocator);
+    var stores = try source.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
 
     const stem = destination_path[0 .. destination_path.len - ".zova".len];
@@ -960,7 +960,7 @@ fn bindDestinationStores(
 /// Whether the source has a bound store not named `default`, which salvage
 /// binds into the destination with `bindDestinationStores`.
 fn hasNamedStores(allocator: std.mem.Allocator, source: *zova.Database) !bool {
-    var stores = try source.listStores(allocator);
+    var stores = try source.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     for (stores.items) |store| {
         if (!std.mem.eql(u8, store.name, zova.default_store_name)) return true;

@@ -987,7 +987,7 @@ pub fn migrateDatabaseInternal(
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
-            try migration_impl.repairStagedEpoch(&staged, binding);
+            try migration_impl.repairCopiedEpoch(&staged, binding.epoch_key, binding.epoch);
             try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
@@ -1036,9 +1036,9 @@ pub fn migrateDatabaseInternal(
     if (fault_hook) |hook| try hook(.after_main_publication);
 }
 
-/// Migrate a format-16 database without CWAL: `backupTo` writes the copy as
-/// a CWAL set, with every store in a file of its own when the source has
-/// store files. Nothing of the source changes, and no other handle commits
+/// Migrate a format-16 database without CWAL: it is copied as `backupTo`
+/// copies it, into a CWAL set with every store in a file of its own when the
+/// source has store files. Nothing of the source changes, and no other handle commits
 /// to it meanwhile.
 fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8, options: MigrateOptions, registry: ExtensionRegistry) Error!void {
     try filesystem.requireWritableLocal(destination_path);
@@ -1048,7 +1048,18 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
     try locks.acquire(source_path);
     var source = try Database.openCopySource(source_path, registry, .inspect);
     defer source.deinit();
-    try source.backupTo(destination_path, .{ .verify = options.verify, .store_files = true, .progress = options.progress });
+    var files: CopyFiles = try .init(destination_path, .copy);
+    defer files.deinit();
+    try source.copySetPages(&files, true, options.progress);
+    var stores = try source.listStoresWithoutEpochs(std.heap.c_allocator);
+    defer stores.deinit(std.heap.c_allocator);
+    for (files.stores[0..files.count]) |*file| for (stores.items) |*store| {
+        if (store.kind != file.kind or !std.mem.eql(u8, store.name, file.name)) continue;
+        var copy = try sqlite.Database.open(file.unfinished);
+        defer copy.deinit();
+        try migration_impl.repairCopiedEpoch(&copy, store.kind.epochKey(), store.epoch);
+    };
+    try source.finishCopy(&files, options.verify, options.progress);
 }
 
 /// Browser OPFS migration stage: the pool cannot rename or link files, so

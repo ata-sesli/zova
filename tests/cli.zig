@@ -2572,6 +2572,104 @@ fn folderDigest(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     return std.mem.join(allocator, "\n", lines.items);
 }
 
+test "cli salvage and migrate copy every store of a set with one malformed epoch (#466)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Damage = struct { name: []const u8, sql: [:0]const u8 };
+    const damages = [_]Damage{
+        .{ .name = "missing", .sql = "delete from _zova_meta where key like '%_epoch'" },
+        .{ .name = "text", .sql = "update _zova_meta set value = 'not-an-integer' where key like '%_epoch'" },
+        .{ .name = "negative", .sql = "update _zova_meta set value = '-1' where key like '%_epoch'" },
+        .{ .name = "too-large", .sql = "update _zova_meta set value = '99999999999999999999' where key like '%_epoch'" },
+    };
+    const tables = .{ .{ "_zova_objects", "objects" }, .{ "_zova_vectors", "vectors" }, .{ "_zova_graph_nodes", "graphs" } };
+    for ([_][]const u8{ "objects", "vectors", "graphs" }) |damaged| {
+        for (damages) |damage| {
+            // `cwal`: a 2.0 set with a named store besides. The other two are
+            // format-16 sets without CWAL, one of them out of WAL mode.
+            for ([_][]const u8{ "cwal", "wal", "delete" }) |protocol| {
+                errdefer std.debug.print("{s} epoch in {s}, {s}\n", .{ damage.name, damaged, protocol });
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/set", .{tmp.sub_path[0..]});
+                defer allocator.free(dir);
+                const plain = try copyStateSet(allocator, dir, "wal-state-format-16", &.{ ".zova", ".objects.zova", ".vectors.zova", ".graphs.zova" });
+                defer allocator.free(plain);
+                const cwal = std.mem.eql(u8, protocol, "cwal");
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const source = if (cwal) try testingDbPath(&buffer, tmp.sub_path[0..], "set/source.zova") else plain;
+                if (cwal) {
+                    try zova.migrateDatabase(plain, source, .{});
+                    var db = try zova.Database.open(source);
+                    defer db.deinit();
+                    var named_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    const named = try testingDbPath(&named_buffer, tmp.sub_path[0..], "set/named.zova");
+                    try zova.createObjectStore(named);
+                    try db.bindNamedStore(.object, "extra", named);
+                }
+                const stem = source[0 .. source.len - ".zova".len];
+                var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                if (std.mem.eql(u8, protocol, "delete")) {
+                    for ([_][]const u8{ "", ".objects", ".vectors", ".graphs" }) |member| {
+                        var raw = try zova.sqlite.Database.open(try std.fmt.bufPrintSentinel(&store_buffer, "{s}{s}.zova", .{ stem, member }, 0));
+                        defer raw.deinit();
+                        try raw.exec("pragma journal_mode = delete");
+                    }
+                }
+                // Migration names a format-16 copy's stores after their names.
+                const suffix = if (cwal) ".default" else "";
+                const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.{s}{s}.zova", .{ stem, damaged, suffix }, 0);
+                try changeStoreFile(source, store_path, damage.sql);
+                const digest = try folderDigest(allocator, dir);
+                defer allocator.free(digest);
+                const files = [_][32]u8{ try fileSha256(source), try fileSha256(store_path) };
+
+                var out_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                for ([_][]const u8{ "salvage", "migrate" }) |command| {
+                    if (cwal and std.mem.eql(u8, command, "migrate")) continue;
+                    errdefer std.debug.print("{s}\n", .{command});
+                    var name_buffer: [32]u8 = undefined;
+                    const out = try testingDbPath(&out_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}.zova", .{command}));
+                    var result = try runCli(&.{ "zova", command, source, out });
+                    defer result.deinit();
+                    errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+                    try expectCliCode(&result, 0);
+                    var db = try zova.Database.open(out);
+                    defer db.deinit();
+                    var stores = try db.listStores(allocator);
+                    defer stores.deinit(allocator);
+                    // The repaired store takes the epoch the source's main
+                    // recorded; its other stores keep their own.
+                    if (std.mem.eql(u8, command, "migrate")) for (stores.items) |store| {
+                        var main = try zova.sqlite.Database.openWithFlags(source, .read_only);
+                        defer main.deinit();
+                        var stmt = try main.prepare("select epoch from _zova_bound_stores where slot = ?1");
+                        defer stmt.deinit();
+                        try stmt.bindInt64(1, store.slot);
+                        try std.testing.expectEqual(.row, try stmt.step());
+                        try std.testing.expectEqual(@as(u64, @intCast(stmt.columnInt64(0))), store.epoch);
+                    };
+                    inline for (tables) |table| {
+                        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                        var from = try zova.sqlite.Database.openWithFlags(try std.fmt.bufPrintSentinel(&path_buffer, "{s}." ++ table[1] ++ "{s}.zova", .{ stem, suffix }, 0), .read_only);
+                        defer from.deinit();
+                        const rows = try countRawRows(&from, "select count(*) from " ++ table[0]);
+                        try std.testing.expect(rows > 0);
+                        const schema = if (stores.items.len == 0) "main" else comptime table[1][0 .. table[1].len - 1] ++ "_store";
+                        var sql_buffer: [128]u8 = undefined;
+                        try std.testing.expectEqual(rows, try countRawRows(&db.sqlite_db, try std.fmt.bufPrintSentinel(&sql_buffer, "select count(*) from {s}." ++ table[0], .{schema}, 0)));
+                    }
+                }
+                const after = try folderDigest(allocator, dir);
+                defer allocator.free(after);
+                try std.testing.expectEqual(files, [_][32]u8{ try fileSha256(source), try fileSha256(store_path) });
+                // An open of a CWAL set writes in the files beside it.
+                if (!cwal) try std.testing.expectEqualStrings(digest, after);
+            }
+        }
+    }
+}
+
 test "cli reads a database without CWAL with info, format, doctor and salvage, and names its conversion everywhere else (#687)" {
     if (!try cwalBuild()) return error.SkipZigTest;
     const allocator = std.testing.allocator;

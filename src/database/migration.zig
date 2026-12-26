@@ -445,9 +445,6 @@ pub const MigrateBindingPlan = struct {
     staged: bool = false,
     /// The epoch main recorded for the store.
     epoch: u64,
-    /// The store's own epoch is missing or not a whole number in SQLite's
-    /// range, so the migrated store takes `epoch` (#466).
-    epoch_malformed: bool = false,
 
     pub fn deinit(self: *MigrateBindingPlan, allocator: std.mem.Allocator) void {
         allocator.free(self.store_path);
@@ -541,22 +538,26 @@ pub fn validateMigrationStoreBinding(
     defer std.heap.c_allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, binding.bound_set_id)) return error.BoundStoreInvalid;
 
-    const epoch_text = try metadataValueAlloc(std.heap.c_allocator, &store, binding.epoch_key);
-    defer if (epoch_text) |text| std.heap.c_allocator.free(text);
-    const stored_epoch = std.fmt.parseInt(u63, epoch_text orelse "", 10) catch {
-        binding.epoch_malformed = true;
-        return;
-    };
-    if (stored_epoch != binding.epoch) return error.BoundStoreInvalid;
+    if (try storedEpoch(&store, binding.epoch_key)) |epoch| {
+        if (epoch != binding.epoch) return error.BoundStoreInvalid;
+    }
 }
 
-/// Give a staged store whose source has a malformed epoch the one main
-/// recorded, without which the set takes no write to it.
-pub fn repairStagedEpoch(staged: *sqlite.Database, binding: *const MigrateBindingPlan) Error!void {
-    if (!binding.epoch_malformed) return;
+/// The epoch a store file holds, or null when it is missing or not a whole
+/// number in SQLite's range.
+fn storedEpoch(store: *sqlite.Database, epoch_key: []const u8) Error!?u64 {
+    const text = (try metadataValueAlloc(std.heap.c_allocator, store, epoch_key)) orelse return null;
+    defer std.heap.c_allocator.free(text);
+    return std.fmt.parseInt(u63, text, 10) catch null;
+}
+
+/// Give the copy of a store with a malformed epoch the one main recorded:
+/// the migrated set would refuse every write to it otherwise (#466).
+pub fn repairCopiedEpoch(copy: *sqlite.Database, epoch_key: []const u8, recorded: u64) Error!void {
+    if (try storedEpoch(copy, epoch_key) != null) return;
     var buffer: [20]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{d}", .{binding.epoch}) catch unreachable;
-    try setAttachedMetadataValue(staged, "main", binding.epoch_key, text);
+    const text = std.fmt.bufPrint(&buffer, "{d}", .{recorded}) catch unreachable;
+    try setAttachedMetadataValue(copy, "main", epoch_key, text);
 }
 
 /// Copy one source member forward into a fresh staging file. Migration of the
