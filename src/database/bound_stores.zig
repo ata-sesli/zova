@@ -307,8 +307,8 @@ pub fn attachRows(allocator: std.mem.Allocator, db: *sqlite.Database, rows: *con
 ///
 /// On a plain WAL set (`isPlainWalSet`) the epochs are not compared: each
 /// file commits, and is read, on its own, so a commit or a crash can leave a
-/// store's epoch apart from main's, and the next bound write sets it from
-/// main's again. Such a set's store identity is still checked.
+/// store's epoch apart from main's. Such a set's store identity is still
+/// checked. Both kinds are only read, to report, copy or migrate them.
 pub fn validateConfiguredBoundStore(db: *sqlite.Database, expected: *const BoundStoreRow, plain_wal_set: bool) Error!void {
     try db.begin();
     errdefer db.rollback() catch {};
@@ -448,27 +448,6 @@ pub fn hasBoundStoreOfKind(db: *sqlite.Database, kind: StoreKind) Error!bool {
     };
 }
 
-/// The lowest bound-store slot no binding row holds, or `BoundStoreLimit`
-/// when all of 1-30 are taken. A slot is free once its row is deleted, which
-/// unbind does only after the store is detached.
-pub fn lowestFreeSlot(db: *sqlite.Database) Error!u8 {
-    var stmt = try db.prepare(std.fmt.comptimePrint(
-        \\with recursive slots(slot) as (select 1 union all select slot + 1 from slots where slot < {d})
-        \\select min(slot) from slots where slot not in (select slot from main._zova_bound_stores)
-    , .{max_bound_store_slot}));
-    defer stmt.deinit();
-    if (try stmt.step() != .row or stmt.columnType(0) == .null) return error.BoundStoreLimit;
-    return @intCast(stmt.columnInt64(0));
-}
-
-/// Insert the binding row of store `name` of `kind` at the lowest free slot,
-/// and return that slot.
-pub fn insertBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const u8, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!u8 {
-    const slot = try lowestFreeSlot(db);
-    try insertBoundStoreRowAt(db, kind, name, slot, path, store_id, bound_set_id);
-    return slot;
-}
-
 /// Insert the binding row of store `name` of `kind` at `slot`: a CWAL bind
 /// chose the slot before its activation (#295).
 pub fn insertBoundStoreRowAt(db: *sqlite.Database, kind: StoreKind, name: []const u8, slot: u8, path: []const u8, store_id: []const u8, bound_set_id: []const u8) Error!void {
@@ -497,53 +476,16 @@ pub fn updateBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const 
     try stmt.expectDone();
 }
 
-/// Advance by one the epoch of the store attached as `schema`.
-///
-/// Under CWAL (a connection with a commit protocol) the counter is the
-/// store's own `_zova_meta.<kind>_epoch`: main is neither read nor written,
-/// so a store write commits that store alone (#310). On a plain set, main's
-/// binding row holds the epoch and the store mirrors it, as in 1.6.
+/// Advance by one the epoch of the store attached as `schema`: the store's
+/// own `_zova_meta.<kind>_epoch`. Main is neither read nor written, so a
+/// store write commits that store alone (#310).
 pub fn incrementBoundEpoch(db: *sqlite.Database, kind: StoreKind, schema: *const Schema) Error!void {
-    if (db.coordinator() != null) {
-        const epoch = try attachedMetadataU64(db, schema.sqliteName(), kind.epochKey());
-        // Main's binding row keeps the epoch as an integer for plain WAL.
-        if (epoch >= std.math.maxInt(i64)) return error.BoundStoreInvalid;
-        var epoch_buffer: [32]u8 = undefined;
-        const epoch_text = std.fmt.bufPrint(&epoch_buffer, "{d}", .{epoch + 1}) catch return error.BoundStoreInvalid;
-        return setAttachedMetadataValue(db, schema.sqliteName(), kind.epochKey(), epoch_text);
-    }
-
-    var update_main = try db.prepare("update main._zova_bound_stores set epoch = epoch + 1 where slot = ?1 returning epoch");
-    defer update_main.deinit();
-    try update_main.bindInt64(1, schema.slot);
-    const epoch = switch (try update_main.step()) {
-        .done => return error.BoundStoreInvalid,
-        .row => update_main.columnInt64(0),
-    };
-    if (epoch < 0) return error.BoundStoreInvalid;
-    if (try update_main.step() != .done) return error.BoundStoreInvalid;
-
+    const epoch = try attachedMetadataU64(db, schema.sqliteName(), kind.epochKey());
+    // Kept in the range of an SQLite integer, as in 1.6.
+    if (epoch >= std.math.maxInt(i64)) return error.BoundStoreInvalid;
     var epoch_buffer: [32]u8 = undefined;
-    const epoch_text = std.fmt.bufPrint(&epoch_buffer, "{d}", .{epoch}) catch return error.BoundStoreInvalid;
-    try setAttachedMetadataValue(db, schema.sqliteName(), kind.epochKey(), epoch_text);
-}
-
-/// Write each bound store's own epoch into its binding row in main, so a
-/// set leaving CWAL starts plain WAL with main's mirrors equal to the
-/// stores' counters (#310). Every store must be attached.
-pub fn mirrorStoreEpochs(db: *sqlite.Database) Error!void {
-    var rows = try loadBoundStoreRows(std.heap.c_allocator, db);
-    defer rows.deinit(std.heap.c_allocator);
-    for (rows.items) |*row| {
-        const schema = row.schema();
-        const epoch = try attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey());
-        if (epoch > std.math.maxInt(i64)) return error.BoundStoreInvalid;
-        var stmt = try db.prepare("update main._zova_bound_stores set epoch = ?1 where slot = ?2");
-        defer stmt.deinit();
-        try stmt.bindInt64(1, @intCast(epoch));
-        try stmt.bindInt64(2, row.slot);
-        try stmt.expectDone();
-    }
+    const epoch_text = std.fmt.bufPrint(&epoch_buffer, "{d}", .{epoch + 1}) catch return error.BoundStoreInvalid;
+    return setAttachedMetadataValue(db, schema.sqliteName(), kind.epochKey(), epoch_text);
 }
 
 // Per-kind entry points. The public `Bound*StoreInfo` types name their epoch

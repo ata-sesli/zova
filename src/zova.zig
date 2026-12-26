@@ -347,8 +347,7 @@ pub const ObjectWriter = struct {
     /// and saves nothing, when a bind, a split or an unbind moved the set's
     /// objects elsewhere since the writer was opened (#663): cancel it and
     /// write the object again with a new writer. `write` can fail the same
-    /// way when it stores chunks. Without CWAL only a change made on this
-    /// handle is noticed.
+    /// way when it stores chunks.
     pub fn finish(self: *ObjectWriter) Error!ObjectId {
         if (self.view.slot == 0) return self.inner.finish();
         const schema = self.inner.storage_schema;
@@ -1203,17 +1202,13 @@ pub const Database = struct {
     raw_chunk_table: bool = false,
     graph_walk_scratch: graph_walk_scratch.GraphWalkScratch = graph_walk_scratch.GraphWalkScratch.init(),
     extension_registry: ExtensionRegistry = ExtensionRegistry.empty(),
-    /// The CWAL set handle that owns `sqlite_db`, on a handle opened through
-    /// the experimental cross-file commit protocol (database/cwal_set.zig).
+    /// The CWAL set handle that owns `sqlite_db` (database/cwal_set.zig).
+    /// Null on an in-memory database, on read-only media, on a database
+    /// without CWAL opened to read or convert it, and in the browser.
     cwal_conn: ?*cwal_set.Conn = null,
     /// How this handle was opened, so a replication transition can open the
     /// set again. Null on handles that cannot make one.
     reopen: ?Reopen = null,
-    /// Set on a pool's writer (pool.zig): on plain WAL, `begin` starts an
-    /// immediate transaction, so a write transaction takes the write lock
-    /// first. On CWAL a pool writer's `begin` is an ordinary (optimistic)
-    /// begin, as any caller's (#315).
-    immediate_begin: bool = false,
     /// Data versions `hasChanged` saw last, one per set member in
     /// `setMembers` order. `change_member_count` 0: never looked.
     change_versions: [max_set_members]u32 = @splat(0),
@@ -1932,7 +1927,6 @@ pub const Database = struct {
             return err;
         };
         next.object_compression = self.object_compression;
-        next.immediate_begin = self.immediate_begin;
         next.notifications.shared = self.notifications.shared;
         _ = sqlite.c.sqlite3_db_config(self.sqlite_db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         self.deinit();
@@ -2673,11 +2667,10 @@ pub const Database = struct {
     }
 
     /// Start a deferred SQLite transaction and notification delivery scope.
-    /// On a plain WAL pool's writer handle the transaction is immediate. On a
-    /// CWAL writer it is optimistic: it may end in `error.Conflict`, after
-    /// which the caller rolls back and runs the whole transaction again.
+    /// On a database file a writer's transaction is optimistic: it may end in
+    /// `error.Conflict`, after which the caller rolls back and runs the whole
+    /// transaction again.
     pub fn begin(self: *Database) Error!void {
-        if (self.immediate_begin and self.cwal_conn == null) return self.beginImmediate();
         try self.sqlite_db.begin();
         self.preparable = false;
         self.notifications.begin() catch |err| {
@@ -4495,16 +4488,6 @@ pub const Database = struct {
         return error.Misuse;
     }
 
-    /// Start a store-management call: no CWAL set (it changes members only
-    /// while disabled, §7), no transaction, a read-write main database.
-    fn beginStoreManagement(self: *Database) Error!void {
-        if (self.cwal_conn != null) return error.Misuse;
-        try self.refuseActiveTransaction();
-        try ensureMainDatabaseRole(&self.sqlite_db);
-        try ensureBoundStoreTable(&self.sqlite_db);
-        if (sqlite.c.sqlite3_db_readonly(self.sqlite_db.handle, "main") == 1) return error.ReadOnly;
-    }
-
     /// Fail with `BoundStoreExists` when the attached store `store_id` is
     /// already bound to this database under another name.
     fn rejectBoundStoreId(self: *Database, store_id: []const u8) Error!void {
@@ -4522,139 +4505,21 @@ pub const Database = struct {
         // is written, its owner file included (#359).
         if (self.cwal_conn == null) return self.refuseStoreFiles();
         try cwal_set.refuseProtectedBind(self.cwal_conn, path);
-        if (self.cwal_conn != null) {
-            _ = try self.bindStoreCwal(kind, name, path, .bind);
-            return;
-        }
-        try self.beginStoreManagement();
-
-        const stored_path = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
-        defer std.heap.c_allocator.free(stored_path);
-        // The set writes every member, so a store must be on a local
-        // writable filesystem (#296).
-        try filesystem.requireWritableLocal(path);
-
-        if (try hasBoundStoreRow(&self.sqlite_db, kind, name)) return error.BoundStoreExists;
-        if (!try hasBoundStoreOfKind(&self.sqlite_db, kind) and try StoreStorage(kind).mainHasRows(&self.sqlite_db)) return error.BoundStoreExists;
-        // A new binding needs a free slot; check before the store is touched.
-        const slot = try lowestFreeSlot(&self.sqlite_db);
-        const schema = kind.schema(name, slot);
-
-        // Attaching a bound store changes the schemas cached SQL refers to,
-        // so dispose the cache first.
-        self.idle_statements.deinit();
-        try attachStore(&self.sqlite_db, schema.sqliteName(), stored_path, false);
-        errdefer self.sqlite_db.detachDatabase(schema.sqliteName()) catch {};
-
-        if (wal_mode.mutated(.bind_wal_before_identity)) try useStoreWal(&self.sqlite_db, schema.sqliteName());
-        const store_id = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
-        defer std.heap.c_allocator.free(store_id);
-        try self.rejectBoundStoreId(store_id);
-        // Every native member uses WAL (#292, #293). The file is now known
-        // to be a store of this kind that the set does not bind yet; a
-        // store SQLite cannot switch fails the bind before it is written
-        // to or named a member.
-        if (!wal_mode.mutated(.bind_skips_wal) and !wal_mode.mutated(.bind_wal_before_identity)) {
-            try useStoreWal(&self.sqlite_db, schema.sqliteName());
-        }
-
-        var bound_set_id: [64]u8 = undefined;
-        randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
-
-        const inserted_slot = try insertBoundStoreRow(&self.sqlite_db, kind, name, stored_path, store_id, &bound_set_id);
-        errdefer deleteBoundStoreRow(&self.sqlite_db, kind, name) catch {};
-        if (inserted_slot != slot) return error.BoundStoreInvalid;
-        try self.addBoundStore(kind, name, slot);
-    }
-
-    /// Put a bound store in WAL mode on a native build; the browser
-    /// package keeps its own journal mode.
-    fn useStoreWal(db: *sqlite.Database, schema: [:0]const u8) Error!void {
-        if (@import("database/paths.zig").wasm_opfs) return;
-        try wal_mode.enable(db, schema);
+        _ = try self.bindStoreCwal(kind, name, path, .bind);
     }
 
     /// Move the single-file storage of `kind` into a new bound store `name`.
     fn splitStore(self: *Database, comptime kind: StoreKind, name: []const u8, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         if (self.cwal_conn == null) return self.refuseStoreFiles();
-        if (self.cwal_conn != null) return self.bindStoreCwal(kind, name, store_path, .split);
-        try self.beginStoreManagement();
-        const storage = StoreStorage(kind);
-        if (try hasBoundStoreOfKind(&self.sqlite_db, kind)) return error.BoundStoreExists;
-        const slot = try lowestFreeSlot(&self.sqlite_db);
-        const schema = kind.schema(name, slot);
-
-        const copied_counts = try storage.counts(&self.sqlite_db, .main);
-
-        try storage.create(store_path);
-        errdefer deleteDestinationFile(store_path);
-
-        // Attaching a bound store changes the schemas cached SQL refers to,
-        // so dispose the cache first.
-        self.idle_statements.deinit();
-        try attachStore(&self.sqlite_db, schema.sqliteName(), store_path, false);
-        errdefer self.sqlite_db.detachDatabase(schema.sqliteName()) catch {};
-
-        try self.sqlite_db.beginImmediate();
-        var committed = false;
-        errdefer if (!committed) self.sqlite_db.rollback() catch {};
-
-        const store_id_alloc = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
-        defer std.heap.c_allocator.free(store_id_alloc);
-        const store_id = try copyStoreId(store_id_alloc);
-
-        var bound_set_id: [64]u8 = undefined;
-        randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
-        const inserted_slot = try insertBoundStoreRow(&self.sqlite_db, kind, name, store_path, store_id_alloc, &bound_set_id);
-        if (inserted_slot != slot) return error.BoundStoreInvalid;
-
-        try self.addBoundStore(kind, name, slot);
-        errdefer self.removeBoundStore(slot);
-        if (kind == .graph) self.main_graph_edge_types.clear();
-
-        try storage.copyMainToStore(&self.sqlite_db, schema);
-        try storage.clearMain(&self.sqlite_db);
-        try storage.expectMainCleared(&self.sqlite_db);
-
-        try verifyCurrentDatabase(self, null);
-        try self.sqlite_db.commit();
-        committed = true;
-
-        return .{
-            .store_path = store_path,
-            .store_id = store_id,
-            .bound_set_id = bound_set_id,
-            .copied = copied_counts,
-            .cleared = copied_counts,
-            .verified = true,
-        };
+        return self.bindStoreCwal(kind, name, store_path, .split);
     }
 
     /// Remove the binding of the store `name` of `kind`. Never deletes or
     /// mutates the store file.
     fn unbindStore(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         if (self.cwal_conn == null) return self.refuseStoreFiles();
-        if (self.cwal_conn != null) return self.unbindStoreCwal(kind, name);
-        try self.refuseActiveTransaction();
-        var row = (try loadBoundStoreRow(std.heap.c_allocator, &self.sqlite_db, kind, name)) orelse return error.BoundStoreNotFound;
-        defer row.deinit(std.heap.c_allocator);
-
-        const attached = self.stores[row.slot - 1] != null;
-        if (attached) {
-            // Cached SQL may refer to the attached schema being removed.
-            self.idle_statements.deinit();
-            const schema = row.schema();
-            try self.sqlite_db.detachDatabase(schema.sqliteName());
-            self.removeBoundStore(row.slot);
-        }
-        errdefer if (attached) self.restoreBoundStore(&row) catch {};
-
-        try deleteBoundStoreRow(&self.sqlite_db, kind, name);
+        return self.unbindStoreCwal(kind, name);
     }
 
     const CwalBind = enum { bind, split };
@@ -4985,14 +4850,6 @@ pub const Database = struct {
             store.edge_types.deinit();
             std.heap.c_allocator.destroy(store);
         };
-    }
-
-    /// Attach a store again after an unbind failed past its detach.
-    fn restoreBoundStore(self: *Database, row: *const BoundStoreRow) Error!void {
-        const schema = row.schema();
-        self.idle_statements.deinit();
-        try attachStore(&self.sqlite_db, schema.sqliteName(), row.path, false);
-        try self.addBoundStore(row.kind, row.name, row.slot);
     }
 
     fn addBoundStore(self: *Database, kind: StoreKind, name: []const u8, slot: u8) Error!void {
@@ -6440,7 +6297,6 @@ const validateBoundStoreTable = @import("database/validation.zig").validateBound
 
 const ensureMainDatabaseRole = @import("database/validation.zig").ensureMainDatabaseRole;
 
-const attachStore = @import("database/bound_stores.zig").attachStore;
 const ensureStoreExists = @import("database/bound_stores.zig").ensureStoreExists;
 
 /// Kind of a bound store: object, vector or graph.
@@ -6555,8 +6411,6 @@ const setAttachedMetadataValue = @import("database/metadata.zig").setAttachedMet
 
 const hasBoundStoreRow = @import("database/bound_stores.zig").hasBoundStoreRow;
 
-const lowestFreeSlot = @import("database/bound_stores.zig").lowestFreeSlot;
-const insertBoundStoreRow = @import("database/bound_stores.zig").insertBoundStoreRow;
 const insertBoundStoreRowAt = @import("database/bound_stores.zig").insertBoundStoreRowAt;
 
 const incrementBoundEpoch = @import("database/bound_stores.zig").incrementBoundEpoch;

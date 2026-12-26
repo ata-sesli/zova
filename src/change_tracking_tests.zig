@@ -24,7 +24,7 @@ const Id = tracking.Id;
 const big: tracking.Budgets = .{ .keys = 1_000_000, .bytes = 1_000_000_000 };
 
 /// One connection with a tracker: an in-memory database, or a handle on a
-/// file database (plain WAL or CWAL).
+/// file database.
 const Conn = struct {
     db: *sqlite.Database,
     tracker: *Tracker,
