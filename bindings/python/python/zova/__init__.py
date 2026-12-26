@@ -89,7 +89,7 @@ from ._native import (
     verify_extension_bundle,
 )
 
-__version__ = "2.0.0a1"
+__version__ = "2.0.0a2"
 
 
 class Step(IntEnum):

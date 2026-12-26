@@ -12,13 +12,15 @@ traversal, transaction-aware app events, bound object/vector/graph stores,
 diagnostics, salvage, backup, compact copy, restore, and a trusted extension
 host foundation.
 
-Current package version: `2.0.0-alpha.1`.
+Current package version: `2.0.0-alpha.2`.
 
 This is a prerelease of Zova 2.0: its API, ABI and storage format may still
 change before 2.0.0, and a database it wrote may then not open or migrate. Keep
 the originals and backups of your data. The latest stable release is 1.6.1. The
-[release notes](.github/release-notes/v2.0.0-alpha.1.md) list what changed
-since then and the known limits.
+[release notes](.github/release-notes/v2.0.0-alpha.2.md) list what changed since
+2.0.0-alpha.1 and the known limits, and
+[those of 2.0.0-alpha.1](.github/release-notes/v2.0.0-alpha.1.md) what changed
+since 1.6.1.
 
 Zova `1.0.0` established the stable native 1.x contract. The current
 `.zova` file `format_version` is `16`, and the
@@ -109,7 +111,7 @@ See the
 
 ## Install
 
-`2.0.0-alpha.1` is a prerelease, so package managers install it only when you
+`2.0.0-alpha.2` is a prerelease, so package managers install it only when you
 name it. Without a version, the commands below install 1.6.1, whose API and
 storage format differ from this document.
 
@@ -124,32 +126,32 @@ npm install zova-js@next
 Rust:
 
 ```sh
-cargo add zova@2.0.0-alpha.1
+cargo add zova@2.0.0-alpha.2
 ```
 
 or:
 
 ```toml
 [dependencies]
-zova = "2.0.0-alpha.1"
+zova = "2.0.0-alpha.2"
 ```
 
 Python:
 
 ```sh
-uv add "zova==2.0.0-alpha.1"
+uv add "zova==2.0.0-alpha.2"
 ```
 
 or:
 
 ```sh
-python -m pip install "zova==2.0.0-alpha.1"
+python -m pip install "zova==2.0.0-alpha.2"
 ```
 
 Go:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1
+go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.2
 ```
 
 The Go binding uses cgo over Zova's C ABI. The released module carries the
@@ -158,7 +160,7 @@ prebuilt C ABI library for each supported platform; see [Go](#go).
 C ABI:
 
 ```sh
-# Download a matching zova-v2.0.0-alpha.1-<platform>-c-abi archive
+# Download a matching zova-v2.0.0-alpha.2-<platform>-c-abi archive
 # from the GitHub Release, or build it locally:
 zig build c-abi
 ```
@@ -166,7 +168,7 @@ zig build c-abi
 CLI:
 
 ```sh
-# Download a matching zova-v2.0.0-alpha.1-<platform>-cli archive
+# Download a matching zova-v2.0.0-alpha.2-<platform>-cli archive
 # from the GitHub Release, or build it locally:
 zig build
 zig-out/bin/zova --help
@@ -179,9 +181,9 @@ Zova vendors SQLite. You do not need a system SQLite installation.
 | Path | Main Command | Needs Zig | Needs Rust | Needs C Compiler | Notes |
 |---|---|---:|---:|---:|---|
 | JavaScript / TypeScript | `bun add zova-js@next` / `npm install zova-js@next` | no | no | no | prebuilt Node-API 8 packages for Node 22/24 and Bun |
-| Rust | `cargo add zova@2.0.0-alpha.1` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
-| Python | `uv add "zova==2.0.0-alpha.1"` / `pip install "zova==2.0.0-alpha.1"` | no | no | no | stable-ABI wheels are published for Linux x86_64/arm64, macOS arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
-| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux x86_64/arm64, macOS arm64 and Windows x86_64 (MinGW), and 1.5.0 to 1.6.1 also for macOS x86_64; 1.4.0 and earlier need a release C ABI archive |
+| Rust | `cargo add zova@2.0.0-alpha.2` | no | yes | yes | `zova-sys` compiles the matching generated-C platform package with Clang |
+| Python | `uv add "zova==2.0.0-alpha.2"` / `pip install "zova==2.0.0-alpha.2"` | no | no | no | stable-ABI wheels are published for Linux x86_64/arm64, macOS arm64 and Windows x86_64, and tested on CPython 3.13/3.14; PyPI source builds are not supported |
+| Go | `go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.2` | no | no | yes, cgo | 1.5.0 and later carry prebuilt `libzova_c.a` for Linux x86_64/arm64, macOS arm64 and Windows x86_64 (MinGW), and 1.5.0 to 1.6.1 also for macOS x86_64; 1.4.0 and earlier need a release C ABI archive |
 | C ABI | release archive or `zig build c-abi` | no, if using a release archive | no | no, if using a release archive | static C ABI library and `zova.h` |
 | Zig | package source | yes | no | yes | native API |
 | CLI | release archive or `zig build` | no, if using a release archive | no | no, if using a release archive | source-built or prebuilt command line tool |
@@ -694,7 +696,7 @@ Zova supports collection create/info/list/delete, vector CRUD, batch upsert,
 exact search, candidate-filtered search, search-by-id, and inclusive distance
 thresholds.
 
-Search is exact and flat-scan in `2.0.0-alpha.1`. It is good for local datasets,
+Search is exact and flat-scan in `2.0.0-alpha.2`. It is good for local datasets,
 offline ranking, deterministic tests, and SQL-filter-first workflows. It is not
 yet an ANN engine for million-scale low-latency search.
 
@@ -1339,14 +1341,14 @@ Rust users normally use the safe crate:
 
 ```toml
 [dependencies]
-zova = "2.0.0-alpha.1"
+zova = "2.0.0-alpha.2"
 ```
 
 The lower-level raw FFI crate is available as:
 
 ```toml
 [dependencies]
-zova-sys = "2.0.0-alpha.1"
+zova-sys = "2.0.0-alpha.2"
 ```
 
 `zova` exposes `Database` for single-owner code and `SharedDatabase` for an
@@ -1374,13 +1376,13 @@ native library can be supplied through `ZOVA_LIB_DIR`.
 Install from PyPI:
 
 ```sh
-uv add "zova==2.0.0-alpha.1"
+uv add "zova==2.0.0-alpha.2"
 ```
 
 or:
 
 ```sh
-python -m pip install "zova==2.0.0-alpha.1"
+python -m pip install "zova==2.0.0-alpha.2"
 ```
 
 The Python package is a PyO3/maturin extension backed by the Rust `zova` crate.
@@ -1408,7 +1410,7 @@ session APIs, application SQL functions, and linked plugins. See the
 Install:
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.1
+go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.2
 ```
 
 Import:
@@ -1594,7 +1596,7 @@ SQLite's default.
 
 ## Current Boundaries
 
-Published Zova `2.0.0-alpha.1` does not include:
+Published Zova `2.0.0-alpha.2` does not include:
 
 - binding-level app-registered extension authoring APIs
 - ANN indexes such as HNSW or IVFFlat
@@ -1688,7 +1690,7 @@ Zova publishes several release artifact types:
 - A GitHub Release source archive.
 - Rust crates on crates.io: `zova-sys` and `zova`.
 - Python stable-ABI wheels on PyPI.
-- A Go module tag: `bindings/go/v2.0.0-alpha.1`, for the module path
+- A Go module tag: `bindings/go/v2.0.0-alpha.2`, for the module path
   `github.com/ata-sesli/zova/bindings/go/v2`. It points at a child of the
   release commit that adds prebuilt `libzova_c.a` files under
   `bindings/go/native/`.
@@ -1723,13 +1725,13 @@ Clang and a platform linker/SDK; only explicit `ZOVA_SOURCE_DIR` builds need Zig
 Maintainer source-package command:
 
 ```sh
-scripts/package-release.sh 2.0.0-alpha.1
+scripts/package-release.sh 2.0.0-alpha.2
 ```
 
 Maintainer local distribution command for crates.io:
 
 ```sh
-scripts/distribute-release.sh 2.0.0-alpha.1
+scripts/distribute-release.sh 2.0.0-alpha.2
 ```
 
 Python is wheel-only and is published through the **Publish Release** workflow,
