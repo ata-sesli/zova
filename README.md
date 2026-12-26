@@ -1610,10 +1610,11 @@ Published Zova `2.0.0-alpha.2` does not include:
 - Swift bindings
 - background worker threads hidden inside Zova
 - cross-process notifications or durable notification replay
-- in-place repair
+- in-place repair, except `zova extension rebuild` for a damaged trigram index
 - overwrite mode for backup/compact/restore/salvage
 - bundle backup or multi-file restore packages
-- automatic bound-store path repair
+- automatic bound-store path repair: `zova relocate-stores` saves the new path of a
+  store file that was moved
 - a transport, orchestration or automatic failover for replication
 - remote sync, S3 compatibility, NATS integration, or Redis-like behavior
 - Python wheels outside the current Linux x86_64/arm64, macOS arm64 and Windows x86_64 CPython

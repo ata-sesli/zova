@@ -17,6 +17,8 @@ in the README covers creating, splitting, moving and copying store files, and
 - A call or command that gives no name means the store named `default`.
 - Binding a kind and name that are already bound fails with
   `ZOVA_BOUND_STORE_EXISTS`. Unbind the store first.
+- The name of a store does not come from its file. The file's own name must end in
+  `.zova`; any other path fails with `ZOVA_NOT_ZOVA_PATH`.
 
 ## Where data lives
 

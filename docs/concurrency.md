@@ -656,6 +656,9 @@ def move_points(db, source, target, points, attempts=10):
 ```
 
 Limit the attempts, and use `beginImmediate` for a transaction that keeps losing.
+C (`zova_database_in_transaction`) and Rust (`in_transaction`) can ask whether a
+transaction that the caller started is open. After a `Conflict` ended one, the
+answer stays yes until the rollback.
 A `Conflict` from `begin` itself means that an older query is still open on the
 handle; trying again does not help until that query is finished or closed.
 
@@ -1129,7 +1132,11 @@ database is written only through its own worker connection.
   short. The checkpoint call reports, per member, the frames in the WAL and
   the frames copied back, so a WAL that keeps growing is visible; a
   `truncate` checkpoint with no readers active resets the `-wal` file to zero
-  bytes.
+  bytes. Zova also resets a WAL that has grown to 4,000 pages by itself, when a
+  writer begins. For that the writer waits for the reads that are open: 10 ms at
+  first, and up to 250 ms twice for each file after tries that failed. If reads
+  follow each other without a gap and each lasts longer than 250 ms, the WAL can
+  still keep growing.
 
 ## Checkpoint calls
 
