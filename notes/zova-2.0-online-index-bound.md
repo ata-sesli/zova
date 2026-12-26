@@ -94,6 +94,10 @@ PC: ff0fc642, then the change, in the same window. Reported from the trace: boun
 merge batch (mean, p50, p99), the merged entries per batch, the hold divided by its estimate (#484's tail),
 and the whole G4 table for both.
 
+A trial on ff0fc642 (2026-12-26, composite, 100,000 rows, 1 pass, busy PC, so not a measurement) shows the
+shape of the work: at most 31 backlog entries fell into one batch (p50 2 to 6), so the step back is short.
+The bound took 6.2 to 7.5 ms on average, up to 19 ms, of a mean hold of 20 to 23 ms at 25% and 50% load.
+
 Keep the change if results are equal, the bound's share of merge batches falls by at least half, and no G4 value gets
 worse beyond the spread of its passes. Otherwise drop it and record why.
 
