@@ -102,6 +102,8 @@ handle commits in between and an ordinary transaction does not meet a `Conflict`
   seconds for a lock. In 1.x it failed at once.
 - **Binding a store twice.** Binding a kind and name that are already bound fails
   with `ZOVA_BOUND_STORE_EXISTS`. 1.x replaced the binding. Unbind first.
+- **Store file names.** Bind refuses a store file whose name does not end in
+  `.zova`, with `ZOVA_NOT_ZOVA_PATH`. Rename the file first.
 - **Store names.** A store can now have a name, and C store requests end with a
   `name` field. A request that was set to zero, or calls without a name, mean the
   store `default`. See [Named bound stores](named-stores.md).
