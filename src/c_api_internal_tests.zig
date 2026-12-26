@@ -4822,6 +4822,21 @@ const StandbyWaiter = struct {
     }
 };
 
+/// Until a thread waits on `standby`, up to 30 s.
+fn waitForWaiter(standby: ?*c_api_internal.zova_standby) !void {
+    const handle: *@import("c_api/replication.zig").StandbyHandle = @ptrCast(@alignCast(standby.?));
+    const waits = &handle.standby.waits;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for (0..30_000) |_| {
+        waits.mutex.lockUncancelable(io);
+        const waiting = waits.waiters != 0;
+        waits.mutex.unlock(io);
+        if (waiting) return;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    return error.NobodyWaits;
+}
+
 fn shipEnvelopes(db: ?*zova_database, standby: ?*c_api_internal.zova_standby, history_id: [c_api_internal.ZOVA_REPLICATION_HISTORY_ID_LEN]u8, from: u64, through: u64) !void {
     var k = from;
     while (k <= through) : (k += 1) {
@@ -5127,7 +5142,8 @@ test "c api commit tokens, standby waits and promotion (#364, #365, #366)" {
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_commit_token(db, &later));
         var waiter: StandbyWaiter = .{ .standby = standby, .token = later };
         const thread = try std.Thread.spawn(.{}, StandbyWaiter.run, .{&waiter});
-        try std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(20), .awake);
+        // Closing before the thread waits would hand it a freed handle.
+        try waitForWaiter(standby);
         try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_standby_close(standby));
         thread.join();
         try std.testing.expectEqual(zova_status.MISUSE, waiter.status);

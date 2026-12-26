@@ -690,17 +690,20 @@ test "open validates configured graph store identity role and format" {
         try stmt.bindText(1, &expected_bound_set_id);
         try stmt.expectDone();
     }
+    const store_time = try test_support.testingFileTime(store_path);
     {
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = 'vector_store' where key = 'store_role'");
     }
+    try test_support.testingSetFileTime(store_path, store_time);
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
     {
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = 'graph_store' where key = 'store_role'; update _zova_meta set value = '6' where key = 'format_version'");
     }
+    try test_support.testingSetFileTime(store_path, store_time);
     try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(main_path));
 }
 
@@ -736,11 +739,13 @@ test "configured graph store attaches routes graph APIs and reopens" {
         try std.testing.expect(try reopened.hasGraphNode("deps", "a"));
     }
 
+    const store_time = try test_support.testingFileTime(store_path);
     {
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = replace(value, substr(value, 1, 1), case substr(value, 1, 1) when '0' then '1' else '0' end) where key = 'store_id'");
     }
+    try test_support.testingSetFileTime(store_path, store_time);
     try std.testing.expectError(error.BoundStoreInvalid, Database.open(main_path));
 }
 

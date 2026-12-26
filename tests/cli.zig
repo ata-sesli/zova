@@ -2136,6 +2136,22 @@ fn createCwalSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
     try db.commit();
 }
 
+/// Run `sql` on a store file of a closed set with plain SQLite, and change
+/// main's time as well, as a restore of the whole set does. An open refuses
+/// a set of which only a store file was changed since its last close (#631);
+/// a test of what comes after that check must get past it.
+fn changeStoreFile(main_path: [:0]const u8, store_path: [:0]const u8, sql: [:0]const u8) !void {
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        try store.exec(sql);
+    }
+    const io = defaultIo();
+    const main = try std.Io.Dir.cwd().openFile(io, main_path, .{ .mode = .read_write });
+    defer main.close(io);
+    try main.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
+}
+
 /// Until file times move on: a clean close's stamp cannot see a same-size
 /// write in its own clock tick, 15.6 ms on Windows (`FileStamp` in
 /// src/cwal/cwal.zig), and the next open then skips the markers.
@@ -2661,11 +2677,7 @@ test "cli doctor reports a CWAL set with a checkpointed torn commit and leaves i
     // The store forgets the last cross-file commit that main records, as a
     // checkpoint outside the protocol would leave it: CWAL's open recovery
     // cannot roll that back, and refuses the set.
-    {
-        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
-        defer store.deinit();
-        try store.exec("update _zova_cwal_marker set txn = txn - 1 where k = 0");
-    }
+    try changeStoreFile(main_path, store_path, "update _zova_cwal_marker set txn = txn - 1 where k = 0");
     const main_before = try fileSha256(main_path);
     const store_before = try fileSha256(store_path);
 
@@ -2692,11 +2704,7 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     try waitFileTick();
 
     // A checkpointed torn commit, as in the doctor test: the open refuses.
-    {
-        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
-        defer store.deinit();
-        try store.exec("update _zova_cwal_marker set txn = txn - 1 where k = 0");
-    }
+    try changeStoreFile(main_path, store_path, "update _zova_cwal_marker set txn = txn - 1 where k = 0");
     try std.testing.expectError(error.CommitSetNeedsRepair, zova.Database.open(main_path));
     const main_before = try fileSha256(main_path);
     const store_before = try fileSha256(store_path);
@@ -2916,11 +2924,7 @@ test "cli doctor and check categorize bound object store marker failures" {
         _ = try db.putObject("bound epoch object");
     }
 
-    {
-        var store = try zova.sqlite.Database.open(store_path);
-        defer store.deinit();
-        try store.exec("update _zova_meta set value = '999' where key = 'object_epoch'");
-    }
+    try changeStoreFile(epoch_path, store_path, "update _zova_meta set value = '999' where key = 'object_epoch'");
 
     // The store alone keeps its epoch (#310): there is nothing to compare.
     var epoch_doctor = try runCli(&.{ "zova", "doctor", "--json", epoch_path });
@@ -2973,11 +2977,7 @@ test "cli doctor categorizes bound vector store marker failures" {
         try db.putVector("docs", "private-vector-id", .{ .f32 = &.{ 1.0, 2.0 } });
     }
 
-    {
-        var store = try zova.sqlite.Database.open(store_path);
-        defer store.deinit();
-        try store.exec("update _zova_meta set value = '999' where key = 'vector_epoch'");
-    }
+    try changeStoreFile(main_path, store_path, "update _zova_meta set value = '999' where key = 'vector_epoch'");
 
     // The store alone keeps its epoch (#310): there is nothing to compare.
     var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
@@ -3016,11 +3016,7 @@ test "cli doctor validates bound graph store identity and epoch" {
     defer healthy_json.deinit();
     try std.testing.expectEqual(@as(i64, 0), try jsonObjectInt(healthy_json.value.object, "issue_counts", "bound_store"));
 
-    {
-        var store = try zova.sqlite.Database.open(store_path);
-        defer store.deinit();
-        try store.exec("update _zova_meta set value = '999' where key = 'graph_epoch'");
-    }
+    try changeStoreFile(main_path, store_path, "update _zova_meta set value = '999' where key = 'graph_epoch'");
 
     // The store alone keeps its epoch (#310): there is nothing to compare.
     var mismatch = try runCli(&.{ "zova", "doctor", "--json", main_path });
@@ -3060,11 +3056,7 @@ test "cli doctor categorizes every bound graph store marker failure" {
             try zova.createGraphStore(store_path);
             try db.bindGraphStore(store_path);
         }
-        {
-            var store = try zova.sqlite.Database.open(store_path);
-            defer store.deinit();
-            try store.exec(case.sql);
-        }
+        try changeStoreFile(main_path, store_path, case.sql);
         const main_before = try fileSha256(main_path);
         const store_before = try fileSha256(store_path);
         var doctor = try runCli(&.{ "zova", "doctor", "--json", main_path });
@@ -3226,13 +3218,7 @@ test "cli deep check includes bound graph store quick check" {
         try zova.createGraphStore(store_path);
         try db.bindGraphStore(store_path);
     }
-    {
-        var store = try zova.sqlite.Database.open(store_path);
-        defer store.deinit();
-        try store.exec("pragma ignore_check_constraints = on");
-        try store.exec("insert into _zova_graphs (name, created_order) values ('', 1)");
-        try store.exec("pragma ignore_check_constraints = off");
-    }
+    try changeStoreFile(main_path, store_path, "pragma ignore_check_constraints = on; insert into _zova_graphs (name, created_order) values ('', 1)");
     const main_before = try fileSha256(main_path);
     const store_before = try fileSha256(store_path);
 
@@ -6579,11 +6565,7 @@ test "cli check, doctor and salvage find damage in a named store and name it" {
     defer tmp.cleanup();
     var set: NamedStoreSet = .{};
     try set.create(tmp.sub_path[0..], "named-damage");
-    {
-        var media = try zova.sqlite.Database.open(set.stores[1]);
-        defer media.deinit();
-        try media.exec("delete from _zova_chunks");
-    }
+    try changeStoreFile(set.source, set.stores[1], "delete from _zova_chunks");
 
     var check = try runCli(&.{ "zova", "check", "--json", "--deep", set.source });
     defer check.deinit();
@@ -6616,6 +6598,57 @@ test "cli check, doctor and salvage find damage in a named store and name it" {
     try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "vectors"));
     try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "graph_nodes"));
 
+    var destination = try zova.Database.open(destination_path);
+    defer destination.deinit();
+    try std.testing.expect(!try (try (try destination.storeView(.object, "media")).objects()).hasObject(set.media_object));
+}
+
+test "cli salvage copies what is readable from a set whose store file is damaged and was changed after the last close (#631)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: NamedStoreSet = .{};
+    try set.create(tmp.sub_path[0..], "changed-damage");
+    {
+        var media = try zova.sqlite.Database.openWithFlags(set.stores[1], .read_write);
+        defer media.deinit();
+        try media.exec("delete from _zova_chunks");
+    }
+    // Only the store has another time now, so no command opens the set.
+    {
+        const io = defaultIo();
+        const media = try std.Io.Dir.cwd().openFile(io, set.stores[1], .{ .mode = .read_write });
+        defer media.close(io);
+        try media.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
+    }
+    const main_before = try fileSha256(set.source);
+    const media_before = try fileSha256(set.stores[1]);
+
+    for ([_][]const []const u8{
+        &.{ "zova", "check", "--json", "--deep", set.source },
+        &.{ "zova", "doctor", "--json", set.source },
+    }) |args| {
+        var refused = try runCli(args);
+        defer refused.deinit();
+        try expectCliCode(&refused, 3);
+        try expectContains(refused.stderr, "CommitSetNeedsRepair");
+    }
+
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "changed-damage-salvaged.zova");
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", set.source, destination_path });
+    defer salvage.deinit();
+    try expectCliCode(&salvage, 0);
+    var salvage_json = try parseJson(salvage.stdout);
+    defer salvage_json.deinit();
+    const root = salvage_json.value.object;
+    try expectJsonBool(root, "destination_verified", true);
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "objects"));
+    try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(root, "copied", "vectors"));
+    try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(root, "copied", "graph_nodes"));
+
+    // The source is as it was, and the copy opens without the damaged object.
+    try std.testing.expectEqual(main_before, try fileSha256(set.source));
+    try std.testing.expectEqual(media_before, try fileSha256(set.stores[1]));
     var destination = try zova.Database.open(destination_path);
     defer destination.deinit();
     try std.testing.expect(!try (try (try destination.storeView(.object, "media")).objects()).hasObject(set.media_object));

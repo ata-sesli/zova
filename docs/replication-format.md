@@ -385,7 +385,10 @@ had the set open):
 A mismatch is recorded as an invalidation with reason 3 (discontinuity)
 unless the history is invalidated already; the open still succeeds, writes
 continue, and cuts and later envelopes fail with
-`ReplicationHistoryDiscontinuity`. Read-only opens do not check. The
+`ReplicationHistoryDiscontinuity`. Read-only opens do not check. A
+relocation (`relocateStores`) that takes a store file with another size or
+modification time than the last clean close recorded for it also records reason
+3, before it changes the set (#631). The
 record is durable and `replicationStatus` reports it as invalidated with
 reason discontinuity. If the record cannot be stored, the open fails
 instead of going on with an unrecorded discontinuity.

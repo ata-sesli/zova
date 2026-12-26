@@ -205,7 +205,9 @@ typedef struct zova_plugin_vector_changes_page_v1 {
  * own historical pages despite retirement by a newer writer.
  *
  * The journal commits with vectors in the same file, including bound stores.
- * Plugin storage in main is NOT crash-atomic with bound WAL source files.
+ * A transaction that writes plugin storage in main and a bound source commits
+ * both or neither, across a crash too. A later transaction can still change the
+ * source without the plugin's storage.
  * Validate persisted generation coverage against this service before reuse;
  * mismatch/missing history requires reconstruction or an explicit error.
  * Keep immutable base generations and call-local deltas; do not mutate a
@@ -389,9 +391,11 @@ typedef struct zova_plugin_data_page_v1 {
  *
  * All source reads in one hook share the hook's transaction/savepoint snapshot,
  * including bound stores and caller-visible earlier writes. Never interleave
- * source mutation/reenter services from callbacks. This does not promise a
- * simultaneous cross-file WAL snapshot or durable source incarnation tokens;
- * persistent freshness/change tracking is a separate service contract.
+ * source mutation/reenter services from callbacks. The snapshot shows main and
+ * every bound store at one commit, except when salvage reads a set that Zova
+ * does not open normally: its files can differ by their last commit. This does
+ * not promise durable source incarnation tokens; persistent freshness/change
+ * tracking is a separate service contract.
  */
 typedef struct zova_plugin_data_request_v1 {
     uint32_t struct_size;

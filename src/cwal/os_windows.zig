@@ -549,6 +549,15 @@ pub fn fileStamp(path: [*:0]const u8) ?FileStamp {
     };
 }
 
+/// Whether the stamp of the closed database file at `path` survives a power
+/// loss. Windows may set the time of the last write as late as the close, so
+/// SQLite's sync came before that, and the file is synced again.
+pub fn keepStamp(path: [*:0]const u8) bool {
+    const fd = open(path, .{ .access = .read_write }) catch return false;
+    defer close(fd);
+    return if (sync(fd, .full)) |_| true else |_| false;
+}
+
 // ---------------------------------------------------------------------------
 // Locks
 // ---------------------------------------------------------------------------

@@ -1556,6 +1556,15 @@ ENF_OUTSIDERS = [("none (control)", lambda d: "ok")] + \
     [(f"{m}-shm deleted", lambda d, m=m: (os.path.exists(os.path.join(d, m + "-shm")) and os.remove(os.path.join(d, m + "-shm"))) or "ok") for m in ENF_MEMBERS]
 
 
+def touch_main(d):
+    """A store that a plain connection wrote while the set was closed counts as
+    replaced, and the open refuses it (#631), unless main changed as well. The
+    cases that are about what such a write leaves behind change main's time."""
+    if WINDOWS:
+        time.sleep(0.02)  # Its clock may still show the time of the last close.
+    os.utime(os.path.join(d, "main.db"))
+
+
 def enforce_crashed(work, ks):
     """Crash a writer at each write-wal event k (some leave a torn set),
     let each outsider act, reopen. Fails on a silent tear, on a refusal
@@ -1573,6 +1582,8 @@ def enforce_crashed(work, ks):
                 # ncheck opens alone, so it runs (and reports) recovery.
                 torn = "recovery=rollback" in run(["ncheck", d, "--files", 3]).stdout
             act(d)
+            if oname.startswith("plain"):
+                touch_main(d)
             before = wal_sizes(d)
             outcome, detail = enforce_reopen(d, acked)
             if outcome == "refused" and wal_sizes(d) != before:
@@ -1624,7 +1635,14 @@ def enforce_journal_and_meta(work):
     out = []
     for m in ENF_MEMBERS:
         d, acked = enforce_set(work, f"jm-{m}")
+        # Windows gives file times in steps of up to 16 ms: a write in the step
+        # of the last close leaves the store the time that close recorded.
+        time.sleep(0.02)
         r = plain_sql(os.path.join(d, m), "pragma journal_mode=delete")
+        if m != "main.db":
+            outcome, detail = enforce_reopen(d, acked)
+            out.append((f"{m} alone written while closed", outcome == "refused" and "changed outside Zova" in detail, r, outcome, detail))
+            touch_main(d)
         outcome, detail = enforce_reopen(d, acked)
         out.append((f"{m} left in delete mode, then opened", outcome == "ok", r, outcome, detail))
     d, acked = enforce_set(work, "jm-held")
@@ -1632,6 +1650,7 @@ def enforce_journal_and_meta(work):
     con.execute("pragma journal_mode=delete").fetchall()
     con.execute("begin")
     con.execute("select count(*) from sqlite_schema").fetchall()
+    touch_main(d)
     w = run(["nwriter", d, "--files", 3, "--rounds", 2])
     con.execute("commit")
     con.close()
@@ -1664,6 +1683,7 @@ def enforce_journal_and_meta(work):
         for what, sql in (("marker row changed", f"update {mk} set txn = txn + 1000 where k = 0"), ("marker table dropped", f"drop table {mk}")):
             d, acked = enforce_set(work, f"mk-{m}-{what}")
             r = plain_sql(os.path.join(d, m), sql)
+            touch_main(d)
             outcome, detail = enforce_reopen(d, acked)
             out.append((f"{m} {what} by plain conn", outcome != "TORN" and "no such table" not in r, r, outcome, detail))
     return out
@@ -2102,9 +2122,12 @@ def ownership_race(work, d1, n1, d2, n2, procs=2, threads=2, ms=2000, hold_us=50
     at random. Returns (overlapping intervals, opened, refused, errors)."""
     ps = [subprocess.Popen([BIN, "nown", d1, "--files", str(n1), "--dir-b", d2, "--files-b", str(n2), "--threads", str(threads), "--duration-ms", str(ms), "--hold-us", str(hold_us), "--gap-us", "2000"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env()) for _ in range(procs)]
+    # All at once: a process whose pipe is full can stop with a set's gate held,
+    # and the others then never end.
+    with cf.ThreadPoolExecutor(procs) as pool:
+        outputs = list(pool.map(lambda p: p.communicate(timeout=ms / 1000 + 60), ps))
     intervals, totals, samples = [], Counter(), []
-    for p in ps:
-        out, err = p.communicate(timeout=ms / 1000 + 60)
+    for p, (out, err) in zip(ps, outputs):
         for line in out.splitlines():
             f = line.split()
             if len(f) == 3 and f[0] in ("A", "B"):
@@ -2141,8 +2164,14 @@ def ownership_tests(work):
         if joins:
             ok = overlaps > 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] == 0
         else:
-            ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and t["refused"] > 0
+            # On Windows an open waits up to a second for the other set's
+            # handles, longer than these are held; the next case has refusals.
+            ok = overlaps == 0 and t["errors"] == 0 and t["opened_a"] > 0 and t["opened_b"] > 0 and (WINDOWS or t["refused"] > 0)
         rows.append((label, ok, f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
+    if WINDOWS:
+        overlaps, t, samples = ownership_race(work, da, 3, db, 2, ms=8000, hold_us=3000000)
+        rows.append(("race: A vs B, held for longer than an open waits", overlaps == 0 and t["errors"] == 0 and t["refused"] > 0,
+                     f"overlaps={overlaps} opened_a={t['opened_a']} opened_b={t['opened_b']} refused={t['refused']} errors={t['errors']} {' '.join(samples[:2])}"))
     for d, n in ((da, 3), (db, 2)):
         cerr, _ = ncheck(d, n, "cwal", [])
         rows.append((f"{os.path.basename(d)} intact after the races", cerr is None, cerr or "check ok"))

@@ -388,6 +388,8 @@ test "relocateStores and an older copy: refused where the markers or the last bi
         defer set.deinit();
         // One old time for both: the last commit moves the store's, however
         // long a clock tick is. A stamp that missed the commit would match.
+        // Main's too, or the open refuses the store alone as changed (#631).
+        try makeOld(&set, "main.zova");
         try makeOld(&set, "stores/images.zova");
         try copy(&set, "stores/images.zova", "old.zova");
         try makeOld(&set, "old.zova");
@@ -744,11 +746,11 @@ test "a relocation that could not save its paths leaves an unproven file unprove
         _ = try db.prepareTransaction(xid);
     }
     try copy(&set, "stores/images.zova", "copy.zova");
-    try delete(&set, "stores/images.zova");
+    try set.rename("stores/images.zova", "original.zova");
     const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try set.path("copy.zova") }};
     try expectRefused(&set, error.Busy, "prepared transaction", &moves);
     // The original comes back for the resolution.
-    try copy(&set, "copy.zova", "stores/images.zova");
+    try set.rename("original.zova", "stores/images.zova");
     try set.rename("copy.zova", "kept.zova");
     {
         var db = try Database.open(set.main);

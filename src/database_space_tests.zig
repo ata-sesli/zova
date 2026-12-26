@@ -6,6 +6,7 @@ const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
 const object_impl = @import("object.zig");
 const query_plan = @import("query_plan_test_support.zig");
+const test_support = @import("zova_test_support.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingIntegrityCheckOk = @import("zova_test_support.zig").testingIntegrityCheckOk;
 
@@ -133,11 +134,13 @@ test "open rejects a bound object store without the chunk-reference index" {
         _ = try db.splitObjectStore(store_path);
     }
     try expectFileChunkIndex(store_path);
+    const time = try test_support.testingFileTime(store_path);
     {
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("drop index _zova_object_chunks_chunk_hash_idx");
     }
+    try test_support.testingSetFileTime(store_path, time);
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
 }
 

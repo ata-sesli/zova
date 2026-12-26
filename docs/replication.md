@@ -378,8 +378,11 @@ enable and disable steps in detail.
   build with replication is refused by design. Do not remove the protection
   by hand.
 - **Writes from outside Zova while no handle is open.** Replacing or editing a
-  member file, or its WAL, while the set is closed is not supported. The next
-  read-write open checks for it on a best-effort basis: when it finds a
+  member file, or its WAL, while the set is closed is not supported. After a
+  clean close, an open refuses a store file that was changed or replaced
+  ([details](concurrency.md#a-store-file-that-was-replaced)); accepting the
+  file with `zova relocate-stores` records a discontinuity. Otherwise the next
+  read-write open checks on a best-effort basis: when it finds a
   mismatch it records a discontinuity, the open succeeds and writes continue,
   but the producer and envelope reads fail with
   `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint. Because the check

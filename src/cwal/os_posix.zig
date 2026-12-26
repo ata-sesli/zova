@@ -291,6 +291,13 @@ pub fn fileStamp(path: [*:0]const u8) ?FileStamp {
     };
 }
 
+/// Whether the stamp of the closed database file at `path` survives a power
+/// loss. SQLite writes a member's file in a checkpoint and syncs it with
+/// fsync afterwards, which keeps the size and the modification time too.
+pub fn keepStamp(_: [*:0]const u8) bool {
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Locks
 // ---------------------------------------------------------------------------

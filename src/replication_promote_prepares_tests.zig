@@ -21,6 +21,7 @@ const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig"
 const standby_module = if (cwal_set.available) @import("replication_standby.zig") else struct {};
 const store_fx = @import("replication_record_store_tests.zig");
 const standby_fx = @import("replication_standby_tests.zig");
+const support = @import("zova_test_support.zig");
 
 const Database = zova.Database;
 const Stream = store_fx.Stream;
@@ -328,11 +329,14 @@ pub fn checkOccupant() !void {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const member = record.cut.slice()[1];
     const path = try standby_module.memberPath(&path_buffer, main, member.slot, member.incarnation);
+    const time = try support.testingFileTime(path);
     {
         var db = try sqlite.Database.open(path);
         defer db.deinit();
         try db.exec("update _zova_meta set value = replace(hex(zeroblob(32)), '0', 'a') where key = 'store_id'");
     }
+    // The promotion must not rely on the open's check of the file.
+    try support.testingSetFileTime(path, time);
     try expectRefused(&stream, main);
 }
 

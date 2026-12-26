@@ -446,6 +446,15 @@ test "a lone open reads the markers unless the last handle closed cleanly and no
         if (c.sqlite3_open_v2(store_path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
         if (c.sqlite3_exec(db, "insert into t values (9, 'foreign')", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     }
+    // Such a commit in a store alone is refused (#631). With one in main too,
+    // the whole set may have been restored.
+    try std.testing.expectError(error.ProtocolViolation, cwal.Conn.open(paths.slice(), reader));
+    {
+        var db: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(db);
+        if (c.sqlite3_open_v2(main_path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK) return error.Sqlite;
+        if (c.sqlite3_exec(db, "insert into t values (10, 'foreign')", null, null, null) != c.SQLITE_OK) return error.Sqlite;
+    }
     {
         const again = try cwal.Conn.open(paths.slice(), reader);
         defer again.close();
