@@ -1258,7 +1258,9 @@ destination hosts/contexts, a request containing the stored data version and
 `PLAN`/`COPY`, and a zero-initialized result. Plan has no destination. Source
 reads use bounded services inside a pinned transaction, including bound stores;
 source writes are rejected by portable services and discarded by the enclosing
-source savepoint. Host/context/request/row pointers cannot be retained.
+source savepoint. Salvage can also read a set that Zova does not open normally;
+main and its stores can then differ by their last commit.
+Host/context/request/row pointers cannot be retained.
 
 The plugin may recover a valid subset or report a skip; it owns that decision.
 For copy it writes only its destination namespace. The host preserves the
@@ -1268,10 +1270,13 @@ invalid results and rejected checks leave no metadata, partial tables or new
 callbacks. A skipped copy is rolled back too. Earlier caller work survives.
 
 Copy recovery is explicit and per extension; a successful earlier extension is
-not made globally atomic with a later extension or external files. Main plus
-bound WAL stores do not become cross-file crash-atomic. Missing code or salvage
-hooks remain reported skips, never guessed copies. Bundled `trgm` retains its
-native valid-subset salvage and installed-data compatibility.
+not made globally atomic with a later extension or external files. Salvage
+commits its destination in several steps. Each step reaches main and the bound
+stores completely or not at all, across a crash too, but the salvage as a whole
+is not one transaction: if it stops early, the destination is incomplete, so
+salvage again to a new path. Missing code or salvage hooks remain reported
+skips, never guessed copies. Bundled `trgm` retains its native valid-subset
+salvage and installed-data compatibility.
 
 Backup/restore copies persistent metadata/private data, not code, local TEMP
 markers or caches. Supply trusted compatible code on reopen. Every plugin must
