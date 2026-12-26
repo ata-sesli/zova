@@ -34,6 +34,7 @@ const isZovaPath = @import("paths.zig").isZovaPath;
 const magic_value = @import("types.zig").magic_value;
 const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
 const parseFormatVersion = @import("format.zig").parseFormatVersion;
+const classifyFormatVersion = @import("format.zig").classifyFormatVersion;
 const readFormatClassification = @import("format.zig").readFormatClassification;
 const tableExists = @import("metadata.zig").tableExists;
 const validateExtensionSchema = @import("validation.zig").validateExtensionSchema;
@@ -64,11 +65,43 @@ pub fn probeDatabaseFormat(path: [:0]const u8) Error!DatabaseFormatInfo {
     defer raw.deinit();
 
     try expectMetadataValue(&raw, "magic", magic_value, .magic);
-    return readFormatClassification(&raw);
+    var info = try readFormatClassification(&raw);
+    // A native open refuses a database of this format without CWAL, too
+    // (#687). A store file never carries the flag, which is main's.
+    if (cwal_set.available and info.compatibility == .current and !try commit_protocol.sqliteFlagSet(&raw)) {
+        const role = try metadataValueAlloc(std.heap.c_allocator, &raw, "store_role");
+        if (role) |text| std.heap.c_allocator.free(text) else info.compatibility = .migratable;
+    }
+    return info;
 }
 
 /// The message for `MigrationRequired` from an open (#293).
 pub const migration_required_message = "this database was created by Zova 1.x; run `zova migrate`";
+
+/// `MigrationRequired`, with its message, for a database of the current
+/// format without CWAL (#687): a plain-WAL database of 2.0.0-alpha.1, or a
+/// file the browser package exported.
+pub fn refuseWithoutCwal() Error {
+    @import("filesystem.zig").setDetail(error.MigrationRequired, "this database does not use the cross-file commit protocol; run `zova migrate <source> <destination>`", .{});
+    return error.MigrationRequired;
+}
+
+/// Whether the flag in main's header is out of date: 2.0.0-alpha.1 cleared
+/// it for a switch to plain WAL, and a crash stopped the switch before the
+/// checkpoint. Such a set is one without CWAL. Only a main with a WAL needs
+/// the look, which reads it through SQLite. Not for a cwal-1 set, whose
+/// files are read without a trace.
+pub fn leftCwal(path: [:0]const u8) Error!bool {
+    if (requireEmptyWal(path)) |_| return false else |err| if (err != error.NoMigrationPath) return err;
+    const value = try commitProtocolValue(path, .immutable);
+    if (value) |text| {
+        defer std.heap.c_allocator.free(text);
+        if (std.mem.eql(u8, text, commit_protocol.cwal1_value)) return false;
+    }
+    var raw = try cwal_set.openReadOnly(path);
+    defer raw.deinit();
+    return !try commit_protocol.sqliteFlagSet(&raw);
+}
 
 /// What a raw probe reads of a database's commit protocol (#293).
 pub const CommitProtocolProbe = enum {
@@ -77,7 +110,7 @@ pub const CommitProtocolProbe = enum {
     cwal2,
     /// A Zova 1.6.0 experimental CWAL set.
     cwal1,
-    /// Format 16 without a commit protocol key.
+    /// Format 16 without CWAL.
     plain_wal,
     /// Any other 1.x database.
     legacy,
@@ -88,7 +121,7 @@ pub const CommitProtocolProbe = enum {
         return switch (self) {
             .cwal2 => "cwal-2",
             .cwal1 => "cwal-1 (migrate required)",
-            .plain_wal => "plain WAL (2.0)",
+            .plain_wal => "plain WAL (migrate required)",
             .legacy => "1.x (migrate required)",
             .unsupported => "unsupported",
         };
@@ -108,12 +141,13 @@ pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
         else => return err,
     };
     defer if (value) |bytes| std.heap.c_allocator.free(bytes);
-    if (info.compatibility == .migratable) {
+    if (info.format_version != parseFormatVersion(format_version).?) {
         const cwal1 = if (value) |bytes| std.mem.eql(u8, bytes, commit_protocol.cwal1_value) else false;
         return if (cwal1) .cwal1 else .legacy;
     }
     const bytes = value orelse return .plain_wal;
-    if (std.mem.eql(u8, bytes, commit_protocol.cwal_value)) return .cwal2;
+    // The probe found no flag, but a stopped switch can leave the key.
+    if (std.mem.eql(u8, bytes, commit_protocol.cwal_value)) return if (info.compatibility == .current) .cwal2 else .plain_wal;
     return .unsupported;
 }
 
@@ -593,14 +627,13 @@ pub const SourceAccess = enum {
 /// CWAL cannot read such a set.
 pub fn sourceAccess(source_path: [:0]const u8) Error!SourceAccess {
     if (!try commit_protocol.rawFlagSet(source_path)) return .read_only;
-    return if (cwal_set.available) .immutable else error.UnsupportedZovaVersion;
+    if (!cwal_set.available) return error.UnsupportedZovaVersion;
+    return if (try leftCwal(source_path)) .read_only else .immutable;
 }
 
-/// Whether a migration to `protocol` converts a format-16 source without
-/// CWAL. Otherwise such a source is already what the output would be.
-pub fn convertsToCwal(protocol: @import("types.zig").CommitProtocol) bool {
-    return protocol == .cwal and cwal_set.available and !@import("paths.zig").wasm_opfs;
-}
+/// Whether a migration converts a format-16 source without CWAL. In the
+/// browser package such a source is already what the output would be.
+pub const converts_to_cwal = cwal_set.available;
 
 /// SQLite's write lock on main and every store of a source without CWAL, in
 /// that order, each on a connection of its own: a write there takes only the
@@ -710,14 +743,14 @@ pub fn openMigrationSource(path: [:0]const u8, access: SourceAccess) Error!sqlit
 
 /// Why `migrateDatabase` returned `NoMigrationPath` for a source it can read.
 pub const MigrationRefusal = enum {
-    /// Format 16, plain or CWAL.
+    /// Format 16.
     zova2,
     /// A cwal-1 set with a non-empty WAL in any member.
     unrecovered_cwal,
 
     pub fn message(self: MigrationRefusal) [:0]const u8 {
         return switch (self) {
-            .zova2 => "already a Zova 2 database; use setCommitProtocol to change its commit protocol",
+            .zova2 => "already a Zova 2 database, which needs no migration",
             .unrecovered_cwal => "this CWAL set has unrecovered transactions; open it once with the Zova 1.6.0 build that created it (-Dexperimental-cwal), close it cleanly, then migrate",
         };
     }
@@ -745,11 +778,15 @@ pub fn migrationRefusal(source_path: [:0]const u8) ?MigrationRefusal {
 
 /// Accept a CWAL-flagged main only as a cwal-1 set (Zova 1.6.0
 /// `-Dexperimental-cwal`). Any other flagged main, a cwal-2 set included, is
-/// treated as a current-format set that needs no migration.
+/// a Zova 2 database, which needs no migration, or one of a newer format.
 pub fn requireCwal1Source(main_path: [:0]const u8) Error!void {
-    const value = (try commitProtocolValue(main_path, .immutable)) orelse return error.NoMigrationPath;
-    defer std.heap.c_allocator.free(value);
-    if (!std.mem.eql(u8, value, commit_protocol.cwal1_value)) return error.NoMigrationPath;
+    const protocol = try commitProtocolValue(main_path, .immutable);
+    defer if (protocol) |value| std.heap.c_allocator.free(value);
+    if (protocol) |value| if (std.mem.eql(u8, value, commit_protocol.cwal1_value)) return;
+    const format = try mainMetadataValue(main_path, .immutable, "format_version");
+    defer if (format) |value| std.heap.c_allocator.free(value);
+    if (format) |value| if (classifyFormatVersion(value) == .unsupported_future) return error.UnsupportedFutureFormat;
+    return error.NoMigrationPath;
 }
 
 /// A cwal-1 member is clean when its `-wal` is absent or empty; 2.0 has no
@@ -768,17 +805,21 @@ fn isEmptyOrMissing(path: []const u8) Error!bool {
     return stat.size == 0;
 }
 
-/// Main's `commit_protocol` metadata value, read through `access`. Another
-/// process can be writing a CWAL main meanwhile, and a checkpoint that
-/// copies only part of the WAL leaves its database file torn, so an
-/// immutable read can fail with `Corrupt` (#356). The key is written once,
-/// when the database is created or migrated, so a read-only connection,
-/// which reads through the WAL, answers then.
+/// Main's `commit_protocol` metadata value, read through `access`.
 fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
+    return mainMetadataValue(path, access, commit_protocol.meta_key);
+}
+
+/// The value of main's metadata `key`, one that is written once, when the
+/// database is created or migrated. Another process can be writing a CWAL
+/// main meanwhile, and a checkpoint that copies only part of the WAL leaves
+/// its database file torn, so an immutable read can fail with `Corrupt`
+/// (#356). A read-only connection, which reads through the WAL, answers then.
+fn mainMetadataValue(path: [:0]const u8, access: SourceAccess, key: []const u8) Error!?[]u8 {
     {
         var db = try openMigrationSource(path, access);
         defer db.deinit();
-        if (metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key)) |value| {
+        if (metadataValueAlloc(std.heap.c_allocator, &db, key)) |value| {
             return value;
         } else |err| switch (err) {
             error.Corrupt => if (access != .immutable) return err,
@@ -787,7 +828,7 @@ fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
     }
     var raw = try cwal_set.openReadOnly(path);
     defer raw.deinit();
-    return metadataValueAlloc(std.heap.c_allocator, &raw, commit_protocol.meta_key);
+    return metadataValueAlloc(std.heap.c_allocator, &raw, key);
 }
 
 /// The 1.6.0 writer exclusion of a cwal-1 set: an exclusive `flock` on
@@ -974,7 +1015,7 @@ pub const MigrationPlan = struct {
 ///
 /// The source is not locked, so the plan describes the set as it is now.
 /// `check_source` opens a format-16 source without CWAL as the migration
-/// would, and is null when that migration is refused (`convertsToCwal`).
+/// would, and is null when that migration is refused (`converts_to_cwal`).
 pub fn planMigrationSet(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,
@@ -1187,7 +1228,7 @@ fn planWithoutCwal(
     return .{
         .source_format = info.format_version,
         .target_format = info.format_version,
-        .compatibility = info.compatibility,
+        .compatibility = .migratable,
         .verify = verify,
         .members = try members.toOwnedSlice(allocator),
         .recovery_directory = recovery_directory,

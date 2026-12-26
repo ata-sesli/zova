@@ -613,7 +613,7 @@ const RoutedSet = struct {
         try zova.createVectorStore(self.store);
         var db = try Database.create(self.main);
         defer db.deinit();
-        try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try testing.expect(db.cwal_conn != null);
         try db.bindNamedStore(.vector, "images", self.store);
         try db.exec("create table t(x); insert into t values (1)");
     }

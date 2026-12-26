@@ -10,7 +10,6 @@ const ZOVA_BACKUP_STORE_FILES = @import("types.zig").ZOVA_BACKUP_STORE_FILES;
 const ZOVA_COMPACT_NO_VERIFY = @import("types.zig").ZOVA_COMPACT_NO_VERIFY;
 const ZOVA_COMPACT_STORE_FILES = @import("types.zig").ZOVA_COMPACT_STORE_FILES;
 const ZOVA_MIGRATE_NO_VERIFY = @import("types.zig").ZOVA_MIGRATE_NO_VERIFY;
-const ZOVA_MIGRATE_PLAIN_WAL = @import("types.zig").ZOVA_MIGRATE_PLAIN_WAL;
 const ZOVA_OPEN_READ_ONLY = @import("types.zig").ZOVA_OPEN_READ_ONLY;
 const ZOVA_PROGRESS_COPY = @import("types.zig").ZOVA_PROGRESS_COPY;
 const ZOVA_PROGRESS_MIGRATE = @import("types.zig").ZOVA_PROGRESS_MIGRATE;
@@ -51,7 +50,6 @@ const zova_database_compact_progress_request = @import("types.zig").zova_databas
 const zova_database_compact_request = @import("types.zig").zova_database_compact_request;
 const zova_database_reclaim_request = @import("types.zig").zova_database_reclaim_request;
 const zova_database_checkpoint_request = @import("types.zig").zova_database_checkpoint_request;
-const zova_database_set_commit_protocol_request = @import("types.zig").zova_database_set_commit_protocol_request;
 const zova_database_create_store_request = @import("types.zig").zova_database_create_store_request;
 const zova_database_bind_store_request = @import("types.zig").zova_database_bind_store_request;
 const zova_database_split_store_request = @import("types.zig").zova_database_split_store_request;
@@ -66,9 +64,6 @@ const detachViews = @import("handles.zig").detachViews;
 const refuseView = @import("handles.zig").refuseView;
 const storeViewAbi = @import("handles.zig").storeViewAbi;
 const storeViewHandle = @import("handles.zig").storeViewHandle;
-const ZOVA_COMMIT_PROTOCOL_CWAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
-const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = @import("types.zig").ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
-const cwal_available = @import("../database/cwal_set.zig").available;
 const ZOVA_AUTO_VACUUM_FULL = @import("types.zig").ZOVA_AUTO_VACUUM_FULL;
 const ZOVA_AUTO_VACUUM_INCREMENTAL = @import("types.zig").ZOVA_AUTO_VACUUM_INCREMENTAL;
 const ZOVA_AUTO_VACUUM_NONE = @import("types.zig").ZOVA_AUTO_VACUUM_NONE;
@@ -367,33 +362,9 @@ pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_reques
     return okDb(handle);
 }
 
-pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_commit_protocol_request) callconv(.c) zova_status {
-    const req = request orelse return .INVALID_ARGUMENT;
-    const handle = lockDatabaseHandle(req.db) orelse return lockFailure(req.db);
-    defer handle.mutex.unlock();
-    const protocol = commitProtocolFromCode(req.protocol) orelse {
-        // 0 was ZOVA_COMMIT_PROTOCOL_NONE in 1.x; it is not a 2.0 value.
-        var message_buffer: [160]u8 = undefined;
-        const message = std.fmt.bufPrint(
-            &message_buffer,
-            "unknown commit protocol {d}: use ZOVA_COMMIT_PROTOCOL_CWAL or ZOVA_COMMIT_PROTOCOL_PLAIN_WAL",
-            .{req.protocol},
-        ) catch "unknown commit protocol";
-        return failDbStatusString(handle, .MISUSE, message);
-    };
-    // The switch reopens the connection: child handles would point at the
-    // closed one, and SQL functions registered on it would be gone while
-    // this handle still lists them.
-    if (cwal_available and protocol != handle.db.commitProtocol()) {
-        if (refuseReopen(handle, "change the commit protocol")) |status| return status;
-    }
-    handle.db.setCommitProtocol(protocol) catch |err| return failDb(handle, err);
-    return okDb(handle);
-}
-
-/// The refusal for a call that reopens this handle's connection (a commit
-/// protocol change, enabling or disabling replication) while something still
-/// refers to the open one, or null when it may proceed.
+/// The refusal for a call that reopens this handle's connection (enabling or
+/// disabling replication) while something still refers to the open one, or
+/// null when it may proceed.
 pub fn refuseReopen(handle: *DatabaseHandle, action: []const u8) ?zova_status {
     if (handle.live_statements != 0 or handle.live_writers != 0 or handle.live_readers != 0 or handle.live_subscriptions != 0 or handle.live_index_builds != 0 or handle.fresh_build_active) {
         var message_buffer: [256]u8 = undefined;
@@ -411,21 +382,10 @@ pub fn refuseReopen(handle: *DatabaseHandle, action: []const u8) ?zova_status {
     }
     if (handle.db.reopen == null) {
         var message_buffer: [192]u8 = undefined;
-        const message = std.fmt.bufPrint(&message_buffer, "cannot {s} of an in-memory database or of a handle opened without its bound stores", .{action}) catch "cannot reopen an in-memory database";
+        const message = std.fmt.bufPrint(&message_buffer, "cannot {s} of an in-memory database", .{action}) catch "cannot reopen an in-memory database";
         return failDbStatusString(handle, .MISUSE, message);
     }
     return null;
-}
-
-pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.c) zova_status {
-    const handle = lockDatabaseHandle(db) orelse return lockFailure(db);
-    defer handle.mutex.unlock();
-    const out_protocol = out orelse return failDb(handle, error.InvalidArgument);
-    out_protocol.* = switch (handle.db.commitProtocol()) {
-        .cwal => ZOVA_COMMIT_PROTOCOL_CWAL,
-        .plain_wal => ZOVA_COMMIT_PROTOCOL_PLAIN_WAL,
-    };
-    return okDb(handle);
 }
 
 pub fn zova_database_is_read_only(db: ?*zova_database, out: ?*u8) callconv(.c) zova_status {
@@ -434,14 +394,6 @@ pub fn zova_database_is_read_only(db: ?*zova_database, out: ?*u8) callconv(.c) z
     const out_read_only = out orelse return failDb(handle, error.InvalidArgument);
     out_read_only.* = @intFromBool(handle.db.isReadOnly());
     return okDb(handle);
-}
-
-fn commitProtocolFromCode(code: u32) ?zova.Database.CommitProtocol {
-    return switch (code) {
-        ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,
-        ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => .plain_wal,
-        else => null,
-    };
 }
 
 /// The bound-store kind a zova_progress_member value names, if it names one.
@@ -798,12 +750,6 @@ pub fn zova_database_probe_format(request: ?*const zova_database_probe_format_re
     return .OK;
 }
 
-const migrate_flag_mask = ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL;
-
-fn migrateCommitProtocol(flags: u32) zova.Database.CommitProtocol {
-    return if ((flags & ZOVA_MIGRATE_PLAIN_WAL) != 0) .plain_wal else .cwal;
-}
-
 // A source migration refuses on purpose (a Zova 2 database, or a cwal-1 set
 // with unrecovered transactions) gets a message that says what to do instead.
 fn failMigrate(message: ?*zova_message, source_path: [*:0]const u8, err: anyerror) zova_status {
@@ -820,13 +766,12 @@ pub fn zova_database_migrate(request: ?*const zova_database_migrate_request) cal
     clearMessage(req.out_error_message);
     const source_path = req.source_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
     const destination_path = req.destination_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
-    if ((req.flags & ~migrate_flag_mask) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
+    if ((req.flags & ~ZOVA_MIGRATE_NO_VERIFY) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
     zova.migrateDatabaseWithExtensions(
         std.mem.span(source_path),
         std.mem.span(destination_path),
         .{
             .verify = (req.flags & ZOVA_MIGRATE_NO_VERIFY) == 0,
-            .commit_protocol = migrateCommitProtocol(req.flags),
         },
         zova.bundledExtensionRegistry(),
     ) catch |err| {
@@ -855,7 +800,7 @@ pub fn zova_database_migrate_with_progress(request: ?*const zova_database_migrat
     clearMessage(req.out_error_message);
     const source_path = req.source_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
     const destination_path = req.destination_path orelse return failMessage(req.out_error_message, error.InvalidArgument);
-    if ((req.flags & ~migrate_flag_mask) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
+    if ((req.flags & ~ZOVA_MIGRATE_NO_VERIFY) != 0) return failMessage(req.out_error_message, error.InvalidArgument);
     const bundle_paths = bundlePathSlices(allocator, req.extension_bundle_paths, req.extension_bundle_count) catch |err| {
         return failMessage(req.out_error_message, err);
     };
@@ -881,7 +826,6 @@ pub fn zova_database_migrate_with_progress(request: ?*const zova_database_migrat
         std.mem.span(destination_path),
         .{
             .verify = (req.flags & ZOVA_MIGRATE_NO_VERIFY) == 0,
-            .commit_protocol = migrateCommitProtocol(req.flags),
             .progress = bridge.zovaCallback(),
         },
         owned_registry.registry(),
@@ -953,14 +897,8 @@ fn createDatabaseWithOptions(request: ?*const zova_database_create_options_reque
     out.* = null;
     const path = req.path orelse return failMessage(req.out_error_message, error.InvalidArgument);
 
-    const commit_protocol: zova.Database.CommitProtocol = switch (req.commit_protocol) {
-        0, ZOVA_COMMIT_PROTOCOL_CWAL => .cwal,
-        ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => .plain_wal,
-        else => return failMessage(req.out_error_message, error.InvalidArgument),
-    };
     var db = zova.Database.createWithOptions(std.mem.span(path), .{
         .page_size = req.page_size,
-        .commit_protocol = commit_protocol,
     }) catch |err| return failMessage(req.out_error_message, err);
 
     const handle = allocator.create(DatabaseHandle) catch |err| {

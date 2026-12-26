@@ -1,7 +1,7 @@
 //! WAL mode and WAL checkpoints for every member of a database set (#258).
 //! Zova selects WAL itself; the journal mode is not part of the public API.
-//! Every persistent native member uses WAL, under CWAL and plain WAL alike
-//! (#292, #293); the browser package keeps its own journal mode.
+//! Every persistent native member uses WAL (#292, #293); the browser package
+//! keeps its own journal mode.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,12 +28,6 @@ pub const Mutation = enum {
     none,
     /// `create-skips-wal`: a new store file keeps the rollback journal.
     create_skips_wal,
-    /// `bind-skips-wal`: a plain bind leaves the store's journal mode.
-    bind_skips_wal,
-    /// `bind-wal-before-identity`: a plain bind switches the store to WAL
-    /// before it checks that the file is a store of this kind and not
-    /// bound already.
-    bind_wal_before_identity,
     /// `cwal-bind-prepares-before-identity`: a CWAL bind puts the store in
     /// WAL mode and writes its marker tables before the identity check.
     cwal_bind_prepares_before_identity,

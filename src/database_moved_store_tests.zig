@@ -7,7 +7,6 @@ const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
-const CommitProtocol = @import("database/types.zig").CommitProtocol;
 const Database = zova.Database;
 const testing = std.testing;
 
@@ -20,7 +19,7 @@ pub const Set = struct {
     objects: [:0]const u8,
     images: [:0]const u8,
 
-    pub fn init(protocol: CommitProtocol) !Set {
+    pub fn init() !Set {
         var set: Set = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .main = undefined, .objects = undefined, .images = undefined };
         errdefer set.deinit();
         set.main = try set.path("main.zova");
@@ -29,7 +28,7 @@ pub const Set = struct {
         try set.tmp.dir.createDir(testing.io, "stores", .default_dir);
         try zova.createObjectStore(set.objects);
         try zova.createVectorStore(set.images);
-        var db = try Database.createWithOptions(set.main, .{ .commit_protocol = protocol });
+        var db = try Database.create(set.main);
         defer db.deinit();
         try db.exec("create table t(x)");
         try db.bindNamedStore(.object, "default", set.objects);
@@ -87,34 +86,28 @@ pub const Set = struct {
     }
 };
 
-fn protocols() []const CommitProtocol {
-    return if (cwal_set.available) &.{ .plain_wal, .cwal } else &.{.plain_wal};
-}
-
 test "a refused open names the bound store whose file is missing" {
-    for (protocols()) |protocol| {
-        var set = try Set.init(protocol);
-        defer set.deinit();
+    var set = try Set.init();
+    defer set.deinit();
 
-        try set.rename("stores/images.zova", "stores/moved.zova");
-        try set.expectMissing(error.NotZovaDatabase, "vector_store \"images\"", set.images);
-        // With two missing, the first.
-        try set.rename("objects.zova", "moved.zova");
-        try set.expectMissing(error.NotZovaDatabase, "object_store \"default\"", set.objects);
-        try set.rename("moved.zova", "objects.zova");
-        try set.rename("stores/moved.zova", "stores/images.zova");
-        try set.expectOpens();
+    try set.rename("stores/images.zova", "stores/moved.zova");
+    try set.expectMissing(error.NotZovaDatabase, "vector_store \"images\"", set.images);
+    // With two missing, the first.
+    try set.rename("objects.zova", "moved.zova");
+    try set.expectMissing(error.NotZovaDatabase, "object_store \"default\"", set.objects);
+    try set.rename("moved.zova", "objects.zova");
+    try set.rename("stores/moved.zova", "stores/images.zova");
+    try set.expectOpens();
 
-        try set.rename("stores", "elsewhere");
-        try set.expectMissing(error.CantOpen, "vector_store \"images\"", set.images);
-        try set.rename("elsewhere", "stores");
-        try set.expectOpens();
-    }
+    try set.rename("stores", "elsewhere");
+    try set.expectMissing(error.CantOpen, "vector_store \"images\"", set.images);
+    try set.rename("elsewhere", "stores");
+    try set.expectOpens();
 }
 
 test "an open that recovery refuses names the missing store a commit marker lists" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
 
     try set.rename("stores/images.zova", "stores/moved.zova");

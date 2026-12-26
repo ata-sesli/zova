@@ -72,7 +72,7 @@ import {
   checkpointedMember, nativeExtensionOptions, reclaimedMember,
 } from "./types.js";
 import type {
-  BoundStoreInfo, CheckpointedMember, CheckpointModeName, CommitProtocolName, SplitStoreCounts,
+  BoundStoreInfo, CheckpointedMember, CheckpointModeName, SplitStoreCounts,
   StoreEntry, StoreKind, StoreMove, StoreRole,
   CreateOptions, ExtensionInfo, ExtensionOptions, FormatInfo, KvEntry, KvScanOptions, KvScanPage, OpenOptions, ReclaimedMember,
   ReclaimOptions,
@@ -113,7 +113,7 @@ export class Database {
   /** Create a new database with creation-time settings such as page size. */
   static createWithOptions(path: string, options: CreateOptions = {}): Database {
     return new Database(
-      callNative(() => native.NativeDatabase.createWithOptions(path, options.pageSize, options.commitProtocol)),
+      callNative(() => native.NativeDatabase.createWithOptions(path, options.pageSize)),
     );
   }
 
@@ -410,45 +410,16 @@ export class Database {
   }
 
   /**
-   * Commit protocol of this database set: `"cwal"` when the set uses the
-   * cross-file commit protocol, otherwise `"plain_wal"`.
-   */
-  commitProtocol(): CommitProtocolName {
-    return callNative(() => this.#native.commitProtocol());
-  }
-
-  /**
-   * Experimental: switch this database set (the main database and each
-   * attached bound store) to `protocol`, then open it again through this
-   * handle. A set already in `protocol` is left as it is. `"cwal"` first
-   * switches every member to WAL mode; `"plain_wal"` leaves every member in
-   * WAL mode.
-   *
-   * It needs a read-write handle on a
-   * file (`ZOVA_MISUSE` for an in-memory database), outside a transaction
-   * (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on the set
-   * (`ZOVA_BUSY`), and with no open statements, object readers or writers,
-   * subscriptions, or registered SQL functions on this handle
-   * (`ZOVA_MISUSE`): register SQL functions after switching. A
-   * replication-enabled set stays in CWAL (`ZOVA_MISUSE`): disable replication
-   * first.
-   *
-   * A CWAL set admits 64 read-write handles at once (the next read-write open
-   * throws `ZOVA_BUSY`), and read-only opens are unlimited. Do not open its member files with
-   * another SQLite library in this process: closing that connection releases
-   * this process's POSIX locks on the file.
-   */
-  setCommitProtocol(protocol: CommitProtocolName): void {
-    callNative(() => this.#native.setCommitProtocol(protocol));
-  }
-
-  /**
    * Alpha: enable replication on this CWAL set, so its commits are recorded
    * in a replication history a standby can follow. A set already
    * replicating is left as it is and keeps its options.
    *
-   * It needs a CWAL set (`ZOVA_MISUSE` on plain WAL) and reopens the set
-   * through this handle, with the preconditions of `setCommitProtocol`.
+   * It reopens the set through this handle. It needs a read-write handle on
+   * a file (`ZOVA_MISUSE` for an in-memory database), outside a transaction
+   * (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on the set
+   * (`ZOVA_BUSY`), and with no open statements, object readers or writers,
+   * subscriptions, or registered SQL functions on this handle
+   * (`ZOVA_MISUSE`): register SQL functions afterwards.
    * Outstanding prepared transactions stay prepared and held, and resolve in
    * the new history; if the members of one are no longer what it prepared,
    * this throws `ZOVA_PREPARED_MEMBER_CHANGED` and changes nothing.
@@ -1463,16 +1434,13 @@ export function probeFormat(path: string): FormatInfo {
 /**
  * Migrate a `.zova` file forward to this release's storage format. A database
  * with a non-bundled extension installed needs that extension's trusted
- * bundle in `extensions`, exactly as `Database.open` does. `commitProtocol`
- * is `"cwal"` (the default; plain WAL where the native library has no CWAL)
- * or `"plain_wal"`.
+ * bundle in `extensions`, exactly as `Database.open` does.
  */
 export function migrateDatabase(
   source: string,
   destination: string,
   verify = true,
   extensions?: ExtensionOptions,
-  commitProtocol: CommitProtocolName = "cwal",
 ): void {
   callNative(() =>
     native.migrateDatabase(
@@ -1480,7 +1448,6 @@ export function migrateDatabase(
       destination,
       verify,
       nativeExtensionOptions(extensions),
-      commitProtocol,
     ),
   );
 }

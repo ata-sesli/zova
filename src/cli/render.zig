@@ -76,7 +76,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova graph-store unbind [--json] [--name <name>] <main.zova>
         \\  zova relocate-stores [--json] <main.zova> <kind>-store:<name>=<path>...
         \\  zova format [--json] <database.zova>
-        \\  zova migrate [--json] [--no-verify] [--dry-run] [--progress] [--plain-wal] <source.zova> <destination.zova>
+        \\  zova migrate [--json] [--no-verify] [--dry-run] [--progress] <source.zova> <destination.zova>
         \\  zova extension list [--json] <file.zova>
         \\  zova extension info [--json] <file.zova> <name>
         \\  zova extension check [--json] <file.zova> [name]
@@ -178,6 +178,12 @@ fn errorDetail(err: anyerror) ?[]const u8 {
     return std.mem.cutPrefix(u8, detail, "zova: ") orelse detail;
 }
 
+/// Why an open returned `MigrationRequired`: a 1.x database, or one without
+/// the cross-file commit protocol.
+pub fn migrationRequiredMessage() []const u8 {
+    return errorDetail(error.MigrationRequired) orelse zova.migration_required_message;
+}
+
 fn operationalErrorExitCode(err: anyerror) u8 {
     return switch (err) {
         error.Corrupt,
@@ -248,11 +254,11 @@ pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Outp
 
     switch (format) {
         .text => if (err == error.MigrationRequired)
-            try stderr.print("{s} open failed: {s}: {s}\n", .{ command, @errorName(err), zova.migration_required_message })
+            try stderr.print("{s} open failed: {s}: {s}\n", .{ command, @errorName(err), migrationRequiredMessage() })
         else
             try writeErrorLine(stderr, "{s} open failed", .{command}, err),
         .json => if (err == error.MigrationRequired)
-            try writeJsonErrorWithKindAndMessage(stderr, command, "error", @errorName(err), zova.migration_required_message)
+            try writeJsonErrorWithKindAndMessage(stderr, command, "error", @errorName(err), migrationRequiredMessage())
         else
             try writeJsonErrorWithKind(stderr, command, "error", err),
     }

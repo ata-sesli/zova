@@ -21,12 +21,12 @@ const Set = struct {
     path: [:0]u8,
     db: ?*zova_database = null,
 
-    fn create(protocol: u32) !Set {
+    fn create() !Set {
         var self: Set = .{ .tmp = testing.tmpDir(.{}), .path = undefined };
         errdefer self.tmp.cleanup();
         self.path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/set.zova", .{self.tmp.sub_path[0..]}, 0);
         errdefer testing.allocator.free(self.path);
-        try testing.expectEqual(status.OK, abi.zova_database_create_with_options(&.{ .path = self.path, .page_size = 0, .out_db = &self.db, .out_error_message = null, .commit_protocol = protocol }));
+        try testing.expectEqual(status.OK, abi.zova_database_create_with_options(&.{ .path = self.path, .page_size = 0, .out_db = &self.db, .out_error_message = null }));
         try testing.expectEqual(status.OK, exec(&.{ .db = self.db, .sql = "create table t(id integer primary key, v integer)" }));
         return self;
     }
@@ -42,11 +42,8 @@ const Set = struct {
     }
 };
 
-const plain = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
-const cwal = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
-
 test "a Zova refusal does not carry SQLite's text from an earlier call" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     const refused: abi.zova_database_backup_request = .{ .db = set.db, .destination_path = "unused.zova", .flags = 1 << 31 };
 
@@ -74,36 +71,33 @@ test "a Zova refusal does not carry SQLite's text from an earlier call" {
 }
 
 test "a call refused inside a transaction names the reason and keeps the transaction" {
-    for ([_]u32{ plain, cwal }) |protocol| {
-        if (protocol == cwal and !cwal_set.available) continue;
-        var set = try Set.create(protocol);
-        defer set.deinit();
-        try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "begin; insert into t values (1, 1)" }));
-        var build: ?*abi.zova_index_build = null;
-        const calls = [_]status{
-            abi.zova_database_track_table(&.{ .db = set.db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1000 } }),
-            abi.zova_database_start_index_build(&.{ .db = set.db, .sql = "create index ix on t(v)", .out_build = &build }),
-            @import("c_api/database.zig").zova_database_vacuum(&.{ .db = set.db }),
-        };
-        for (calls) |result| try testing.expectEqual(status.OBJECT_TRANSACTION_ACTIVE, result);
-        try testing.expect(std.mem.indexOf(u8, set.message(), "inside an open transaction") != null);
-        // A plain nested begin stays SQLite's own error.
-        try testing.expectEqual(status.SQLITE_ERROR, exec(&.{ .db = set.db, .sql = "begin" }));
-        try testing.expectEqualStrings("cannot start a transaction within a transaction", set.message());
-        try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "commit" }));
-        try testing.expectEqual(status.CONSTRAINT, exec(&.{ .db = set.db, .sql = "insert into t values (1, 2)" }));
-    }
+    var set = try Set.create();
+    defer set.deinit();
+    try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "begin; insert into t values (1, 1)" }));
+    var build: ?*abi.zova_index_build = null;
+    const calls = [_]status{
+        abi.zova_database_track_table(&.{ .db = set.db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1000 } }),
+        abi.zova_database_start_index_build(&.{ .db = set.db, .sql = "create index ix on t(v)", .out_build = &build }),
+        @import("c_api/database.zig").zova_database_vacuum(&.{ .db = set.db }),
+    };
+    for (calls) |result| try testing.expectEqual(status.OBJECT_TRANSACTION_ACTIVE, result);
+    try testing.expect(std.mem.indexOf(u8, set.message(), "inside an open transaction") != null);
+    // A plain nested begin stays SQLite's own error.
+    try testing.expectEqual(status.SQLITE_ERROR, exec(&.{ .db = set.db, .sql = "begin" }));
+    try testing.expectEqualStrings("cannot start a transaction within a transaction", set.message());
+    try testing.expectEqual(status.OK, exec(&.{ .db = set.db, .sql = "commit" }));
+    try testing.expectEqual(status.CONSTRAINT, exec(&.{ .db = set.db, .sql = "insert into t values (1, 2)" }));
 }
 
 test "outputs are reset when a call fails" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     const stale: abi.zova_replication_position = .{ .history_id = @splat('f'), .k = 9 };
     var position = stale;
     var token: abi.zova_replication_token = .{ .bytes = @splat(0xff) };
     var revision: i64 = 9;
 
-    // Plain WAL has no replication history.
+    // A set without replication has no history.
     try testing.expect(abi.zova_database_history_position(set.db, &position) != .OK);
     try testing.expectEqual(abi.zova_replication_position{}, position);
     position = stale;
@@ -119,7 +113,7 @@ test "outputs are reset when a call fails" {
 }
 
 test "index build options refuse ignored fields" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     var build: ?*abi.zova_index_build = null;
     const refused = [_]abi.zova_index_build_options{
@@ -164,7 +158,7 @@ fn refusedSizes(comptime T: type) [4]u32 {
 }
 
 test "outputs with a refused struct_size are left alone" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     try testing.expectEqual(status.OK, abi.zova_database_track_table(&.{ .db = set.db, .table = "t", .budgets = .{ .keys = 10, .bytes = 1 << 20 } }));
     var build: ?*abi.zova_index_build = null;
@@ -206,7 +200,7 @@ test "outputs with a refused struct_size are left alone" {
 }
 
 test "a tracking status is safe to free whenever the caller sized or zeroed it" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     abi.zova_tracking_status_free(null);
     var out = std.mem.zeroes(abi.zova_tracking_status);
@@ -232,7 +226,7 @@ test "a tracking status is safe to free whenever the caller sized or zeroed it" 
 }
 
 test "an empty index build list has a NULL array" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     var list: abi.zova_index_build_list = .{};
     try testing.expectEqual(status.OK, abi.zova_database_list_index_builds(&.{ .db = set.db, .out_list = &list }));
@@ -241,7 +235,7 @@ test "an empty index build list has a NULL array" {
 }
 
 test "option structs are checked before anything happens" {
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     var build: ?*abi.zova_index_build = null;
     var buffer: Guarded(abi.zova_index_build_options) = .{};
@@ -271,7 +265,7 @@ test "option structs are checked before anything happens" {
 
 test "replication options: a refused struct changes nothing, NULL is the defaults" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.create(abi.ZOVA_COMMIT_PROTOCOL_CWAL);
+    var set = try Set.create();
     defer set.deinit();
     const Options = abi.zova_replication_options;
     var later: [2]Options = .{ .{ .struct_size = 2 * @sizeOf(Options) }, .{ .struct_size = 0, .policy = 1 } };
@@ -299,7 +293,7 @@ test "replication options: a refused struct changes nothing, NULL is the default
 
 test "a refused struct_size leaves a prepared transaction in doubt" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.create(abi.ZOVA_COMMIT_PROTOCOL_CWAL);
+    var set = try Set.create();
     defer set.deinit();
     const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
     const xid: abi.zova_prepared_xid = .{ .bytes = @splat(7) };
@@ -338,7 +332,7 @@ fn runWhileClosing(producer: *abi.zova_producer) void {
 
 test "a closing producer refuses a run that starts at the same moment" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.create(cwal);
+    var set = try Set.create();
     defer set.deinit();
     try testing.expectEqual(status.OK, abi.zova_database_enable_replication(&.{ .db = set.db }));
     var producer: ?*abi.zova_producer = null;
@@ -352,7 +346,7 @@ test "a closing producer refuses a run that starts at the same moment" {
 test "calls that need CWAL say so on a build without it" {
     if (cwal_set.available) return error.SkipZigTest;
     const unsupported = status.UNSUPPORTED_ZOVA_VERSION;
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     const xid: abi.zova_prepared_xid = .{ .bytes = @splat(1) };
     const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
@@ -381,7 +375,7 @@ test "calls that need CWAL say so on a build without it" {
 
 test "a fresh build cannot start inside a preparable transaction" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.create(cwal);
+    var set = try Set.create();
     defer set.deinit();
     const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
     const xid: abi.zova_prepared_xid = .{ .bytes = @splat(9) };
@@ -427,7 +421,7 @@ test "a fresh build cannot start inside a preparable transaction" {
 
 test "a damaged or missing prepare file is named, with no advice to salvage" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.create(cwal);
+    var set = try Set.create();
     defer set.deinit();
     const main_member = [_]abi.zova_prepared_member{.{ .member = abi.ZOVA_PROGRESS_MEMBER_MAIN }};
     const xid: abi.zova_prepared_xid = .{ .bytes = @splat(0x5a) };
@@ -498,7 +492,7 @@ fn flipByte(path: []const u8, offset: u64) !void {
 test "a call refused at the handle lock names its own reason" {
     const types = @import("c_api/types.zig");
     const member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE;
-    var set = try Set.create(plain);
+    var set = try Set.create();
     defer set.deinit();
     const store_path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/vectors.zova", .{set.tmp.sub_path[0..]}, 0);
     defer testing.allocator.free(store_path);

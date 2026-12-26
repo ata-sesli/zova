@@ -10,8 +10,7 @@ entries.
 
 Online index builds are part of the 2.0 pre-releases as an **alpha surface**:
 names and shapes may still change until 2.0.0-beta.1 freezes them (see
-[API stability](../API_STABILITY.md)). Every native build offers them, on
-plain WAL and on CWAL sets. The browser package does not include them.
+[API stability](../API_STABILITY.md)). Every native build offers them. The browser package does not include them.
 
 ## Starting a build
 

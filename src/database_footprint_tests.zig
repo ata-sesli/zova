@@ -1,7 +1,7 @@
 //! Each Zova-owned mutation runs as one transaction, or as one savepoint in a
 //! caller transaction, and declares the members it reads and writes (#313).
-//! The two-handle tests stop one handle at its busy handler, so the other
-//! handle's commit lands at a known point. The CWAL tests read the footprint
+//! The two-handle tests hold the write lock while the other handle waits for
+//! it. The CWAL tests read the footprint
 //! check of the last declared commit (`cwal_set.last_declared_commit`), and
 //! reach undeclared members to see the lock gate refuse them.
 
@@ -17,39 +17,14 @@ const sqlite = @import("sqlite.zig");
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-
-/// A busy handler that reports the first time its handle waits for the
-/// write lock, then holds it there until the test lets it retry.
-const Gate = struct {
-    waiting: std.atomic.Value(bool) = .init(false),
-    open: std.atomic.Value(bool) = .init(false),
-
-    fn install(self: *Gate, db: *Database) void {
-        _ = sqlite.c.sqlite3_busy_handler(db.sqlite_db.handle, wait, self);
-    }
-
-    fn wait(context: ?*anyopaque, count: c_int) callconv(.c) c_int {
-        const self: *Gate = @ptrCast(@alignCast(context.?));
-        if (count > 1000) return 0;
-        self.waiting.store(true, .release);
-        while (!self.open.load(.acquire)) std.Thread.yield() catch {};
-        return 1;
-    }
-
-    /// Wait until the gated handle is blocked on the write lock.
-    fn awaitWaiting(self: *Gate, done: *const std.atomic.Value(bool)) void {
-        while (!self.waiting.load(.acquire) and !done.load(.acquire)) std.Thread.yield() catch {};
-    }
-};
 
 /// Run `call` on `db` in a thread, and commit `other`'s open transaction
-/// once `db` waits for the write lock. Returns `call`'s error, if any.
+/// once `db` has had time to reach the write lock. Returns `call`'s error, if
+/// any.
 fn commitWhileWaiting(db: *Database, other: *Database, comptime call: fn (*Database) anyerror!void) !?anyerror {
-    var gate: Gate = .{};
-    gate.install(db);
     const Worker = struct {
-        fn run(target: *Database, failure: *?anyerror, done: *std.atomic.Value(bool)) void {
+        fn run(target: *Database, failure: *?anyerror, started: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) void {
+            started.store(true, .release);
             defer done.store(true, .release);
             call(target) catch |err| {
                 failure.* = err;
@@ -57,17 +32,17 @@ fn commitWhileWaiting(db: *Database, other: *Database, comptime call: fn (*Datab
         }
     };
     var failure: ?anyerror = null;
+    var started: std.atomic.Value(bool) = .init(false);
     var done: std.atomic.Value(bool) = .init(false);
-    const thread = try std.Thread.spawn(.{}, Worker.run, .{ db, &failure, &done });
-    gate.awaitWaiting(&done);
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ db, &failure, &started, &done });
+    while (!started.load(.acquire)) std.Thread.yield() catch {};
+    std.testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    // The call cannot finish before `other` commits.
+    const waited = !done.load(.acquire);
     const committed = other.commit();
-    gate.open.store(true, .release);
     thread.join();
-    _ = sqlite.c.sqlite3_busy_handler(db.sqlite_db.handle, null, null);
     try committed;
-    // The call must have waited for `other`'s commit: otherwise the test
-    // did not interleave the handles.
-    try std.testing.expect(gate.waiting.load(.acquire));
+    try std.testing.expect(waited);
     return failure;
 }
 
@@ -89,9 +64,7 @@ test "a bound object put counts an object another handle stored while it waited"
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "put-race-objects.zova");
     try createObjectStore(store_path);
 
-    // Plain WAL: under CWAL a handle waits for the writer lock itself, without
-    // SQLite's busy handler, so `Gate` never sees it wait.
-    var first = try testingCreatePlain(main_path);
+    var first = try Database.create(main_path);
     defer first.deinit();
     try first.bindObjectStore(store_path);
     var second = try Database.open(main_path);
@@ -116,17 +89,15 @@ test "a bound graph write that fails inside a caller transaction leaves no part 
     const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "graph-scope-store.zova");
     try createGraphStore(store_path);
 
-    // Plain WAL: the write to main's binding row, which CWAL does not make,
-    // is what fails here.
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     defer db.deinit();
     try db.bindGraphStore(store_path);
     try db.createGraph("g");
     try db.exec("create table caller_work (value text not null)");
     // The node is written, then the epoch update fails.
     try db.exec(
-        "create temp trigger reject_graph_epoch before update of epoch " ++
-            "on main._zova_bound_stores begin select raise(abort, 'epoch update failed'); end",
+        "create temp trigger reject_graph_epoch before update " ++
+            "on graph_store._zova_meta when old.key = 'graph_epoch' begin select raise(abort, 'epoch update failed'); end",
     );
 
     try db.begin();
@@ -148,9 +119,7 @@ test "an unbound vector put checks the collection another handle replaced while 
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&buffer, tmp.sub_path[0..], "vector-race-main.zova");
 
-    // Plain WAL: under CWAL a handle waits for the writer lock itself, without
-    // SQLite's busy handler, so `Gate` never sees it wait.
-    var first = try testingCreatePlain(main_path);
+    var first = try Database.create(main_path);
     defer first.deinit();
     try first.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
     var second = try Database.open(main_path);

@@ -94,14 +94,10 @@ type RestoreOptions struct {
 
 // MigrateOptions controls storage-format migration behavior.
 //
-// The zero value verifies the migrated destination after copying and writes a
-// CWAL set. Set NoVerify to skip that validation, and CommitProtocol to
-// CommitProtocolPlainWAL for a plain-WAL set. A native library without CWAL
-// writes plain WAL either way.
+// The zero value verifies the migrated destination after copying. Set NoVerify
+// to skip that validation.
 type MigrateOptions struct {
 	NoVerify bool
-	// CommitProtocol of the migrated set; zero means CommitProtocolCWAL.
-	CommitProtocol CommitProtocol
 }
 
 // FormatInfo reports storage-format facts about a .zova file without opening
@@ -158,10 +154,7 @@ func MigrateDatabase(source, destination string, options ...MigrateOptions) erro
 	if err != nil {
 		return err
 	}
-	flags, err := migrateFlags(option)
-	if err != nil {
-		return err
-	}
+	flags := migrateFlags(option)
 	cSource, err := cString("source path", source)
 	if err != nil {
 		return err
@@ -932,17 +925,9 @@ func restoreFlags(options RestoreOptions) C.uint32_t {
 	return flags
 }
 
-func migrateFlags(options MigrateOptions) (C.uint32_t, error) {
-	var flags C.uint32_t
+func migrateFlags(options MigrateOptions) C.uint32_t {
 	if options.NoVerify {
-		flags |= C.ZOVA_MIGRATE_NO_VERIFY
+		return C.ZOVA_MIGRATE_NO_VERIFY
 	}
-	switch options.CommitProtocol {
-	case 0, CommitProtocolCWAL:
-	case CommitProtocolPlainWAL:
-		flags |= C.ZOVA_MIGRATE_PLAIN_WAL
-	default:
-		return 0, newError(StatusInvalidArgument, "MigrateOptions.CommitProtocol must be CommitProtocolCWAL or CommitProtocolPlainWAL")
-	}
-	return flags, nil
+	return 0
 }

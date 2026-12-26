@@ -6,7 +6,6 @@ const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
@@ -37,7 +36,7 @@ test "write stores a history id inside the caller's transaction" {
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
-    var db = try testingCreatePlain(path);
+    var db = try Database.create(path);
     db.deinit();
 
     var raw = try sqlite.Database.open(path);
@@ -92,7 +91,7 @@ test "any history id must be well formed; the retired cwal-2-repl protocol value
     try execRaw(path, "update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'; pragma wal_checkpoint(truncate)");
     var db = try Database.open(path);
     defer db.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(db.cwal_conn != null);
 }
 
 test "a store file opened alone never carries a history id" {

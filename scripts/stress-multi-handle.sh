@@ -4,7 +4,7 @@
 #
 #   scripts/stress-multi-handle.sh <empty work dir> [seconds per config]
 #
-# Default timing: threaded stress 2 x 60 s, multi-process stress 3 x 60 s,
+# Default timing: threaded stress 2 x 60 s, multi-process stress 2 x 60 s,
 # benchmark 1 warm-up + 4 reader counts x 3 trials, 5 s each. The stress
 # programs build with ReleaseSafe, so safety checks stay on; the benchmark
 # builds with ReleaseFast.

@@ -445,10 +445,6 @@ fn scoped_savepoint_helper_undoes_a_failed_release_and_a_panic() {
 fn scoped_savepoint_helpers_end_the_transaction_they_started_after_a_conflict() {
     let path = temp_path("scoped-savepoint-conflict");
     let mut db = Database::create(&path).unwrap();
-    if db.commit_protocol().unwrap() != zova::CommitProtocol::Cwal {
-        assert_ne!(std::env::var("ZOVA_REQUIRE_CWAL").as_deref(), Ok("1"));
-        return;
-    }
     db.exec("create table t(v integer)").unwrap();
     let shared = zova::SharedDatabase::open(&path).unwrap();
     let mut other = Database::open(&path).unwrap();

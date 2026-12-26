@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zova::{
-    is_definitely_not_prepared, CommitProtocol, Database, OpenOptions, PreparableScope,
-    PreparedDecision, PreparedMember, PreparedOutcome, PreparedToken, Producer, ProducerOptions,
-    ReplicationOptions, Standby, StandbyPosition, Status,
+    is_definitely_not_prepared, Database, OpenOptions, PreparableScope, PreparedDecision,
+    PreparedMember, PreparedOutcome, PreparedToken, Producer, ProducerOptions, ReplicationOptions,
+    Standby, StandbyPosition, Status,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -18,13 +18,6 @@ fn temp_path(name: &str) -> PathBuf {
             .as_nanos()
     ));
     path
-}
-
-fn fail_if_cwal_required() {
-    assert!(
-        std::env::var("ZOVA_REQUIRE_CWAL").as_deref() != Ok("1"),
-        "ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL"
-    );
 }
 
 fn main_scope() -> PreparableScope {
@@ -63,15 +56,6 @@ fn prepare_resolve_forget_and_the_busy_points() {
     db.set_busy_timeout(5000).unwrap();
     db.exec("create table t(x)").unwrap();
     let xid = [0x51u8; 16];
-    // A build without CWAL creates a plain WAL set and refuses
-    // to switch it.
-    match db.set_commit_protocol(CommitProtocol::Cwal) {
-        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-            fail_if_cwal_required();
-            return;
-        }
-        other => other.unwrap(),
-    }
     db.begin_preparable(&main_scope()).unwrap();
     db.exec("insert into t values (1)").unwrap();
     assert_eq!(
@@ -238,14 +222,7 @@ fn prepares_replicate_and_a_standby_refuses_them() {
     let path = temp_path("replicated");
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
-    match db.begin_preparable(&main_scope()) {
-        // A build without CWAL refuses prepared transactions.
-        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-            fail_if_cwal_required();
-            return;
-        }
-        other => other.unwrap(),
-    }
+    db.begin_preparable(&main_scope()).unwrap();
     db.exec("insert into t values (1)").unwrap();
     let earlier = [0x51; 16];
     assert_eq!(
@@ -347,14 +324,8 @@ fn a_remint_keeps_an_outstanding_prepare() {
     let path = temp_path("remint");
     let mut db = Database::create(&path).unwrap();
     db.exec("create table t(x)").unwrap();
-    match db.enable_replication(ReplicationOptions::default()) {
-        // A build without CWAL has no replication.
-        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-            fail_if_cwal_required();
-            return;
-        }
-        other => other.unwrap(),
-    }
+    db.enable_replication(ReplicationOptions::default())
+        .unwrap();
     let xid = [0x53; 16];
     db.begin_preparable(&main_scope()).unwrap();
     db.exec("insert into t values (1)").unwrap();

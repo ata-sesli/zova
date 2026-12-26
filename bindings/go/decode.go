@@ -52,10 +52,6 @@ func decodeFormatCompatibility(code int) (FormatCompatibility, error) {
 		FormatCurrent, FormatMigratable, FormatUnsupportedLegacy, FormatUnsupportedFuture)
 }
 
-func decodeCommitProtocol(code uint32) (CommitProtocol, error) {
-	return knownCode("commit protocol", CommitProtocol(code), CommitProtocolCWAL, CommitProtocolPlainWAL)
-}
-
 func decodeStoreRole(code uint32) (StoreRole, error) {
 	return knownCode("store kind", StoreRole(code), StoreRoleObject, StoreRoleVector, StoreRoleGraph)
 }

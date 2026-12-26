@@ -61,7 +61,6 @@ jobs:
         if: runner.os != 'Windows'
         env:
           ZOVA_TEST_PLUGIN_PACKAGES: ${{ runner.temp }}/archive-plugins
-          ZOVA_REQUIRE_CWAL: "1"
           CC: ${{ runner.os == 'Linux' && 'gcc' || 'cc' }}
           CXX: ${{ runner.os == 'Linux' && 'g++' || 'c++' }}
         run: sh scripts/check-native-c-abi.sh "zig-out/release-artifacts/zova-v${{ inputs.version }}-${{ matrix.artifact-id }}-c-abi.tar.gz" --go
@@ -147,8 +146,6 @@ jobs:
           done
       - name: Run the CWAL tests against the actual stable-ABI wheel
         if: runner.os != 'Windows'
-        env:
-          ZOVA_REQUIRE_CWAL: "1"
         run: |
           wheel="$(find zig-out/python-artifacts -name 'zova-*-cp313-abi3-*.whl' | head -n 1)"
           uv run --isolated --python "${{ steps.python314.outputs.python-path }}" --with pytest --with "$wheel" \
@@ -240,9 +237,6 @@ jobs:
         working-directory: bindings/javascript
       - run: bun run test
         working-directory: bindings/javascript
-        env:
-          # CWAL tests must not skip: every native build has CWAL.
-          ZOVA_REQUIRE_CWAL: "1"
       - run: node bindings/javascript/tests/runtime-smoke.mjs
       - run: node bindings/javascript/tests/runtime-smoke.cjs
       - run: bun bindings/javascript/tests/runtime-smoke.mjs

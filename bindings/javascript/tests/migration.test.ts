@@ -130,46 +130,6 @@ describe("Storage-format migration", () => {
     expect(() => readFileSync(destination)).toThrow();
   });
 
-  test("migrateDatabase writes CWAL by default and plain WAL on request", async () => {
-    const source = format9FixtureCopy("migrate-protocol-source.zova");
-    const cwalExpected = ["linux", "darwin", "win32"].includes(process.platform)
-      ? "cwal"
-      : "plain_wal";
-    const protocolOf = (path: string) => {
-      const database = Database.open(path);
-      try {
-        return database.commitProtocol();
-      } finally {
-        database.close();
-      }
-    };
-
-    const byDefault = join(temporaryDirectory(), "migrate-protocol-default.zova");
-    migrateDatabase(source, byDefault);
-    expect(protocolOf(byDefault)).toBe(cwalExpected);
-
-    const plain = join(temporaryDirectory(), "migrate-protocol-plain.zova");
-    migrateDatabase(source, plain, true, undefined, "plain_wal");
-    expect(protocolOf(plain)).toBe("plain_wal");
-
-    const asyncPlain = join(temporaryDirectory(), "migrate-protocol-async-plain.zova");
-    await AsyncDatabase.migrateDatabase(source, asyncPlain, true, undefined, undefined, "plain_wal");
-    expect(protocolOf(asyncPlain)).toBe("plain_wal");
-
-    const asyncCwal = join(temporaryDirectory(), "migrate-protocol-async-cwal.zova");
-    await AsyncDatabase.migrateDatabase(source, asyncCwal);
-    expect(protocolOf(asyncCwal)).toBe(cwalExpected);
-
-    const bogus = join(temporaryDirectory(), "migrate-protocol-bogus.zova");
-    expect(() =>
-      migrateDatabase(source, bogus, true, undefined, "bogus" as "cwal"),
-    ).toThrow();
-    await expect(
-      AsyncDatabase.migrateDatabase(source, bogus, true, undefined, undefined, "bogus" as "cwal"),
-    ).rejects.toThrow();
-    expect(() => readFileSync(bogus)).toThrow();
-  });
-
   test("async probe and migration run off the event loop and match sync results", async () => {
     const source = format9FixtureCopy("async-migrate-source.zova");
     const destination = join(temporaryDirectory(), "async-migrate-destination.zova");

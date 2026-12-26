@@ -1,4 +1,4 @@
-//! WAL checkpoint and commit protocol calls over a whole database set.
+//! WAL checkpoint calls over a whole database set.
 
 use crate::progress::ProgressMember;
 
@@ -24,46 +24,6 @@ impl CheckpointMode {
             Self::Full => zova_sys::ZOVA_CHECKPOINT_FULL,
             Self::Restart => zova_sys::ZOVA_CHECKPOINT_RESTART,
             Self::Truncate => zova_sys::ZOVA_CHECKPOINT_TRUNCATE,
-        }
-    }
-}
-
-/// Commit protocol of a database set, for [`crate::Database::commit_protocol`]
-/// and [`crate::Database::set_commit_protocol`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum CommitProtocol {
-    /// Cross-file commit protocol (CWAL). Needs a native library
-    /// for Linux or macOS.
-    Cwal,
-    /// Each member commits on its own SQLite WAL; a transaction that writes
-    /// several members is not atomic across them after a crash.
-    PlainWal,
-}
-
-impl CommitProtocol {
-    /// Stable machine-readable name shared by every Zova binding.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Cwal => "cwal",
-            Self::PlainWal => "plain_wal",
-        }
-    }
-
-    pub(crate) fn code(self) -> u32 {
-        match self {
-            Self::Cwal => zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL,
-            Self::PlainWal => zova_sys::ZOVA_COMMIT_PROTOCOL_PLAIN_WAL,
-        }
-    }
-
-    /// The protocol the native library reported, or an error naming a code
-    /// this binding does not know.
-    pub(crate) fn from_code(code: u32) -> crate::Result<Self> {
-        match code {
-            zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL => Ok(Self::Cwal),
-            zova_sys::ZOVA_COMMIT_PROTOCOL_PLAIN_WAL => Ok(Self::PlainWal),
-            _ => Err(crate::Error::unknown_code("commit protocol", code)),
         }
     }
 }
@@ -101,17 +61,6 @@ pub(crate) fn checkpointed_members(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn protocols_decode_and_an_unknown_one_is_an_error() {
-        for protocol in [CommitProtocol::Cwal, CommitProtocol::PlainWal] {
-            assert_eq!(CommitProtocol::from_code(protocol.code()), Ok(protocol));
-        }
-        assert_eq!(
-            CommitProtocol::from_code(77),
-            Err(crate::Error::unknown_code("commit protocol", 77u32))
-        );
-    }
 
     /// The checkpoint already ran, so a member of an unknown kind is
     /// reported, neither dropped nor an error.

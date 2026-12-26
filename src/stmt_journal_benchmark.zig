@@ -1,7 +1,7 @@
 //! Statement-journal spill study (2.0 decision 2). One process measures one
 //! configuration: SQLite's statement-journal spill threshold (or
 //! temp_store=MEMORY as the in-memory reference) and one workload, on fresh
-//! plain-WAL Zova databases. Run without eatmydata, ideally on tmpfs, through
+//! Zova databases. Run without eatmydata, ideally on tmpfs, through
 //! scripts/bench-stmt-journal.sh, which interleaves configurations and
 //! takes medians.
 //!
@@ -99,7 +99,7 @@ const wide_columns =
 ;
 
 fn rowWorkload(path: [:0]const u8, memory: bool, tracked: bool, wide: bool, out: *Out) !void {
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(path);
     defer {
         db.deinit();
         removeDb(path);
@@ -199,7 +199,7 @@ fn queryCount(raw: *sqlite.Database, sql: [:0]const u8) !i64 {
 }
 
 fn failedWorkload(path: [:0]const u8, memory: bool, out: *Out) !void {
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(path);
     defer {
         db.deinit();
         removeDb(path);

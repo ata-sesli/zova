@@ -1,17 +1,14 @@
 """Multi-process stress test for issue #265.
 
-For each configuration (a single file and a bound set in plain WAL mode, and
-a bound set under the cross-file commit protocol, CWAL) one writer process and several reader processes run on their own handles.
+For each configuration (a single file and a bound set) one writer process and
+several reader processes run on their own handles.
 Each cycle kills the writer at a random moment, usually inside a commit,
 stops the readers, verifies the closed set, and starts the next cycle on the
 same files, so the next writer reopens after the kill.
 
 Usage: stress-multi-process.py <driver> <empty dir> [seconds per config] [readers] [seed]
 
-A bound WAL set without the cross-file commit protocol can end a kill with
-its files at different commits (docs/concurrency.md, "Bound stores"). The
-driver reports that with exit status 3; this script counts it, recreates the
-set and goes on. Any other mismatch fails the run.
+Any mismatch after a kill, also between the files of the set, fails the run.
 """
 import pathlib
 import random
@@ -20,8 +17,7 @@ import subprocess
 import sys
 import time
 
-CONFIGS = ("single-wal", "bound-wal", "bound-cwal")
-CROSS_FILE_MISMATCH = 3
+CONFIGS = ("single", "bound")
 
 
 def main():
@@ -51,7 +47,7 @@ def main():
         common = [str(directory), config, str(seed)]
         run("init", *common)
         start = time.monotonic()
-        cycles = mismatches = 0
+        cycles = 0
         last_head = 0
         while time.monotonic() - start < seconds and not failed:
             cycles += 1
@@ -92,14 +88,6 @@ def main():
                 print(f"[{config}] cycle {cycles}: writer exited early with {writer_exit}\n{writer_log}", flush=True)
                 failed = True
             verify = run("verify", *common, check=False)
-            if verify.returncode == CROSS_FILE_MISMATCH and config == "bound-wal":
-                mismatches += 1
-                print(f"[{config}] cycle {cycles}: {verify.stderr.strip()}; recreating the set", flush=True)
-                shutil.rmtree(directory)
-                directory.mkdir()
-                run("init", *common)
-                last_head = 0
-                continue
             if verify.returncode != 0:
                 print(f"[{config}] cycle {cycles}: verify exited {verify.returncode}\n{verify.stderr}", flush=True)
                 failed = True
@@ -116,8 +104,7 @@ def main():
             print(f"[{config}] cycle {cycles}: head {head} (+{head - last_head}), {reads} reads", flush=True)
             last_head = head
         status = "FAILED" if failed else "ok"
-        print(f"[{config}] {status}: {cycles} kill cycles in {time.monotonic() - start:.0f} s, "
-              f"{mismatches} cross-file mismatches after a kill", flush=True)
+        print(f"[{config}] {status}: {cycles} kill cycles in {time.monotonic() - start:.0f} s", flush=True)
         if failed:
             break
     print("stress-multi-process: " + ("FAILED" if failed else "ok"), flush=True)

@@ -520,8 +520,7 @@ pub const Stats = struct {
     /// The acks' total duration (a write transaction each, after a batch),
     /// and its parts (#417): acquiring the write lock; CWAL's automatic
     /// checkpoint, which the begin runs under the member's write
-    /// reservation before acquiring (`cwal_set.autoCheckpointNs`; 0 in
-    /// plain WAL, where SQLite checkpoints inside the commit, in the work);
+    /// reservation before acquiring (`cwal_set.autoCheckpointNs`);
     /// holding the lock with the commit (`Tracker.AckTimes`). The three
     /// add up to `ack_ns`, within the timer calls.
     ack_ns: u64 = 0,

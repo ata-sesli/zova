@@ -28,7 +28,7 @@ const Set = struct {
         set.main = try testingDbPath(&set.main_buffer, tmp.sub_path[0..], "main.zova");
         set.store = try testingDbPath(&set.store_buffer, tmp.sub_path[0..], "store.zova");
         try zova.createObjectStore(set.store);
-        var db = try Database.createWithOptions(set.main, .{ .commit_protocol = .cwal });
+        var db = try Database.create(set.main);
         defer db.deinit();
         try db.bindNamedStore(.object, "default", set.store);
         try db.exec("create table t(x)");
@@ -58,7 +58,7 @@ test "a set opened through a linked directory is the same set" {
     const real = try std.fmt.bufPrintSentinel(&buffers[2], "{s}" ++ sep ++ "real" ++ sep ++ "main.zova", .{root}, 0);
     const linked = try std.fmt.bufPrintSentinel(&buffers[3], "{s}" ++ sep ++ "link" ++ sep ++ "main.zova", .{root}, 0);
 
-    var a = try Database.createWithOptions(real, .{ .commit_protocol = .cwal });
+    var a = try Database.create(real);
     defer a.deinit();
     try a.exec("create table t(x); insert into t values (1)");
     var b = try Database.open(linked);

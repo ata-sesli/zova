@@ -84,7 +84,6 @@ pub const ZOVA_COMPACT_STORE_FILES = internal.ZOVA_COMPACT_STORE_FILES;
 pub const ZOVA_RESTORE_NO_VERIFY = internal.ZOVA_RESTORE_NO_VERIFY;
 pub const ZOVA_RESTORE_STORE_FILES = internal.ZOVA_RESTORE_STORE_FILES;
 pub const ZOVA_MIGRATE_NO_VERIFY = internal.ZOVA_MIGRATE_NO_VERIFY;
-pub const ZOVA_MIGRATE_PLAIN_WAL = internal.ZOVA_MIGRATE_PLAIN_WAL;
 pub const ZOVA_PROGRESS_COPY = internal.ZOVA_PROGRESS_COPY;
 pub const ZOVA_PROGRESS_MIGRATE = internal.ZOVA_PROGRESS_MIGRATE;
 pub const ZOVA_PROGRESS_VERIFY = internal.ZOVA_PROGRESS_VERIFY;
@@ -134,12 +133,9 @@ pub const ZOVA_CHECKPOINT_MAX_MEMBERS = internal.ZOVA_CHECKPOINT_MAX_MEMBERS;
 pub const zova_checkpointed_member = internal.zova_checkpointed_member;
 pub const zova_checkpoint_result = internal.zova_checkpoint_result;
 pub const zova_database_checkpoint_request = internal.zova_database_checkpoint_request;
-pub const ZOVA_COMMIT_PROTOCOL_CWAL = internal.ZOVA_COMMIT_PROTOCOL_CWAL;
 pub const ZOVA_REPLICATION_POLICY_INVALIDATE = internal.ZOVA_REPLICATION_POLICY_INVALIDATE;
 pub const ZOVA_REPLICATION_POLICY_RETAIN = internal.ZOVA_REPLICATION_POLICY_RETAIN;
 pub const ZOVA_REPLICATION_POLICY_BACKPRESSURE = internal.ZOVA_REPLICATION_POLICY_BACKPRESSURE;
-pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = internal.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
-pub const zova_database_set_commit_protocol_request = internal.zova_database_set_commit_protocol_request;
 pub const zova_replication_options = internal.zova_replication_options;
 pub const zova_replication_position = internal.zova_replication_position;
 pub const zova_database_enable_replication_request = internal.zova_database_enable_replication_request;
@@ -657,14 +653,6 @@ pub fn zova_database_reclaim(request: ?*const zova_database_reclaim_request) cal
 
 pub fn zova_database_checkpoint(request: ?*const zova_database_checkpoint_request) callconv(.c) zova_status {
     return internal.zova_database_checkpoint(request);
-}
-
-pub fn zova_database_set_commit_protocol(request: ?*const zova_database_set_commit_protocol_request) callconv(.c) zova_status {
-    return internal.zova_database_set_commit_protocol(request);
-}
-
-pub fn zova_database_commit_protocol(db: ?*zova_database, out: ?*u32) callconv(.c) zova_status {
-    return internal.zova_database_commit_protocol(db, out);
 }
 
 pub fn zova_database_is_read_only(db: ?*zova_database, out: ?*u8) callconv(.c) zova_status {
@@ -1727,8 +1715,6 @@ comptime {
             "zova_database_vacuum",
             "zova_database_reclaim",
             "zova_database_checkpoint",
-            "zova_database_set_commit_protocol",
-            "zova_database_commit_protocol",
             "zova_database_is_read_only",
             "zova_database_create_store",
             "zova_database_bind_store",

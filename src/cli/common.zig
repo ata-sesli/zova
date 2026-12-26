@@ -35,11 +35,27 @@ pub fn openInspectionDatabase(ctx: CommandContext, path: [:0]const u8) zova.Erro
     return openDatabaseWithOptions(ctx, path, .{ .read_only = true });
 }
 
+/// Open a database for `info`, `doctor` and `salvage`. They also read a database
+/// without the cross-file commit protocol, which `open` refuses (#687):
+/// `protocol` is what the raw probe read.
+pub fn openReportedDatabase(ctx: CommandContext, path: [:0]const u8, protocol: ?zova.CommitProtocolProbe) zova.Error!zova.Database {
+    return openInspectionDatabase(ctx, path) catch |err| {
+        if (err != error.MigrationRequired or protocol != .plain_wal) return err;
+        return zova.Database.openForExtensionInspectionWithExtensions(path, .{}, ctx.registry);
+    };
+}
+
+/// Whether this handle's set uses the cross-file commit protocol. Not a
+/// handle that `openReportedDatabase` or `salvage` opened outside it.
+pub fn usesCwal(db: *const zova.Database) bool {
+    return db.cwal_conn != null or db.immutable_cwal;
+}
+
 /// On a CWAL set, start one read of every member, so the checks that follow
 /// see the members at one commit; end it with `endInspectionRead`. Other
 /// sets need no read: false.
 pub fn beginInspectionRead(db: *zova.Database) zova.Error!bool {
-    if (db.commitProtocol() != .cwal) return false;
+    if (!usesCwal(db)) return false;
     try db.begin();
     return true;
 }
@@ -50,16 +66,6 @@ pub fn endInspectionRead(db: *zova.Database, owns_read: bool) void {
 
 pub fn openDatabaseWithOptions(ctx: CommandContext, path: [:0]const u8, options: zova.OpenOptions) zova.Error!zova.Database {
     return zova.Database.openWithOptionsAndExtensions(path, options, ctx.registry);
-}
-
-/// Open a database for a store command. A CWAL set opens as an ordinary
-/// handle, whose live bind, unbind and split (#295) run beside the set's other
-/// handles. A plain-WAL database opens without attaching its stores, so a
-/// store that no longer matches main's binding record can still be managed.
-pub fn openManagementDatabase(ctx: CommandContext, path: [:0]const u8, options: zova.OpenOptions) zova.Error!zova.Database {
-    const protocol = zova.probeCommitProtocol(path) catch .plain_wal;
-    if (protocol == .cwal) return openDatabaseWithOptions(ctx, path, options);
-    return zova.Database.openForObjectStoreManagementWithExtensions(path, options, ctx.registry);
 }
 
 pub fn lowerHex32(dest: *[32]u8, bytes: *const [16]u8) void {

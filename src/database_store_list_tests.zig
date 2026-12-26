@@ -42,14 +42,12 @@ const Set = struct {
         self.main = try test_support.testingDbPath(&self.buffers[0], self.tmp.sub_path[0..], "src/main.zova");
         self.store = try test_support.testingDbPath(&self.buffers[1], self.tmp.sub_path[0..], "src/objects.zova");
         if (change != .split) try zova.createObjectStore(self.store);
-        var db = try test_support.testingCreatePlain(self.main);
+        var db = try Database.create(self.main);
         defer db.deinit();
         try db.exec("create table t(x integer primary key)");
         if (change != .split) try db.bindObjectStore(self.store);
         _ = try db.putObject(saved);
         if (change == .bind) try db.unbindObjectStore();
-        _ = try test_support.testingUseWal(&db);
-        try db.setCommitProtocol(.cwal);
     }
 
     fn deinit(self: *Set) void {

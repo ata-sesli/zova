@@ -134,8 +134,7 @@ pub struct StoreMove<'a> {
 /// copy is at the recorded path, [`crate::Status::CommitSetNeedsRepair`] when
 /// commits were left behind there, a crash interrupted a commit or a file is
 /// an older copy, [`crate::Status::ReplicationStandby`] for a standby, and
-/// [`crate::Status::Misuse`] for a set in plain WAL mode, whose stores are
-/// bound again instead.
+/// [`crate::Status::MigrationRequired`] for a set that does not use CWAL.
 pub fn relocate_stores(
     path: impl AsRef<Path>,
     moves: &[StoreMove<'_>],

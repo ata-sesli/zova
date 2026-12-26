@@ -6,10 +6,7 @@ package zova
 */
 import "C"
 
-import (
-	"fmt"
-	"unsafe"
-)
+import "unsafe"
 
 // CheckpointMode is the SQLite WAL checkpoint mode for Checkpoint. The zero
 // value is CheckpointPassive.
@@ -27,33 +24,6 @@ const (
 	// CheckpointTruncate also truncates the WAL file to zero bytes.
 	CheckpointTruncate CheckpointMode = C.ZOVA_CHECKPOINT_TRUNCATE
 )
-
-// CommitProtocol is how a database set commits a transaction that writes
-// more than one member file. The zero value is not a protocol: SetCommitProtocol
-// refuses it with StatusMisuse.
-type CommitProtocol uint32
-
-const (
-	// CommitProtocolCWAL is the cross-file commit protocol: a
-	// transaction that writes several members commits atomically across
-	// them.
-	CommitProtocolCWAL CommitProtocol = C.ZOVA_COMMIT_PROTOCOL_CWAL
-	// CommitProtocolPlainWAL commits each member file on its own SQLite WAL.
-	CommitProtocolPlainWAL CommitProtocol = C.ZOVA_COMMIT_PROTOCOL_PLAIN_WAL
-)
-
-// String returns the name shared by every Zova binding: "cwal" or
-// "plain_wal", or "unknown(N)" for a value that is neither.
-func (protocol CommitProtocol) String() string {
-	switch protocol {
-	case CommitProtocolCWAL:
-		return "cwal"
-	case CommitProtocolPlainWAL:
-		return "plain_wal"
-	default:
-		return fmt.Sprintf("unknown(%d)", uint32(protocol))
-	}
-}
 
 // CheckpointedMember reports what Checkpoint did for one member file.
 type CheckpointedMember struct {
@@ -107,20 +77,6 @@ func (db *DB) Checkpoint(mode CheckpointMode) ([]CheckpointedMember, error) {
 	return members, nil
 }
 
-// CommitProtocol reports the commit protocol of the set this handle has
-// open: CommitProtocolCWAL when it uses the cross-file commit protocol,
-// otherwise CommitProtocolPlainWAL.
-func (db *DB) CommitProtocol() (CommitProtocol, error) {
-	var out C.zova_commit_protocol
-	err := db.withLock(func() error {
-		return statusFromDB(db, C.zova_database_commit_protocol(db.ptr, &out))
-	})
-	if err != nil {
-		return 0, err
-	}
-	return decodeCommitProtocol(uint32(out))
-}
-
 // IsReadOnly reports whether this handle cannot write: it was opened
 // read-only, or a read-write open found the database on read-only media, in
 // a directory this process cannot write in, or with its main file not
@@ -134,41 +90,4 @@ func (db *DB) IsReadOnly() (bool, error) {
 		return false, err
 	}
 	return out != 0, nil
-}
-
-// SetCommitProtocol switches the set this handle has open to protocol, then
-// opens it again through the same handle. A set already in protocol
-// returns nil without any change. CommitProtocolCWAL first switches every
-// member to WAL mode; CommitProtocolPlainWAL leaves every member in WAL mode.
-// Any other value fails with StatusMisuse.
-//
-// It needs a read-write handle on a file (StatusReadOnly, StatusMisuse for an
-// in-memory database), outside a transaction (StatusObjectTransactionActive),
-// no other handle on the set (StatusBusy), and
-// no open statements, object writers or readers, subscriptions, fresh build or
-// registered SQL functions on this handle (StatusMisuse): register SQL
-// functions after switching. A replication-enabled set stays in CWAL
-// (StatusMisuse): disable replication first. A busy timeout set after open
-// returns to the value the handle was opened with.
-//
-// With CWAL, a transaction that writes several members commits atomically
-// across them, and one read sees every member at one commit. Open detects a
-// CWAL set, so opening it needs no option. It admits 64 read-write handles at
-// once (the next read-write open fails with StatusBusy), and read-only opens
-// are unlimited.
-// Do not open a member file with another SQLite library in the same process:
-// closing that connection releases this process's POSIX locks on the file,
-// including CWAL's. A call that needs a member fenced by a failed cross-file
-// commit, when recovery could not clear the fence, fails with
-// StatusCommitSetBroken (roll back and retry; the next transaction recovers
-// it), a set that cannot be repaired safely with StatusCommitSetNeedsRepair, and a
-// member file that another open set owns with StatusMemberOwned.
-func (db *DB) SetCommitProtocol(protocol CommitProtocol) error {
-	return db.withLock(func() error {
-		request := C.zova_database_set_commit_protocol_request{
-			db:       db.ptr,
-			protocol: C.uint32_t(protocol),
-		}
-		return statusFromDB(db, C.zova_database_set_commit_protocol(&request))
-	})
 }

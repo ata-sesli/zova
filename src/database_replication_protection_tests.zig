@@ -13,8 +13,6 @@ const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const os = cwal.os;
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 const testingChmod = @import("zova_test_support.zig").testingChmod;
 const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
@@ -43,15 +41,13 @@ const Paths = struct {
 fn createCwalSet(paths: *const Paths) !void {
     try zova.createVectorStore(paths.store);
     {
-        var db = try testingCreatePlain(paths.main);
+        var db = try Database.create(paths.main);
         defer db.deinit();
         try db.bindVectorStore(paths.store);
-        _ = try testingUseWal(&db);
         try db.exec("create table t(x); insert into t values (1), (2), (3)");
     }
     var db = try Database.open(paths.main);
     defer db.deinit();
-    try db.setCommitProtocol(.cwal);
 }
 
 fn createEnabledSet(paths: *const Paths) !void {
@@ -110,7 +106,7 @@ fn expectDisabled(paths: *const Paths, rows: i64) !void {
     {
         var db = try Database.open(paths.main);
         defer db.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try std.testing.expect(db.cwal_conn != null);
         try std.testing.expect(!db.replicationEnabled());
         // Main keeps any history id it adopted (#402: transitions write no
         // page of main); the node state names no history.
@@ -187,19 +183,20 @@ test "a CWAL set enables replication, opens writers and readers, and disables" {
     try std.testing.expect(!std.mem.eql(u8, &history, &(try replication_identity.read(&db.sqlite_db)).?));
 }
 
-test "enabling replication needs a CWAL set and the set alone" {
+test "enabling replication needs a database file and the set alone" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
     try paths.init(&tmp);
     {
-        var db = try testingCreatePlain(paths.main);
+        var memory = try Database.create(":memory:");
+        defer memory.deinit();
+        try std.testing.expectError(error.Misuse, memory.enableReplication(.{}));
+        try std.testing.expect(testingDetailHas(zova.takeErrorDetail(error.Misuse) orelse "", "replication needs a database file"));
+        try std.testing.expectError(error.Misuse, memory.disableReplication());
+        var db = try Database.create(paths.main);
         defer db.deinit();
-        _ = try testingUseWal(&db);
-        try std.testing.expectError(error.Misuse, db.enableReplication(.{}));
-        try std.testing.expectError(error.Misuse, db.disableReplication());
-        try db.setCommitProtocol(.cwal);
         try db.exec("create table t(x)");
     }
     var db = try Database.open(paths.main);
@@ -707,7 +704,6 @@ fn refusedAsItWas(enabled: bool, kind: zova.StoreKind, call: enum { bind, split,
     {
         var db = try Database.create(main);
         defer db.deinit();
-        try db.setCommitProtocol(.cwal);
         if (call == .relocate) {
             try testingCreateStore(kind, old);
             try db.bindNamedStore(kind, "s", old);
@@ -898,9 +894,8 @@ test "a file of a replication-enabled set is refused as a bound store with nothi
     }
     var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const other_path = try testingDbPath(&other_buffer, tmp.sub_path[0..], "other.zova");
-    var other = try testingCreatePlain(other_path);
+    var other = try Database.create(other_path);
     defer other.deinit();
-    _ = try testingUseWal(&other);
     try other.exec("create table o(x)");
 
     var before = try DirImage.take(&tmp);
@@ -945,7 +940,7 @@ test "backupTo copies a replication-enabled set as a CWAL set without a history"
     try std.testing.expectEqual([2]u8{ 2, 2 }, try rawVersions(backup));
     var copy = try Database.open(backup);
     defer copy.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+    try std.testing.expect(copy.cwal_conn != null);
     try std.testing.expect(!copy.replicationEnabled());
     try std.testing.expect(try replication_identity.read(&copy.sqlite_db) == null);
     try std.testing.expectEqual(@as(i64, 4), try queryCount(&copy, "select count(*) from t"));
@@ -1146,56 +1141,18 @@ test "Zova's own paths read a replication-enabled set and keep its protection" {
     {
         var db = try Database.open(paths.main);
         defer db.deinit();
-        try std.testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
         try db.vacuum();
         _ = try db.checkpoint(.truncate);
         try db.compactTo(compact, .{ .verify = true });
         try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
     }
     try expectProtectedFiles(&paths);
-    // A compact copy is a plain file outside WAL mode.
+    // A compact copy does not replicate.
     try std.testing.expect(!try zova.isReplicationProtected(compact));
     var db = try Database.open(paths.main);
     defer db.deinit();
     try std.testing.expect(db.replicationEnabled());
     try std.testing.expectEqual(@as(i64, 3), try queryCount(&db, "select count(*) from t"));
-}
-
-test "CWAL cannot be disabled while a prepared transaction is outstanding, also after a reopen" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    const filesystem = @import("database/filesystem.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createCwalSet(&paths);
-    var xid: [16]u8 = @splat(0x5c);
-    xid[0] = 1;
-    {
-        var db = try Database.open(paths.main);
-        defer db.deinit();
-        const conn = db.cwal_conn.?;
-        try conn.beginDeclared(1, 1);
-        try conn.exec("insert into main.t values (4)");
-        try conn.prepare(xid);
-        try std.testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
-        const detail = filesystem.takeDetail(error.Misuse).?;
-        try std.testing.expect(std.mem.indexOf(u8, detail, "CWAL cannot be disabled while 1 prepared transaction(s) are outstanding") != null);
-    }
-    // The sidecar alone keeps it outstanding: a fresh handle rebuilds the
-    // hold, and a disable of CWAL is still refused.
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    try std.testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
-    try std.testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(error.Misuse).?, "CWAL cannot be disabled") != null);
-    const conn = db.cwal_conn.?;
-    try std.testing.expect((try conn.resolveOutcome(xid, true)).recorded);
-    try db.enableReplication(.{});
-    try std.testing.expect(db.replicationEnabled());
-    var stmt = try db.prepare("select count(*) from t");
-    defer stmt.deinit();
-    try std.testing.expectEqual(.row, try stmt.step());
-    try std.testing.expectEqual(@as(i64, 4), stmt.columnInt64(0));
 }
 
 test "a prepared transaction on a protected set commits over its base after checkpoints (#405)" {

@@ -651,7 +651,6 @@ fn checkOthersRefuse() !void {
     {
         var db = try set.open();
         defer db.deinit();
-        try testing.expectError(error.Misuse, db.setCommitProtocol(.plain_wal));
         try testing.expectError(error.Busy, cwal_set.disableReplication(db.cwal_conn.?, &db.sqlite_db));
         try testing.expectError(error.Busy, db.unbindNamedStore(.vector, "a"));
         try expectHeld(&db);

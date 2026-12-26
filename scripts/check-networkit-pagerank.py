@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import sqlite3
 import subprocess
 import sys
 
@@ -99,10 +98,6 @@ def main():
     bound = out / "bound.zova"
     run([test, bundle, bound, trust, "create"], env)
     run([cli, "graph-store", "create", out / "graphs.zova"], env)
-    # Configure WAL before binding so the snapshot fixture does not change the
-    # attached source's journal mode while another connection is reading it.
-    with sqlite3.connect(out / "graphs.zova") as graph_store:
-        graph_store.execute("PRAGMA journal_mode=WAL")
     run([cli, "graph-store", "bind", bound, out / "graphs.zova"], env)
     run([test, bundle, bound, trust, "bound"], env)
     if not packages:

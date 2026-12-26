@@ -170,7 +170,7 @@ test "exposure: the C ABI prepares and resolves on a replicated set and enables 
 
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     var other: ?*c_api.zova_database = null;
-    try testing.expectEqual(Status.OK, c_api.zova_database_create_with_options(&.{ .path = try testingDbPath(&buffer, tmp.sub_path[0..], "other.zova"), .page_size = 0, .out_db = &other, .out_error_message = null, .commit_protocol = c_api.ZOVA_COMMIT_PROTOCOL_CWAL }));
+    try testing.expectEqual(Status.OK, c_api.zova_database_create_with_options(&.{ .path = try testingDbPath(&buffer, tmp.sub_path[0..], "other.zova"), .page_size = 0, .out_db = &other, .out_error_message = null }));
     defer _ = close(other);
     const xid: c_api.zova_prepared_xid = .{ .bytes = @splat(0x24) };
     try testing.expectEqual(Status.OK, exec(&.{ .db = other, .sql = "create table t(x)" }));

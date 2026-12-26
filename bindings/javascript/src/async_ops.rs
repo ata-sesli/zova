@@ -8,10 +8,10 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 
 use crate::database::{
-    migrate_options, native_kv_scan_page, parse_checkpoint_mode, parse_commit_protocol,
-    reclaim_options, DatabaseState, ExtensionSelection, NativeCheckpointedMember, NativeDatabase,
-    NativeExtensionOptions, NativeFormatInfo, NativeKvEntry, NativeKvScanOptions, NativeKvScanPage,
-    NativeReclaimedMember, OwnedKvScanOptions,
+    migrate_options, native_kv_scan_page, parse_checkpoint_mode, reclaim_options, DatabaseState,
+    ExtensionSelection, NativeCheckpointedMember, NativeDatabase, NativeExtensionOptions,
+    NativeFormatInfo, NativeKvEntry, NativeKvScanOptions, NativeKvScanPage, NativeReclaimedMember,
+    OwnedKvScanOptions,
 };
 use crate::error::zova_error;
 use crate::graph::{
@@ -195,34 +195,6 @@ impl Task for IsReadOnlyTask {
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(output)
-    }
-
-    fn finally(mut self, _: Env) -> Result<()> {
-        self.state.take().expect("task state").finish();
-        Ok(())
-    }
-}
-
-pub struct CommitProtocolTask {
-    state: Option<DatabaseTaskState>,
-    /// `None` reports the protocol; `Some` switches the set to it first.
-    protocol: Option<zova::CommitProtocol>,
-}
-
-impl Task for CommitProtocolTask {
-    type Output = zova::CommitProtocol;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let database = &self.state.as_ref().expect("task state").database;
-        if let Some(protocol) = self.protocol {
-            database.set_commit_protocol(protocol).map_err(zova_error)?;
-        }
-        database.commit_protocol().map_err(zova_error)
-    }
-
-    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output.name().to_owned())
     }
 
     fn finally(mut self, _: Env) -> Result<()> {
@@ -1181,12 +1153,11 @@ pub fn async_migrate_database(
         ProgressFunction,
     >,
     cancel: Option<&NativeCancelToken>,
-    commit_protocol: Option<String>,
 ) -> AsyncTask<MigrateTask> {
     AsyncTask::new(MigrateTask {
         source,
         destination,
-        options: migrate_options(verify, commit_protocol),
+        options: Ok(migrate_options(verify)),
         extensions: NativeExtensionOptions::selection(extensions),
         progress: TaskProgress::new(progress, cancel),
     })
@@ -1287,26 +1258,6 @@ impl NativeDatabase {
     #[napi(ts_return_type = "Promise<boolean>")]
     pub fn async_is_read_only(&self) -> Result<AsyncTask<IsReadOnlyTask>> {
         Ok(AsyncTask::new(IsReadOnlyTask {
-            state: Some(DatabaseTaskState::new(self)?),
-        }))
-    }
-
-    #[napi(ts_return_type = "Promise<\"cwal\" | \"plain_wal\">")]
-    pub fn async_commit_protocol(&self) -> Result<AsyncTask<CommitProtocolTask>> {
-        Ok(AsyncTask::new(CommitProtocolTask {
-            protocol: None,
-            state: Some(DatabaseTaskState::new(self)?),
-        }))
-    }
-
-    /// Resolves to the protocol now in effect.
-    #[napi(ts_return_type = "Promise<\"cwal\" | \"plain_wal\">")]
-    pub fn async_set_commit_protocol(
-        &self,
-        protocol: String,
-    ) -> Result<AsyncTask<CommitProtocolTask>> {
-        Ok(AsyncTask::new(CommitProtocolTask {
-            protocol: Some(parse_commit_protocol(&protocol)?),
             state: Some(DatabaseTaskState::new(self)?),
         }))
     }

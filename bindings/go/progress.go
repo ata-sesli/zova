@@ -199,10 +199,7 @@ func MigrateDatabaseWithPluginsAndProgress(source, destination string, options M
 		return err
 	}
 	defer freeCString(cDestination)
-	flags, err := migrateFlags(options)
-	if err != nil {
-		return err
-	}
+	flags := migrateFlags(options)
 	args, err := newExtensionCArgs(extensions)
 	if err != nil {
 		return err

@@ -21,7 +21,6 @@ const content = "an object of this test";
 
 const Mode = enum {
     memory,
-    plain_wal,
     cwal,
     /// With a bound store of each kind; the insert writes a table in one.
     stores,
@@ -59,11 +58,7 @@ const Fixture = struct {
         errdefer tmp.cleanup();
         const main = try pathIn(&tmp, "main.zova");
         errdefer a.free(main);
-        var db = switch (mode) {
-            .memory => try Database.createMemory(),
-            .plain_wal => try Database.createWithOptions(main, .{ .commit_protocol = .plain_wal }),
-            else => try Database.createWithOptions(main, .{ .commit_protocol = .cwal }),
-        };
+        var db = if (mode == .memory) try Database.createMemory() else try Database.create(main);
         errdefer db.deinit();
         if (mode == .stores) inline for (.{ zova.createObjectStore, zova.createVectorStore, zova.createGraphStore }, .{ Database.bindObjectStore, Database.bindVectorStore, Database.bindGraphStore }, .{ "objects.zova", "vectors.zova", "graphs.zova" }) |create, bind, name| {
             const store = try pathIn(&tmp, name);
@@ -194,13 +189,7 @@ const calls = struct {
         try f.db.notify("channel", "message");
     }
 
-    // Modes, history and prepared transactions.
-    pub fn setCommitProtocolCwal(f: *Fixture) !void {
-        try f.db.setCommitProtocol(.cwal);
-    }
-    pub fn setCommitProtocolPlain(f: *Fixture) !void {
-        try f.db.setCommitProtocol(.plain_wal);
-    }
+    // History and prepared transactions.
     pub fn cwalState(f: *Fixture) !void {
         _ = try f.db.cwalState();
     }
@@ -585,7 +574,7 @@ const names = @typeInfo(calls).@"struct".decl_names;
 /// Calls that change the set, or the handle's connection: the next one gets a
 /// new database.
 fn remakes(name: []const u8) bool {
-    for ([_][]const u8{ "setCommitProtocol", "enableReplication", "disableReplication", "remint", "split", "unbind", "bindNamed" }) |start| {
+    for ([_][]const u8{ "enableReplication", "disableReplication", "remint", "split", "unbind", "bindNamed" }) |start| {
         if (std.mem.startsWith(u8, name, start)) return true;
     }
     return false;
@@ -644,7 +633,7 @@ fn isAny(name: []const u8, comptime list: []const []const u8) bool {
 /// refuses their begin itself.
 fn isRefused(mode: Mode, name: []const u8) bool {
     if (isAny(name, &.{ "reclaimSpace", "backupTo", "compactTo" })) return true;
-    if (mode != .memory and mode != .plain_wal) return false;
+    if (mode != .memory) return false;
     return isAny(name, &.{
         "trackTable",       "untrackTable",     "setTrackingBudgets", "registerTrackingConsumer", "unregisterTrackingConsumer",
         "readTrackingPage", "maintainTracking", "resetTracking",      "acknowledgeTracking",      "trackingStatus",
@@ -654,7 +643,7 @@ fn isRefused(mode: Mode, name: []const u8) bool {
 
 test "a call beside a running insert never undoes it silently" {
     for (std.enums.values(Mode)) |mode| {
-        if (!cwal_set.available and mode != .memory and mode != .plain_wal) continue;
+        if (!cwal_set.available and mode != .memory) continue;
         var f = try Fixture.init(mode);
         defer f.deinit();
         inline for (names) |name| {
@@ -672,6 +661,9 @@ test "a call beside a running insert never undoes it silently" {
                 try testing.expectEqual(@as(?anyerror, error.Busy), result.called);
                 try testing.expect(result.explained);
             }
+            // The caller ends this session with a commit of its own, as with
+            // `beginImmediate`, so nothing is lost without a commit protocol.
+            if (mode == .memory and std.mem.eql(u8, name, "beginFreshBuild")) try testing.expectEqual(@as(?anyerror, null), result.called);
             if (remakes(name)) {
                 f.deinit();
                 f = try Fixture.init(mode);
@@ -680,18 +672,16 @@ test "a call beside a running insert never undoes it silently" {
     }
 }
 
-test "tracking and reclaim calls run beside an open query" {
-    for ([_]Mode{ .memory, .plain_wal }) |mode| {
-        var f = try Fixture.init(mode);
-        defer f.deinit();
-        inline for (.{ "registerTrackingConsumer", "acknowledgeTracking", "maintainTracking", "readTrackingPage", "trackingStatus", "indexBuildStatus", "reclaimSpace" }) |name| {
-            errdefer std.debug.print("{t}: {s}\n", .{ mode, name });
-            try f.restore();
-            var query = try f.db.prepare("select n from r order by n");
-            defer query.deinit();
-            try testing.expectEqual(sqlite.Step.row, try query.step());
-            try @field(calls, name)(&f);
-            try testing.expectEqual(sqlite.Step.row, try query.step());
-        }
+test "tracking and reclaim calls run beside an open query in memory" {
+    var f = try Fixture.init(.memory);
+    defer f.deinit();
+    inline for (.{ "registerTrackingConsumer", "acknowledgeTracking", "maintainTracking", "readTrackingPage", "trackingStatus", "indexBuildStatus", "reclaimSpace" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        try f.restore();
+        var query = try f.db.prepare("select n from r order by n");
+        defer query.deinit();
+        try testing.expectEqual(sqlite.Step.row, try query.step());
+        try @field(calls, name)(&f);
+        try testing.expectEqual(sqlite.Step.row, try query.step());
     }
 }

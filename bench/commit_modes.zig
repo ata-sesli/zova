@@ -1,18 +1,21 @@
-//! Issue #303: commit cost of CWAL against plain WAL through `zova.Database`.
+//! Issue #303: commit cost through `zova.Database`.
 //!
 //! One invocation measures one point and prints one `key=value` line, so each
 //! point gets its own process (clean RSS, CPU time and fsync count).
 //! `scripts/bench-commit-modes.sh` runs the matrix and the summary.
 //!
 //! Usage:
-//!   <binary> point <empty dir> protocol=cwal|plain stores=N shape=S
+//!   <binary> point <empty dir> [protocol=cwal] stores=N shape=S
 //!            [readers=N] [long_reader=0|1] [read_rate=N] [seconds=N]
 //!            [max_commits=N] [batch=N]
-//!   <binary> point <empty dir> protocol=cwal|plain stores=N shape=single-main
+//!   <binary> point <empty dir> [protocol=cwal] stores=N shape=single-main
 //!            writers=N strategy=declared|occ|mixed [seconds=N]
-//!   <binary> prepare <empty dir> protocol=cwal|plain stores=N
-//!   <binary> crash <empty dir> protocol=cwal|plain stores=N
+//!   <binary> prepare <empty dir> [protocol=cwal] stores=N
+//!   <binary> crash <empty dir> [protocol=cwal] stores=N
 //!   <binary> recover <dir left by crash>
+//!
+//! `protocol=cwal`, the only value, stays for scripts/gate-a-a8.sh, which passes
+//! it to an older build as well.
 //!
 //! The program runs inside <dir> and binds stores by relative path, so a
 //! copied set is independent. `point` and `crash` use the set already in <dir> when there is one
@@ -76,7 +79,7 @@ fn elapsedNs(start: std.Io.Timestamp) u64 {
     return @intCast(@max(0, start.durationTo(now()).toNanoseconds()));
 }
 
-const Protocol = enum { cwal, plain };
+const Protocol = enum { cwal };
 
 const ShapeKind = enum { single_main, single_store, cross, batch };
 
@@ -193,14 +196,9 @@ fn storeName(buffer: []u8, index: u32) []const u8 {
     return std.fmt.bufPrint(buffer, "s{d}", .{index}) catch unreachable;
 }
 
-fn createSet(paths: Paths, protocol: Protocol, stores: u32) !void {
+fn createSet(paths: Paths, stores: u32) !void {
     var path_buffer: [4096]u8 = undefined;
-    // A database is created as a one-member CWAL set (#293). Binding a store
-    // to a CWAL set is refused until #295, so a set with stores is created
-    // as plain WAL, bound, then switched.
-    var db = try zova.Database.createWithOptions(paths.main(&path_buffer), .{
-        .commit_protocol = if (protocol == .cwal and stores == 0) .cwal else .plain_wal,
-    });
+    var db = try zova.Database.create(paths.main(&path_buffer));
     defer db.deinit();
     var name_buffer: [16]u8 = undefined;
     for (0..stores) |i| {
@@ -220,18 +218,6 @@ fn createSet(paths: Paths, protocol: Protocol, stores: u32) !void {
             .graph => try (try view.graphs()).createGraph("g"),
             .object => {},
         }
-    }
-    switch (protocol) {
-        .cwal => try db.setCommitProtocol(.cwal),
-        // A new store file is not in WAL mode, so switch every store to WAL
-        // as the multi-handle stress tests do.
-        .plain => {
-            for (0..stores) |i| {
-                var sql_buffer: [128]u8 = undefined;
-                const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma {s}_store_s{d}.journal_mode=wal", .{ @tagName(storeKind(@intCast(i))), i }, 0) catch unreachable;
-                try db.exec(sql);
-            }
-        },
     }
 }
 
@@ -305,8 +291,8 @@ fn exists(path: []const u8) bool {
 /// Create the set and seed every key once, so reads find rows and later
 /// writes replace them. The runner prepares one set per protocol and store
 /// count and copies it for each point.
-fn prepareSet(paths: Paths, protocol: Protocol, stores: u32) !void {
-    try createSet(paths, protocol, stores);
+fn prepareSet(paths: Paths, stores: u32) !void {
+    try createSet(paths, stores);
     var main_buffer: [4096]u8 = undefined;
     var db = try zova.Database.open(paths.main(&main_buffer));
     defer db.deinit();
@@ -437,8 +423,7 @@ const Readers = struct {
         defer db.deinit();
         try db.begin();
         defer db.commit() catch {};
-        // Read every member: a CWAL read pins them all, so in plain WAL too
-        // the long reader holds back every member's checkpoint.
+        // Read every member, which holds back every member's checkpoint.
         var list = try db.sqlite_db.prepare("pragma database_list");
         defer list.deinit();
         while (try list.step() == .row) {
@@ -546,7 +531,7 @@ fn runContended(dir: []const u8, config: Config) !void {
     const paths: Paths = .{ .dir = dir };
     var main_buffer: [4096]u8 = undefined;
     const main_path = paths.main(&main_buffer);
-    if (!exists(main_path)) try prepareSet(paths, config.protocol, config.stores);
+    if (!exists(main_path)) try prepareSet(paths, config.stores);
     var contenders: Contenders = .{ .main_path = main_path, .strategy = config.strategy, .deadline_ns = @as(u64, config.seconds) * std.time.ns_per_s };
     defer contenders.latencies.deinit(allocator);
     var threads: [64]std.Thread = undefined;
@@ -570,12 +555,12 @@ fn runContended(dir: []const u8, config: Config) !void {
         "-";
     var out_buffer: [1024]u8 = undefined;
     try writeStdout(try std.fmt.bufPrint(&out_buffer, "protocol={s} stores={d} members={d} shape={s} writers={d} strategy={s} commits={d} wall_commits_per_s={d:.1} commit_p50_us={d:.1} commit_p99_us={d:.1} commit_max_us={d:.1} aborts={d} abort_rate={d:.4} max_abort_streak={d} syncs_per_commit={s}\n", .{
-        @tagName(config.protocol),                                                                    config.stores,
-        members(config),                                                                              config.shape_text,
-        config.writers,                                                                               @tagName(config.strategy),
-        commits,                                                                                      @as(f64, @floatFromInt(commits)) * 1e9 / @as(f64, @floatFromInt(@max(wall_ns, 1))),
-        @as(f64, @floatFromInt(percentile(measured, 50))) / 1e3,                                      @as(f64, @floatFromInt(percentile(measured, 99))) / 1e3,
-        @as(f64, @floatFromInt(if (commits == 0) 0 else measured[commits - 1])) / 1e3,                contenders.aborts.load(.monotonic),
+        @tagName(config.protocol),                                                                               config.stores,
+        members(config),                                                                                         config.shape_text,
+        config.writers,                                                                                          @tagName(config.strategy),
+        commits,                                                                                                 @as(f64, @floatFromInt(commits)) * 1e9 / @as(f64, @floatFromInt(@max(wall_ns, 1))),
+        @as(f64, @floatFromInt(percentile(measured, 50))) / 1e3,                                                 @as(f64, @floatFromInt(percentile(measured, 99))) / 1e3,
+        @as(f64, @floatFromInt(if (commits == 0) 0 else measured[commits - 1])) / 1e3,                           contenders.aborts.load(.monotonic),
         @as(f64, @floatFromInt(contenders.aborts.load(.monotonic))) / @as(f64, @floatFromInt(@max(commits, 1))), contenders.abort_streak.load(.monotonic),
         syncs,
     }));
@@ -587,7 +572,7 @@ fn runPoint(dir: []const u8, config: Config) !void {
     var main_buffer: [4096]u8 = undefined;
     const main_path = paths.main(&main_buffer);
     const member_count = members(config);
-    if (!exists(main_path)) try prepareSet(paths, config.protocol, config.stores);
+    if (!exists(main_path)) try prepareSet(paths, config.stores);
 
     var db = try zova.Database.open(main_path);
     var writer = try Writer.init(&db, config.stores);
@@ -699,7 +684,7 @@ fn runCrash(dir: []const u8, config: Config) !void {
     const paths: Paths = .{ .dir = dir };
     var main_buffer: [4096]u8 = undefined;
     const main_path = paths.main(&main_buffer);
-    if (!exists(main_path)) try prepareSet(paths, config.protocol, config.stores);
+    if (!exists(main_path)) try prepareSet(paths, config.stores);
     var db = try zova.Database.open(main_path);
     defer db.deinit();
     var writer = try Writer.init(&db, config.stores);
@@ -794,7 +779,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     if (std.mem.eql(u8, command, "prepare")) {
-        try prepareSet(.{ .dir = dir }, config.protocol, config.stores);
+        try prepareSet(.{ .dir = dir }, config.stores);
     } else if (std.mem.eql(u8, command, "point")) {
         try runPoint(dir, config);
     } else if (std.mem.eql(u8, command, "crash")) {

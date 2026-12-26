@@ -9,9 +9,9 @@ ABI and storage format may still change before 2.0.0. It keeps the commitments
 below except where it breaks 1.x on purpose:
 
 - The storage format is 16. A 1.x database must be migrated first.
-- A new native file database is a CWAL set, on which `begin` is optimistic and a
-  transaction can fail with `ZOVA_CONFLICT`. The plain-WAL option of create gives
-  the locking of 1.x's WAL mode.
+- Every native database on files uses the cross-file commit protocol (CWAL).
+  `begin` is optimistic, and a transaction can fail with `ZOVA_CONFLICT`. A
+  database that 2.0.0-alpha.1 wrote without CWAL must be migrated or restored.
 - The journal-mode API is gone, and a native database with a file outside WAL
   mode is refused.
 - The C ABI is 2.0.0: request and result structs changed, so C code, extensions
@@ -22,7 +22,8 @@ below except where it breaks 1.x on purpose:
   same handle is active outside a transaction fails with `ZOVA_MISUSE`. A SQL
   statement that writes is allowed there, is saved when it ends, and can fail with
   `ZOVA_CONFLICT`.
-- Databases on network filesystems are refused.
+- Databases on network filesystems are refused, and so is a database with a bound
+  store on one.
 - Intel macOS is not supported.
 - The Go module path ends in `/v2`.
 
@@ -94,13 +95,12 @@ Bound-store management (`zova_database_create_store`,
 vector and graph roles, and every native binding wraps it. The browser package
 does not offer it: a named browser database is one file.
 
-The cross-file commit protocol (CWAL, `zova_database_set_commit_protocol` and
-`zova_database_commit_protocol`) is part of the stable contract from 2.0.0,
-together with its statuses (see [Errors and statuses](#errors-and-statuses)).
-Every native library supports it; on Windows it has
-[limits of its own](docs/concurrency.md#cwal-on-windows). The browser package does not offer it.
-`zova_database_commit_protocol` reports `ZOVA_COMMIT_PROTOCOL_CWAL` or
-`ZOVA_COMMIT_PROTOCOL_PLAIN_WAL` on every native build.
+The cross-file commit protocol (CWAL) is part of the stable contract from
+2.0.0, together with its statuses (see
+[Errors and statuses](#errors-and-statuses)). Every native database on files
+uses it; no option turns it off. On Windows it has
+[limits of its own](docs/concurrency.md#cwal-on-windows). In-memory databases
+and the browser package do not have it.
 
 Replication (`zova_database_enable_replication`,
 `zova_database_disable_replication`, `_set_replication_options`,
@@ -155,8 +155,8 @@ Change tracking (`zova_database_track_table`, `_untrack_table`,
 `zova_tracking_status_free`, the statuses 113–119 and
 `zova tracking status`) is an alpha surface in the 2.0 pre-releases;
 [Change tracking](docs/change-tracking.md) describes it. Names and shapes may
-still change until 2.0.0-beta.1 freezes them. Every native build offers it,
-on plain WAL and CWAL; the browser package does not. Every native binding
+still change until 2.0.0-beta.1 freezes them. Every native build offers it;
+the browser package does not. Every native binding
 wraps it; in JavaScript, `AsyncDatabase` offers every call. Cursors are
 opaque bytes: their contents are not part of the contract.
 
@@ -167,8 +167,7 @@ Online index builds (`zova_database_start_index_build`,
 120–122 and `zova index build|resume|cancel|status`) are an alpha surface in
 the 2.0 pre-releases; [Online index builds](docs/online-index.md) describes
 them. Names and shapes may still change until 2.0.0-beta.1 freezes them.
-Every native build offers them, on plain WAL and CWAL, for tables of main
-only; the browser package does not. Every native binding wraps them; in
+Every native build offers them, for tables of main only; the browser package does not. Every native binding wraps them; in
 JavaScript, `AsyncDatabase` offers every call and steps a build on the worker
 thread pool.
 
@@ -281,9 +280,8 @@ thread pool.
 
 ## Transactions and notifications
 
-SQLite remains the transaction engine. On a plain-WAL database, Zova helpers
-preserve normal SQLite commit, rollback, savepoint, busy, and locking behavior. A
-CWAL set adds locks and statuses of its own; see
+SQLite remains the transaction engine. The cross-file commit protocol adds
+locks and statuses of its own; see
 [Cross-file commit protocol](docs/concurrency.md#cross-file-commit-protocol).
 
 Synchronous object mutations are operation-atomic and join a caller-owned
@@ -337,8 +335,7 @@ One C database handle may be called from multiple threads, but calls on that
 handle are serialized. Child handles share the same serialization boundary.
 This is safety, not parallel execution. Use separate database handles for true
 concurrent SQLite work. A pool (`Pool` in Zig, `zova_pool` in C) owns
-writer handles (one on plain WAL, up to 64 on a CWAL set) and N read-only
-reader handles and hands each to one caller at a time; see
+up to 64 writer handles and N read-only reader handles and hands each to one caller at a time; see
 [Concurrency](docs/concurrency.md#pool-writers-and-readers).
 
 Language bindings may impose a stricter policy. Rust's single-owner `Database`
@@ -403,7 +400,6 @@ normal `open`/`openWithOptions`:
 | --- | --- |
 | `openForExtensionInspection` / `openForExtensionInspectionWithExtensions` | Read-only inspection of core schema and installed extension metadata; installed extension code/checks/SQL hooks are not automatically required or run. Do not assume ordinary extension initialization occurred. |
 | `openForExtensionUpgradeWithExtensions` / C `zova_database_open_for_extension_upgrade` and `zova_database_open_for_extension_upgrade_with_plugins` | Explicit extension maintenance without normal installed-hook initialization. Upgrade, close, and reopen normally before application use; no implicit upgrade occurs. |
-| `openForObjectStoreManagement` / `openForObjectStoreManagementWithExtensions` | Repair or replace bound-store metadata by opening only the main file. Object/vector/graph operations do not access the configured external stores through this handle. Close and reopen normally after maintenance. Plain-WAL databases only: a CWAL set fails with `UnsupportedZovaVersion`. |
 | `unknownExtensionStorage` | Diagnose extension-private storage without a registered installed owner; not an application-data enumeration API. |
 | `registerExtensionSqlForDiagnostics` | Explicitly register the SQL facilities needed for extension diagnostics. This does not turn an inspection handle into a normally initialized application connection. |
 

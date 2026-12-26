@@ -3,7 +3,6 @@ raises CONFLICT when another writer got there first, begin_immediate()
 reserves every member, Zova calls on disjoint members commit at once, and a
 set takes at most 64 read-write handles, pooled or not."""
 
-import os
 import threading
 import time
 
@@ -30,23 +29,14 @@ def _put_vector(db, vector_id):
 
 @pytest.fixture
 def cwal_set(tmp_path):
-    """A main file with table t bound to a vector store with collection v,
-    switched to CWAL."""
+    """A main file with table t bound to a vector store with collection v."""
     main = str(tmp_path / "main.zova")
     vectors = str(tmp_path / "vectors.zova")
     zova.create_store("vector", vectors)
-    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+    with zova.Database.create(main) as db:
         db.bind_store("vector", vectors)
         db.exec("create table t(x)")
         db.create_vector_collection("v", zova.VectorCollectionOptions(2, zova.VectorMetric.L2, zova.VectorElementType.F32))
-        try:
-            db.set_commit_protocol("cwal")
-        except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                if os.environ.get("ZOVA_REQUIRE_CWAL") == "1":
-                    pytest.fail("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL")
-                pytest.skip("the native library was built without CWAL")
-            raise
     return main
 
 
@@ -154,16 +144,6 @@ def test_pool_writers_begin_optimistically_and_write_disjoint_members_in_paralle
             assert _count(reader, "select count(*) from t") == 1
 
 
-def test_a_plain_wal_pool_keeps_one_writer(tmp_path):
-    path = str(tmp_path / "plain.zova")
-    with zova.Database.create(path, commit_protocol="plain_wal"):
-        pass
-    for writers in (2, 65):
-        assert _status(lambda: zova.Pool.open(path, writer_count=writers)).status_name == "ZOVA_INVALID_ARGUMENT"
-    with zova.Pool.open(path) as pool:
-        assert pool.writer_count == 1
-
-
 def test_statements_that_overlap_on_a_handle_lose_no_write(cwal_set):
     """A write with rows left keeps its member and is saved at its end, and a
     write beside an open query is saved at once (#657, #658)."""
@@ -184,14 +164,9 @@ def test_statements_that_overlap_on_a_handle_lose_no_write(cwal_set):
         assert _count(b, "select count(*) from t") == 4
 
 
-@pytest.mark.parametrize("protocol", ["cwal", "plain_wal"])
-def test_closing_a_write_early_says_why_it_was_not_saved(cwal_set, tmp_path, protocol):
+def test_closing_a_write_early_says_why_it_was_not_saved(cwal_set):
     """Closing a write with rows left commits it, and that can fail (#666)."""
-    path = cwal_set
-    if protocol == "plain_wal":
-        path = tmp_path / "plain.zova"
-        zova.Database.create(str(path), commit_protocol="plain_wal").close()
-    with zova.Database.open(str(path)) as db:
+    with zova.Database.open(cwal_set) as db:
         db.exec(
             "pragma foreign_keys = on; create table p(a primary key);"
             " create table c(a references p deferrable initially deferred)"

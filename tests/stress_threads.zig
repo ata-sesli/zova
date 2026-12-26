@@ -1,6 +1,6 @@
 //! Threaded multi-handle stress test (issue #265).
 //!
-//! For each configuration (a single file and a bound set, both in WAL mode)
+//! For each configuration (a single file and a bound set)
 //! a pool runs one writer thread, N reader threads and one notification
 //! thread for a fixed time. The writer commits generations (see
 //! stress_common.zig); readers check each read transaction against the model;
@@ -34,7 +34,6 @@ fn sleepMs(ms: i64) void {
 
 const Run = struct {
     pool: *zova.Pool,
-    config: common.Config,
     seed: u64,
     stop: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
@@ -91,8 +90,17 @@ fn writerLoop(run: *Run) !void {
             continue;
         };
         run.committed.store(gen, .release);
+        // The model needs this write before generation gen + 1.
+        while (true) {
+            common.writeStoreOnly(db, gen) catch |err| {
+                if (!isLockError(err)) return err;
+                _ = run.writer_retries.fetchAdd(1, .monotonic);
+                continue;
+            };
+            break;
+        }
         gen += 1;
-        if (run.config.journal == .wal and gen % 256 == 0) {
+        if (gen % 256 == 0) {
             _ = db.checkpoint(.passive) catch |err| if (!isLockError(err)) return err;
         }
     }
@@ -138,7 +146,7 @@ fn readerLoop(run: *Run, index: u32) !void {
 
 fn readOne(db: *zova.Database, run: *Run, random: std.Random, payload_buffer: []u8, violation: *common.Violation) !u64 {
     try db.begin();
-    const head = try common.checkView(db, allocator, run.config, run.seed, random, payload_buffer, violation);
+    const head = try common.checkView(db, allocator, run.seed, random, payload_buffer, violation);
     try db.rollback();
     return head;
 }
@@ -178,7 +186,7 @@ fn runConfig(root: []const u8, config: common.Config, seconds: i64, readers: u32
     try common.createSet(paths, config);
 
     const pool = try zova.Pool.open(allocator, paths.main, .{ .reader_count = readers, .busy_timeout_ms = 5000 });
-    var run: Run = .{ .pool = pool, .config = config, .seed = seed };
+    var run: Run = .{ .pool = pool, .seed = seed };
     var subscription = try pool.listen(common.notification_channel);
 
     const start = now();
@@ -225,7 +233,7 @@ fn runConfig(root: []const u8, config: common.Config, seconds: i64, readers: u32
         const payload_buffer = try allocator.alloc(u8, common.payload_buffer_len);
         defer allocator.free(payload_buffer);
         var violation: common.Violation = .{};
-        const result = common.verifyClosedSet(&db, allocator, config, seed, payload_buffer, &violation) catch |err| switch (err) {
+        const head = common.verifyClosedSet(&db, allocator, config, seed, payload_buffer, &violation) catch |err| switch (err) {
             error.StressViolation => {
                 run.fail("verify: {s}", .{violation.text()});
                 return report(&run, config, start);
@@ -233,7 +241,7 @@ fn runConfig(root: []const u8, config: common.Config, seconds: i64, readers: u32
             else => return err,
         };
         // Without a crash every member reached the last commit.
-        if (result.head != committed or result.cross_file_mismatch) run.fail("verify: head {d}, committed {d}, cross-file mismatch {}", .{ result.head, committed, result.cross_file_mismatch });
+        if (head != committed) run.fail("verify: head {d}, committed {d}", .{ head, committed });
     }
     return report(&run, config, start);
 }

@@ -110,7 +110,7 @@ pub fn runWithOptions(
     //   info, stats, objects, object, chunks, chunk,     read-only
     //     vectors, vector-collection, graphs, graph,
     //     graph-node, graph-neighbors, graph-walk, tables
-    //   check, doctor                                    read-only (a plain-WAL read-only
+    //   check, doctor                                    read-only (without CWAL a read-only
     //                                                      connection skips CHECK constraints,
     //                                                      so `check --deep` and `doctor`
     //                                                      verify them themselves, #526)

@@ -145,7 +145,6 @@ export type {
   BoundStoreInfo,
   CheckpointedMember,
   CheckpointModeName,
-  CommitProtocolName,
   ExtensionOptions,
   FormatCompatibilityName,
   FormatInfo,

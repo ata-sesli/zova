@@ -9,7 +9,6 @@ const Database = zova.Database;
 const Pool = pool_impl.Pool;
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -27,12 +26,11 @@ fn sleepMs(ms: i64) void {
     std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(ms), .clock = .awake }, io()) catch {};
 }
 
-/// Create a WAL database with one `records` row and return its path.
-fn createWalDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
+/// Create a database with one `records` row and return its path.
+fn createDatabase(buffer: []u8, sub_path: []const u8) ![:0]u8 {
     const path = try testingDbPath(buffer, sub_path, "pool.zova");
-    var db = try testingCreatePlain(path);
+    var db = try Database.create(path);
     defer db.deinit();
-    try db.exec("pragma journal_mode=wal");
     try db.exec("create table records(id integer primary key, body text not null)");
     try db.exec("insert into records(body) values('seed')");
     return path;
@@ -46,7 +44,7 @@ test "pool readers read in parallel while the writer holds an open transaction" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 3 });
     defer pool.deinit() catch unreachable;
@@ -93,7 +91,7 @@ test "pool checkout waits for a released reader and times out when none frees" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 1 });
     defer pool.deinit() catch unreachable;
@@ -121,11 +119,11 @@ test "pool checkout waits for a released reader and times out when none frees" {
     try std.testing.expect(got.load(.acquire));
 }
 
-test "pool writer is exclusive and its begin takes the write lock" {
+test "pool writer is exclusive and its immediate begin takes the write lock" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 1 });
     defer pool.deinit() catch unreachable;
@@ -134,9 +132,9 @@ test "pool writer is exclusive and its begin takes the write lock" {
     try std.testing.expectError(error.Busy, pool.acquireWriter(0));
     try std.testing.expectError(error.Busy, pool.acquireWriter(20));
 
-    // `begin` on the writer is immediate: another connection cannot take the
-    // write lock even though the transaction has not written yet.
-    try writer.begin();
+    // Another connection cannot take the write lock even though the
+    // transaction has not written yet.
+    try writer.beginImmediate();
     var other = try Database.open(path);
     defer other.deinit();
     try std.testing.expectError(error.Busy, other.beginImmediate());
@@ -153,7 +151,7 @@ test "pool release rolls back a transaction left open" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 1 });
     defer pool.deinit() catch unreachable;
@@ -181,7 +179,7 @@ test "pool readers are read-only and every handle gets the busy timeout" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     {
         const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 2 });
@@ -209,7 +207,7 @@ test "pool refuses in-memory databases, bad reader counts, and closing while che
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     try std.testing.expectError(error.InvalidArgument, Pool.open(std.testing.allocator, ":memory:", .{}));
     try std.testing.expectError(error.InvalidArgument, Pool.open(std.testing.allocator, path, .{ .reader_count = pool_impl.max_reader_count + 1 }));
@@ -231,7 +229,7 @@ test "pool handles share notifications, delivered after commit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 2 });
     defer pool.deinit() catch unreachable;
@@ -283,7 +281,7 @@ test "a pool handle passes no pending notification to its next user" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 1 });
     defer pool.deinit() catch unreachable;
     var sub = try pool.listen("records");
@@ -317,7 +315,7 @@ test "pool notifications publish and receive from several threads at once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
 
     const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 3 });
     defer pool.deinit() catch unreachable;

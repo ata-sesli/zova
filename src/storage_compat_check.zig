@@ -129,7 +129,7 @@ fn checkConversion(allocator: std.mem.Allocator, check: *Check, set: CurrentSet,
     var db = try zova.Database.open(destination);
     defer db.deinit();
     const mode = try db.kvGet(allocator, "settings", "mode");
-    check.record(db.commitProtocol() == .cwal and mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: migrates to a CWAL set with its data", .{set.members[0]});
+    check.record((try zova.classifyCommitProtocol(destination)) == .cwal2 and mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: migrates to a CWAL set with its data", .{set.members[0]});
 }
 
 fn hasMember(set: MigrationSet, suffix: []const u8) bool {
@@ -400,8 +400,13 @@ pub fn main(init: std.process.Init) !void {
             continue;
         };
 
+        const is_main = !try hasStoreRole(probe_path);
         const expected = if (info.format_version == current_format)
-            zova.FormatCompatibility.current
+            // A main file without CWAL needs a migration (#687).
+            if (is_main and cwal_set.available and try zova.classifyCommitProtocol(probe_path) == .plain_wal)
+                zova.FormatCompatibility.migratable
+            else
+                zova.FormatCompatibility.current
         else if (info.format_version >= minimum_format)
             zova.FormatCompatibility.migratable
         else
@@ -416,7 +421,7 @@ pub fn main(init: std.process.Init) !void {
         // Only a main database can be migrated and reopened on its own, so
         // coverage counts mains: a store fixture alone proves nothing about
         // the migration path for its format.
-        if (info.compatibility == .migratable and !try hasStoreRole(probe_path)) {
+        if (info.compatibility == .migratable and is_main) {
             try probed_main_formats.append(allocator, info.format_version);
             try migratable_mains.append(allocator, entry.name);
         }
@@ -447,6 +452,12 @@ pub fn main(init: std.process.Init) !void {
     for (migration_sets ++ refused_sets) |set| {
         for (migratable_mains.items, 0..) |name, index| {
             if (std.mem.eql(u8, name, set.members[0])) covered_mains.items[index] = true;
+        }
+    }
+    // `checkConversion` migrates these.
+    for (current_sets) |set| {
+        for (migratable_mains.items, 0..) |name, index| {
+            if (set.plain_wal and std.mem.eql(u8, name, set.members[0])) covered_mains.items[index] = true;
         }
     }
     check.heading("migration matrix coverage", .{});
@@ -599,19 +610,22 @@ pub fn main(init: std.process.Init) !void {
             check.record(result == error.UnsupportedZovaVersion, "{s}: cwal-2 set unsupported without CWAL", .{set.members[0]});
             continue;
         }
+        if (set.plain_wal and cwal_set.available) {
+            if (zova.Database.open(main_path)) |opened| {
+                var db = opened;
+                db.deinit();
+                check.fail("{s}: opens without CWAL", .{set.members[0]});
+            } else |err| check.record(err == error.MigrationRequired, "{s}: refused with MigrationRequired", .{set.members[0]});
+            try checkConversion(allocator, &check, set, dir, main_path);
+            continue;
+        }
         var db = zova.Database.open(main_path) catch |err| {
             check.fail("{s}: does not open ({s})", .{ set.members[0], @errorName(err) });
             continue;
         };
         defer db.deinit();
-        if (set.plain_wal) {
-            check.record(db.commitProtocol() == .plain_wal, "{s}: opens as a plain-WAL set", .{set.members[0]});
-        } else {
-            check.record(db.commitProtocol() == .cwal, "{s}: opens as a CWAL set", .{set.members[0]});
-        }
         const mode = try db.kvGet(allocator, "settings", "mode");
         check.record(mode.found and std.mem.eql(u8, mode.value, set.mode), "{s}: reads its data", .{set.members[0]});
-        if (set.plain_wal and cwal_set.available) try checkConversion(allocator, &check, set, dir, main_path);
     }
 
     check.heading("refused sets", .{});

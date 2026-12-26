@@ -1,17 +1,106 @@
 //! Shared test helpers for Zova implementation tests.
 
 const std = @import("std");
+const cwal_set = @import("database/cwal_set.zig");
 const fastcdc = @import("object_fastcdc.zig");
 const object = @import("object.zig");
 const sqlite = @import("sqlite.zig");
 const vector = @import("vector.zig");
 
-/// Create a plain-WAL database (#293), for a test of plain-WAL or plain
-/// SQLite behaviour (journal-mode switches, raw writes, several handles
-/// without CWAL), or of store management, which a CWAL set refuses until
-/// #295.
-pub fn testingCreatePlain(path: [:0]const u8) @import("zova.zig").Error!@import("zova.zig").Database {
-    return @import("zova.zig").Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+const plain_members_max = 1 + @import("database/types.zig").max_bound_store_slot;
+
+/// The members of a closed set, attached to one plain SQLite connection.
+const PlainSet = struct {
+    db: sqlite.Database,
+    schemas: [plain_members_max][:0]const u8 = undefined,
+    names: [plain_members_max][64]u8 = undefined,
+    kinds: [plain_members_max][32]u8 = undefined,
+    count: usize = 0,
+
+    fn open(self: *PlainSet, main: [:0]const u8) !void {
+        self.* = .{ .db = try .open(main) };
+        errdefer self.db.deinit();
+        self.schemas[0] = "main";
+        self.count = 1;
+        while (true) : (self.count += 1) {
+            var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const path = path: {
+                if (!try self.hasStores()) return;
+                var stmt = try self.db.prepare("select path, role, slot from main._zova_bound_stores order by slot limit 1 offset ?1");
+                defer stmt.deinit();
+                try stmt.bindInt64(1, @intCast(self.count - 1));
+                if (try stmt.step() != .row) return;
+                const role = stmt.columnText(1);
+                _ = try std.fmt.bufPrintSentinel(&self.kinds[self.count], "{s}", .{role[0 .. role.len - "_store".len]}, 0);
+                self.schemas[self.count] = try std.fmt.bufPrintSentinel(&self.names[self.count], "store_{d}", .{stmt.columnInt64(2)}, 0);
+                break :path try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{stmt.columnText(0)}, 0);
+            };
+            try self.db.attachDatabase(path, self.schemas[self.count]);
+        }
+    }
+
+    fn hasStores(self: *PlainSet) !bool {
+        var stmt = try self.db.prepare("select 1 from main.sqlite_schema where name = '_zova_bound_stores'");
+        defer stmt.deinit();
+        return try stmt.step() == .row;
+    }
+
+    fn exec(self: *PlainSet, comptime fmt: []const u8, args: anytype) !void {
+        var buffer: [512]u8 = undefined;
+        try self.db.exec(try std.fmt.bufPrintSentinel(&buffer, fmt, args, 0));
+    }
+
+    fn checkpoint(self: *PlainSet) !void {
+        for (self.schemas[0..self.count]) |schema| {
+            const result = try self.db.walCheckpoint(schema, .truncate);
+            try std.testing.expect(!result.busy and result.log_frames == 0);
+        }
+    }
+
+    /// What is only in a WAL stays there.
+    fn keepWal(self: *PlainSet) void {
+        _ = sqlite.c.sqlite3_db_config(self.db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    }
+};
+
+/// How far 2.0.0-alpha.1's switch from CWAL to plain WAL got.
+pub const PlainState = enum {
+    /// Its commit, which clears the header flag, is only in main's WAL.
+    flag_in_wal,
+    /// The members still have their marker tables.
+    markers_left,
+    done,
+};
+
+/// Turn the closed CWAL set at `main` into the plain-WAL set that Zova 1.6
+/// and 2.0.0-alpha.1 made, which this release only migrates (#687).
+pub fn testingMakePlain(main: [:0]const u8, state: PlainState) !void {
+    var set: PlainSet = undefined;
+    try set.open(main);
+    defer set.db.deinit();
+    // Plain WAL kept each store's epoch in main's binding row too.
+    for (set.schemas[1..set.count], set.kinds[1..set.count]) |schema, *kind| {
+        try set.exec("update main._zova_bound_stores set epoch = (select value from {s}._zova_meta where key = '{s}_epoch') where slot = {s}", .{ schema, std.mem.sliceTo(kind, 0), schema["store_".len..] });
+    }
+    try set.checkpoint();
+    if (state == .flag_in_wal) set.keepWal();
+    try set.db.exec("pragma main.application_id = 0");
+    if (state == .flag_in_wal) return;
+    try set.checkpoint();
+    if (state == .markers_left) return;
+    try @import("database/commit_protocol.zig").removeLeftovers(&set.db, set.schemas[0..set.count]);
+}
+
+/// Run alpha.1's switch to CWAL on the closed plain-WAL set at `main`, up to
+/// `stop`, or to its end. A crash point stops it as well.
+pub fn testingSwitchToCwal(main: [:0]const u8, stop: ?cwal_set.Step) !void {
+    var set: PlainSet = undefined;
+    try set.open(main);
+    defer set.db.deinit();
+    cwal_set.test_stop = stop;
+    defer cwal_set.test_stop = null;
+    const result = cwal_set.enable(&set.db, set.schemas[0..set.count]);
+    if (stop != null) try std.testing.expectError(error.Interrupt, result) else try result;
 }
 
 pub fn testingDbPath(buffer: []u8, sub_path: []const u8, filename: []const u8) ![:0]u8 {

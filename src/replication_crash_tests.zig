@@ -53,8 +53,6 @@ const standby = if (cwal_set.available) @import("replication_standby.zig") else 
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingSetReadOnly = @import("zova_test_support.zig").testingSetReadOnly;
 const testingChmod = @import("zova_test_support.zig").testingChmod;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const os = cwal.os;
 const Database = zova.Database;
@@ -1743,17 +1741,15 @@ const SetPaths = struct {
 fn createSet(paths: *const SetPaths, enabled: bool) !void {
     try zova.createVectorStore(paths.store);
     {
-        var db = try testingCreatePlain(paths.main);
+        var db = try Database.create(paths.main);
         defer db.deinit();
         try db.bindVectorStore(paths.store);
-        _ = try testingUseWal(&db);
         try db.exec("create table t(x); insert into t values (1), (2), (3)");
         try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
     }
     var db = try Database.open(paths.main);
     defer db.deinit();
-    try db.setCommitProtocol(.cwal);
     if (enabled) try db.enableReplication(.{});
 }
 
@@ -1799,7 +1795,7 @@ fn checkTransition(paths: *const SetPaths) !bool {
         var db = try Database.open(paths.main);
         defer db.deinit();
         enabled = db.replicationEnabled();
-        try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try testing.expect(db.cwal_conn != null);
         try testing.expectEqual(@as(i64, 3), try queryInt(&db, "select count(*) from t"));
         try testing.expect(try db.hasVectorCollection("v"));
         var vector = try db.getVector(testing.allocator, "v", "a");
@@ -7444,7 +7440,7 @@ const HeldBind = struct {
         defer testing.allocator.free(before);
         var holder: [32]u8 = undefined;
         _ = try std.fmt.bufPrint(&holder, "{x}", .{&first});
-        for (0..6) |call| {
+        for (0..5) |call| {
             errdefer std.debug.print("#755 refused call {d}\n", .{call});
             _ = zova.takeErrorDetail(error.Busy);
             switch (call) {
@@ -7452,12 +7448,9 @@ const HeldBind = struct {
                 1 => try testing.expectError(error.Busy, db.unbindNamedStore(.object, "spare")),
                 2 => try testing.expectError(error.Busy, db.splitNamedStore(.vector, "img", t.s.store)),
                 3 => if (t.replicated) continue else try testing.expectError(error.Busy, db.enableReplication(.{})),
-                4 => {
+                else => {
                     if (!t.replicated) continue;
                     if (db.disableReplication()) |_| return error.DisabledOverPrepare else |_| continue;
-                },
-                else => {
-                    if (db.setCommitProtocol(.plain_wal)) |_| return error.SwitchedOverPrepare else |_| continue;
                 },
             }
             // In round 1 the enable is refused for the other open handle.

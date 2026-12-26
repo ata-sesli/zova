@@ -43,17 +43,6 @@ test("prepared transactions: prepare, outcome, list, resolve with retries, forge
   try {
     db.setBusyTimeout(5000);
     db.exec("create table t(x)");
-    // A build without CWAL creates a plain WAL set and refuses to
-    // switch it.
-    try {
-      db.setCommitProtocol("cwal");
-    } catch (error) {
-      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
-        expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
-        return;
-      }
-      throw error;
-    }
     db.beginPreparable({ writes: ["main"] });
     db.exec("insert into t values (1)");
     const xid = new Uint8Array(16).fill(0x51);
@@ -156,17 +145,6 @@ test("prepared transactions: AsyncDatabase resolves, asks, lists and forgets", a
   const db = Database.create(path);
   try {
     db.exec("create table t(x)");
-    // A build without CWAL creates a plain WAL set and refuses to
-    // switch it.
-    try {
-      db.setCommitProtocol("cwal");
-    } catch (error) {
-      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
-        expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
-        return;
-      }
-      throw error;
-    }
     db.beginPreparable({ writes: ["main"] });
     db.exec("insert into t values (1)");
     db.prepareTransaction(new Uint8Array(16).fill(0x52));
@@ -230,17 +208,6 @@ test("an unknown token state is an error after the call completed, never a no vo
   const second = new Uint8Array(16).fill(0x62);
   const db = Database.create(path);
   try {
-    // A build without CWAL creates a plain WAL set and refuses to
-    // switch it.
-    try {
-      db.setCommitProtocol("cwal");
-    } catch (error) {
-      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
-        expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
-        return;
-      }
-      throw error;
-    }
     addon.prepareTransaction = function (xid) {
       real.prepareTransaction.call(this, xid);
       throw unknownState();

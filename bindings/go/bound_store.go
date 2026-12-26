@@ -108,8 +108,7 @@ type StoreMove struct {
 // has bound, StatusBoundStoreExists when another copy is at the recorded path,
 // StatusCommitSetNeedsRepair when commits were left behind there, a crash
 // interrupted a commit or a file is an older copy, StatusReplicationStandby for
-// a standby, and StatusMisuse for a set in plain WAL mode, whose stores are
-// bound again instead.
+// a standby, and StatusMigrationRequired for a set that does not use CWAL.
 func RelocateStores(path string, moves []StoreMove, busyTimeoutMS uint32) ([]int, error) {
 	cPath, err := cString("database path", path)
 	if err != nil {

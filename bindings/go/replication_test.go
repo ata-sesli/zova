@@ -35,23 +35,9 @@ func TestReplicationStatusesHaveTheirStableValuesAndNames(t *testing.T) {
 
 func TestEnableAndDisableReplicationOnACWALSet(t *testing.T) {
 	path := tempZovaPath(t, "replication")
-	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	db, err := Create(path)
 	must(t, err)
 	defer db.Close()
-	// Replication needs CWAL; a plain WAL set refuses it.
-	err = db.EnableReplication(ReplicationOptions{})
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
-	wantStatus(t, err, StatusMisuse, "enable on a plain WAL set")
-	wantStatus(t, db.DisableReplication(), StatusMisuse, "disable on a plain WAL set")
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
-	must(t, err)
 	must(t, db.Exec("create table rows(x); insert into rows values (1)"))
 	must(t, db.DisableReplication())
 	wantStatus(t, db.EnableReplication(ReplicationOptions{Policy: 9}), StatusInvalidArgument, "an unknown policy")
@@ -60,21 +46,12 @@ func TestEnableAndDisableReplicationOnACWALSet(t *testing.T) {
 	must(t, db.EnableReplication(ReplicationOptions{}))
 	must(t, db.Exec("insert into rows values (2)"))
 	must(t, db.DisableReplication())
-	protocol, err := db.CommitProtocol()
-	must(t, err)
-	if protocol != CommitProtocolCWAL {
-		t.Fatalf("protocol after disable: got %v", protocol)
-	}
 }
 
 func TestAStandbyWithoutABootstrapNeedsOne(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "standby.zova")
 	_, err := OpenStandby(path)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
 	wantStatus(t, err, StatusReplicationNeedsBootstrap, "open a standby that does not exist")
 	err = CreateStandby(path, filepath.Join(dir, "missing"))
 	wantStatus(t, err, StatusReplicationNeedsBootstrap, "create from a missing bootstrap")
@@ -89,21 +66,15 @@ func TestAStandbyWithoutABootstrapNeedsOne(t *testing.T) {
 
 func TestProducerCutsEnvelopesAndRemintStartsANewHistory(t *testing.T) {
 	path := tempZovaPath(t, "producer")
-	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	db, err := Create(path)
 	must(t, err)
 	defer db.Close()
 	// Any handle reports a status; a set without replication is not enabled.
 	status, err := db.ReplicationStatus()
 	must(t, err)
 	if status.Enabled || status.HistoryID != "" {
-		t.Fatalf("status of a plain set: %+v", status)
+		t.Fatalf("status without replication: %+v", status)
 	}
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
-	must(t, err)
 	must(t, db.Exec("create table rows(x); insert into rows values (1)"))
 	wantStatus(t, db.SetReplicationOptions(ReplicationOptions{}), StatusMisuse, "options without replication")
 	must(t, db.EnableReplication(ReplicationOptions{MinCutIntervalMs: 5}))
@@ -184,15 +155,9 @@ func TestCommitTokensRoundTripAndNameTheHistory(t *testing.T) {
 	}
 
 	path := tempZovaPath(t, "token")
-	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	db, err := Create(path)
 	must(t, err)
 	defer db.Close()
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
-	must(t, err)
 	must(t, db.Exec("create table rows(x)"))
 	_, err = db.CommitToken()
 	wantStatus(t, err, StatusMisuse, "a token without replication")
@@ -236,15 +201,9 @@ func TestExportShipWaitAcknowledgeAndPromote(t *testing.T) {
 	path := tempZovaPath(t, "source")
 	bootstrap := tempZovaPath(t, "bootstrap")
 	standbyPath := tempZovaPath(t, "standby")
-	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	db, err := Create(path)
 	must(t, err)
 	defer db.Close()
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
-	must(t, err)
 	must(t, db.Exec("create table rows(x); insert into rows values (1)"))
 	_, err = db.ExportBootstrap(bootstrap, "")
 	wantStatus(t, err, StatusMisuse, "an export without replication")

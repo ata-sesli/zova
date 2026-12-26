@@ -260,9 +260,7 @@ test "bound vector epoch failures roll back a single source operation inside cal
     defer a.free(main);
     const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/epoch-vectors.zova", .{tmp.sub_path}, 0);
     defer a.free(store);
-    // Plain WAL: the update of main's binding row, which CWAL does not make,
-    // is what fails here.
-    var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
+    var db = try zova.Database.create(main);
     defer db.deinit();
     try zova.createVectorStore(store);
     try db.bindVectorStore(store);
@@ -270,7 +268,7 @@ test "bound vector epoch failures roll back a single source operation inside cal
     try db.begin();
     try db.putVector("v", "earlier", .{ .f32 = &.{ 1, 2 } });
     const before = try maintenance.view(&db.sqlite_db, "vector_store.", "v");
-    try db.exec("create trigger injected_epoch_failure before update on _zova_bound_stores begin select raise(abort,'epoch fault'); end");
+    try db.exec("create trigger vector_store.injected_epoch_failure before update on _zova_meta when old.key='vector_epoch' begin select raise(abort,'epoch fault'); end");
     try std.testing.expectError(error.Constraint, db.putVector("v", "bad", .{ .f32 = &.{ 3, 4 } }));
     try std.testing.expect(!try db.hasVector("v", "bad"));
     try std.testing.expect(try db.hasVector("v", "earlier"));

@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use zova::{
-    create_store, CommitProtocol, CreateOptions, Database, OpenOptions, Pool, PoolOptions,
-    SharedDatabase, Status, Step, StoreRole, VectorCollectionOptions, VectorElementType,
-    VectorMetric, VectorValues,
+    create_store, Database, OpenOptions, Pool, PoolOptions, SharedDatabase, Status, Step,
+    StoreRole, VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -27,20 +26,13 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 /// A CWAL set of a main file with table `t` and a vector store with
-/// collection `v`, or `None` on a library without CWAL.
-fn cwal_set(name: &str) -> Option<PathBuf> {
+/// collection `v`.
+fn cwal_set(name: &str) -> PathBuf {
     let dir = temp_dir(name);
     let main = dir.join("main.zova");
     let vectors = dir.join("vectors.zova");
     create_store(StoreRole::Vector, &vectors).unwrap();
-    let mut db = Database::create_with_options(
-        &main,
-        CreateOptions {
-            commit_protocol: CommitProtocol::PlainWal,
-            ..CreateOptions::default()
-        },
-    )
-    .unwrap();
+    let mut db = Database::create(&main).unwrap();
     db.bind_store(StoreRole::Vector, &vectors).unwrap();
     db.exec("create table t(x)").unwrap();
     db.create_vector_collection(
@@ -52,18 +44,7 @@ fn cwal_set(name: &str) -> Option<PathBuf> {
         },
     )
     .unwrap();
-    match db.set_commit_protocol(CommitProtocol::Cwal) {
-        Ok(()) => Some(main),
-        Err(err) if err.status() == Some(Status::UnsupportedZovaVersion) => {
-            assert_ne!(
-                std::env::var("ZOVA_REQUIRE_CWAL").as_deref(),
-                Ok("1"),
-                "ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL"
-            );
-            None
-        }
-        Err(err) => panic!("switch to CWAL: {err}"),
-    }
+    main
 }
 
 fn open(path: &PathBuf, busy_timeout_ms: u32) -> Database {
@@ -93,9 +74,7 @@ fn put_vector(db: &mut Database, id: &str) -> zova::Result<()> {
 
 #[test]
 fn writers_on_disjoint_members_commit_while_another_holds_a_member() {
-    let Some(path) = cwal_set("disjoint") else {
-        return;
-    };
+    let path = cwal_set("disjoint");
     let mut a = open(&path, 50);
     let mut b = open(&path, 50);
     a.begin().unwrap();
@@ -130,9 +109,7 @@ fn writers_on_disjoint_members_commit_while_another_holds_a_member() {
 
 #[test]
 fn a_forced_conflict_returns_conflict_until_the_rollback() {
-    let Some(path) = cwal_set("conflict") else {
-        return;
-    };
+    let path = cwal_set("conflict");
     let mut a = open(&path, 0);
     let mut b = open(&path, 0);
     a.begin().unwrap();
@@ -152,9 +129,7 @@ fn a_forced_conflict_returns_conflict_until_the_rollback() {
 
 #[test]
 fn begin_immediate_makes_another_writer_wait_then_fail_with_busy() {
-    let Some(path) = cwal_set("immediate") else {
-        return;
-    };
+    let path = cwal_set("immediate");
     let mut a = open(&path, 0);
     let mut b = open(&path, 50);
     a.begin_immediate().unwrap();
@@ -169,9 +144,7 @@ fn begin_immediate_makes_another_writer_wait_then_fail_with_busy() {
 
 #[test]
 fn the_65th_read_write_handle_returns_busy() {
-    let Some(path) = cwal_set("limit") else {
-        return;
-    };
+    let path = cwal_set("limit");
     let writers: Vec<Database> = (0..64).map(|_| open(&path, 0)).collect();
     let err = Database::open_with_options(&path, OpenOptions::default()).unwrap_err();
     assert_eq!(err.status(), Some(Status::Busy));
@@ -190,7 +163,7 @@ fn the_65th_read_write_handle_returns_busy() {
 
 #[test]
 fn pool_writers_begin_optimistically_and_write_disjoint_members_in_parallel() {
-    let Some(path) = cwal_set("pool") else { return };
+    let path = cwal_set("pool");
     let options = PoolOptions {
         reader_count: 1,
         writer_count: 2,
@@ -241,42 +214,11 @@ fn pool_writers_begin_optimistically_and_write_disjoint_members_in_parallel() {
     assert_eq!(count(&mut reader, "select count(*) from t"), 1);
 }
 
-#[test]
-fn a_plain_wal_pool_keeps_one_writer() {
-    let dir = temp_dir("plain-pool");
-    let path = dir.join("main.zova");
-    drop(
-        Database::create_with_options(
-            &path,
-            CreateOptions {
-                commit_protocol: CommitProtocol::PlainWal,
-                ..CreateOptions::default()
-            },
-        )
-        .unwrap(),
-    );
-    for writer_count in [2, 65] {
-        let err = Pool::open(
-            &path,
-            PoolOptions {
-                writer_count,
-                ..PoolOptions::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.status(), Some(Status::InvalidArgument));
-    }
-    let pool = Pool::open(&path, PoolOptions::default()).unwrap();
-    assert_eq!(pool.writer_count(), 1);
-}
-
 /// A write with rows left keeps its member and is saved at its end, and a
 /// write beside an open query is saved at once (#657, #658).
 #[test]
 fn statements_that_overlap_on_a_shared_handle_lose_no_write() {
-    let Some(path) = cwal_set("overlap") else {
-        return;
-    };
+    let path = cwal_set("overlap");
     let options = OpenOptions {
         busy_timeout_ms: 50,
         ..OpenOptions::default()
@@ -315,9 +257,7 @@ fn statements_that_overlap_on_a_shared_handle_lose_no_write() {
 /// from its start, and takes no later write with it (#688).
 #[test]
 fn a_refused_statement_runs_again_and_loses_no_write() {
-    let Some(path) = cwal_set("refused") else {
-        return;
-    };
+    let path = cwal_set("refused");
     let options = OpenOptions {
         busy_timeout_ms: 50,
         ..OpenOptions::default()

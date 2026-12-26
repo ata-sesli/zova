@@ -9,13 +9,10 @@
 //!                                             the stop file exists
 //!   verify <dir> <config> <seed>              check the closed set
 //!
-//! Exit status: 0 ok, 1 invariant violated, 3 (verify only) the files of a
-//! bound WAL set ended at different commits, the documented limit of WAL
-//! without the cross-file commit protocol.
+//! Exit status: 0 ok, 1 invariant violated.
 //!
-//! A CWAL set has one read-write handle, so its readers open read-only, and
-//! after the writer is killed mid-commit they fail with `CommitSetBroken`
-//! until every handle closes; they count that and go on until stopped.
+//! Readers open read-only. After the writer is killed inside a commit they can
+//! fail with `CommitSetBroken`; they count that and go on until stopped.
 
 const std = @import("std");
 const zova = @import("zova");
@@ -61,7 +58,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("writer: start at gen {d}\n", .{gen});
         // A kill can fall between a generation's commit and its store-only
         // write; redo that write first, so the model holds at gen.
-        if (config.journal == .cwal and gen > 1) try common.writeStoreOnly(&db, gen - 1);
+        if (gen > 1) try common.writeStoreOnly(&db, gen - 1);
         while (true) {
             writeOne(&db, seed, gen, payload_buffer) catch |err| {
                 db.rollback() catch {};
@@ -69,7 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return err;
             };
             // The model needs this write before generation gen + 1.
-            while (config.journal == .cwal) {
+            while (true) {
                 common.writeStoreOnly(&db, gen) catch |err| {
                     if (isLockError(err)) continue;
                     return err;
@@ -83,9 +80,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (std.mem.eql(u8, role, "reader")) {
         if (args.len != 6) return error.InvalidArgument;
-        // A read-write handle, as the writer's would be. A CWAL set allows
-        // one read-write handle, the writer's.
-        var db = try zova.Database.openWithOptions(paths.main, .{ .read_only = config.journal == .cwal, .busy_timeout_ms = 5000 });
+        var db = try zova.Database.openWithOptions(paths.main, .{ .read_only = true, .busy_timeout_ms = 5000 });
         defer db.deinit();
         // Tell the runner this handle is open; it starts the writer after
         // every reader is ready.
@@ -97,7 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
         var broken: u64 = 0;
         var last_head: u64 = 0;
         while (!exists(args[5])) {
-            const head = readOne(&db, config, seed, prng.random(), payload_buffer, &violation) catch |err| {
+            const head = readOne(&db, seed, prng.random(), payload_buffer, &violation) catch |err| {
                 db.rollback() catch {};
                 if (err == error.StressViolation) {
                     std.debug.print("reader: VIOLATION {s}\n", .{violation.text()});
@@ -107,7 +102,7 @@ pub fn main(init: std.process.Init) !u8 {
                     busy += 1;
                     continue;
                 }
-                if (err == error.CommitSetBroken and config.journal == .cwal) {
+                if (err == error.CommitSetBroken) {
                     broken += 1;
                     continue;
                 }
@@ -125,26 +120,17 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (std.mem.eql(u8, role, "verify")) {
-        var db = zova.Database.open(paths.main) catch |err| {
-            // Open accepts a plain WAL set whose store epochs differ from
-            // main's after a kill, so this is not expected; it is counted,
-            // not treated as a violation, so a run reports how often.
-            if (err == error.BoundStoreInvalid and !config.consistentAcrossFiles()) {
-                std.debug.print("verify: open refused the set (BoundStoreInvalid), files at different commits\n", .{});
-                return 3;
-            }
-            return err;
-        };
+        var db = try zova.Database.open(paths.main);
         defer db.deinit();
-        const result = common.verifyClosedSet(&db, allocator, config, seed, payload_buffer, &violation) catch |err| switch (err) {
+        const head = common.verifyClosedSet(&db, allocator, config, seed, payload_buffer, &violation) catch |err| switch (err) {
             error.StressViolation => {
                 std.debug.print("verify: VIOLATION {s}\n", .{violation.text()});
                 return 1;
             },
             else => return err,
         };
-        std.debug.print("verify: head {d}{s}\n", .{ result.head, if (result.cross_file_mismatch) ", files at different commits" else "" });
-        return if (result.cross_file_mismatch) 3 else 0;
+        std.debug.print("verify: head {d}\n", .{head});
+        return 0;
     }
     return error.InvalidArgument;
 }
@@ -155,9 +141,9 @@ fn writeOne(db: *zova.Database, seed: u64, gen: u64, payload_buffer: []u8) !void
     try db.commit();
 }
 
-fn readOne(db: *zova.Database, config: common.Config, seed: u64, random: std.Random, payload_buffer: []u8, violation: *common.Violation) !u64 {
+fn readOne(db: *zova.Database, seed: u64, random: std.Random, payload_buffer: []u8, violation: *common.Violation) !u64 {
     try db.begin();
-    const head = try common.checkView(db, allocator, config, seed, random, payload_buffer, violation);
+    const head = try common.checkView(db, allocator, seed, random, payload_buffer, violation);
     try db.rollback();
     return head;
 }
