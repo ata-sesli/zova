@@ -1,5 +1,5 @@
-//! A begin inside an open transaction (#496): it fails as in SQLite, under
-//! plain WAL and CWAL alike, and leaves the open transaction as it was: its
+//! A begin inside an open transaction (#496): it fails as in SQLite, in a
+//! file and in memory, and leaves the open transaction as it was: its
 //! writes, its savepoints, its strategy, its footprint and its locks. The
 //! same holds for every other Zova call that needs none open; those fail
 //! with `ObjectTransactionActive` (#418).
