@@ -1087,7 +1087,7 @@ pub fn build(b: *std.Build) void {
         // Two parts, one per CI job on Windows, where the whole suite could
         // reach a job's 60 minutes (#644).
         for ([_][]const []const u8{
-            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_copy_crash_tests" },
+            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_copy_crash_tests", "database_store_file_safety_tests" },
             &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_open_statement_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{

@@ -3956,6 +3956,9 @@ pub const Options = struct {
     /// claim it (#710, `Claim`). Null: whoever finds a store unowned claims
     /// it.
     peek: ?PeekFn = null,
+    /// Tells a store that this set moved with from one it shares with
+    /// another set (#632, `Conn.mayTake`). Null: not asked.
+    shares: ?SharesFn = null,
     /// Main's database file could not be read, so its rows are not known.
     rows_unread: bool = false,
 };
@@ -4034,6 +4037,12 @@ pub const Peek = struct {
 /// WAL holds frames, else through a connection of the function's own that
 /// ignores the WAL.
 pub const PeekFn = *const fn (path: [:0]const u8, owner: ?*c.sqlite3, out: *Peek) Error!void;
+
+/// Whether the database at `other` lists the store at `path`, this very
+/// file, by the binding the store has now, and `binding` is that one (null:
+/// whichever). Then `conn`'s main, which lists it too, is a file copy of
+/// that database. Busy if that database is being opened or closed.
+pub const SharesFn = *const fn (conn: *Conn, path: [:0]const u8, binding: ?*const BindingId, other: [:0]const u8) Error!bool;
 
 /// Read the 32-byte id of the store at slot `s` (never main) into `out`, in
 /// `conn`'s open transaction; false when it is missing or unreadable
@@ -4287,6 +4296,7 @@ pub const Conn = struct {
     /// since: the last refresh did not attach them (#710).
     left_alone: u32 = 0,
     peek: ?PeekFn = null,
+    shares: ?SharesFn = null,
     set_hash: u64 = 0,
     /// Open/close gate (`-gate`), held exclusively while this handle opens
     /// (until SQLite has mapped every member's wal-index) or closes.
@@ -4573,6 +4583,7 @@ pub const Conn = struct {
             .missing = options.missing,
             .relocation = options.relocation,
             .peek = options.peek,
+            .shares = options.shares,
             .rows_unread = options.rows_unread,
             .archives = options.replication,
         };
@@ -6297,6 +6308,9 @@ pub const Conn = struct {
         file,
         /// A row that main lists now.
         row: Row,
+        /// A store of a relocation, which compares its rows' bindings itself
+        /// and says more, with the binding of main's row, if read already.
+        relocated: ?BindingId,
 
         const Row = struct {
             /// Its binding's id.
@@ -6315,6 +6329,9 @@ pub const Conn = struct {
         held,
         /// Nobody has it open, and it is another set's by its record.
         recorded,
+        /// As `recorded`, and the other set lists it by the same binding, so
+        /// one main is a file copy of the other (#632).
+        shared,
         /// Not refused: claimed, with the record of another set kept
         /// (`Claim.Row.deferred`).
         unrecorded,
@@ -6336,12 +6353,12 @@ pub const Conn = struct {
         const text = (try readRecord(fd, &buf)) orelse return .none;
         if (std.mem.eql(u8, text, id)) return .ours;
         const record = OwnerRecord.parse(text) orelse return .none;
-        if (std.mem.eql(u8, record.path, conn.paths[0])) return .ours;
+        if (std.mem.eql(u8, record.path, conn.paths[0]) and !fault.mutated("shared-with-itself")) return .ours;
         var path_buf: [1300]u8 = undefined;
         const path = bufPrintZ(&path_buf, "{s}", .{record.path}) catch return .none;
         const there = os.fileId(path.ptr) catch |err| if (err == error.NotFound) null else return .other;
         if (conn.main_id) |main| {
-            if (there) |other| if (other.same(main)) return .ours;
+            if (there) |other| if (other.same(main) and !fault.mutated("shared-with-itself")) return .ours;
             // Main was renamed, and perhaps another database took its name.
             // The recorded database existed when the record was written, so a
             // main created after that only got a deleted one's inode number.
@@ -6385,38 +6402,66 @@ pub const Conn = struct {
     }
 
     /// Whether this handle may claim the store at `path`, which nobody holds
-    /// and whose record does not name this set, as `claim` says. The caller holds
-    /// the store's gate and its ownership exclusively. It changes no file.
+    /// and whose record, in `fd`, does not name this set, as `claim` says. The
+    /// caller holds the store's gate and its ownership exclusively. It changes
+    /// no file.
     /// `ProtocolViolation`, with the store in `unclaimed`, when nothing shows
     /// whose the store is.
-    fn mayTake(conn: *Conn, path: [:0]const u8, claim: Claim, recorded: Recorded) Error!bool {
-        if (recorded == .none and claim != .key) return true;
+    fn mayTake(conn: *Conn, path: [:0]const u8, claim: Claim, recorded: Recorded, fd: c_int) Error!Taking {
+        if (recorded == .none and claim != .key) return .yes;
         switch (claim) {
-            .any, .bind => return true,
+            .any, .bind => return .yes,
             // The list may be old: `addWalListed`, or a refresh, decides by
             // main's list as it is now.
-            .file => return false,
+            .file => return .no,
             .row => |row| {
                 const binding = row.binding;
-                // This set was moved, or it and its copy both list the store.
                 const found = (try conn.peekStore(path)).seen.binding;
-                if (binding == null or found == null) return recorded == .gone;
-                return std.mem.eql(u8, &found.?, &binding.?);
+                if (binding == null or found == null) return if (recorded == .gone) .yes else .no;
+                if (!std.mem.eql(u8, &found.?, &binding.?)) return .no;
+                // This set was moved, or main is a file copy of the one that
+                // the record names, and a commit here would be torn there.
+                return if (try conn.sharesStore(path, &binding.?, recorded, fd)) .shared else .yes;
             },
+            .relocated => |binding| return if (!fault.mutated("relocate-shared") and try conn.sharesStore(path, if (binding) |*id| id else null, recorded, fd)) .shared else .yes,
             .key => {
-                if (recorded == .other) return false;
+                if (recorded == .other) return .no;
                 // The database was moved after its bind died, or another one
                 // that took the store was. The bind left the marker at 0
                 // (`prepareStore`), and only its activation writes frames.
                 const store = try conn.peekStore(path);
-                if (!store.frames and store.seen.marker.txn != 0) return false;
-                if (recorded == .none) return true;
-                if (!store.frames and (!store.protected or store.seen.binding == null)) return true;
+                if (!store.frames and store.seen.marker.txn != 0) return .no;
+                if (recorded == .none) return .yes;
+                if (!store.frames and (!store.protected or store.seen.binding == null)) return .yes;
                 conn.log("{s}: listed by a dead bind, last claimed by a database that is gone", .{path});
                 unclaimed.set(path);
                 return error.ProtocolViolation;
             },
         }
+    }
+
+    const Taking = enum { yes, no, shared };
+
+    /// Whether the set that the record in `fd` names still has the store at
+    /// `path` (`SharesFn`).
+    fn sharesStore(conn: *Conn, path: [:0]const u8, binding: ?*const BindingId, recorded: Recorded, fd: c_int) Error!bool {
+        const shares = conn.shares orelse return false;
+        if (recorded == .gone and fault.mutated("shared-with-gone")) return true;
+        if (recorded != .other or fault.mutated("shared-store-taken")) return false;
+        var text_buf: [1300]u8 = undefined;
+        const record = OwnerRecord.parse(try readRecord(fd, &text_buf) orelse return false) orelse return false;
+        var buf: [1300]u8 = undefined;
+        return shares(conn, path, binding, bufPrintZ(&buf, "{s}", .{record.path}) catch return error.Io);
+    }
+
+    /// As `sharesStore`, for a store that another set has open.
+    fn sharesHeld(conn: *Conn, path: [:0]const u8, binding: ?BindingId) Error!bool {
+        const shares = conn.shares orelse return false;
+        const own = binding orelse return false;
+        var record_buf: [1300]u8 = undefined;
+        const other = try recordedOwner(path, &record_buf) orelse return false;
+        var buf: [1300]u8 = undefined;
+        return shares(conn, path, &own, bufPrintZ(&buf, "{s}", .{other}) catch return error.Io);
     }
 
     const Peeked = struct { seen: Peek, frames: bool, protected: bool };
@@ -6446,16 +6491,16 @@ pub const Conn = struct {
     /// the member: that set's last process may be a dead one.
     fn acquireMember(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
-        // A relocation compares its rows' bindings itself, and says more.
         const as: Claim = switch (claim) {
-            .any, .bind => claim,
+            .any, .bind, .relocated => claim,
             .key => if (conn.peek == null) .any else claim,
-            .file, .row => if (conn.peek == null or conn.relocation != null) .any else claim,
+            .file => if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = null } else claim,
+            .row => |row| if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = row.binding } else claim,
         };
         while (true) {
             refused.* = .busy;
             return conn.acquireMemberOnce(path, id, as, refused) catch |err| {
-                if (err != error.MemberOwned or refused.* == .recorded or monotonicNs() >= deadline) return err;
+                if (err != error.MemberOwned or refused.* == .recorded or refused.* == .shared or monotonicNs() >= deadline) return err;
                 os.sleepUs(1000);
                 continue;
             };
@@ -6476,12 +6521,15 @@ pub const Conn = struct {
             // Test mutation: claim first, as before #710.
             if (claim != .any and !fault.mutated("claim-before-record")) switch (try conn.recordedSet(fd, id)) {
                 .ours => {},
-                else => |recorded| if (!try conn.mayTake(path, claim, recorded)) {
-                    refused.* = .recorded;
-                    return error.MemberOwned;
-                } else if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
-                    refused.* = .unrecorded;
-                    return fd;
+                else => |recorded| switch (try conn.mayTake(path, claim, recorded, fd)) {
+                    .no, .shared => |taking| {
+                        refused.* = if (taking == .shared) .shared else .recorded;
+                        return error.MemberOwned;
+                    },
+                    .yes => if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
+                        refused.* = .unrecorded;
+                        return fd;
+                    },
                 },
             };
             const wrote = os.pwrite(fd, id.ptr, id.len, 0);
@@ -6756,13 +6804,19 @@ pub const Conn = struct {
             const fd = conn.acquireMember(path, id, if (row) .{ .row = .{ .binding = listing.bindings[s], .deferred = true } } else .key, &refused) catch |err| {
                 if (err != error.MemberOwned) return err;
                 conn.log("slot {d}: {s} listed in main's WAL is owned by another set", .{ s, path });
+                if (row and conn.relocation == null and !fault.mutated("shared-refused-late") and (refused == .shared or refused == .held and try conn.sharesHeld(path, listing.bindings[s]))) {
+                    // Nothing was changed yet: the list may only be in main's
+                    // WAL, and recovery would drop that activation (`taken`).
+                    shared.set(path);
+                    return err;
+                }
                 conn.leaveOut(s, path);
                 listing.paths[s] = null;
                 // Another set bound the store, so this activation never
                 // reached it, or the store has no part of it left: like a
                 // commit one of its members lacks, recovery drops it.
                 const file_row = conn.rows_unread or conn.file_rows & slotBit(s) != 0;
-                if (row and !file_row and !conn.archives and refused != .busy and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
+                if (row and !file_row and !conn.archives and conn.relocation == null and refused != .busy and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
                 continue;
             };
             conn.owned_elsewhere &= ~slotBit(s);
@@ -12838,6 +12892,10 @@ pub threadlocal var unclaimed: StorePath = .{};
 /// The store of another set that made this thread's last recovery fail with
 /// `MemberOwned`: a commit that recovery keeps needs it.
 pub threadlocal var elsewhere: StorePath = .{};
+
+/// The store that made this thread's last open fail with `MemberOwned`: the
+/// set that its record names lists it as well (#632).
+pub threadlocal var shared: StorePath = .{};
 
 /// The store that made this thread's last recovery fail with
 /// `ProtocolViolation`: another set's bind reset its marker, and a commit

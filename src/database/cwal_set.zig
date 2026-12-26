@@ -593,6 +593,7 @@ pub fn mapError(err: anyerror) Error {
         filesystem.setDetail(error.CommitSetNeedsRepair, "another database's bind of {s}, a store of this database, was interrupted or failed after this database stopped without closing, so Zova cannot tell whether this database's last commit is whole; nothing was changed; copy out what the files hold with zova salvage", .{path});
     };
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
+    if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
     return switch (err) {
         error.Sqlite => error.SqliteError,
         error.Io => error.CantOpen,
@@ -829,6 +830,7 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
             .missing = members.missing,
             .relocation = if (relocation) |r| &r.engine else null,
             .peek = if (is_standby) null else peekStore,
+            .shares = if (is_standby) null else sharesStore,
             .rows_unread = members.rows_unread,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
@@ -961,8 +963,16 @@ fn checkOwnedElsewhere(conn: *Conn) Error!void {
     }
 }
 
-fn ownedElsewhereDetail(path: []const u8) void {
+pub fn ownedElsewhereDetail(path: []const u8) void {
     filesystem.setDetail(error.MemberOwned, "{s}, which this database lists as its store, is bound to another database; put this database's own copy of the store back, or copy out what this database holds with zova salvage", .{path});
+}
+
+/// The store at `path` is listed by the database that its record names and
+/// by the one that was to use it (#632).
+pub fn sharedStoreDetail(path: []const u8) void {
+    var buffer: [1300]u8 = undefined;
+    const other = (cwal.Conn.recordedOwner(path, &buffer) catch null) orelse "another database";
+    filesystem.setDetail(error.MemberOwned, "{s} is also a store of {s}: one of the two databases is a file copy of the other, and a store file belongs to one database; to copy a database, use zova backup; to keep this copy, copy each store file and give it the copies with zova relocate-stores; or remove {s} if it is no longer used", .{ path, other, other });
 }
 
 /// Under the gate, so no membership change is in progress: bring the
@@ -2197,19 +2207,39 @@ fn refuseListedStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
     // moved keeps its store: this bind changes the store's binding, so that
     // database's open fails.
     const other = (conn.claimedBefore(slot, &buffer) catch |err| return mapError(err)) orelse return;
-    switch (listsStore(conn, other, path) catch .unclear) {
+    switch (listsStore(conn, other, path, null) catch .unclear) {
         .no => return,
-        .yes => filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other }),
+        .yes, .absent => filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other }),
         .unclear => filesystem.setDetail(error.MemberOwned, "{s} was last a store of {s}, and it is not certain that this database no longer lists it; the store was not bound; open {s} once, close it, and bind the store again, or move the file away if it is not that database", .{ path, other, other }),
     }
     return error.MemberOwned;
 }
 
-const Listed = enum { no, yes, unclear };
+/// `absent`: by a path where no file is.
+const Listed = enum { no, yes, absent, unclear };
+
+/// `cwal.Options.shares`. A database that cannot be read says nothing.
+fn sharesStore(conn: *Conn, path: [:0]const u8, binding: ?*const cwal.BindingId, other: [:0]const u8) cwal.Error!bool {
+    const listed = listsStore(conn, other, path, binding) catch |err| return if (err == error.Busy) error.Busy else false;
+    return listed == .yes or listed == .absent and mutated("shared-by-absent");
+}
+
+/// Whether the file at `old`, where main's row still leads, is a store of
+/// the database that its record names (`listsStore`), so not this set's.
+pub fn othersStore(conn: *Conn, old: [:0]const u8) Error!bool {
+    var buffer: [1300]u8 = undefined;
+    const recorded = (cwal.Conn.recordedOwner(old, &buffer) catch |err| return mapError(err)) orelse return false;
+    if (std.mem.eql(u8, recorded, conn.paths[0])) return false;
+    var other_buffer: [1300]u8 = undefined;
+    const other = std.fmt.bufPrintSentinel(&other_buffer, "{s}", .{recorded}, 0) catch return error.CantOpen;
+    if (cwal.fileId(other)) |file| if (conn.main_id) |main| if (file.same(main)) return false;
+    return sharesStore(conn, old, null, other) catch |err| mapError(err);
+}
 
 /// Whether the closed or dead database at `main` lists the store at `path`,
-/// as its next open would find it. An error means unclear.
-fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8) !Listed {
+/// as its next open would find it, and by the binding `expected`, if given.
+/// An error means unclear.
+fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8, expected: ?*const cwal.BindingId) !Listed {
     const binding = blk: {
         var store = try openQuietly(path);
         defer store.deinit();
@@ -2219,6 +2249,7 @@ fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8) !Listed {
         defer allocator.free(value);
         break :blk if (isValidStoreId(value)) value[0..64].* else return .no;
     };
+    if (expected) |id| if (!std.mem.eql(u8, id, &binding)) return .no;
     const visit = try cwal.Visit.begin(main, conn.wait_ms);
     defer visit.end();
     var db = try openQuietly(main);
@@ -2247,10 +2278,15 @@ fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8) !Listed {
             .path = stmt.columnText(3),
         }, &path_buffer), 0);
         rows[@intCast(slot)] = listed;
-        if (!std.mem.eql(u8, stmt.columnText(5), &binding)) continue;
+        if (!std.mem.eql(u8, stmt.columnText(5), &binding) and !mutated("shared-any-binding")) continue;
         // A copy of a store that is still at its path is not that store.
-        const there = cwal.os.fileId(listed.ptr) catch |err| if (err == error.NotFound) return .yes else return err;
-        if (there.same(this)) return .yes;
+        const there = cwal.os.fileId(listed.ptr) catch |err| if (err == error.NotFound) null else return err;
+        if (there) |file| if (file.same(this) or mutated("shared-any-file")) return .yes;
+        // The processes that use that database may have another directory.
+        var beside_buffer: [max_path_bytes + 1]u8 = undefined;
+        const beside = if (std.fs.path.isAbsolute(listed)) null else cwal.os.fileId((try std.fmt.bufPrintSentinel(&beside_buffer, "{s}/{s}", .{ routing.main_dir, listed }, 0)).ptr) catch |err| if (err == error.NotFound) null else return err;
+        if (beside) |file| if (file.same(this)) return .yes;
+        if (there == null and beside == null) return .absent;
     }
     // An open handle would hold the store if it still listed it.
     if (visit.live or mutated("listed-torn-unbind")) return .no;

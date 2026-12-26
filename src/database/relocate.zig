@@ -166,7 +166,10 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
     for (rows.items) |*row| {
         for (self.moves) |move| {
             if (row.kind == move.kind and std.mem.eql(u8, row.name, move.name)) break;
-        } else try bound_stores.ensureStoreExists(row.kind.role(), row.name, row.path);
+        } else {
+            try bound_stores.ensureStoreExists(row.kind.role(), row.name, row.path);
+            if (!conn.has(row.slot) and conn.owned_elsewhere & (@as(u32, 1) << @intCast(row.slot)) != 0) return refuseShared(row.path, row);
+        }
     }
 }
 
@@ -178,7 +181,7 @@ fn findRow(rows: []const bound_stores.BoundStoreRow, move: StoreMove) ?*const bo
 /// Check one move against its `row`, whose path is the recorded one.
 fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sqlite3, move: StoreMove, row: *const bound_stores.BoundStoreRow) Error!void {
     const slot = row.slot;
-    if (!conn.has(slot)) return if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) != 0) error.MemberOwned else error.CantOpen;
+    if (!conn.has(slot)) return if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) != 0) refuseShared(move.path, row) else error.CantOpen;
     var store: sqlite.Database = .{ .handle = owners[slot] orelse return error.ReadOnly };
     const store_id = move.kind.validateStandaloneAlloc(allocator, &store) catch |err| return switch (err) {
         error.NoMemory, error.Busy => err,
@@ -193,12 +196,21 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
         filesystem.setDetail(error.BoundStoreInvalid, "{s} is a copy of the {s} \"{s}\" from before it was last bound", .{ move.path, move.kind.role(), move.name });
         return error.BoundStoreInvalid;
     }
-    try checkOldPath(move, row.path, store_id);
+    try checkOldPath(conn, move, row.path, store_id);
+}
+
+/// Another set has the file at `path` of the store `row` open, or lists it
+/// by the same binding (#632).
+fn refuseShared(path: []const u8, row: *const bound_stores.BoundStoreRow) Error {
+    const taken = cwal_set.takenStore(path, row.bound_set_id) catch true;
+    if (taken) cwal_set.ownedElsewhereDetail(path) else cwal_set.sharedStoreDetail(path);
+    return error.MemberOwned;
 }
 
 /// The recorded path `old` must not hold what the new file may lack: another
-/// copy of the store, or a WAL that was left behind.
-fn checkOldPath(move: StoreMove, old: []const u8, store_id: []const u8) Error!void {
+/// copy of the store, or a WAL that was left behind. Neither counts if the
+/// file is a store of the database that this one is a file copy of (#632).
+fn checkOldPath(conn: *cwal.Conn, move: StoreMove, old: []const u8, store_id: []const u8) Error!void {
     var old_buffer: [max_path_bytes + 1]u8 = undefined;
     const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
     if (cwal.fileId(old_z)) |file| {
@@ -210,6 +222,7 @@ fn checkOldPath(move: StoreMove, old: []const u8, store_id: []const u8) Error!vo
         };
         defer if (old_id) |id| allocator.free(id);
         if (old_id != null and std.mem.eql(u8, old_id.?, store_id)) {
+            if (!mutated("relocate-original-in-way") and try cwal_set.othersStore(conn, old_z)) return;
             filesystem.setDetail(error.BoundStoreExists, "the recorded path {s} also holds a copy of the {s} \"{s}\"; keep the newer file and remove the other", .{ old, move.kind.role(), move.name });
             return error.BoundStoreExists;
         }

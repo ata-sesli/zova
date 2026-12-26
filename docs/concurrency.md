@@ -256,7 +256,7 @@ On a CWAL set (see below), four more errors can occur:
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. If a query of an ended transaction is still open, finish or close it first ([overlapping statements](#statements-that-overlap-on-one-handle)). |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it says that another database's bind reset a store's commit marker, copy out what the files hold with `zova salvage`. If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
-| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back, or copy out what this database holds with `zova salvage`, which leaves that store out and names it. A bind returns it for a store that another database still lists: unbind it there first. |
+| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back, or copy out what this database holds with `zova salvage`, which leaves that store out and names it. If the message says that one database is a file copy of the other, see [a file copy of the main database](#cross-file-commit-protocol). A bind returns it for a store that another database still lists: unbind it there first. |
 
 ## Bound stores
 
@@ -476,6 +476,24 @@ with the calls below.
   were not moved or written since. Otherwise it fails with
   `CommitSetNeedsRepair`: the bind removed the marker that shows whether the
   store's last commit is whole.
+- **A file copy of the main database.** The main file records the paths of its
+  store files, so a copy of it made with `cp` leads to the original's stores.
+  Such a copy fails to open with `MemberOwned`, read-only too and whether the
+  original is open or closed; the message names the store and the original, and
+  neither database is changed. Use `zova backup` for a copy. To keep a file
+  copy, copy each store file as well, with every handle of the original closed,
+  and give the copy its own files with `zova relocate-stores`, which accepts
+  them although the original's are in place. It refuses to leave the copy a
+  store that the original still lists. If the original is no longer needed,
+  remove its main file, and the copy opens. The check reads the `-cwal-own`
+  file beside each store, which names the database that opened the store last.
+  So a copy still opens with the original's stores, and a commit through it can
+  make the original unusable, if that file was deleted or lost in a power loss,
+  or if the original is not visible at its path, such as in another container.
+  A copy that 2.0.0-alpha.1 opened last has the stores: then the original is
+  refused until the copy's main file is removed. An open that finds the other
+  database being opened or closed waits for it, and fails with `Busy` after the
+  busy timeout.
 - The browser package does not offer CWAL.
 
 ### CWAL on Windows

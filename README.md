@@ -527,7 +527,9 @@ database no longer opens until it has their new paths:
   has one, together with the store. The command moves, copies and deletes no
   file, and it can be repeated. It refuses a file that is not the bound store,
   a set that still has another copy of the store at the recorded path, and a
-  copy that a commit across several files shows to be older. It cannot
+  copy that a commit across several files shows to be older. The other copy may
+  stay if it belongs to the database that this one is a
+  [file copy of](docs/concurrency.md#cross-file-commit-protocol). It cannot
   recognize an older copy when only commits of that one store followed; then
   it prints `proven=false` and a warning for that file, as it does for any file
   whose size or modification time differs from the last clean close, or whose
