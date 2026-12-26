@@ -2152,6 +2152,30 @@ fn changeStoreFile(main_path: [:0]const u8, store_path: [:0]const u8, sql: [:0]c
     try main.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
 }
 
+/// Damage that `quick_check` does not see: the index entry of the object
+/// store's epoch now names a row that is not there, so SQLite reports a read
+/// of the epoch as Corrupt.
+fn damageObjectEpoch(main_path: [:0]const u8, store_path: [:0]const u8) !void {
+    const offset, const page_size = place: {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        var stmt = try store.prepare("select (rootpage - 1) * page_size, page_size from sqlite_schema, pragma_page_size where name = 'sqlite_autoindex__zova_meta_1'");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        break :place .{ @as(u64, @intCast(stmt.columnInt64(0))), @as(usize, @intCast(stmt.columnInt64(1))) };
+    };
+    const io = defaultIo();
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, store_path, .{ .mode = .read_write });
+        defer file.close(io);
+        var page: [65536]u8 = undefined;
+        try std.testing.expectEqual(page_size, try file.readPositionalAll(io, page[0..page_size], offset));
+        const key = std.mem.indexOf(u8, page[0..page_size], "object_epoch") orelse return error.NoIndexEntry;
+        try file.writePositionalAll(io, &.{0x7e}, offset + key + "object_epoch".len);
+    }
+    try changeStoreFile(main_path, store_path, "select 1");
+}
+
 /// Until file times move on: a clean close's stamp cannot see a same-size
 /// write in its own clock tick, 15.6 ms on Windows (`FileStamp` in
 /// src/cwal/cwal.zig), and the next open then skips the markers.
@@ -3065,13 +3089,15 @@ test "cli doctor categorizes every bound graph store marker failure" {
 }
 
 test "cli doctor and check name the malformed epoch of each store, on a CWAL set and on one without CWAL (#466)" {
-    // Per store: how its epoch is broken, and the kind that names it.
-    const cases = [_]struct { kind: zova.StoreKind, name: []const u8, sql: [:0]const u8, issue: []const u8 }{
-        .{ .kind = .object, .name = "default", .sql = "delete from _zova_meta where key = 'object_epoch'", .issue = "missing_object_epoch" },
+    // Per store: how its epoch is broken, the kind that names it and, when
+    // SQLite cannot read it, the error. No SQL: a byte of a page is changed.
+    const cases = [_]struct { kind: zova.StoreKind, name: []const u8, sql: ?[:0]const u8, issue: []const u8, unreadable: ?[]const u8 = null }{
+        .{ .kind = .object, .name = "default", .sql = null, .issue = "object_epoch_unreadable", .unreadable = "Corrupt" },
+        .{ .kind = .object, .name = "other", .sql = "delete from _zova_meta where key = 'object_epoch'", .issue = "missing_object_epoch" },
         .{ .kind = .vector, .name = "default", .sql = "update _zova_meta set value = 'not-an-integer' where key = 'vector_epoch'", .issue = "vector_epoch_invalid" },
         .{ .kind = .vector, .name = "images", .sql = "update _zova_meta set value = '-1' where key = 'vector_epoch'", .issue = "vector_epoch_invalid" },
         .{ .kind = .vector, .name = "huge", .sql = "update _zova_meta set value = '9223372036854775807' where key = 'vector_epoch'", .issue = "vector_epoch_invalid" },
-        .{ .kind = .graph, .name = "default", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .issue = "graph_epoch_unreadable" },
+        .{ .kind = .graph, .name = "default", .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as select key, case when key = 'graph_epoch' then json_extract('invalid', '$') else value end as value from saved_meta", .issue = "graph_epoch_unreadable", .unreadable = "SqliteError" },
     };
     for ([_]bool{ false, true }) |plain| {
         if (plain and !try cwalBuild()) continue;
@@ -3099,7 +3125,9 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
             }
         }
         if (plain) try makePlain(&paths);
-        for (cases, paths[1..]) |case, store_path| try changeStoreFile(main_path, store_path, case.sql);
+        for (cases, paths[1..]) |case, store_path| {
+            if (case.sql) |sql| try changeStoreFile(main_path, store_path, sql) else try damageObjectEpoch(main_path, store_path);
+        }
         var before: [paths.len][32]u8 = undefined;
         for (paths, &before) |path, *digest| digest.* = try fileSha256(path);
 
@@ -3142,15 +3170,24 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
         try expectContains(text.stderr, "quick_check: ok\nstore_epochs: failed\n");
         for (cases) |case| {
             var line_buffer: [160]u8 = undefined;
-            const line = try std.fmt.bufPrint(&line_buffer, "  area=bound_store kind={s} severity=error detail={s} store={s}\n", .{ case.issue, if (case.kind == .graph) "SqliteError" else "BoundStoreInvalid", case.name });
+            const line = try std.fmt.bufPrint(&line_buffer, "  area=bound_store kind={s} severity=error detail={s} store={s}\n", .{ case.issue, case.unreadable orelse "BoundStoreInvalid", case.name });
             try expectContains(text.stderr, line);
         }
         // The open accepts such a store, and `info` shows no epoch.
         var summary = try runCli(&.{ "zova", "info", main_path });
         defer summary.deinit();
         try expectCliCode(&summary, 0);
-        // Binding a store again gives it a new epoch. The one whose metadata
-        // table is broken is left out: that is no epoch problem.
+        {
+            // A write to the damaged store, and a list with epochs, name it.
+            var db = try zova.Database.open(main_path);
+            defer db.deinit();
+            try std.testing.expectError(error.Corrupt, db.putObject("one"));
+            try expectContains(zova.takeErrorDetail(error.Corrupt) orelse return error.NoDetail, "object_store \"default\"");
+            try std.testing.expectError(error.Corrupt, db.listStores(std.testing.allocator));
+            try expectContains(zova.takeErrorDetail(error.Corrupt) orelse return error.NoDetail, "object_store \"default\"");
+        }
+        // Binding a store again gives it a new epoch. Those whose metadata
+        // SQLite cannot read are left out: that is no epoch problem.
         for (cases, paths[1..]) |case, store_path| {
             errdefer std.debug.print("{s} {s}\n", .{ @tagName(case.kind), case.name });
             const group = switch (case.kind) {
@@ -3162,7 +3199,7 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
                 try expectCliCode(&info, 0);
                 try expectContains(info.stdout, store_path);
             }
-            if (case.kind == .graph) continue;
+            if (case.unreadable != null) continue;
             var unbind = try runCli(&.{ "zova", group, "unbind", "--name", case.name, main_path });
             defer unbind.deinit();
             try expectCliCode(&unbind, 0);
@@ -3175,12 +3212,13 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
         try expectCliCode(&doctor, 4);
         var json = try parseJson(doctor.stderr);
         defer json.deinit();
-        try std.testing.expectEqual(@as(i64, 1), try jsonObjectInt(json.value.object, "issue_counts", "bound_store"));
+        try std.testing.expectEqual(@as(i64, 2), try jsonObjectInt(json.value.object, "issue_counts", "bound_store"));
+        try expectContains(doctor.stderr, "object_epoch_unreadable");
         try expectContains(doctor.stderr, "graph_epoch_unreadable");
         var check = try runCli(&.{ "zova", "check", main_path });
         defer check.deinit();
         try expectCliCode(&check, 4);
-        try expectContains(check.stderr, "issue_count: 1\n");
+        try expectContains(check.stderr, "issue_count: 2\n");
         try expectContains(check.stderr, "kind=graph_epoch_unreadable");
     }
 }
