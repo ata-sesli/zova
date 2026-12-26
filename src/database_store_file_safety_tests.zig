@@ -747,12 +747,13 @@ fn harmless(change: enum { renamed, linked, rights, copied }) !void {
             try set.rename("away.zova", "objects.zova");
         },
         .linked => {
-            try set.tmp.dir.hardLink("objects.zova", set.tmp.dir, "link.zova", testing.io, .{});
+            // std has no hard link on Windows.
+            try @import("database/migration_publication.zig").hardLink(set.objects, try set.path("link.zova"));
             try delete(&set, "link.zova");
         },
         .rights => {
             if (@import("builtin").os.tag == .windows) return;
-            for ([_]u32{ 0o600, 0o644 }) |mode| {
+            for ([_]std.posix.mode_t{ 0o600, 0o644 }) |mode| {
                 const file = try set.tmp.dir.openFile(testing.io, "objects.zova", .{});
                 defer file.close(testing.io);
                 try file.setPermissions(testing.io, .fromMode(mode));
@@ -825,6 +826,22 @@ test "#631 mutation changed-with-main: a set that was restored whole is refused"
     setMutation("changed-with-main");
     defer setMutation("");
     try testing.expectError(error.CommitSetNeedsRepair, restoreWhole(false));
+}
+
+/// A store was touched, and main's file cannot be asked at the next open.
+fn touchedWithMainUnread(mutations: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try touch(&set, "objects.zova");
+    setMutation(mutations);
+    defer setMutation("");
+    try commitAll(set.main);
+}
+
+test "#631 a store that changed is not refused if main's file cannot be asked" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try touchedWithMainUnread("main-stamp-unread");
+    try testing.expectError(error.CommitSetNeedsRepair, touchedWithMainUnread("main-stamp-unread,changed-main-unread"));
 }
 
 test "#631 a store that was touched, or written by another program, is refused and can be accepted" {

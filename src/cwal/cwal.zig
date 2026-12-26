@@ -7125,10 +7125,10 @@ pub const Conn = struct {
     /// last handle left it with, although main has the same: something other
     /// than Zova changed or replaced that file alone, perhaps with an older
     /// copy, which nothing else would show (#631). A restore of the whole set
-    /// changes main too, or keeps all times. None if the last close is no
-    /// proof: not every member got a stamp, or the stamps are not that
-    /// close's (`stamps_sum`). A store that another set claimed since is not
-    /// among the members yet (`acquireMembers`).
+    /// changes main too, or keeps all times. None if main cannot be asked, or
+    /// if the last close is no proof: not every member got a stamp, or the
+    /// stamps are not that close's (`stamps_sum`). A store that another set
+    /// claimed since is not among the members yet (`acquireMembers`).
     fn changedOutside(conn: *Conn, page: *const SnapPage) u32 {
         if (page.stamps_sum != stampsSum(&page.stamps) and !fault.mutated("changed-any-stamps")) return 0;
         var changed: u32 = 0;
@@ -7136,7 +7136,10 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             const then = page.stamps[i];
             if (then.size == 0 and !fault.mutated("changed-no-stamp")) return 0;
-            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
+            const now = (if (i == 0 and fault.mutated("main-stamp-unread")) null else os.fileStamp(conn.paths[i].ptr)) orelse {
+                if (i == 0 and !fault.mutated("changed-main-unread")) return 0;
+                continue;
+            };
             if (if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then)) continue;
             if (i == 0 and !fault.mutated("changed-with-main")) return 0;
             if (i != 0) changed |= slotBit(i);

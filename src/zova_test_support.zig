@@ -107,6 +107,15 @@ pub fn testingDbPath(buffer: []u8, sub_path: []const u8, filename: []const u8) !
     return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ sub_path, filename }, 0);
 }
 
+/// Until a file that is written now gets a later time than one written before,
+/// also where the times move only once per clock tick (Windows, 15.6 ms). A
+/// test that writes the files of a closed set again at once could give main
+/// the time that the set's close recorded and a store a later one, and that
+/// store counts as changed by something other than Zova (#631).
+pub fn testingNextFileTime() !void {
+    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+}
+
 /// The modification time of the file at `path`.
 pub fn testingFileTime(path: []const u8) !std.Io.Timestamp {
     return (try std.Io.Dir.cwd().statFile(std.testing.io, path, .{})).mtime;
