@@ -961,6 +961,7 @@ pub const Snapshot = struct {
     files: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn take(set: *const Set) !Snapshot {
+        try support.testingNextFileTime();
         var self: Snapshot = .{ .arena = .init(a) };
         errdefer self.arena.deinit();
         const keep = self.arena.allocator();

@@ -195,6 +195,7 @@ const DeadChange = struct {
             var files: Files = .{ .d = d, .paths = .{ try d.path("main.zova"), try d.path("store.zova"), try d.path("extra.zova") } };
             errdefer files.deinit();
             try setup(change, files.paths[0], files.paths[1], files.paths[2]);
+            try @import("zova_test_support.zig").testingNextFileTime();
             for (files.paths, &files.bytes) |path, *bytes| {
                 bytes.* = d.tmp.dir.readFileAlloc(std.testing.io, std.fs.path.basename(path), gpa, .unlimited) catch |err| switch (err) {
                     error.FileNotFound => null,

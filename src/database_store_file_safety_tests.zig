@@ -747,7 +747,8 @@ fn harmless(change: enum { renamed, linked, rights, copied }) !void {
             try set.rename("away.zova", "objects.zova");
         },
         .linked => {
-            try set.tmp.dir.hardLink("objects.zova", set.tmp.dir, "link.zova", testing.io, .{});
+            // std has no hard link on Windows.
+            try @import("database/migration_publication.zig").hardLink(set.objects, try set.path("link.zova"));
             try delete(&set, "link.zova");
         },
         .rights => {

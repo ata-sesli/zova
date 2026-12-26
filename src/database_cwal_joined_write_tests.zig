@@ -418,6 +418,7 @@ const Commit = struct {
             var files: Files = .{ .d = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .arena = .init(std.testing.allocator) }, .main = undefined };
             errdefer files.d.deinit();
             files.main = try case.setup(&files.d);
+            try @import("zova_test_support.zig").testingNextFileTime();
             const gpa = files.d.arena.allocator();
             var walker = try files.d.tmp.dir.walk(gpa);
             while (try walker.next(std.testing.io)) |entry| {
