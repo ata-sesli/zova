@@ -278,7 +278,7 @@ const betweens = [_]Between{
     .{ .what = "vacuum", .got = "Busy" },
     .{ .what = "backup", .got = "Busy" },
     .{ .what = "compact", .got = "Busy" },
-    .{ .what = "reclaim" },
+    .{ .what = "reclaim", .got = "Busy" },
     .{ .what = "changed", .got = "yes" },
     .{ .what = "exec", .sql = ";commit", .got = "SqliteError" },
     .{ .what = "exec", .sql = "\xef\xbb\xbf/* x */ end", .got = "SqliteError" },
