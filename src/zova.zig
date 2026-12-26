@@ -4719,9 +4719,7 @@ pub const Database = struct {
     fn bindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8, path: [:0]const u8, comptime mode: CwalBind) Error!StoreStorage(kind).SplitResult {
         const conn = self.cwal_conn.?;
         const storage = StoreStorage(kind);
-        // Step 1. The set writes every member, so a store must be on a local
-        // writable filesystem (#296).
-        try filesystem.requireWritableLocal(path);
+        // Step 1.
         try filesystem.requireCwal(path, .store);
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
@@ -4757,6 +4755,11 @@ pub const Database = struct {
 
         // Step 5.
         if (replicated) try cwal_set.refuseLeftStoreWal(path);
+        // The set writes every member, so a store must be on a local writable
+        // filesystem (#296). The checks before this one come first, so that
+        // the store of an unfinished unbind is named as that while its drive
+        // is away (#730).
+        try filesystem.requireWritableLocal(path);
         var created = false;
         if (mode == .split) {
             if (storage.create(path)) |_| {
