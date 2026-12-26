@@ -33,6 +33,7 @@ const format_version = @import("types.zig").format_version;
 const isZovaPath = @import("paths.zig").isZovaPath;
 const magic_value = @import("types.zig").magic_value;
 const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
+const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
 const parseFormatVersion = @import("format.zig").parseFormatVersion;
 const classifyFormatVersion = @import("format.zig").classifyFormatVersion;
 const readFormatClassification = @import("format.zig").readFormatClassification;
@@ -442,7 +443,11 @@ pub const MigrateBindingPlan = struct {
     /// True once this attempt exclusively created the staging file; cleanup
     /// only ever removes staging files this attempt owns.
     staged: bool = false,
+    /// The epoch main recorded for the store.
     epoch: u64,
+    /// The store's own epoch is missing or not a whole number in SQLite's
+    /// range, so the migrated store takes `epoch` (#466).
+    epoch_malformed: bool = false,
 
     pub fn deinit(self: *MigrateBindingPlan, allocator: std.mem.Allocator) void {
         allocator.free(self.store_path);
@@ -508,7 +513,9 @@ pub fn collectMigrationBindings(
 
 /// Validate one recorded bound store before any copying: the file must exist,
 /// carry a genuine migratable format-9 schema under its role, and its stored
-/// identity must match the main database's binding row exactly.
+/// identity must match the main database's binding row exactly. A malformed
+/// epoch says nothing about the store's identity or age, so it alone does not
+/// stop the migration (#466); a well-formed one that differs does.
 pub fn validateMigrationStoreBinding(
     binding: *MigrateBindingPlan,
     access: SourceAccess,
@@ -534,10 +541,22 @@ pub fn validateMigrationStoreBinding(
     defer std.heap.c_allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, binding.bound_set_id)) return error.BoundStoreInvalid;
 
-    const epoch_text = (try metadataValueAlloc(std.heap.c_allocator, &store, binding.epoch_key)) orelse return error.BoundStoreInvalid;
-    defer std.heap.c_allocator.free(epoch_text);
-    const stored_epoch = std.fmt.parseInt(u64, epoch_text, 10) catch return error.BoundStoreInvalid;
+    const epoch_text = try metadataValueAlloc(std.heap.c_allocator, &store, binding.epoch_key);
+    defer if (epoch_text) |text| std.heap.c_allocator.free(text);
+    const stored_epoch = std.fmt.parseInt(u63, epoch_text orelse "", 10) catch {
+        binding.epoch_malformed = true;
+        return;
+    };
     if (stored_epoch != binding.epoch) return error.BoundStoreInvalid;
+}
+
+/// Give a staged store whose source has a malformed epoch the one main
+/// recorded, without which the set takes no write to it.
+pub fn repairStagedEpoch(staged: *sqlite.Database, binding: *const MigrateBindingPlan) Error!void {
+    if (!binding.epoch_malformed) return;
+    var buffer: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{d}", .{binding.epoch}) catch unreachable;
+    try setAttachedMetadataValue(staged, "main", binding.epoch_key, text);
 }
 
 /// Copy one source member forward into a fresh staging file. Migration of the

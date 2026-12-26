@@ -987,6 +987,7 @@ pub fn migrateDatabaseInternal(
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
+            try migration_impl.repairStagedEpoch(&staged, binding);
             try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
