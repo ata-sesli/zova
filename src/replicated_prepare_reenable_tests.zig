@@ -21,6 +21,7 @@ const crash = @import("replication_crash_tests.zig");
 const test_child = @import("test_child.zig");
 const store_fx = @import("replication_record_store_tests.zig");
 const standby_fx = @import("replication_standby_tests.zig");
+const support = @import("zova_test_support.zig");
 const source_fx = @import("replication_source_tests.zig");
 const fx = @import("replication_export_tests.zig");
 const protect = if (cwal_set.available) @import("cwal/protect.zig") else struct {};
@@ -725,7 +726,9 @@ test "outstanding prepares: an enabled set without its state file or with an unp
     const away = try set.path(&buffers[1], "away");
     const free_store = try set.path(&buffers[2], "d.zova");
     for ([_]bool{ true, false }) |state_gone| {
+        const time = try support.testingFileTime(free_store);
         if (state_gone) try std.Io.Dir.cwd().rename(state, std.Io.Dir.cwd(), away, io) else try protect.unprotect(free_store, null);
+        try support.testingSetFileTime(free_store, time);
         try testing.expectError(error.Busy, set.open());
         try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = true }));
         try testing.expectEqual(node_state.Role.enabled, (try node_state.read(set.main)).?.role);
@@ -734,6 +737,7 @@ test "outstanding prepares: an enabled set without its state file or with an unp
             sc.deinit();
         }
         if (state_gone) try std.Io.Dir.cwd().rename(away, std.Io.Dir.cwd(), state, io) else try protect.protect(free_store, null);
+        try support.testingSetFileTime(free_store, time);
         var db = try set.open();
         defer db.deinit();
         try expectHeld(&db);

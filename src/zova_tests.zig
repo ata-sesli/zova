@@ -712,17 +712,20 @@ test "open validates configured graph store identity role and format" {
         try stmt.bindText(1, &expected_bound_set_id);
         try stmt.expectDone();
     }
+    const store_time = try test_support.testingFileTime(store_path);
     {
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = 'vector_store' where key = 'store_role'");
     }
+    try test_support.testingSetFileTime(store_path, store_time);
     try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
     {
         var raw = try sqlite.Database.open(store_path);
         defer raw.deinit();
         try raw.exec("update _zova_meta set value = 'graph_store' where key = 'store_role'; update _zova_meta set value = '6' where key = 'format_version'");
     }
+    try test_support.testingSetFileTime(store_path, store_time);
     try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(main_path));
 }
 

@@ -18,6 +18,20 @@ pub fn testingDbPath(buffer: []u8, sub_path: []const u8, filename: []const u8) !
     return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}", .{ sub_path, filename }, 0);
 }
 
+/// The modification time of the file at `path`.
+pub fn testingFileTime(path: []const u8) !std.Io.Timestamp {
+    return (try std.Io.Dir.cwd().statFile(std.testing.io, path, .{})).mtime;
+}
+
+/// Give the file at `path` the time it had before a test changed it. A closed
+/// set refuses a store file that something other than Zova changed (#631); a
+/// test of a later check must get past that.
+pub fn testingSetFileTime(path: []const u8, time: std.Io.Timestamp) !void {
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{ .mode = .read_write });
+    defer file.close(std.testing.io);
+    try file.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = time } });
+}
+
 /// Whether `path` starts with `prefix`; Windows writes a separator either way.
 pub fn testingPathStartsWith(path: []const u8, prefix: []const u8) bool {
     if (path.len < prefix.len) return false;

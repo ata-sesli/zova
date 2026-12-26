@@ -2345,6 +2345,16 @@ fn unfinishedRebuild(comptime state: Unfinished, comptime pages: u64) fn (*Scena
     }.run;
 }
 
+/// After SQLite alone changed m1: main has another time too, as in a set that
+/// was restored whole, or the open refuses m1 (#631).
+fn touchMain(s: *Scenario) !void {
+    var buf: [300]u8 = undefined;
+    const io = std.testing.io;
+    const file = try std.Io.Dir.cwd().openFile(io, try std.fmt.bufPrint(&buf, "{s}/m0.db", .{s.dir}), .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } } });
+}
+
 /// K7: pages of 8 KiB, and the checkpoint dies within the first one it
 /// writes: a kernel ends a killed process's write between two pages of its
 /// cache. Half the page is the dead commit's, and no earlier frame has it.
@@ -2361,6 +2371,7 @@ fn halfPage(comptime then: enum { open, closed, unfinished }) fn (*Scenario) any
                 if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
                     c.sqlite3_exec(db, "pragma journal_mode=delete; pragma page_size=8192; vacuum; pragma journal_mode=wal", null, null, null) != c.SQLITE_OK) return error.Sqlite;
             }
+            try touchMain(s);
             const d = try s.proc("d", .{ .wait_ms = 500 });
             const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2" }} });
             const before = View.of(d.read());
@@ -2488,6 +2499,7 @@ fn cutFile(s: *Scenario) !void {
         if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, null) != c.SQLITE_OK or
             c.sqlite3_exec(db, "pragma auto_vacuum=incremental; vacuum", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     }
+    try touchMain(s);
     const d = try s.proc("d", .{ .wait_ms = 1000 });
     const a = try s.proc("a", .{ .env = &.{.{ "CWAL_KILL", "write-m2:3" }} });
     const sql = struct {
