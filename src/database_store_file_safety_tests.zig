@@ -1069,6 +1069,7 @@ test "#631 a standby whose store file was replaced is refused, and goes on with 
     defer a.free(file);
     try testing.io.sleep(.fromMilliseconds(20), .awake);
     try fixture.tmp.dir.copyFile(file, fixture.tmp.dir, "older", testing.io, .{});
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
     for ([_][]const u8{ "b", "c" }, 0..) |id, round| {
         try standby_tests.sourcePut(&fixture, "one", id);
         const envelope = try fixture.source.cut();
@@ -1080,7 +1081,10 @@ test "#631 a standby whose store file was replaced is refused, and goes on with 
             try testing.expectEqual(@as(usize, 1), try handle.apply(0));
         }
         if (round == 1) break;
+        const store_time = (try fixture.tmp.dir.statFile(testing.io, file, .{})).mtime;
+        const main_time = try support.testingFileTime(fixture.main);
         try swapStandbyStore(&fixture, file, "older", "newest");
+        errdefer std.debug.print("#631 closed with store {d}, main {d}; now {any}, {any}\n", .{ store_time.nanoseconds, main_time.nanoseconds, fixture.tmp.dir.statFile(testing.io, file, .{}), support.testingFileTime(fixture.main) });
         for (0..2) |_| {
             try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
             try expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(file), "create this standby again" });
@@ -1240,6 +1244,253 @@ test "#631 mutation forgotten-unsynced: a power loss brings the stamps from befo
         };
     }
     return error.MutationNotCaught;
+}
+
+/// End the first open after `underAnotherName` at the `nth` time it is at
+/// `point`, by a kill or a power loss. False if it finished first. `one`:
+/// the set has no other store than the object store.
+fn elsewhereEndsAt(mutation: []const u8, point: []const u8, nth: usize, power_loss: bool, one: bool) !bool {
+    var buffer: [40]u8 = undefined;
+    const env = [_][2][]const u8{
+        .{ "CWAL_MUTATE", mutation },
+        .{ "CWAL_KILL", try std.fmt.bufPrint(&buffer, "{s}:{d}", .{ point, nth }) },
+        .{ "CWAL_POWERLOSS", "1" },
+        .{ "CWAL_SEED", "3" },
+    };
+    var set = try Set.init();
+    defer set.deinit();
+    if (one) {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "images");
+    }
+    try underAnotherName(&set);
+    var child = try cwal_child.spawn(commitObjectAt, .{ set.main, "back" }, .{ .env = env[0..if (power_loss) 4 else 2] });
+    const outcome = try cwal_child.outcome(&child);
+    try testing.expect(outcome != .failed);
+    try testing.expect(try hasObject(&set, "there"));
+    try commitObject(&set, "after");
+    try testing.expect(try hasObject(&set, "after"));
+    return outcome != .finished;
+}
+
+fn commitObjectAt(main: [:0]const u8, text: []const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    _ = try db.putObject(text);
+}
+
+test "#631 a store written under another name opens after an end between the stamps and the records" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |power_loss| for ([_]bool{ false, true }) |one| {
+        // The stamps are made void once, before the first store's record.
+        // Main records itself too.
+        for ([_][]const u8{ "claim-forgotten", "claim-recorded" }, [_]usize{ 1, if (one) 2 else 3 }) |point, times| {
+            for (1..times + 1) |nth| {
+                errdefer std.debug.print("#631 ended at {s}:{d}, power loss {}, one store {}\n", .{ point, nth, power_loss, one });
+                try testing.expect(try elsewhereEndsAt("", point, nth, power_loss, one));
+            }
+        }
+    };
+}
+
+test "#631 mutation forgotten-late: the store's record is there before the stamps are void" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |power_loss| {
+        try testing.expectError(error.CommitSetNeedsRepair, elsewhereEndsAt("forgotten-late", "claim-recorded", 2, power_loss, true));
+    }
+}
+
+/// The path that a store's record names.
+fn recordedPath(set: *Set, name: []const u8, buf: []u8) ![]const u8 {
+    const text = try set.tmp.dir.readFile(testing.io, name, buf);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    try testing.expectEqualStrings("cwal-2", lines.next().?);
+    return lines.next().?;
+}
+
+test "#631 an open that another store refuses after one was claimed back refuses nothing later" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "objects.zova-cwal-own", "stores/images.zova-cwal-own" }) |held| {
+        var set = try Set.init();
+        defer set.deinit();
+        try underAnotherName(&set);
+        {
+            // As a bind that has not recorded itself yet.
+            const fd = try cwal.os.open(try set.path(held), .{ .access = .read_write });
+            defer cwal.os.close(fd);
+            try cwal.os.lockFile(fd, .exclusive, .no_wait);
+            for (0..2) |_| try testing.expect(std.meta.isError(Database.open(set.main)));
+        }
+        var buf: [1300]u8 = undefined;
+        const first = std.mem.startsWith(u8, held, "stores");
+        const path = try recordedPath(&set, "objects.zova-cwal-own", &buf);
+        try testing.expectEqualStrings(if (first) "main.zova" else "away.zova", std.fs.path.basename(path));
+        try testing.expect(try hasObject(&set, "there"));
+        try commitAll(set.main);
+        try expectRows(set.main, 2);
+        try touch(&set, "objects.zova");
+        try expectChanged(&set);
+    }
+}
+
+/// Main gets the name `alias.zova` and `-cwal-snap` that name too, which so
+/// are the two files under another spelling of their path: only a file system
+/// that ignores a letter's case has such names. The store is then touched.
+/// Whether main opens.
+fn touchedOpensByAnotherSpelling() !bool {
+    var set = try Set.init();
+    defer set.deinit();
+    try commitObject(&set, "first");
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try set.rename("main.zova", "alias.zova");
+    try cwal.os.link(try set.path("main.zova-cwal-snap"), try set.path("alias.zova-cwal-snap"));
+    const alias = try set.path("alias.zova");
+    try touch(&set, "objects.zova");
+    if (Database.open(alias)) |opened| {
+        var db = opened;
+        db.deinit();
+        return true;
+    } else |err| if (err != error.CommitSetNeedsRepair) return err;
+    try expectDetail(error.CommitSetNeedsRepair, &.{ "objects.zova", "older copy", "zova relocate-stores" });
+    return false;
+}
+
+test "#631 a changed store is refused if main is opened by another spelling of its path" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(!try touchedOpensByAnotherSpelling());
+    setMutation("changed-by-spelling");
+    defer setMutation("");
+    try testing.expect(try touchedOpensByAnotherSpelling());
+}
+
+test "#631 a changed store is refused after opens by a relative path, a symlink and other letter cases" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const own = set.main;
+    set.tmp.dir.symLink(testing.io, "main.zova", "link.zova", .{}) catch |err| if (@import("builtin").os.tag != .windows) return err;
+    const relative = try std.fmt.allocPrintSentinel(set.arena.allocator(), ".zig-cache/tmp/{s}/main.zova", .{set.tmp.sub_path}, 0);
+    for ([_][:0]const u8{ relative, try set.path("link.zova"), try set.path("MAIN.ZOVA") }) |spelling| {
+        // Not every system has the last two names.
+        std.Io.Dir.cwd().access(testing.io, spelling, .{}) catch continue;
+        errdefer std.debug.print("#631 opened as {s}\n", .{spelling});
+        // The other spelling last, then main's own, and the other way round.
+        for ([_][2][:0]const u8{ .{ spelling, own }, .{ own, spelling } }) |names| {
+            set.main = names[0];
+            try commitObject(&set, spelling);
+            try touch(&set, "objects.zova");
+            set.main = names[1];
+            try expectChanged(&set);
+            _ = try acceptObjects(&set);
+        }
+    }
+}
+
+test "#631 a store replaced alone, with its record in place, is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const before = try read(&set, "objects.zova-cwal-own");
+    defer a.free(before);
+    try olderObjects(&set, .store);
+    const record = try read(&set, "objects.zova-cwal-own");
+    defer a.free(record);
+    try testing.expectEqualStrings(before, record);
+    try expectChanged(&set);
+}
+
+/// Rename the files of `dir` whose names start with `from`, or only that one.
+fn renameAll(dir: std.Io.Dir, from: []const u8, to: []const u8, alone: bool) !void {
+    if (alone) return dir.rename(from, dir, to, testing.io);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    var all = try dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer all.close(testing.io);
+    var it = all.iterate();
+    while (try it.next(testing.io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, from)) try names.append(arena.allocator(), try arena.allocator().dupe(u8, entry.name));
+    }
+    for (names.items) |name| {
+        try dir.rename(name, dir, try std.fmt.allocPrint(arena.allocator(), "{s}{s}", .{ to, name[from.len..] }), testing.io);
+    }
+}
+
+/// `underAnotherName` for a replication source.
+fn sourceUnderAnotherName(alone: bool) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        _ = try db.putObject("first");
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try renameAll(set.tmp.dir, "main.zova", "away.zova", alone);
+    const away = try set.path("away.zova");
+    if (alone) {
+        // Without its side files it is no source, and does not open.
+        for (0..2) |_| try testing.expectError(error.CommitSetNeedsRepair, Database.open(away));
+    } else {
+        var db = try Database.open(away);
+        defer db.deinit();
+        _ = try db.putObject("there");
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try renameAll(set.tmp.dir, "away.zova", "main.zova", alone);
+    try testing.expectEqual(!alone, try hasObject(&set, "there"));
+    try testing.expect(!try historyInvalidated(&set));
+    try commitObject(&set, "later");
+    try touch(&set, "objects.zova");
+    try expectChanged(&set);
+}
+
+test "#631 a source that was used under another name opens, and its history goes on" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try sourceUnderAnotherName(false);
+    try sourceUnderAnotherName(true);
+}
+
+/// A standby whose main file, and its other files unless `alone`, have
+/// another name while it applies, and get theirs back.
+fn standbyUnderAnotherName(alone: bool) !void {
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    for ([_][]const u8{ "a", "b", "c" }, 0..) |id, round| {
+        try standby_tests.sourcePut(&fixture, "one", id);
+        const envelope = try fixture.source.cut();
+        defer a.free(envelope);
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        if (round == 1) try renameAll(fixture.tmp.dir, "standby.zova", "away.zova", alone);
+        const away = try std.fmt.allocPrintSentinel(a, "{s}/away.zova", .{fixture.dir}, 0);
+        defer a.free(away);
+        if (round == 1 and alone) {
+            try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.open(a, away));
+            try testing.expect(std.meta.isError(Database.openWithOptions(away, .{ .read_only = true })));
+            try renameAll(fixture.tmp.dir, "away.zova", "standby.zova", alone);
+        }
+        {
+            var handle = try replication.Standby.open(a, if (round == 1 and !alone) away else fixture.main);
+            defer handle.close();
+            try handle.receive(envelope);
+            try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+        }
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        if (round == 1 and !alone) try renameAll(fixture.tmp.dir, "away.zova", "standby.zova", alone);
+    }
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer db.deinit();
+    const vectors = try (try db.storeView(.vector, "one")).vectors();
+    for ([_][]const u8{ "a", "b", "c" }) |id| try testing.expect(try vectors.hasVector("one", id));
+}
+
+test "#631 a standby that was used under another name opens and applies" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try standbyUnderAnotherName(false);
+    try standbyUnderAnotherName(true);
 }
 
 test "#631 a store that was unbound, used by another database and bound back opens" {
@@ -1538,6 +1789,65 @@ test "#631 limits: after a kill another program's read, or a copy without its ti
         _ = try acceptObjects(&set);
         try testing.expect(try hasObject(&set, "later"));
     }
+}
+
+/// A store was touched after a kill, and main's file cannot be asked at the
+/// next open.
+fn touchedAfterKillWithMainUnread(mutations: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(commitAndDie, .{ set.main, Kill{ .cross = true, .checkpoint = true } }, &.{});
+    try touch(&set, "objects.zova");
+    setMutation(mutations);
+    defer setMutation("");
+    try commitAll(set.main);
+}
+
+test "#631 a store that changed after a kill is not refused if main's file cannot be asked" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try touchedAfterKillWithMainUnread("main-stamp-unread");
+    try testing.expectError(error.CommitSetNeedsRepair, touchedAfterKillWithMainUnread(""));
+    try testing.expectError(error.CommitSetNeedsRepair, touchedAfterKillWithMainUnread("main-stamp-unread,live-main-unread"));
+}
+
+/// After a kill another program checkpoints the object store, and main if
+/// `main_too`. Whether the set is refused then; accepting the store loses
+/// nothing.
+fn refusedAfterOutsideCheckpoint(kill: Kill, pragma: [:0]const u8, main_too: bool) !bool {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(commitAndDie, .{ set.main, kill }, &.{});
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    const files = [_][:0]const u8{ set.objects, set.main };
+    for (files[0..if (main_too) 2 else 1]) |path| {
+        var db = try sqlite.Database.open(path);
+        defer db.deinit();
+        try db.exec(pragma);
+    }
+    const refused = if (Database.open(set.main)) |opened| blk: {
+        var db = opened;
+        db.deinit();
+        break :blk false;
+    } else |err| if (err == error.CommitSetNeedsRepair) true else return err;
+    if (refused) {
+        try expectChanged(&set);
+        try testing.expectEqual(@as(u32, 1), try acceptObjects(&set));
+    }
+    if (kill.cross) try expectRows(set.main, 2) else try testing.expect(try hasObject(&set, "later"));
+    return refused;
+}
+
+test "#631 limits: after a kill another program's checkpoint is refused, and accepting the store loses nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |cross| for ([_]bool{ false, true }) |checkpoint| for ([_]bool{ false, true }) |main_too| {
+        for ([_][:0]const u8{ "pragma wal_checkpoint(passive)", "pragma wal_checkpoint(truncate)" }) |pragma| {
+            errdefer std.debug.print("#631 cross {}, checkpointed {}, main too {}, {s}\n", .{ cross, checkpoint, main_too, pragma });
+            // Nothing is left to copy after Zova's own checkpoint, and a set
+            // whose files all changed was perhaps restored whole.
+            const refused = !checkpoint and !(cross and main_too);
+            try testing.expectEqual(refused, try refusedAfterOutsideCheckpoint(.{ .cross = cross, .checkpoint = checkpoint }, pragma, main_too));
+        }
+    };
 }
 
 const live_tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";

@@ -780,11 +780,14 @@ test "#567 mutation snap-clean-unsynced: the power-loss sweep reuses a marker nu
     if (!cwal.hooks) return;
     // Added to the mutations of the run, so that a run with
     // CWAL_MUTATE=snap-model-off, where the model leaves the page as the
-    // mapping has it, finds nothing here and fails.
+    // mapping has it, finds nothing here and fails. The sync before a
+    // checkpoint writes a file (`liveUnknown`) also ends the old flag on the
+    // disk, so it is off too, and with it the check of #631, which would take
+    // the stale stamps for a change outside Zova.
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
     var buf: [256]u8 = undefined;
-    cwal.fault.mutate = try std.fmt.bufPrint(&buf, "{s}{s}snap-clean-unsynced", .{ saved, if (saved.len == 0) "" else "," });
+    cwal.fault.mutate = try std.fmt.bufPrint(&buf, "{s}{s}snap-clean-unsynced,live-unsynced,live-unseen", .{ saved, if (saved.len == 0) "" else "," });
     const sweep = try snapPowerLossSweep();
     std.debug.print("#567 sweep, mutation {s}: {d} runs, {d} read the markers, {d} reused a number\n", .{ cwal.fault.mutate, sweep.runs, sweep.marker_reads, sweep.reused });
     try std.testing.expect(sweep.reused > 0);
@@ -796,7 +799,7 @@ test "#567 mutation snap-model-off: without the model of -cwal-snap the sweep mi
     // page left as the mapping has it finds no reuse.
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
-    cwal.fault.mutate = "snap-clean-unsynced,snap-model-off";
+    cwal.fault.mutate = "snap-clean-unsynced,live-unsynced,live-unseen,snap-model-off";
     const sweep = try snapPowerLossSweep();
     try std.testing.expectEqual(@as(usize, 0), sweep.reused);
 }

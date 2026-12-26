@@ -283,7 +283,8 @@ pub const fault = struct {
     /// open keeps a stamp its file does not match), and stamps that outlive a
     /// slot's store ("live-slot-kept"), a relocation ("live-accepted-kept"), a
     /// protection change ("live-protection-kept") and a standby's new
-    /// incarnation ("live-incarnation-kept").
+    /// incarnation ("live-incarnation-kept"). "main-stamp-unread" (main's
+    /// file cannot be asked) and "live-main-unread" (and counts as unchanged).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -1348,8 +1349,9 @@ const share_delete = struct {
 /// `-cwal-snap` files it opened.
 const snap_model = struct {
     const os_page = 4096;
-    /// Versions kept. When full, the oldest written version goes.
-    const max_versions = 8;
+    /// Versions kept. When full, the oldest written version goes: enough for
+    /// the last clean close to stay through a session of a few checkpoints.
+    const max_versions = 16;
     const magic: u32 = 0x4c444d53;
     const Header = extern struct { magic: u32, count: u32 };
     const Page = [snap_page_size]u8;
@@ -2203,9 +2205,11 @@ pub const test_delay = struct {
     /// attempted-m (m's nBackfillAttempted about to be lowered),
     /// slot-locked (an open holds a writer slot's byte and has not looked
     /// whether a dead writer's commit is still in it), open-sqlite (an open
-    /// has its writer slot, SQLite not open yet), live-unsynced,
-    /// live-unknown and live-known (a file's `LiveStamp` ended in memory, on
-    /// the disk too, and set anew, #631).
+    /// has its writer slot, SQLite not open yet), claim-forgotten and
+    /// claim-recorded (an open made the stamps of an earlier close void, and
+    /// recorded itself as a member's owner), live-unsynced, live-unknown and
+    /// live-known (a file's `LiveStamp` ended in memory, on the disk too, and
+    /// set anew) (all #631).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -6648,30 +6652,45 @@ pub const Conn = struct {
 
     /// Whether the record in `fd` names a database at another path, which so
     /// claimed the store since the last close here: another set, or this one
-    /// while main had another name. Its handles stamped the store in the
-    /// `-cwal-snap` of that path, and the stamps in this one no longer show
-    /// what the store's file must be (#631). That is recorded before this
-    /// set's name replaces the evidence. A replicated set is used under
-    /// another name only together with its side files, so its stamps stay
-    /// right, and a change they show must interrupt its history. The caller
-    /// holds the store's ownership exclusively.
+    /// while main had another name. Its handles used the `-cwal-snap` of that
+    /// path. Another spelling of this path (a letter's case) names the same
+    /// main and the same `-cwal-snap`.
     fn claimedElsewhere(conn: *Conn, fd: c_int) Error!bool {
         var buf: [1300]u8 = undefined;
         const text = try readRecord(fd, &buf) orelse return false;
         const record = OwnerRecord.parse(text) orelse return false;
         if (std.mem.eql(u8, record.path, conn.paths[0])) return false;
-        if (conn.archives and !fault.mutated("changed-after-move")) return true;
-        if (fault.mutated("changed-elsewhere")) return true;
+        const main = conn.main_id orelse return true;
+        if (record.dev != main.dev or record.ino != main.ino or fault.mutated("changed-by-spelling")) return true;
+        var snaps: [2]FileId = undefined;
+        for ([_][]const u8{ record.path, conn.paths[0] }, &snaps) |path, *snap| {
+            var name: [1400]u8 = undefined;
+            const file = bufPrintZ(&name, "{s}-cwal-snap", .{path}) catch return true;
+            snap.* = fileId(file.ptr) orelse return true;
+        }
+        return !snaps[0].same(snaps[1]);
+    }
+
+    /// A store was claimed elsewhere (`claimedElsewhere`). Its handles there
+    /// stamped it in another `-cwal-snap`, and the stamps in this one no
+    /// longer show what the store's file must be (#631). That is durable
+    /// before this set's name replaces the evidence. A replicated set is used
+    /// under another name only together with its side files, so its stamps
+    /// stay right, and a change they show must interrupt its history. The
+    /// caller holds the store's ownership exclusively.
+    fn forgetStamps(conn: *Conn) Error!void {
+        if (conn.archives and !fault.mutated("changed-after-move")) return;
+        if (fault.mutated("changed-elsewhere")) return;
         try conn.mapSnap();
         const page = conn.snap.?;
-        if (Ended.of(page) == .unknown) return true;
+        if (Ended.of(page) == .unknown) return;
         var shown = @atomicLoad(u64, &page.stamps_sum, .seq_cst) != 0;
         const live = @atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-elsewhere");
         if (live) for (&page.live) |*stamp| {
             if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) shown = true;
         };
-        if (!shown) return true;
-        conn.log("a store was claimed by {s} since the last close", .{record.path});
+        if (!shown) return;
+        conn.log("a store was claimed under another name since the last close", .{});
         @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
         if (live) for (&page.live) |*stamp| {
             if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
@@ -6679,7 +6698,7 @@ pub const Conn = struct {
         if (!fault.mutated("forgotten-unsynced")) {
             try conn.syncSnap();
         } else if (hooks) snap_model.written(conn.snap_fd, page);
-        return true;
+        test_delay.hit("claim-forgotten");
     }
 
     fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
@@ -6703,17 +6722,21 @@ pub const Conn = struct {
                     },
                     .yes => if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
                         refused.* = .unrecorded;
-                        _ = try conn.claimedElsewhere(fd);
+                        if (try conn.claimedElsewhere(fd)) try conn.forgetStamps();
                         return fd;
                     },
                 },
             };
-            const elsewhere_since = try conn.claimedElsewhere(fd);
+            const by_other = try conn.claimedElsewhere(fd);
+            const late = fault.mutated("forgotten-late");
+            if (by_other and !late) try conn.forgetStamps();
             const wrote = os.pwrite(fd, id.ptr, id.len, 0);
             if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
             os.truncate(fd, id.len) catch return error.Io;
             // So that the next open at the other path finds this one.
-            if (elsewhere_since) os.sync(fd, .full) catch return error.Io;
+            if (by_other) os.sync(fd, .full) catch return error.Io;
+            test_delay.hit("claim-recorded");
+            if (by_other and late) try conn.forgetStamps();
             // flock(2) converts by unlocking first; openers wait at the gate.
             if (!lock(fd, .shared, .wait)) return error.Io;
             return fd;
@@ -7149,10 +7172,11 @@ pub const Conn = struct {
 
     /// `changedOutside` of a set whose last process died: the stores whose
     /// file differs from its stamp in `live`, although main's equals its own.
-    /// A stamp that is unknown shows nothing: its file was being checkpointed.
+    /// None if main cannot be asked. A stamp that is unknown shows nothing: its file was being checkpointed.
     fn changedSinceDeath(conn: *Conn, page: *const SnapPage) u32 {
-        const main = os.fileStamp(conn.paths[0].ptr) orelse return 0;
-        if ((!page.live[0].known() or !page.live[0].shows(main)) and !fault.mutated("live-with-main")) return 0;
+        const main = if (fault.mutated("main-stamp-unread")) null else os.fileStamp(conn.paths[0].ptr);
+        const same = if (main) |now| page.live[0].known() and page.live[0].shows(now) else fault.mutated("live-main-unread");
+        if (!same and !fault.mutated("live-with-main")) return 0;
         var changed: u32 = 0;
         for (1..max_members) |i| {
             if (!conn.has(i) or !page.live[i].known()) continue;

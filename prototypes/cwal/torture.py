@@ -1560,6 +1560,8 @@ def touch_main(d):
     """A store that a plain connection wrote while the set was closed counts as
     replaced, and the open refuses it (#631), unless main changed as well. The
     cases that are about what such a write leaves behind change main's time."""
+    if WINDOWS:
+        time.sleep(0.02)  # Its clock may still show the time of the last close.
     os.utime(os.path.join(d, "main.db"))
 
 
