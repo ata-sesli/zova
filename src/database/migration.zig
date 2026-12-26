@@ -34,6 +34,7 @@ const isZovaPath = @import("paths.zig").isZovaPath;
 const magic_value = @import("types.zig").magic_value;
 const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
 const parseFormatVersion = @import("format.zig").parseFormatVersion;
+const classifyFormatVersion = @import("format.zig").classifyFormatVersion;
 const readFormatClassification = @import("format.zig").readFormatClassification;
 const tableExists = @import("metadata.zig").tableExists;
 const validateExtensionSchema = @import("validation.zig").validateExtensionSchema;
@@ -777,11 +778,15 @@ pub fn migrationRefusal(source_path: [:0]const u8) ?MigrationRefusal {
 
 /// Accept a CWAL-flagged main only as a cwal-1 set (Zova 1.6.0
 /// `-Dexperimental-cwal`). Any other flagged main, a cwal-2 set included, is
-/// treated as a current-format set that needs no migration.
+/// a Zova 2 database, which needs no migration, or one of a newer format.
 pub fn requireCwal1Source(main_path: [:0]const u8) Error!void {
-    const value = (try commitProtocolValue(main_path, .immutable)) orelse return error.NoMigrationPath;
-    defer std.heap.c_allocator.free(value);
-    if (!std.mem.eql(u8, value, commit_protocol.cwal1_value)) return error.NoMigrationPath;
+    const protocol = try commitProtocolValue(main_path, .immutable);
+    defer if (protocol) |value| std.heap.c_allocator.free(value);
+    if (protocol) |value| if (std.mem.eql(u8, value, commit_protocol.cwal1_value)) return;
+    const format = try mainMetadataValue(main_path, .immutable, "format_version");
+    defer if (format) |value| std.heap.c_allocator.free(value);
+    if (format) |value| if (classifyFormatVersion(value) == .unsupported_future) return error.UnsupportedFutureFormat;
+    return error.NoMigrationPath;
 }
 
 /// A cwal-1 member is clean when its `-wal` is absent or empty; 2.0 has no
@@ -800,17 +805,21 @@ fn isEmptyOrMissing(path: []const u8) Error!bool {
     return stat.size == 0;
 }
 
-/// Main's `commit_protocol` metadata value, read through `access`. Another
-/// process can be writing a CWAL main meanwhile, and a checkpoint that
-/// copies only part of the WAL leaves its database file torn, so an
-/// immutable read can fail with `Corrupt` (#356). The key is written once,
-/// when the database is created or migrated, so a read-only connection,
-/// which reads through the WAL, answers then.
+/// Main's `commit_protocol` metadata value, read through `access`.
 fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
+    return mainMetadataValue(path, access, commit_protocol.meta_key);
+}
+
+/// The value of main's metadata `key`, one that is written once, when the
+/// database is created or migrated. Another process can be writing a CWAL
+/// main meanwhile, and a checkpoint that copies only part of the WAL leaves
+/// its database file torn, so an immutable read can fail with `Corrupt`
+/// (#356). A read-only connection, which reads through the WAL, answers then.
+fn mainMetadataValue(path: [:0]const u8, access: SourceAccess, key: []const u8) Error!?[]u8 {
     {
         var db = try openMigrationSource(path, access);
         defer db.deinit();
-        if (metadataValueAlloc(std.heap.c_allocator, &db, commit_protocol.meta_key)) |value| {
+        if (metadataValueAlloc(std.heap.c_allocator, &db, key)) |value| {
             return value;
         } else |err| switch (err) {
             error.Corrupt => if (access != .immutable) return err,
@@ -819,7 +828,7 @@ fn commitProtocolValue(path: [:0]const u8, access: SourceAccess) Error!?[]u8 {
     }
     var raw = try cwal_set.openReadOnly(path);
     defer raw.deinit();
-    return metadataValueAlloc(std.heap.c_allocator, &raw, commit_protocol.meta_key);
+    return metadataValueAlloc(std.heap.c_allocator, &raw, key);
 }
 
 /// The 1.6.0 writer exclusion of a cwal-1 set: an exclusive `flock` on

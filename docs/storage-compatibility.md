@@ -377,11 +377,12 @@ database file exported by the browser package.
   store files, but no destination main file; delete those before you repeat it.
 
 A CWAL set of format 16 is refused with `NoMigrationPath`: it needs no
-migration. For both `NoMigrationPath` refusals the C ABI
-error message, the bindings' error message and the CLI say which case it is and
-what to do. In Zig, `zova.migrationRefusal(source)` returns the
-`MigrationRefusal` (`zova2` or `unrecovered_cwal`, each with a `message()`)
-after `NoMigrationPath`, or null for any other failure.
+migration. One of a newer format is refused with `UnsupportedFutureFormat`. For
+both `NoMigrationPath` refusals the C ABI error message, the bindings' error
+message and the CLI say which case it is and what to do. In Zig,
+`zova.migrationRefusal(source)` returns the `MigrationRefusal` (`zova2` or
+`unrecovered_cwal`, each with a `message()`) after `NoMigrationPath`, or null
+for any other failure.
 
 ### C ABI
 
