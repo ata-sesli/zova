@@ -317,6 +317,47 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
     try std.testing.expect(!exists(new_path, ""));
 }
 
+test "a set with a store on a network filesystem is refused, and opens once the store is moved" {
+    defer filesystem.test_network_file = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "objects.zova");
+    var moved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const moved_path = try testingDbPath(&moved_buffer, tmp.sub_path[0..], "moved.zova");
+    {
+        var db = try Database.create(main_path);
+        defer db.deinit();
+        try zova.createObjectStore(store_path);
+        try db.bindNamedStore(.object, "default", store_path);
+    }
+    const main_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, main_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(main_before);
+    const store_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, store_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(store_before);
+
+    filesystem.test_network_file = "objects.zova";
+    for ([_]bool{ false, true }) |read_only| {
+        try std.testing.expectError(error.UnsupportedFilesystem, Database.openWithOptions(main_path, .{ .read_only = read_only }));
+        const detail = filesystem.takeDetail(error.UnsupportedFilesystem).?;
+        try std.testing.expect(std.mem.indexOf(u8, detail, "is on nfs; Zova databases need a local filesystem") != null);
+    }
+    const main_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, main_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(main_after);
+    const store_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, store_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(store_after);
+    try std.testing.expectEqualSlices(u8, main_before, main_after);
+    try std.testing.expectEqualSlices(u8, store_before, store_after);
+
+    try tmp.dir.rename("objects.zova", tmp.dir, "moved.zova", std.testing.io);
+    _ = try Database.relocateStores(main_path, &.{.{ .kind = .object, .name = "default", .path = moved_path }}, .{});
+    var db = try Database.open(main_path);
+    defer db.deinit();
+    _ = try db.putObject("on a local filesystem");
+}
+
 test "bind refuses a store file whose name does not end in .zova, before anything is written" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

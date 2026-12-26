@@ -32,6 +32,10 @@ pub const Location = union(enum) {
 /// Test builds only: the location `classify` reports instead of looking.
 pub var test_override: if (builtin.is_test) ?Location else void = if (builtin.is_test) null else {};
 
+/// Test builds only: the file, by the end of its path, that `classifyParent`
+/// reports on a network share, whatever directory it is in.
+pub var test_network_file: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {};
+
 /// Classify the directory `dir_path` (`""` is the current directory).
 /// Clears this thread's detail (`takeDetail`).
 pub fn classify(dir_path: []const u8) Error!Location {
@@ -53,6 +57,9 @@ pub fn classify(dir_path: []const u8) Error!Location {
 
 /// Classify the directory holding the file `path`.
 pub fn classifyParent(path: []const u8) Error!Location {
+    if (builtin.is_test) if (test_network_file) |name| {
+        if (std.mem.endsWith(u8, path, name)) return .{ .network = "nfs" };
+    };
     return classify(std.fs.path.dirname(path) orelse "");
 }
 
@@ -72,6 +79,15 @@ pub fn requireWritableLocal(path: []const u8) Error!void {
             setDetail(error.ReadOnly, "the directory {s} is not writable", .{dir});
             return error.ReadOnly;
         },
+    }
+}
+
+/// Refuse a set's store file at `path` on a network filesystem with
+/// `UnsupportedFilesystem`, for a read-only open too.
+pub fn refuseNetwork(path: []const u8) Error!void {
+    switch (try classifyParent(path)) {
+        .network => |name| return networkError(std.fs.path.dirname(path) orelse ".", name),
+        else => {},
     }
 }
 

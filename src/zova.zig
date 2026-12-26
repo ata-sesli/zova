@@ -1817,7 +1817,14 @@ pub const Database = struct {
         if (@popCount(active & ~@as(u32, 1)) != rows.items.len) return error.BoundStoreInvalid;
         for (rows.items) |*row| {
             if (active & (@as(u32, 1) << @intCast(row.slot)) == 0) return error.BoundStoreInvalid;
-            if (cwal_set.isStandby(conn)) try validateStandbyBoundStore(&raw, row) else try validateCwalBoundStore(&raw, row);
+            if (cwal_set.isStandby(conn)) {
+                try validateStandbyBoundStore(&raw, row);
+                continue;
+            }
+            // `cwal_set.open` checked the stores main's database file lists;
+            // that file can be torn or lack one (#356).
+            try filesystem.refuseNetwork(row.path);
+            try validateCwalBoundStore(&raw, row);
         }
         try raw.commit();
         validated = true;
