@@ -628,6 +628,49 @@ fn extensionDiagnosticIssueKind(name: []const u8, err: anyerror) []const u8 {
     return "extension_check_failed";
 }
 
+/// One issue per bound store whose own epoch is malformed: `check` without
+/// `--deep` (#466). It reads that value of each store and nothing else, so
+/// it names every such store.
+pub fn runStoreEpochDiagnostics(allocator: std.mem.Allocator, db: *zova.Database) !DiagnosticReport {
+    var issues: std.ArrayList(DiagnosticIssue) = .empty;
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    var report = DiagnosticReport{ .issue_limit = zova.max_bound_store_slot };
+    var stores = try db.listStoresWithoutEpochs(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |*store| {
+        const schema = store.schema();
+        switch (store.kind) {
+            inline else => |kind| _ = try validateStoreEpoch(allocator, &db.sqlite_db, schema.sqliteName(), store.name, &report, &issues, @tagName(kind)),
+        }
+    }
+    report.issues = try issues.toOwnedSlice(allocator);
+    return report;
+}
+
+/// The epoch of the store attached to `db` as `schema`, or null after adding
+/// the issue that says what is wrong with it.
+fn validateStoreEpoch(
+    allocator: std.mem.Allocator,
+    db: *sqlite.Database,
+    schema: []const u8,
+    store_name: []const u8,
+    report: *DiagnosticReport,
+    issues: *std.ArrayList(DiagnosticIssue),
+    comptime kind: []const u8,
+) !?u64 {
+    const text = (try requiredBoundStoreMetaValueAlloc(allocator, db, schema, store_name, report, issues, kind ++ "_epoch", "missing_" ++ kind ++ "_epoch", "BoundStoreInvalid", kind ++ "_epoch_unreadable")) orelse return null;
+    defer allocator.free(text);
+    // Zova reads a store whose epoch is at the limit or above, but refuses
+    // every write to it.
+    const epoch = std.fmt.parseInt(u64, text, 10) catch std.math.maxInt(u64);
+    if (epoch < std.math.maxInt(i64)) return epoch;
+    try addDiagnosticIssue(allocator, report, issues, .bound_store, kind ++ "_epoch_invalid", "BoundStoreInvalid", store_name, null, null, null, null);
+    return null;
+}
+
 fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
     // Under CWAL a store's own counter is its epoch and main keeps no copy
     // (#310), so only a plain set compares the two. Open accepts an epoch
@@ -649,14 +692,9 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
                 issues,
                 store.path,
                 store.name,
-                @tagName(kind) ++ "_store",
+                @tagName(kind),
                 store.store_id,
                 store.bound_set_id,
-                @tagName(kind) ++ "_epoch",
-                "missing_" ++ @tagName(kind) ++ "_epoch",
-                @tagName(kind) ++ "_epoch_unreadable",
-                @tagName(kind) ++ "_epoch_invalid",
-                @tagName(kind) ++ "_epoch_mismatch",
                 if (cwal) null else store.epoch,
                 if (plain_wal) warning else null,
             ),
@@ -670,14 +708,9 @@ fn validateOneBoundStore(
     issues: *std.ArrayList(DiagnosticIssue),
     path: []const u8,
     store_name: []const u8,
-    expected_role: []const u8,
+    comptime kind: []const u8,
     expected_store_id: []const u8,
     expected_bound_set_id: []const u8,
-    epoch_key: []const u8,
-    missing_epoch_kind: []const u8,
-    unreadable_epoch_kind: []const u8,
-    invalid_epoch_kind: []const u8,
-    mismatch_epoch_kind: []const u8,
     /// Main's binding-row epoch; null on a CWAL set, which does not compare.
     expected_epoch: ?u64,
     /// Set instead of adding an issue when the epochs differ, on a plain WAL set.
@@ -688,73 +721,62 @@ fn validateOneBoundStore(
 
     // A store of a replication-enabled set reads through the CWAL VFS (#359).
     var store = zova.openSqliteReadOnly(path_z) catch |err| {
-        if (std.mem.eql(u8, expected_role, "object_store")) report.missing_object_store = true;
-        if (std.mem.eql(u8, expected_role, "vector_store")) report.missing_vector_store = true;
-        if (std.mem.eql(u8, expected_role, "graph_store")) report.missing_graph_store = true;
+        @field(report, "missing_" ++ kind ++ "_store") = true;
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "missing_or_unreadable_store", @errorName(err), store_name, null, null, null, null);
         return;
     };
     defer store.deinit();
 
-    const magic = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "magic", "missing_store_magic", "NotZovaDatabase", "store_magic_unreadable")) orelse return;
+    const magic = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "magic", "missing_store_magic", "NotZovaDatabase", "store_magic_unreadable")) orelse return;
     defer allocator.free(magic);
     if (!std.mem.eql(u8, magic, "zova")) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_magic_mismatch", "NotZovaDatabase", store_name, null, null, null, null);
         return;
     }
 
-    const format_version = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "format_version", "missing_store_format_version", "UnsupportedZovaVersion", "store_format_version_unreadable")) orelse return;
+    const format_version = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "format_version", "missing_store_format_version", "UnsupportedZovaVersion", "store_format_version_unreadable")) orelse return;
     defer allocator.free(format_version);
     if (!std.mem.eql(u8, format_version, zova.version.format_version)) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_format_version_mismatch", "UnsupportedZovaVersion", store_name, null, null, null, null);
         return;
     }
 
-    const role = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "store_role", "missing_store_role", "BoundStoreInvalid", "store_role_unreadable")) orelse return;
+    const role = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "store_role", "missing_store_role", "BoundStoreInvalid", "store_role_unreadable")) orelse return;
     defer allocator.free(role);
-    if (!std.mem.eql(u8, role, expected_role)) {
+    if (!std.mem.eql(u8, role, kind ++ "_store")) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_role_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const store_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "store_id", "missing_store_id", "BoundStoreInvalid", "store_id_unreadable")) orelse return;
+    const store_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "store_id", "missing_store_id", "BoundStoreInvalid", "store_id_unreadable")) orelse return;
     defer allocator.free(store_id);
     if (!std.mem.eql(u8, store_id, expected_store_id)) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_id_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const bound_set_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "bound_set_id", "missing_bound_set_id", "BoundStoreInvalid", "bound_set_id_unreadable")) orelse return;
+    const bound_set_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "bound_set_id", "missing_bound_set_id", "BoundStoreInvalid", "bound_set_id_unreadable")) orelse return;
     defer allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, expected_bound_set_id)) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "bound_set_id_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const epoch_text = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, epoch_key, missing_epoch_kind, "BoundStoreInvalid", unreadable_epoch_kind)) orelse return;
-    defer allocator.free(epoch_text);
-    const epoch = std.fmt.parseInt(u64, epoch_text, 10) catch {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
-        return;
-    };
-    // Zova reads such a store, but refuses every write to it.
-    if (epoch >= std.math.maxInt(i64)) {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
-        return;
-    }
+    const epoch = (try validateStoreEpoch(allocator, &store, "main", store_name, report, issues, kind)) orelse return;
     if (epoch != expected_epoch orelse return) {
         if (epoch_mismatch_warning) |warning| {
             warning.* = true;
             report.severity_counts.warning += 1;
             return;
         }
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, mismatch_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, kind ++ "_epoch_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
     }
 }
 
 fn requiredBoundStoreMetaValueAlloc(
     allocator: std.mem.Allocator,
     store: *sqlite.Database,
+    schema: []const u8,
     store_name: []const u8,
     report: *DiagnosticReport,
     issues: *std.ArrayList(DiagnosticIssue),
@@ -763,7 +785,7 @@ fn requiredBoundStoreMetaValueAlloc(
     missing_detail: []const u8,
     unreadable_kind: []const u8,
 ) !?[]u8 {
-    const value = sqliteMetaValueAlloc(allocator, store, key) catch |err| {
+    const value = sqliteMetaValueAlloc(allocator, store, schema, key) catch |err| {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, unreadable_kind, @errorName(err), store_name, null, null, null, null);
         return null;
     };

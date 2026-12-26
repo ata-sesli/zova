@@ -1182,7 +1182,9 @@ zova salvage --dry-run app.zova
 application's writers and never change the database. When that open is refused,
 they report its error and exit with code 3. What each command verifies:
 
-- `check` runs SQLite's `quick_check` on main and on every bound store.
+- `check` runs SQLite's `quick_check` on main and on every bound store. It also
+  reads each store's epoch, its commit counter, and names a store whose epoch is
+  malformed: every write to such a store fails.
 - `check --deep` also runs Zova's own diagnostics (bound stores, extensions,
   objects and chunks, vectors, graphs, and a CWAL set's commit state) and
   verifies the CHECK constraints of every ordinary table in main and in every
