@@ -317,6 +317,37 @@ test "a network filesystem is refused at create, open, bind, store creation, spl
     try std.testing.expect(!exists(new_path, ""));
 }
 
+test "bind refuses a store file whose name does not end in .zova, before anything is written" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffer, tmp.sub_path[0..], "main.zova");
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "objects.zova");
+    var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const other_path = try testingDbPath(&other_buffer, tmp.sub_path[0..], "objects.db");
+    try zova.createObjectStore(store_path);
+    try tmp.dir.rename("objects.zova", tmp.dir, "objects.db", std.testing.io);
+    var db = try Database.create(main_path);
+    defer db.deinit();
+
+    const before = try tmp.dir.readFileAlloc(std.testing.io, "objects.db", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(before);
+    try std.testing.expectError(error.NotZovaPath, db.bindNamedStore(.object, "default", other_path));
+    try std.testing.expectError(error.NotZovaPath, db.bindNamedStore(.object, "default", "missing.db"));
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "objects.db", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+    // Nothing was made beside the file either.
+    var entries = tmp.dir.iterate();
+    while (try entries.next(std.testing.io)) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "objects.db-"));
+    }
+
+    try tmp.dir.rename("objects.db", tmp.dir, "objects.zova", std.testing.io);
+    try db.bindNamedStore(.object, "default", store_path);
+}
+
 test "on read-only media a set opens with immutable=1, refused while a member has WAL content" {
     defer filesystem.test_override = null;
     var tmp = std.testing.tmpDir(.{});

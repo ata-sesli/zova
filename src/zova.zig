@@ -4720,6 +4720,7 @@ pub const Database = struct {
         const conn = self.cwal_conn.?;
         const storage = StoreStorage(kind);
         // Step 1.
+        if (!isZovaPath(path)) return error.NotZovaPath;
         try filesystem.requireCwal(path, .store);
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
