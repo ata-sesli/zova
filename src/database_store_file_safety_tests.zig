@@ -753,7 +753,7 @@ fn harmless(change: enum { renamed, linked, rights, copied }) !void {
         },
         .rights => {
             if (@import("builtin").os.tag == .windows) return;
-            for ([_]u32{ 0o600, 0o644 }) |mode| {
+            for ([_]std.posix.mode_t{ 0o600, 0o644 }) |mode| {
                 const file = try set.tmp.dir.openFile(testing.io, "objects.zova", .{});
                 defer file.close(testing.io);
                 try file.setPermissions(testing.io, .fromMode(mode));
