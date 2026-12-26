@@ -61,7 +61,7 @@ fn bindStore(self: *Database, conn: *cwal_set.Conn) Error!void {
 }
 
 fn restoreIntoMemory(self: *Database, copy: *sqlite.Database) Error!void {
-    if (self.commitProtocol() == .cwal) try clearCommitProtocol(copy);
+    try clearCommitProtocol(copy);
 }
 
 fn acquireMember(conn: *Conn, path: []const u8, id: []const u8) Error!c_int {

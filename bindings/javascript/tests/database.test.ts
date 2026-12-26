@@ -242,31 +242,27 @@ describe("Database and Statement", () => {
     }
     expect(rows()).toBe("11");
 
-    if (database.commitProtocol() === "cwal") {
-      const conflict = () =>
-        expect(() =>
-          database.savepoint("sp", (savepoint) => {
-            savepoint.exec("SELECT count(*) FROM t");
-            other.exec("INSERT INTO t VALUES (2)");
-            savepoint.exec("INSERT INTO t VALUES (100)");
-          }),
-        ).toThrow(expect.objectContaining({ code: "ZOVA_CONFLICT" }));
-      conflict();
-      database.exec("INSERT INTO t VALUES (3)");
-      expect(rows()).toBe("1123");
+    const conflict = () =>
+      expect(() =>
+        database.savepoint("sp", (savepoint) => {
+          savepoint.exec("SELECT count(*) FROM t");
+          other.exec("INSERT INTO t VALUES (2)");
+          savepoint.exec("INSERT INTO t VALUES (100)");
+        }),
+      ).toThrow(expect.objectContaining({ code: "ZOVA_CONFLICT" }));
+    conflict();
+    database.exec("INSERT INTO t VALUES (3)");
+    expect(rows()).toBe("1123");
 
-      // The caller's transaction waits for the caller's rollback.
-      database.begin();
-      conflict();
-      expect(() => database.exec("INSERT INTO t VALUES (100)")).toThrow(
-        expect.objectContaining({ code: "ZOVA_CONFLICT" }),
-      );
-      database.rollback();
-      database.exec("INSERT INTO t VALUES (4)");
-      expect(rows()).toBe("112324");
-    } else {
-      expect(process.env.ZOVA_REQUIRE_CWAL).not.toBe("1");
-    }
+    // The caller's transaction waits for the caller's rollback.
+    database.begin();
+    conflict();
+    expect(() => database.exec("INSERT INTO t VALUES (100)")).toThrow(
+      expect.objectContaining({ code: "ZOVA_CONFLICT" }),
+    );
+    database.rollback();
+    database.exec("INSERT INTO t VALUES (4)");
+    expect(rows()).toBe("112324");
     other.close();
     database.close();
   });

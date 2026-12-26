@@ -15,7 +15,7 @@ It contains:
 
 1. [How It Fits](#how-it-fits)
 2. [Install From crates.io](#install-from-cratesio)
-3. [Local Build](#local-build)
+3. [Native Build](#native-build)
 4. [Handle Policy](#handle-policy)
 5. [Pools](#pools)
 6. [Example](#example)
@@ -78,8 +78,6 @@ validated format-16 destination, and never mutates the source.
 `migrate_database_with_extensions(source, destination, options, &extensions)`
 takes the same `ExtensionOptions` as `Database::open_with_extensions` for
 databases with a non-bundled extension installed.
-`MigrateOptions::commit_protocol` selects the migrated set's commit protocol;
-it defaults to `CommitProtocol::Cwal`.
 
 `migrate_database_with_plugins` and its progress variant also accept
 statically linked plugins.
@@ -116,9 +114,6 @@ Windows MSVC x86_64. Unsupported automatic targets fail explicitly.
 selects an explicit Zig source tree and requires Zig 0.17.0. `ZOVA_INCLUDE_DIR`
 overrides header metadata. See [zova-sys build requirements](zova-sys/README.md#native-build).
 
-The CWAL tests return early, and pass, on a library without CWAL. CI sets
-`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
-
 Maintainers generate all four source packages with
 `python3 scripts/generate-rust-platforms.py`. Each package records target and
 version metadata and hashes. CI verifies the same six-crate artifact set on
@@ -139,8 +134,9 @@ safe surfaces on top of that:
 Use one `SharedDatabase` when you want a simple shared storage handle, such as
 from Tauri commands or worker threads. It is safe, but not parallel: one call on
 that handle runs at a time. Open multiple `Database` or `SharedDatabase` handles
-to the same file for true concurrent SQLite work and let SQLite locking decide
-cross-handle concurrency.
+to the same file for true concurrent SQLite work. Up to 64 read-write handles
+can write to one database; two transactions that touch the same data can
+conflict (see below).
 
 For multi-call units that must not interleave with other calls on the same
 shared handle, use `SharedDatabase::with_exclusive`,
@@ -148,11 +144,11 @@ shared handle, use `SharedDatabase::with_exclusive`,
 
 Use `Database::open_with_options` with `OpenOptions { read_only: true, .. }`
 or `SharedDatabase::open_with_options` for read-only handles, and
-`set_busy_timeout` when an application wants SQLite to wait briefly on
-cross-handle contention. No nonzero timeout is installed by default. A write
-from a WAL transaction whose view predates another handle's commit fails with
-`Status::BusySnapshot` without waiting: roll back and run the transaction
-again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
+`set_busy_timeout` to choose how long a call waits for another handle. A file
+database opened without a busy timeout waits up to 10 seconds. A transaction
+that conflicts with another handle's commit fails with `Status::Conflict`, and
+waiting does not help: roll back and run all of it again.
+`docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 ## Pools
 
@@ -172,8 +168,8 @@ let reader = pool.reader(Some(std::time::Duration::from_millis(50)))?;
 
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `reader_count` reads run at the same time as one write.
-In WAL mode a reader sees the last committed state and does not wait for the
-writer. With one writer, writes run one at a time. On a CWAL database,
+A reader sees the last committed state and does not wait for the writer.
+With one writer, writes run one at a time.
 `writer_count` up to 64 opens several writers: their `begin` is optimistic, a
 transaction that conflicts with another writer's commit fails with
 `Status::Conflict` until it is rolled back, and Zova calls such as `kv_put`
@@ -194,8 +190,7 @@ reserves every member instead. A reader rejects writes with
 - The native pool closes when the last `Pool` clone and the last checked-out
   handle are dropped. In-memory databases are refused. `reader_count` 0
   selects 4 and at most 64 are allowed; `writer_count` 0 selects 1 and at most
-  64 are allowed, more than one only on CWAL (`Status::InvalidArgument` on
-  plain WAL); `busy_timeout_ms` 0 selects 5000.
+  64 are allowed; `busy_timeout_ms` 0 selects 5000.
 
 ## Example
 
@@ -438,22 +433,13 @@ db.bind_store(StoreRole::Object, "objects.zova")?;
 let info = db.bound_store(StoreRole::Object)?.expect("bound");
 ```
 
-A new file database is a one-member CWAL set; `create_with_options` with
-`CreateOptions { commit_protocol: CommitProtocol::PlainWal, ..CreateOptions::default() }`
-creates a plain WAL database instead. Opening a database from Zova 1.x fails with
-`ZOVA_MIGRATION_REQUIRED` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
-its files unchanged.
+Every database on files uses the cross-file commit protocol (CWAL): a
+transaction that writes several members commits atomically across them.
+Opening a database from Zova 1.x, or one that 2.0.0-alpha.1 created without
+CWAL, fails with `Status::MigrationRequired`, whose message names
+`zova migrate`, and leaves its files unchanged.
 
-`commit_protocol()` reports the set's commit protocol: `CommitProtocol::Cwal`
-or `CommitProtocol::PlainWal`.
-`set_commit_protocol(CommitProtocol::Cwal)` switches every member to WAL mode
-and the set to the cross-file commit protocol (CWAL), so a transaction that
-writes several members commits atomically across them, and
-`CommitProtocol::PlainWal` switches back and leaves every member in WAL mode.
-`SharedDatabase` has the same calls. Switching reopens the handle. The handle must be on a file and the only one
-on the set, outside a transaction, with no open
-child handles or registered SQL functions; register SQL functions after
-switching. A CWAL set allows up to 64 read-write handles and any number of read-only
+A CWAL set allows up to 64 read-write handles and any number of read-only
 ones. Do not open its member files with another SQLite library in the same
 process. See `docs/concurrency.md`.
 

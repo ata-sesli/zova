@@ -8,68 +8,19 @@ import (
 	"testing"
 )
 
-// failIfCWALRequired fails a CWAL test that found a library built without
-// CWAL when ZOVA_REQUIRE_CWAL=1, instead of letting it return or skip.
-func failIfCWALRequired(t *testing.T) {
+// copyFormat15 writes the 1.x fixture to path and returns its bytes.
+func copyFormat15(t *testing.T, path string) []byte {
 	t.Helper()
-	if os.Getenv("ZOVA_REQUIRE_CWAL") == "1" {
-		t.Fatal("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL")
-	}
-}
-
-// createPlain creates a plain WAL database at path.
-func createPlain(t *testing.T, path string) *DB {
-	t.Helper()
-	db, err := CreateWithOptions(path, CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	source, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "format-15.zova"))
 	must(t, err)
-	return db
-}
-
-func TestCreateMakesACWALSetByDefaultAndPlainWALOnRequest(t *testing.T) {
-	defaultPath := tempZovaPath(t, "create-default")
-	db, err := Create(defaultPath)
-	must(t, err)
-	must(t, db.KvPut([]byte("n"), []byte("k"), []byte("v")))
-	defaultProtocol, err := db.CommitProtocol()
-	must(t, err)
-	must(t, db.Close())
-	if defaultProtocol == CommitProtocolPlainWAL {
-		// Only a native library without CWAL creates plain WAL by default.
-		failIfCWALRequired(t)
-	} else if defaultProtocol != CommitProtocolCWAL {
-		t.Fatalf("default protocol: got %v", defaultProtocol)
-	}
-
-	plainPath := tempZovaPath(t, "create-plain")
-	must(t, createPlain(t, plainPath).Close())
-
-	for path, want := range map[string]CommitProtocol{defaultPath: defaultProtocol, plainPath: CommitProtocolPlainWAL} {
-		reopened, err := Open(path)
-		must(t, err)
-		protocol, err := reopened.CommitProtocol()
-		must(t, err)
-		must(t, reopened.Close())
-		if protocol != want {
-			t.Fatalf("%s: got %v, want %v", path, protocol, want)
-		}
-	}
-
-	// An undefined protocol is refused, and no file is created.
-	bogus := tempZovaPath(t, "create-bogus")
-	if _, err := CreateWithOptions(bogus, CreateOptions{CommitProtocol: 3}); !errorStatusIs(err, StatusInvalidArgument) {
-		t.Fatalf("undefined protocol: got %v", err)
-	}
-	if _, err := os.Stat(bogus); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("undefined protocol left a file: %v", err)
-	}
+	must(t, os.WriteFile(path, source, 0o644))
+	return source
 }
 
 func TestA1xDatabaseIsRefusedWithMigrationRequired(t *testing.T) {
-	source, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "format-15.zova"))
-	must(t, err)
 	path := tempZovaPath(t, "format-15")
-	must(t, os.WriteFile(path, source, 0o644))
-	_, err = Open(path)
+	source := copyFormat15(t, path)
+	_, err := Open(path)
 	if !errorStatusIs(err, StatusMigrationRequired) ||
 		!strings.Contains(err.Error(), "this database was created by Zova 1.x; run `zova migrate`") {
 		t.Fatalf("1.x open: got %v", err)
@@ -82,16 +33,17 @@ func TestA1xDatabaseIsRefusedWithMigrationRequired(t *testing.T) {
 }
 
 func TestCheckpointReportsWALFrames(t *testing.T) {
-	db := createPlain(t, tempZovaPath(t, "checkpoint"))
-	defer db.Close()
-	must(t, db.Exec("pragma journal_mode=delete"))
-
-	members, err := db.Checkpoint(CheckpointPassive)
+	memory, err := CreateMemory()
+	must(t, err)
+	defer memory.Close()
+	members, err := memory.Checkpoint(CheckpointPassive)
 	must(t, err)
 	if len(members) != 1 || members[0].Member != ProgressMemberMain || members[0].WALFrames != 0 {
 		t.Fatalf("checkpoint outside WAL mode: got %+v", members)
 	}
-	must(t, db.Exec("pragma journal_mode=wal"))
+	db, err := Create(tempZovaPath(t, "checkpoint"))
+	must(t, err)
+	defer db.Close()
 	must(t, db.Begin())
 	if _, err := db.Checkpoint(CheckpointPassive); !errorStatusIs(err, StatusObjectTransactionActive) {
 		t.Fatalf("checkpoint in transaction: got %v", err)
@@ -112,52 +64,7 @@ func TestCheckpointReportsWALFrames(t *testing.T) {
 	}
 }
 
-func TestASetOutsideCWALReportsPlainWAL(t *testing.T) {
-	if CommitProtocolCWAL.String() != "cwal" || CommitProtocolPlainWAL.String() != "plain_wal" {
-		t.Fatalf("protocol names: %q %q", CommitProtocolCWAL, CommitProtocolPlainWAL)
-	}
-	memory, err := CreateMemory()
-	must(t, err)
-	defer memory.Close()
-	protocol, err := memory.CommitProtocol()
-	must(t, err)
-	if protocol != CommitProtocolPlainWAL {
-		t.Fatalf("in-memory protocol: got %v", protocol)
-	}
-	// An in-memory database cannot change its protocol.
-	err = memory.SetCommitProtocol(CommitProtocolCWAL)
-	if !errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		if !errorStatusIs(err, StatusMisuse) || !strings.Contains(err.Error(), "in-memory") {
-			t.Fatalf("in-memory to CWAL: got %v", err)
-		}
-	}
-
-	path := tempZovaPath(t, "plain")
-	db := createPlain(t, path)
-	protocol, err = db.CommitProtocol()
-	must(t, err)
-	if protocol != CommitProtocolPlainWAL {
-		t.Fatalf("file protocol: got %v", protocol)
-	}
-	// 0 and other undefined values are not protocols.
-	for _, undefined := range []CommitProtocol{0, 3} {
-		err := db.SetCommitProtocol(undefined)
-		if !errorStatusIs(err, StatusMisuse) || !strings.Contains(err.Error(), "unknown commit protocol") {
-			t.Fatalf("undefined protocol %d: got %v", undefined, err)
-		}
-	}
-	must(t, db.Close())
-	reader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
-	must(t, err)
-	defer reader.Close()
-	protocol, err = reader.CommitProtocol()
-	must(t, err)
-	if protocol != CommitProtocolPlainWAL {
-		t.Fatalf("reader protocol: got %v", protocol)
-	}
-}
-
-func TestSetCommitProtocolSwitchesASetOrReportsAnUnsupportedLibrary(t *testing.T) {
+func TestCommitSetStatusNames(t *testing.T) {
 	for status, name := range map[Status]string{
 		StatusCommitSetBroken:       "ZOVA_COMMIT_SET_BROKEN",
 		StatusCommitSetNeedsRepair:  "ZOVA_COMMIT_SET_NEEDS_REPAIR",
@@ -169,53 +76,6 @@ func TestSetCommitProtocolSwitchesASetOrReportsAnUnsupportedLibrary(t *testing.T
 			t.Fatalf("status %d name: got %q, want %q", status, got, name)
 		}
 	}
-
-	path := tempZovaPath(t, "commit-protocol")
-	db, err := Create(path)
-	must(t, err)
-	defer db.Close()
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		// A library built without CWAL refuses either protocol.
-		if err := db.SetCommitProtocol(CommitProtocolPlainWAL); !errorStatusIs(err, StatusUnsupportedZovaVersion) {
-			t.Fatalf("plain WAL on an unsupported library: got %v", err)
-		}
-		failIfCWALRequired(t)
-		return
-	}
-	// CWAL switches every member to WAL mode itself.
-	must(t, err)
-	if protocol, err := db.CommitProtocol(); err != nil || protocol != CommitProtocolCWAL {
-		t.Fatalf("protocol after switch: got %v, %v", protocol, err)
-	}
-	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
-	if got := queryInt(t, db, "select count(*) from pragma_journal_mode where journal_mode = 'wal'"); got != 1 {
-		t.Fatalf("plain WAL keeps WAL mode: got %d", got)
-	}
-	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
-	must(t, db.Exec("create table rows(x)"))
-	must(t, db.Begin())
-	if err := db.SetCommitProtocol(CommitProtocolCWAL); !errorStatusIs(err, StatusObjectTransactionActive) {
-		t.Fatalf("switch in transaction: got %v", err)
-	}
-	must(t, db.Rollback())
-	must(t, db.SetCommitProtocol(CommitProtocolCWAL))
-	must(t, db.SetCommitProtocol(CommitProtocolCWAL))
-
-	// A CWAL set admits several writers.
-	second, err := Open(path)
-	must(t, err)
-	must(t, second.Close())
-	reader, err := OpenWithOptions(path, OpenOptions{ReadOnly: true})
-	must(t, err)
-	if err := reader.SetCommitProtocol(CommitProtocolPlainWAL); !errorStatusIs(err, StatusReadOnly) {
-		t.Fatalf("switch on a reader: got %v", err)
-	}
-	must(t, reader.Close())
-
-	must(t, db.Exec("insert into rows values(1)"))
-	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
-	must(t, db.Exec("insert into rows values(2)"))
 }
 
 func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
@@ -223,8 +83,8 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	path := filepath.Join(dir, "main.zova")
 	store := filepath.Join(dir, "objects.zova")
 	must(t, CreateStore(StoreRoleObject, store))
-	// Bound before the switch; the set changes its members live below.
-	setup := createPlain(t, path)
+	setup, err := Create(path)
+	must(t, err)
 	must(t, setup.BindStore(StoreRoleObject, store))
 	must(t, setup.Close())
 
@@ -236,12 +96,6 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 	if len(members) != 2 || members[0].Member != ProgressMemberMain || members[1].Member != ProgressMemberObjectStore {
 		t.Fatalf("set members: got %+v", members)
 	}
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		t.Skip("the native library was built without CWAL")
-	}
-	must(t, err)
 	// The set admits several writers, and changes its members while
 	// another handle has it open; that handle sees each change.
 	second, err := Open(path)
@@ -316,32 +170,6 @@ func TestCWALCommitsATransactionAcrossMainAndABoundStore(t *testing.T) {
 		t.Fatalf("reader rolled-back object: has=%v err=%v", has, err)
 	}
 	must(t, reader.Close())
-
-	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
-	// A plain set again: a second read-write handle opens.
-	second, err = Open(path)
-	must(t, err)
-	must(t, second.Close())
-}
-
-func TestWriteFromStaleWALViewReportsBusySnapshot(t *testing.T) {
-	path := tempZovaPath(t, "busy-snapshot")
-	writer := createPlain(t, path)
-	defer writer.Close()
-	must(t, writer.Exec("create table t(x integer)"))
-	stale, err := Open(path)
-	must(t, err)
-	defer stale.Close()
-
-	must(t, stale.Begin())
-	must(t, stale.Exec("select count(*) from t"))
-	must(t, writer.Exec("insert into t values (1)"))
-	if err := stale.Exec("insert into t values (2)"); !errorStatusIs(err, StatusBusySnapshot) {
-		t.Fatalf("stale write: got %v", err)
-	}
-	// The transaction stays open; rolling back and running again works.
-	must(t, stale.Rollback())
-	must(t, stale.Exec("insert into t values (2)"))
 }
 
 // expectOpenStatus opens path and expects status with Zova's message for it.
@@ -363,13 +191,6 @@ func TestCWALReportsMemberOwnedAndNeedsRepairWithMessages(t *testing.T) {
 	path := filepath.Join(dir, "owned.zova")
 	db, err := Create(path)
 	must(t, err)
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		db.Close()
-		failIfCWALRequired(t)
-		t.Skip("the native library was built without CWAL")
-	}
-	must(t, err)
 	must(t, db.Close())
 
 	// A member with a second hard link is refused while the link exists.
@@ -378,14 +199,12 @@ func TestCWALReportsMemberOwnedAndNeedsRepairWithMessages(t *testing.T) {
 	expectOpenStatus(t, path, StatusMemberOwned, "hard link")
 	must(t, os.Remove(alias))
 
-	// The CWAL flag in the header without CWAL's marker tables.
-	db, err = Open(path)
-	must(t, err)
-	must(t, db.SetCommitProtocol(CommitProtocolPlainWAL))
-	_, err = db.Checkpoint(CheckpointTruncate)
-	must(t, err)
-	must(t, db.Close())
+	// The CWAL flag in the header without CWAL's marker tables: a 1.x file
+	// with CWAL's application id, in WAL mode.
+	copyFormat15(t, path)
 	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	must(t, err)
+	_, err = file.WriteAt([]byte{2, 2}, 18)
 	must(t, err)
 	applicationID := []byte{0x5a, 0x43, 0x57, 0x31} // 1514362673, big-endian
 	_, err = file.WriteAt(applicationID, 68)
@@ -406,12 +225,6 @@ func TestCWALRefusesAReadWriteOpenPastTheWriterSlotLimit(t *testing.T) {
 			writer.Close()
 		}
 	}()
-	protocol, err := first.CommitProtocol()
-	must(t, err)
-	if protocol != CommitProtocolCWAL {
-		failIfCWALRequired(t)
-		t.Skip("the native library was built without CWAL")
-	}
 	for len(writers) < 64 {
 		writer, err := Open(path)
 		must(t, err)

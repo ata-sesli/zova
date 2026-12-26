@@ -12,8 +12,6 @@ const pool_impl = @import("pool.zig");
 const sqlite = @import("sqlite.zig");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
 
 const Database = zova.Database;
 const Pool = pool_impl.Pool;
@@ -30,16 +28,14 @@ const Paths = struct {
         self.vectors = try testingDbPath(&self.buffers[1], tmp.sub_path[0..], "vectors.zova");
         try zova.createVectorStore(self.vectors);
         {
-            var db = try testingCreatePlain(self.main);
+            var db = try Database.create(self.main);
             defer db.deinit();
             try db.bindVectorStore(self.vectors);
-            _ = try testingUseWal(&db);
             try db.exec("create table t(x)");
             try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         }
         var db = try Database.open(self.main);
         defer db.deinit();
-        try db.setCommitProtocol(.cwal);
     }
 };
 
@@ -576,21 +572,20 @@ test "a CWAL pool's writers run disjoint writes in parallel" {
     try std.testing.expectEqual(@as(i64, 100), try testingCount(holder, "select count(*) from vector_store._zova_vectors"));
 }
 
-test "a pool on plain WAL keeps one writer" {
+test "a pool takes at most 64 writers" {
+    if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "plain.zova");
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "pool.zova");
     {
-        var db = try testingCreatePlain(path);
+        var db = try Database.create(path);
         defer db.deinit();
-        _ = try testingUseWal(&db);
     }
-    try std.testing.expectError(error.InvalidArgument, Pool.open(std.testing.allocator, path, .{ .writer_count = 2 }));
     try std.testing.expectError(error.InvalidArgument, Pool.open(std.testing.allocator, path, .{ .writer_count = 65 }));
-    const pool = try Pool.open(std.testing.allocator, path, .{ .writer_count = 1 });
+    const pool = try Pool.open(std.testing.allocator, path, .{ .writer_count = 64 });
     defer pool.deinit() catch unreachable;
-    try std.testing.expectEqual(@as(u32, 1), pool.writerCount());
+    try std.testing.expectEqual(@as(u32, 64), pool.writerCount());
 }
 
 /// Copy the files of directory `from`, and of its subdirectories, to `to`,
@@ -625,11 +620,9 @@ test "a file-level copy with a live prepared sidecar refuses read-write opens, n
     const copied = try testingDbPath(&buffers[3], tmp.sub_path[0..], "copy/main.zova");
     try std.Io.Dir.cwd().createDir(io(), orig, .default_dir);
     {
-        var db = try testingCreatePlain(main);
+        var db = try Database.create(main);
         defer db.deinit();
-        _ = try testingUseWal(&db);
         try db.exec("create table t(x)");
-        try db.setCommitProtocol(.cwal);
     }
 
     // Without a live sidecar, a copy is a set of its own and opens (X2).
@@ -679,11 +672,9 @@ test "a file-level copy with a live prepared sidecar refuses read-write opens, n
 /// A CWAL set at `main` with one live prepared transaction, `xid`.
 fn preparedSet(main: [:0]const u8, xid: [16]u8) !void {
     {
-        var db = try testingCreatePlain(main);
+        var db = try Database.create(main);
         defer db.deinit();
-        _ = try testingUseWal(&db);
         try db.exec("create table t(x)");
-        try db.setCommitProtocol(.cwal);
     }
     var db = try Database.open(main);
     defer db.deinit();

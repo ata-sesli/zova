@@ -128,9 +128,10 @@ cache with an older WAL reader. USearch demonstrates immutable persisted bases
 plus call-local deltas, then one transactional refresh per batch. Graph scans
 provide snapshot consistency, not a generic graph change journal.
 
-Private index data lives in the main file while a bound source may have its own
-WAL. This does **not** promise cross-file crash atomicity. Validate source
-coverage before reusing persisted generations after reopen/recovery. Backups
+Private index data lives in the main file while a bound source is a file of its
+own. A transaction that writes both commits both or neither, across a crash too.
+A later transaction can still change the source without the index, so validate
+source coverage before reusing persisted generations. Backups
 and restores retain database-owned extension data, not executable code or trust.
 Provide the selected code for verification. Code-only updates can declare
 compatible data; representation changes need explicit atomic data upgrades.

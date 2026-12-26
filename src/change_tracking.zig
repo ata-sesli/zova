@@ -40,7 +40,7 @@
 //! threshold, and before reads of the log inside the writing transaction
 //! (`page`, `verify`, `physicalPages`, `status`). The state row is
 //! written by every transaction that writes the table, so writers of one
-//! table are serialized (plain WAL: one writer; CWAL: a conflict), and
+//! table are serialized (under CWAL by a conflict), and
 //! revisions are committed in order. `txid` is compared in SQL, so a
 //! revision rolled back with ROLLBACK TO is allocated again.
 //!

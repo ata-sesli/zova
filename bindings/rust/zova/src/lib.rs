@@ -105,4 +105,4 @@ pub use vector::{
     VectorMetric, VectorMultiI8Aggregation, VectorMultiI8SearchMode, VectorMultiI8SearchOptions,
     VectorSearchResult, VectorValues, VectorValuesOwned,
 };
-pub use wal::{CheckpointMode, CheckpointedMember, CommitProtocol};
+pub use wal::{CheckpointMode, CheckpointedMember};

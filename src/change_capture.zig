@@ -52,7 +52,7 @@
 //! function`); with one that does not track the table, `_zova_ct_pending`
 //! and `_zova_ct_drain` fail, so a write is refused rather than missed.
 //!
-//! Commit and rollback: on a plain-WAL connection `attach(.own)` installs
+//! Commit and rollback: on a connection without CWAL `attach(.own)` installs
 //! SQLite's commit and rollback hooks. Under CWAL the CWAL module owns them,
 //! and `attach(.{ .cwal = conn })` chains the capture's veto and cleanup
 //! onto them (`cwal.Conn.setTrackingHooks`): the veto runs before any CWAL
@@ -298,7 +298,7 @@ pub const Capture = struct {
 
     pub const Hooks = union(enum) {
         /// Install SQLite's commit and rollback hooks. Only for a
-        /// connection that has none (plain WAL): SQLite keeps one of each,
+        /// connection that has none (without CWAL): SQLite keeps one of each,
         /// and replacing CWAL's breaks its commits.
         own,
         /// Chain onto the hooks of this CWAL handle, whose SQLite
@@ -307,8 +307,7 @@ pub const Capture = struct {
     };
 
     /// Attach to a Zova handle's connection, chaining onto CWAL's hooks
-    /// under CWAL. Switching the commit protocol reopens the connection: the
-    /// caller attaches again.
+    /// under CWAL.
     pub fn attachDatabase(allocator: std.mem.Allocator, db: *zova.Database) Error!*Capture {
         // At most one capture per connection: not the handle's tracker too.
         db.detachTracker();

@@ -80,32 +80,23 @@ pub(crate) struct PySavepointContext {
 impl PyDatabase {
     /// Create a new `.zova` file. `plugins` adds `LinkedPlugin` descriptors
     /// to the selected bundles. `page_size` sets SQLite's page size in bytes.
-    /// `commit_protocol` is `"cwal"` (the default, a one-member CWAL set;
-    /// plain WAL where the native library has no CWAL) or `"plain_wal"`.
-    /// Neither option can be combined with bundles, a trust store, or plugins.
+    /// It cannot be combined with bundles, a trust store, or plugins.
     #[staticmethod]
-    #[pyo3(signature = (path, *, extension_bundles = None, trust_store_path = None, plugins = None, page_size = None, commit_protocol = None))]
+    #[pyo3(signature = (path, *, extension_bundles = None, trust_store_path = None, plugins = None, page_size = None))]
     pub(crate) fn create(
         path: &str,
         extension_bundles: Option<Vec<String>>,
         trust_store_path: Option<String>,
         plugins: Option<Vec<PyRef<'_, PyLinkedPlugin>>>,
         page_size: Option<u32>,
-        commit_protocol: Option<&str>,
     ) -> PyResult<Self> {
-        if page_size.is_some() || commit_protocol.is_some() {
+        if let Some(page_size) = page_size {
             if extension_bundles.is_some() || trust_store_path.is_some() || plugins.is_some() {
                 return Err(PyValueError::new_err(
-                    "page_size and commit_protocol cannot be combined with extension_bundles, trust_store_path, or plugins",
+                    "page_size cannot be combined with extension_bundles, trust_store_path, or plugins",
                 ));
             }
-            let options = zova_rust::CreateOptions {
-                page_size: page_size.unwrap_or(0),
-                commit_protocol: match commit_protocol {
-                    Some(protocol) => parse_commit_protocol(protocol)?,
-                    None => zova_rust::CommitProtocol::Cwal,
-                },
-            };
+            let options = zova_rust::CreateOptions { page_size };
             return Ok(Self {
                 release_gil: false,
                 inner: Some(
@@ -409,13 +400,6 @@ impl PyDatabase {
             .collect())
     }
 
-    /// Commit protocol of this database set: "cwal" when the set uses the
-    /// cross-file commit protocol, otherwise "plain_wal".
-    #[getter]
-    pub(crate) fn commit_protocol(&mut self) -> PyResult<&'static str> {
-        Ok(self.db_mut()?.commit_protocol().map_err(zova_error)?.name())
-    }
-
     /// True when this handle cannot write: it was opened read-only, or a
     /// read-write open found the database on read-only media, in a
     /// directory this process cannot write in, or with its main file not
@@ -426,44 +410,18 @@ impl PyDatabase {
         self.db_mut()?.is_read_only().map_err(zova_error)
     }
 
-    /// Experimental: switch this database set (the main database and each
-    /// attached bound store) to `protocol` ("cwal" or "plain_wal"), then open
-    /// it again through this handle. A set already in `protocol` is left as
-    /// it is. "cwal" first switches every member to WAL mode; "plain_wal"
-    /// leaves every member in WAL mode.
-    ///
-    /// It needs
-    /// a read-write handle on a file (`ZOVA_MISUSE` for an in-memory
-    /// database), outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`), with no other handle on
-    /// the set (`ZOVA_BUSY`), and with no open statements, object readers or
-    /// writers, subscriptions, or registered SQL functions on this handle
-    /// (`ZOVA_MISUSE`): register SQL functions after switching. A
-    /// replication-enabled set stays in CWAL (`ZOVA_MISUSE`): disable
-    /// replication first.
-    ///
-    /// A CWAL set admits 64 read-write handles at once (the next read-write
-    /// open raises `ZOVA_BUSY`), and read-only opens are unlimited. Do not
-    /// open its member files with Python's `sqlite3` or another SQLite library
-    /// in this process: closing that connection releases this process's POSIX
-    /// locks on the file.
-    pub(crate) fn set_commit_protocol(&mut self, protocol: &str) -> PyResult<()> {
-        let protocol = parse_commit_protocol(protocol)?;
-        self.db_mut()?
-            .set_commit_protocol(protocol)
-            .map_err(zova_error)
-    }
-
     /// Alpha: enable replication on this CWAL set, so its commits are
     /// recorded in a replication history a standby can follow. `policy` is
     /// "invalidate" (the default), "retain" or "backpressure"; a byte limit
     /// of 0 selects the default limit. A set already replicating is left as it is and
     /// keeps its options.
     ///
-    /// It needs a read-write CWAL handle (`ZOVA_MISUSE` on a plain WAL set),
-    /// and enabling it reopens the set, with the same rules as
-    /// `set_commit_protocol`: no open statements, object readers or writers,
-    /// subscriptions, or registered SQL functions on this handle
-    /// (`ZOVA_MISUSE`), and no other handle on the set (`ZOVA_BUSY`).
+    /// It needs a read-write handle on a file (`ZOVA_MISUSE` for an in-memory
+    /// database), outside a transaction (`ZOVA_OBJECT_TRANSACTION_ACTIVE`).
+    /// Enabling it reopens the set, so it also needs no open statements,
+    /// object readers or writers, subscriptions, or registered SQL functions
+    /// on this handle (`ZOVA_MISUSE`), and no other handle on the set
+    /// (`ZOVA_BUSY`).
     ///
     /// Outstanding prepared transactions stay prepared and held, and resolve
     /// in the new history. If the members of one are no longer what it
@@ -2731,24 +2689,12 @@ pub(crate) fn probe_format(path: &str) -> PyResult<PyFormatInfo> {
     })
 }
 
-fn parse_commit_protocol(protocol: &str) -> PyResult<zova_rust::CommitProtocol> {
-    match protocol {
-        "cwal" => Ok(zova_rust::CommitProtocol::Cwal),
-        "plain_wal" => Ok(zova_rust::CommitProtocol::PlainWal),
-        _ => Err(PyValueError::new_err(
-            "commit protocol must be 'cwal' or 'plain_wal'",
-        )),
-    }
-}
-
 /// Migrate a `.zova` file forward to this release's storage format.
 ///
 /// Migration is explicit, copy-forward, and source-preserving: the source file
 /// is never mutated, the destination must not already exist, and any failure
 /// removes attempted output. When `verify` is true (the default), the migrated
-/// destination is verified after the copy. `commit_protocol` is "cwal" (the
-/// default; plain WAL where the native library has no CWAL) or "plain_wal".
-/// A database with a non-bundled
+/// destination is verified after the copy. A database with a non-bundled
 /// extension installed needs that extension's trusted bundle in
 /// `extension_bundles` or its `LinkedPlugin` in `plugins`, exactly as
 /// `Database.open` does.
@@ -2757,7 +2703,7 @@ fn parse_commit_protocol(protocol: &str) -> PyResult<zova_rust::CommitProtocol> 
 /// An exception it raises cancels the migration, which leaves the source
 /// unchanged and creates no destination, and propagates.
 #[pyfunction]
-#[pyo3(signature = (source, destination, *, verify = true, extension_bundles = None, trust_store_path = None, progress = None, plugins = None, commit_protocol = "cwal"))]
+#[pyo3(signature = (source, destination, *, verify = true, extension_bundles = None, trust_store_path = None, progress = None, plugins = None))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn migrate_database(
     source: &str,
@@ -2767,13 +2713,9 @@ pub(crate) fn migrate_database(
     trust_store_path: Option<String>,
     progress: Option<Py<PyAny>>,
     plugins: Option<Vec<PyRef<'_, PyLinkedPlugin>>>,
-    commit_protocol: &str,
 ) -> PyResult<()> {
     let extensions = extension_options(extension_bundles, trust_store_path);
-    let options = zova_rust::MigrateOptions {
-        verify,
-        commit_protocol: parse_commit_protocol(commit_protocol)?,
-    };
+    let options = zova_rust::MigrateOptions { verify };
     let plugins = plugins.map(|plugins| linked_plugins(Some(plugins)));
     match (progress, plugins) {
         (None, None) => {

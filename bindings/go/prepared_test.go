@@ -32,14 +32,6 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 	must(t, db.SetBusyTimeout(5000))
 	must(t, db.Exec("create table t(x)"))
 	scope := PreparableScope{Writes: []PreparedMember{PreparedMain}}
-	// A build without CWAL creates a plain WAL set and refuses to
-	// switch it.
-	err = db.SetCommitProtocol(CommitProtocolCWAL)
-	if errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		return
-	}
-	must(t, err)
 	must(t, db.BeginPreparable(scope))
 	must(t, db.Exec("insert into t values (1)"))
 	xid := PreparedXID{0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51}

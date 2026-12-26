@@ -10,6 +10,8 @@ const cwal_set = @import("database/cwal_set.zig");
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
+const testingSwitchToCwal = @import("zova_test_support.zig").testingSwitchToCwal;
 
 const Database = zova.Database;
 const testing = std.testing;
@@ -42,13 +44,13 @@ const Fixture = struct {
     tmp: testing.TmpDir,
     buffers: [2][std.fs.max_path_bytes]u8 = undefined,
 
-    fn init(self: *Fixture, protocol: Database.CommitProtocol) !void {
+    fn init(self: *Fixture) !void {
         self.* = .{ .tmp = testing.tmpDir(.{}) };
         errdefer self.tmp.cleanup();
         try self.tmp.dir.createDir(io, "src", .default_dir);
         try self.tmp.dir.createDir(io, "out", .default_dir);
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        var db = try Database.createWithOptions(try self.main(), .{ .commit_protocol = protocol });
+        var db = try Database.create(try self.main());
         defer db.deinit();
         const objects = try testingDbPath(&buffer, self.tmp.sub_path[0..], "src/objects.zova");
         try zova.createObjectStore(objects);
@@ -81,7 +83,7 @@ const Fixture = struct {
         const finished = if (dir.access(io, "copy.zova", .{})) |_| true else |_| false;
         if (finished) {
             // A copy at its final name is a CWAL set of its own (#687).
-            try testing.expect(try zova.probeCommitProtocol(try self.out()) == .cwal);
+            try testing.expect(try zova.classifyCommitProtocol(try self.out()) == .cwal2);
             // Its first open can be read-only.
             {
                 var reader = try Database.openWithOptions(try self.out(), .{ .read_only = true });
@@ -137,12 +139,12 @@ test "a copy killed at each step leaves a finished copy or none, and can be repe
         .{ .name = "copy-store-renamed", .files_only = true },
         .{ .name = "copy-main-renamed", .finished = true },
     };
-    for ([_]Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| for (std.enums.values(Copy)) |copy| {
+    for (std.enums.values(Copy)) |copy| {
         for (points) |point| {
             if (point.files_only and !copy.hasFiles()) continue;
-            errdefer std.debug.print("{t}: {t} killed at {s}\n", .{ protocol, copy, point.name });
+            errdefer std.debug.print("{t} killed at {s}\n", .{ copy, point.name });
             var f: Fixture = undefined;
-            try f.init(protocol);
+            try f.init();
             defer f.deinit();
             var child = try cwal_child.spawn(copyChild, .{ try f.main(), try f.out(), copy }, .{ .env = &.{.{ "CWAL_KILL", point.name }} });
             try testing.expectEqual(.killed, try cwal_child.outcome(&child));
@@ -156,7 +158,7 @@ test "a copy killed at each step leaves a finished copy or none, and can be repe
             try testing.expect(try db.hasObject(zova.objectId(saved)));
             try copy.run(&db, try f.out(), null);
         }
-    };
+    }
 }
 
 fn createChild(_: [:0]const u8, out: [:0]const u8) !void {
@@ -191,7 +193,7 @@ test "a database whose create or conversion is killed at each step is complete o
             try testing.expectEqual(finished, if (tmp.dir.access(io, "new.zova", .{})) |_| true else |_| false);
             // What is left does not stop a second try.
             if (!finished) try child_main(source, out);
-            try testing.expect(try zova.probeCommitProtocol(out) == .cwal);
+            try testing.expect(try zova.classifyCommitProtocol(out) == .cwal2);
             var db = try Database.open(out);
             defer db.deinit();
             try db.exec("create table if not exists t(x); insert into t values (2)");
@@ -277,8 +279,9 @@ test "a migration of a plain-WAL set killed at each step leaves a finished copy 
     for (points) |point| {
         errdefer std.debug.print("killed at {s}\n", .{point});
         var f: Fixture = undefined;
-        try f.init(.plain_wal);
+        try f.init();
         defer f.deinit();
+        try testingMakePlain(try f.main(), .done);
         var child = try cwal_child.spawn(migrateChild, .{ try f.main(), try f.out() }, .{ .env = &.{.{ "CWAL_KILL", point }} });
         try testing.expectEqual(.killed, try cwal_child.outcome(&child));
 
@@ -287,16 +290,14 @@ test "a migration of a plain-WAL set killed at each step leaves a finished copy 
         try f.tmp.dir.rename("moved", f.tmp.dir, "src", io);
 
         // The source is still the plain-WAL set, and migrates again.
-        try testing.expect(try zova.probeCommitProtocol(try f.main()) == .plain_wal);
+        try testing.expect(try zova.classifyCommitProtocol(try f.main()) == .plain_wal);
         try zova.migrateDatabase(try f.main(), try f.out(), .{});
         try testing.expect(try f.takeCopy());
     }
 }
 
 fn switchChild(main: [:0]const u8) !void {
-    var db = try Database.open(main);
-    defer db.deinit();
-    try db.setCommitProtocol(.cwal);
+    try testingSwitchToCwal(main, null);
 }
 
 test "migrate and restore read a set whose switch to CWAL stopped before its commit (#687)" {
@@ -304,8 +305,9 @@ test "migrate and restore read a set whose switch to CWAL stopped before its com
     for ([_][]const u8{ "enable_key", "enable_markers", "enable_checkpoints", "enable_flag_commit" }) |point| {
         errdefer std.debug.print("switch killed at {s}\n", .{point});
         var f: Fixture = undefined;
-        try f.init(.plain_wal);
+        try f.init();
         defer f.deinit();
+        try testingMakePlain(try f.main(), .done);
         var child = try cwal_child.spawn(switchChild, .{try f.main()}, .{ .env = &.{.{ "CWAL_KILL", point }} });
         try testing.expectEqual(.killed, try cwal_child.outcome(&child));
 
@@ -316,7 +318,7 @@ test "migrate and restore read a set whose switch to CWAL stopped before its com
             try testing.expect(!try f.takeCopy());
             var db = try Database.open(try f.main());
             defer db.deinit();
-            try testing.expect(db.commitProtocol() == .cwal);
+            try testing.expect(db.cwal_conn != null);
             try testing.expect(try db.hasObject(zova.objectId(saved)));
             continue;
         }
@@ -346,10 +348,10 @@ const Rival = struct {
 
 test "of two copies to one name the second to finish fails and leaves the first (#675)" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| for (std.enums.values(Copy)) |copy| {
-        errdefer std.debug.print("{t}: {t}\n", .{ protocol, copy });
+    for (std.enums.values(Copy)) |copy| {
+        errdefer std.debug.print("{t}\n", .{copy});
         var f: Fixture = undefined;
-        try f.init(protocol);
+        try f.init();
         defer f.deinit();
         {
             var db = try Database.open(try f.main());
@@ -365,13 +367,13 @@ test "of two copies to one name the second to finish fails and leaves the first 
             while (try it.next(io)) |entry| try testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") == null);
         }
         try testing.expect(try f.takeCopy());
-    };
+    }
 }
 
 test "a copy beside the WAL or journal of a deleted database fails before it writes, and leaves that file (#675)" {
     if (!cwal_set.available) return error.SkipZigTest;
     var f: Fixture = undefined;
-    try f.init(.cwal);
+    try f.init();
     defer f.deinit();
     var db = try Database.open(try f.main());
     defer db.deinit();

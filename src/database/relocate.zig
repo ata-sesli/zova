@@ -117,12 +117,6 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
     };
 }
 
-/// A set in plain WAL mode: its stores are bound again instead.
-pub fn refusePlain() Error {
-    filesystem.setDetail(error.Misuse, "the set is in plain WAL mode, where a moved store file is bound again at its new path instead", .{});
-    return error.Misuse;
-}
-
 fn notTheStore(move: StoreMove) Error {
     filesystem.setDetail(error.BoundStoreInvalid, "{s} is not the file of the {s} \"{s}\" that this set has bound", .{ move.path, move.kind.role(), move.name });
     return error.BoundStoreInvalid;

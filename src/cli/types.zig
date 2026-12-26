@@ -277,8 +277,9 @@ pub const DatabaseSummary = struct {
     kv_allocated_bytes: u64,
     user_table_count: u64,
     private_table_count: u64,
-    /// Commit protocol of the set: CWAL or plain WAL.
-    commit_protocol: zova.Database.CommitProtocol = .plain_wal,
+    /// Whether the set uses the cross-file commit protocol, by the name
+    /// `zova info` prints.
+    commit_protocol: enum { cwal, plain_wal } = .plain_wal,
     /// What a raw probe read of the main file's commit protocol (`zova
     /// doctor`); null when not probed.
     protocol: ?zova.CommitProtocolProbe = null,
@@ -591,15 +592,10 @@ pub const DiagnosticReport = struct {
     missing_graph_store: bool = false,
     /// The set's CWAL state, on a set in CWAL mode.
     commit_protocol: ?zova.Database.CwalState = null,
-    /// A warning, not an issue: the set has a bound store, a member in WAL
-    /// mode, and no cross-file commit protocol, so commits that span files
-    /// are not atomic across a crash and a read transaction can see each
-    /// file at a different commit. Counted in `severity_counts.warning`.
-    wal_bound_set: bool = false,
-    /// Warnings, not issues: on a set with `wal_bound_set`, a store whose
-    /// epoch differs from main's binding row. A crash there can leave a store
-    /// apart from main, and open accepts it. Each is counted in
-    /// `severity_counts.warning`; elsewhere the mismatch is an issue.
+    /// Warnings, not issues: in a set without the cross-file commit
+    /// protocol, a store whose epoch differs from main's binding row. Each
+    /// is counted in `severity_counts.warning`; elsewhere the mismatch is an
+    /// issue.
     epoch_mismatch_warnings: EpochMismatchWarnings = .{},
     /// CHECK constraints of ordinary tables (#526), which `check --deep` and
     /// `doctor` evaluate; null where they were not evaluated. A violated one
@@ -614,6 +610,10 @@ pub const DiagnosticReport = struct {
         object: bool = false,
         vector: bool = false,
         graph: bool = false,
+
+        pub fn any(self: EpochMismatchWarnings) bool {
+            return self.object or self.vector or self.graph;
+        }
     };
 
     pub const CheckConstraintCounts = struct {

@@ -322,26 +322,23 @@ fn expectDelivered(sub: anytype, expected: []const []const u8) !void {
 
 test "notifications follow a transaction that SQL text or SQLite ends" {
     var failures: usize = 0;
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        if (protocol == .cwal and !cwal_set.available) continue;
-        for (SqlEnd.cases) |case| {
-            runSqlEnd(protocol, case) catch |err| {
-                failures += 1;
-                std.debug.print("{t} {t}:", .{ protocol, err });
-                for (case.steps) |text| std.debug.print(" [{s}]", .{text});
-                std.debug.print("\n", .{});
-            };
-        }
+    for (SqlEnd.cases) |case| {
+        runSqlEnd(case) catch |err| {
+            failures += 1;
+            std.debug.print("{t}:", .{err});
+            for (case.steps) |text| std.debug.print(" [{s}]", .{text});
+            std.debug.print("\n", .{});
+        };
     }
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
-fn runSqlEnd(protocol: Database.CommitProtocol, case: SqlEnd) !void {
+fn runSqlEnd(case: SqlEnd) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "sql-end.zova");
-    var db = try Database.createWithOptions(db_path, .{ .commit_protocol = protocol });
+    var db = try Database.create(db_path);
     defer db.deinit();
     try db.exec("create table t(id integer primary key); insert into t values (1)");
     try db.exec("create table child(id integer references t(id) deferrable initially deferred)");
@@ -391,7 +388,7 @@ test "under CWAL a conflict discards the notifications of its transaction" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "conflict.zova");
-    var db = try Database.createWithOptions(db_path, .{ .commit_protocol = .cwal });
+    var db = try Database.create(db_path);
     defer db.deinit();
     try db.exec("create table t(id integer primary key)");
     var other = try Database.open(db_path);

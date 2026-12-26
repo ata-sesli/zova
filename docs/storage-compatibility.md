@@ -1,7 +1,7 @@
 # Zova storage compatibility
 
-This document is the normative storage compatibility contract for the Zova 1.x
-series. It states what Zova promises about `.zova` files across releases, what it
+This document is the normative storage compatibility contract for `.zova` files.
+It states what Zova promises about them across releases, what it
 deliberately does not promise, and how a database moves from one storage format
 to the next.
 
@@ -17,7 +17,7 @@ in another.
 | Version | Meaning | Declared in | Current |
 | --- | --- | --- | --- |
 | Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `2.0.0-alpha.1` |
-| C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.1` (`2.0.0-alpha.1` numeric components) |
+| C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.1` (`2.0.0` numeric components) |
 | SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.53.4` |
 | Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `16` |
 
@@ -37,6 +37,17 @@ format either. Only `format_version` describes what a `.zova` file contains.
 - Downgrades are unsupported. No release migrates a database backward, and no
   release promises to open a format newer than itself.
 - `_zova_meta.format_version` remains the sole authoritative Zova format value.
+
+## What 2.0 opens and migrates
+
+- Zova 2.0 opens storage format 16 only.
+- It migrates the databases that 1.x releases wrote (formats 9 through 15), and
+  format-16 databases without CWAL, which 2.0.0-alpha.1 and the browser package
+  wrote. An experimental CWAL set of 1.6.0 must be clean first
+  ([details](#commit-protocol-of-the-migrated-set)).
+- No 1.x release opens a format-16 database, and there is no way back: keep the
+  original until the migrated copy is proven.
+- The 2.0 pre-releases may still change the storage format before 2.0.0.
 
 ## Opening a database never migrates
 
@@ -64,7 +75,7 @@ decides how a current-format database opens:
 | Format and `commit_protocol` | Open result | `zova format` / `zova doctor` / `zova info` `protocol` |
 | --- | --- | --- |
 | 16, `cwal-2` | opens as a CWAL set | `cwal-2` |
-| 16, absent | opens as plain WAL | `plain WAL (2.0)` |
+| 16, absent | `MigrationRequired`; the browser package opens it | `plain WAL (migrate required)` |
 | 16, any other value | `UnsupportedZovaVersion` | `unsupported` |
 | 15, `cwal-1` (Zova 1.6.0 experimental CWAL) | `MigrationRequired` | `cwal-1 (migrate required)` |
 | 9 through 15, otherwise | `MigrationRequired` | `1.x (migrate required)` |
@@ -107,7 +118,7 @@ can read or write it:
   as ZPREP v1 sidecars in `<main>-prep`.
 
 Zova detects the layout once when it opens a file, from the raw header bytes.
-A set without replication, plain WAL or CWAL, keeps SQLite's own layout.
+A set without replication keeps SQLite's own layout.
 
 `enableReplication` runs on a CWAL writer with the set alone. If a deleted
 database left a `-zwal` file with commits at the name of a file of the set, it
@@ -164,12 +175,31 @@ reconcile finishes it (docs/replication-format.md). An open fails with
 `BoundStoreInvalid` on a malformed value of that key. The key is part of
 format 16 and needs no migration.
 
-A new native database is format 16 and a one-member `cwal-2` set, unless its
-create options ask for plain WAL; an in-memory database is plain WAL. A
-backup, compact copy, restored file or converted SQLite file is a `cwal-2` set
-too, whatever the protocol of its source. The browser package has no CWAL: it
-creates format-16 databases without the key and refuses formats 9 through 15
+A new native database is format 16 and a one-member `cwal-2` set; an in-memory
+database has no commit protocol. A backup, compact copy, restored file or
+converted SQLite file is a `cwal-2` set too. The browser package has no CWAL:
+it creates format-16 databases without the key and refuses formats 9 through 15
 with `MigrationRequired`.
+
+### Databases without CWAL
+
+A format-16 file without the `commit_protocol` key was written by
+2.0.0-alpha.1, as a plain-WAL database or as any backup or compact copy, or it
+was exported by the browser package. Native builds do not open one, read-only
+opens included. The open fails with `MigrationRequired`
+(`ZOVA_MIGRATION_REQUIRED`, `35`), and the message is "this database does not
+use the cross-file commit protocol; run `zova migrate <source>
+<destination>`". It changes no file.
+
+- `zova migrate` writes a CWAL copy of the whole set
+  ([details](#commit-protocol-of-the-migrated-set)).
+- `zova restore` reads such a file as a backup and writes a CWAL copy.
+- `zova info`, `zova format` and `zova doctor` report it as
+  `plain WAL (migrate required)`, and `zova salvage` reads it.
+- Format probes report it as `migratable`, in native builds.
+- A 2.0.0-alpha.1 create or switch to CWAL that was interrupted leaves such a
+  file, unless the switch had committed: then the next read-write open
+  finishes it.
 
 Probing is separate from opening and is always safe: `zova format` and
 `probeDatabaseFormat` open a read-only raw SQLite connection (through Zova's
@@ -194,8 +224,7 @@ zova migrate app.zova app-format-16.zova
 `zova format` prints the source format, the current format, the earliest
 migratable format, the compatibility class, and the recommended action. Add
 `--json` for machine-readable output. `zova migrate` accepts `--json`,
-`--no-verify`, `--dry-run`, `--progress` and `--plain-wal`; verification is on
-by default and reopens the migrated destination set through the full open path.
+`--no-verify`, `--dry-run` and `--progress`; verification is on by default and reopens the migrated destination set through the full open path.
 The result reports the destination's `commit_protocol`.
 
 #### Progress
@@ -306,24 +335,13 @@ returns the same plan as a `MigrationPlan`, with `failure` set to the error
 ### Commit protocol of the migrated set
 
 A migration writes the destination set with the cross-file commit protocol
-(CWAL, `commit_protocol = 'cwal-2'`) by default, every member in WAL mode. Ask
-for a plain-WAL destination with:
+(CWAL, `commit_protocol = 'cwal-2'`), every member in WAL mode.
 
-| Interface | Plain WAL |
-| --- | --- |
-| CLI | `zova migrate --plain-wal` |
-| Zig | `MigrateOptions.commit_protocol = .plain_wal` |
-| C ABI | the `ZOVA_MIGRATE_PLAIN_WAL` (`1u << 1`) flag |
-| Rust | `MigrateOptions { commit_protocol: CommitProtocol::PlainWal, .. }` |
-| Python | `migrate_database(..., commit_protocol="plain_wal")` |
-| Go | `MigrateOptions{CommitProtocol: zova.CommitProtocolPlainWAL}`; the zero value means CWAL |
-| JavaScript | a trailing `commitProtocol` argument of `"plain_wal"` on `migrateDatabase` and `AsyncDatabase.migrateDatabase` |
-
-On Windows a CWAL destination needs NTFS and a path within the limits of
+On Windows the destination needs NTFS and a path within the limits of
 [CWAL on Windows](concurrency.md#cwal-on-windows). The
-browser package keeps its own journal mode and has no option. Verification runs
+browser package keeps its own journal mode. Verification runs
 on the staged set before CWAL is enabled, and enabling it creates no lock
-files: the first open of the destination creates them. In a CWAL destination
+files: the first open of the destination creates them. In the destination
 each binding row's `epoch` is the store's own `<kind>_epoch`, which the set
 reads instead of the row.
 
@@ -353,8 +371,7 @@ Every 1.x format-9 to format-15 file is a source, whatever its journal mode:
   and nothing is written. Open it once with the Zova 1.6.0 build that created
   it, close it cleanly, then migrate.
 
-A Zova 2 (format 16) database without CWAL is a source too, for a CWAL
-destination: a plain-WAL set or a backup that 2.0.0-alpha.1 wrote, or a
+A Zova 2 (format 16) database without CWAL is a source too: a plain-WAL set or a backup that 2.0.0-alpha.1 wrote, or a
 database file exported by the browser package.
 
 - It can have up to 30 stores under any name. The destination has each one in
@@ -370,13 +387,13 @@ database file exported by the browser package.
   whose names end in `.unfinished`, which can be deleted, and possibly finished
   store files, but no destination main file; delete those before you repeat it.
 
-A CWAL set of format 16 is refused with `NoMigrationPath`, and so is a source
-without CWAL when the destination would have none either: change the protocol
-with `setCommitProtocol` instead. For both `NoMigrationPath` refusals the C ABI
-error message, the bindings' error message and the CLI say which case it is and
-what to do. In Zig, `zova.migrationRefusal(source)` returns the
-`MigrationRefusal` (`zova2` or `unrecovered_cwal`, each with a `message()`)
-after `NoMigrationPath`, or null for any other failure.
+A CWAL set of format 16 is refused with `NoMigrationPath`: it needs no
+migration. One of a newer format is refused with `UnsupportedFutureFormat`. For
+both `NoMigrationPath` refusals the C ABI error message, the bindings' error
+message and the CLI say which case it is and what to do. In Zig,
+`zova.migrationRefusal(source)` returns the `MigrationRefusal` (`zova2` or
+`unrecovered_cwal`, each with a `message()`) after `NoMigrationPath`, or null
+for any other failure.
 
 ### C ABI
 
@@ -621,8 +638,8 @@ valid Zova database.
 
 The storage format records no journal-mode policy: each member of a bound set
 keeps its journal mode in its file header, as SQLite stores it. Since 2.0,
-every member of a native set uses WAL, under the cross-file commit protocol
-below and under plain WAL alike. Zova creates the main database and every
+every member of a native set uses WAL and the cross-file commit protocol
+below. Zova creates the main database and every
 store in WAL mode, a bind or split puts the store in WAL mode before it
 records the binding, and a backup or compaction leaves every member of its
 copy in WAL mode. So does converting a SQLite file.
@@ -639,19 +656,8 @@ for example by migrating its 1.x original or restoring a backup made by a
 supported build. The browser package keeps its own journal mode, and none of
 this applies there.
 
-Without the cross-file commit protocol, a plain-WAL set keeps SQLite's
-per-file WAL guarantees only: a commit that writes several members is atomic
-in each file but not across them after a crash, and a read transaction can see
-each member at a different commit. `docs/concurrency.md` ("Bound stores")
-explains the difference. `zova doctor` and `zova check --deep` report a
-plain-WAL bound set as the `wal_bound_set` warning, which does not change
-their status or exit code.
-
-Backups follow the same split. `backupTo` and `zova backup` copy a CWAL set
-at one point in time: one read covers main and every bound store. On a
-plain-WAL set they copy main and the bound stores at different moments, so a
-commit by another handle between the copies can leave the backup with main
-from before that commit and a store from after it.
+`backupTo` and `zova backup` copy a set at one point in time: one read covers
+main and every bound store.
 
 Zova 1.x created bound stores in rollback-journal mode, which kept a
 multi-file commit atomic, and did not refuse WAL on a set with bound stores. A
@@ -735,11 +741,11 @@ create table _zova_bound_stores (
   main is not attached. A bind when all 30 slots are taken fails with
   `BoundStoreLimit` (`ZOVA_BOUND_STORE_LIMIT`, `64`) and leaves the store file
   untouched.
-- `epoch` replaces format 15's three per-kind columns. In a plain set it
-  mirrors the store's own `<kind>_epoch`, as the per-kind column did; the store
-  keeps its key. A CWAL set neither writes nor reads the column: the store's
-  `<kind>_epoch` alone is the epoch, and switching the set to plain WAL writes
-  it into the column first (#310).
+- `epoch` replaces format 15's three per-kind columns. A CWAL set neither
+  writes nor reads the column: the store's own `<kind>_epoch` alone is the
+  epoch (#310). Only a set without CWAL, as 2.0.0-alpha.1 could write, mirrors
+  the store's value there. So `zova doctor` reports `<kind>_epoch_mismatch`
+  only for such a set.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind
@@ -754,13 +760,15 @@ with `UnsupportedFutureFormat`.
 
 ### Commit protocol `cwal-2`
 
-A format-16 set that enables CWAL records `commit_protocol = 'cwal-2'`. It
+A format-16 set with CWAL records `commit_protocol = 'cwal-2'`. It
 keeps format 15's marker table definition and `application_id` (`0x5A435731`),
 so builds without a CWAL open path still refuse the file before SQLite opens
 it. What changes is the meaning of a marker row's `mask`: bit `s` is the
 member in slot `s` (main is bit 0, each store the `slot` of its
 `_zova_bound_stores` row), not the member's position in a list of bound kinds.
-Open validation accepts `commit_protocol` absent or exactly `cwal-2`.
+Open validation accepts `commit_protocol` absent or exactly `cwal-2`, and a
+native open then refuses a database without it (see
+[Databases without CWAL](#databases-without-cwal)).
 
 - A `cwal-1` set, made by a Zova 1.6.0 build with `-Dexperimental-cwal`, is
   refused with `MigrationRequired` (`ZOVA_MIGRATION_REQUIRED`, `35`) before
@@ -845,8 +853,7 @@ records that state in two places:
   the sidecar first.
 - A membership change cannot remove a slot a prepared transaction writes or
   reads, nor detach one it writes (`Busy`) until the prepare is resolved.
-- CWAL cannot be disabled while a prepared transaction is outstanding
-  (`Misuse`, with a detail naming how many), nor can replication be disabled
+- Replication cannot be disabled while a prepared transaction is outstanding
   (`Busy`). A replication history re-mint keeps every prepare (#489).
 
 A ZPREP v1 sidecar is little endian and immutable once renamed into place,
@@ -962,10 +969,10 @@ set.
 
 ### Change tracking objects (format 16, internal)
 
-Change tracking (#408) keeps a net-change log per tracked table in private
-objects of main. It is internal in this release: no public API creates
-them. They are part of format 16, not a format change, and open validation
-checks them:
+[Change tracking](change-tracking.md) (#408) keeps a net-change log per tracked
+table in private objects of main. The public calls that track a table create
+them; the objects themselves are not a public interface. They are part of
+format 16, not a format change, and open validation checks them:
 
 - `_zova_ct_state` and `_zova_ct_consumers` must both be absent or both have
   their exact definitions. `_zova_ct_state.id` (an `AUTOINCREMENT` key, so an
@@ -1001,12 +1008,11 @@ Lifecycle:
 - Migration from formats 9 through 15 never meets them (they did not exist).
 - A connection must attach a tracker before writing a tracked table. Without
   one the capture triggers refuse the write (their functions are missing or
-  refuse), so writes are never accepted unlogged; attaching again is needed
-  after a commit-protocol switch reopens the connection.
+  refuse), so writes are never accepted unlogged.
 
 ### Online index build state (format 16, internal)
 
-An online index build (#412) keeps its durable state in one private table
+An [online index build](online-index.md) (#412) keeps its durable state in one private table
 of main, created by the first build. It is part of format 16, not a format
 change. Builds are for tables in main only: a table in a bound store or an
 attached database is refused with `InvalidArgument` before anything is
@@ -1060,8 +1066,8 @@ whose stores are all named `default` is copied into one file: each store's
 object, vector and graph storage goes into the destination's main, and the copy
 has no bound stores. `restoreBackupToMemory` always copies that way.
 
-On native builds a copy is a CWAL set of its own, also when its source is a
-plain-WAL set or an in-memory database, and so is the file
+On native builds a copy is a CWAL set of its own, also when its source is an
+in-memory database, and so is the file
 `convertSqliteToZova` writes. It takes over no commit marker, prepared
 transaction or replication history from its source. CWAL uses SQLite's
 `application_id` of the main file, so a value the application stored there is
@@ -1080,15 +1086,11 @@ replaced in the copy.
   to a drive that is not NTFS, such as an exFAT USB stick. Opening it there
   fails with `ZOVA_UNSUPPORTED_FILESYSTEM`; copied to an NTFS drive it opens.
 
-A restore also reads a file without CWAL: a backup or a plain-WAL set of
-2.0.0-alpha.1, and a database file exported by the browser package. The
+A restore also reads a [database without CWAL](#databases-without-cwal). The
 restored file is a CWAL set.
 
-Other handles can commit while a set is copied. A copy of a CWAL set holds one
-committed state of every member. A copy of a plain-WAL set can hold main and
-each store at different commits
-([limit 2](concurrency.md#bound-stores)), but the rows of one store never come
-from two commits.
+Other handles can commit while a set is copied. The copy holds one committed
+state of every member.
 
 A backup or compaction returns `Busy`, and writes no file, while a write outside
 a transaction still runs on the same handle, such as an `insert` whose

@@ -6,7 +6,8 @@
 //! CWAL (#314) a transaction with a complete footprint is declared: it takes
 //! shared reservations on its read members and exclusive ones on its write
 //! members at begin. Any other transaction uses optimistic concurrency
-//! (#315 chooses). Plain WAL ignores footprints and keeps `BEGIN IMMEDIATE`.
+//! (#315 chooses). A connection without CWAL ignores footprints and keeps
+//! `BEGIN IMMEDIATE`.
 //!
 //! # Registry
 //!

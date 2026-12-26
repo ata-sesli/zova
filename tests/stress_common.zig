@@ -6,15 +6,13 @@
 //! generation g-window from every subsystem. The live generations after
 //! commit g are therefore (g-window, g] in every subsystem.
 //!
-//! A reader checks one read transaction against that model. On a single
-//! file, and on a bound set under the cross-file commit protocol (CWAL),
-//! every subsystem must agree with the head read from the main file. On a bound set in plain WAL mode each file is checked on its
-//! own, because a WAL read transaction pins each file when it first reads it
-//! (docs/concurrency.md, "Bound stores").
+//! A reader checks one read transaction against that model: every subsystem
+//! must agree with the head read from the main file, also across the files of a
+//! bound set.
 //!
-//! Under CWAL the writer also commits, after each generation g, a write to
-//! the vector store alone (issue #310): vector "last" of collection "s" holds
-//! g. A reader at head h therefore sees "last" at h - 1 or h.
+//! The writer also commits, after each generation g, a write to the vector
+//! store alone (issue #310): vector "last" of collection "s" holds g. A reader
+//! at head h therefore sees "last" at h - 1 or h.
 
 const std = @import("std");
 const zova = @import("zova");
@@ -22,37 +20,17 @@ const zova = @import("zova");
 pub const window: u64 = 32;
 pub const notification_channel = "gen";
 
-/// Every native member is in WAL mode (#292, #293): plain WAL, or WAL under
-/// the cross-file commit protocol.
-pub const Journal = enum { wal, cwal };
-
 pub const Config = struct {
     bound: bool,
-    journal: Journal,
 
-    pub const all = [_]Config{
-        .{ .bound = false, .journal = .wal },
-        .{ .bound = true, .journal = .wal },
-    };
-
-    /// A bound CWAL set. Not in `all`: a CWAL set has one read-write handle,
-    /// so only the multi-process driver runs it, with read-only readers.
-    pub const bound_cwal = Config{ .bound = true, .journal = .cwal };
-
-    /// Whether one read transaction sees every member at one commit.
-    pub fn consistentAcrossFiles(self: Config) bool {
-        return !self.bound or self.journal != .wal;
-    }
+    pub const all = [_]Config{ .{ .bound = false }, .{ .bound = true } };
 
     pub fn name(self: Config) []const u8 {
-        return switch (self.journal) {
-            .wal => if (self.bound) "bound-wal" else "single-wal",
-            .cwal => "bound-cwal",
-        };
+        return if (self.bound) "bound" else "single";
     }
 
     pub fn parse(text: []const u8) ?Config {
-        for (all ++ [_]Config{bound_cwal}) |config| {
+        for (all) |config| {
             if (std.mem.eql(u8, config.name(), text)) return config;
         }
         return null;
@@ -88,17 +66,16 @@ pub fn createSet(paths: SetPaths, config: Config) !void {
         try db.bindVectorStore(paths.vectors);
         try db.bindGraphStore(paths.graphs);
     }
-    if (config.journal == .cwal) try db.setCommitProtocol(.cwal);
     try db.exec("create table records(gen integer primary key, object_id blob not null)");
     try db.exec("create table head(k integer primary key check (k = 0), gen integer not null)");
     try db.exec("insert into head values (0, 0)");
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     try db.createGraph("g");
-    if (config.journal == .cwal) try db.createVectorCollection("s", .{ .dimensions = 2, .metric = .l2 });
+    try db.createVectorCollection("s", .{ .dimensions = 2, .metric = .l2 });
 }
 
-/// Under CWAL, the write to the vector store alone that follows the commit of
-/// generation `gen`.
+/// The write to the vector store alone that follows the commit of generation
+/// `gen`.
 pub fn writeStoreOnly(db: *zova.Database, gen: u64) !void {
     const values = vectorValues(gen);
     try db.putVector("s", "last", .{ .f32 = &values });
@@ -224,7 +201,6 @@ pub const Violation = struct {
 pub fn checkView(
     db: *zova.Database,
     allocator: std.mem.Allocator,
-    config: Config,
     seed: u64,
     random: std.Random,
     payload_buffer: []u8,
@@ -234,8 +210,7 @@ pub fn checkView(
     const oldest = oldestLive(head);
     const live: u64 = if (head == 0) 0 else head - oldest + 1;
 
-    // The main file holds the head, the SQL rows and the KV entries, so they
-    // agree in every configuration.
+    // The main file holds the head, the SQL rows and the KV entries.
     const rows: u64 = @intCast(try scalar(db, "select count(*) from records"));
     if (rows != live) return violation.set("head {d}: {d} rows, expected {d}", .{ head, rows, live });
     if (live != 0) {
@@ -263,62 +238,54 @@ pub fn checkView(
             if ((try stmt.step()) != .row) return violation.set("head {d}: row of gen {d} missing", .{ head, gen });
             @memcpy(&object_id, stmt.columnBlob(0));
         }
-        // Across files: in a consistent configuration the object, vector and
-        // node must exist; otherwise only what exists must be right.
-        const strict = config.consistentAcrossFiles();
+        // Across files the object, vector and node must exist too.
         if (try db.hasObject(object_id)) {
             var object = try db.getObject(allocator, object_id);
             defer object.deinit(allocator);
             if (!std.mem.eql(u8, object.bytes, payload(payload_buffer, seed, gen))) return violation.set("head {d}: object of gen {d} has wrong bytes", .{ head, gen });
-        } else if (strict) return violation.set("head {d}: object of gen {d} missing", .{ head, gen });
+        } else return violation.set("head {d}: object of gen {d} missing", .{ head, gen });
 
         if (try db.hasVector("v", gen_key)) {
             var vector = try db.getVector(allocator, "v", gen_key);
             defer vector.deinit(allocator);
             const expected = vectorValues(gen);
             if (!std.mem.eql(f32, vector.values.f32, &expected)) return violation.set("head {d}: vector of gen {d} is wrong", .{ head, gen });
-        } else if (strict) return violation.set("head {d}: vector of gen {d} missing", .{ head, gen });
+        } else return violation.set("head {d}: vector of gen {d} missing", .{ head, gen });
 
-        if (!try db.hasGraphNode("g", gen_key) and strict) return violation.set("head {d}: node of gen {d} missing", .{ head, gen });
+        if (!try db.hasGraphNode("g", gen_key)) return violation.set("head {d}: node of gen {d} missing", .{ head, gen });
     }
 
-    if (config.consistentAcrossFiles()) {
-        // The stores hold exactly the live window: its ends exist and the
-        // generations just outside it do not.
-        if (live != 0) {
-            for ([_]u64{ oldest, head }) |gen| {
-                const gen_key = key(&key_buffer, gen);
-                if (!try db.hasVector("v", gen_key)) return violation.set("head {d}: vector of gen {d} missing", .{ head, gen });
-                if (!try db.hasGraphNode("g", gen_key)) return violation.set("head {d}: node of gen {d} missing", .{ head, gen });
-            }
-        }
-        const after = key(&key_buffer, head + 1);
-        if (try db.hasVector("v", after)) return violation.set("head {d}: vector of gen {d} visible before its commit", .{ head, head + 1 });
-        if (try db.hasGraphNode("g", after)) return violation.set("head {d}: node of gen {d} visible before its commit", .{ head, head + 1 });
-        if (oldest > 1) {
-            const before = key(&key_buffer, oldest - 1);
-            if (try db.hasVector("v", before)) return violation.set("head {d}: deleted vector of gen {d} still visible", .{ head, oldest - 1 });
-            if (try db.hasGraphNode("g", before)) return violation.set("head {d}: deleted node of gen {d} still visible", .{ head, oldest - 1 });
+    // The stores hold exactly the live window: its ends exist and the
+    // generations just outside it do not.
+    if (live != 0) {
+        for ([_]u64{ oldest, head }) |gen| {
+            const gen_key = key(&key_buffer, gen);
+            if (!try db.hasVector("v", gen_key)) return violation.set("head {d}: vector of gen {d} missing", .{ head, gen });
+            if (!try db.hasGraphNode("g", gen_key)) return violation.set("head {d}: node of gen {d} missing", .{ head, gen });
         }
     }
-    if (config.journal == .cwal) {
-        // The store-only write after generation g holds g: at head h it is
-        // h - 1 (not yet written after h) or h, and absent only before gen 1's.
-        if (try db.hasVector("s", "last")) {
-            var last = try db.getVector(allocator, "s", "last");
-            defer last.deinit(allocator);
-            const at: u64 = @intFromFloat(last.values.f32[0]);
-            if (at > head or at + 1 < head) return violation.set("head {d}: store-only write holds gen {d}", .{ head, at });
-        } else if (head > 1) return violation.set("head {d}: store-only write missing", .{head});
+    const after = key(&key_buffer, head + 1);
+    if (try db.hasVector("v", after)) return violation.set("head {d}: vector of gen {d} visible before its commit", .{ head, head + 1 });
+    if (try db.hasGraphNode("g", after)) return violation.set("head {d}: node of gen {d} visible before its commit", .{ head, head + 1 });
+    if (oldest > 1) {
+        const before = key(&key_buffer, oldest - 1);
+        if (try db.hasVector("v", before)) return violation.set("head {d}: deleted vector of gen {d} still visible", .{ head, oldest - 1 });
+        if (try db.hasGraphNode("g", before)) return violation.set("head {d}: deleted node of gen {d} still visible", .{ head, oldest - 1 });
     }
+    // The store-only write after generation g holds g: at head h it is
+    // h - 1 (not yet written after h) or h, and absent only before gen 1's.
+    if (try db.hasVector("s", "last")) {
+        var last = try db.getVector(allocator, "s", "last");
+        defer last.deinit(allocator);
+        const at: u64 = @intFromFloat(last.values.f32[0]);
+        if (at > head or at + 1 < head) return violation.set("head {d}: store-only write holds gen {d}", .{ head, at });
+    } else if (head > 1) return violation.set("head {d}: store-only write missing", .{head});
     return head;
 }
 
 /// Full check of a closed set after every process stopped: SQLite integrity
 /// of every member, then the model at the head, with every live generation
-/// read in full. On a bound WAL set a crash may leave the files at different
-/// commits (docs/concurrency.md, limit 1); that is returned as
-/// `cross_file_mismatch` instead of a violation.
+/// read in full. Returns the head.
 pub fn verifyClosedSet(
     db: *zova.Database,
     allocator: std.mem.Allocator,
@@ -326,7 +293,7 @@ pub fn verifyClosedSet(
     seed: u64,
     payload_buffer: []u8,
     violation: *Violation,
-) !struct { head: u64, cross_file_mismatch: bool } {
+) !u64 {
     for ([_][:0]const u8{ "main", "object_store", "vector_store", "graph_store" }, 0..) |schema, index| {
         if (index != 0 and !config.bound) break;
         const sql = try std.fmt.allocPrintSentinel(allocator, "pragma {s}.integrity_check", .{schema}, 0);
@@ -340,7 +307,6 @@ pub fn verifyClosedSet(
     defer db.rollback() catch {};
     const head = try readHead(db);
     const oldest = oldestLive(head);
-    var mismatch = false;
     var gen = oldest;
     while (head != 0 and gen <= head) : (gen += 1) {
         var key_buffer: [32]u8 = undefined;
@@ -354,11 +320,7 @@ pub fn verifyClosedSet(
             @memcpy(&object_id, stmt.columnBlob(0));
         }
         const complete = try db.hasObject(object_id) and try db.hasVector("v", gen_key) and try db.hasGraphNode("g", gen_key);
-        if (!complete) {
-            if (config.consistentAcrossFiles()) return violation.set("head {d}: gen {d} incomplete across files", .{ head, gen });
-            mismatch = true;
-            continue;
-        }
+        if (!complete) return violation.set("head {d}: gen {d} incomplete across files", .{ head, gen });
         var object = try db.getObject(allocator, object_id);
         defer object.deinit(allocator);
         if (!std.mem.eql(u8, object.bytes, payload(payload_buffer, seed, gen))) return violation.set("head {d}: object of gen {d} has wrong bytes", .{ head, gen });
@@ -371,11 +333,9 @@ pub fn verifyClosedSet(
         const gen_key = key(&key_buffer, gen_outside);
         const present = try db.hasObject(zova.objectId(payload(payload_buffer, seed, gen_outside))) or
             try db.hasVector("v", gen_key) or try db.hasGraphNode("g", gen_key);
-        if (!present) continue;
-        if (config.consistentAcrossFiles()) return violation.set("head {d}: gen {d} is outside the live window but still stored", .{ head, gen_outside });
-        mismatch = true;
+        if (present) return violation.set("head {d}: gen {d} is outside the live window but still stored", .{ head, gen_outside });
     }
     var prng = std.Random.DefaultPrng.init(seed);
-    _ = try checkView(db, allocator, config, seed, prng.random(), payload_buffer, violation);
-    return .{ .head = head, .cross_file_mismatch = mismatch };
+    _ = try checkView(db, allocator, seed, prng.random(), payload_buffer, violation);
+    return head;
 }

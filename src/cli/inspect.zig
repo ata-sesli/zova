@@ -38,6 +38,8 @@ const isValidCliVectorName = @import("common.zig").isValidCliVectorName;
 const lowerHexAlloc = @import("common.zig").lowerHexAlloc;
 const max_list_limit = @import("common.zig").max_list_limit;
 const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
+const openReportedDatabase = @import("common.zig").openReportedDatabase;
+const usesCwal = @import("common.zig").usesCwal;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const parseBoundedCommandArgs = @import("parse.zig").parseBoundedCommandArgs;
 const parseGraphNeighborsCommandArgs = @import("parse.zig").parseGraphNeighborsCommandArgs;
@@ -110,7 +112,7 @@ pub fn infoCommand(
     // files as the open found them.
     const protocol = zova.classifyCommitProtocol(path) catch null;
 
-    var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "info", format, err);
+    var db = openReportedDatabase(ctx, path, protocol) catch |err| return openErrorFormat(stderr, "info", format, err);
     defer db.deinit();
 
     var summary = try loadDatabaseSummary(allocator, &db, path);
@@ -567,7 +569,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
             \\where type = 'table'
             \\  and substr(name, 1, 6) = '_zova_'
         ),
-        .commit_protocol = db.commitProtocol(),
+        .commit_protocol = if (usesCwal(db)) .cwal else .plain_wal,
     };
     summary.replication = try loadReplicationSummary(allocator, db, path);
     {

@@ -13,7 +13,6 @@ const boundedCommandUsageMessage = @import("parse.zig").boundedCommandUsageMessa
 const checkErrorFormat = @import("render.zig").checkErrorFormat;
 const cli_json_version = @import("common.zig").cli_json_version;
 const deepCheckErrorFormat = @import("render.zig").deepCheckErrorFormat;
-const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
 const doctorCheckErrorFormat = @import("render.zig").doctorCheckErrorFormat;
 const isExtensionHealthError = @import("common.zig").isExtensionHealthError;
@@ -22,11 +21,11 @@ const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const beginInspectionRead = @import("common.zig").beginInspectionRead;
 const endInspectionRead = @import("common.zig").endInspectionRead;
 const openErrorFormat = @import("render.zig").openErrorFormat;
-const openManagementDatabase = @import("common.zig").openManagementDatabase;
+const openReportedDatabase = @import("common.zig").openReportedDatabase;
 const parseBoundedCommandArgs = @import("parse.zig").parseBoundedCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
 const reportHasIssue = @import("render.zig").reportHasIssue;
-const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
+const migrationRequiredMessage = @import("render.zig").migrationRequiredMessage;
 const runDiagnosticsWithOptions = @import("diagnostics.zig").runDiagnosticsWithOptions;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
@@ -41,7 +40,6 @@ const writePreparedText = @import("inspect_render.zig").writePreparedText;
 const writeSuggestedActionsJson = @import("render.zig").writeSuggestedActionsJson;
 const writeSuggestedActionsJsonForIssues = @import("render.zig").writeSuggestedActionsJsonForIssues;
 const writeSuggestedActionsText = @import("render.zig").writeSuggestedActionsText;
-const wal_bound_set_detail = @import("diagnostics.zig").wal_bound_set_detail;
 const wal_epoch_mismatch_detail = @import("diagnostics.zig").wal_epoch_mismatch_detail;
 
 pub fn checkCommand(
@@ -81,9 +79,6 @@ pub fn checkCommand(
                 break :open_db zova.Database.openForExtensionInspectionWithExtensions(path, .{}, ctx.registry) catch |inspect_err| {
                     return openErrorFormat(stderr, "check", format, inspect_err);
                 };
-            }
-            if (deep) {
-                if (try writeBoundStoreOpenFailureCheck(ctx, allocator, stderr, format, path, err)) |exit_code| return exit_code;
             }
             return openErrorFormat(stderr, "check", format, err);
         };
@@ -138,13 +133,12 @@ pub fn doctorCommand(
     const protocol = zova.classifyCommitProtocol(path) catch null;
 
     var db = open_db: {
-        const opened = openInspectionDatabase(ctx, path) catch |err| {
+        const opened = openReportedDatabase(ctx, path, protocol) catch |err| {
             if (isExtensionHealthError(err)) {
                 break :open_db zova.Database.openForExtensionInspectionWithExtensions(path, .{}, ctx.registry) catch |inspect_err| {
                     return openErrorFormat(stderr, "doctor", parsed.format, inspect_err);
                 };
             }
-            if (try writeBoundStoreOpenFailureDoctor(ctx, allocator, stderr, parsed.format, parsed.path, path, err)) |exit_code| return exit_code;
             if (protocol) |probe| switch (err) {
                 error.MigrationRequired, error.UnsupportedZovaVersion => return doctorProtocolRefusalFormat(stderr, parsed.format, parsed.path, probe, err),
                 else => {},
@@ -166,7 +160,7 @@ pub fn doctorCommand(
     var report = runDiagnosticsWithOptions(allocator, &db, parsed.limit, .{ .check_constraints = true }) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "diagnostic check failed", err);
     defer report.deinit(allocator);
 
-    if (report.issue_count != 0 or report.checkConstraintsIncomplete()) {
+    if (needsAttention(summary, report)) {
         switch (parsed.format) {
             .text => try writeDoctorText(stderr, parsed.path, summary, report),
             .json => try writeDoctorJson(stderr, parsed.path, summary, report),
@@ -181,11 +175,20 @@ pub fn doctorCommand(
     return ExitCode.ok;
 }
 
+/// Whether a doctor report asks for something to be done. A database without
+/// the cross-file commit protocol was read all the same, but no other
+/// command opens it.
+fn needsAttention(summary: DatabaseSummary, report: DiagnosticReport) bool {
+    return summary.protocol == .plain_wal or report.issue_count != 0 or report.checkConstraintsIncomplete();
+}
+
+const migrate_action = "run 'zova migrate <source> <destination>'";
+
 /// A database the open refused for its format or commit protocol: what the
 /// raw probe read, and what to do about it.
 fn doctorProtocolRefusalFormat(stderr: *std.Io.Writer, format: OutputFormat, source_path: []const u8, protocol: zova.CommitProtocolProbe, err: anyerror) !u8 {
-    const message: []const u8 = if (err == error.MigrationRequired) zova.migration_required_message else "this build of Zova cannot open this database";
-    const action: []const u8 = if (err == error.MigrationRequired) "run 'zova migrate <source> <destination>'" else "upgrade Zova";
+    const message: []const u8 = if (err == error.MigrationRequired) migrationRequiredMessage() else "this build of Zova cannot open this database";
+    const action: []const u8 = if (err == error.MigrationRequired) migrate_action else "upgrade Zova";
     switch (format) {
         .text => try stderr.print(
             \\Zova doctor: {s}
@@ -213,104 +216,6 @@ fn doctorProtocolRefusalFormat(stderr: *std.Io.Writer, format: OutputFormat, sou
         },
     }
     return ExitCode.open;
-}
-
-fn writeBoundStoreOpenFailureCheck(
-    ctx: CommandContext,
-    allocator: std.mem.Allocator,
-    stderr: *std.Io.Writer,
-    format: OutputFormat,
-    path: [:0]const u8,
-    open_err: anyerror,
-) !?u8 {
-    var db = openManagementDatabase(ctx, path, .{}) catch return null;
-    defer db.deinit();
-
-    var has_bound_store = false;
-    if (try db.boundObjectStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundVectorStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundGraphStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (!has_bound_store) return null;
-
-    var report = try runDiagnostics(allocator, &db, 10);
-    if (report.issue_count == 0) {
-        report.deinit(allocator);
-        report = try diagnosticErrorReport(allocator, 10, .bound_store, "bound_store_open_failed", @errorName(open_err));
-    }
-    defer report.deinit(allocator);
-
-    switch (format) {
-        .text => {
-            try writeDeepCheckFailureText(stderr, report);
-            if (reportHasIssue(report, .bound_store, "missing_or_unreadable_store")) {
-                try stderr.writeAll("suggested_actions:\n");
-                try writeMissingBoundStoreActions(stderr, path, report);
-            }
-        },
-        .json => try writeDeepCheckFailureJson(stderr, report),
-    }
-    return ExitCode.check_failed;
-}
-
-fn writeBoundStoreOpenFailureDoctor(
-    ctx: CommandContext,
-    allocator: std.mem.Allocator,
-    stderr: *std.Io.Writer,
-    format: OutputFormat,
-    source_path: []const u8,
-    path: [:0]const u8,
-    open_err: anyerror,
-) !?u8 {
-    var db = openManagementDatabase(ctx, path, .{}) catch return null;
-    defer db.deinit();
-
-    var has_bound_store = false;
-    if (try db.boundObjectStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundVectorStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundGraphStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (!has_bound_store) return null;
-
-    quickCheck(&db) catch |err| return try doctorCheckErrorFormat(stderr, format, source_path, "sqlite quick_check failed", err);
-
-    var summary = loadDatabaseSummary(allocator, &db, path) catch |err| return try doctorCheckErrorFormat(stderr, format, source_path, "summary failed", err);
-    defer summary.deinit(allocator);
-
-    var report = try runDiagnostics(allocator, &db, 10);
-    if (report.issue_count == 0) {
-        report.deinit(allocator);
-        report = try diagnosticErrorReport(allocator, 10, .bound_store, "bound_store_open_failed", @errorName(open_err));
-    }
-    defer report.deinit(allocator);
-
-    switch (format) {
-        .text => try writeDoctorText(stderr, source_path, summary, report),
-        .json => try writeDoctorJson(stderr, source_path, summary, report),
-    }
-    return ExitCode.check_failed;
 }
 
 fn writeCheckText(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
@@ -539,11 +444,12 @@ fn writeDeepCheckFailureJson(stderr: *std.Io.Writer, report: DiagnosticReport) !
 
 fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: DatabaseSummary, report: DiagnosticReport) !void {
     const has_issues = report.issue_count != 0 or report.checkConstraintsIncomplete();
+    const migrate = summary.protocol == .plain_wal;
     try writer.print(
         \\Zova doctor: {s}
         \\status: {s}
         \\
-    , .{ source_path, if (has_issues) "needs_attention" else "ok" });
+    , .{ source_path, if (needsAttention(summary, report)) "needs_attention" else "ok" });
     if (summary.protocol) |protocol| try writer.print("protocol: {s}\n", .{protocol.label()});
     try writeReplicationText(writer, summary.replication);
     try writePreparedText(writer, summary);
@@ -643,7 +549,8 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     }
 
     try writer.writeAll("suggested_actions:\n");
-    try writeSuggestedActionsText(writer, source_path, has_issues);
+    if (migrate) try writer.writeAll("  " ++ migrate_action ++ "\n");
+    if (has_issues or !migrate) try writeSuggestedActionsText(writer, source_path, has_issues);
     if (reportHasIssue(report, .bound_store, "missing_or_unreadable_store")) {
         try writeMissingBoundStoreActions(writer, source_path, report);
     }
@@ -660,9 +567,10 @@ fn writeMissingBoundStoreActions(writer: *std.Io.Writer, source_path: []const u8
 
 fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: DatabaseSummary, report: DiagnosticReport) !void {
     const has_issues = report.issue_count != 0 or report.checkConstraintsIncomplete();
+    const migrate = summary.protocol == .plain_wal;
     try writer.writeAll("{\n");
     try writer.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
-    try writer.print("  \"status\": \"{s}\",\n", .{if (has_issues) "needs_attention" else "ok"});
+    try writer.print("  \"status\": \"{s}\",\n", .{if (needsAttention(summary, report)) "needs_attention" else "ok"});
     try writer.writeAll("  \"command\": \"doctor\",\n");
     try writer.writeAll("  \"source_path\": ");
     try writeJsonString(writer, source_path);
@@ -740,7 +648,11 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
     try writer.writeAll("  \"issues\": ");
     try writeDiagnosticIssuesJson(writer, report.issues);
     try writer.writeAll(",\n  \"suggested_actions\": ");
-    try writeSuggestedActionsJsonForIssues(writer, source_path, has_issues, report.issue_counts);
+    if (migrate and !has_issues) {
+        try writer.writeByte('[');
+        try writeJsonString(writer, migrate_action);
+        try writer.writeByte(']');
+    } else try writeSuggestedActionsJsonForIssues(writer, source_path, has_issues, report.issue_counts);
     try writeCheckConstraintCountsJson(writer, report);
     try writeCommitProtocolJson(writer, report);
     try writeWarningsJson(writer, report);
@@ -750,14 +662,11 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
 /// Advisory warnings of a check or doctor report; they do not change its
 /// status or exit code.
 fn writeWarningsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
-    if (!report.wal_bound_set and report.check_constraint_warnings.len == 0) return;
+    if (!report.epoch_mismatch_warnings.any() and report.check_constraint_warnings.len == 0) return;
     try writer.writeAll("warnings:\n");
-    if (report.wal_bound_set) {
-        try writer.print("  kind=wal_bound_set severity=warning detail={s}\n", .{wal_bound_set_detail});
-        inline for (.{ "object", "vector", "graph" }) |kind| {
-            if (@field(report.epoch_mismatch_warnings, kind)) {
-                try writer.print("  kind=" ++ kind ++ "_epoch_mismatch severity=warning detail={s}\n", .{wal_epoch_mismatch_detail});
-            }
+    inline for (.{ "object", "vector", "graph" }) |kind| {
+        if (@field(report.epoch_mismatch_warnings, kind)) {
+            try writer.print("  kind=" ++ kind ++ "_epoch_mismatch severity=warning detail={s}\n", .{wal_epoch_mismatch_detail});
         }
     }
     try writeCheckConstraintWarningLines(writer, report);
@@ -766,17 +675,13 @@ fn writeWarningsText(writer: *std.Io.Writer, report: DiagnosticReport) !void {
 fn writeWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
     try writer.writeAll(",\n  \"warnings\": [");
     var first = true;
-    if (report.wal_bound_set) {
-        try writer.writeAll("{\"kind\": \"wal_bound_set\", \"severity\": \"warning\", \"detail\": ");
-        try writeJsonString(writer, wal_bound_set_detail);
-        try writer.writeByte('}');
-        first = false;
-        inline for (.{ "object", "vector", "graph" }) |kind| {
-            if (@field(report.epoch_mismatch_warnings, kind)) {
-                try writer.writeAll(", {\"kind\": \"" ++ kind ++ "_epoch_mismatch\", \"severity\": \"warning\", \"detail\": ");
-                try writeJsonString(writer, wal_epoch_mismatch_detail);
-                try writer.writeByte('}');
-            }
+    inline for (.{ "object", "vector", "graph" }) |kind| {
+        if (@field(report.epoch_mismatch_warnings, kind)) {
+            if (!first) try writer.writeAll(", ");
+            first = false;
+            try writer.writeAll("{\"kind\": \"" ++ kind ++ "_epoch_mismatch\", \"severity\": \"warning\", \"detail\": ");
+            try writeJsonString(writer, wal_epoch_mismatch_detail);
+            try writer.writeByte('}');
         }
     }
     for (report.check_constraint_warnings) |warning| {
@@ -811,7 +716,7 @@ fn writeCheckConstraintWarningsText(writer: *std.Io.Writer, report: DiagnosticRe
 
 fn writeCheckConstraintWarningsJson(writer: *std.Io.Writer, report: DiagnosticReport) !void {
     var only_constraints = report;
-    only_constraints.wal_bound_set = false;
+    only_constraints.epoch_mismatch_warnings = .{};
     try writeWarningsJson(writer, only_constraints);
 }
 

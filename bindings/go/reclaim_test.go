@@ -46,8 +46,8 @@ func TestReclaimSpaceReleasesFreePagesInBoundedSteps(t *testing.T) {
 }
 
 func TestReclaimSpaceReportsNoneMode(t *testing.T) {
-	// CWAL refuses VACUUM, so this database is plain WAL.
-	db, err := CreateWithOptions(tempZovaPath(t, "reclaim-none"), CreateOptions{CommitProtocol: CommitProtocolPlainWAL})
+	// A set on files refuses VACUUM, which changes the mode.
+	db, err := CreateMemory()
 	must(t, err)
 	defer db.Close()
 	must(t, db.Exec("pragma auto_vacuum = none; vacuum"))

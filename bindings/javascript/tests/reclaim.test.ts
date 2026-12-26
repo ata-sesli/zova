@@ -63,12 +63,13 @@ describe("reclaimSpace", () => {
   });
 
   test("reports a none-mode file and runs on AsyncDatabase", async () => {
-    // CWAL refuses VACUUM, so this database is plain WAL.
     const file = path("none.zova");
-    Database.createWithOptions(file, { commitProtocol: "plain_wal" }).close();
+    const setup = Database.create(file);
+    setup.exec("pragma auto_vacuum = none");
+    setup.vacuum();
+    setup.close();
     const db = AsyncDatabase.open(file);
     try {
-      await db.exec("pragma auto_vacuum = none; vacuum");
       await db.exec(LEAVE_FREE_PAGES);
       const members = await db.reclaimSpace();
       expect(members).toHaveLength(1);

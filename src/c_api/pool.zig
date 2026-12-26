@@ -1,4 +1,4 @@
-//! Pool entrypoints: writers (one on plain WAL, up to 64 on CWAL) and N
+//! Pool entrypoints: up to 64 writers and N
 //! read-only readers, checked out by caller threads (pool.zig holds the
 //! shared checkout logic).
 

@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
-# Issue #303: CWAL against plain WAL through zova.Database, on one or more
-# filesystems. Builds bench/commit_modes.zig (ReleaseFast), runs every point
-# of the matrix in its own process, then prints the D3 gate summary.
+# Issue #303: commit cost through zova.Database, on one or more filesystems.
+# Builds bench/commit_modes.zig (ReleaseFast), runs every point of the matrix
+# in its own process, then prints a summary. To compare two builds, run it in
+# both trees and pass the other results to
+# scripts/analyze-commit-modes-303.py --compare.
 #
 #   scripts/bench-commit-modes.sh OUT_DIR LABEL=WORK_DIR [LABEL=WORK_DIR ...]
 #
 # Each WORK_DIR is an existing directory on the filesystem LABEL names
 # (for example btrfs=/home/me/bench tmpfs=/tmp/bench); points create and
-# delete their sets under it. Each set is prepared once per protocol and store
-# count (template-<protocol>-<stores>), and each point runs on a copy. Results go to OUT_DIR/results.txt (one line per
-# point, prefixed with fs= and rep=) and OUT_DIR/summary.md.
+# delete their sets under it. Each set is prepared once per store count
+# (template-<stores>), and each point runs on a copy. Results go to
+# OUT_DIR/results.txt (one line per point, prefixed with fs= and rep=) and
+# OUT_DIR/summary.md.
 #
 # Environment: REPS (default 5), SECONDS_PER_POINT (default 3), ONLY
 # (commit|readers|recovery, default all three), STORES (the store counts of the
 # commit points, default "0 1 3 8 30"), ZIG (default zig).
 # On Linux the fsync counter bench/commit_modes_syncs.c is preloaded.
-#
-# A single-file commit only, as #687 needs it before the plain-WAL option goes:
-#   STORES=0 ONLY=commit REPS=9 SECONDS_PER_POINT=5 \
-#     scripts/bench-commit-modes.sh OUT_DIR btrfs=DIR tmpfs=DIR
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -71,9 +70,9 @@ recovery_sets=()
 case " $only " in *" recovery "*) recovery_sets=(0 3 8 30) ;; esac
 
 fs_count=$#
-total=$(( (${#points[@]} * 2 * reps + ${#recovery_sets[@]} * 2 * 3) * fs_count ))
-estimate=$(( (${#points[@]} * 2 * reps * (seconds + 4) + ${#recovery_sets[@]} * 2 * 3 * 5) * fs_count / 60 ))
-echo "matrix: ${#points[@]} points x 2 protocols x $reps reps, ${#recovery_sets[@]} recovery sets x 2 x 3, on $fs_count filesystem(s)"
+total=$(( (${#points[@]} * reps + ${#recovery_sets[@]} * 3) * fs_count ))
+estimate=$(( (${#points[@]} * reps * (seconds + 4) + ${#recovery_sets[@]} * 3 * 5) * fs_count / 60 ))
+echo "matrix: ${#points[@]} points x $reps reps, ${#recovery_sets[@]} recovery sets x 3, on $fs_count filesystem(s)"
 echo "runs: $total, estimated ${estimate} min; each run uses under 200 MB of its WORK_DIR and deletes it"
 
 done_runs=0
@@ -84,58 +83,57 @@ progress() {
     printf '[%d/%d %dm%02ds] %s\n' "$done_runs" "$total" $((elapsed / 60)) $((elapsed % 60)) "$1"
 }
 
-# One prepared (created and seeded) set per filesystem, protocol and store
-# count; every point and crash run works on a fresh copy of it.
+# One prepared (created and seeded) set per filesystem and store count; every point and crash run works on a fresh copy of it.
 copy_cmd=(cp -R)
 [ "$(uname -s)" = Linux ] && copy_cmd=(cp -R --reflink=auto)
 template() {
-    local work="$1" protocol="$2" stores="$3" dir="$1/template-$2-$3"
+    local work="$1" stores="$2" dir="$1/template-$2"
     if [ ! -e "$dir/main.zova" ]; then
         rm -rf "${dir:?}"
         mkdir -p "$dir"
-        "$bin" prepare "$dir" protocol="$protocol" stores="$stores" >&2
+        "$bin" prepare "$dir" stores="$stores" >&2
     fi
     echo "$dir"
 }
 
 fresh_copy() {
-    local work="$1" protocol="$2" stores="$3" kind="$4" tpl dir
-    tpl="$(template "$work" "$protocol" "$stores")"
+    local work="$1" stores="$2" kind="$3" tpl dir
+    tpl="$(template "$work" "$stores")"
     dir="$(mktemp -d "$work/$kind.XXXXXX")"
     "${copy_cmd[@]}" "$tpl/." "$dir/"
     echo "$dir"
 }
 
 run_point() {
-    local fs="$1" work="$2" rep="$3" protocol="$4" point="$5" dir line stores
+    local fs="$1" work="$2" rep="$3" point="$4" dir line stores
     stores="$(sed -n 's/.*stores=\([0-9]*\).*/\1/p' <<<"$point")"
-    dir="$(fresh_copy "$work" "$protocol" "$stores" point)"
+    dir="$(fresh_copy "$work" "$stores" point)"
     # shellcheck disable=SC2086
-    if line="$(env ${preload:+LD_PRELOAD="$preload"} "$bin" point "$dir" protocol="$protocol" $point seconds="$seconds" 2>"$dir.err")"; then
+    if line="$(env ${preload:+LD_PRELOAD="$preload"} "$bin" point "$dir" $point seconds="$seconds" 2>"$dir.err")"; then
         echo "fs=$fs rep=$rep $line" >> "$results"
     else
-        echo "fs=$fs rep=$rep protocol=$protocol $point FAILED: $(tail -1 "$dir.err")" | tee -a "$results" >&2
+        echo "fs=$fs rep=$rep $point FAILED: $(tail -1 "$dir.err")" | tee -a "$results" >&2
     fi
     rm -rf "$dir" "$dir.err"
-    progress "$fs rep $rep $protocol $point"
+    progress "$fs rep $rep $point"
 }
 
 run_recovery() {
-    local fs="$1" work="$2" rep="$3" protocol="$4" stores="$5" dir pid line
-    dir="$(fresh_copy "$work" "$protocol" "$stores" crash)"
-    "$bin" crash "$dir" protocol="$protocol" stores="$stores" > "$dir.out" 2>&1 &
+    local fs="$1" work="$2" rep="$3" stores="$4" dir pid line
+    dir="$(fresh_copy "$work" "$stores" crash)"
+    "$bin" crash "$dir" stores="$stores" > "$dir.out" 2>&1 &
     pid=$!
     for _ in $(seq 1 600); do grep -q ready "$dir.out" 2>/dev/null && break; sleep 0.1; done
     sleep 1
     kill -9 "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     if line="$("$bin" recover "$dir" 2>&1)"; then
-        echo "fs=$fs rep=$rep protocol=$protocol stores=$stores $line" >> "$recovery"
+        echo "fs=$fs rep=$rep protocol=cwal stores=$stores $line" >> "$recovery"
     else
-        echo "fs=$fs rep=$rep protocol=$protocol stores=$stores FAILED: $line" | tee -a "$recovery" >&2
+        echo "fs=$fs rep=$rep protocol=cwal stores=$stores FAILED: $line" | tee -a "$recovery" >&2
     fi
     rm -rf "$dir" "$dir.out"
-    progress "$fs rep $rep $protocol recovery stores=$stores"
+    progress "$fs rep $rep recovery stores=$stores"
 }
 
 for spec in "$@"; do
@@ -143,16 +141,10 @@ for spec in "$@"; do
     work="${spec#*=}"
     [ -d "$work" ] || { echo "not a directory: $work" >&2; exit 2; }
     for rep in $(seq 1 "$reps"); do
-        # Alternate which protocol runs first, so drift does not favour one.
-        if [ $((rep % 2)) -eq 1 ]; then order="cwal plain"; else order="plain cwal"; fi
-        for point in "${points[@]}"; do
-            for protocol in $order; do run_point "$fs" "$work" "$rep" "$protocol" "$point"; done
-        done
+        for point in "${points[@]}"; do run_point "$fs" "$work" "$rep" "$point"; done
     done
     for rep in 1 2 3; do
-        for stores in "${recovery_sets[@]}"; do
-            for protocol in cwal plain; do run_recovery "$fs" "$work" "$rep" "$protocol" "$stores"; done
-        done
+        for stores in "${recovery_sets[@]}"; do run_recovery "$fs" "$work" "$rep" "$stores"; done
     done
     rm -rf "${work:?}"/template-*
 done

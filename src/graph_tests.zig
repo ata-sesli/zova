@@ -1531,22 +1531,21 @@ test "graph scan pages retain a caller transaction WAL snapshot" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "graph-keyed-snapshot.zova");
-    // Plain WAL: on CWAL the reader's read transaction on a read-write
-    // handle holds the writer reservation, so `writer` would wait for it.
-    var reader = try zova.Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
-    defer reader.deinit();
-    try reader.createGraph("app");
-    try reader.putGraphNodes(&.{
+    var writer = try zova.Database.create(db_path);
+    defer writer.deinit();
+    try writer.createGraph("app");
+    try writer.putGraphNodes(&.{
         .{ .graph_name = "app", .node_id = "root", .kind = "node" },
         .{ .graph_name = "app", .node_id = "a", .kind = "node" },
         .{ .graph_name = "app", .node_id = "b", .kind = "node" },
     });
-    try reader.putGraphEdges(&.{
+    try writer.putGraphEdges(&.{
         .{ .graph_name = "app", .from_node_id = "root", .edge_type = "links", .to_node_id = "a" },
         .{ .graph_name = "app", .from_node_id = "root", .edge_type = "links", .to_node_id = "b" },
     });
-    var writer = try zova.Database.open(db_path);
-    defer writer.deinit();
+    // Read-only: a transaction of a read-write handle would hold off `writer`.
+    var reader = try zova.Database.openWithOptions(db_path, .{ .read_only = true });
+    defer reader.deinit();
 
     try reader.begin();
     var first = try reader.graphScan(std.testing.allocator, .{ .graph_name = "app", .node_limit = 1, .edge_limit = 1 });

@@ -295,24 +295,22 @@ test "extension_plugin SQL streaming holds main and bound WAL snapshots" {
         defer a.free(main);
         const store = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph.zova", .{tmp.sub_path}, 0);
         defer a.free(store);
-        // Plain WAL: on CWAL a read on this read-write handle holds the
-        // writer reservation, so the second handle's write would wait.
-        var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
-        defer db.deinit();
+        var writer = try zova.Database.create(main);
+        defer writer.deinit();
         if (bound) {
             try zova.createGraphStore(store);
-            try db.bindGraphStore(store);
+            try writer.bindGraphStore(store);
         }
-        if (bound) try db.exec("pragma graph_store.journal_mode=wal");
-        try db.createGraph("topo");
-        try db.putGraphNodes(&.{ .{ .graph_name = "topo", .node_id = "a", .kind = "node" }, .{ .graph_name = "topo", .node_id = "b", .kind = "node" } });
-        // Open writer before recording the test extension; it needs no plugin.
-        var writer = try zova.Database.open(main);
-        defer writer.deinit();
+        try writer.createGraph("topo");
+        try writer.putGraphNodes(&.{ .{ .graph_name = "topo", .node_id = "a", .kind = "node" }, .{ .graph_name = "topo", .node_id = "b", .kind = "node" } });
         var d = descriptor();
         d.register_sql = registerNodes;
         const ext = try plugin.validate(&d);
-        try extension.install(&db.sqlite_db, .{ .extensions = &.{ext}, .plugins = &.{d} }, "c_test", null);
+        const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
+        try extension.install(&writer.sqlite_db, registry, "c_test", null);
+        // Read-only: a query of a read-write handle would hold off `writer`.
+        var db = try zova.Database.openWithOptionsAndExtensions(main, .{ .read_only = true }, registry);
+        defer db.deinit();
         {
             var stmt = try db.prepare("select value from zova_c_test_nodes()");
             defer stmt.deinit();
@@ -676,7 +674,7 @@ test "extension_plugin operation registration on a CWAL reader" {
     }
     var db = try zova.Database.openWithOptionsAndExtensions(main, .{}, registry);
     defer db.deinit();
-    try std.testing.expectEqual(zova.Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(db.cwal_conn != null);
     try std.testing.expectEqual(@as(i64, 42), try scalarValue(&db.sqlite_db, "select zova_c_test_plus_one(41)"));
     // Registration commits only its TEMP table, which a reader may commit;
     // a write to a member is still refused.
@@ -743,7 +741,7 @@ test "extension_plugin operations in a query outside a transaction, on a CWAL da
     const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
     var db = try zova.Database.createWithExtensions(path, registry);
     defer db.deinit();
-    try std.testing.expectEqual(zova.Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(db.cwal_conn != null);
     try db.exec("create table _zova_ext_c_test_rows(id integer); create table t(x); insert into t values (1), (2), (-3), (4)");
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     try db.installExtension("c_test");
@@ -1797,14 +1795,13 @@ test "extension_plugin autocommit pages hold one WAL snapshot" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/snapshot.zova", .{tmp.sub_path}, 0);
     defer std.testing.allocator.free(path);
-    // Plain WAL: on CWAL a read on this read-write handle holds the
-    // writer reservation, so the second handle's write would wait.
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
-    defer db.deinit();
-    try db.createGraph("topo");
-    try db.putGraphNode(.{ .graph_name = "topo", .node_id = "first", .kind = "node" });
-    var writer = try zova.Database.open(path);
+    var writer = try zova.Database.create(path);
     defer writer.deinit();
+    try writer.createGraph("topo");
+    try writer.putGraphNode(.{ .graph_name = "topo", .node_id = "first", .kind = "node" });
+    // Read-only: a read of a read-write handle would hold off `writer`.
+    var db = try zova.Database.openWithOptions(path, .{ .read_only = true });
+    defer db.deinit();
     snapshot_writer = &writer;
     defer snapshot_writer = null;
     var d = descriptor();
@@ -1841,19 +1838,17 @@ test "extension_plugin main and bound vectors retain caller and autocommit WAL v
             defer allocator.free(main);
             const store = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}/vectors.zova", .{tmp.sub_path}, 0);
             defer allocator.free(store);
-            // Plain WAL: on CWAL a read on this read-write handle holds the
-            // writer reservation, so the second handle's write would wait.
-            var db = try zova.Database.createWithOptions(main, .{ .commit_protocol = .plain_wal });
-            defer db.deinit();
+            var writer = try zova.Database.create(main);
+            defer writer.deinit();
             if (bound) {
                 try zova.createVectorStore(store);
-                try db.bindVectorStore(store);
-                try db.exec("pragma vector_store.journal_mode=wal");
+                try writer.bindVectorStore(store);
             }
-            try db.createVectorCollection("vec", .{ .dimensions = 2, .metric = .l2 });
-            try db.putVector("vec", "a", .{ .f32 = &.{ 1, 2 } });
-            var writer = try zova.Database.open(main);
-            defer writer.deinit();
+            try writer.createVectorCollection("vec", .{ .dimensions = 2, .metric = .l2 });
+            try writer.putVector("vec", "a", .{ .f32 = &.{ 1, 2 } });
+            // Read-only: a read of a read-write handle would hold off `writer`.
+            var db = try zova.Database.openWithOptions(main, .{ .read_only = true });
+            defer db.deinit();
             snapshot_writer = &writer;
             defer snapshot_writer = null;
             var d = descriptor();

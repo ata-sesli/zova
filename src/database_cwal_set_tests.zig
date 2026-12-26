@@ -1,5 +1,5 @@
-//! Experimental CWAL sets (database/cwal_set.zig): the open path, enabling
-//! and disabling the protocol, and every state a stopped transition leaves
+//! CWAL sets (database/cwal_set.zig): the open path, and every state that a
+//! stopped switch of 2.0.0-alpha.1 leaves
 //! (notes/cwal-integration-260.md §7). Real process kills are phase 7.
 
 const std = @import("std");
@@ -9,9 +9,9 @@ const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 const testingIsWal = @import("zova_test_support.zig").testingIsWal;
-const testingUseWal = @import("zova_test_support.zig").testingUseWal;
+const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
+const testingSwitchToCwal = @import("zova_test_support.zig").testingSwitchToCwal;
 
 const Database = zova.Database;
 
@@ -27,26 +27,24 @@ const Paths = struct {
     }
 };
 
-/// A main file bound to a vector store, both in WAL mode, closed.
-fn createWalSet(paths: *const Paths) !void {
+/// A main file bound to a vector store, closed.
+fn createCwalSet(paths: *const Paths) !void {
     try zova.createVectorStore(paths.store);
-    var db = try testingCreatePlain(paths.main);
+    var db = try Database.create(paths.main);
     defer db.deinit();
     try db.bindVectorStore(paths.store);
-    _ = try testingUseWal(&db);
     try db.exec("create table t(x)");
-}
-
-/// `createWalSet`, then CWAL enabled.
-fn createCwalSet(paths: *const Paths) !void {
-    try createWalSet(paths);
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    try db.setCommitProtocol(.cwal);
 }
 
 fn queryCount(db: *Database, sql: [:0]const u8) !i64 {
     var stmt = try db.sqlite_db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+fn rawCount(db: *sqlite.Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
     try std.testing.expect(try stmt.step() == .row);
     return stmt.columnInt64(0);
@@ -57,16 +55,22 @@ fn markerTables(db: *Database) !i64 {
         try queryCount(db, "select count(*) from vector_store.sqlite_schema where name = '_zova_cwal_marker'");
 }
 
-/// The set opens read-write as a plain set, with nothing of CWAL left once
-/// that open has finished or undone a stopped transition.
-fn expectPlainAndClean(paths: *const Paths) !void {
-    var db = try Database.open(paths.main);
+/// The set is a plain-WAL set: every open is refused with the command that
+/// converts it, and that command keeps the rows of `t`.
+fn expectMigrates(paths: *const Paths, tmp: *std.testing.TmpDir, rows: i64) !void {
+    for ([_]bool{ false, true }) |read_only| {
+        try std.testing.expectError(error.MigrationRequired, Database.openWithOptions(paths.main, .{ .read_only = read_only }));
+        try std.testing.expectEqualStrings("zova: this database does not use the cross-file commit protocol; run `zova migrate <source> <destination>`", zova.takeErrorDetail(error.MigrationRequired).?);
+    }
+    try std.testing.expectEqual(zova.FormatCompatibility.migratable, (try zova.probeDatabaseFormat(paths.main)).compatibility);
+    try std.testing.expectEqual(zova.CommitProtocolProbe.plain_wal, try zova.classifyCommitProtocol(paths.main));
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try testingDbPath(&buffer, tmp.sub_path[0..], "migrated.zova");
+    try zova.migrateDatabase(paths.main, out, .{});
+    try expectFreshCwalCopy(out, &.{"vectors.default"});
+    var db = try Database.open(out);
     defer db.deinit();
-    try std.testing.expect(!try commit_protocol.rawFlagSet(paths.main));
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
-    try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
-    try std.testing.expectEqual(@as(i64, 0), try markerTables(&db));
-    try std.testing.expect(!try commit_protocol.sqliteFlagSet(&db.sqlite_db));
+    try std.testing.expectEqual(rows, try queryCount(&db, "select count(*) from t"));
 }
 
 /// The set opens read-write as a CWAL set, once that open has finished a
@@ -75,22 +79,21 @@ fn expectCwal(paths: *const Paths) !void {
     var db = try Database.open(paths.main);
     defer db.deinit();
     try std.testing.expect(try commit_protocol.rawFlagSet(paths.main));
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(db.cwal_conn != null);
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
 }
 
-test "a set enables CWAL, opens writers and readers, and disables" {
+test "writers and readers share a set" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var paths: Paths = .{};
     try paths.init(&tmp);
-    try createWalSet(&paths);
+    try createCwalSet(&paths);
 
     var db = try Database.open(paths.main);
     defer db.deinit();
-    try db.setCommitProtocol(.cwal);
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try std.testing.expect(db.cwal_conn != null);
     try std.testing.expect(try commit_protocol.rawFlagSet(paths.main));
     try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
     try db.exec("insert into t values (1)");
@@ -106,103 +109,10 @@ test "a set enables CWAL, opens writers and readers, and disables" {
     {
         var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
         defer reader.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, reader.commitProtocol());
+        try std.testing.expect(reader.cwal_conn != null);
         try std.testing.expectEqual(@as(i64, 1), try queryCount(&reader, "select count(*) from t"));
         try std.testing.expectError(error.ReadOnly, reader.exec("insert into t values (2)"));
-        try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.plain_wal));
-        // Disable needs the set to itself.
-        try std.testing.expectError(error.Busy, db.setCommitProtocol(.plain_wal));
     }
-
-    try db.setCommitProtocol(.plain_wal);
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
-    try std.testing.expect(try testingIsWal(&db, "main"));
-    try std.testing.expect(try testingIsWal(&db, "vector_store"));
-    try std.testing.expectEqual(@as(i64, 1), try queryCount(&db, "select count(*) from t"));
-    try std.testing.expectEqual(@as(i64, 0), try markerTables(&db));
-    try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
-    try std.testing.expect(!try commit_protocol.rawFlagSet(paths.main));
-}
-
-test "enable is refused while another handle has the set open" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createWalSet(&paths);
-
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    {
-        var other = try Database.open(paths.main);
-        defer other.deinit();
-        try std.testing.expectError(error.Busy, db.setCommitProtocol(.cwal));
-        try other.exec("insert into t values (1)");
-    }
-    try db.exec("begin");
-    try std.testing.expectError(error.ObjectTransactionActive, db.setCommitProtocol(.cwal));
-    try db.exec("rollback");
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
-    try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
-    try db.exec("insert into t values (2)");
-    try db.setCommitProtocol(.cwal);
-    try std.testing.expectEqual(@as(i64, 2), try queryCount(&db, "select count(*) from t"));
-}
-
-test "enable is refused for in-memory and read-only handles and with an open statement" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var memory = try Database.createWithOptions(":memory:", .{ .commit_protocol = .plain_wal });
-    defer memory.deinit();
-    try std.testing.expectError(error.Misuse, memory.setCommitProtocol(.cwal));
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, memory.commitProtocol());
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createWalSet(&paths);
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    {
-        var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
-        defer reader.deinit();
-        try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.cwal));
-    }
-    {
-        var stmt = try db.prepare("select x from t");
-        defer stmt.deinit();
-        try std.testing.expectError(error.Misuse, db.setCommitProtocol(.cwal));
-    }
-    try std.testing.expect(!try commit_protocol.mainDeclaresProtocol(&db.sqlite_db));
-    try db.setCommitProtocol(.cwal);
-}
-
-test "a set enables CWAL from new files outside WAL mode, with nothing written" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    {
-        var db = try testingCreatePlain(paths.main);
-        defer db.deinit();
-        try db.exec("pragma main.journal_mode=delete");
-        try std.testing.expect(!try testingIsWal(&db, "main"));
-        try db.setCommitProtocol(.cwal);
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
-        try std.testing.expect(try testingIsWal(&db, "main"));
-        try db.setCommitProtocol(.plain_wal);
-    }
-    try zova.createVectorStore(paths.store);
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    try db.bindVectorStore(paths.store);
-    // A native store is in WAL mode from its creation (#292, #293).
-    try std.testing.expect(try testingIsWal(&db, "vector_store"));
-    try db.setCommitProtocol(.cwal);
-    try std.testing.expectEqual(@as(i64, 2), try markerTables(&db));
-    try std.testing.expect(try testingIsWal(&db, "vector_store"));
 }
 
 test "a flagged set without marker tables needs repair" {
@@ -211,7 +121,8 @@ test "a flagged set without marker tables needs repair" {
     defer tmp.cleanup();
     var paths: Paths = .{};
     try paths.init(&tmp);
-    try createWalSet(&paths);
+    try createCwalSet(&paths);
+    try testingMakePlain(paths.main, .done);
     {
         var raw = try sqlite.Database.open(paths.main);
         defer raw.deinit();
@@ -221,30 +132,23 @@ test "a flagged set without marker tables needs repair" {
     try std.testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(paths.main, .{ .read_only = true }));
 }
 
-test "an enable stopped at each step leaves a state the next open completes or undoes" {
+test "an alpha.1 switch to CWAL that stopped is refused before its commit, and finished after it" {
     if (!cwal_set.available) return error.SkipZigTest;
     inline for (.{ .enable_key, .enable_markers, .enable_checkpoints, .enable_flag_commit }) |step| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: Paths = .{};
         try paths.init(&tmp);
-        try createWalSet(&paths);
-        {
-            var db = try Database.open(paths.main);
-            defer db.deinit();
-            cwal_set.test_stop = step;
-            try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.cwal));
-        }
+        try createCwalSet(&paths);
+        try testingMakePlain(paths.main, .done);
+        try testingSwitchToCwal(paths.main, step);
         try std.testing.expect(!try commit_protocol.rawFlagSet(paths.main));
         if (step == .enable_flag_commit) {
             // Past the commit point: a reader cannot finish it, a writer does.
             try std.testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(paths.main, .{ .read_only = true }));
             try expectCwal(&paths);
         } else {
-            try expectPlainAndClean(&paths);
-            var db = try Database.open(paths.main);
-            defer db.deinit();
-            try db.setCommitProtocol(.cwal);
+            try expectMigrates(&paths, &tmp, 0);
         }
     }
 }
@@ -255,25 +159,27 @@ test "enabling syncs with F_FULLFSYNC on Apple platforms" {
     defer tmp.cleanup();
     var paths: Paths = .{};
     try paths.init(&tmp);
-    try createWalSet(&paths);
+    try createCwalSet(&paths);
+    try testingMakePlain(paths.main, .done);
 
     // Stopped after the marker commits: what the enabling connection has
     // set is still on it. Plain fsync on Darwin neither flushes the drive
     // cache nor orders writes, and the markers must reach the disk before
     // main's raw flag.
-    var db = try Database.open(paths.main);
+    var db = try sqlite.Database.open(paths.main);
     defer db.deinit();
     const darwin: i64 = @intFromBool(@import("builtin").os.tag.isDarwin());
-    try std.testing.expectEqual(@as(i64, 0), try queryCount(&db, "pragma fullfsync"));
+    try std.testing.expectEqual(@as(i64, 0), try rawCount(&db, "pragma fullfsync"));
     cwal_set.test_stop = .enable_markers;
-    try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.cwal));
-    try std.testing.expectEqual(darwin, try queryCount(&db, "pragma fullfsync"));
-    try std.testing.expectEqual(darwin, try queryCount(&db, "pragma checkpoint_fullfsync"));
+    try std.testing.expectError(error.Interrupt, cwal_set.enable(&db, &.{"main"}));
+    try std.testing.expectEqual(darwin, try rawCount(&db, "pragma fullfsync"));
+    try std.testing.expectEqual(darwin, try rawCount(&db, "pragma checkpoint_fullfsync"));
 }
 
-test "a disable stopped at each step leaves a state the next open completes or keeps" {
+test "a set that alpha.1 switched to plain WAL is refused, however far the switch got, and migrates" {
     if (!cwal_set.available) return error.SkipZigTest;
-    inline for (.{ .disable_checkpoints, .disable_flag_commit, .disable_flag_checkpoint, .disable_markers }) |step| {
+    for (std.enums.values(@import("zova_test_support.zig").PlainState)) |state| {
+        errdefer std.debug.print("switch to plain WAL: {t}\n", .{state});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var paths: Paths = .{};
@@ -283,27 +189,11 @@ test "a disable stopped at each step leaves a state the next open completes or k
             var db = try Database.open(paths.main);
             defer db.deinit();
             try db.exec("insert into t values (1)");
-            cwal_set.test_stop = step;
-            try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.plain_wal));
+            try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         }
-        switch (step) {
-            .disable_checkpoints => try expectCwal(&paths),
-            .disable_flag_commit => {
-                // Before the commit point on disk: a reader opens the CWAL
-                // set, the next writer alone finishes the disable.
-                try std.testing.expect(try commit_protocol.rawFlagSet(paths.main));
-                {
-                    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
-                    defer reader.deinit();
-                    try std.testing.expectEqual(Database.CommitProtocol.cwal, reader.commitProtocol());
-                }
-                try expectPlainAndClean(&paths);
-            },
-            else => try expectPlainAndClean(&paths),
-        }
-        var db = try Database.open(paths.main);
-        defer db.deinit();
-        try std.testing.expectEqual(@as(i64, 1), try queryCount(&db, "select count(*) from t"));
+        try testingMakePlain(paths.main, state);
+        try std.testing.expectEqual(state == .flag_in_wal, try commit_protocol.rawFlagSet(paths.main));
+        try expectMigrates(&paths, &tmp, 1);
     }
 }
 
@@ -963,30 +853,6 @@ test "reclaimSpace releases free pages on the writer and is read-only on a reade
     try crossCommit(&db, 2);
 }
 
-test "a CWAL set accepts .cwal again and keeps every member in WAL mode" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createCwalSet(&paths);
-
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
-    defer reader.deinit();
-
-    try db.setCommitProtocol(.cwal);
-    try reader.setCommitProtocol(.cwal);
-    try std.testing.expectError(error.ReadOnly, reader.setCommitProtocol(.plain_wal));
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
-    try std.testing.expect(try testingIsWal(&db, "main"));
-    try std.testing.expect(try testingIsWal(&db, "vector_store"));
-    try crossCommit(&db, 1);
-    try std.testing.expect(try expectWhole(&reader, 1));
-}
-
 test "vacuum on the writer rebuilds main as one single-file commit" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1068,7 +934,7 @@ fn expectFreshCwalCopy(path: [:0]const u8, stores: []const []const u8) !void {
 
 test "every way to copy or convert a file writes a CWAL set (#687)" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const Source = enum { cwal, plain, memory };
+    const Source = enum { cwal, memory };
     for (std.enums.values(Source)) |source| {
         errdefer std.debug.print("source: {t}\n", .{source});
         var tmp = std.testing.tmpDir(.{});
@@ -1082,7 +948,6 @@ test "every way to copy or convert a file writes a CWAL set (#687)" {
         {
             var db = switch (source) {
                 .cwal => try Database.create(main_path),
-                .plain => try testingCreatePlain(main_path),
                 .memory => try Database.createMemory(),
             };
             defer db.deinit();
@@ -1106,7 +971,7 @@ test "every way to copy or convert a file writes a CWAL set (#687)" {
             errdefer std.debug.print("copy: {s}\n", .{path});
             var copy = try Database.open(path);
             defer copy.deinit();
-            try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+            try std.testing.expect(copy.cwal_conn != null);
             try copy.exec("insert into t values (2)");
             try std.testing.expectEqual(@as(i64, 2), try queryCount(&copy, "select count(*) from t"));
         }
@@ -1126,36 +991,8 @@ test "every way to copy or convert a file writes a CWAL set (#687)" {
     try expectFreshCwalCopy(converted_path, &.{});
     var converted = try Database.open(converted_path);
     defer converted.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, converted.commitProtocol());
+    try std.testing.expect(converted.cwal_conn != null);
     try std.testing.expectEqual(@as(i64, 1), try queryCount(&converted, "select count(*) from t"));
-}
-
-test "a copy keeps no marker of a set whose switch to plain WAL stopped (#687)" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createCwalSet(&paths);
-    {
-        var db = try Database.open(paths.main);
-        defer db.deinit();
-        try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-        try crossCommit(&db, 1);
-        cwal_set.test_stop = .disable_flag_checkpoint;
-        try std.testing.expectError(error.Interrupt, db.setCommitProtocol(.plain_wal));
-    }
-    // A reader finishes nothing, so its set still holds the markers.
-    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
-    defer reader.deinit();
-    try std.testing.expect(try queryCount(&reader, "select sum(txn) from main._zova_cwal_marker") != 0);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const out = try testingDbPath(&buffer, tmp.sub_path[0..], "copy.zova");
-    try reader.backupTo(out, .{ .store_files = true });
-    try expectFreshCwalCopy(out, &.{"vectors.default"});
-    var copy = try Database.open(out);
-    defer copy.deinit();
-    try std.testing.expect(try expectWhole(&copy, 1));
 }
 
 test "a copy moved before its first open needs its stores relocated only when it has store files (#687)" {
@@ -1238,7 +1075,7 @@ test "a copy with the most stores a set can have is a CWAL set of 31 files (#687
         try expectFreshCwalCopy(path, &names);
         var copy = try Database.open(path);
         defer copy.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+        try std.testing.expect(copy.cwal_conn != null);
         try std.testing.expectEqual(@as(i64, count), try queryCount(&copy, "select count(*) from _zova_bound_stores"));
     }
 }
@@ -1920,7 +1757,7 @@ test "compactTo on the writer writes a standalone CWAL copy" {
     try expectFreshCwalCopy(out, &.{});
     var copy = try Database.open(out);
     defer copy.deinit();
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+    try std.testing.expect(copy.cwal_conn != null);
     try std.testing.expectEqual(@as(i64, 2), try queryCount(&copy, "select count(*) from t"));
     try std.testing.expect(try copy.hasVector("v", "1"));
     try std.testing.expect(try copy.hasVector("v", "2"));
@@ -1941,17 +1778,15 @@ test "backupTo and compactTo copy a CWAL set with named stores as a CWAL set of 
     try zova.createVectorStore(images_path);
     try zova.createVectorStore(text_path);
     {
-        var db = try testingCreatePlain(main_path);
+        var db = try Database.create(main_path);
         defer db.deinit();
         try db.bindNamedStore(.vector, "images", images_path);
         try db.bindNamedStore(.vector, "text", text_path);
-        _ = try testingUseWal(&db);
-        try db.setCommitProtocol(.cwal);
     }
     {
         var db = try Database.open(main_path);
         defer db.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try std.testing.expect(db.cwal_conn != null);
         try db.begin();
         try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("i", .{ .dimensions = 2, .metric = .l2 });
         try (try (try db.storeView(.vector, "text")).vectors()).createVectorCollection("t", .{ .dimensions = 2, .metric = .l2 });
@@ -1968,7 +1803,7 @@ test "backupTo and compactTo copy a CWAL set with named stores as a CWAL set of 
         try expectFreshCwalCopy(copy_path, &.{ "vectors.images", "vectors.text" });
         var copy = try Database.open(copy_path);
         defer copy.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, copy.commitProtocol());
+        try std.testing.expect(copy.cwal_conn != null);
         try std.testing.expect(try (try (try copy.storeView(.vector, "images")).vectors()).hasVectorCollection("i"));
         try std.testing.expect(try (try (try copy.storeView(.vector, "text")).vectors()).hasVectorCollection("t"));
     }
@@ -2050,13 +1885,9 @@ test "cwalState reports a reader beside the writer, and null on a plain set" {
     try std.testing.expectEqual(@as(i64, 0b11), members[1].marker_mask);
     try std.testing.expect((try writer.cwalState()).?.writer);
 
-    var plain_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const plain_path = try testingDbPath(&plain_buffer, tmp.sub_path[0..], "plain.zova");
-    var plain = try testingCreatePlain(plain_path);
-    defer plain.deinit();
-    try std.testing.expect(try plain.cwalState() == null);
-    try std.testing.expectEqual(Database.CommitProtocol.cwal, try zova.probeCommitProtocol(paths.main));
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, try zova.probeCommitProtocol(plain_path));
+    var memory = try Database.create(":memory:");
+    defer memory.deinit();
+    try std.testing.expect(try memory.cwalState() == null);
 }
 
 test "cwal-2 indexes a store by its persistent slot, not its position" {
@@ -2065,18 +1896,19 @@ test "cwal-2 indexes a store by its persistent slot, not its position" {
     defer tmp.cleanup();
     var paths: Paths = .{};
     try paths.init(&tmp);
-    try createWalSet(&paths);
+    try createCwalSet(&paths);
     // The vector store keeps slot 17, as after unbinding the stores that
     // held slots 1-16: the second member, at bit 17.
+    try testingMakePlain(paths.main, .done);
     {
         var raw = try sqlite.Database.open(paths.main);
         defer raw.deinit();
         try raw.exec("update _zova_bound_stores set slot = 17 where role = 'vector_store'");
     }
+    try testingSwitchToCwal(paths.main, null);
     {
         var db = try Database.open(paths.main);
         defer db.deinit();
-        try db.setCommitProtocol(.cwal);
         var value_buffer: [16]u8 = undefined;
         var stmt = try db.sqlite_db.prepare("select value from _zova_meta where key = 'commit_protocol'");
         defer stmt.deinit();
@@ -2224,7 +2056,7 @@ test "a bound-store write under CWAL advances the store's own epoch and neither 
     {
         var db = try Database.open(paths.main);
         defer db.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try std.testing.expect(db.cwal_conn != null);
         const main_epoch = try mainBindingEpoch(&db);
         const main_marker = try marker(&db, "main");
         const before = try storeEpoch(&db);
@@ -2259,36 +2091,10 @@ test "a bound-store write under CWAL advances the store's own epoch and neither 
     try std.testing.expect(try db.hasVector("v", "c"));
 }
 
-test "switching a CWAL set to plain WAL writes each store's epoch into main" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createCwalSet(&paths);
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
-    try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
-    const cwal_epoch = try storeEpoch(&db);
-    try std.testing.expect(try mainBindingEpoch(&db) < @as(i64, @intCast(cwal_epoch)));
-
-    try db.setCommitProtocol(.plain_wal);
-    try std.testing.expectEqual(Database.CommitProtocol.plain_wal, db.commitProtocol());
-    try std.testing.expectEqual(@as(i64, @intCast(cwal_epoch)), try mainBindingEpoch(&db));
-    try std.testing.expectEqual(cwal_epoch, try storeEpoch(&db));
-    // A plain write advances main's row and mirrors it: the epoch goes on
-    // from the store's, never back to main's older value.
-    try db.putVector("v", "b", .{ .f32 = &.{ 3, 4 } });
-    try std.testing.expectEqual(cwal_epoch + 1, try storeEpoch(&db));
-    try std.testing.expectEqual(@as(i64, @intCast(cwal_epoch + 1)), try mainBindingEpoch(&db));
-}
-
 test "create and convert beside the WAL or journal of a deleted database take nothing from it (#687)" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_][]const u8{ "delete", "wal" }) |mode| for ([_]enum { create, create_plain, convert }{ .create, .create_plain, .convert }) |how| {
+    for ([_][]const u8{ "delete", "wal" }) |mode| for ([_]enum { create, convert }{ .create, .convert }) |how| {
         errdefer std.debug.print("{s} {t}\n", .{ mode, how });
-        const protocol: Database.CommitProtocol = if (how == .create_plain) .plain_wal else .cwal;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -2319,9 +2125,9 @@ test "create and convert beside the WAL or journal of a deleted database take no
         try std.testing.expect((try tmp.dir.statFile(std.testing.io, left, .{})).size > 1024);
 
         if (how == .convert) try zova.convertSqliteToZova(app, path);
-        var db = if (how == .convert) try Database.open(path) else try Database.createWithOptions(path, .{ .commit_protocol = protocol });
+        var db = if (how == .convert) try Database.open(path) else try Database.create(path);
         defer db.deinit();
-        try std.testing.expectEqual(protocol, db.commitProtocol());
+        try std.testing.expect(db.cwal_conn != null);
         var stmt = try db.prepare("select (select count(*) from sqlite_schema where name = 'old'), (select quick_check from pragma_quick_check)");
         defer stmt.deinit();
         try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
@@ -2359,7 +2165,7 @@ test "create, backup and convert work with the longest file names (#687)" {
     for (paths) |path| {
         var db = try Database.open(path);
         defer db.deinit();
-        try std.testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try std.testing.expect(db.cwal_conn != null);
         try db.exec("insert into t values (1)");
     }
 }

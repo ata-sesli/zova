@@ -1,4 +1,3 @@
-import os
 import time
 
 import pytest
@@ -24,15 +23,6 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
     with zova.Database.create(path) as db:
         db.set_busy_timeout(5000)
         db.exec("create table t(x)")
-        # A build without CWAL creates a plain WAL set and
-        # refuses to switch it.
-        try:
-            db.set_commit_protocol("cwal")
-        except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                assert os.environ.get("ZOVA_REQUIRE_CWAL") != "1"
-                return
-            raise
         db.begin_preparable(["main"])
         db.exec("insert into t values (1)")
         xid = bytes([0x51]) * 16

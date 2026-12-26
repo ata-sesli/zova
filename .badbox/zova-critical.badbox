@@ -175,14 +175,11 @@ rule zig/protocol-state-kept-without-connection for zig {
   where group has any {
     code(db) `db.cwal_conn != null`
   }
-  where group lacks any {
-    code(db) `db.commitProtocol()`
-  }
   group by nearest callable
   when count > 0
   report {
     severity warning
-    message "A CWAL set can be open without a connection; ask `commitProtocol()`, or clear the state always"
+    message "A CWAL set can be open without a connection; clear the state always"
     evidence "clears in a function that asks for the connection"
   }
 }

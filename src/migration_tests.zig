@@ -10,6 +10,7 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const test_support = @import("zova_test_support.zig");
 const zova = @import("zova.zig");
+const cwal_set = @import("database/cwal_set.zig");
 
 const Database = zova.Database;
 
@@ -127,7 +128,8 @@ test "genuine format11 migration preserves vector rows keys and database identit
     const path = try copyFixture(&tmp.sub_path, 136, "format-11.zova");
     defer std.testing.allocator.free(path);
     var raw = try sqlite.Database.open(path);
-    defer raw.deinit();
+    var raw_open = true;
+    defer if (raw_open) raw.deinit();
     const before = try scalarCount(&raw, "select sum(vector_key*17+collection_key*31+length(\"values\")) from _zova_vectors");
     var identity_stmt = try raw.prepare("select value from _zova_meta where key='database_id'");
     _ = try identity_stmt.step();
@@ -144,8 +146,10 @@ test "genuine format11 migration preserves vector rows keys and database identit
     try std.testing.expectEqual(@as(u32, 14), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
-    // Migration puts its output in WAL mode, as open requires (#292, #293).
-    try @import("database/migration.zig").setStagedWal(&raw);
+    // As migration finishes its output: WAL mode, then the commit protocol.
+    try finishStaged(&raw);
+    raw.deinit();
+    raw_open = false;
     var opened = try Database.open(path);
     defer opened.deinit();
 }
@@ -185,7 +189,8 @@ test "genuine format12 migration adds the chunk-reference index and keeps auto_v
     const path = try copyFixture(&tmp.sub_path, 138, "format-12.zova");
     defer std.testing.allocator.free(path);
     var raw = try sqlite.Database.open(path);
-    defer raw.deinit();
+    var raw_open = true;
+    defer if (raw_open) raw.deinit();
     const manifest_rows = try scalarCount(&raw, "select count(*) from _zova_object_chunks");
     try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "pragma auto_vacuum"));
     try expectChunkIndexRaw(&raw, false);
@@ -198,8 +203,10 @@ test "genuine format12 migration adds the chunk-reference index and keeps auto_v
     try std.testing.expectEqual(@as(u32, 14), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
-    // Migration puts its output in WAL mode, as open requires (#292, #293).
-    try @import("database/migration.zig").setStagedWal(&raw);
+    // As migration finishes its output: WAL mode, then the commit protocol.
+    try finishStaged(&raw);
+    raw.deinit();
+    raw_open = false;
     var opened = try Database.open(path);
     defer opened.deinit();
 }
@@ -327,7 +334,8 @@ test "genuine format13 migration adds raw chunk encodings without rewriting chun
     const path = try copyFixture(&tmp.sub_path, 141, "format-13.zova");
     defer std.testing.allocator.free(path);
     var raw = try sqlite.Database.open(path);
-    defer raw.deinit();
+    var raw_open = true;
+    defer if (raw_open) raw.deinit();
     const before_count = try scalarCount(&raw, "select count(*) from _zova_chunks");
     const before_digest = try scalarCount(&raw, "select sum(length(data) * 7 + unicode(substr(data, 1, 1)) * rowid) from _zova_chunks");
     try std.testing.expect(before_count > 0);
@@ -355,8 +363,10 @@ test "genuine format13 migration adds raw chunk encodings without rewriting chun
 
     try std.testing.expectEqual(@as(u32, 15), try zova.runMigrationStep(&raw));
     try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
-    // Migration puts its output in WAL mode, as open requires (#292, #293).
-    try @import("database/migration.zig").setStagedWal(&raw);
+    // As migration finishes its output: WAL mode, then the commit protocol.
+    try finishStaged(&raw);
+    raw.deinit();
+    raw_open = false;
     var opened = try Database.open(path);
     defer opened.deinit();
     {
@@ -425,7 +435,8 @@ test "genuine format14 migration changes only the format version and adds no CWA
         const path = try copyFixture(&tmp.sub_path, 150 + index, name);
         defer std.testing.allocator.free(path);
         var raw = try sqlite.Database.open(path);
-        defer raw.deinit();
+        var raw_open = true;
+        defer if (raw_open) raw.deinit();
         const schema_digest = "select group_concat(type || name || coalesce(sql, ''), '|') from (select * from sqlite_schema order by name)";
         const meta_digest = "select group_concat(key || '=' || value, '|') from (select * from _zova_meta where key <> 'format_version' order by key)";
         const schema_before = try scalarTextAlloc(&raw, schema_digest);
@@ -442,8 +453,10 @@ test "genuine format14 migration changes only the format version and adds no CWA
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "select count(*) from _zova_meta where key = 'commit_protocol'"));
         try std.testing.expectEqual(@as(i64, 0), try scalarCount(&raw, "pragma application_id"));
         try std.testing.expectEqual(@as(u32, 16), try zova.runMigrationStep(&raw));
-        // Migration puts its output in WAL mode, as open requires (#292, #293).
-        try @import("database/migration.zig").setStagedWal(&raw);
+        // As migration finishes its output: WAL mode, then the commit protocol.
+        try finishStaged(&raw);
+        raw.deinit();
+        raw_open = false;
         var db = try Database.open(path);
         db.deinit();
     }
@@ -456,7 +469,8 @@ test "genuine format15 migration of a single file changes only the format versio
         const path = try copyFixture(&tmp.sub_path, 160 + index, name);
         defer std.testing.allocator.free(path);
         var raw = try sqlite.Database.open(path);
-        defer raw.deinit();
+        var raw_open = true;
+        defer if (raw_open) raw.deinit();
         const schema_digest = "select group_concat(type || name || coalesce(sql, ''), '|') from (select * from sqlite_schema order by name)";
         const meta_digest = "select group_concat(key || '=' || value, '|') from (select * from _zova_meta where key <> 'format_version' order by key)";
         const schema_before = try scalarTextAlloc(&raw, schema_digest);
@@ -469,8 +483,10 @@ test "genuine format15 migration of a single file changes only the format versio
         try expectScalarTextRaw(&raw, "select value from _zova_meta where key='format_version'", "16");
         try expectScalarTextRaw(&raw, schema_digest, schema_before);
         try expectScalarTextRaw(&raw, meta_digest, meta_before);
-        // Migration puts its output in WAL mode, as open requires (#292, #293).
-        try @import("database/migration.zig").setStagedWal(&raw);
+        // As migration finishes its output: WAL mode, then the commit protocol.
+        try finishStaged(&raw);
+        raw.deinit();
+        raw_open = false;
         var db = try Database.open(path);
         db.deinit();
     }
@@ -778,8 +794,8 @@ test "genuine format-10 object schema migrates atomically to fixed-1MiB format 1
             "select count(*) from sqlite_master where name like '%_format10'",
         ));
         try @import("database/migration.zig").runMigrationsToCurrent(&raw);
-        // Migration puts its output in WAL mode, as open requires (#292, #293).
-        try @import("database/migration.zig").setStagedWal(&raw);
+        // As migration finishes its output: WAL mode, then the commit protocol.
+        try finishStaged(&raw);
     }
 
     var db = try Database.open(copy_path);
@@ -914,8 +930,8 @@ test "migration transforms genuine format-9 fixtures through adjacent steps into
             defer raw.deinit();
             try std.testing.expectEqual(@as(u32, 11), try zova.runMigrationStep(&raw));
             try @import("database/migration.zig").runMigrationsToCurrent(&raw);
-            // Migration puts its output in WAL mode, as open requires (#292, #293).
-            try @import("database/migration.zig").setStagedWal(&raw);
+            // As migration finishes its output: WAL mode, then the commit protocol.
+            try finishStaged(&raw);
         }
 
         // The migrated file reopens through the full open path.
@@ -963,8 +979,8 @@ test "migration transforms genuine format-9 fixtures through adjacent steps into
             _ = try zova.runMigrationStep(&raw);
             try expectScalarTextRaw(&raw, "select value from _zova_meta where key = 'format_version'", "11");
             try @import("database/migration.zig").runMigrationsToCurrent(&raw);
-            // Migration puts its output in WAL mode, as open requires (#292, #293).
-            try @import("database/migration.zig").setStagedWal(&raw);
+            // As migration finishes its output: WAL mode, then the commit protocol.
+            try finishStaged(&raw);
         }
     }
 
@@ -1004,6 +1020,13 @@ test "migration transforms genuine format-9 fixtures through adjacent steps into
     try std.testing.expectEqual(@as(usize, 64), graph_info.bound_set_id.len);
 }
 
+/// Finish a single file that `raw` migrated step by step, as migration
+/// finishes a staged one: open refuses a file without the commit protocol.
+fn finishStaged(raw: *sqlite.Database) !void {
+    try @import("database/migration.zig").setStagedWal(raw);
+    if (cwal_set.available) try cwal_set.enable(raw, &.{"main"});
+}
+
 fn roleSuffix(role: []const u8) []const u8 {
     if (std.mem.eql(u8, role, "object_store")) return "objects";
     if (std.mem.eql(u8, role, "vector_store")) return "vectors";
@@ -1024,8 +1047,8 @@ test "migrated populated format-9 database preserves object vector graph and ext
         _ = try zova.runMigrationStep(&raw);
         _ = try zova.runMigrationStep(&raw);
         try @import("database/migration.zig").runMigrationsToCurrent(&raw);
-        // Migration puts its output in WAL mode, as open requires (#292, #293).
-        try @import("database/migration.zig").setStagedWal(&raw);
+        // As migration finishes its output: WAL mode, then the commit protocol.
+        try finishStaged(&raw);
     }
 
     var db = try Database.open(copy_path);

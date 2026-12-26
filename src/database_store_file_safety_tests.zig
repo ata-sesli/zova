@@ -121,7 +121,7 @@ fn setMutation(name: []const u8) void {
 
 test "#632 a file copy of main does not open with the original's stores, and the original keeps working" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try copy(&set, "main.zova", "copy.zova");
     const copied = try set.path("copy.zova");
@@ -142,7 +142,7 @@ test "#632 a file copy of main does not open with the original's stores, and the
 
 test "#632 mutation shared-store-taken: a commit through the copy makes the original unusable" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try copy(&set, "main.zova", "copy.zova");
     const copied = try set.path("copy.zova");
@@ -187,7 +187,7 @@ fn relocateCopy(set: *Set, side_files: bool) !void {
 /// Whichever files were copied with it, a copy with its own store files is
 /// a database of its own.
 fn copyWithStores(side_files: bool, original_open: bool) !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     {
         var db: ?Database = if (original_open) try Database.open(set.main) else null;
@@ -225,7 +225,7 @@ test "#632 mutation shared-any-file: a copy that has its own files is refused" {
 
 test "#632 relocateStores refuses a copy that would keep, or get, a store of the original" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try copy(&set, "main.zova", "copy.zova");
     try copy(&set, "stores/images.zova", "i.zova");
@@ -257,7 +257,7 @@ test "#632 relocateStores refuses a copy that would keep, or get, a store of the
 test "#632 a set whose main was moved, linked or replaced opens" {
     if (!cwal_set.available) return error.SkipZigTest;
     { // Renamed: nothing is at the recorded path.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try set.rename("main.zova", "renamed.zova");
         const renamed = try set.path("renamed.zova");
@@ -265,7 +265,7 @@ test "#632 a set whose main was moved, linked or replaced opens" {
         try expectRows(renamed, 2);
     }
     { // Moved to another file system: a new file, and the old one is gone.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "moved.zova");
         try delete(&set, "main.zova");
@@ -274,7 +274,7 @@ test "#632 a set whose main was moved, linked or replaced opens" {
         try expectRows(moved, 2);
     }
     { // Replaced in place, as by a restore.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "restored.zova");
         try delete(&set, "main.zova");
@@ -283,7 +283,7 @@ test "#632 a set whose main was moved, linked or replaced opens" {
         try expectRows(set.main, 2);
     }
     { // Through a link to its directory.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         var target: [std.fs.max_path_bytes]u8 = undefined;
         const dir = target[0..try set.tmp.dir.realPath(testing.io, &target)];
@@ -300,7 +300,7 @@ test "#632 a set whose main was moved, linked or replaced opens" {
 test "#632 mutations shared-with-gone and shared-with-itself: a moved and a replaced main are refused" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "shared-with-gone", "shared-with-itself" }) |mutation| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "moved.zova");
         try delete(&set, "main.zova");
@@ -350,7 +350,7 @@ fn boundTwice(set: *Set) ![:0]const u8 {
 test "#632 a store that was bound to another database since opens there" {
     if (!cwal_set.available) return error.SkipZigTest;
     { // The ordinary way.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         {
             var db = try Database.open(set.main);
@@ -372,7 +372,7 @@ test "#632 a store that was bound to another database since opens there" {
         }
     }
     {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try commitAll(try boundTwice(&set));
     }
@@ -380,7 +380,7 @@ test "#632 a store that was bound to another database since opens there" {
 
 test "#632 mutation shared-any-binding: a row of an earlier binding takes the store away" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const second = try boundTwice(&set);
     setMutation("shared-any-binding");
@@ -401,7 +401,7 @@ fn bindAndDie(main: [:0]const u8, store: [:0]const u8) !void {
 /// `solo.zova` has one store, which only its WAL lists, and is copied with
 /// its WAL. The copy is refused as it was, and the original has the store.
 fn copyWithWalList(original_open: bool) !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const solo = try set.path("solo.zova");
     const more = try set.path("more.zova");
@@ -453,7 +453,7 @@ test "#632 mutation shared-refused-late: the copy's recovery drops the store fro
 test "#632 limits: without its record a store is taken, and the last opener of a shared store has it" {
     if (!cwal_set.available) return error.SkipZigTest;
     { // The records were deleted.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "copy.zova");
         try delete(&set, "objects.zova-cwal-own");
@@ -466,7 +466,7 @@ test "#632 limits: without its record a store is taken, and the last opener of a
         try expectRows(set.main, 1);
     }
     { // An original that nobody uses any more blocks its copy, until it is gone.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "copy.zova");
         try expectShared(&set, try set.path("copy.zova"), set.main);
@@ -475,7 +475,7 @@ test "#632 limits: without its record a store is taken, and the last opener of a
         try expectRows(try set.path("copy.zova"), 2);
     }
     { // The other main cannot be read as a database.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "copy.zova");
         try set.tmp.dir.writeFile(testing.io, .{ .sub_path = "main.zova", .data = "not a database" });
@@ -485,7 +485,7 @@ test "#632 limits: without its record a store is taken, and the last opener of a
 
 test "#632 one shared store of 30 refuses the copy" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     var moves: [30]StoreMove = undefined;
     {
@@ -526,7 +526,7 @@ test "#632 a set whose process is killed at any event keeps its stores from a co
     if (!cwal_set.available) return error.SkipZigTest;
     var at: usize = 1;
     while (at < 2000) : (at += 5) {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "main.zova", "copy.zova");
         var text: [16]u8 = undefined;
@@ -609,7 +609,7 @@ fn acceptObjects(set: *Set) !u32 {
 test "#631 an older copy of a store at its path is refused after a clean close, and its own file put back opens" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |all| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try olderObjects(&set, if (all) .all else .store);
         try expectChanged(&set);
@@ -620,7 +620,7 @@ test "#631 an older copy of a store at its path is refused after a clean close, 
 
 test "#631 mutation changed-unseen: the set opens without the later object" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try olderObjects(&set, .store);
     setMutation("changed-unseen");
@@ -630,7 +630,7 @@ test "#631 mutation changed-unseen: the set opens without the later object" {
 
 test "#631 relocateStores with the present path accepts the file, as unproven" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try olderObjects(&set, .store);
     try expectChanged(&set);
@@ -653,7 +653,7 @@ fn relocateFails(main: [:0]const u8, path: [:0]const u8) !void {
 /// The older file is at a new path, and its relocation fails: it is accepted
 /// nowhere.
 fn failedAcceptance(mutation: []const u8) !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try olderObjects(&set, .store);
     try set.rename("objects.zova", "moved.zova");
@@ -690,7 +690,7 @@ fn relocateImagesOnly(set: *Set) ![2]StoreMove {
 test "#631 a relocation accepts no changed store that it does not name" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |source| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         if (source) {
             var db = try Database.open(set.main);
@@ -727,7 +727,7 @@ test "#631 a relocation accepts no changed store that it does not name" {
 
 test "#631 mutation relocate-unnamed-changed: a relocation of one store accepts another" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     setMutation("relocate-unnamed-changed");
     defer setMutation("");
@@ -737,7 +737,7 @@ test "#631 mutation relocate-unnamed-changed: a relocation of one store accepts 
 
 /// What changes a store's file but not its contents or its size and time.
 fn harmless(change: enum { renamed, linked, rights, copied }) !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try commitObject(&set, "later");
     try testing.io.sleep(.fromMilliseconds(20), .awake);
@@ -801,7 +801,7 @@ test "#631 mutation changed-by-identity: a store that was copied with its time i
 
 /// The whole set as it was before its last commit, as a file backup gives it.
 fn restoreWhole(with_times: bool) !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const backups = [_][]const u8{ "b-main.zova", "b-objects.zova", "b-images.zova" };
     for (member_files, backups) |name, backup| try copyWithTime(&set, name, backup);
@@ -830,7 +830,7 @@ test "#631 mutation changed-with-main: a set that was restored whole is refused"
 test "#631 a store that was touched, or written by another program, is refused and can be accepted" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |written| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         if (written) {
             try testing.io.sleep(.fromMilliseconds(20), .awake);
@@ -851,7 +851,7 @@ test "#631 a store that was touched, or written by another program, is refused a
 /// no stamp, and then nothing is said about another store's file, which was
 /// touched.
 fn touchedWithoutStamp() !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     _ = try relocate_tests.moveWithKeptWal(&set, .prepared_store, true);
     try set.rename("images.zova", "stores/images.zova");
@@ -879,7 +879,7 @@ fn stampsPage(set: *Set, bytes: *[4096]u8, comptime write: bool) !void {
 /// A power loss after a clean close kept the first page of `-cwal-snap`, with
 /// the flag, and an earlier close's stamps.
 fn olderStamps() !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try commitObject(&set, "first");
     var page: [4096]u8 = undefined;
@@ -901,7 +901,7 @@ test "#631 stamps that a power loss left older than the clean close refuse nothi
 /// 2.0.0-alpha.1 closed the set last: it writes stamps, and leaves the bytes
 /// of their sum as it finds them.
 fn earlierRelease(sum: ?u64) !void {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const fd = try cwal.os.open(try set.path("main.zova-cwal-snap"), .{ .access = .read_write });
     defer cwal.os.close(fd);
@@ -944,7 +944,7 @@ fn sessionSweep(seed: ?u64) !void {
             .{ "CWAL_POWERLOSS", "1" },
             .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{(seed orelse 0) + at}) },
         };
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         var child = try cwal_child.spawn(twoSessions, .{set.main}, .{ .env = env[0..if (seed == null) 2 else 4] });
         const outcome = try cwal_child.outcome(&child);
@@ -988,7 +988,7 @@ fn historyInvalidated(set: *Set) !bool {
 /// A source whose object store was replaced by an older copy, accepted by a
 /// process that dies at `kill`. Whether its history is interrupted then.
 fn sourceAccepts(mutation: []const u8, kill: []const u8) !bool {
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     {
         var db = try Database.open(set.main);
@@ -1079,7 +1079,7 @@ test "#631 a standby whose store file was replaced is refused, and goes on with 
 
 test "#631 a refused open of a store as a database of its own does not change it" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try testing.io.sleep(.fromMilliseconds(20), .awake);
     for ([_]bool{ true, false }) |read_only| {

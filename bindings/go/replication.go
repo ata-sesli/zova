@@ -136,9 +136,13 @@ type StandbyPositions struct {
 // EnableReplication switches the CWAL set this handle has open to replication
 // with a new history id, recorded in the set's node-local state, then opens it
 // again through the same handle. Main adopts the history id later in a commit
-// of its own that never waits (ReplicationStatus.HistoryAdoptionPending). The
-// preconditions are those of SetCommitProtocol; a plain WAL set fails with
-// StatusMisuse (enable CWAL first). Outstanding prepared transactions stay
+// of its own that never waits (ReplicationStatus.HistoryAdoptionPending).
+//
+// It needs a read-write handle on a file (StatusReadOnly, StatusMisuse for an
+// in-memory database), outside a transaction (StatusObjectTransactionActive),
+// no other handle on the set (StatusBusy), and no open statements, object
+// writers or readers, subscriptions, fresh build or registered SQL functions
+// on this handle (StatusMisuse). Outstanding prepared transactions stay
 // prepared and held, and resolve in the new history; if the members of one are
 // no longer what it prepared, the call fails with StatusPreparedMemberChanged
 // and changes nothing. An enabled set is left as it is.

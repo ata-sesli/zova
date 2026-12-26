@@ -6,7 +6,7 @@ const commit_protocol = @import("database/commit_protocol.zig");
 const sqlite = @import("sqlite.zig");
 const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
+const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
 
 const Database = zova.Database;
 const cwal_available = @import("database/cwal_set.zig").available;
@@ -28,18 +28,28 @@ fn execRaw(path: [:0]const u8, sql: [:0]const u8) !void {
     try raw.exec(sql);
 }
 
-/// A main file bound to a vector store, both closed.
+/// A main file bound to a vector store, both closed and without CWAL.
 fn createBoundSet(main_path: [:0]const u8, store_path: [:0]const u8) !void {
     try zova.createVectorStore(store_path);
-    var db = try testingCreatePlain(main_path);
-    defer db.deinit();
-    try db.bindVectorStore(store_path);
+    {
+        var db = try Database.create(main_path);
+        defer db.deinit();
+        try db.bindVectorStore(store_path);
+    }
+    if (cwal_available) try testingMakePlain(main_path, .done);
+}
+
+/// Open the set at `path`, which has no CWAL flag, as a migration does: a
+/// native open refuses it before it validates anything.
+fn openSource(path: [:0]const u8) !void {
+    var db = try Database.openCopySource(path, zova.bundledExtensionRegistry(), .enforce);
+    db.deinit();
 }
 
 const marker_sql = commit_protocol.marker_schema_sql ++ "; insert into _zova_cwal_marker values (0, 0, 0)";
 const declare_sql = "insert into _zova_meta (key, value) values ('commit_protocol', 'cwal-2')";
 
-test "a set opens that declares the protocol and has every marker table" {
+test "a set is valid that declares the protocol and has every marker table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -51,11 +61,10 @@ test "a set opens that declares the protocol and has every marker table" {
     try execRaw(main_path, declare_sql ++ "; " ++ marker_sql);
     try execRaw(store_path, marker_sql);
 
-    var db = try Database.open(main_path);
-    db.deinit();
+    try openSource(main_path);
 }
 
-test "the protocol key without marker tables is an interrupted transition and opens" {
+test "the protocol key without marker tables is an interrupted transition" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -65,8 +74,7 @@ test "the protocol key without marker tables is an interrupted transition and op
     try createBoundSet(main_path, store_path);
 
     try execRaw(main_path, declare_sql);
-    var db = try Database.open(main_path);
-    db.deinit();
+    try openSource(main_path);
 }
 
 test "a marker table without the protocol key is refused in main and in a store" {
@@ -79,11 +87,11 @@ test "a marker table without the protocol key is refused in main and in a store"
     try createBoundSet(main_path, store_path);
 
     try execRaw(store_path, marker_sql);
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
 
     try execRaw(store_path, "drop table _zova_cwal_marker");
     try execRaw(main_path, marker_sql);
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
 }
 
 test "a marker table with another definition is not Zova, cwal-1 needs migration, and an unknown protocol value is unsupported" {
@@ -91,21 +99,21 @@ test "a marker table with another definition is not Zova, cwal-1 needs migration
     defer tmp.cleanup();
     var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     db.deinit();
+    if (cwal_available) try testingMakePlain(main_path, .done);
 
     try execRaw(main_path, declare_sql ++ "; create table _zova_cwal_marker(k integer primary key, txn integer not null)");
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
 
     try execRaw(main_path, "drop table _zova_cwal_marker; update _zova_meta set value = 'cwal-3' where key = 'commit_protocol'");
-    try std.testing.expectError(error.UnsupportedZovaVersion, Database.open(main_path));
+    try std.testing.expectError(error.UnsupportedZovaVersion, openSource(main_path));
 
     try execRaw(main_path, "update _zova_meta set value = 'cwal-1' where key = 'commit_protocol'");
-    try std.testing.expectError(error.MigrationRequired, Database.open(main_path));
+    try std.testing.expectError(error.MigrationRequired, openSource(main_path));
 
     try execRaw(main_path, "update _zova_meta set value = 'cwal-2' where key = 'commit_protocol'");
-    var reopened = try Database.open(main_path);
-    reopened.deinit();
+    try openSource(main_path);
 }
 
 test "a standalone store accepts only the exact marker table" {
@@ -138,35 +146,27 @@ test "the outcome table needs the protocol key and its exact definition, in main
 
     // Without the key, in main or in a store.
     try execRaw(store_path, outcome_sql);
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
     try execRaw(store_path, "drop table _zova_cwal_outcome");
     try execRaw(main_path, outcome_sql);
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
 
-    // With the key: the exact definition opens, another does not, and a
-    // member without the table (a set written before it) opens too. An
-    // open finishes the interrupted transition these raw edits look like
-    // and removes the key, so each case declares the set again.
+    // With the key: the exact definition is valid, another is not, and a
+    // member without the table (a set written before it) is valid too.
     const redeclare_main = "delete from _zova_meta where key = 'commit_protocol'; " ++ declare_sql ++ "; drop table if exists _zova_cwal_marker; drop table if exists _zova_cwal_outcome; " ++ marker_sql;
     const redeclare_store = "drop table if exists _zova_cwal_marker; drop table if exists _zova_cwal_outcome; " ++ marker_sql;
     try execRaw(main_path, redeclare_main);
     try execRaw(store_path, redeclare_store);
-    {
-        var db = try Database.open(main_path);
-        db.deinit();
-    }
+    try openSource(main_path);
     try execRaw(main_path, redeclare_main);
     try execRaw(store_path, redeclare_store ++ "; " ++ wrong_sql);
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
     try execRaw(main_path, redeclare_main ++ "; " ++ wrong_sql);
     try execRaw(store_path, redeclare_store);
-    try std.testing.expectError(error.NotZovaDatabase, Database.open(main_path));
+    try std.testing.expectError(error.NotZovaDatabase, openSource(main_path));
     try execRaw(main_path, redeclare_main ++ "; " ++ outcome_sql);
     try execRaw(store_path, redeclare_store ++ "; " ++ outcome_sql);
-    {
-        var db = try Database.open(main_path);
-        db.deinit();
-    }
+    try openSource(main_path);
 
     // A standalone store: only the definition is checked.
     const validation = @import("database/validation.zig");
@@ -243,8 +243,9 @@ test "a CWAL flag still only in the WAL is refused without a checkpoint" {
     const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
     var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const wal_path = try testingDbPath(&wal_buffer, tmp.sub_path[0..], "main.zova-wal");
-    var db = try testingCreatePlain(main_path);
+    var db = try Database.create(main_path);
     db.deinit();
+    if (cwal_available) try testingMakePlain(main_path, .done);
 
     // Enable crashed between committing the flag and checkpointing it.
     {
@@ -333,30 +334,28 @@ const lock_probe = if (cwal_available) struct {
 // handle, so there it does not.
 test "a second open in this process keeps the first handle's database-file lock (#528)" {
     if (!cwal_available) return error.SkipZigTest;
-    for ([_]Database.CommitProtocol{ .cwal, .plain_wal }) |protocol| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "locks.zova");
-        {
-            var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
-            defer db.deinit();
-            try db.exec("create table t(x); insert into t values (1)");
-        }
-        var first = try Database.open(path);
-        defer first.deinit();
-        {
-            var stmt = try first.sqlite_db.prepare("select count(*) from t");
-            defer stmt.deinit();
-            _ = try stmt.step();
-        }
-        try std.testing.expect(try lock_probe.held(path));
-        var second = try Database.open(path);
-        defer second.deinit();
-        try std.testing.expect(try lock_probe.held(path));
-
-        var raw = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
-        raw.close(std.testing.io);
-        try std.testing.expectEqual(lock_probe.windows, try lock_probe.held(path));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&buffer, tmp.sub_path[0..], "locks.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1)");
     }
+    var first = try Database.open(path);
+    defer first.deinit();
+    {
+        var stmt = try first.sqlite_db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        _ = try stmt.step();
+    }
+    try std.testing.expect(try lock_probe.held(path));
+    var second = try Database.open(path);
+    defer second.deinit();
+    try std.testing.expect(try lock_probe.held(path));
+
+    var raw = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+    raw.close(std.testing.io);
+    try std.testing.expectEqual(lock_probe.windows, try lock_probe.held(path));
 }

@@ -56,7 +56,7 @@ use crate::vector::{
     take_vector, vector_inputs, Vector, VectorCollectionInfo, VectorCollectionOptions, VectorInput,
     VectorMultiI8SearchOptions, VectorSearchResult, VectorValues,
 };
-use crate::wal::{checkpointed_members, CheckpointMode, CheckpointedMember, CommitProtocol};
+use crate::wal::{checkpointed_members, CheckpointMode, CheckpointedMember};
 use crate::{
     ExtensionOptions, GraphFreshEdgePayloadInput as FreshEdgeInput,
     GraphFreshNodeInput as FreshNodeInput, OpenOptions,
@@ -613,17 +613,6 @@ impl SharedDatabase {
         Ok(checkpointed_members(&out))
     }
 
-    /// [`crate::Database::commit_protocol`] for a shared handle.
-    pub fn commit_protocol(&self) -> Result<CommitProtocol> {
-        let _guard = self.inner.enter()?;
-        let mut code = 0;
-        // SAFETY: `code` outlives the synchronous call.
-        self.inner.status_locked(unsafe {
-            zova_sys::zova_database_commit_protocol(self.inner.raw_ptr(), &mut code)
-        })?;
-        CommitProtocol::from_code(code)
-    }
-
     /// [`crate::Database::is_read_only`] for a shared handle.
     pub fn is_read_only(&self) -> Result<bool> {
         let _guard = self.inner.enter()?;
@@ -633,18 +622,6 @@ impl SharedDatabase {
             zova_sys::zova_database_is_read_only(self.inner.raw_ptr(), &mut out)
         })?;
         Ok(out != 0)
-    }
-
-    /// [`crate::Database::set_commit_protocol`] for a shared handle.
-    pub fn set_commit_protocol(&self, protocol: CommitProtocol) -> Result<()> {
-        let _guard = self.inner.enter()?;
-        let request = zova_sys::zova_database_set_commit_protocol_request {
-            db: self.inner.raw_ptr(),
-            protocol: protocol.code(),
-        };
-        // SAFETY: the request outlives the synchronous call.
-        self.inner
-            .status_locked(unsafe { zova_sys::zova_database_set_commit_protocol(&request) })
     }
 
     /// [`crate::Database::enable_replication`] for a shared handle.

@@ -95,8 +95,6 @@ explicit, copy-forward, publishes a separately validated format-16 destination,
 and never mutates the source. `MigrateDatabaseWithExtensions(source,
 destination, options, extensions)` takes the same `ExtensionOptions` as
 `OpenWithExtensions` for databases with a non-bundled extension installed.
-`MigrateOptions.CommitProtocol` selects the migrated set's commit protocol;
-its zero value means `CommitProtocolCWAL`.
 
 `MigrateDatabaseWithPlugins` and `MigrateDatabaseWithPluginsAndProgress`
 also accept statically linked plugins.
@@ -188,9 +186,6 @@ and translates them into cgo flags:
 ZOVA_INCLUDE_DIR=/path/to/include ZOVA_LIB_DIR=/path/to/lib sh test.sh
 ```
 
-The CWAL tests skip, or return early, on a library without CWAL. CI sets
-`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
-
 You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
 ## Publishing
@@ -235,18 +230,19 @@ github.com/ata-sesli/zova/bindings/go/v2
 The Zova C ABI serializes calls on one database handle, so one native handle is
 safe but not parallel. The Go wrapper keeps its own `DB` mutex as a simple
 Go-level guard around the same contract. Open multiple `DB` handles to the same
-file for parallel work; SQLite locking rules still apply across handles.
+file for parallel work. Up to 64 read-write handles can write to one database;
+two transactions that touch the same data can conflict (see below).
 
 Object writers also use their parent `DB` lock. Zova writer operations reject
 active user transactions, so finish or cancel writers outside explicit
 application transactions.
 
 Use `OpenWithOptions` with `OpenOptions{ReadOnly: true}` for read-only handles,
-and `SetBusyTimeout` when an application wants SQLite to wait briefly on
-cross-handle contention. No nonzero timeout is installed by default. A write
-from a WAL transaction whose view predates another handle's commit fails with
-`StatusBusySnapshot` without waiting: roll back and run the transaction again.
-`docs/concurrency.md` lists, per lock error, whether to wait or retry.
+and `SetBusyTimeout` to choose how long a call waits for another handle. A
+file database opened without a busy timeout waits up to 10 seconds. A
+transaction that conflicts with another handle's commit fails with
+`StatusConflict`, and waiting does not help: roll back and run all of it
+again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 A result may hold a code this module does not know, from a newer native
 library. Where the value cannot be used without knowing it, the call returns an
@@ -282,8 +278,8 @@ reader, err := pool.Reader(ctx)
 
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `ReaderCount` reads run at the same time as one write.
-In WAL mode a reader sees the last committed state and does not wait for the
-writer. With one writer, writes run one at a time. On a CWAL database,
+A reader sees the last committed state and does not wait for the writer.
+With one writer, writes run one at a time.
 `WriterCount` up to 64 opens several writers: their `Begin` is optimistic, a
 transaction that conflicts with another writer's commit fails with
 `StatusConflict` until it is rolled back, and Zova calls such as `KvPut` or
@@ -301,9 +297,8 @@ reserves every member instead. A reader rejects writes with
   functions run on several handles at once, so they must be safe for
   concurrent use.
 - In-memory databases are refused. `ReaderCount` 0 selects 4 and at most 64
-  are allowed; `WriterCount` 0 selects 1 and at most 64 are allowed, more than
-  one only on CWAL (`StatusInvalidArgument` on plain WAL); `BusyTimeoutMS` 0
-  selects 5000.
+  are allowed; `WriterCount` 0 selects 1 and at most 64 are allowed;
+  `BusyTimeoutMS` 0 selects 5000.
 
 ## Savepoints
 
@@ -417,22 +412,13 @@ if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
 }
 ```
 
-A new file database is a one-member CWAL set;
-`CreateWithOptions(path, zova.CreateOptions{CommitProtocol: zova.CommitProtocolPlainWAL})`
-creates a plain WAL database instead. Opening a database from Zova 1.x fails with
-`StatusMigrationRequired` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
-its files unchanged.
+Every database on files uses the cross-file commit protocol (CWAL): a
+transaction that writes several members commits atomically across them.
+Opening a database from Zova 1.x, or one that 2.0.0-alpha.1 created without
+CWAL, fails with `StatusMigrationRequired`, whose message names
+`zova migrate`, and leaves its files unchanged.
 
-`CommitProtocol()` reports the set's commit protocol: `CommitProtocolCWAL` or
-`CommitProtocolPlainWAL`.
-`SetCommitProtocol(zova.CommitProtocolCWAL)` switches every member to WAL mode
-and the set to the cross-file commit protocol (CWAL), so a transaction that
-writes several members commits atomically across them, and
-`CommitProtocolPlainWAL` switches back and leaves every member in WAL mode.
-Switching reopens the handle. The handle must be on a file and the only one
-on the set, outside a
-transaction, with no open child handles or registered SQL functions; register
-SQL functions after switching. A CWAL set allows up to 64 read-write handles and
+A CWAL set allows up to 64 read-write handles and
 any number of read-only ones. Do not open its member files with another SQLite
 library in the same process. See `docs/concurrency.md`.
 
