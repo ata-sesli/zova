@@ -8,7 +8,7 @@ use crate::notification::{listen_raw, notify_raw, Subscription};
 use crate::pool::PoolInner;
 use crate::progress::{Progress, ProgressBridge, ProgressMember};
 use crate::statement::{OwnedStatement, Statement};
-use crate::wal::{checkpointed_members, CheckpointMode, CheckpointedMember, CommitProtocol};
+use crate::wal::{checkpointed_members, CheckpointMode, CheckpointedMember};
 use std::ffi::{c_char, CStr, CString};
 use std::fmt;
 use std::marker::PhantomData;
@@ -44,24 +44,10 @@ pub struct ExtensionOptions {
 }
 
 /// Settings applied when a new database file is created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CreateOptions {
     /// SQLite page size in bytes; 0 keeps SQLite's default.
     pub page_size: u32,
-    /// Commit protocol of the new database. The default,
-    /// [`CommitProtocol::Cwal`], creates a one-member CWAL set and needs a
-    /// native library for Linux or macOS; elsewhere, and for `:memory:`, the
-    /// database is plain WAL.
-    pub commit_protocol: CommitProtocol,
-}
-
-impl Default for CreateOptions {
-    fn default() -> Self {
-        Self {
-            page_size: 0,
-            commit_protocol: CommitProtocol::Cwal,
-        }
-    }
 }
 
 /// A C-v1 plugin descriptor linked into the host process.
@@ -175,18 +161,11 @@ impl Default for RestoreOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrateOptions {
     pub verify: bool,
-    /// Commit protocol of the migrated set. The default,
-    /// [`CommitProtocol::Cwal`], needs a native library for Linux or macOS;
-    /// elsewhere the destination is written in plain WAL.
-    pub commit_protocol: CommitProtocol,
 }
 
 impl Default for MigrateOptions {
     fn default() -> Self {
-        Self {
-            verify: true,
-            commit_protocol: CommitProtocol::Cwal,
-        }
+        Self { verify: true }
     }
 }
 
@@ -524,7 +503,6 @@ pub(crate) fn create_with_options_raw(
         page_size: options.page_size,
         out_db: &mut db,
         out_error_message: &mut message,
-        commit_protocol: options.commit_protocol.code(),
     };
     let status = unsafe { zova_sys::zova_database_create_with_options(&request) };
     if status != zova_sys::ZOVA_OK {
@@ -905,17 +883,6 @@ impl Database {
         Ok(checkpointed_members(&out))
     }
 
-    /// Commit protocol of this database set: [`CommitProtocol::Cwal`] when the
-    /// set uses the cross-file commit protocol, otherwise
-    /// [`CommitProtocol::PlainWal`].
-    pub fn commit_protocol(&mut self) -> Result<CommitProtocol> {
-        let mut code = 0;
-        let db = self.raw_ptr();
-        // SAFETY: `code` outlives the synchronous call.
-        self.status(unsafe { zova_sys::zova_database_commit_protocol(db, &mut code) })?;
-        CommitProtocol::from_code(code)
-    }
-
     /// Whether this handle cannot write: it was opened read-only, or a
     /// read-write open found the database on read-only media, in a directory
     /// this process cannot write in, or with its main file not writable,
@@ -927,36 +894,6 @@ impl Database {
         // SAFETY: `out` outlives the synchronous call.
         self.status(unsafe { zova_sys::zova_database_is_read_only(db, &mut out) })?;
         Ok(out != 0)
-    }
-
-    /// Experimental: switch this database set (the main database and each
-    /// attached bound store) to `protocol`, then open it again through this
-    /// handle. A set already in `protocol` is left as it is.
-    /// [`CommitProtocol::Cwal`] first switches every member to WAL mode;
-    /// [`CommitProtocol::PlainWal`] leaves every member in WAL mode.
-    ///
-    /// It needs a
-    /// read-write handle on a file ([`crate::Status::Misuse`] for an in-memory
-    /// database), outside a transaction ([`crate::Status::ObjectTransactionActive`]),
-    /// with no other handle on the set ([`crate::Status::Busy`]), and with no
-    /// live statements, object readers or writers, subscriptions, or
-    /// registered SQL functions on this handle ([`crate::Status::Misuse`]):
-    /// register SQL functions after switching. A replication-enabled set stays
-    /// in CWAL ([`crate::Status::Misuse`]): disable replication first. A busy
-    /// timeout set after open returns to the value the handle was opened with.
-    ///
-    /// A CWAL set is detected at open. It admits 64 read-write handles at once
-    /// (the next read-write open fails with [`crate::Status::Busy`]), and
-    /// read-only opens are unlimited. Do not open its member files with another SQLite library in
-    /// the same process: closing that connection releases this process's
-    /// POSIX locks on the file.
-    pub fn set_commit_protocol(&mut self, protocol: CommitProtocol) -> Result<()> {
-        let request = zova_sys::zova_database_set_commit_protocol_request {
-            db: self.raw_ptr(),
-            protocol: protocol.code(),
-        };
-        // SAFETY: the request outlives the synchronous call.
-        self.status(unsafe { zova_sys::zova_database_set_commit_protocol(&request) })
     }
 
     pub fn exec(&mut self, sql: &str) -> Result<()> {
@@ -1631,14 +1568,11 @@ pub(crate) fn restore_flags(options: RestoreOptions) -> u32 {
 }
 
 pub(crate) fn migrate_flags(options: MigrateOptions) -> u32 {
-    let mut flags = 0;
-    if !options.verify {
-        flags |= zova_sys::ZOVA_MIGRATE_NO_VERIFY;
+    if options.verify {
+        0
+    } else {
+        zova_sys::ZOVA_MIGRATE_NO_VERIFY
     }
-    if options.commit_protocol == CommitProtocol::PlainWal {
-        flags |= zova_sys::ZOVA_MIGRATE_PLAIN_WAL;
-    }
-    flags
 }
 
 pub(crate) fn empty_message() -> zova_sys::zova_message {

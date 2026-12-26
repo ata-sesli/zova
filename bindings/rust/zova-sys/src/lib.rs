@@ -142,7 +142,6 @@ pub const ZOVA_COMPACT_STORE_FILES: u32 = 1 << 1;
 pub const ZOVA_RESTORE_NO_VERIFY: u32 = 1 << 0;
 pub const ZOVA_RESTORE_STORE_FILES: u32 = 1 << 1;
 pub const ZOVA_MIGRATE_NO_VERIFY: u32 = 1 << 0;
-pub const ZOVA_MIGRATE_PLAIN_WAL: u32 = 1 << 1;
 
 pub const ZOVA_PROGRESS_COPY: u32 = 0;
 pub const ZOVA_PROGRESS_MIGRATE: u32 = 1;
@@ -166,9 +165,6 @@ pub const ZOVA_CHECKPOINT_RESTART: u32 = 2;
 pub const ZOVA_CHECKPOINT_TRUNCATE: u32 = 3;
 
 pub const ZOVA_CHECKPOINT_MAX_MEMBERS: usize = 31;
-
-pub const ZOVA_COMMIT_PROTOCOL_CWAL: u32 = 1;
-pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL: u32 = 2;
 
 pub const ZOVA_FORMAT_CURRENT: c_int = 0;
 pub const ZOVA_FORMAT_MIGRATABLE: c_int = 1;
@@ -880,7 +876,6 @@ pub struct zova_database_create_options_request {
     pub page_size: u32,
     pub out_db: *mut *mut zova_database,
     pub out_error_message: *mut zova_message,
-    pub commit_protocol: u32,
 }
 
 #[repr(C)]
@@ -1034,12 +1029,6 @@ pub struct zova_database_checkpoint_request {
     pub db: *mut zova_database,
     pub mode: u32,
     pub out_result: *mut zova_checkpoint_result,
-}
-
-#[repr(C)]
-pub struct zova_database_set_commit_protocol_request {
-    pub db: *mut zova_database,
-    pub protocol: u32,
 }
 
 #[repr(C)]
@@ -2819,10 +2808,6 @@ extern "C" {
     pub fn zova_database_checkpoint(
         request: *const zova_database_checkpoint_request,
     ) -> zova_status;
-    pub fn zova_database_set_commit_protocol(
-        request: *const zova_database_set_commit_protocol_request,
-    ) -> zova_status;
-    pub fn zova_database_commit_protocol(db: *mut zova_database, out: *mut u32) -> zova_status;
     pub fn zova_database_is_read_only(db: *mut zova_database, out: *mut u8) -> zova_status;
     pub fn zova_database_enable_replication(
         request: *const zova_database_enable_replication_request,

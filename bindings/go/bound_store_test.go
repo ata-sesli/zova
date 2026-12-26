@@ -11,9 +11,6 @@ import (
 	"time"
 )
 
-// plainCreate: store management needs plain WAL until #295 adds it to CWAL.
-var plainCreate = CreateOptions{CommitProtocol: CommitProtocolPlainWAL}
-
 func TestBoundStoreCreateBindUnbindAndInfo(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "main.zova")
@@ -32,7 +29,7 @@ func TestBoundStoreCreateBindUnbindAndInfo(t *testing.T) {
 		t.Fatalf("create with the main member: got %v", err)
 	}
 
-	db, err := CreateWithOptions(main, plainCreate)
+	db, err := Create(main)
 	must(t, err)
 	info, err := db.BoundStore(StoreRoleObject)
 	must(t, err)
@@ -138,7 +135,7 @@ func TestRelocateStoresOpensASetWhoseStoreFileWasMoved(t *testing.T) {
 
 func TestSplitStoreMovesObjects(t *testing.T) {
 	dir := t.TempDir()
-	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
+	db, err := Create(filepath.Join(dir, "main.zova"))
 	must(t, err)
 	defer db.Close()
 	id, err := db.PutObject([]byte("moved"))
@@ -165,7 +162,7 @@ func TestSplitStoreMovesObjects(t *testing.T) {
 
 func TestNamedStoresListAndViews(t *testing.T) {
 	dir := t.TempDir()
-	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
+	db, err := Create(filepath.Join(dir, "main.zova"))
 	must(t, err)
 	defer db.Close()
 
@@ -294,7 +291,7 @@ func TestOneTransactionSpansMainAndTwoVectorStores(t *testing.T) {
 	textPath := filepath.Join(dir, "vectors-text.zova")
 	must(t, CreateStore(StoreRoleVector, imagesPath))
 	must(t, CreateStore(StoreRoleVector, textPath))
-	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
+	db, err := Create(filepath.Join(dir, "main.zova"))
 	must(t, err)
 	defer db.Close()
 	must(t, db.BindNamedStore(StoreRoleVector, "images", imagesPath))
@@ -350,7 +347,7 @@ func TestOneTransactionSpansMainAndTwoVectorStores(t *testing.T) {
 
 func TestBindWithEverySlotTakenFailsWithBoundStoreLimit(t *testing.T) {
 	dir := t.TempDir()
-	db, err := CreateWithOptions(filepath.Join(dir, "main.zova"), plainCreate)
+	db, err := Create(filepath.Join(dir, "main.zova"))
 	must(t, err)
 	defer db.Close()
 	store := func(index int) string { return filepath.Join(dir, fmt.Sprintf("s%d.zova", index)) }
@@ -376,7 +373,7 @@ func TestStoreFilesKeepsAnApplicationTableInAnAllDefaultSet(t *testing.T) {
 	vectors := filepath.Join(dir, "vectors.zova")
 	inline := filepath.Join(dir, "inline.zova")
 	must(t, CreateStore(StoreRoleVector, vectors))
-	db, err := CreateWithOptions(main, plainCreate)
+	db, err := Create(main)
 	must(t, err)
 	must(t, db.BindStore(StoreRoleVector, vectors))
 	must(t, db.Exec("create table vector_store.ledger (request integer primary key)"))

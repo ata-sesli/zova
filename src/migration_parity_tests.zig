@@ -962,10 +962,7 @@ test "migrated database supports backup restore compact salvage and memory resto
 
     var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const dest_path = try std.fmt.bufPrintSentinel(&dest_buffer, ".zig-cache/tmp/{s}/lifecycle-dest.zova", .{tmp.sub_path[0..]}, 0);
-    // The lifecycle below opens the result with two writer handles at once,
-    // which a CWAL set refuses (one writer); the protocol is covered by the
-    // parity tests.
-    try zova.migrateDatabase(source_path, dest_path, .{ .commit_protocol = .plain_wal });
+    try zova.migrateDatabase(source_path, dest_path, .{});
 
     // Reference object bytes for spot parity across every lifecycle output.
     var reference_db = try Database.open(dest_path);
@@ -1274,25 +1271,23 @@ test "migrateDatabase preserves every public subsystem from 1.6.0 WAL and cwal-1
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     inline for (.{ "format-15-wal.zova", "cwal1-one.zova" }) |fixture| {
-        inline for (.{ Database.CommitProtocol.cwal, Database.CommitProtocol.plain_wal }) |protocol| {
-            var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const source_path = try std.fmt.bufPrintSentinel(&source_buffer, ".zig-cache/tmp/{s}/" ++ @tagName(protocol) ++ "-" ++ fixture, .{tmp.sub_path[0..]}, 0);
-            try copyFixtureInto(source_path, fixture);
-            var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const dest_path = try std.fmt.bufPrintSentinel(&dest_buffer, ".zig-cache/tmp/{s}/" ++ @tagName(protocol) ++ "-migrated-" ++ fixture, .{tmp.sub_path[0..]}, 0);
+        var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const source_path = try std.fmt.bufPrintSentinel(&source_buffer, ".zig-cache/tmp/{s}/" ++ fixture, .{tmp.sub_path[0..]}, 0);
+        try copyFixtureInto(source_path, fixture);
+        var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dest_path = try std.fmt.bufPrintSentinel(&dest_buffer, ".zig-cache/tmp/{s}/migrated-" ++ fixture, .{tmp.sub_path[0..]}, 0);
 
-            // A cwal-1 source is snapshotted through a copy without its
-            // protocol, like a CWAL destination.
-            var before = try captureMigratedSnapshot(std.testing.allocator, source_path);
-            defer before.deinit(std.testing.allocator);
-            const source_hash = try fileSha256(source_path);
+        // A cwal-1 source is snapshotted through a copy without its
+        // protocol, like a CWAL destination.
+        var before = try captureMigratedSnapshot(std.testing.allocator, source_path);
+        defer before.deinit(std.testing.allocator);
+        const source_hash = try fileSha256(source_path);
 
-            try zova.migrateDatabase(source_path, dest_path, .{ .commit_protocol = protocol });
+        try zova.migrateDatabase(source_path, dest_path, .{});
 
-            var after = try captureMigratedSnapshot(std.testing.allocator, dest_path);
-            defer after.deinit(std.testing.allocator);
-            try expectSnapshotsEqual(std.testing.allocator, &before, &after);
-            try std.testing.expectEqual(source_hash, try fileSha256(source_path));
-        }
+        var after = try captureMigratedSnapshot(std.testing.allocator, dest_path);
+        defer after.deinit(std.testing.allocator);
+        try expectSnapshotsEqual(std.testing.allocator, &before, &after);
+        try std.testing.expectEqual(source_hash, try fileSha256(source_path));
     }
 }

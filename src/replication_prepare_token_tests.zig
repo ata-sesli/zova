@@ -427,7 +427,6 @@ test "set without replication: every token is not_replicated" {
     var db = try Database.create(main);
     defer db.deinit();
     try db.exec("create table t(x, y)");
-    try db.setCommitProtocol(.cwal);
     const xid = xidOf(41);
     try db.beginPreparable(.{ .writes = &.{.main} });
     try db.exec("insert into t values (1, 2)");

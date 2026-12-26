@@ -2,13 +2,11 @@
 //! checked out and returned by caller threads.
 //!
 //! Every handle is an ordinary `Database` opened from the same path and
-//! options. The writers open read-write; the readers open read-only. On
-//! plain WAL a pool has one writer, and its `begin` starts an immediate
-//! transaction, so a write transaction takes the write lock before it reads.
-//! On CWAL a pool may have up to 64 writers (`PoolOptions.writer_count`),
-//! and a writer's `begin` is an ordinary optimistic begin (#315): writers on
-//! disjoint members commit at once, and a conflict ends in `error.Conflict`.
-//! `beginImmediate` keeps its meaning on both. A checkout hands one handle
+//! options. The writers open read-write; the readers open read-only. A pool
+//! may have up to 64 writers (`PoolOptions.writer_count`), and a writer's
+//! `begin` is an ordinary optimistic begin (#315): writers on disjoint members
+//! commit at once, and a conflict ends in `error.Conflict`. `beginImmediate`
+//! reserves every member instead. A checkout hands one handle
 //! to one caller until that caller releases it; the pool starts no threads
 //! of its own.
 //!
@@ -39,9 +37,8 @@ pub const PoolOptions = struct {
     /// Number of read-only reader handles; 0 selects `default_reader_count`.
     /// The count is fixed for the life of the pool.
     reader_count: u32 = 0,
-    /// Number of writer handles; 0 selects 1. More than one needs a CWAL
-    /// set (`error.InvalidArgument` on plain WAL) and at most 64. Each
-    /// takes one of the set's writer slots.
+    /// Number of writer handles; 0 selects 1, at most 64. Each takes
+    /// one of the set's writer slots.
     writer_count: u32 = 0,
     /// Open every handle, the writer included, read-only. Writes through the
     /// writer then fail with `error.ReadOnly`.
@@ -83,7 +80,7 @@ pub fn resolveWriterCount(requested: u32) Error!u32 {
 /// Several writers need a CWAL set: on plain WAL one writer holds the write
 /// lock at a time.
 pub fn checkWriterCount(first_writer: *const Database, writer_count: u32) Error!void {
-    if (writer_count > 1 and first_writer.commitProtocol() != .cwal) return error.InvalidArgument;
+    if (writer_count > 1 and first_writer.cwal_conn == null) return error.InvalidArgument;
 }
 
 /// The message for a writer count `checkWriterCount` or
@@ -233,7 +230,7 @@ pub fn shareNotifications(db: *Database, subscriptions: *notify.Subscriptions) v
     db.notifications.shared = subscriptions;
 }
 
-/// Writers (one on plain WAL, up to 64 on CWAL) and N read-only readers on
+/// Up to 64 writers and N read-only readers on
 /// one database set.
 ///
 /// Handles are checked out by caller threads with `acquireReader` and

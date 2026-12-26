@@ -11,6 +11,7 @@ const sqlite = @import("sqlite.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
 const history_fx = @import("replication_history_tests.zig");
+const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
 pub const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -146,7 +147,7 @@ fn expectSet(set: *Set, objects: []const u8, images: []const u8, rows: i64) !voi
 
 test "relocateStores saves the new paths of moved stores, and a second call changes nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try set.rename("stores", "new");
     try set.rename("objects.zova", "new/objects.zova");
@@ -168,7 +169,7 @@ test "relocateStores saves the new paths of moved stores, and a second call chan
 test "relocateStores works with the sets an open can meet: replication, a prepared store write, commits only in the WALs" {
     if (!cwal_set.available) return error.SkipZigTest;
     { // A replication source.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         {
             var db = try Database.open(set.main);
@@ -186,7 +187,7 @@ test "relocateStores works with the sets an open can meet: replication, a prepar
         try testing.expect(!status.invalidated);
     }
     { // A prepared transaction on the moved store.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         const xid: zova.PreparedXid = @splat(0x29);
         {
@@ -205,7 +206,7 @@ test "relocateStores works with the sets an open can meet: replication, a prepar
         try testing.expect(try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("prepared"));
     }
     { // A crash's files: the whole set copied while a handle has it open.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         const main = try set.path("crashed.zova");
         {
@@ -235,7 +236,7 @@ test "relocateStores works with the sets an open can meet: replication, a prepar
 
 test "relocateStores refuses a file that is not the bound store, and changes nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try set.rename("stores/images.zova", "images.zova");
     const new = try set.path("images.zova");
@@ -289,7 +290,7 @@ test "relocateStores refuses a file that is not the bound store, and changes not
 
 test "relocateStores accepts a symbolic link to the new file at the old path" {
     if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try set.rename("stores/images.zova", "images.zova");
     try set.tmp.dir.symLink(testing.io, "../images.zova", "stores/images.zova", .{});
@@ -302,12 +303,13 @@ test "relocateStores accepts a symbolic link to the new file at the old path" {
 test "relocateStores refuses a plain WAL set, a standby, an open set and a prepared transaction on main" {
     if (!cwal_set.available) return error.SkipZigTest;
     {
-        var set = try Set.init(.plain_wal);
+        var set = try Set.init();
         defer set.deinit();
+        try testingMakePlain(set.main, .done);
         try set.rename("stores/images.zova", "images.zova");
-        try expectRefused(&set, error.Misuse, "plain WAL", &.{.{ .kind = .vector, .name = "images", .path = try set.path("images.zova") }});
+        try expectRefused(&set, error.MigrationRequired, "run `zova migrate <source> <destination>`", &.{.{ .kind = .vector, .name = "images", .path = try set.path("images.zova") }});
     }
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const new = try set.path("images.zova");
     const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = new }};
@@ -364,7 +366,7 @@ test "relocateStores refuses a plain WAL set, a standby, an open set and a prepa
 test "relocateStores and an older copy: refused where the markers or the last bind show it, reported as unproven where only the stamp does" {
     if (!cwal_set.available) return error.SkipZigTest;
     { // A commit of main and the store followed the copy.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "stores/images.zova", "old.zova");
         {
@@ -382,7 +384,7 @@ test "relocateStores and an older copy: refused where the markers or the last bi
         try expectSet(&set, set.objects, newest, 2);
     }
     { // Only a commit of the store alone followed it.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         // One old time for both: the last commit moves the store's, however
         // long a clock tick is. A stamp that missed the commit would match.
@@ -406,7 +408,7 @@ test "relocateStores and an older copy: refused where the markers or the last bi
         try expectSet(&set, set.objects, old.path, 1);
     }
     { // The store was bound again since.
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try copy(&set, "stores/images.zova", "old.zova");
         {
@@ -462,7 +464,7 @@ test "a store file moved without the WAL that held its last commit is reported a
     for (std.enums.values(KeptWal)) |cause| for ([_]bool{ true, false }) |with_wal| {
         // Windows renames no file that a connection has open.
         if (cause == .other_reader and builtin.os.tag == .windows) continue;
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try moveWithKeptWal(&set, cause, with_wal) }};
         errdefer std.debug.print("{t}, {s} its WAL\n", .{ cause, if (with_wal) "with" else "without" });
@@ -480,7 +482,7 @@ test "a store file moved without the WAL that held its last commit is reported a
 
 test "relocateStores refuses a store file that is not in WAL mode" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try set.rename("stores/images.zova", "images.zova");
     const new = try set.path("images.zova");
@@ -498,7 +500,7 @@ test "relocateStores refuses a store file that is not in WAL mode" {
 
 test "relocateStores refuses a replication source whose hidden WAL was left at the old path" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try moveWithKeptWal(&set, .replication_source, true) }};
     const new_wal = "images.zova" ++ cwal_set.hidden_wal_suffix;
@@ -515,7 +517,7 @@ test "relocateStores refuses a replication source whose hidden WAL was left at t
 
 test "relocateStores refuses a copied set with prepared transactions of the original" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const xid: zova.PreparedXid = @splat(0x47);
     {
@@ -546,7 +548,7 @@ test "relocateStores refuses a copied set with prepared transactions of the orig
 // or forget a standby either.
 test "relocateStores repairs a replication source whose history is at its limit under backpressure" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     {
         var db = try Database.open(set.main);
@@ -598,7 +600,7 @@ test "relocateStores finishes an interrupted enable, disable or promotion, and s
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]node_state.Role{ .enabling, .disabling, .promoting }) |role| {
         errdefer std.debug.print("role {t}\n", .{role});
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         {
             var db = try Database.open(set.main);
@@ -625,7 +627,7 @@ test "relocateStores finishes an interrupted enable, disable or promotion, and s
     }
     // A disable that a power loss interrupted in a pre-release build: the
     // moved store has a plain header beside a hidden WAL with frames.
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const new = try moveWithKeptWal(&set, .replication_source, true);
     const wal = "images.zova" ++ cwal_set.hidden_wal_suffix;
@@ -650,7 +652,7 @@ test "relocateStores finishes an interrupted enable, disable or promotion, and s
 
 test "relocateStores keeps an online index build, which resumes to its end" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     {
         var db = try Database.open(set.main);
@@ -683,7 +685,7 @@ test "relocateStores keeps an online index build, which resumes to its end" {
 
 test "relocateStores repairs a cleanly closed set that was moved as a whole, main included" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     // Every file is moved, those beside main too, first one by one and then
     // by a rename of their directory, which changes no file's times.
@@ -715,7 +717,7 @@ test "relocateStores repairs a cleanly closed set that was moved as a whole, mai
 
 test "a relocation that recovery failed leaves the files proven" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try set.rename("stores/images.zova", "images.zova");
     const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = try set.path("images.zova") }};
@@ -731,7 +733,7 @@ test "a relocation that recovery failed leaves the files proven" {
 
 test "a relocation that could not save its paths leaves an unproven file unproven" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     const xid: zova.PreparedXid = @splat(0x13);
     {
@@ -760,7 +762,7 @@ test "a relocation that could not save its paths leaves an unproven file unprove
 
 test "relocateStores moves all 30 stores of a full set in one call" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     var moves: [30]StoreMove = undefined;
     moves[0] = .{ .kind = .object, .path = try set.path("new/objects.zova") };

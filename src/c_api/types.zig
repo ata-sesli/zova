@@ -574,8 +574,6 @@ pub const ZOVA_RESTORE_STORE_FILES: u32 = 1 << 1;
 
 pub const ZOVA_MIGRATE_NO_VERIFY: u32 = 1 << 0;
 
-pub const ZOVA_MIGRATE_PLAIN_WAL: u32 = 1 << 1;
-
 pub const zova_format_compatibility = enum(c_int) {
     CURRENT = 0,
     MIGRATABLE = 1,
@@ -674,7 +672,6 @@ pub const zova_database_create_options_request = extern struct {
     page_size: u32,
     out_db: ?*?*zova_database,
     out_error_message: ?*zova_message,
-    commit_protocol: u32,
 };
 
 pub const zova_database_open_options_request = extern struct {
@@ -811,14 +808,6 @@ pub const zova_database_checkpoint_request = extern struct {
     db: ?*zova_database = null,
     mode: u32 = 0,
     out_result: ?*zova_checkpoint_result = null,
-};
-
-pub const ZOVA_COMMIT_PROTOCOL_CWAL: u32 = 1;
-pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL: u32 = 2;
-
-pub const zova_database_set_commit_protocol_request = extern struct {
-    db: ?*zova_database = null,
-    protocol: u32 = 0,
 };
 
 pub const ZOVA_REPLICATION_POLICY_INVALIDATE: u32 = 1;

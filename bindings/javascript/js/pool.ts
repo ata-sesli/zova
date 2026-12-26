@@ -11,8 +11,7 @@ export interface PoolOptions {
   readerCount?: number;
   /**
    * Writer handles, fixed for the life of the pool. 0 or unset selects 1; at
-   * most 64. More than one needs a CWAL database: on plain WAL the open fails
-   * with ZOVA_INVALID_ARGUMENT.
+   * most 64.
    */
   writerCount?: number;
   /** Open every handle, the writer included, read-only. */

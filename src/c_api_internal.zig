@@ -263,8 +263,6 @@ pub const ZOVA_RESTORE_STORE_FILES = @import("c_api/types.zig").ZOVA_RESTORE_STO
 
 pub const ZOVA_MIGRATE_NO_VERIFY = @import("c_api/types.zig").ZOVA_MIGRATE_NO_VERIFY;
 
-pub const ZOVA_MIGRATE_PLAIN_WAL = @import("c_api/types.zig").ZOVA_MIGRATE_PLAIN_WAL;
-
 pub const ZOVA_PROGRESS_COPY = @import("c_api/types.zig").ZOVA_PROGRESS_COPY;
 
 pub const ZOVA_PROGRESS_MIGRATE = @import("c_api/types.zig").ZOVA_PROGRESS_MIGRATE;
@@ -338,12 +336,9 @@ pub const ZOVA_CHECKPOINT_MAX_MEMBERS = @import("c_api/types.zig").ZOVA_CHECKPOI
 pub const zova_checkpointed_member = @import("c_api/types.zig").zova_checkpointed_member;
 pub const zova_checkpoint_result = @import("c_api/types.zig").zova_checkpoint_result;
 pub const zova_database_checkpoint_request = @import("c_api/types.zig").zova_database_checkpoint_request;
-pub const ZOVA_COMMIT_PROTOCOL_CWAL = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_CWAL;
 pub const ZOVA_REPLICATION_POLICY_INVALIDATE = @import("c_api/types.zig").ZOVA_REPLICATION_POLICY_INVALIDATE;
 pub const ZOVA_REPLICATION_POLICY_RETAIN = @import("c_api/types.zig").ZOVA_REPLICATION_POLICY_RETAIN;
 pub const ZOVA_REPLICATION_POLICY_BACKPRESSURE = @import("c_api/types.zig").ZOVA_REPLICATION_POLICY_BACKPRESSURE;
-pub const ZOVA_COMMIT_PROTOCOL_PLAIN_WAL = @import("c_api/types.zig").ZOVA_COMMIT_PROTOCOL_PLAIN_WAL;
-pub const zova_database_set_commit_protocol_request = @import("c_api/types.zig").zova_database_set_commit_protocol_request;
 pub const zova_replication_options = @import("c_api/types.zig").zova_replication_options;
 pub const zova_replication_position = @import("c_api/types.zig").zova_replication_position;
 pub const zova_database_enable_replication_request = @import("c_api/types.zig").zova_database_enable_replication_request;
@@ -854,8 +849,6 @@ pub const zova_database_compact = @import("c_api/database.zig").zova_database_co
 pub const zova_database_compact_with_progress = @import("c_api/database.zig").zova_database_compact_with_progress;
 pub const zova_database_reclaim = @import("c_api/database.zig").zova_database_reclaim;
 pub const zova_database_checkpoint = @import("c_api/database.zig").zova_database_checkpoint;
-pub const zova_database_set_commit_protocol = @import("c_api/database.zig").zova_database_set_commit_protocol;
-pub const zova_database_commit_protocol = @import("c_api/database.zig").zova_database_commit_protocol;
 pub const zova_database_is_read_only = @import("c_api/database.zig").zova_database_is_read_only;
 pub const zova_database_begin_preparable = @import("c_api/prepared.zig").zova_database_begin_preparable;
 pub const zova_database_prepare_transaction = @import("c_api/prepared.zig").zova_database_prepare_transaction;

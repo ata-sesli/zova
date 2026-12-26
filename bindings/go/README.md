@@ -95,8 +95,6 @@ explicit, copy-forward, publishes a separately validated format-16 destination,
 and never mutates the source. `MigrateDatabaseWithExtensions(source,
 destination, options, extensions)` takes the same `ExtensionOptions` as
 `OpenWithExtensions` for databases with a non-bundled extension installed.
-`MigrateOptions.CommitProtocol` selects the migrated set's commit protocol;
-its zero value means `CommitProtocolCWAL`.
 
 `MigrateDatabaseWithPlugins` and `MigrateDatabaseWithPluginsAndProgress`
 also accept statically linked plugins.
@@ -187,9 +185,6 @@ and translates them into cgo flags:
 ```sh
 ZOVA_INCLUDE_DIR=/path/to/include ZOVA_LIB_DIR=/path/to/lib sh test.sh
 ```
-
-The CWAL tests skip, or return early, on a library without CWAL. CI sets
-`ZOVA_REQUIRE_CWAL=1` so that they fail instead.
 
 You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
@@ -301,9 +296,8 @@ reserves every member instead. A reader rejects writes with
   functions run on several handles at once, so they must be safe for
   concurrent use.
 - In-memory databases are refused. `ReaderCount` 0 selects 4 and at most 64
-  are allowed; `WriterCount` 0 selects 1 and at most 64 are allowed, more than
-  one only on CWAL (`StatusInvalidArgument` on plain WAL); `BusyTimeoutMS` 0
-  selects 5000.
+  are allowed; `WriterCount` 0 selects 1 and at most 64 are allowed;
+  `BusyTimeoutMS` 0 selects 5000.
 
 ## Savepoints
 
@@ -417,22 +411,13 @@ if err := db.BindStore(zova.StoreRoleObject, "objects.zova"); err != nil {
 }
 ```
 
-A new file database is a one-member CWAL set;
-`CreateWithOptions(path, zova.CreateOptions{CommitProtocol: zova.CommitProtocolPlainWAL})`
-creates a plain WAL database instead. Opening a database from Zova 1.x fails with
-`StatusMigrationRequired` ("this database was created by Zova 1.x; run `zova migrate`") and leaves
-its files unchanged.
+Every database on files uses the cross-file commit protocol (CWAL): a
+transaction that writes several members commits atomically across them.
+Opening a database from Zova 1.x, or one that 2.0.0-alpha.1 created without
+CWAL, fails with `StatusMigrationRequired`, whose message names
+`zova migrate`, and leaves its files unchanged.
 
-`CommitProtocol()` reports the set's commit protocol: `CommitProtocolCWAL` or
-`CommitProtocolPlainWAL`.
-`SetCommitProtocol(zova.CommitProtocolCWAL)` switches every member to WAL mode
-and the set to the cross-file commit protocol (CWAL), so a transaction that
-writes several members commits atomically across them, and
-`CommitProtocolPlainWAL` switches back and leaves every member in WAL mode.
-Switching reopens the handle. The handle must be on a file and the only one
-on the set, outside a
-transaction, with no open child handles or registered SQL functions; register
-SQL functions after switching. A CWAL set allows up to 64 read-write handles and
+A CWAL set allows up to 64 read-write handles and
 any number of read-only ones. Do not open its member files with another SQLite
 library in the same process. See `docs/concurrency.md`.
 

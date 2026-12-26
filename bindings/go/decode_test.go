@@ -41,7 +41,6 @@ func TestUnknownCodesAreErrors(t *testing.T) {
 	checkCodes(t, "column type", decodeColumnType, ColumnInteger, ColumnFloat, ColumnText, ColumnBlob, ColumnNull)
 	checkCodes(t, "format compatibility", decodeFormatCompatibility,
 		FormatCurrent, FormatMigratable, FormatUnsupportedLegacy, FormatUnsupportedFuture)
-	checkCodes(t, "commit protocol", decodeCommitProtocol, CommitProtocolCWAL, CommitProtocolPlainWAL)
 	checkCodes(t, "store kind", decodeStoreRole, StoreRoleObject, StoreRoleVector, StoreRoleGraph)
 	checkCodes(t, "prepared outcome", decodePreparedOutcome,
 		PreparedOutcomeUnknown, PreparedOutcomePrepared, PreparedOutcomeCommitted, PreparedOutcomeAborted)
@@ -78,13 +77,6 @@ func TestNamesOfUnknownCodesKeepTheNumber(t *testing.T) {
 	} {
 		if got := FormatCompatibilityName(compatibility); got != want {
 			t.Errorf("compatibility %d: got %q, want %q", compatibility, got, want)
-		}
-	}
-	for protocol, want := range map[CommitProtocol]string{
-		CommitProtocolCWAL: "cwal", CommitProtocolPlainWAL: "plain_wal", 77: "unknown(77)",
-	} {
-		if got := protocol.String(); got != want {
-			t.Errorf("protocol %d: got %q, want %q", uint32(protocol), got, want)
 		}
 	}
 }

@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import platform
 import runpy
-import sqlite3
 import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,8 +92,6 @@ def main():
     bound = out / "bound.zova"
     run([test, bundle, bound, trust, "create"], env)
     run([cli, "vector-store", "create", out / "vectors.zova"], env)
-    with sqlite3.connect(out / "vectors.zova") as store:
-        store.execute("PRAGMA journal_mode=WAL")
     run([cli, "vector-store", "bind", bound, out / "vectors.zova"], env)
     run([test, bundle, bound, trust, "bound"], env)
     print(f"FINAL_DATABASE_BYTES {database.stat().st_size}", flush=True)

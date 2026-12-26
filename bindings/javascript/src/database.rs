@@ -295,31 +295,11 @@ pub(crate) fn parse_store_role(role: &str) -> Result<zova::StoreRole> {
     })
 }
 
-/// Migration options from the JavaScript arguments; the protocol defaults to
-/// CWAL.
-pub(crate) fn migrate_options(
-    verify: Option<bool>,
-    commit_protocol: Option<String>,
-) -> Result<zova::MigrateOptions> {
-    Ok(zova::MigrateOptions {
+/// Migration options from the JavaScript arguments.
+pub(crate) fn migrate_options(verify: Option<bool>) -> zova::MigrateOptions {
+    zova::MigrateOptions {
         verify: verify.unwrap_or(true),
-        commit_protocol: match commit_protocol {
-            Some(protocol) => parse_commit_protocol(&protocol)?,
-            None => zova::CommitProtocol::Cwal,
-        },
-    })
-}
-
-pub(crate) fn parse_commit_protocol(protocol: &str) -> Result<zova::CommitProtocol> {
-    Ok(match protocol {
-        "cwal" => zova::CommitProtocol::Cwal,
-        "plain_wal" => zova::CommitProtocol::PlainWal,
-        _ => {
-            return Err(invalid_argument_error(
-                "commit protocol must be \"cwal\" or \"plain_wal\"",
-            ))
-        }
-    })
+    }
 }
 
 pub(crate) fn parse_checkpoint_mode(mode: Option<&str>) -> Result<zova::CheckpointMode> {
@@ -385,9 +365,8 @@ pub fn migrate_database(
     destination: String,
     verify: Option<bool>,
     extensions: Option<NativeExtensionOptions>,
-    commit_protocol: Option<String>,
 ) -> Result<()> {
-    let options = migrate_options(verify, commit_protocol)?;
+    let options = migrate_options(verify);
     let selection = NativeExtensionOptions::selection(extensions)?;
     zova::migrate_database_with_plugins(
         source,
@@ -533,22 +512,13 @@ impl NativeDatabase {
     }
 
     /// Create a database with creation-time settings. `page_size` 0 or absent
-    /// keeps SQLite's default. `commit_protocol` is `"cwal"` (the default) or
-    /// `"plain_wal"`.
+    /// keeps SQLite's default.
     #[napi(factory)]
-    pub fn create_with_options(
-        path: String,
-        page_size: Option<u32>,
-        commit_protocol: Option<String>,
-    ) -> Result<Self> {
+    pub fn create_with_options(path: String, page_size: Option<u32>) -> Result<Self> {
         let database = zova::SharedDatabase::create_with_options(
             path,
             zova::CreateOptions {
                 page_size: page_size.unwrap_or(0),
-                commit_protocol: match commit_protocol {
-                    Some(protocol) => parse_commit_protocol(&protocol)?,
-                    None => zova::CommitProtocol::Cwal,
-                },
             },
         )
         .map_err(zova_error)?;
@@ -832,26 +802,6 @@ impl NativeDatabase {
     #[napi]
     pub fn is_read_only(&self) -> Result<bool> {
         self.state.database()?.is_read_only().map_err(zova_error)
-    }
-
-    #[napi(ts_return_type = "\"cwal\" | \"plain_wal\"")]
-    pub fn commit_protocol(&self) -> Result<String> {
-        Ok(self
-            .state
-            .database()?
-            .commit_protocol()
-            .map_err(zova_error)?
-            .name()
-            .to_owned())
-    }
-
-    #[napi]
-    pub fn set_commit_protocol(&self, protocol: String) -> Result<()> {
-        let protocol = parse_commit_protocol(&protocol)?;
-        self.state
-            .database()?
-            .set_commit_protocol(protocol)
-            .map_err(zova_error)
     }
 
     #[napi]

@@ -13,7 +13,6 @@ const createVectorStore = @import("zova.zig").createVectorStore;
 const std = @import("std");
 const testingCount = @import("zova_test_support.zig").testingCount;
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
-const testingCreatePlain = @import("zova_test_support.zig").testingCreatePlain;
 
 fn now() std.Io.Timestamp {
     return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
@@ -43,7 +42,7 @@ const SetPaths = struct {
 /// in WAL mode.
 fn createSeededSet(paths: *SetPaths, sub_path: []const u8, bound: bool) !Database {
     try paths.init(sub_path);
-    var writer = try testingCreatePlain(paths.main);
+    var writer = try Database.create(paths.main);
     errdefer writer.deinit();
 
     if (bound) {
@@ -165,109 +164,6 @@ test "a second writer fails with Busy at once without a timeout and waits with o
         try second.commit();
         try std.testing.expectEqual(@as(u64, 3), try first.kvCount("ns"));
     }
-}
-
-test "a transaction that has read fails its write with Busy at once while another handle writes" {
-    {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], false);
-        defer writer.deinit();
-        var other = try Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 30_000 });
-        defer other.deinit();
-
-        try other.begin();
-        try std.testing.expectEqual(@as(i64, 1), try testingCount(&other, "select count(*) from records"));
-        try writer.beginImmediate();
-        try writer.kvPut("ns", "writer", "value");
-
-        // SQLite does not run the busy handler for a transaction that already
-        // holds a read on the file, because waiting could deadlock with the
-        // writer. The busy timeout is not used.
-        const start = now();
-        try std.testing.expectError(error.Busy, other.kvPut("ns", "other", "value"));
-        try std.testing.expectError(error.Busy, other.exec("insert into records(body) values('other')"));
-        try std.testing.expect(elapsedMs(start) < 10_000);
-
-        // The transaction stays open on its view. Rolling it back lets the
-        // writer commit, and the work runs again.
-        try std.testing.expectEqual(@as(i64, 1), try testingCount(&other, "select count(*) from records"));
-        try other.rollback();
-        try writer.commit();
-        try other.kvPut("ns", "other", "value");
-        try std.testing.expectEqual(@as(u64, 3), try writer.kvCount("ns"));
-    }
-}
-
-test "a WAL write from a stale view fails with BusySnapshot at once and keeps the transaction open" {
-    for ([_]bool{ false, true }) |bound| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var paths: SetPaths = .{};
-        var writer = try createSeededSet(&paths, tmp.sub_path[0..], bound);
-        defer writer.deinit();
-        var stale = try Database.openWithOptions(paths.main, .{ .busy_timeout_ms = 30_000 });
-        defer stale.deinit();
-
-        // `stale` reads every member, then the writer commits.
-        try writer.beginImmediate();
-        const new_object = try writeNewEntries(&writer);
-        try stale.begin();
-        try expectView(&stale, new_object, false);
-        try writer.commit();
-
-        // Every write from the old view fails at once, through SQL and through
-        // the subsystem calls, with or without bound stores.
-        const start = now();
-        try std.testing.expectError(error.BusySnapshot, stale.kvPut("ns", "stale", "value"));
-        try std.testing.expectError(error.BusySnapshot, stale.exec("insert into records(body) values('stale')"));
-        try std.testing.expectError(error.BusySnapshot, stale.putObject("stale object"));
-        try std.testing.expectError(error.BusySnapshot, stale.putVector("v", "stale", .{ .f32 = &.{ 5, 6 } }));
-        try std.testing.expectError(error.BusySnapshot, stale.putGraphNode(.{ .graph_name = "g", .node_id = "stale", .kind = "n" }));
-        try std.testing.expect(elapsedMs(start) < 10_000);
-
-        // The transaction is still open and keeps its old view. Rolling back
-        // and running the work again sees the commit and succeeds.
-        try expectView(&stale, new_object, false);
-        try stale.rollback();
-        try stale.begin();
-        try expectView(&stale, new_object, true);
-        try stale.kvPut("ns", "stale", "value");
-        try stale.commit();
-        try std.testing.expectEqual(@as(u64, 3), try writer.kvCount("ns"));
-    }
-}
-
-test "bound-store WAL readers pin each file when they first read it" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: SetPaths = .{};
-    var writer = try createSeededSet(&paths, tmp.sub_path[0..], true);
-    defer writer.deinit();
-
-    var reader = try Database.openWithOptions(paths.main, .{ .read_only = true });
-    defer reader.deinit();
-
-    // The reader transaction reads only the main file before the writer
-    // commits one transaction that changes the main file and every store.
-    try reader.begin();
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&reader, "select count(*) from records"));
-
-    try writer.beginImmediate();
-    const new_object = try writeNewEntries(&writer);
-    try writer.commit();
-
-    // The main file stays at the view taken before the commit, while each
-    // store is first read after it: one reader transaction sees the two
-    // halves of the writer's transaction at different points in time.
-    try std.testing.expectEqual(@as(i64, 1), try testingCount(&reader, "select count(*) from records"));
-    try std.testing.expectEqual(@as(u64, 1), try reader.kvCount("ns"));
-    try std.testing.expect(try reader.hasObject(new_object));
-    try std.testing.expect(try reader.hasVector("v", "new"));
-    try std.testing.expect(try reader.hasGraphNode("g", "new"));
-    try reader.rollback();
-    try expectView(&reader, new_object, true);
 }
 
 test "hasChanged reports commits by this handle, other handles, and every member of a set" {

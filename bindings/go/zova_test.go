@@ -795,12 +795,6 @@ func TestWithSavepointEndsTheTransactionItStarted(t *testing.T) {
 		t.Fatalf("rows = %d, want the two later writes", got)
 	}
 
-	protocol, err := db.CommitProtocol()
-	must(t, err)
-	if protocol != CommitProtocolCWAL {
-		failIfCWALRequired(t)
-		return
-	}
 	conflict := func(db *DB) error {
 		scalarInt(t, db, "select count(*) from t")
 		must(t, other.Exec("insert into t values (2)"))

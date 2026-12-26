@@ -975,15 +975,9 @@ fn testingCountCommit(context: ?*anyopaque) callconv(.c) c_int {
 }
 
 test "object writer cancel removes its chunks in one transaction" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "writer-cancel-one-transaction.zova");
-
-    // Plain WAL: CWAL commits through its own commit hook, which the
-    // counting hook below would replace.
-    var db = try Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
+    // In memory: a database file commits through its own commit hook, which
+    // the counting hook below would replace.
+    var db = try Database.createMemory();
     defer db.deinit();
 
     // Cross the commit threshold so the writer has stored many chunks.

@@ -185,7 +185,6 @@ fn writeMigrateSuccess(
     bound_objects: ?[]const u8,
     bound_vectors: ?[]const u8,
     bound_graphs: ?[]const u8,
-    commit_protocol: zova.Database.CommitProtocol,
 ) !void {
     switch (parsed.format) {
         .text => {
@@ -195,7 +194,7 @@ fn writeMigrateSuccess(
             try writer.print("source_format: {d}\n", .{source_format});
             try writer.print("destination_format: {d}\n", .{destination_format});
             try writer.print("verified: {}\n", .{parsed.verify});
-            try writer.print("commit_protocol: {s}\n", .{@tagName(commit_protocol)});
+            try writer.writeAll("commit_protocol: cwal\n");
             if (bound_objects) |p| try writer.print("bound_objects: {s}\n", .{p});
             if (bound_vectors) |p| try writer.print("bound_vectors: {s}\n", .{p});
             if (bound_graphs) |p| try writer.print("bound_graphs: {s}\n", .{p});
@@ -212,7 +211,7 @@ fn writeMigrateSuccess(
             try writer.print(",\n  \"source_format\": {d},\n", .{source_format});
             try writer.print("  \"destination_format\": {d},\n", .{destination_format});
             try writer.print("  \"verified\": {s},\n", .{if (parsed.verify) "true" else "false"});
-            try writer.print("  \"commit_protocol\": \"{s}\",\n", .{@tagName(commit_protocol)});
+            try writer.writeAll("  \"commit_protocol\": \"cwal\",\n");
             try writer.writeAll("  \"bound_stores\": {\n");
             if (bound_objects) |p| {
                 try writer.writeAll("    \"objects\": ");
@@ -243,7 +242,6 @@ const MigrateBoundPaths = struct {
     objects: ?[]u8 = null,
     vectors: ?[]u8 = null,
     graphs: ?[]u8 = null,
-    commit_protocol: zova.Database.CommitProtocol = .plain_wal,
 
     fn deinit(self: *MigrateBoundPaths, allocator: std.mem.Allocator) void {
         if (self.objects) |p| allocator.free(p);
@@ -262,7 +260,6 @@ fn collectMigrateBoundPaths(
     errdefer result.deinit(allocator);
     var db = try zova.Database.openWithExtensions(destination_path, ctx.registry);
     defer db.deinit();
-    result.commit_protocol = db.commitProtocol();
     if (try db.boundObjectStore(allocator)) |info| {
         var tmp = info;
         defer tmp.deinit(allocator);
@@ -311,7 +308,6 @@ pub fn migrateCommand(
     var reporter = progress_output.Reporter.init(stderr, "migrate", progress_output.mode(parsed.format, parsed.progress, ctx.stderr_terminal));
     zova.migrateDatabaseWithExtensions(source_z, dest_z, .{
         .verify = parsed.verify,
-        .commit_protocol = if (parsed.plain_wal) .plain_wal else .cwal,
         .progress = reporter.callback(),
     }, ctx.registry) catch |err| {
         reporter.finish();
@@ -330,7 +326,7 @@ pub fn migrateCommand(
         if (bound.graphs) |p| allocator.free(p);
     }
 
-    try writeMigrateSuccess(stdout, parsed, source_format, dest_format, bound.objects, bound.vectors, bound.graphs, bound.commit_protocol);
+    try writeMigrateSuccess(stdout, parsed, source_format, dest_format, bound.objects, bound.vectors, bound.graphs);
     return ExitCode.ok;
 }
 
@@ -347,7 +343,7 @@ fn migrateDryRun(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !u8 {
-    var plan = zova.planMigration(allocator, source_z, dest_z, .{ .verify = parsed.verify, .commit_protocol = if (parsed.plain_wal) .plain_wal else .cwal }, ctx.registry) catch |err| {
+    var plan = zova.planMigration(allocator, source_z, dest_z, .{ .verify = parsed.verify }, ctx.registry) catch |err| {
         return openErrorFormat(stderr, "migrate", parsed.format, err);
     };
     defer plan.deinit(allocator);

@@ -801,12 +801,12 @@ const Capture = capture_mod.Capture;
 /// its own tracker (attached at open, #413): a statement it prepared before
 /// the table was tracked, a second table, a rename, and an untrack and track
 /// (a new id).
-fn adoption(protocol: zova.Database.CommitProtocol, name: []const u8, mutation: capture_mod.Mutation) !void {
+fn adoption(mutation: capture_mod.Mutation) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], name);
-    var a = try zova.Database.createWithOptions(path, .{ .commit_protocol = protocol });
+    const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "adopt.zova");
+    var a = try zova.Database.create(path);
     defer a.deinit();
     try a.exec("create table t(id integer primary key, v); create table u(id integer primary key, v)");
     var b = try zova.Database.open(path);
@@ -869,36 +869,11 @@ fn expectLogRows(db: *zova.Database, id: Id, expected: i64) !void {
 }
 
 test "a handle open before a table was tracked adopts it at its next write" {
-    try adoption(.plain_wal, "adopt-plain.zova", .none);
-    if (cwal_set.available) try adoption(.cwal, "adopt-cwal.zova", .none);
+    try adoption(.none);
 }
 
 test "no-adopt mutation: a handle open before tracking refuses the write" {
-    try testing.expectError(error.SqliteError, adoption(.plain_wal, "adopt-mutated.zova", .no_adopt));
-}
-
-test "a commit-protocol switch attaches the reopened handle's tracker with the new hooks" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "switch.zova");
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
-    defer db.deinit();
-    try db.exec("create table t(id integer primary key, v)");
-    try db.trackTable("t", big);
-    try db.exec("insert into t values (1, 0)");
-    try testing.expect(std.meta.activeTag(db.tracker.?.capture.hooks) == .own);
-    try db.setCommitProtocol(.cwal);
-    try testing.expect(std.meta.activeTag(db.tracker.?.capture.hooks) == .cwal);
-    try db.exec("insert into t values (2, 0)");
-    try db.setCommitProtocol(.plain_wal);
-    try testing.expect(std.meta.activeTag(db.tracker.?.capture.hooks) == .own);
-    try db.exec("insert into t values (3, 0)");
-    var st = try db.trackingStatus(testing.allocator, "t", .{});
-    defer st.deinit(testing.allocator);
-    try testing.expectEqual(@as(i64, 3), st.head);
-    try testing.expect(try db.tracker.?.verify(st.id));
+    try testing.expectError(error.SqliteError, adoption(.no_adopt));
 }
 
 test "backup copies the history and the copy keeps tracking" {
@@ -1144,7 +1119,7 @@ fn oracle(backing: enum { memory, cwal }, seed: u64, rounds: usize, budgets: tra
         },
         .cwal => {
             const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "oracle.zova");
-            zdbs[0] = try zova.Database.createWithOptions(path, .{ .commit_protocol = .cwal });
+            zdbs[0] = try zova.Database.create(path);
             zdbs[0].exec(oracle_schema) catch |err| {
                 zdbs[0].deinit();
                 return err;

@@ -343,11 +343,12 @@ impl Database {
     /// history id, recorded in the set's node-local state, then open it
     /// again through this handle. Main adopts the history id later in a
     /// commit of its own that never waits
-    /// ([`ReplicationStatus::history_adoption_pending`]). The preconditions are those of
-    /// [`Database::set_commit_protocol`]: a read-write handle on a file,
-    /// outside a transaction, no other handle on the set, and no live child
-    /// handles or registered SQL functions ([`crate::Status::Misuse`]). A
-    /// plain WAL set fails with [`crate::Status::Misuse`] (enable CWAL first).
+    /// ([`ReplicationStatus::history_adoption_pending`]). It needs a
+    /// read-write handle on a file ([`crate::Status::Misuse`] for an in-memory
+    /// database), outside a transaction
+    /// ([`crate::Status::ObjectTransactionActive`]), no other handle on the
+    /// set ([`crate::Status::Busy`]), and no live child handles or registered
+    /// SQL functions ([`crate::Status::Misuse`]).
     /// Outstanding prepared transactions stay prepared and held, and resolve
     /// in the new history; if the members of one are no longer what it
     /// prepared, the call fails with

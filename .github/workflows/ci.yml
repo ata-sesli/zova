@@ -353,9 +353,6 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
-    env:
-      # Every runner here builds CWAL; its tests must not skip.
-      ZOVA_REQUIRE_CWAL: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -385,9 +382,6 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.full == 'true' && '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' || github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
-    env:
-      # CWAL tests must not skip: every native build has CWAL.
-      ZOVA_REQUIRE_CWAL: "1"
     defaults:
       run:
         shell: bash
@@ -437,9 +431,6 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: "3.13"
-    env:
-      # CWAL tests must not skip: every native build has CWAL.
-      ZOVA_REQUIRE_CWAL: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -477,9 +468,6 @@ jobs:
         include:
           - node-version: "22"
             target: linux-x86_64
-    env:
-      # CWAL tests must not skip: every native build has CWAL.
-      ZOVA_REQUIRE_CWAL: "1"
     steps:
       - uses: actions/checkout@v4
       # The tests' temporary databases on the runner's work drive: on the

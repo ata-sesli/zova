@@ -170,7 +170,7 @@ fn create(dir: []const u8, stores: usize, bound: usize, split: bool) !void {
     for (1..stores + 1) |i| try zova.createVectorStore(storePath(dir, i));
     var db = try Database.create(mainPath(dir));
     defer db.deinit();
-    if (db.commitProtocol() != .cwal) return error.NotCwal;
+    if (db.cwal_conn == null) return error.NotCwal;
     try db.sqlite_db.exec("create table t(k text primary key, s text not null)");
     if (split) {
         // The split's target file is created by the split itself.

@@ -30,8 +30,7 @@ pub(crate) fn without_gil<T>(py: Python<'_>, f: impl FnOnce() -> T) -> T {
         .into_inner()
 }
 
-/// Writers (one on plain WAL, up to 64 on CWAL) and read-only readers on
-/// one database file.
+/// Up to 64 writers, and read-only readers, on one database file.
 ///
 /// The pool is safe to share between threads. `reader()` and `writer()`
 /// check out a handle as a `Database` that belongs to the calling thread

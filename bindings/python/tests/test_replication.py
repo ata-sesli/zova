@@ -1,15 +1,9 @@
-import os
 import threading
 import time
 
 import pytest
 
 import zova
-
-
-def _fail_if_cwal_required():
-    if os.environ.get("ZOVA_REQUIRE_CWAL") == "1":
-        pytest.fail("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL")
 
 
 def _expect_status(run, status_name):
@@ -21,17 +15,7 @@ def _expect_status(run, status_name):
 
 def test_enable_and_disable_replication_on_a_cwal_set(tmp_path):
     path = str(tmp_path / "replication.zova")
-    with zova.Database.create(path, commit_protocol="plain_wal") as db:
-        try:
-            db.enable_replication()
-        except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                _fail_if_cwal_required()
-                return
-            # Replication needs CWAL; a plain WAL set refuses it.
-            assert error.status_name == "ZOVA_MISUSE"
-        _expect_status(db.disable_replication, "ZOVA_MISUSE")
-        db.set_commit_protocol("cwal")
+    with zova.Database.create(path) as db:
         db.exec("create table rows(x); insert into rows values (1)")
         db.disable_replication()
         with pytest.raises(ValueError):
@@ -41,7 +25,6 @@ def test_enable_and_disable_replication_on_a_cwal_set(tmp_path):
         db.enable_replication()
         db.exec("insert into rows values (2)")
         db.disable_replication()
-        assert db.commit_protocol == "cwal"
 
 
 def test_a_standby_without_a_bootstrap_needs_one(tmp_path):
@@ -49,9 +32,6 @@ def test_a_standby_without_a_bootstrap_needs_one(tmp_path):
     try:
         zova.Standby.open(path)
     except zova.ZovaError as error:
-        if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-            _fail_if_cwal_required()
-            return
         assert error.status_name == "ZOVA_REPLICATION_NEEDS_BOOTSTRAP"
     else:
         pytest.fail("opening a standby that does not exist succeeded")
@@ -64,17 +44,10 @@ def test_a_standby_without_a_bootstrap_needs_one(tmp_path):
 
 def test_producer_cuts_envelopes_and_remint_starts_a_new_history(tmp_path):
     path = str(tmp_path / "producer.zova")
-    with zova.Database.create(path, commit_protocol="plain_wal") as db:
+    with zova.Database.create(path) as db:
         # Any handle reports a status; a set without replication is not enabled.
         status = db.replication_status()
         assert not status.enabled and status.history_id == ""
-        try:
-            db.set_commit_protocol("cwal")
-        except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                _fail_if_cwal_required()
-                return
-            raise
         db.exec("create table rows(x); insert into rows values (1)")
         _expect_status(db.set_replication_options, "ZOVA_MISUSE")
         db.enable_replication(min_cut_interval_ms=5)
@@ -133,14 +106,7 @@ def test_commit_tokens_round_trip_and_name_the_history(tmp_path):
     with pytest.raises(zova.ZovaError):
         zova.CommitToken.from_bytes(b"short")
     path = str(tmp_path / "token.zova")
-    with zova.Database.create(path, commit_protocol="plain_wal") as db:
-        try:
-            db.set_commit_protocol("cwal")
-        except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                _fail_if_cwal_required()
-                return
-            raise
+    with zova.Database.create(path) as db:
         db.exec("create table rows(x)")
         _expect_status(db.commit_token, "ZOVA_MISUSE")
         db.enable_replication()
@@ -169,14 +135,7 @@ def test_export_ship_wait_acknowledge_and_promote(tmp_path):
     path = str(tmp_path / "source.zova")
     bootstrap = str(tmp_path / "bootstrap")
     standby_path = str(tmp_path / "standby.zova")
-    with zova.Database.create(path, commit_protocol="plain_wal") as db:
-        try:
-            db.set_commit_protocol("cwal")
-        except zova.ZovaError as error:
-            if error.status_name == "ZOVA_UNSUPPORTED_ZOVA_VERSION":
-                _fail_if_cwal_required()
-                return
-            raise
+    with zova.Database.create(path) as db:
         db.exec("create table rows(x); insert into rows values (1)")
         _expect_status(lambda: db.export_bootstrap(bootstrap), "ZOVA_MISUSE")
         db.enable_replication(min_cut_interval_ms=5)

@@ -1,7 +1,7 @@
 //! Where a Zova file may live (#296, D10): on a local writable filesystem,
 //! read-only on read-only media or in a read-only directory, and never on a
 //! network filesystem, whose locks and shared mappings are not coherent
-//! across hosts. CWAL and plain WAL follow the same rules, and neither falls
+//! across hosts. Nothing falls
 //! back to a rollback journal. On Windows CWAL needs more of its place
 //! (`requireCwal`, #304).
 //!
@@ -32,6 +32,10 @@ pub const Location = union(enum) {
 /// Test builds only: the location `classify` reports instead of looking.
 pub var test_override: if (builtin.is_test) ?Location else void = if (builtin.is_test) null else {};
 
+/// Test builds only: the file, by the end of its path, that `classifyParent`
+/// reports on a network share, whatever directory it is in.
+pub var test_network_file: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {};
+
 /// Classify the directory `dir_path` (`""` is the current directory).
 /// Clears this thread's detail (`takeDetail`).
 pub fn classify(dir_path: []const u8) Error!Location {
@@ -53,6 +57,9 @@ pub fn classify(dir_path: []const u8) Error!Location {
 
 /// Classify the directory holding the file `path`.
 pub fn classifyParent(path: []const u8) Error!Location {
+    if (builtin.is_test) if (test_network_file) |name| {
+        if (std.mem.endsWith(u8, path, name)) return .{ .network = "nfs" };
+    };
     return classify(std.fs.path.dirname(path) orelse "");
 }
 
@@ -72,6 +79,15 @@ pub fn requireWritableLocal(path: []const u8) Error!void {
             setDetail(error.ReadOnly, "the directory {s} is not writable", .{dir});
             return error.ReadOnly;
         },
+    }
+}
+
+/// Refuse a set's store file at `path` on a network filesystem with
+/// `UnsupportedFilesystem`, for a read-only open too.
+pub fn refuseNetwork(path: []const u8) Error!void {
+    switch (try classifyParent(path)) {
+        .network => |name| return networkError(std.fs.path.dirname(path) orelse ".", name),
+        else => {},
     }
 }
 
@@ -119,7 +135,7 @@ pub var test_cwal_place: if (builtin.is_test) ?CwalPlace else void = if (builtin
 ///   file would be too long for Windows. So it fails here, not halfway
 ///   through a commit or an enable.
 ///
-/// Plain WAL has neither limit. Nothing to check on other platforms.
+/// Nothing to check on other platforms.
 pub fn requireCwal(path: []const u8, role: CwalRole) Error!void {
     var name: [64]u8 = undefined;
     const place: CwalPlace = place: {
@@ -130,7 +146,7 @@ pub fn requireCwal(path: []const u8, role: CwalRole) Error!void {
         break :place try windows.cwalPlace(path, &name);
     };
     if (!std.ascii.eqlIgnoreCase(place.file_system, "NTFS")) {
-        setDetail(error.UnsupportedFilesystem, "{s} is on {s}; a CWAL set on Windows needs NTFS (plain WAL does not)", .{ path, place.file_system });
+        setDetail(error.UnsupportedFilesystem, "{s} is on {s}; a CWAL set on Windows needs NTFS", .{ path, place.file_system });
         return error.UnsupportedFilesystem;
     }
     if (place.path_len > cwalPathMax(role)) {
