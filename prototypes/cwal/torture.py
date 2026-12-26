@@ -1556,6 +1556,13 @@ ENF_OUTSIDERS = [("none (control)", lambda d: "ok")] + \
     [(f"{m}-shm deleted", lambda d, m=m: (os.path.exists(os.path.join(d, m + "-shm")) and os.remove(os.path.join(d, m + "-shm"))) or "ok") for m in ENF_MEMBERS]
 
 
+def touch_main(d):
+    """A store that a plain connection wrote while the set was closed counts as
+    replaced, and the open refuses it (#631), unless main changed as well. The
+    cases that are about what such a write leaves behind change main's time."""
+    os.utime(os.path.join(d, "main.db"))
+
+
 def enforce_crashed(work, ks):
     """Crash a writer at each write-wal event k (some leave a torn set),
     let each outsider act, reopen. Fails on a silent tear, on a refusal
@@ -1573,6 +1580,8 @@ def enforce_crashed(work, ks):
                 # ncheck opens alone, so it runs (and reports) recovery.
                 torn = "recovery=rollback" in run(["ncheck", d, "--files", 3]).stdout
             act(d)
+            if oname.startswith("plain"):
+                touch_main(d)
             before = wal_sizes(d)
             outcome, detail = enforce_reopen(d, acked)
             if outcome == "refused" and wal_sizes(d) != before:
@@ -1625,6 +1634,10 @@ def enforce_journal_and_meta(work):
     for m in ENF_MEMBERS:
         d, acked = enforce_set(work, f"jm-{m}")
         r = plain_sql(os.path.join(d, m), "pragma journal_mode=delete")
+        if m != "main.db":
+            outcome, detail = enforce_reopen(d, acked)
+            out.append((f"{m} alone written while closed", outcome == "refused" and "changed outside Zova" in detail, r, outcome, detail))
+            touch_main(d)
         outcome, detail = enforce_reopen(d, acked)
         out.append((f"{m} left in delete mode, then opened", outcome == "ok", r, outcome, detail))
     d, acked = enforce_set(work, "jm-held")
@@ -1632,6 +1645,7 @@ def enforce_journal_and_meta(work):
     con.execute("pragma journal_mode=delete").fetchall()
     con.execute("begin")
     con.execute("select count(*) from sqlite_schema").fetchall()
+    touch_main(d)
     w = run(["nwriter", d, "--files", 3, "--rounds", 2])
     con.execute("commit")
     con.close()
@@ -1664,6 +1678,7 @@ def enforce_journal_and_meta(work):
         for what, sql in (("marker row changed", f"update {mk} set txn = txn + 1000 where k = 0"), ("marker table dropped", f"drop table {mk}")):
             d, acked = enforce_set(work, f"mk-{m}-{what}")
             r = plain_sql(os.path.join(d, m), sql)
+            touch_main(d)
             outcome, detail = enforce_reopen(d, acked)
             out.append((f"{m} {what} by plain conn", outcome != "TORN" and "no such table" not in r, r, outcome, detail))
     return out
