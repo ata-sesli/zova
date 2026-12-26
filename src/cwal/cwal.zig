@@ -268,6 +268,22 @@ pub const fault = struct {
     /// (`truncateDurably`, #370): "recover-truncate-unsynced",
     /// "fence-truncate-unsynced", "discard-truncate-unsynced" and
     /// "rollback-truncate-unsynced".
+    /// A member file's stamp while the set is open (`LiveStamp`, #631):
+    /// "live-unseen" (a change that a stamp shows after a death is ignored),
+    /// "live-with-main" (it counts although main changed too), "live-kept" (a
+    /// checkpoint writes the file under its old stamp), "live-unsynced" (the
+    /// stamp's end stays in memory), "live-sync-once" (a failed sync of it is
+    /// not repeated), "live-partial-unsynced" (an incomplete checkpoint leaves
+    /// no stamp), "live-partial-copied" (its failed sync counts as done),
+    /// "live-any-sum" (a torn stamp counts), "live-any-who" (a handle stamps
+    /// the slot of a store it does not have), "live-early" (stamps from before
+    /// another build count once an open began), "live-file-listed" (a store
+    /// that only main's WAL lists is not compared), "live-elsewhere" (the
+    /// stamps count after another name's commits), "live-restored-kept" (an
+    /// open keeps a stamp its file does not match), and stamps that outlive a
+    /// slot's store ("live-slot-kept"), a relocation ("live-accepted-kept"), a
+    /// protection change ("live-protection-kept") and a standby's new
+    /// incarnation ("live-incarnation-kept").
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -332,7 +348,8 @@ pub const fault = struct {
     /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
     /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
-    /// is the marker update of one member (#659).
+    /// is the marker update of one member (#659), sync-snap the write of
+    /// `-cwal-snap` to the disk (#631).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -2186,7 +2203,9 @@ pub const test_delay = struct {
     /// attempted-m (m's nBackfillAttempted about to be lowered),
     /// slot-locked (an open holds a writer slot's byte and has not looked
     /// whether a dead writer's commit is still in it), open-sqlite (an open
-    /// has its writer slot, SQLite not open yet).
+    /// has its writer slot, SQLite not open yet), live-unsynced,
+    /// live-unknown and live-known (a file's `LiveStamp` ended in memory, on
+    /// the disk too, and set anew, #631).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -2463,6 +2482,9 @@ fn ioRead(file: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: 
 /// changed in a copy, in one write, so no write leaves 2 on disk.
 fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.kind == .main_db) if (connFor(f)) |conn| {
+        conn.liveChanging(f.member) catch return c.SQLITE_IOERR_WRITE;
+    };
     if (f.protected) {
         if (versionRange(offset, @intCast(amount))) |range| {
             const copy = std.heap.c_allocator.alloc(u8, @intCast(amount)) catch return c.SQLITE_IOERR_NOMEM;
@@ -2540,6 +2562,9 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
 
 fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.kind == .main_db) if (connFor(f)) |conn| {
+        conn.liveChanging(f.member) catch return c.SQLITE_IOERR_TRUNCATE;
+    };
     fault.event("truncate");
     if (fault.shouldFail("truncate")) return c.SQLITE_IOERR_TRUNCATE;
     // Model truncation as ordered after earlier writes to the file, and
@@ -2552,6 +2577,18 @@ fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_in
 }
 
 fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
+    const f = asFile(file);
+    const rc = syncFile(file, flags);
+    if (f.kind == .main_db) if (connFor(f)) |conn| {
+        // A sync that failed took the error with it: another one would
+        // succeed without the lost writes.
+        conn.db_unsynced &= ~slotBit(f.member);
+        if (rc == c.SQLITE_OK) conn.liveKnown(f.member);
+    };
+    return rc;
+}
+
+fn syncFile(file: [*c]c.sqlite3_file, flags: c_int) c_int {
     const f = asFile(file);
     fault.event("sync");
     if (fault.shouldFail(switch (f.kind) {
@@ -2707,6 +2744,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             // it releases the lock: the counter includes a live process
             // exactly while it holds the lock (see resetCheckpointers).
             test_delay.point("ckpt-pre-dec");
+            cn.syncPartialCheckpoint(f);
             cn.ckpt_ex[f.member] = false;
             _ = @atomicRmw(u64, &cn.snap.?.ckpt, .Sub, 1, .seq_cst);
             test_delay.point("ckpt-post-dec");
@@ -3109,6 +3147,50 @@ pub const FileStamp = extern struct {
     }
 };
 
+/// What a member's database file must be while its set is open, or after its
+/// last process died (#631). Only a checkpoint changes the file. Before its
+/// first write the stamp becomes unknown, on the disk too, and once the file
+/// is synced it shows the new size and time, while the checkpoint lock still
+/// keeps other checkpoints out. So a stamp that counts is never older than
+/// the file, whatever a power loss keeps of the page.
+pub const LiveStamp = extern struct {
+    size: u64 = 0,
+    mtime_ns: i64 = 0,
+    /// `whoOf` the file's path. A handle that has not seen a membership change
+    /// yet can still checkpoint the store that had the slot before.
+    who: u64 = 0,
+    /// `sumOf` the rest, or one of the values below.
+    sum: u64 = unknown,
+
+    /// Shows nothing, and so does the disk.
+    const unknown: u64 = 0;
+    /// Shows nothing, but the disk may still show the stamp before.
+    const unsynced: u64 = 1;
+
+    fn of(stamp: FileStamp, who: u64) LiveStamp {
+        var live: LiveStamp = .{ .size = stamp.size, .mtime_ns = @truncate(@as(i128, stamp.mtime_sec) * std.time.ns_per_s + stamp.mtime_nsec), .who = who };
+        live.sum = live.sumOf();
+        return live;
+    }
+
+    fn sumOf(live: LiveStamp) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&live)[0..@offsetOf(LiveStamp, "sum")]) | 2;
+    }
+
+    fn known(live: LiveStamp) bool {
+        return live.sum == live.sumOf() or fault.mutated("live-any-sum") and live.sum > unsynced;
+    }
+
+    fn shows(live: LiveStamp, now: FileStamp) bool {
+        const other: LiveStamp = .of(now, live.who);
+        return live.size == other.size and live.mtime_ns == other.mtime_ns;
+    }
+
+    fn whoOf(path: []const u8) u64 {
+        return std.hash.Wyhash.hash(1, path);
+    }
+};
+
 /// Header and checkpoint info of a member's wal-index (`-shm`), read raw:
 /// the first connection to open the member truncates it.
 const ShmHead = [136]u8;
@@ -3205,6 +3287,8 @@ fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!?*c.sqlite3 {
         return null;
     }
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    // What it writes stays in the WAL, so the file keeps its `LiveStamp`.
+    _ = c.sqlite3_wal_autocheckpoint(db, 0);
     _ = c.sqlite3_busy_timeout(db, wait_ms);
     if (c.sqlite3_exec(db, "pragma locking_mode=exclusive", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     return switch (c.sqlite3_exec(db, "select count(*) from sqlite_schema", null, null, null) & 0xff) {
@@ -3644,9 +3728,10 @@ pub const SnapPage = extern struct {
     /// finds another value refuses the set: another process runs a build
     /// with an incompatible page.
     layout: u32,
-    /// 1 when the last handle closed (`close`, with no window open and no
-    /// member fenced) rather than died; cleared by the next opener that is
-    /// alone, before it shares `-alive`. See `recover`.
+    /// `closed_cleanly` when the last handle closed (`close`, with no window
+    /// open and no member fenced) rather than died; the next opener that is
+    /// alone clears it before it shares `-alive`. See `recover`. `stamps_live`
+    /// from then on: `live` counts. 0 if neither holds.
     clean: u32,
     /// Members of `present` a bind added that its activation has not
     /// committed yet (#295 section 4.1): attached by every handle, routed
@@ -3666,7 +3751,12 @@ pub const SnapPage = extern struct {
     /// handles, zero on any other set. The durable state is the replication
     /// state file (`repl_state.zig`).
     repl: ReplShared,
+    /// Per slot, its member file while the set is open (#631).
+    live: [max_members]LiveStamp,
 };
+
+const closed_cleanly: u32 = 1;
+const stamps_live: u32 = 2;
 
 /// The shared page's replication fields (layout 7): `repl_source.Shared`.
 const ReplShared = repl_source.Shared;
@@ -3677,7 +3767,27 @@ const snap_page_size = 16384;
 /// 7: `repl` (#358), so that a build without replication never shares a
 /// replicated set's page. 8: `Data.holds` (#401). 9: the cut announcement
 /// and owed tokens in `repl` (#411). 10: export pins in `repl` (#414).
-pub const snap_layout: u32 = 10;
+/// 11: `live` (#631); the rest is as in 10.
+pub const snap_layout: u32 = 11;
+
+/// What a page that no process has open says about how its last one ended.
+const Ended = enum {
+    /// Nothing: a death, a power loss, or a build with another layout.
+    unknown,
+    /// By a clean close: `stamps` counts, and so does `ctr`.
+    closed,
+    /// By a death: `live` counts.
+    died,
+
+    fn of(page: *const SnapPage) Ended {
+        const clean = @atomicLoad(u32, &page.clean, .seq_cst);
+        return switch (@atomicLoad(u32, &page.layout, .seq_cst)) {
+            snap_layout => if (clean == closed_cleanly) .closed else if (clean == stamps_live) .died else .unknown,
+            10 => if (clean == closed_cleanly) .closed else .unknown,
+            else => .unknown,
+        };
+    }
+};
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -3701,6 +3811,7 @@ comptime {
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 10288);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 12024);
     std.debug.assert(@sizeOf(ReplShared) == 656);
+    std.debug.assert(@offsetOf(SnapPage, "live") == 12680 and @sizeOf(LiveStamp) == 32);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 12304);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
@@ -4526,9 +4637,14 @@ pub const Conn = struct {
     relocation: ?*Relocation = null,
     /// The set was closed cleanly before this handle recovered it alone.
     began_clean: bool = false,
-    /// Stores whose file something other than Zova changed since that close
-    /// (`changedOutside`), which a relocation accepts.
+    /// How the last process ended before that recovery.
+    ended: Ended = .unknown,
+    /// Stores whose file something other than Zova changed since then
+    /// (`checkChanged`), which a relocation accepts.
     changed: u32 = 0,
+    /// Members whose database file has writes of this handle that no sync
+    /// followed yet.
+    db_unsynced: u32 = 0,
     /// Slots a relocation found unproven (`Relocation.unchanged`) and has
     /// not saved the path of: a close leaves them the stamp they had, if
     /// `changed` has them, or none, so that the next relocation finds them
@@ -5068,7 +5184,7 @@ pub const Conn = struct {
         // opener that is alone may skip reading the markers if no member
         // file changed since (`recover`).
         if (conn.alone_held) if (conn.snap) |page| {
-            if (conn.stampMembers(page)) @atomicStore(u32, &page.clean, 1, .seq_cst);
+            if (conn.stampMembers(page)) @atomicStore(u32, &page.clean, closed_cleanly, .seq_cst);
             if (hooks) snap_model.written(conn.snap_fd, page);
         };
         if (conn.snap) |page| {
@@ -6548,10 +6664,18 @@ pub const Conn = struct {
         if (fault.mutated("changed-elsewhere")) return true;
         try conn.mapSnap();
         const page = conn.snap.?;
-        if (@atomicLoad(u32, &page.layout, .seq_cst) != snap_layout or @atomicLoad(u32, &page.clean, .seq_cst) != 1) return true;
-        if (@atomicLoad(u64, &page.stamps_sum, .seq_cst) == 0) return true;
+        if (Ended.of(page) == .unknown) return true;
+        var shown = @atomicLoad(u64, &page.stamps_sum, .seq_cst) != 0;
+        const live = @atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-elsewhere");
+        if (live) for (&page.live) |*stamp| {
+            if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) shown = true;
+        };
+        if (!shown) return true;
         conn.log("a store was claimed by {s} since the last close", .{record.path});
         @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
+        if (live) for (&page.live) |*stamp| {
+            if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
+        };
         if (!fault.mutated("forgotten-unsynced")) {
             try conn.syncSnap();
         } else if (hooks) snap_model.written(conn.snap_fd, page);
@@ -6617,6 +6741,8 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         try writeOwner(fd, full, id);
+        // The slot may still show the store that had it before.
+        if (!fault.mutated("live-slot-kept")) try conn.liveForget(s, full);
         test_delay.hit("bind-recorded");
     }
 
@@ -6903,19 +7029,19 @@ pub const Conn = struct {
         const p = conn.snap.?;
         // Read and clear the clean-close flag before recovery: from here
         // until this handle's last close, a death leaves it clear.
-        const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
+        const ended: Ended = .of(p);
+        const clean = ended == .closed;
         conn.began_clean = clean;
-        conn.changed = if (clean) conn.changedOutside(p) else 0;
-        if (conn.changed != 0 and conn.relocation == null) {
-            // The flag stays, so that the next open answers the same.
-            store_changed.set(conn.paths[@ctz(conn.changed)]);
-            store_changed_standby = conn.replica;
-            return conn.refuseRecovery("a store's file was changed outside Zova", @atomicLoad(u64, &p.ctr, .seq_cst));
-        }
+        conn.ended = ended;
+        conn.changed = 0;
+        try conn.checkChanged();
+        // The stamps of another layout's page are no stamps. They are gone
+        // from the disk before `clean` can say that they count.
+        if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) p.live = @splat(.{});
         if ((clean or fault.mutated("reset-unclean")) and conn.relocation == null and (conn.unrecorded | conn.owned_elsewhere != 0 or fault.mutated("reset-without-record"))) try conn.restoreReset();
         // `acceptChanged` clears the flag for a store that was changed.
         const kept = conn.changed != 0 and !fault.mutated("changed-flag-early");
-        if (!kept) @atomicStore(u32, &p.clean, 0, .seq_cst);
+        if (!kept) @atomicStore(u32, &p.clean, if (conn.changed != 0) 0 else conn.openedClean(), .seq_cst);
         // The cleared flag reaches the disk before any commit can take a
         // number (#561). The page is a shared mapping: writeback stores its
         // OS pages in any order, so a power loss could otherwise keep an
@@ -6933,11 +7059,13 @@ pub const Conn = struct {
             // A relocation's recovery drops no commit and writes no database
             // file, so after one that failed the stamps still show which
             // files are as the last close left them.
-            if (conn.relocation != null and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, 1, .seq_cst);
+            if (conn.relocation != null and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, closed_cleanly, .seq_cst);
             return err;
         };
+        try conn.settleLive(clean);
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
-        if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
+        const layout = @atomicLoad(u32, &p.layout, .seq_cst);
+        if (layout != snap_layout and layout != 10) {
             // Another layout's header: its counters mean something else.
             @atomicStore(u64, &p.ctr, 0, .seq_cst);
             @atomicStore(u64, &p.ckpt, 0, .seq_cst);
@@ -6961,11 +7089,36 @@ pub const Conn = struct {
         @atomicStore(u32, &p.pending, conn.pending, .seq_cst);
         @atomicStore(u64, &p.generation, 0, .seq_cst);
         @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
+        if (conn.changed == 0) @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
         // A holder that died mid-update left `seq` odd.
         @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
         if (hooks) snap_model.written(conn.snap_fd, p);
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+    }
+
+    /// Refuse a set with a store that something other than Zova changed since
+    /// its last process ended, or let a relocation decide (`changed`). Nothing
+    /// is written, so the next open answers the same.
+    fn checkChanged(conn: *Conn) Error!void {
+        const p = conn.snap.?;
+        conn.changed |= switch (conn.ended) {
+            .unknown => 0,
+            .closed => conn.changedOutside(p),
+            .died => conn.changedSinceDeath(p),
+        };
+        if (conn.changed == 0 or conn.relocation != null) return;
+        store_changed.set(conn.paths[@ctz(conn.changed)]);
+        store_changed_standby = conn.replica;
+        return conn.refuseRecovery("a store's file was changed outside Zova", @atomicLoad(u64, &p.ctr, .seq_cst));
+    }
+
+    /// `clean` of a set that this handle opens alone, until it is recovered:
+    /// a death meanwhile leaves the stamps that count now.
+    fn openedClean(conn: *Conn) u32 {
+        const p = conn.snap.?;
+        const live = conn.ended != .unknown and @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout;
+        return if (live or fault.mutated("live-early")) stamps_live else 0;
     }
 
     /// The stores whose file has another size or modification time than the
@@ -6991,6 +7144,117 @@ pub const Conn = struct {
         return if (fault.mutated("changed-unseen")) 0 else changed;
     }
 
+    /// `changedOutside` of a set whose last process died: the stores whose
+    /// file differs from its stamp in `live`, although main's equals its own.
+    /// A stamp that is unknown shows nothing: its file was being checkpointed.
+    fn changedSinceDeath(conn: *Conn, page: *const SnapPage) u32 {
+        const main = os.fileStamp(conn.paths[0].ptr) orelse return 0;
+        if ((!page.live[0].known() or !page.live[0].shows(main)) and !fault.mutated("live-with-main")) return 0;
+        var changed: u32 = 0;
+        for (1..max_members) |i| {
+            if (!conn.has(i) or !page.live[i].known()) continue;
+            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
+            if (!page.live[i].shows(now)) changed |= slotBit(i);
+        }
+        return if (fault.mutated("live-unseen")) 0 else changed;
+    }
+
+    /// Member `i`'s database file is about to change: a checkpoint holds its
+    /// lock, or this handle has the set alone.
+    fn liveChanging(conn: *Conn, i: usize) Error!void {
+        const p = conn.snap orelse return;
+        conn.db_unsynced |= slotBit(i);
+        if (fault.mutated("live-kept")) return;
+        const who = LiveStamp.whoOf(conn.paths[i]);
+        for (&p.live, 0..) |*stamp, j| {
+            // Another handle may have the store under another spelling of its
+            // path, so the slot's own stamp goes in any case.
+            if (j == i or stamp.who == who) try conn.liveUnknown(stamp);
+        }
+    }
+
+    /// Make `stamp` unknown, on the disk too, unless it is.
+    fn liveUnknown(conn: *Conn, stamp: *LiveStamp) Error!void {
+        if (@atomicLoad(u64, &stamp.sum, .seq_cst) == LiveStamp.unknown) return;
+        // A death or a failed sync in between leaves `unsynced`, so that the
+        // next caller syncs again.
+        @atomicStore(u64, &stamp.sum, if (fault.mutated("live-sync-once")) LiveStamp.unknown else LiveStamp.unsynced, .seq_cst);
+        test_delay.hit("live-unsynced");
+        if (!fault.mutated("live-unsynced")) {
+            try conn.syncSnap();
+        } else if (hooks) snap_model.written(conn.snap_fd, conn.snap.?);
+        @atomicStore(u64, &stamp.sum, LiveStamp.unknown, .seq_cst);
+        test_delay.hit("live-unknown");
+    }
+
+    /// Member `i`'s database file is synced, and nothing else changes it now.
+    fn liveKnown(conn: *Conn, i: usize) void {
+        const p = conn.snap orelse return;
+        const stamp = &p.live[i];
+        const who = LiveStamp.whoOf(conn.paths[i]);
+        if (stamp.who != who and !fault.mutated("live-any-who")) return;
+        const now: LiveStamp = .of(os.fileStamp(conn.paths[i].ptr) orelse return, who);
+        stamp.size = now.size;
+        stamp.mtime_ns = now.mtime_ns;
+        if (fault.mutated("live-any-who")) stamp.who = who;
+        @atomicStore(u64, &stamp.sum, now.sum, .seq_cst);
+        if (hooks) snap_model.written(conn.snap_fd, p);
+        test_delay.hit("live-known");
+    }
+
+    /// Slot `s` has, or is about to get, the store at `path`, whose file
+    /// something other than a checkpoint changes: a bind, a relocation or a
+    /// change of its protection. It has no stamp until its next checkpoint.
+    pub fn liveForget(conn: *Conn, s: usize, path: []const u8) Error!void {
+        const p = conn.snap orelse return;
+        const who = LiveStamp.whoOf(path);
+        for (&p.live, 0..) |*stamp, j| {
+            if (j != s and stamp.who != who) continue;
+            try conn.liveUnknown(stamp);
+            stamp.who = if (j == s) who else 0;
+        }
+    }
+
+    /// The checkpoint of `f`'s member ends with copied pages that SQLite did
+    /// not sync, since a reader kept it from copying every frame. Sync them,
+    /// or a death would leave the file without a stamp. If that fails, a later
+    /// sync would not report the lost writes, so SQLite copies every frame
+    /// again: it still has the checkpoint lock, and any reader can use a lower
+    /// nBackfill.
+    fn syncPartialCheckpoint(conn: *Conn, f: *File) void {
+        if (conn.db_unsynced & slotBit(f.member) == 0 or fault.mutated("live-partial-unsynced")) return;
+        if (ioSync(@ptrCast(f), if (os.full_fsync) c.SQLITE_SYNC_FULL else c.SQLITE_SYNC_NORMAL) == c.SQLITE_OK or fault.mutated("live-partial-copied")) return;
+        const attempted = conn.attemptedOf(f.member) orelse return;
+        const backfill: *u32 = @ptrFromInt(@intFromPtr(attempted) - 128 + 96);
+        @atomicStore(u32, backfill, 0, .seq_cst);
+        conn.log("member {d}: sync after a partial checkpoint failed, nBackfill 0", .{f.member});
+    }
+
+    /// Recovery is done, and this handle still has the set alone: `live` gets
+    /// this handle's paths. A stamp that its file does not match goes, or a
+    /// later death would show a change that this open has accepted, as with a
+    /// set restored as a whole. After a clean close, a file as that close left
+    /// it gets the stamp it lacks, if its checkpoint was complete, and so
+    /// synced.
+    fn settleLive(conn: *Conn, clean: bool) Error!void {
+        const p = conn.snap.?;
+        const proven = clean and p.stamps_sum == stampsSum(&p.stamps);
+        for (&p.live, 0..) |*stamp, i| {
+            // `acceptChanged` drops the stamp of a store that was changed.
+            if (!conn.has(i) or conn.changed & slotBit(i) != 0) continue;
+            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
+            const right = stamp.known() and stamp.shows(now);
+            if (!right) {
+                if (stamp.known() and fault.mutated("live-restored-kept")) continue;
+                try conn.liveUnknown(stamp);
+            }
+            const who = LiveStamp.whoOf(conn.paths[i]);
+            const complete = proven and now.sameContent(p.stamps[i]) and !conn.keepsWalFrames(i);
+            if (stamp.who == who and right) continue;
+            stamp.* = if (right or complete) .of(now, who) else .{ .who = who };
+        }
+    }
+
     /// A relocation takes stores that something other than Zova changed, and
     /// checked them. A source history cannot go on from them: the standbys
     /// may have commits that such a file lacks (F10). The interruption is
@@ -7002,12 +7266,19 @@ pub const Conn = struct {
             r.invalidate(.discontinuity, @ctz(conn.changed)) catch return error.Io;
         };
         test_delay.hit("changed-accepted");
-        @atomicStore(u32, &conn.snap.?.clean, 0, .seq_cst);
+        for (0..max_members) |i| {
+            if (conn.changed & slotBit(i) != 0 and !fault.mutated("live-accepted-kept")) try conn.liveForget(i, conn.paths[i]);
+        }
+        const p = conn.snap.?;
+        @atomicStore(u32, &p.clean, 0, .seq_cst);
         try conn.syncSnap();
+        @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
+        if (hooks) snap_model.written(conn.snap_fd, p);
     }
 
     /// Write `-cwal-snap`'s mapping to the disk.
     fn syncSnap(conn: *Conn) Error!void {
+        if (fault.shouldFail("sync-snap")) return error.Io;
         os.syncMapping(@ptrCast(@alignCast(conn.snap.?)), snap_page_size, conn.snap_fd) catch return error.Io;
         if (hooks) snap_model.synced(conn.snap_fd, conn.snap.?);
     }
@@ -7088,6 +7359,8 @@ pub const Conn = struct {
             }
         }
         try conn.addWalListed(&owners);
+        // The list has the stores that a process bound before it died.
+        if (!fault.mutated("live-file-listed")) try conn.checkChanged();
         if (conn.relocation) |r| r.verify(r, conn, &owners) catch |err| {
             r.refused = true;
             return err;
@@ -13025,7 +13298,7 @@ pub threadlocal var marker_reset: StorePath = .{};
 
 /// The store that made this thread's last recovery fail with
 /// `ProtocolViolation`: something other than Zova changed its file since the
-/// set was closed (#631).
+/// set's last process ended (#631).
 pub threadlocal var store_changed: StorePath = .{};
 /// Whether that set is a standby.
 pub threadlocal var store_changed_standby: bool = false;

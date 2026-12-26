@@ -1130,8 +1130,8 @@ test "#631 mutation changed-elsewhere: a store that this set wrote under another
 
 /// The directory of a replication source is moved, a store is touched, and
 /// a relocation accepts the stores at their new paths. Whether the history is
-/// interrupted then.
-fn movedAndTouched() !bool {
+/// interrupted then. `opened_first`: an open failed in between.
+fn movedAndTouched(opened_first: bool) !bool {
     var set = try Set.init();
     defer set.deinit();
     {
@@ -1151,6 +1151,8 @@ fn movedAndTouched() !bool {
     }
     for (names.items) |name| try set.rename(name, try std.fmt.allocPrint(set.arena.allocator(), "moved/{s}", .{name}));
     set.main = try set.path("moved/main.zova");
+    // An open that finds no store at its old path keeps what shows the change.
+    if (opened_first) try testing.expect(std.meta.isError(Database.open(set.main)));
     try touch(&set, "moved/objects.zova");
     _ = try Database.relocateStores(set.main, &.{
         .{ .kind = .object, .path = try set.path("moved/objects.zova") },
@@ -1161,14 +1163,14 @@ fn movedAndTouched() !bool {
 
 test "#631 a store that was changed after a source's directory was moved interrupts the history" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try testing.expect(try movedAndTouched());
+    for ([_]bool{ false, true }) |opened_first| try testing.expect(try movedAndTouched(opened_first));
 }
 
 test "#631 mutation changed-after-move: the history of a moved source goes on over a changed store" {
     if (!cwal_set.available) return error.SkipZigTest;
     setMutation("changed-after-move");
     defer setMutation("");
-    try testing.expect(!try movedAndTouched());
+    try testing.expect(!try movedAndTouched(false));
 }
 
 /// End the first open after `underAnotherName` at its event `at`, by a kill
@@ -1296,4 +1298,816 @@ test "#631 another database's bind that died while main was away is no change ou
     } else return error.SweepTooLong;
     std.debug.print("#631 a dead bind elsewhere: {d} opens, {d} refusals\n", .{ opens, refusals });
     try testing.expect(opens > 0 and refusals > 0);
+}
+
+// ---------------------------------------------------------------------------
+// The same after a killed process or a power loss: `-cwal-snap` also shows
+// each file as the last checkpoint left it (#631)
+// ---------------------------------------------------------------------------
+
+const Kill = struct {
+    /// The commit writes all files, not the object store alone.
+    cross: bool = false,
+    checkpoint: bool = false,
+};
+
+/// Child: end here, as if killed, or with its power lost.
+fn die() error{StillAlive} {
+    cwal_child.setHooks(&.{.{ "CWAL_KILL", "test-die" }});
+    cwal.test_delay.hit("test-die");
+    return error.StillAlive;
+}
+
+/// Child: commit "later", and die with the set open.
+fn commitAndDie(main: [:0]const u8, case: Kill) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    if (case.cross) try commitWith(&db) else _ = try db.putObject("later");
+    if (case.checkpoint) _ = try db.checkpoint(.truncate);
+    return die();
+}
+
+/// Run `body` in a process that dies in `die`, or at a kill point of `env`.
+fn killed(comptime body: anytype, args: anytype, env: []const [2][]const u8) !void {
+    var child = try cwal_child.spawn(body, args, .{ .env = env });
+    try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+}
+
+const wal_files = [_][]const u8{ "objects.zova-wal", "objects.zova-shm" };
+
+/// Put `older.zova` in the object store's place, whose own file, and its WAL
+/// if `take_wal`, get the name `newest.zova`.
+fn putOlder(set: *Set, take_wal: bool) !void {
+    try set.rename("objects.zova", "newest.zova");
+    if (take_wal) for (wal_files, [_][]const u8{ "newest.zova-wal", "newest.zova-shm" }) |name, away| {
+        set.rename(name, away) catch |err| if (err != error.FileNotFound) return err;
+    };
+    try set.rename("older.zova", "objects.zova");
+}
+
+fn putNewest(set: *Set, take_wal: bool) !void {
+    try set.rename("newest.zova", "objects.zova");
+    if (take_wal) for (wal_files, [_][]const u8{ "newest.zova-wal", "newest.zova-shm" }) |name, away| {
+        set.rename(away, name) catch |err| if (err != error.FileNotFound) return err;
+    };
+}
+
+test "#631 an older copy of a store is refused after a kill, and its own file put back opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (0..8) |n| {
+        const case: Kill = .{ .cross = n & 1 != 0, .checkpoint = n & 2 != 0 };
+        const take_wal = n & 4 != 0;
+        errdefer std.debug.print("#631 after a kill, {any}, WAL {s}\n", .{ case, if (take_wal) "away" else "kept" });
+        var set = try Set.init();
+        defer set.deinit();
+        try copy(&set, "objects.zova", "older.zova");
+        try killed(commitAndDie, .{ set.main, case }, &.{});
+        try putOlder(&set, take_wal);
+        try expectChanged(&set);
+        try putNewest(&set, take_wal);
+        if (case.cross) try expectRows(set.main, 2) else try testing.expect(try hasObject(&set, "later"));
+        // The check goes on from here.
+        try touch(&set, "objects.zova");
+        try expectChanged(&set);
+    }
+}
+
+/// After a kill the object store is an older copy without a WAL.
+fn olderAfterKill(set: *Set, case: Kill) !void {
+    try copy(set, "objects.zova", "older.zova");
+    try killed(commitAndDie, .{ set.main, case }, &.{});
+    try putOlder(set, true);
+}
+
+test "#631 mutation live-unseen: after a kill the set opens without the later object" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("live-unseen");
+    defer setMutation("");
+    for ([_]bool{ false, true }) |checkpoint| {
+        var set = try Set.init();
+        defer set.deinit();
+        try olderAfterKill(&set, .{ .checkpoint = checkpoint });
+        try testing.expect(!try hasObject(&set, "later"));
+    }
+}
+
+test "#631 relocateStores with the present path accepts an older store after a kill" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |checkpoint| {
+        var set = try Set.init();
+        defer set.deinit();
+        try olderAfterKill(&set, .{ .checkpoint = checkpoint });
+        try expectChanged(&set);
+        _ = try acceptObjects(&set);
+        try testing.expect(!try hasObject(&set, "later"));
+        try commitAll(set.main);
+        try expectRows(set.main, 2);
+        try killed(commitAndDie, .{ set.main, Kill{ .cross = true } }, &.{});
+        try expectRows(set.main, 3);
+        try touch(&set, "objects.zova");
+        try expectChanged(&set);
+    }
+}
+
+// A documented limit: a relocation rolls nothing back.
+test "#631 an older store is not accepted if the commit it lacks also wrote main" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try olderAfterKill(&set, .{ .cross = true });
+    try expectChanged(&set);
+    try testing.expectError(error.CommitSetNeedsRepair, acceptObjects(&set));
+    try expectChanged(&set);
+    try putNewest(&set, true);
+    try expectRows(set.main, 2);
+}
+
+const AfterKill = enum { nothing, direct_open, renamed, copied_with_time, restored_whole };
+
+fn harmlessAfterKill(what: AfterKill, checkpoint: bool) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    const backups = [_][]const u8{ "b-main.zova", "b-objects.zova", "b-images.zova" };
+    for (member_files, backups) |name, backup| try copyWithTime(&set, name, backup);
+    try killed(commitAndDie, .{ set.main, Kill{ .cross = true, .checkpoint = checkpoint } }, &.{});
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    switch (what) {
+        .nothing => {},
+        .direct_open => for ([_]bool{ true, false }) |read_only| {
+            try testing.expectError(error.BoundStoreInvalid, Database.openWithOptions(set.objects, .{ .read_only = read_only }));
+        },
+        .renamed => {
+            try set.rename("objects.zova", "away.zova");
+            try set.rename("away.zova", "objects.zova");
+        },
+        .copied_with_time => {
+            try copyWithTime(&set, "objects.zova", "same.zova");
+            try delete(&set, "objects.zova");
+            try set.rename("same.zova", "objects.zova");
+        },
+        .restored_whole => for (member_files, backups) |name, backup| {
+            for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+                var buffer: [64]u8 = undefined;
+                try delete(&set, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ name, suffix }));
+            }
+            try copy(&set, backup, name);
+        },
+    }
+    const rows: i64 = if (what == .restored_whole) 1 else 2;
+    if (checkpoint) try expectRowsOf(&set, rows);
+    // No stamp from before may be left either once main has a new one.
+    try killed(mainAloneAndDie, .{set.main}, &.{.{ "CWAL_MUTATE", cwal.fault.mutate }});
+    try expectRowsOf(&set, rows + 1);
+    try commitAll(set.main);
+    try expectRowsOf(&set, rows + 2);
+}
+
+/// Child: a commit to main alone, checkpointed.
+fn mainAloneAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.exec("insert into t values (100)");
+    _ = try db.checkpoint(.truncate);
+    return die();
+}
+
+/// `expectRows` without the objects.
+fn expectRowsOf(set: *Set, rows: i64) !void {
+    for ([_]bool{ true, false }) |read_only| {
+        var db = try Database.openWithOptions(set.main, .{ .read_only = read_only });
+        defer db.deinit();
+        var stmt = try db.sqlite_db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        try testing.expectEqual(rows, stmt.columnInt64(0));
+    }
+}
+
+test "#631 a set opens after a kill if no store was changed alone" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(AfterKill)) |what| for ([_]bool{ false, true }) |checkpoint| {
+        errdefer std.debug.print("#631 after a kill: {t}, checkpointed {}\n", .{ what, checkpoint });
+        try harmlessAfterKill(what, checkpoint);
+    };
+}
+
+test "#631 mutations live-with-main and live-restored-kept: a set restored whole after a kill is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setMutation("");
+    for ([_][]const u8{ "live-with-main", "live-restored-kept" }) |mutation| {
+        setMutation(mutation);
+        try testing.expectError(error.CommitSetNeedsRepair, harmlessAfterKill(.restored_whole, true));
+    }
+}
+
+// Documented limits: files that lost nothing, and are refused.
+test "#631 limits: after a kill another program's read, or a copy without its time, is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |copied| {
+        var set = try Set.init();
+        defer set.deinit();
+        try killed(commitAndDie, .{ set.main, Kill{} }, &.{});
+        if (copied) {
+            try copy(&set, "objects.zova", "same.zova");
+            try delete(&set, "objects.zova");
+            try set.rename("same.zova", "objects.zova");
+        } else {
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            var db = try sqlite.Database.open(set.objects);
+            defer db.deinit();
+            try db.exec("select count(*) from sqlite_schema");
+        }
+        try expectChanged(&set);
+        _ = try acceptObjects(&set);
+        try testing.expect(try hasObject(&set, "later"));
+    }
+}
+
+const live_tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+
+/// Child: two sessions with complete and incomplete checkpoints.
+fn checkpointSessions(main: [:0]const u8, images: [:0]const u8) !void {
+    _ = images;
+    for (0..2) |session| {
+        var db = try Database.open(main);
+        defer db.deinit();
+        if (session == 0) try commitWith(&db) else _ = try db.putObject("later");
+        _ = try db.checkpoint(.passive);
+        {
+            var reader = try Database.openWithOptions(main, .{ .read_only = true });
+            defer reader.deinit();
+            try reader.begin();
+            _ = try reader.hasObject(zova.objectId("later"));
+            _ = try db.putObject(if (session == 0) "p" else "q");
+            _ = try db.checkpoint(.passive);
+            try reader.rollback();
+        }
+        _ = try db.checkpoint(.truncate);
+        _ = try db.putObject(if (session == 0) "r" else "s");
+    }
+}
+
+/// Child: the images store leaves the set, another store takes its slot, and
+/// is checkpointed.
+fn membershipSessions(main: [:0]const u8, other: [:0]const u8) !void {
+    for (0..2) |session| {
+        var db = try Database.open(main);
+        defer db.deinit();
+        if (session == 0) {
+            try db.unbindNamedStore(.vector, "images");
+            try db.bindNamedStore(.vector, "images", other);
+        }
+        try commitWith(&db);
+        _ = try db.checkpoint(.passive);
+        try commitWith(&db);
+    }
+}
+
+/// Child: the set becomes a replication source, and stops being one.
+fn protectionSessions(main: [:0]const u8, other: [:0]const u8) !void {
+    _ = other;
+    for ([_]bool{ true, false }) |on| {
+        var db = try Database.open(main);
+        defer db.deinit();
+        if (on) try db.enableReplication(.{}) else try db.disableReplication();
+        try commitWith(&db);
+        _ = try db.checkpoint(.passive);
+        try commitWith(&db);
+    }
+}
+
+/// End `sessions` at each event, by a kill or a power loss, in a set that only
+/// Zova wrote. The first refusal is an error.
+fn liveSweep(comptime sessions: anytype, name: []const u8, mutation: []const u8, seed: ?u64) !void {
+    var ended: usize = 0;
+    var at: usize = 1;
+    while (at < 3000) : (at += 1) {
+        var buffers: [2][24]u8 = undefined;
+        const env = [_][2][]const u8{
+            .{ "CWAL_MUTATE", mutation },
+            .{ "CWAL_CRASH_TAG", live_tags },
+            .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffers[0], "{d}", .{at}) },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{(seed orelse 0) + at}) },
+        };
+        var set = try Set.init();
+        defer set.deinit();
+        const other = try set.path("other.zova");
+        try zova.createVectorStore(other);
+        var child = try cwal_child.spawn(sessions, .{ set.main, other }, .{ .env = env[0..if (seed == null) 3 else 5] });
+        const outcome = try cwal_child.outcome(&child);
+        errdefer if (mutation.len == 0) std.debug.print("#631 {s} ended at event {d}, seed {?d}\n", .{ name, at, seed });
+        try testing.expect(outcome != .failed);
+        for (0..2) |_| {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try db.exec("insert into t values (100)");
+            _ = try db.checkpoint(.passive);
+        }
+        if (outcome == .finished) break;
+        ended += 1;
+    } else return error.SweepTooLong;
+    if (mutation.len != 0) return;
+    std.debug.print("#631 {s}, {s}: {d} ends, no refusal\n", .{ name, if (seed == null) "kill" else "power loss", ended });
+    try testing.expect(ended > 20);
+}
+
+test "#631 a set that only Zova wrote opens after a kill at every event of sessions with checkpoints" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try liveSweep(checkpointSessions, "checkpoints", "", null);
+    try testing.expectError(error.CommitSetNeedsRepair, liveSweep(checkpointSessions, "", "live-kept", null));
+}
+
+test "#631 a set that only Zova wrote opens after a power loss at every event of sessions with checkpoints" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try liveSweep(checkpointSessions, "checkpoints", "", 11);
+}
+
+test "#631 mutation live-unsynced: a power loss brings an older stamp back beside a newer file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.CommitSetNeedsRepair, liveSweep(checkpointSessions, "", "live-unsynced", 11));
+}
+
+test "#631 a set that only Zova wrote opens after a kill or a power loss at every event of a bind in a used slot" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try liveSweep(membershipSessions, "membership", "", null);
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try liveSweep(membershipSessions, "membership", "", 11);
+    try testing.expectError(error.CommitSetNeedsRepair, liveSweep(membershipSessions, "", "live-slot-kept", null));
+}
+
+test "#631 a set that only Zova wrote opens after a kill or a power loss at every event of enabling and disabling replication" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try liveSweep(protectionSessions, "protection", "", null);
+    var rounds: cwal.PowerLossRounds = .init(true, "");
+    while (rounds.next()) |_| try liveSweep(protectionSessions, "protection", "", 11);
+    try testing.expectError(error.CommitSetNeedsRepair, liveSweep(protectionSessions, "", "live-protection-kept", null));
+}
+
+/// Child: a checkpoint that dies at a kill point.
+fn checkpointOnce(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    _ = try db.putObject("later");
+    _ = try db.checkpoint(.passive);
+    return die();
+}
+
+test "#631 a kill between a stamp's end, the file's change and the next stamp refuses nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const at_write: [2][]const u8 = .{ "CWAL_CRASH_TAG", "write-db" };
+    const Point = struct { env: []const [2][]const u8, seen: bool };
+    for ([_]Point{
+        .{ .env = &.{.{ "CWAL_KILL", "live-unsynced" }}, .seen = false },
+        .{ .env = &.{.{ "CWAL_KILL", "live-unknown" }}, .seen = false },
+        .{ .env = &.{ at_write, .{ "CWAL_CRASH_AT", "1" } }, .seen = false },
+        .{ .env = &.{ at_write, .{ "CWAL_CRASH_AT", "2" } }, .seen = false },
+        .{ .env = &.{.{ "CWAL_KILL", "live-known" }}, .seen = true },
+    }) |point| {
+        errdefer std.debug.print("#631 killed at {s} {s}\n", .{ point.env[point.env.len - 1][0], point.env[point.env.len - 1][1] });
+        for ([_]bool{ false, true }) |replaced| {
+            var set = try Set.init();
+            defer set.deinit();
+            try copy(&set, "objects.zova", "older.zova");
+            try killed(checkpointOnce, .{set.main}, point.env);
+            if (replaced and point.seen) {
+                try putOlder(&set, true);
+                try expectChanged(&set);
+                try putNewest(&set, true);
+            }
+            try testing.expect(try hasObject(&set, "later"));
+            try commitAll(set.main);
+            try expectRows(set.main, 2);
+        }
+    }
+}
+
+/// Child: the write of a stamp's end to the disk fails, and with it the
+/// checkpoint. The next one runs, and the power goes.
+fn failedStampSync(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    _ = try db.putObject("later");
+    // The sync at the end of the failed checkpoint would sign the file again.
+    cwal_child.setHooks(&.{.{ "CWAL_FAIL_ALSO", "sync-snap,sync-db" }});
+    if (db.checkpoint(.passive)) |_| return error.TestUnexpectedResult else |_| {}
+    _ = try db.checkpoint(.passive);
+    return die();
+}
+
+fn failedStampSyncs(mutation: []const u8) !void {
+    for (0..40) |seed| {
+        var buffer: [24]u8 = undefined;
+        var set = try Set.init();
+        defer set.deinit();
+        try killed(failedStampSync, .{set.main}, &.{
+            .{ "CWAL_MUTATE", mutation },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrint(&buffer, "{d}", .{seed * 977 + 3}) },
+        });
+        try testing.expect(try hasObject(&set, "later"));
+    }
+}
+
+test "#631 a stamp whose end did not reach the disk is written again before the file changes" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try failedStampSyncs("");
+    try testing.expectError(error.CommitSetNeedsRepair, failedStampSyncs("live-sync-once"));
+}
+
+const Behind = enum { killed, sync_failed };
+
+/// Child: a reader keeps the object store's checkpoint incomplete.
+fn behindReader(main: [:0]const u8, how: Behind) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    _ = try db.putObject(&@as([200_000]u8, @splat('f')));
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    defer reader.deinit();
+    try reader.begin();
+    _ = try reader.hasObject(zova.objectId("later"));
+    _ = try db.putObject("later");
+    if (how == .sync_failed) cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", "sync-db" }, .{ "CWAL_FAIL_AT", "1" } });
+    const did = try db.checkpoint(.passive);
+    try testing.expect(did.entries[1].checkpointed_frames < did.entries[1].wal_frames);
+    if (how == .killed) return die();
+    try testing.expect(cwal.fault.failureCount() == 1);
+    try reader.rollback();
+    // The WAL is cut, so the file must have every frame by now.
+    _ = try db.checkpoint(.truncate);
+    return die();
+}
+
+fn olderBehindReader() !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try copy(&set, "objects.zova", "older.zova");
+    try killed(behindReader, .{ set.main, .killed }, &.{});
+    try putOlder(&set, true);
+    try expectChanged(&set);
+    try putNewest(&set, true);
+    try testing.expect(try hasObject(&set, "later"));
+}
+
+test "#631 a store replaced after a kill behind an incomplete checkpoint is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try olderBehindReader();
+}
+
+test "#631 mutation live-partial-unsynced: an incomplete checkpoint leaves the store without a stamp" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try copy(&set, "objects.zova", "older.zova");
+    try killed(behindReader, .{ set.main, .killed }, &.{.{ "CWAL_MUTATE", "live-partial-unsynced" }});
+    try putOlder(&set, true);
+    try testing.expect(!try hasObject(&set, "later"));
+}
+
+/// The sync after an incomplete checkpoint fails, and takes the pages with
+/// it. Whether the set has everything after a power loss.
+fn failedPartialSyncs(mutation: []const u8) !bool {
+    for (0..20) |seed| {
+        var buffer: [24]u8 = undefined;
+        var set = try Set.init();
+        defer set.deinit();
+        try killed(behindReader, .{ set.main, .sync_failed }, &.{
+            .{ "CWAL_MUTATE", mutation },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrint(&buffer, "{d}", .{seed * 977 + 3}) },
+        });
+        var db = Database.open(set.main) catch return false;
+        defer db.deinit();
+        var object = db.getObject(a, zova.objectId(&@as([200_000]u8, @splat('f')))) catch return false;
+        object.deinit(a);
+        if (!(db.hasObject(zova.objectId("later")) catch return false)) return false;
+    }
+    return true;
+}
+
+test "#631 a failed sync after an incomplete checkpoint copies every page again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try failedPartialSyncs(""));
+    try testing.expect(!try failedPartialSyncs("live-partial-copied"));
+}
+
+/// Child: another store takes the images store's slot while an idle handle
+/// still has that one there, which it then checkpoints.
+fn staleHandle(main: [:0]const u8, other: [:0]const u8) !void {
+    var idle = try Database.open(main);
+    defer idle.deinit();
+    var db = try Database.open(main);
+    defer db.deinit();
+    // The idle handle's read keeps the commit in the store's WAL.
+    try idle.begin();
+    _ = try (try (try idle.storeView(.vector, "images")).vectors()).hasVectorCollection("v");
+    try commitWith(&db);
+    const slot = idle.cwal_conn.?.present;
+    try db.unbindNamedStore(.vector, "images");
+    try idle.rollback();
+    // The slot is free once main's file no longer lists the store.
+    _ = try db.checkpoint(.passive);
+    try db.bindNamedStore(.vector, "images", other);
+    try testing.expectEqual(slot, db.cwal_conn.?.present);
+    try commitWith(&db);
+    _ = try db.checkpoint(.passive);
+    try testing.expect(try idle.cwal_conn.?.checkpointMember(2));
+    return die();
+}
+
+fn staleHandleEnds(mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    const other = try set.path("other.zova");
+    try zova.createVectorStore(other);
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try killed(staleHandle, .{ set.main, other }, &.{.{ "CWAL_MUTATE", mutation }});
+    try commitAll(set.main);
+}
+
+test "#631 a handle that still has a slot's earlier store does not stamp the later one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try staleHandleEnds("");
+    try testing.expectError(error.CommitSetNeedsRepair, staleHandleEnds("live-any-who"));
+}
+
+/// Child: a new store is bound, filled and checkpointed, while a reader keeps
+/// the bind in main's WAL.
+fn bindBehindReader(main: [:0]const u8, other: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.exec("insert into t values (100)");
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    defer reader.deinit();
+    try reader.begin();
+    try reader.exec("select count(*) from t");
+    try db.bindNamedStore(.vector, "other", other);
+    const vectors = try (try db.storeView(.vector, "other")).vectors();
+    try vectors.createVectorCollection("later", .{ .dimensions = 2, .metric = .l2 });
+    _ = try db.checkpoint(.passive);
+    return die();
+}
+
+/// That store is then replaced by the copy from before its bind.
+fn boundAndReplaced() !void {
+    var set = try Set.init();
+    defer set.deinit();
+    const other = try set.path("other.zova");
+    try zova.createVectorStore(other);
+    try copy(&set, "other.zova", "older.zova");
+    try killed(bindBehindReader, .{ set.main, other }, &.{});
+    try delete(&set, "other.zova-wal");
+    try delete(&set, "other.zova-shm");
+    try set.rename("older.zova", "other.zova");
+    try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+    try expectDetail(error.CommitSetNeedsRepair, &.{ "other.zova", "older copy" });
+}
+
+test "#631 a store that only main's WAL lists is compared too" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try boundAndReplaced();
+    setMutation("live-file-listed");
+    defer setMutation("");
+    try testing.expect(std.meta.isError(boundAndReplaced()));
+}
+
+/// After a kill, main is renamed and used under the other name, whose last
+/// commit writes the object store alone, and gets its own name back.
+fn anotherNameAfterKill() !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(commitAndDie, .{ set.main, Kill{ .cross = true, .checkpoint = true } }, &.{});
+    for ([_][2][]const u8{ .{ "main.zova", "away.zova" }, .{ "away.zova", "main.zova" } }, 0..) |names, back| {
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+            var buffers: [2][64]u8 = undefined;
+            set.rename(
+                try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ names[0], suffix }),
+                try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ names[1], suffix }),
+            ) catch |err| if (err != error.FileNotFound) return err;
+        }
+        if (back == 1) break;
+        var db = try Database.open(try set.path("away.zova"));
+        defer db.deinit();
+        _ = try db.putObject("there");
+    }
+    try testing.expect(try hasObject(&set, "there"));
+    try expectRows(set.main, 2);
+}
+
+test "#631 a store that this set wrote under another name after a kill opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try anotherNameAfterKill();
+    setMutation("live-elsewhere");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, anotherNameAfterKill());
+}
+
+/// Write `value` over `field` of the closed set's shared page.
+fn patchPage(set: *Set, at: usize, value: anytype) !void {
+    const fd = try cwal.os.open(try set.path("main.zova-cwal-snap"), .{ .access = .read_write });
+    defer cwal.os.close(fd);
+    const bytes = std.mem.asBytes(&value);
+    try testing.expectEqual(@as(isize, bytes.len), @as(isize, @intCast(cwal.os.pwrite(fd, bytes, bytes.len, @as(i64, @intCast(at))))));
+}
+
+test "#631 a stamp whose sum does not match it refuses nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const at = @offsetOf(cwal.SnapPage, "live") + @sizeOf(cwal.LiveStamp) + @offsetOf(cwal.LiveStamp, "size");
+    for ([_][]const u8{ "", "live-any-sum" }) |mutation| {
+        var set = try Set.init();
+        defer set.deinit();
+        try killed(commitAndDie, .{ set.main, Kill{} }, &.{});
+        try patchPage(&set, at, @as(u64, 12345));
+        setMutation(mutation);
+        defer setMutation("");
+        if (mutation.len == 0) try testing.expect(try hasObject(&set, "later")) else try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+    }
+}
+
+/// An earlier release opened the set alone, which cleared the flag durably,
+/// and checkpointed the object store, and a power loss kept nothing else of
+/// what it wrote to the page. The next open dies too.
+fn earlierReleaseDied(mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(commitAndDie, .{ set.main, Kill{} }, &.{});
+    try patchPage(&set, @offsetOf(cwal.SnapPage, "clean"), @as(u32, 0));
+    try touch(&set, "objects.zova");
+    try killed(commitAndDie, .{ set.main, Kill{} }, &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", "recover-begin" } });
+    try testing.expect(try hasObject(&set, "later"));
+}
+
+test "#631 stamps from before an earlier release used the set refuse nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try earlierReleaseDied("");
+    try testing.expectError(error.CommitSetNeedsRepair, earlierReleaseDied("live-early"));
+}
+
+// 2.0.0-alpha.2 and earlier write layout 10, which has no `live`.
+test "#631 a set that a release with layout 10 used keeps its check after a clean close" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const layout = @offsetOf(cwal.SnapPage, "layout");
+    for ([_]u32{ 0, 1 }) |clean| {
+        var set = try Set.init();
+        defer set.deinit();
+        try olderObjects(&set, .store);
+        try patchPage(&set, layout, @as(u32, 10));
+        try patchPage(&set, @offsetOf(cwal.SnapPage, "clean"), clean);
+        if (clean == 1) {
+            try expectChanged(&set);
+        } else {
+            // It died: its page shows nothing.
+            try testing.expect(!try hasObject(&set, "later"));
+        }
+    }
+}
+
+test "#631 a set that a release with layout 10 has open is refused, and the other way round" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    for ([_]u32{ 10, cwal.snap_layout }) |layout| {
+        try patchPage(&set, @offsetOf(cwal.SnapPage, "layout"), layout);
+        if (Database.open(set.main)) |opened| {
+            var other = opened;
+            other.deinit();
+            try testing.expectEqual(cwal.snap_layout, layout);
+        } else |err| {
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
+            try testing.expectEqual(@as(u32, 10), layout);
+        }
+    }
+}
+
+/// Child: accept the older object store, and die with the set open.
+fn acceptAndDie(main: [:0]const u8, path: [:0]const u8) !void {
+    _ = try Database.relocateStores(main, &.{.{ .kind = .object, .path = path }}, .{});
+}
+
+/// A relocation that accepted the older store dies before it closes.
+fn acceptedAndDied(mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try olderAfterKill(&set, .{});
+    try expectChanged(&set);
+    try killed(acceptAndDie, .{ set.main, set.objects }, &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", "closed" } });
+    try testing.expect(!try hasObject(&set, "later"));
+}
+
+test "#631 an older store that was accepted stays accepted if the relocation dies" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try acceptedAndDied("");
+    try testing.expectError(error.CommitSetNeedsRepair, acceptedAndDied("live-accepted-kept"));
+}
+
+/// Child: a replication source that dies with a commit.
+fn sourceAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.enableReplication(.{});
+    _ = try db.putObject("later");
+    _ = try db.checkpoint(.truncate);
+    try commitWith(&db);
+    return die();
+}
+
+test "#631 a replication source that accepts a changed store after a kill has its history interrupted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(sourceAndDie, .{set.main}, &.{});
+    try touch(&set, "objects.zova");
+    try expectChanged(&set);
+    _ = try acceptObjects(&set);
+    try testing.expect(try historyInvalidated(&set));
+}
+
+/// Child: a standby applies `envelope`, and dies.
+fn applyAndDie(main: [:0]const u8, envelope: []const u8) !void {
+    var handle = try replication.Standby.open(a, main);
+    defer handle.close();
+    try handle.receive(envelope);
+    try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    return die();
+}
+
+/// Child: a standby applies the envelopes in two files, and dies.
+fn applyTwoAndDie(main: [:0]const u8, first: []const u8, second: []const u8) !void {
+    var handle = try replication.Standby.open(a, main);
+    defer handle.close();
+    for ([_][]const u8{ first, second }) |path| {
+        const envelope = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .unlimited);
+        defer a.free(envelope);
+        try handle.receive(envelope);
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    return die();
+}
+
+test "#631 mutation live-incarnation-kept: a standby's slot got another store, and a kill does not refuse it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "", "live-incarnation-kept" }) |mutation| {
+        var fixture: standby_tests.ZovaStandby = undefined;
+        try fixture.init(true);
+        defer fixture.deinit();
+        {
+            // Its close stamps both stores.
+            var handle = try replication.Standby.open(a, fixture.main);
+            handle.close();
+        }
+        var files: [2][]u8 = undefined;
+        for (&files, [_][]const u8{ "unbind", "bind" }, 0..) |*file, name, i| {
+            if (i == 0) try fixture.source.unbind("two") else try fixture.source.bind("three");
+            const envelope = try fixture.source.cut();
+            defer a.free(envelope);
+            try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = envelope });
+            errdefer for (files[0..i]) |f| a.free(f);
+            file.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.fs.path.dirname(fixture.main).?, name });
+        }
+        defer for (files) |f| a.free(f);
+        try killed(applyTwoAndDie, .{ fixture.main, files[0], files[1] }, &.{.{ "CWAL_MUTATE", mutation }});
+        if (mutation.len != 0) {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+            continue;
+        }
+        var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer db.deinit();
+        try testing.expect(try (try (try db.storeView(.vector, "three")).vectors()).hasVector("three", "a"));
+    }
+}
+
+test "#631 a standby whose store file was replaced after a kill is refused, and goes on with its own file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    const file = blk: {
+        var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer db.deinit();
+        var stmt = try db.sqlite_db.prepare("select file from pragma_database_list where name not in ('main', 'temp')");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        const path = stmt.columnText(0);
+        const at = std.mem.indexOf(u8, path, &fixture.tmp.sub_path).?;
+        break :blk try a.dupe(u8, path[at + fixture.tmp.sub_path.len + 1 ..]);
+    };
+    defer a.free(file);
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try fixture.tmp.dir.copyFile(file, fixture.tmp.dir, "older", testing.io, .{});
+    try standby_tests.sourcePut(&fixture, "one", "b");
+    const envelope = try fixture.source.cut();
+    defer a.free(envelope);
+    try killed(applyAndDie, .{ fixture.main, envelope }, &.{});
+    try swapStandbyStore(&fixture, file, "older", "newest");
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+    try expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(file), "create this standby again" });
+    try testing.expectError(error.CommitSetNeedsRepair, replication.Standby.open(a, fixture.main));
+    try swapStandbyStore(&fixture, file, "newest", "older");
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer db.deinit();
+    try testing.expect(try (try (try db.storeView(.vector, "one")).vectors()).hasVector("one", "b"));
 }

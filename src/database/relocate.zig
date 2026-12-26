@@ -166,7 +166,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
             if (!conn.has(row.slot) and conn.owned_elsewhere & bit != 0) return refuseShared(row.path, row);
             // The caller accepts the files it names, no other (#631).
             if (conn.changed & bit != 0 and !mutated("relocate-unnamed-changed")) {
-                filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" at {s} was changed or replaced outside Zova since this database was closed, and this call does not name it; nothing was changed; put the store's own file back, or, if this file is the one to use, name it in the same call with its present path", .{ row.kind.role(), row.name, row.path });
+                filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" at {s} was changed or replaced outside Zova since this database last used it, and this call does not name it; nothing was changed; put the store's own file back, or, if this file is the one to use, name it in the same call with its present path", .{ row.kind.role(), row.name, row.path });
                 return error.CommitSetNeedsRepair;
             }
         }

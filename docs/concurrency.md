@@ -277,37 +277,49 @@ the way back is a backup of the whole set.
 ### A store file that was replaced
 
 An older copy of a store file, from a file backup for example, has the right
-identity, and nothing in the main file says which commits the store had. When
-the last handle of a set closes, Zova therefore records the size and the
-modification time of each file in `<main>-cwal-snap`. The next open fails with
-`CommitSetNeedsRepair`, names the store and changes nothing if the set was
-closed cleanly, the main file is as it was left, and the store's file has
+identity, and nothing in the main file says which commits the store had. Zova
+therefore records the size and the modification time of each file in
+`<main>-cwal-snap`, at each checkpoint of the file and when the last handle of
+the set closes. The first open after that, also after a process that had the
+set open was killed, fails with `CommitSetNeedsRepair`, names the store and
+changes nothing if the main file is as Zova left it, and the store's file has
 another size or modification time. That also happens when another program
 wrote to the store, and when the same contents were copied there again without
 their modification time. A renamed file, a file whose rights changed, and a
 whole set that was restored together are accepted.
 
+After a kill, a store can be refused although it lost nothing: another SQLite
+program that opens it, even only to read, copies the commits of the store's WAL
+into the file when it closes.
+
 Put the store's own file back. If the file at the path is the one to use,
 accept it with `zova relocate-stores` and its present path. Name every store
 that was changed: a relocation that leaves one out fails too, names it and
-changes nothing. The commits that an accepted file lacks are gone; the command
-cannot tell and prints `proven=false`. On a replication source, a store
+changes nothing. It also fails, with `CommitSetNeedsRepair`, if the last commit
+that the file lacks wrote other files too: then only the store's own file, or a
+backup of the whole set, helps. The commits that an accepted file lacks are
+gone; the command cannot tell and prints `proven=false`. On a replication source, a store
 accepted that way, at its present or at a new path, interrupts the history:
 [mint a new one](replication.md#unsupported-cases) and create the standbys
 again. A standby cannot accept a file; create it again.
 
 An open does **not** detect:
 
-- a store file replaced after a power loss, or after a process that had the set
-  open was killed. If the store's last commit also wrote another file, recovery
-  can take it for an interrupted one and discard it in the other files too;
+- some store files replaced after a power loss, or after a process was killed
+  during a checkpoint of that file. If the store's last commit also wrote
+  another file, recovery can take it for an interrupted one and discard it in
+  the other files too;
+- a store file replaced after such an end, if the store was bound, or replication
+  was enabled or disabled, and neither a checkpoint of the store nor a clean
+  close followed;
 - an older copy that was given the recorded size and modification time;
 - a replacement made while the main file had another name, or before the first
   open after a change of its path, except on a replication source: Zova may have
   written the store under the other name;
 - the main file replaced as well, by a copy of another age;
 - any replacement if `<main>-cwal-snap` was deleted, if the set was last closed by
-  2.0.0-alpha.1, or if that close left commits in a file's WAL.
+  2.0.0-alpha.1, or last used by a process of 2.0.0-alpha.2 or earlier that was
+  killed, or if the last close left commits in a file's WAL.
 
 Copy and restore a set only as a whole, with `zova backup`.
 

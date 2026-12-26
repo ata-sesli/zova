@@ -593,7 +593,7 @@ pub fn mapError(err: anyerror) Error {
     };
     if (available and err == error.ProtocolViolation) if (cwal.store_changed.take()) |path| {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
-        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database was closed, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
@@ -2616,6 +2616,7 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     // Never protected: the frames of the hidden name are a deleted
     // database's (#706). A candidate has none there while its header is plain.
     if ((leftReplicationWal(path) catch return false) and !(isProtected(path) catch return false) and !mutated("undo-stops-at-left-wal")) return true;
+    if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch return false;
     protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch return false;
     if (conn.has(slot)) cwal.setFileProtection(conn, slot, false);
     return true;
@@ -3224,6 +3225,8 @@ fn mapProtectError(err: anyerror) Error {
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
     const wal = cwal.OpenWal.of(conn, slot);
+    // Both write the file's header (#631).
+    if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch |err| return mapError(err);
     if (on) protect.protect(path, wal) catch |err| return mapProtectError(err) else protect.unprotect(path, wal) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return mapProtectError(err);
