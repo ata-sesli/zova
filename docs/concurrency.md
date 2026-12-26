@@ -304,7 +304,8 @@ An open does **not** detect:
 - an older copy that was given the recorded size and modification time;
 - a replacement made while the main file had another name, or before the first
   open after a change of its path, except on a replication source: Zova may have
-  written the store under the other name;
+  written the store under the other name. A relative path, a symbolic link and
+  another letter case, where the file system ignores it, are the same path;
 - the main file replaced as well, by a copy of another age;
 - any replacement if `<main>-cwal-snap` was deleted, if the set was last closed by
   2.0.0-alpha.1, or if that close left commits in a file's WAL.
