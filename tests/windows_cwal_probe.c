@@ -917,8 +917,11 @@ static void stamp_rounds(char how, int second, int kill, DWORD pause_ms) {
             order(&a, 'c');
             if (second) order(&b, 'c');
         }
+        /* A child exits at the end of its input. */
         CloseHandle(a.in);
         a.in = NULL;
+        if (second) CloseHandle(b.in);
+        b.in = NULL;
         reap(&a);
         if (second) reap(&b);
         after = stamp_of(in_dir(L"store"));
