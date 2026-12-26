@@ -27,7 +27,7 @@ concurrency:
 #   every platform. Only it has the process-kill suites, macOS Zig suites,
 #   ReleaseSafe passes, Windows Server 2022, SQLite invariants and most
 #   packaging checks. Run it once per batch that touches the engine, and on the
-#   commit of a release: Publish Release requires it.
+#   commit of a stable release: Publish Release requires it.
 jobs:
   changes:
     name: Changed areas

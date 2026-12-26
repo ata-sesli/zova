@@ -67,7 +67,9 @@ jobs:
 
       # The process-kill, macOS and optimized suites run only in a full run of
       # CI: gh workflow run ci.yml --ref <release branch>
+      # A prerelease (alpha, beta, rc) does not need one.
       - name: Require a successful full CI run of this commit
+        if: ${{ !contains(inputs.version, '-') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
