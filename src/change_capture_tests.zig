@@ -89,9 +89,9 @@ const Db = struct {
                 errdefer self.tmp.cleanup();
                 var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const path = try test_support.testingDbPath(&path_buffer, self.tmp.sub_path[0..], "oracle.zova");
-                self.zova_db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .cwal });
+                self.zova_db = try zova.Database.create(path);
                 errdefer self.zova_db.deinit();
-                try testing.expectEqual(zova.Database.CommitProtocol.cwal, self.zova_db.commitProtocol());
+                try testing.expect(self.zova_db.cwal_conn != null);
                 self.db = &self.zova_db.sqlite_db;
             },
         }
@@ -637,22 +637,19 @@ test "a table with more key columns than the drain carries is refused" {
     try testing.expectError(error.Unsupported, capture_mod.installTriggers(testing.allocator, &db, "main", "wide", .{ .insert = "insert into s(k0)" }));
 }
 
-test "two plain-WAL Zova connections share the capture triggers" {
+test "two Zova connections share the capture triggers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const db_path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "capture.zova");
 
-    // Plain WAL: under CWAL the commit hooks belong to the commit protocol,
-    // and a capture attaches with `.external`.
-    var first = try zova.Database.createWithOptions(db_path, .{ .commit_protocol = .plain_wal });
+    var first = try zova.Database.create(db_path);
     defer first.deinit();
-    try testing.expectEqual(zova.Database.CommitProtocol.plain_wal, first.commitProtocol());
     try first.sqlite_db.exec("create table t(id integer primary key, u text unique, v); create table sink(k0)");
     try capture_mod.installTriggers(testing.allocator, &first.sqlite_db, "main", "t", .{ .insert = "insert into sink(k0)" });
     // At most one capture per connection: not the handle's tracker too.
     first.detachTracker();
-    const first_capture = try Capture.attach(testing.allocator, &first.sqlite_db, .own);
+    const first_capture = try Capture.attachDatabase(testing.allocator, &first);
     defer first_capture.deinit();
     try first_capture.track("main", "t");
 
@@ -660,12 +657,12 @@ test "two plain-WAL Zova connections share the capture triggers" {
     defer second.deinit();
     // At most one capture per connection: not the handle's tracker too.
     second.detachTracker();
-    const second_capture = try Capture.attach(testing.allocator, &second.sqlite_db, .own);
+    const second_capture = try Capture.attachDatabase(testing.allocator, &second);
     defer second_capture.deinit();
     try second_capture.track("main", "t");
 
-    try first.sqlite_db.exec("insert into t values(1, 'a', 0), (2, 'b', 0)");
-    try second.sqlite_db.exec("begin immediate; replace into t values(3, 'a', 0); update t set id = 4 where id = 2; commit");
+    try first.exec("insert into t values(1, 'a', 0), (2, 'b', 0)");
+    try second.exec("begin immediate; replace into t values(3, 'a', 0); update t set id = 4 where id = 2; commit");
     // Zova's own writes go on, uncaptured.
     try second.kvPut("ns", "key", "value");
 
@@ -738,22 +735,16 @@ test "under CWAL, a refused two-member commit publishes nothing in either member
     const store_path = try test_support.testingDbPath(&store_buffer, tmp.sub_path[0..], "store.zova");
     try zova.createVectorStore(store_path);
     {
-        var setup = try test_support.testingCreatePlain(main_path);
+        var setup = try zova.Database.create(main_path);
         defer setup.deinit();
         try setup.bindVectorStore(store_path);
-        _ = try test_support.testingUseWal(&setup);
         try setup.exec("create table t(id integer primary key, b blob); create table sink(k0)");
         try capture_mod.installTriggers(testing.allocator, &setup.sqlite_db, "main", "t", .{ .insert = "insert into sink(k0)" });
     }
     {
-        var setup = try zova.Database.open(main_path);
-        defer setup.deinit();
-        try setup.setCommitProtocol(.cwal);
-    }
-    {
         var db = try zova.Database.open(main_path);
         defer db.deinit();
-        try testing.expectEqual(zova.Database.CommitProtocol.cwal, db.commitProtocol());
+        try testing.expect(db.cwal_conn != null);
         const capture = try Capture.attachDatabase(testing.allocator, &db);
         defer capture.deinit();
         try capture.track("main", "t");

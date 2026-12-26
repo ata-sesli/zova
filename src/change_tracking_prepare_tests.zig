@@ -42,17 +42,15 @@ const Set = struct {
         const vectors = try test_support.testingDbPath(&set.buffers[1], set.tmp.sub_path[0..], "vectors.zova");
         try zova.createVectorStore(vectors);
         {
-            var db = try test_support.testingCreatePlain(set.main);
+            var db = try Database.create(set.main);
             defer db.deinit();
             try db.bindVectorStore(vectors);
-            _ = try test_support.testingUseWal(&db);
             try db.exec("create table t(id integer primary key, v); create table plain(id integer primary key)");
             if (composite) try db.exec("create table w(a text collate nocase, b integer, v, primary key(a, b)) without rowid");
             try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
         }
         var db = try Database.open(set.main);
         defer db.deinit();
-        try db.setCommitProtocol(.cwal);
         const tracker = try Tracker.attachDatabase(testing.allocator, &db);
         defer tracker.deinit();
         const id = try tracker.track("t", budgets);

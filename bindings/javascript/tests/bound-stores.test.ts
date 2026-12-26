@@ -17,9 +17,6 @@ function path(name: string): string {
   return join(created, name);
 }
 
-/** Store management needs plain WAL until #295 adds it to CWAL. */
-const plain = { commitProtocol: "plain_wal" } as const;
-
 afterEach(() => {
   for (const created of temporaryDirectories.splice(0)) {
     rmSync(created, { force: true, recursive: true });
@@ -78,7 +75,7 @@ describe("bound stores", () => {
     createStore("vector", vectors);
     expectCode(() => createStore("table" as never, join(main, "..", "t.zova")), "ZOVA_INVALID_ARGUMENT");
 
-    const db = Database.createWithOptions(main, plain);
+    const db = Database.create(main);
     try {
       expect(db.boundStore("object")).toBeNull();
       expectCode(() => db.bindStore("object", vectors), "ZOVA_NOT_ZOVA_DATABASE");
@@ -120,7 +117,7 @@ describe("bound stores", () => {
   test("split moves objects into a new store", () => {
     const main = path("main.zova");
     const store = join(main, "..", "objects.zova");
-    const db = Database.createWithOptions(main, plain);
+    const db = Database.create(main);
     try {
       const id = db.putObject(encoder.encode("moved"));
       const counts = db.splitStore("object", store);
@@ -144,7 +141,7 @@ describe("bound stores", () => {
     createStore("object", objectsB);
     createStore("graph", graphs);
 
-    const db = Database.createWithOptions(main, plain);
+    const db = Database.create(main);
     try {
       expectCode(() => db.bindStore("object", objectsA, "Bad-Name"), "ZOVA_INVALID_ARGUMENT");
       db.bindStore("object", objectsA, "images");
@@ -206,7 +203,7 @@ describe("bound stores", () => {
     const textPath = path("vectors-text.zova");
     createStore("vector", imagesPath);
     createStore("vector", textPath);
-    const db = Database.createWithOptions(path("main.zova"), plain);
+    const db = Database.create(path("main.zova"));
     try {
       db.bindStore("vector", imagesPath, "images");
       db.bindStore("vector", textPath, "text");
@@ -250,7 +247,7 @@ describe("bound stores", () => {
   test("a bind with every slot taken fails with ZOVA_BOUND_STORE_LIMIT", () => {
     const stores = Array.from({ length: 31 }, (_, index) => path(`s${index}.zova`));
     for (const store of stores) createStore("object", store);
-    const db = Database.createWithOptions(path("main.zova"), plain);
+    const db = Database.create(path("main.zova"));
     try {
       stores.slice(0, 30).forEach((store, index) => db.bindStore("object", store, `s${index}`));
       try {
@@ -277,7 +274,7 @@ describe("bound stores", () => {
     const vectors = `${dir}vectors.zova`;
     const inline = `${dir}inline.zova`;
     createStore("vector", vectors);
-    const db = Database.create(main, plain);
+    const db = Database.create(main);
     try {
       db.bindStore("vector", vectors);
       db.exec("create table vector_store.ledger (request integer primary key)");

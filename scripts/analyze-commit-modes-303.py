@@ -4,7 +4,9 @@
 Usage: analyze-commit-modes-303.py RESULTS [RECOVERY] [--compare OTHER_RESULTS LABEL]
 
 Medians over repetitions per (filesystem, point, protocol); the spread is the
-min-max of commit p50. Ratios are CWAL / plain WAL. Gates (D3):
+min-max of commit p50. Results from before #687 also hold plain WAL, which the
+ratios and gates (D3) need; without it those cells are "-". Ratios are CWAL /
+plain WAL. Gates (D3):
   writer throughput >= 90%, commit p50 <= 110%, read p99 <= 110%,
   equal fsyncs per cross-file commit (whole part, since checkpoint syncs are
   amortized over commits), peak WAL <= 1.25x,
@@ -88,7 +90,7 @@ def main():
     for point in points:
         cwal = groups.get((point, "cwal"), [])
         plain = groups.get((point, "plain"), [])
-        if not cwal or not plain:
+        if not cwal:
             continue
         fs, stores, shape, batch, readers, long_reader = point
         p50 = ratio(median(cwal, "commit_p50_us"), median(plain, "commit_p50_us"))

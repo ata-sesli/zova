@@ -141,7 +141,7 @@ fn openSet(dir: []const u8, name: []const u8, replicated: bool, path_buf: []u8) 
     try std.Io.Dir.cwd().createDirPath(io(), sub);
     _ = try std.fmt.bufPrintSentinel(path_buf[sub.len..], "/main.zova", .{}, 0);
     const full = path_buf[0 .. sub.len + "/main.zova".len :0];
-    var db = try zova.Database.createWithOptions(full, .{ .commit_protocol = .cwal });
+    var db = try zova.Database.create(full);
     defer db.deinit();
     try db.exec("create table t(id integer primary key, v integer)");
     try db.exec("with recursive s(x) as (select 1 union all select x + 1 from s where x < 1000) insert into t select x, 0 from s");

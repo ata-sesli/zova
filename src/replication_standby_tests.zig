@@ -602,7 +602,7 @@ pub const ZovaSource = struct {
         source.* = .{ .source = .{ .allocator = a, .dir = dir }, .main = try std.fmt.allocPrintSentinel(a, "{s}/source.zova", .{dir}, 0) };
         var db = try Database.create(source.main);
         defer db.deinit();
-        try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+        try testing.expect(db.cwal_conn != null);
         try source.source.addFile(0, 1, source.main);
     }
 
@@ -956,7 +956,7 @@ pub fn expectPromoted(fixture: *ZovaStandby, vectors: []const [2][]const u8) !vo
 
     var db = try Database.open(fixture.main);
     defer db.deinit();
-    try testing.expectEqual(Database.CommitProtocol.cwal, db.commitProtocol());
+    try testing.expect(db.cwal_conn != null);
     try testing.expect(!db.replicationEnabled());
     try testing.expectEqual(@as(usize, 2), try storeCount(&db));
     for (vectors) |v| try testing.expect(try hasVector(&db, v[0], v[1]));

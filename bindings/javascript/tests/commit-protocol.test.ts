@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { copyFileSync, linkSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,28 +30,6 @@ function expectCode(run: () => unknown, code: string): ZovaError {
   throw new Error(`expected ${code}`);
 }
 
-/**
- * Return false for a library built without CWAL, or fail when
- * ZOVA_REQUIRE_CWAL=1, so that a test's early return cannot pass unnoticed.
- */
-function cwalUnsupported(): false {
-  if (process.env.ZOVA_REQUIRE_CWAL === "1") {
-    throw new Error("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL");
-  }
-  return false;
-}
-
-/** Enable CWAL, or return false on a library built without it. */
-function enableCwal(db: Database): boolean {
-  try {
-    db.setCommitProtocol("cwal");
-    return true;
-  } catch (error) {
-    if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") return cwalUnsupported();
-    throw error;
-  }
-}
-
 function count(db: Database, sql: string): bigint {
   const statement = db.prepare(sql);
   try {
@@ -63,41 +40,7 @@ function count(db: Database, sql: string): bigint {
   }
 }
 
-function createPlain(file: string): Database {
-  return Database.createWithOptions(file, { commitProtocol: "plain_wal" });
-}
-
 describe("checkpoint and commit protocol", () => {
-  test("create makes a CWAL set by default and plain WAL on request", () => {
-    const defaultFile = path("default.zova");
-    const plainFile = path("plain.zova");
-    const db = Database.create(defaultFile);
-    const defaultProtocol = db.commitProtocol();
-    db.kvPut(Buffer.from("n"), Buffer.from("k"), Buffer.from("v"));
-    db.close();
-    // Only a native library without CWAL creates plain WAL by default.
-    if (defaultProtocol === "plain_wal") cwalUnsupported();
-    else expect(defaultProtocol).toBe("cwal");
-    const plain = createPlain(plainFile);
-    expect(plain.commitProtocol()).toBe("plain_wal");
-    plain.close();
-
-    for (const [file, expected] of [
-      [defaultFile, defaultProtocol],
-      [plainFile, "plain_wal"],
-    ] as const) {
-      const reopened = Database.open(file);
-      try {
-        expect(reopened.commitProtocol()).toBe(expected);
-      } finally {
-        reopened.close();
-      }
-    }
-    const bogus = path("bogus.zova");
-    expectCode(() => Database.createWithOptions(bogus, { commitProtocol: "none" as never }), "ZOVA_INVALID_ARGUMENT");
-    expect(existsSync(bogus)).toBe(false);
-  });
-
   test("a 1.x database is refused with MigrationRequired and left unchanged", () => {
     const file = path("format-15.zova");
     copyFileSync(join(import.meta.dir, "..", "..", "..", "tests", "fixtures", "format-15.zova"), file);
@@ -108,14 +51,17 @@ describe("checkpoint and commit protocol", () => {
   });
 
   test("checkpoint reports WAL frames per member", () => {
-    const db = createPlain(path("checkpoint.zova"));
+    const memory = Database.createMemory();
     try {
-      db.exec("pragma journal_mode=delete");
-      const [rollback] = db.checkpoint();
-      expect(rollback).toEqual({ member: "main", slot: 0, busy: false, walFrames: 0, checkpointedFrames: 0 });
+      const [member] = memory.checkpoint();
+      expect(member).toEqual({ member: "main", slot: 0, busy: false, walFrames: 0, checkpointedFrames: 0 });
+    } finally {
+      memory.close();
+    }
+    const db = Database.create(path("checkpoint.zova"));
+    try {
       expectCode(() => db.checkpoint("bogus" as never), "ZOVA_INVALID_ARGUMENT");
 
-      db.exec("pragma journal_mode=wal");
       db.begin();
       expectCode(() => db.checkpoint(), "ZOVA_OBJECT_TRANSACTION_ACTIVE");
       db.rollback();
@@ -131,46 +77,9 @@ describe("checkpoint and commit protocol", () => {
     }
   });
 
-  test("a set outside CWAL reports plain WAL", () => {
-    const memory = Database.createMemory();
-    try {
-      expect(memory.commitProtocol()).toBe("plain_wal");
-      expect("setJournalMode" in memory).toBe(false);
-      expect("journalModes" in memory).toBe(false);
-      expectCode(() => memory.setCommitProtocol("none" as never), "ZOVA_INVALID_ARGUMENT");
-      // An in-memory database cannot change its protocol.
-      let error: ZovaError | undefined;
-      try {
-        memory.setCommitProtocol("cwal");
-      } catch (caught) {
-        error = caught as ZovaError;
-      }
-      expect(error).toBeInstanceOf(ZovaError);
-      expect(["ZOVA_MISUSE", "ZOVA_UNSUPPORTED_ZOVA_VERSION"]).toContain(error!.code);
-      if (error!.code === "ZOVA_MISUSE") expect(error!.message).toContain("in-memory");
-    } finally {
-      memory.close();
-    }
-
-    const file = path("plain.zova");
-    const db = createPlain(file);
-    expect(db.commitProtocol()).toBe("plain_wal");
-    db.close();
-    const reader = Database.open(file, { readOnly: true });
-    try {
-      expect(reader.commitProtocol()).toBe("plain_wal");
-    } finally {
-      reader.close();
-    }
-  });
-
   test("runs on AsyncDatabase", async () => {
     const db = AsyncDatabase.create(path("async.zova"));
     try {
-      const protocol = await db.commitProtocol();
-      if (protocol === "plain_wal") cwalUnsupported();
-      else expect(protocol).toBe("cwal");
-      // A new database is in WAL mode already.
       await db.exec("create table rows(x); insert into rows values(1)");
       const [member] = await db.checkpoint("passive");
       expect(member.walFrames).toBeGreaterThan(0);
@@ -179,82 +88,24 @@ describe("checkpoint and commit protocol", () => {
     }
   });
 
-  // Runs against any native library: one built without CWAL
-  // refuses both protocols, and a CWAL build switches a set and back.
-  test("set the commit protocol, or report an unsupported library", () => {
-    const file = path("protocol.zova");
-    const db = Database.create(file);
-    try {
-      expectCode(() => db.setCommitProtocol("bogus" as never), "ZOVA_INVALID_ARGUMENT");
-      let code = "";
-      try {
-        db.setCommitProtocol("cwal");
-      } catch (error) {
-        expect(error).toBeInstanceOf(ZovaError);
-        code = (error as ZovaError).code;
-      }
-      if (code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
-        expectCode(() => db.setCommitProtocol("plain_wal"), "ZOVA_UNSUPPORTED_ZOVA_VERSION");
-        cwalUnsupported();
-        return;
-      }
-      // CWAL switches every member to WAL mode itself.
-      expect(code).toBe("");
-      expect(db.commitProtocol()).toBe("cwal");
-      db.exec("create table rows(x)");
-      // A CWAL set admits several writers.
-      Database.open(file).close();
-      db.setCommitProtocol("plain_wal");
-      expect(db.commitProtocol()).toBe("plain_wal");
-      // Switching back keeps every member in WAL mode.
-      expect(count(db, "select count(*) from pragma_journal_mode where journal_mode = 'wal'")).toBe(1n);
-    } finally {
-      db.close();
-    }
-  });
-
-  test("set the commit protocol on AsyncDatabase", async () => {
-    const db = AsyncDatabase.create(path("async-protocol.zova"));
-    try {
-      await expect(db.setCommitProtocol("bogus" as never)).rejects.toBeInstanceOf(ZovaError);
-      const outcome = await db.setCommitProtocol("cwal").then(
-        () => "ok",
-        (error: ZovaError) => error.code,
-      );
-      expect(["ok", "ZOVA_UNSUPPORTED_ZOVA_VERSION"]).toContain(outcome);
-      if (outcome === "ok") {
-        expect(await db.commitProtocol()).toBe("cwal");
-        await db.setCommitProtocol("plain_wal");
-        expect(await db.commitProtocol()).toBe("plain_wal");
-      } else cwalUnsupported();
-    } finally {
-      await db.close();
-    }
-  });
-
-  test("a CWAL set has writers and readers, and switches back", () => {
+  test("a CWAL set has writers and readers", () => {
     const file = path("fresh.zova");
     const db = Database.create(file);
     try {
-      // Right after create, with nothing written yet.
-      if (!enableCwal(db)) return;
       db.exec("create table rows(x); insert into rows values (1)");
       Database.open(file).close();
       const reader = Database.open(file, { readOnly: true });
       try {
         expect(count(reader, "select count(*) from rows")).toBe(1n);
         expectCode(() => reader.exec("insert into rows values (2)"), "ZOVA_READ_ONLY");
-        // Switching back needs the set to itself.
-        expectCode(() => db.setCommitProtocol("plain_wal"), "ZOVA_BUSY");
       } finally {
         reader.close();
       }
-      db.setCommitProtocol("plain_wal");
       db.exec("insert into rows values (2)");
     } finally {
       db.close();
     }
-    // A plain set again: two read-write handles side by side.
+    // Two read-write handles side by side.
     const first = Database.open(file);
     const second = Database.open(file);
     try {
@@ -269,32 +120,20 @@ describe("checkpoint and commit protocol", () => {
   test("CWAL reports MemberOwned and CommitSetNeedsRepair by name", () => {
     const file = path("owned.zova");
     const alias = `${file}.alias`;
-    const db = Database.create(file);
-    try {
-      if (!enableCwal(db)) return;
-    } finally {
-      db.close();
-    }
+    Database.create(file).close();
     // A member with a second hard link is refused while the link exists.
     linkSync(file, alias);
     const owned = expectCode(() => Database.open(file), "ZOVA_MEMBER_OWNED");
     expect(owned.status).toBe(41);
     expect(owned.message).toContain("hard link");
     unlinkSync(alias);
-    const plain = Database.open(file);
-    plain.setCommitProtocol("plain_wal");
-    plain.close();
-
-    // The CWAL flag in the header without CWAL's marker tables. Written from
-    // another process: a CWAL member must not be opened with another SQLite
-    // library in this one.
-    execFileSync(process.execPath, ["-e", [
-      'const { Database } = require("bun:sqlite");',
-      "const db = new Database(process.env.ZOVA_TEST_FILE);",
-      'db.exec("pragma application_id = 1514362673");',
-      'db.exec("pragma wal_checkpoint(truncate)");',
-      "db.close();",
-    ].join(" ")], { env: { ...process.env, ZOVA_TEST_FILE: file } });
+    // The CWAL flag in the header without CWAL's marker tables: a 1.x file
+    // with CWAL's application id, in WAL mode.
+    copyFileSync(join(import.meta.dir, "..", "..", "..", "tests", "fixtures", "format-15.zova"), file);
+    const bytes = readFileSync(file);
+    bytes.set([2, 2], 18);
+    bytes.writeInt32BE(1514362673, 68);
+    writeFileSync(file, bytes);
     const repair = expectCode(() => Database.open(file), "ZOVA_COMMIT_SET_NEEDS_REPAIR");
     expect(repair.status).toBe(40);
     expect(repair.message).toContain("zova salvage");
@@ -307,10 +146,6 @@ describe("checkpoint and commit protocol", () => {
     const file = path("writers.zova");
     const writers = [Database.create(file)];
     try {
-      if (writers[0].commitProtocol() !== "cwal") {
-        cwalUnsupported();
-        return;
-      }
       while (writers.length < 64) writers.push(Database.open(file));
       const busy = expectCode(() => Database.open(file), "ZOVA_BUSY");
       expect(busy.message).toContain("writer slot is taken");
@@ -324,14 +159,12 @@ describe("checkpoint and commit protocol", () => {
     const file = path("main.zova");
     const store = file.replace(/main\.zova$/, "objects.zova");
     createStore("object", store);
-    // Bound before the switch; the set changes its members live below.
-    const setup = createPlain(file);
+    const setup = Database.create(file);
     setup.bindStore("object", store);
     setup.close();
     const db = Database.open(file);
     try {
       expect(db.checkpoint().map((member) => member.member)).toEqual(["main", "object_store"]);
-      if (!enableCwal(db)) return;
       // The set admits several writers, and changes its members while
       // another handle has it open; that handle sees each change.
       const other = Database.open(file);
@@ -375,7 +208,6 @@ describe("checkpoint and commit protocol", () => {
       } finally {
         reader.close();
       }
-      db.setCommitProtocol("plain_wal");
     } finally {
       db.close();
     }

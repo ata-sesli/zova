@@ -23,8 +23,7 @@ def test_create_bind_unbind_and_report_an_object_store(tmp_path):
     with pytest.raises(ValueError):
         zova.create_store("table", str(tmp_path / "t.zova"))
 
-    # Store management needs plain WAL until #295 adds it to CWAL.
-    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+    with zova.Database.create(main) as db:
         assert db.bound_store("object") is None
         assert _status(lambda: db.bind_store("object", vectors)) == "ZOVA_NOT_ZOVA_DATABASE"
 
@@ -59,8 +58,7 @@ def test_create_bind_unbind_and_report_an_object_store(tmp_path):
 def test_split_moves_objects_into_a_new_store(tmp_path):
     main = str(tmp_path / "main.zova")
     store = str(tmp_path / "objects.zova")
-    # Store management needs plain WAL until #295 adds it to CWAL.
-    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+    with zova.Database.create(main) as db:
         object_id = db.put_object(b"moved")
         counts = db.split_store("object", store)
         assert isinstance(counts, zova.SplitStoreCounts)
@@ -82,8 +80,7 @@ def test_named_stores_are_listed_and_reached_through_store_views(tmp_path):
     zova.create_store("object", objects_b)
     zova.create_store("graph", graphs)
 
-    # Store management needs plain WAL until #295 adds it to CWAL.
-    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+    with zova.Database.create(main) as db:
         assert _status(lambda: db.bind_store("object", objects_a, name="Bad-Name")) == "ZOVA_INVALID_ARGUMENT"
         db.bind_store("object", objects_a, name="images")
         db.bind_store("object", objects_b)
@@ -148,8 +145,7 @@ def test_one_transaction_spans_main_and_two_vector_stores(tmp_path):
     zova.create_store("vector", images_path)
     zova.create_store("vector", text_path)
 
-    # Store management needs plain WAL until #295 adds it to CWAL.
-    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+    with zova.Database.create(main) as db:
         db.bind_store("vector", images_path, name="images")
         db.bind_store("vector", text_path, name="text")
         db.exec("create table notes(body text)")
@@ -189,7 +185,7 @@ def test_a_bind_with_every_slot_taken_fails_with_bound_store_limit(tmp_path):
     stores = [str(tmp_path / f"s{index}.zova") for index in range(31)]
     for store in stores:
         zova.create_store("object", store)
-    with zova.Database.create(str(tmp_path / "main.zova"), commit_protocol="plain_wal") as db:
+    with zova.Database.create(str(tmp_path / "main.zova")) as db:
         for index, store in enumerate(stores[:30]):
             db.bind_store("object", store, name=f"s{index}")
         with pytest.raises(zova.ZovaError) as exc:
@@ -209,7 +205,7 @@ def test_store_files_keeps_an_application_table_in_an_all_default_set(tmp_path):
     compact = str(tmp_path / "compact.zova")
     restored = str(tmp_path / "restored.zova")
     zova.create_store("vector", vectors)
-    with zova.Database.create(main, commit_protocol="plain_wal") as db:
+    with zova.Database.create(main) as db:
         db.bind_store("vector", vectors)
         db.exec("create table vector_store.ledger (request integer primary key)")
         db.exec("insert into vector_store.ledger values (5), (6)")

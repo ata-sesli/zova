@@ -1,6 +1,7 @@
 //! Online index build process kills (#417, I3c D8). A child process runs
 //! a build, a cancellation or a refused unique build under writes, on a
-//! plain-WAL file and on a CWAL set (main plus a vector store), and is
+//! SQLite file without CWAL, as in the browser package, and on a CWAL set
+//! (main plus a vector store), and is
 //! killed at a named point of `src/online_index.zig`
 //! (`crashPoint`, `CWAL_KILL=oi-<name>[:nth]`).
 //!
@@ -155,7 +156,7 @@ const Set = struct {
             try zova.createVectorStore(store);
             var db = try zova.Database.create(main_path);
             defer db.deinit();
-            try testing.expectEqual(zova.Database.CommitProtocol.cwal, db.commitProtocol());
+            try testing.expect(db.cwal_conn != null);
             try db.bindVectorStore(store);
             try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
             try db.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
@@ -367,7 +368,7 @@ fn expectFinished(m: *Conn, case: Case) !void {
     }
 }
 
-test "online index: a build, cancellation or refusal killed at every point recovers to a valid index, on plain WAL" {
+test "online index: a build, cancellation or refusal killed at every point recovers to a valid index, without CWAL" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (cases) |case| try runCase(.wal, case);
 }
@@ -401,7 +402,7 @@ test "online index: a mid-delete kill of a cancellation that does not lower its 
 // A build does no file I/O of its own: its durable steps are SQLite commits
 // on main. Each WAL write and the WAL sync of one build batch, and of a
 // cancellation's first batch, fails in turn with ENOSPC or EIO (a sync
-// fails with EIO either way), on a CWAL set: plain-WAL files use SQLite's
+// fails with EIO either way), on a CWAL set: files without CWAL use SQLite's
 // default VFS, which has no fault hooks. Then the same build steps again
 // (`retry`), or the database is opened again and the row resumed or
 // cancelled (`reopen`), under more writes, to the end state the kill matrix

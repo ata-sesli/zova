@@ -47,14 +47,6 @@ fn extension_upgrade_entrypoints_reject_null_requests() {
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
-            zova_sys::zova_database_set_commit_protocol(ptr::null()),
-            zova_sys::ZOVA_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            zova_sys::zova_database_commit_protocol(ptr::null_mut(), ptr::null_mut()),
-            zova_sys::ZOVA_INVALID_ARGUMENT
-        );
-        assert_eq!(
             zova_sys::zova_database_create_store(ptr::null()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
@@ -204,12 +196,6 @@ fn abi_version_and_status_names_are_available() {
         assert_eq!(
             std::mem::size_of::<zova_sys::zova_database_checkpoint_request>(),
             24
-        );
-        assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_CWAL, 1);
-        assert_eq!(zova_sys::ZOVA_COMMIT_PROTOCOL_PLAIN_WAL, 2);
-        assert_eq!(
-            std::mem::size_of::<zova_sys::zova_database_set_commit_protocol_request>(),
-            16
         );
         for (size, expected) in [
             (

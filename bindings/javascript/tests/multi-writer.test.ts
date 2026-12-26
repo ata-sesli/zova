@@ -61,30 +61,19 @@ function putVector(db: Database, id: string): void {
 
 /**
  * A main file with table t, bound to a vector store with collection v and an
- * object store, switched to CWAL; undefined on a library without CWAL.
+ * object store.
  */
-function cwalSet(): string | undefined {
+function cwalSet(): string {
   const dir = directory();
   const main = join(dir, "main.zova");
   createStore("vector", join(dir, "vectors.zova"));
   createStore("object", join(dir, "objects.zova"));
-  const db = Database.createWithOptions(main, { commitProtocol: "plain_wal" });
+  const db = Database.create(main);
   try {
     db.bindStore("vector", join(dir, "vectors.zova"));
     db.bindStore("object", join(dir, "objects.zova"));
     db.exec("CREATE TABLE t(x)");
     db.createVectorCollection("v", { dimensions: 2, metric: "l2", elementType: "f32" });
-    try {
-      db.setCommitProtocol("cwal");
-    } catch (error) {
-      if (error instanceof ZovaError && error.code === "ZOVA_UNSUPPORTED_ZOVA_VERSION") {
-        if (process.env.ZOVA_REQUIRE_CWAL === "1") {
-          throw new Error("ZOVA_REQUIRE_CWAL=1, but the native library was built without CWAL");
-        }
-        return undefined;
-      }
-      throw error;
-    }
   } finally {
     db.close();
   }
@@ -94,7 +83,6 @@ function cwalSet(): string | undefined {
 describe("several writers on a CWAL set", () => {
   test("writers on disjoint members commit while another holds a member", () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const a = Database.open(path, { busyTimeoutMs: 50 });
     const b = Database.open(path, { busyTimeoutMs: 50 });
     try {
@@ -111,13 +99,8 @@ describe("several writers on a CWAL set", () => {
   });
 
   // Closing a write with rows left commits it, and that can fail (#666).
-  test.each(["cwal", "plain_wal"])("closing a write early says why it was not saved (%s)", (protocol) => {
-    let path = cwalSet();
-    if (path === undefined) return;
-    if (protocol === "plain_wal") {
-      path = join(directory(), "plain.zova");
-      Database.createWithOptions(path, { commitProtocol: "plain_wal" }).close();
-    }
+  test("closing a write early says why it was not saved", () => {
+    const path = cwalSet();
     const db = Database.open(path);
     try {
       db.exec("PRAGMA foreign_keys = ON; CREATE TABLE p(a PRIMARY KEY); CREATE TABLE c(a REFERENCES p DEFERRABLE INITIALLY DEFERRED)");
@@ -148,7 +131,6 @@ describe("several writers on a CWAL set", () => {
   // from its start, and takes no later write with it (#688).
   test("a refused statement runs again and loses no write", () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const a = Database.open(path, { busyTimeoutMs: 50 });
     const b = Database.open(path, { busyTimeoutMs: 50 });
     try {
@@ -181,7 +163,6 @@ describe("several writers on a CWAL set", () => {
   // write beside an open query is saved at once (#657, #658).
   test("statements that overlap on a handle lose no write", () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const a = Database.open(path, { busyTimeoutMs: 50 });
     const b = Database.open(path, { busyTimeoutMs: 50 });
     try {
@@ -209,7 +190,6 @@ describe("several writers on a CWAL set", () => {
 
   test("a forced conflict throws ZOVA_CONFLICT until the rollback", () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const a = Database.open(path);
     const b = Database.open(path);
     try {
@@ -231,7 +211,6 @@ describe("several writers on a CWAL set", () => {
 
   test("beginImmediate makes another writer wait, then throw ZOVA_BUSY", () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const a = Database.open(path);
     const b = Database.open(path, { busyTimeoutMs: 50 });
     try {
@@ -251,7 +230,6 @@ describe("several writers on a CWAL set", () => {
 
   test("the 65th read-write handle throws ZOVA_BUSY", () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const writers: Database[] = [];
     try {
       for (let i = 0; i < 64; i++) writers.push(Database.open(path));
@@ -273,7 +251,6 @@ describe("several writers on a CWAL set", () => {
 
   test("a pooled writer's begin is optimistic: its write gets ZOVA_CONFLICT, not a whole-set lock", async () => {
     const path = cwalSet();
-    if (path === undefined) return;
     const pool = AsyncPool.open(path, { readerCount: 1, writerCount: 2, busyTimeoutMs: 50 });
     const holder = Database.open(path);
     try {
@@ -294,7 +271,6 @@ describe("several writers on a CWAL set", () => {
 
   test("a pool with several writers runs disjoint writes in parallel", async () => {
     const path = cwalSet();
-    if (path === undefined) return;
     // The default busy timeout: either writer may take any call, so the two
     // writers also wait on each other for the same member (two object writes,
     // or two table writes). A 50 ms timeout failed that wait with ZOVA_BUSY on
@@ -321,16 +297,5 @@ describe("several writers on a CWAL set", () => {
       holder.close();
       await pool.close();
     }
-  });
-
-  test("a plain WAL pool keeps one writer", async () => {
-    const path = join(directory(), "plain.zova");
-    Database.createWithOptions(path, { commitProtocol: "plain_wal" }).close();
-    for (const writerCount of [2, 65]) {
-      expect(codeOf(() => AsyncPool.open(path, { writerCount }))).toBe("ZOVA_INVALID_ARGUMENT");
-    }
-    const pool = AsyncPool.open(path);
-    expect(pool.writerCount).toBe(1);
-    await pool.close();
   });
 });

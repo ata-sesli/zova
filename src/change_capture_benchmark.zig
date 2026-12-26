@@ -2,8 +2,7 @@
 //! G2 and G3). Pass a directory for the database files, ideally on tmpfs,
 //! and run without eatmydata.
 //!
-//! Variants, on fresh Zova databases (plain WAL, or CWAL with the
-//! optional `cwal` argument; compare each with its own protocol's `none`):
+//! Variants, on fresh Zova databases (compare each with `none`):
 //! - none: no capture (the tracker the handle attaches at open, #413, is
 //!   detached);
 //! - attached: the tracker the handle attaches at open, no table tracked:
@@ -68,7 +67,7 @@
 //! `prepare`; `mwcause` (retries per stage and error) and `mwretry` (each
 //! retry's time, operation, stage and error) lines per writer.
 //!
-//! `<directory> reclaim <rows> [plain|cwal]` measures `Tracker.reclaim`
+//! `<directory> reclaim <rows>` measures `Tracker.reclaim`
 //! (#408): for the rowid and the keyed table, with temporary files on
 //! disk (SQLite's default, `/var/tmp`) and in memory, it builds a retained
 //! log of `rows` keys in 1,000-row transactions (a consumer that never
@@ -88,8 +87,6 @@ const tracking = @import("change_tracking.zig");
 const passes = 7;
 const single = 2000;
 const batch = 20000;
-
-const Protocol = enum { plain, cwal };
 
 const Variant = enum {
     none,
@@ -186,18 +183,13 @@ fn perOp(start: std.Io.Timestamp, count: usize) f64 {
     return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(count)) / 1000;
 }
 
-/// Under CWAL, transactions go through the wrapper (the CWAL coordinator);
-/// plain WAL keeps the deferred `begin` the earlier measurements used.
-var cwal_mode = false;
-
+/// Transactions go through the wrapper (the CWAL coordinator).
 fn txBegin(raw: *sqlite.Database) !void {
-    if (cwal_mode) return raw.begin();
-    try raw.exec("begin");
+    return raw.begin();
 }
 
 fn txCommit(raw: *sqlite.Database) !void {
-    if (cwal_mode) return raw.commit();
-    try raw.exec("commit");
+    return raw.commit();
 }
 
 fn run(stmt: *sqlite.Statement, a: i64, b: i64) !void {
@@ -244,14 +236,14 @@ fn removeDir(path: []const u8) void {
 }
 
 /// One variant's sample: every metric once, on a fresh database.
-fn sample(dir: []const u8, protocol: Protocol, variant: Variant, pass: usize, out: *[metrics.len]f64) !void {
+// badbox-ignore zig/statement-prepare-inside-loop: one statement for each table, prepared before the timing
+fn sample(dir: []const u8, variant: Variant, pass: usize, out: *[metrics.len]f64) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sub = try sampleDir(&dir_buf, dir, "capture-{s}-{s}-{d}", .{ @tagName(protocol), @tagName(variant), pass });
+    const sub = try sampleDir(&dir_buf, dir, "capture-{s}-{d}", .{ @tagName(variant), pass });
     defer removeDir(sub);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/main.zova", .{sub}, 0);
-    cwal_mode = protocol == .cwal;
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = if (protocol == .cwal) .cwal else .plain_wal });
+    var db = try zova.Database.create(path);
     defer db.deinit();
     // Every handle attaches a tracker at open (#413). Only `attached` and
     // `adopted` keep it; the others run without one or attach their own.
@@ -396,18 +388,17 @@ fn median(values: []f64) f64 {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     pcOpen();
-    if (args.len < 2 or args.len > 5) {
-        std.debug.print("usage: {s} <directory> [variant,variant,...] [passes] [plain|cwal]\n" ++
+    if (args.len < 2 or args.len > 4) {
+        std.debug.print("usage: {s} <directory> [variant,variant,...] [passes]\n" ++
             "       {s} <directory> mw [passes]\n", .{ args[0], args[0] });
         return error.InvalidArgument;
     }
     if (args.len >= 4 and std.mem.eql(u8, args[2], "reclaim")) {
         const rows = try std.fmt.parseInt(usize, args[3], 10);
-        const protocol: Protocol = if (args.len == 5) std.meta.stringToEnum(Protocol, args[4]) orelse return error.InvalidArgument else .plain;
         for ([_]bool{ false, true }) |keyed| {
             // The untracked baseline of the build and the moves.
-            try reclaimSample(args[1], protocol, keyed, false, false, rows);
-            for ([_]bool{ false, true }) |memory| try reclaimSample(args[1], protocol, keyed, true, memory, rows);
+            try reclaimSample(args[1], keyed, false, false, rows);
+            for ([_]bool{ false, true }) |memory| try reclaimSample(args[1], keyed, true, memory, rows);
         }
         return;
     }
@@ -416,7 +407,6 @@ pub fn main(init: std.process.Init) !void {
         if (runs == 0 or runs > passes) return error.InvalidArgument;
         return mwMain(args[1], runs);
     }
-    const protocol: Protocol = if (args.len == 5) std.meta.stringToEnum(Protocol, args[4]) orelse return error.InvalidArgument else .plain;
     // `none` always runs first in the list: deltas are against it.
     var selected: [std.enums.values(Variant).len]Variant = undefined;
     var count: usize = 0;
@@ -442,12 +432,12 @@ pub fn main(init: std.process.Init) !void {
         for (0..variants.len) |offset| {
             const v = (pass + offset) % variants.len;
             var out: [metrics.len]f64 = undefined;
-            try sample(args[1], protocol, variants[v], pass, &out);
+            try sample(args[1], variants[v], pass, &out);
             for (out, 0..) |value, m| results[v][m][pass] = value;
         }
         std.debug.print("pass {d}/{d} done\n", .{ pass + 1, runs });
     }
-    std.debug.print("protocol {s}\n{s:<22}", .{ @tagName(protocol), "metric (median)" });
+    std.debug.print("{s:<22}", .{"metric (median)"});
     for (variants) |v| std.debug.print(" {s:>13}", .{@tagName(v)});
     std.debug.print(" | deltas vs none:", .{});
     for (variants[1..]) |v| std.debug.print(" {s:>13}", .{@tagName(v)});
@@ -691,8 +681,7 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
     var store_buf: [std.fs.max_path_bytes]u8 = undefined;
     const store = try std.fmt.bufPrintSentinel(&store_buf, "{s}/vectors.zova", .{sub}, 0);
     {
-        // A store is bound to a plain-WAL database, then the set switches.
-        var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = .plain_wal });
+        var db = try zova.Database.create(path);
         defer db.deinit();
         try zova.createVectorStore(store);
         try db.bindVectorStore(store);
@@ -703,7 +692,6 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
             var sql_buf: [160]u8 = undefined;
             try db.exec(try std.fmt.bufPrintSentinel(&sql_buf, "create table o{d}(id integer primary key, v integer); insert into o{d} select id, 0 from t where id < 1000", .{ o, o }, 0));
         }
-        try db.setCommitProtocol(.cwal);
         if (tracked) {
             const tracker = try tracking.Tracker.attachDatabase(std.heap.c_allocator, &db);
             defer tracker.deinit();
@@ -831,16 +819,15 @@ fn ms(start: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.durationTo(now()).toNanoseconds())) / 1e6;
 }
 
-fn reclaimSample(dir: []const u8, protocol: Protocol, keyed: bool, tracked: bool, memory: bool, rows: usize) !void {
+fn reclaimSample(dir: []const u8, keyed: bool, tracked: bool, memory: bool, rows: usize) !void {
     const txn_rows = 1000;
     const moved_rows = @min(100_000, rows);
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sub = try sampleDir(&dir_buf, dir, "capture-reclaim-{s}-{}-{}-{}", .{ @tagName(protocol), keyed, tracked, memory });
+    const sub = try sampleDir(&dir_buf, dir, "capture-reclaim-{}-{}-{}", .{ keyed, tracked, memory });
     defer removeDir(sub);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/main.zova", .{sub}, 0);
-    cwal_mode = protocol == .cwal;
-    var db = try zova.Database.createWithOptions(path, .{ .commit_protocol = if (protocol == .cwal) .cwal else .plain_wal });
+    var db = try zova.Database.create(path);
     defer db.deinit();
     const raw = &db.sqlite_db;
     pc_db = raw.handle;
@@ -896,7 +883,7 @@ fn reclaimSample(dir: []const u8, protocol: Protocol, keyed: bool, tracked: bool
     }
     const move_us = perOp(move, moved_rows);
     const tracker = tracker_opt orelse {
-        std.debug.print("reclaim protocol={s} key={s} untracked rows={d} build_ms={d:.0} build_first_us_row={d:.2} build_last_us_row={d:.2} move_us_row={d:.2}\n", .{ @tagName(protocol), if (keyed) "keyed" else "rowid", rows, build_ms, first, last, move_us });
+        std.debug.print("reclaim key={s} untracked rows={d} build_ms={d:.0} build_first_us_row={d:.2} build_last_us_row={d:.2} move_us_row={d:.2}\n", .{ if (keyed) "keyed" else "rowid", rows, build_ms, first, last, move_us });
         return;
     };
 
@@ -935,16 +922,23 @@ fn reclaimSample(dir: []const u8, protocol: Protocol, keyed: bool, tracked: bool
     std.mem.sort(u64, calls.items, {}, std.sort.asc(u64));
     const n = calls.items.len;
     std.debug.print(
-        "reclaim protocol={s} key={s} temp={s} rows={d} build_ms={d:.0} build_first_us_row={d:.2} build_last_us_row={d:.2} move_us_row={d:.2} ack_ms={d:.2} calls={d} call_p50_ms={d:.3} call_p99_ms={d:.3} call_max_ms={d:.3} maintain_ms={d:.0} us_per_reclaimed_row={d:.3} ins_per_row={d} pages_per_row={d:.2}\n",
+        "reclaim key={s} temp={s} rows={d} build_ms={d:.0} build_first_us_row={d:.2} build_last_us_row={d:.2} move_us_row={d:.2} ack_ms={d:.2} calls={d} call_p50_ms={d:.3} call_p99_ms={d:.3} call_max_ms={d:.3} maintain_ms={d:.0} us_per_reclaimed_row={d:.3} ins_per_row={d} pages_per_row={d:.2}\n",
         .{
-            @tagName(protocol),                                                       if (keyed) "keyed" else "rowid",
-            if (memory) "memory" else "file",                                         rows,
-            build_ms,                                                                 first,
-            last,                                                                     move_us,
-            ack_ms,                                                                   n,
-            @as(f64, @floatFromInt(calls.items[n / 2])) / 1e6,                        @as(f64, @floatFromInt(calls.items[n * 99 / 100])) / 1e6,
-            @as(f64, @floatFromInt(calls.items[n - 1])) / 1e6,                        maint_ms,
-            maint_ms * 1000 / @as(f64, @floatFromInt(rows)),                          (pc1[1] - pc0[1]) / rows,
+            if (keyed) "keyed" else "rowid",
+            if (memory) "memory" else "file",
+            rows,
+            build_ms,
+            first,
+            last,
+            move_us,
+            ack_ms,
+            n,
+            @as(f64, @floatFromInt(calls.items[n / 2])) / 1e6,
+            @as(f64, @floatFromInt(calls.items[n * 99 / 100])) / 1e6,
+            @as(f64, @floatFromInt(calls.items[n - 1])) / 1e6,
+            maint_ms,
+            maint_ms * 1000 / @as(f64, @floatFromInt(rows)),
+            (pc1[1] - pc0[1]) / rows,
             @as(f64, @floatFromInt(pc1[2] - pc0[2])) / @as(f64, @floatFromInt(rows)),
         },
     );

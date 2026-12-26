@@ -22,9 +22,6 @@ type LinkedPlugin struct {
 type CreateOptions struct {
 	// PageSize is the SQLite page size in bytes. Zero keeps the default.
 	PageSize uint32
-	// CommitProtocol of the new database; zero means CommitProtocolCWAL, a
-	// one-member CWAL set.
-	CommitProtocol CommitProtocol
 }
 
 // CreateWithOptions creates a new .zova database with creation options.
@@ -43,7 +40,6 @@ func CreateWithOptions(path string, options CreateOptions) (*DB, error) {
 		page_size:         C.uint32_t(options.PageSize),
 		out_db:            out,
 		out_error_message: message,
-		commit_protocol:   C.uint32_t(options.CommitProtocol),
 	}
 	return newOpenedDB(C.zova_database_create_with_options(&request), out, message)
 }

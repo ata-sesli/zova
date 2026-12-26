@@ -30,9 +30,6 @@ bun run build
 bun run test
 ```
 
-The CWAL tests return early, and pass, on a library without CWAL; CI sets
-`ZOVA_REQUIRE_CWAL=1` to make them fail instead.
-
 Node and Bun load the same `.node` addon:
 
 ```sh
@@ -104,20 +101,14 @@ The synchronous `Database` facade exposes:
   only, not `AsyncDatabase`; `relocateStores(path, moves)` saves the new paths of
   stores whose files were moved, so that a CWAL set opens again, and returns the
   indexes of the files that it could not show to be the newest copy
-- a new file database is a one-member CWAL set;
-  `Database.createWithOptions(path, { commitProtocol: "plain_wal" })` creates
-  a plain WAL database instead. Opening a database from Zova 1.x fails with
-  `ZOVA_MIGRATION_REQUIRED` and leaves its files unchanged
-- `commitProtocol()`, also on `AsyncDatabase`, which returns `"cwal"` or
-  `"plain_wal"`, and `setCommitProtocol("cwal" | "plain_wal")`,
-  which switches the set to or from the cross-file commit protocol (CWAL) and
-  reopens the handle; `"cwal"` first switches every member to WAL mode, and
-  `"plain_wal"` leaves every member in WAL mode (see `docs/concurrency.md`)
+- every database on files uses the cross-file commit protocol (CWAL; see
+  `docs/concurrency.md`). Opening a database from Zova 1.x, or one that
+  2.0.0-alpha.1 created without CWAL, fails with `ZOVA_MIGRATION_REQUIRED`,
+  whose message names `zova migrate`, and leaves its files unchanged
 - storage-format probing and explicit copy-forward migration (`probeFormat`,
   `migrateDatabase`, and their async `AsyncDatabase` counterparts), with the
   same optional `ExtensionOptions` as `Database.open` for databases with a
-  non-bundled extension installed, and a trailing `commitProtocol` argument:
-  `"cwal"` (the default) or `"plain_wal"` for the migrated set
+  non-bundled extension installed
 - objects, manifests, chunks, range reads, assembly, `ObjectWriter`, and
   `ObjectSeekableReader` for seekable, chunk-verified reads such as HTTP range
   serving (`read`/`seek` and `readAsync`/`seekAsync`)
@@ -182,7 +173,7 @@ above:
 - `Database.openForExtensionUpgrade` opens without running installed extension
   hooks, so `extensionUpgrade` and `extensionRebuild` can repair a database
   whose extension check fails.
-- `Database.createWithOptions(path, { pageSize, commitProtocol })`, `abiVersionParts`, and the
+- `Database.createWithOptions(path, { pageSize })`, `abiVersionParts`, and the
   `verifyExtensionBundle`, `trustExtensionBundle` and `untrustExtensionBundle`
   functions.
 
@@ -251,7 +242,7 @@ transaction that conflicts with another writer's commit fails with
   pool once running reads finish.
 - In-memory databases are refused. `readerCount` 0 or unset selects 4 and at
   most 64 are allowed; `writerCount` 0 or unset selects 1 and at most 64 are
-  allowed, more than one only on CWAL (`ZOVA_INVALID_ARGUMENT` on plain WAL);
+  allowed;
   `busyTimeoutMs` 0 or unset selects 5000.
 - `listen(channel)` returns a `Subscription` that receives notifications
   committed on any pool handle, such as SQL `zova_notify(...)` run through
