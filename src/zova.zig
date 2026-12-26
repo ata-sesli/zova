@@ -987,7 +987,7 @@ pub fn migrateDatabaseInternal(
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
-            try migration_impl.repairCopiedEpoch(&staged, binding.epoch_key, binding.epoch);
+            try migration_impl.repairCopiedEpoch(&staged, binding.store_path, binding.epoch_key, binding.epoch);
             try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
@@ -1057,7 +1057,7 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
         if (store.kind != file.kind or !std.mem.eql(u8, store.name, file.name)) continue;
         var copy = try sqlite.Database.open(file.unfinished);
         defer copy.deinit();
-        try migration_impl.repairCopiedEpoch(&copy, store.kind.epochKey(), store.epoch);
+        try migration_impl.repairCopiedEpoch(&copy, store.path, store.kind.epochKey(), store.epoch);
     };
     try source.finishCopy(&files, options.verify, options.progress);
 }

@@ -754,6 +754,11 @@ create table _zova_bound_stores (
   its epoch, such as `listStores`, unless the epoch is only too large. The error
   names the store. To repair a missing or invalid epoch, unbind the store and
   bind it again: that sets the epoch to 0 and keeps the store's data.
+  A backup or compact into one file has no store epoch; with `--store-files`
+  the copy keeps a malformed one, and an unreadable one makes the command fail.
+  `zova salvage` gives every store a new one. A store without a readable
+  `_zova_meta` table is not recognized as a store, and every command refuses
+  the set.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind
@@ -762,10 +767,13 @@ are bound), and `epoch` takes the row's own kind column, which migration
 preflight has already checked against the store. A store whose own epoch is
 missing or not a whole number from 0 to 9223372036854775807 takes the row's
 value in the migrated copy, and the source stays as it is. A valid epoch that
-differs from the row's still stops the migration with `BoundStoreInvalid`. Store
-files otherwise change only in their `format_version`. `zova migrate` does the
-same for a format-16 set without CWAL. `zova salvage` needs no epoch: its new
-stores count from their own. A file without bound stores changes only in
+differs from the row's still stops the migration with `BoundStoreInvalid`. An
+epoch whose row cannot be read stops it too: the store's `_zova_meta` is
+damaged, and the migration copies that table as it is. The error names the
+store, and nothing is written. Store files otherwise change only in their
+`format_version`. `zova migrate` does the same for a format-16 set without CWAL.
+`zova salvage` needs no epoch, so it copies such a store as well: its new stores
+count from their own. A file without bound stores changes only in
 `_zova_meta.format_version`.
 
 Zova 1.x releases classify format 16 as `unsupported_future` and refuse it

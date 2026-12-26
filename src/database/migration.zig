@@ -538,23 +538,29 @@ pub fn validateMigrationStoreBinding(
     defer std.heap.c_allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, binding.bound_set_id)) return error.BoundStoreInvalid;
 
-    if (try storedEpoch(&store, binding.epoch_key)) |epoch| {
+    if (try storedEpoch(&store, binding.epoch_key, binding.store_path)) |epoch| {
         if (epoch != binding.epoch) return error.BoundStoreInvalid;
     }
 }
 
 /// The epoch a store file holds, or null when it is missing or not a whole
-/// number in SQLite's range.
-fn storedEpoch(store: *sqlite.Database, epoch_key: []const u8) Error!?u64 {
-    const text = (try metadataValueAlloc(std.heap.c_allocator, store, epoch_key)) orelse return null;
+/// number in SQLite's range. One that cannot be read stops the migration,
+/// which would copy the damaged `_zova_meta` as it is; `path` is the store
+/// of the source, for the message.
+fn storedEpoch(store: *sqlite.Database, epoch_key: []const u8, path: []const u8) Error!?u64 {
+    const text = (metadataValueAlloc(std.heap.c_allocator, store, epoch_key) catch |err| {
+        @import("filesystem.zig").setDetail(err, "the {s} in {s} cannot be read, so the set is not migrated and nothing was written; `zova salvage` copies its data", .{ epoch_key, path });
+        return err;
+    }) orelse return null;
     defer std.heap.c_allocator.free(text);
     return std.fmt.parseInt(u63, text, 10) catch null;
 }
 
 /// Give the copy of a store with a malformed epoch the one main recorded:
-/// the migrated set would refuse every write to it otherwise (#466).
-pub fn repairCopiedEpoch(copy: *sqlite.Database, epoch_key: []const u8, recorded: u64) Error!void {
-    if (try storedEpoch(copy, epoch_key) != null) return;
+/// the migrated set would refuse every write to it otherwise (#466). `path`
+/// is the store in the source.
+pub fn repairCopiedEpoch(copy: *sqlite.Database, path: []const u8, epoch_key: []const u8, recorded: u64) Error!void {
+    if (try storedEpoch(copy, epoch_key, path) != null) return;
     var buffer: [20]u8 = undefined;
     const text = std.fmt.bufPrint(&buffer, "{d}", .{recorded}) catch unreachable;
     try setAttachedMetadataValue(copy, "main", epoch_key, text);

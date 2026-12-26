@@ -2576,11 +2576,14 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
     if (!try cwalBuild()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const Damage = struct { name: []const u8, sql: [:0]const u8 };
+    const unreadable = "unreadable";
     const damages = [_]Damage{
         .{ .name = "missing", .sql = "delete from _zova_meta where key like '%_epoch'" },
         .{ .name = "text", .sql = "update _zova_meta set value = 'not-an-integer' where key like '%_epoch'" },
         .{ .name = "negative", .sql = "update _zova_meta set value = '-1' where key like '%_epoch'" },
         .{ .name = "too-large", .sql = "update _zova_meta set value = '99999999999999999999' where key like '%_epoch'" },
+        .{ .name = unreadable, .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as " ++
+            "select key, case when key like '%_epoch' then abs(-9223372036854775807 - 1) else value end as value from saved_meta" },
     };
     const tables = .{ .{ "_zova_objects", "objects" }, .{ "_zova_vectors", "vectors" }, .{ "_zova_graph_nodes", "graphs" } };
     for ([_][]const u8{ "objects", "vectors", "graphs" }) |damaged| {
@@ -2633,6 +2636,15 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
                     var result = try runCli(&.{ "zova", command, source, out });
                     defer result.deinit();
                     errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+                    // A store whose metadata raises an error is not copied
+                    // page by page into a set that then has it too.
+                    if (damage.name.ptr == unreadable and std.mem.eql(u8, command, "migrate")) {
+                        try expectCliCode(&result, 3);
+                        try expectContains(result.stderr, "zova salvage");
+                        try expectContains(result.stderr, std.fs.path.basename(store_path));
+                        try expectPathMissing(out);
+                        continue;
+                    }
                     try expectCliCode(&result, 0);
                     var db = try zova.Database.open(out);
                     defer db.deinit();

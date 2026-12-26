@@ -303,8 +303,8 @@ pub fn attachRows(allocator: std.mem.Allocator, db: *sqlite.Database, rows: *con
 /// Compare main's binding row with the attached store in one read
 /// transaction, so another handle's commit cannot fall between the two
 /// reads. Outside WAL mode that transaction sees every file at one commit,
-/// so an epoch mismatch means a wrong or stale store. A malformed epoch in the
-/// store shows neither, and does not stop the open (#466).
+/// so an epoch mismatch means a wrong or stale store. A malformed or unreadable
+/// epoch in the store shows neither, and does not stop the open (#466).
 ///
 /// On a plain WAL set (`isPlainWalSet`) the epochs are not compared: each
 /// file commits, and is read, on its own, so a commit or a crash can leave a
@@ -319,7 +319,10 @@ pub fn validateConfiguredBoundStore(db: *sqlite.Database, expected: *const Bound
     const schema = row.schema();
     try validateAttachedIdentity(db, &row, schema.sqliteName());
     if (!plain_wal_set) {
-        const epoch: ?u64 = attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey()) catch |err| if (err == error.BoundStoreInvalid) null else return err;
+        const epoch: ?u64 = attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey()) catch |err| switch (err) {
+            error.BoundStoreInvalid, error.SqliteError => null,
+            else => return err,
+        };
         if (epoch) |own| if (own != row.epoch) return error.BoundStoreInvalid;
     }
     try db.rollback();
