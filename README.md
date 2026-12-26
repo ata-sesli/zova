@@ -558,8 +558,9 @@ database no longer opens until it has their new paths:
   On Windows, creating a symbolic link needs developer mode or an administrator;
   moving the files back to their recorded paths works as well.
 
-If a store file is lost for good, the database cannot be opened any more, and no
-command removes the lost store from it: restore the database from a backup.
+If a store file is lost for good, the database cannot be opened any more. Restore
+it from a backup, or, without one, copy what the other files hold into a new
+database with [`zova salvage`](#diagnostics-and-salvage).
 
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. [Named
@@ -1231,6 +1232,13 @@ files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
 copy as skipped. A listed store that is bound to another database now is not
 copied, and the report names it (`store_of_another_database`).
+
+A store whose file is missing is left out too. The report lists its kind, name
+and path under `missing_stores` and calls the salvage incomplete
+(`store_missing`). Everything that the store held is lost to the copy, and so are
+graph nodes, with their edges, that refer to an object or a vector in it. The
+other files may disagree about the last commit that wrote more than one file. If
+the file was only moved, use `zova relocate-stores` instead.
 
 An application's rows keep their rowids, graph nodes and edges keep their keys,
 and FTS5 and R-Tree tables are copied with their index; the internal tables of

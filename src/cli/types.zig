@@ -701,8 +701,11 @@ pub const SalvageFindings = struct {
     /// Tables with rows whose foreign key finds no row in the copy.
     foreign_key_violations: std.ArrayList(SalvageFinding) = .empty,
     unfinished_indexes: std.ArrayList(UnfinishedIndex) = .empty,
+    /// The stores that main lists and that have no file (#630).
+    missing_stores: std.ArrayList(MissingStore) = .empty,
 
     pub const UnfinishedIndex = struct { name: []u8, sql: []u8 };
+    pub const MissingStore = struct { kind: zova.StoreKind, name: []u8, path: []u8 };
 
     pub fn add(
         self: *SalvageFindings,
@@ -733,6 +736,11 @@ pub const SalvageFindings = struct {
             allocator.free(index.sql);
         }
         self.unfinished_indexes.deinit(allocator);
+        for (self.missing_stores.items) |store| {
+            allocator.free(store.name);
+            allocator.free(store.path);
+        }
+        self.missing_stores.deinit(allocator);
         self.* = .{};
     }
 };

@@ -8,6 +8,7 @@ const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const isMissingFile = @import("common.zig").isMissingFile;
 const usesCwal = @import("common.zig").usesCwal;
 const StorePlace = @import("common.zig").StorePlace;
 const storePlaces = @import("common.zig").storePlaces;
@@ -369,8 +370,29 @@ fn validateCommitProtocol(allocator: std.mem.Allocator, db: *zova.Database, repo
 /// and that was opened outside the protocol: one issue naming the members
 /// that hold the newest commit marker, the members behind it, and members
 /// without a marker. It is a `bound_store` issue, a disagreement between
-/// the set's members, so salvage still copies what each member holds.
+/// the set's members, so salvage still copies what each member holds. Not
+/// for a set that has a store without a file: that is why it was refused,
+/// and `addLeftOutStoresIssue` says so.
 pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
+    var detail: std.Io.Writer.Allocating = .init(allocator);
+    defer detail.deinit();
+    const writer = &detail.writer;
+    try writer.writeAll("the CWAL set refused to open because a torn cross-file commit cannot be rolled back safely; each member was read as its file holds it, outside the protocol");
+    try writeMemberMarkers(allocator, db, writer);
+
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null, null);
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
+/// `; newest commit marker N: main; behind: vector_store (M); no marker: ...`,
+/// and nothing for a set without markers.
+fn writeMemberMarkers(allocator: std.mem.Allocator, db: *zova.Database, writer: *std.Io.Writer) !void {
     // Every attached member of the set, in attach order: main, then each
     // bound store.
     var schema_names: std.ArrayList([]u8) = .empty;
@@ -399,23 +421,18 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         if (marker.*) |txn| newest = @max(newest orelse txn, txn);
     }
 
-    var detail: std.Io.Writer.Allocating = .init(allocator);
-    defer detail.deinit();
-    const writer = &detail.writer;
-    try writer.writeAll("the CWAL set refused to open because a torn cross-file commit cannot be rolled back safely; each member was read as its file holds it, outside the protocol");
-    if (newest) |txn| {
-        try writer.print("; newest commit marker {d}:", .{txn});
-        for (schemas, markers) |schema, marker| {
-            if (marker == txn) try writer.print(" {s}", .{schema});
-        }
-        var behind = false;
-        for (schemas, markers) |schema, marker| {
-            const member_txn = marker orelse continue;
-            if (member_txn == txn) continue;
-            try writer.writeAll(if (behind) ", " else "; behind:");
-            try writer.print(" {s} ({d})", .{ schema, member_txn });
-            behind = true;
-        }
+    const txn = newest orelse return;
+    try writer.print("; newest commit marker {d}:", .{txn});
+    for (schemas, markers) |schema, marker| {
+        if (marker == txn) try writer.print(" {s}", .{schema});
+    }
+    var behind = false;
+    for (schemas, markers) |schema, marker| {
+        const member_txn = marker orelse continue;
+        if (member_txn == txn) continue;
+        try writer.writeAll(if (behind) ", " else "; behind:");
+        try writer.print(" {s} ({d})", .{ schema, member_txn });
+        behind = true;
     }
     var unmarked = false;
     for (schemas, markers) |schema, marker| {
@@ -424,19 +441,10 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         try writer.print(" {s}", .{schema});
         unmarked = true;
     }
-
-    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
-    report.issues = &.{};
-    errdefer {
-        for (issues.items) |*issue| issue.deinit(allocator);
-        issues.deinit(allocator);
-    }
-    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null, null);
-    report.issues = try issues.toOwnedSlice(allocator);
 }
 
 /// The stores that main lists and `db`, opened for salvage, left out because
-/// another database's bind took them (#716).
+/// another database's bind took them (#716) or they have no file (#630).
 pub fn leftOutStores(db: *zova.Database) !usize {
     var stores = try db.listStores(std.heap.c_allocator);
     defer stores.deinit(std.heap.c_allocator);
@@ -461,9 +469,16 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
     defer stmt.deinit();
     rows: while (try stmt.step() == .row) {
         for (stores.items) |store| if (store.slot == stmt.columnInt64(0)) continue :rows;
-        const detail = try std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
+        const missing = isMissingFile(stmt.columnText(3));
+        var markers: std.Io.Writer.Allocating = .init(allocator);
+        defer markers.deinit();
+        if (missing) try writeMemberMarkers(allocator, db, &markers.writer);
+        const detail = try if (missing)
+            std.fmt.allocPrint(allocator, "the {s} \"{s}\" has no file at its recorded path {s}; it was left out, and nothing it held was copied; the other files may disagree about the last commit that wrote more than one file{s}", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3), markers.written() })
+        else
+            std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
         defer allocator.free(detail);
-        try addDiagnosticIssue(allocator, report, &issues, .bound_store, "store_of_another_database", detail, null, null, null, null, null);
+        try addDiagnosticIssue(allocator, report, &issues, .bound_store, if (missing) "store_missing" else "store_of_another_database", detail, null, null, null, null, null);
     }
     report.issues = try issues.toOwnedSlice(allocator);
 }

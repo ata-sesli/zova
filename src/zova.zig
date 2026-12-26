@@ -1602,10 +1602,11 @@ pub const Database = struct {
     }
 
     /// Experimental: open a CWAL set whose open was refused with
-    /// `CommitSetNeedsRepair`, or with `MemberOwned` because a store that it
-    /// lists is bound to another database, for salvage only. Such a store is
-    /// left out: `listStores` and the store views do not have it (#716).
-    /// Every other member is opened
+    /// `CommitSetNeedsRepair`, with `MemberOwned` because a store that it
+    /// lists is bound to another database, or because a store that it lists
+    /// has no file, for salvage only. Such a store is left out: `listStores`
+    /// and the store views do not have it (#716, #630). A set without CWAL
+    /// is read too. Every other member is opened
     /// read-only through plain SQLite, outside the protocol: no recovery,
     /// no checkpoint, extension hooks not run (as
     /// `openForExtensionInspection`). Each member is read as its file and
@@ -1632,14 +1633,17 @@ pub const Database = struct {
     }
 
     /// Attach the stores of a refused set, without those that are another
-    /// database's now, and return the rows of the rest.
+    /// database's now or have no file, and return the rows of the rest.
     fn attachSalvagedStores(raw: *sqlite.Database, options: OpenOptions) Error!BoundStoreRows {
         const allocator = std.heap.c_allocator;
         var rows = try loadBoundStoreRows(allocator, raw);
         errdefer rows.deinit(allocator);
         var keep: [max_bound_store_slot]bool = @splat(true);
         for (rows.items, 0..) |*row, index| {
-            try ensureStoreExists(row.kind.role(), row.name, row.path);
+            if (isMissingPath(row.path)) {
+                keep[index] = false;
+                continue;
+            }
             // A store too damaged to say is attached, which checks it again.
             keep[index] = !(cwal_set.takenStore(row.path, row.bound_set_id) catch false);
         }
@@ -6262,6 +6266,7 @@ const reserveDestinationZovaFile = @import("database/paths.zig").reserveDestinat
 const deleteDestinationFile = @import("database/paths.zig").deleteDestinationFile;
 
 const ensurePathExists = @import("database/paths.zig").ensurePathExists;
+const isMissingPath = @import("database/paths.zig").isMissingPath;
 
 const missingPathError = @import("database/paths.zig").missingPathError;
 

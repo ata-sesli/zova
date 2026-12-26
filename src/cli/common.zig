@@ -20,6 +20,13 @@ pub const default_list_limit = 10;
 
 pub const max_list_limit = 100;
 
+/// Whether nothing is at `path`, or its directory is not there either: a
+/// store that a salvage leaves out for that reason (#630).
+pub fn isMissingFile(path: []const u8) bool {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
 pub fn defaultIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
