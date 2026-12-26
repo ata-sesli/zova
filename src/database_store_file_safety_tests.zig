@@ -1821,6 +1821,8 @@ fn staleHandle(main: [:0]const u8, other: [:0]const u8) !void {
     _ = try (try (try idle.storeView(.vector, "images")).vectors()).hasVectorCollection("v");
     try commitWith(&db);
     const slot = idle.cwal_conn.?.present;
+    // The unbind waits this long for that read.
+    try db.setBusyTimeout(50);
     try db.unbindNamedStore(.vector, "images");
     try idle.rollback();
     // The slot is free once main's file no longer lists the store.
@@ -1829,6 +1831,8 @@ fn staleHandle(main: [:0]const u8, other: [:0]const u8) !void {
     try testing.expectEqual(slot, db.cwal_conn.?.present);
     try commitWith(&db);
     _ = try db.checkpoint(.passive);
+    // The two files have the same size, so their times have to differ.
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
     try testing.expect(try idle.cwal_conn.?.checkpointMember(2));
     return die();
 }
