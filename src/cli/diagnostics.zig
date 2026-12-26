@@ -486,12 +486,17 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
 /// Salvage of a set with prepared transactions outstanding (#407): the
 /// salvage output carries none of them, and only the installation they were
 /// prepared on can resolve them.
-pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []const DatabaseSummary.PreparedEntry, count: usize, report: *DiagnosticReport) !void {
+pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []const DatabaseSummary.PreparedEntry, count: usize, store_missing: bool, report: *DiagnosticReport) !void {
     if (count == 0) return;
     var detail: std.Io.Writer.Allocating = .init(allocator);
     defer detail.deinit();
     const writer = &detail.writer;
-    try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; resolve them on the installation they were prepared on:", .{count});
+    // Without a store's file the set does not open, so nothing resolves them.
+    const advice = if (store_missing)
+        "they cannot be resolved while a store file is missing, so put the file back first if their changes are needed"
+    else
+        "resolve them on the installation they were prepared on";
+    try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; {s}:", .{ count, advice });
     for (prepared) |entry| {
         const id = std.fmt.bytesToHex(entry.xid, .lower);
         try writer.print(" {s} ({s})", .{ &id, if (entry.installed) "this installation" else "another installation" });

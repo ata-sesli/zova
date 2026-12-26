@@ -162,7 +162,7 @@ pub fn salvageCommand(
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
-    addPreparedTransactionsIssue(allocator, summary.preparedListed(), summary.prepared_count, &report) catch |err| {
+    addPreparedTransactionsIssue(allocator, summary.preparedListed(), summary.prepared_count, hasMissingStore(&db), &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };

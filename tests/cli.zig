@@ -3017,6 +3017,7 @@ test "cli salvage of a set with a lost store reports its prepares, and refuses i
     try expectContains(salvage.stdout, "store_missing");
     try expectContains(salvage.stdout, "prepared_transactions_outstanding");
     try expectContains(salvage.stdout, &xid_hex);
+    try expectContains(salvage.stdout, "cannot be resolved while a store file is missing");
     try std.testing.expectEqual(main_before, try fileSha256(main_path));
 
     try createCwalSet(source_main, source_store);
