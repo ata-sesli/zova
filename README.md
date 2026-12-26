@@ -542,7 +542,10 @@ database no longer opens until it has their new paths:
 
   If the database refuses to open because a store file was changed or replaced
   outside Zova, and that file is the one to use, give the command the file's
-  present path, and name every store that was changed. On a replication source,
+  present path, and name every store that was changed. If the file has a WAL with
+  commits beside it, the command refuses it:
+  [A store file that was replaced](docs/concurrency.md#a-store-file-that-was-replaced)
+  says what to do. On a replication source,
   accepting a file that was changed since the database was last used interrupts
   the replication history.
 

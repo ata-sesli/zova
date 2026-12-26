@@ -7179,7 +7179,8 @@ pub const Conn = struct {
 
     /// `changedOutside` of a set whose last process died: the stores whose
     /// file differs from its stamp in `live`, although main's equals its own.
-    /// None if main cannot be asked. A stamp that is unknown shows nothing: its file was being checkpointed.
+    /// None if main cannot be asked. A stamp that is unknown shows nothing:
+    /// its file was being checkpointed.
     fn changedSinceDeath(conn: *Conn, page: *const SnapPage) u32 {
         const main = if (fault.mutated("main-stamp-unread")) null else os.fileStamp(conn.paths[0].ptr);
         const same = if (main) |now| page.live[0].known() and page.live[0].shows(now) else fault.mutated("live-main-unread");
@@ -7706,7 +7707,7 @@ pub const Conn = struct {
 
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
     /// longer than its header, or cannot be checked.
-    fn keepsWalFrames(conn: *Conn, i: usize) bool {
+    pub fn keepsWalFrames(conn: *Conn, i: usize) bool {
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;

@@ -197,6 +197,20 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
         return error.BoundStoreInvalid;
     }
     try checkOldPath(conn, move, row.path, store_id);
+    if (conn.changed & (@as(u32, 1) << @intCast(slot)) != 0) try checkChangedWal(conn, move, slot);
+}
+
+/// A file that something other than Zova changed or replaced must not have a
+/// WAL with frames beside it (#631). They follow the last checkpoint of the
+/// store's own file; on an older copy, which lacks the pages of that
+/// checkpoint, they make a damaged store. Nothing tells the store's own file
+/// with another time from such a copy, so the caller decides.
+fn checkChangedWal(conn: *cwal.Conn, move: StoreMove, slot: usize) Error!void {
+    if (!conn.keepsWalFrames(slot) or mutated("relocate-changed-wal")) return;
+    var wal_buffer: [max_path_bytes + 8]u8 = undefined;
+    const wal = try cwal_set.walPath(&wal_buffer, move.path);
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} holds commits, and the {s} \"{s}\" at {s} was changed or replaced outside Zova; nothing was changed. If the file is an older copy, these commits would damage it: move {s} away, then relocate the store again. If it is the store's own file, only copied, touched or checkpointed by another program, close every program that uses the set, delete {s}-cwal-snap and open the set again", .{ wal, move.kind.role(), move.name, move.path, wal, conn.paths[0] });
+    return error.CommitSetNeedsRepair;
 }
 
 /// Another set has the file at `path` of the store `row` open, or lists it

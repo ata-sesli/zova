@@ -1690,6 +1690,131 @@ test "#631 an older store is not accepted if the commit it lacks also wrote main
     try expectRows(set.main, 2);
 }
 
+/// Child: commits that a checkpoint copies into the store's file, then one
+/// that only its WAL has.
+fn commitPastCheckpoint(main: [:0]const u8, source: bool) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    if (source) try db.enableReplication(.{});
+    try putLarge(&db, 40);
+    _ = try db.checkpoint(.truncate);
+    _ = try db.putObject("later");
+    return die();
+}
+
+/// Objects of 5000 different bytes each, so that the store's tables change
+/// pages that an older copy has.
+fn putLarge(db: *Database, seed: u64) !void {
+    var random = std.Random.DefaultPrng.init(seed);
+    for (0..40) |_| {
+        var bytes: [5000]u8 = undefined;
+        random.random().bytes(&bytes);
+        _ = try db.putObject(&bytes);
+    }
+}
+
+fn expectSound(set: *Set) !void {
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    var check = try db.prepare("pragma integrity_check");
+    defer check.deinit();
+    try testing.expect(try check.step() == .row);
+    try testing.expectEqualStrings("ok", check.columnText(0));
+}
+
+fn hiddenOrPlainWal(set: *Set) ![]const u8 {
+    return if (try cwal_set.isProtected(set.objects)) "objects.zova-zwal" else "objects.zova-wal";
+}
+
+/// After a kill the object store is an older copy, and its own file's WAL is
+/// still beside it.
+fn olderBesideWal(set: *Set, source: bool) !void {
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try putLarge(&db, 1);
+        if (source) try db.enableReplication(.{});
+    }
+    try copy(set, "objects.zova", "older.zova");
+    try killed(commitPastCheckpoint, .{ set.main, false }, &.{});
+    try putOlder(set, false);
+    try expectChanged(set);
+}
+
+test "#631 an older store beside the WAL of its own file is not accepted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        errdefer std.debug.print("#631 replication {}\n", .{source});
+        var set = try Set.init();
+        defer set.deinit();
+        try olderBesideWal(&set, source);
+        const wal = try hiddenOrPlainWal(&set);
+        const before = try read(&set, wal);
+        defer a.free(before);
+        try testing.expectError(error.CommitSetNeedsRepair, acceptObjects(&set));
+        try expectDetail(error.CommitSetNeedsRepair, &.{ wal, "older copy", "main.zova-cwal-snap" });
+        const after = try read(&set, wal);
+        defer a.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+        // Its own file is still good.
+        try putNewest(&set, false);
+        try testing.expect(try hasObject(&set, "later"));
+        try expectSound(&set);
+    }
+}
+
+test "#631 an older store is accepted once the WAL of its own file is moved away" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        errdefer std.debug.print("#631 replication {}\n", .{source});
+        var set = try Set.init();
+        defer set.deinit();
+        try olderBesideWal(&set, source);
+        try set.rename(try hiddenOrPlainWal(&set), "moved-wal");
+        try testing.expectEqual(@as(u32, 1), try acceptObjects(&set));
+        try testing.expect(!try hasObject(&set, "later"));
+        try expectSound(&set);
+        try testing.expectEqual(source, source and try historyInvalidated(&set));
+    }
+}
+
+test "#631 mutation relocate-changed-wal: the WAL of the newer file damages the older store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try olderBesideWal(&set, false);
+    setMutation("relocate-changed-wal");
+    defer setMutation("");
+    _ = try acceptObjects(&set);
+    try testing.expect(std.meta.isError(expectSound(&set)));
+}
+
+test "#631 a store's own file with another time and its WAL opens once main's -cwal-snap is deleted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| for ([_]bool{ false, true }) |moved| {
+        errdefer std.debug.print("#631 replication {}, moved {}\n", .{ source, moved });
+        var set = try Set.init();
+        defer set.deinit();
+        try killed(commitPastCheckpoint, .{ set.main, source }, &.{});
+        try touch(&set, "objects.zova");
+        try expectChanged(&set);
+        var path = set.objects;
+        if (moved) {
+            const wal = try hiddenOrPlainWal(&set);
+            try set.rename(wal, if (wal[wal.len - 4] == 'z') "moved.zova-zwal" else "moved.zova-wal");
+            try set.rename("objects.zova", "moved.zova");
+            path = try set.path("moved.zova");
+        }
+        const move = [_]StoreMove{.{ .kind = .object, .path = path }};
+        try testing.expectError(error.CommitSetNeedsRepair, Database.relocateStores(set.main, &move, .{}));
+        try delete(&set, "main.zova-cwal-snap");
+        if (moved) _ = try Database.relocateStores(set.main, &move, .{});
+        try testing.expect(try hasObject(&set, "later"));
+        try expectSound(&set);
+        if (source) try testing.expect(!try historyInvalidated(&set));
+    };
+}
+
 const AfterKill = enum { nothing, direct_open, renamed, copied_with_time, restored_whole };
 
 fn harmlessAfterKill(what: AfterKill, checkpoint: bool) !void {
@@ -1786,8 +1911,15 @@ test "#631 limits: after a kill another program's read, or a copy without its ti
             try db.exec("select count(*) from sqlite_schema");
         }
         try expectChanged(&set);
-        _ = try acceptObjects(&set);
+        // The other program's close checkpointed the WAL. Beside the copy it
+        // still holds "later", as it would beside an older copy: the
+        // caller says that it is the store's own by deleting -cwal-snap.
+        if (copied) {
+            try testing.expectError(error.CommitSetNeedsRepair, acceptObjects(&set));
+            try delete(&set, "main.zova-cwal-snap");
+        } else _ = try acceptObjects(&set);
         try testing.expect(try hasObject(&set, "later"));
+        try expectSound(&set);
     }
 }
 
@@ -2341,8 +2473,9 @@ fn sourceAndDie(main: [:0]const u8) !void {
     defer db.deinit();
     try db.enableReplication(.{});
     _ = try db.putObject("later");
-    _ = try db.checkpoint(.truncate);
     try commitWith(&db);
+    // Nothing in the WAL, which would keep a changed file from being accepted.
+    _ = try db.checkpoint(.truncate);
     return die();
 }
 

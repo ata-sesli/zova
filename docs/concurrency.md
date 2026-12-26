@@ -285,8 +285,11 @@ set open was killed, fails with `CommitSetNeedsRepair`, names the store and
 changes nothing if the main file is as Zova left it, and the store's file has
 another size or modification time. That also happens when another program
 wrote to the store, and when the same contents were copied there again without
-their modification time. A renamed file, a file whose rights changed, and a
-whole set that was restored together are accepted.
+their modification time. A renamed file and a file whose rights changed are
+accepted. So is a whole set that was restored together, unless the copies kept
+their modification times, the main file did not change since the backup, and
+the files that Zova keeps beside the set (`-wal`, `-cwal-snap`) were left in
+place: delete those first, or restore the whole directory.
 
 After a kill, a store can be refused although it lost nothing: another SQLite
 program that opens it, even only to read, copies the commits of the store's WAL
@@ -295,11 +298,27 @@ into the file when it closes.
 Put the store's own file back. If the file at the path is the one to use,
 accept it with `zova relocate-stores` and its present path. Name every store
 that was changed: a relocation that leaves one out fails too, names it and
-changes nothing. It also fails, with `CommitSetNeedsRepair`, if the last commit
+changes nothing.
+
+If the changed file has a WAL with commits beside it (`<store>-wal`, or
+`<store>-zwal` with replication), the relocation fails with
+`CommitSetNeedsRepair` and names the WAL. Its commits belong to the store's own
+file and would damage an older copy, and Zova cannot tell which of the two the
+file is:
+
+- If the file is an **older copy**, move the WAL away and relocate again.
+- If it is the store's **own file**, which was only copied, touched or
+  checkpointed by another program, keep the WAL. Close every program that uses
+  the set, delete `<main>-cwal-snap`, and open the set, or relocate the store if
+  it was also moved. Zova creates the file again. Do not do this with an older
+  copy: without the file, no check stops it.
+
+A relocation also fails, with `CommitSetNeedsRepair`, if the last commit
 that the file lacks wrote other files too: then only the store's own file, or a
 backup of the whole set, helps. The commits that an accepted file lacks are
-gone; the command cannot tell and prints `proven=false`. On a replication source, a store
-accepted that way, at its present or at a new path, interrupts the history:
+gone; the command cannot tell and prints `proven=false`. On a replication
+source, a store accepted that way, at its present or at a new path, interrupts
+the history:
 [mint a new one](replication.md#unsupported-cases) and create the standbys
 again. A standby cannot accept a file; create it again.
 
