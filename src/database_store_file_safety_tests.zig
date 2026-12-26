@@ -3039,3 +3039,213 @@ test "#631 mutation changed-stamp-stale: a failed relocation after a kill brings
     if (!cwal_set.available) return error.SkipZigTest;
     try testing.expectError(error.ChangedStoreOpened, failedAcceptanceAfter(true, "", "changed-stamp-stale"));
 }
+
+/// What happens beside a handle that runs nothing any more, and closes last.
+const Beside = enum {
+    /// Another store gets the slot of `images`: of the same kind, of another
+    /// kind, or from a split.
+    bind_same,
+    bind_other,
+    split,
+    /// The slot stays empty.
+    unbind,
+    /// A store gets an empty slot.
+    bind_empty,
+
+    fn file(case: Beside) ?[]const u8 {
+        return switch (case) {
+            .unbind => null,
+            else => "new.zova",
+        };
+    }
+};
+
+fn writeNew(db: *Database, case: Beside, name: [:0]const u8) !void {
+    switch (case) {
+        .bind_same, .bind_empty => try (try (try db.storeView(.vector, "new")).vectors()).createVectorCollection(name, .{ .dimensions = 2, .metric = .l2 }),
+        .split => try db.createVectorCollection(name, .{ .dimensions = 2, .metric = .l2 }),
+        .bind_other => try db.createGraph(name),
+        .unbind => {},
+    }
+}
+
+/// `idle` was opened first, runs nothing after the change and closes last.
+/// The new store's file from before its last commits stays as `older-new.zova`,
+/// the object store's as `older.zova`.
+fn closeStaleLast(set: *Set, case: Beside, read_only: bool, source: bool) !void {
+    const new = try set.path("new.zova");
+    if (source) {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+    }
+    try copy(set, "objects.zova", "older.zova");
+    var idle = try Database.openWithOptions(set.main, .{ .read_only = read_only });
+    var idle_open = true;
+    defer if (idle_open) idle.deinit();
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        _ = try db.putObject("later");
+        const slots = db.cwal_conn.?.present;
+        if (case != .bind_empty) {
+            try db.unbindNamedStore(.vector, "images");
+            // The slot is free once main's file no longer lists the store.
+            _ = try db.checkpoint(.passive);
+            // On a source it is free after the next cut.
+            if (source) _ = try cwal_set.replicationCut(db.cwal_conn.?);
+        }
+        switch (case) {
+            .bind_same, .bind_empty => {
+                try zova.createVectorStore(new);
+                try db.bindNamedStore(.vector, "new", new);
+            },
+            .bind_other => {
+                try zova.createGraphStore(new);
+                try db.bindNamedStore(.graph, "default", new);
+            },
+            .split => _ = try db.splitNamedStore(.vector, "default", new),
+            // The store cannot come back meanwhile: `idle` still has its file.
+            .unbind => try testing.expect(std.meta.isError(db.bindNamedStore(.vector, "images", set.images))),
+        }
+        if (case != .bind_empty and case != .unbind) try testing.expectEqual(slots, db.cwal_conn.?.present);
+        try writeNew(&db, case, "first");
+        _ = try db.checkpoint(.passive);
+        if (case.file()) |name| try copy(set, name, "older-new.zova");
+        try writeNew(&db, case, "second");
+        _ = try db.checkpoint(.passive);
+    }
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    idle_open = false;
+    idle.deinit();
+}
+
+/// Every member in turn is replaced by its older copy, and put back.
+fn expectEachChanged(set: *Set, case: Beside) !void {
+    for ([_][2]?[]const u8{ .{ "objects.zova", "older.zova" }, .{ case.file(), "older-new.zova" } }) |pair| {
+        const name = pair[0] orelse continue;
+        try set.rename(name, "own.zova");
+        try copy(set, pair[1].?, name);
+        for ([_]bool{ true, false }) |read_only| {
+            if (Database.openWithOptions(set.main, .{ .read_only = read_only })) |opened| {
+                var db = opened;
+                db.deinit();
+                std.debug.print("an older {s} opened\n", .{name});
+                return error.ChangedStoreOpened;
+            } else |err| if (err != error.CommitSetNeedsRepair) return err;
+            try expectDetail(error.CommitSetNeedsRepair, &.{ name, "older copy" });
+        }
+        try delete(set, name);
+        try set.rename("own.zova", name);
+    }
+}
+
+fn expectOpens(set: *Set) !void {
+    for ([_]bool{ true, false, true }) |read_only| {
+        var db = try Database.openWithOptions(set.main, .{ .read_only = read_only });
+        defer db.deinit();
+        try testing.expect(try db.hasObject(zova.objectId("later")));
+    }
+}
+
+test "#788 a handle that saw no change of the stores and closes last records the stores of now" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(Beside)) |case| for (0..8) |n| {
+        const mutation: []const u8 = if (n & 4 != 0) "close-list-fails" else "";
+        errdefer std.debug.print("case {t} read_only={} source={} \"{s}\"\n", .{ case, n & 1 != 0, n & 2 != 0, mutation });
+        // Each store's older copy is refused, also before the set was opened.
+        for ([_]bool{ false, true }) |opened| {
+            var set = try Set.init();
+            defer set.deinit();
+            {
+                setMutation(mutation);
+                defer setMutation("");
+                try closeStaleLast(&set, case, n & 1 != 0, n & 2 != 0);
+            }
+            if (opened) try expectOpens(&set);
+            try expectEachChanged(&set, case);
+            try expectOpens(&set);
+        }
+    };
+}
+
+test "#788 mutations stale-list-stamped and stale-close-clean: a set that only Zova wrote does not open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Beside{ .bind_same, .bind_other, .split }) |case| for ([_][]const u8{ "stale-list-stamped", "close-list-fails,stale-close-clean" }) |mutation| {
+        errdefer std.debug.print("case {t} \"{s}\"\n", .{ case, mutation });
+        var set = try Set.init();
+        defer set.deinit();
+        {
+            setMutation(mutation);
+            defer setMutation("");
+            try closeStaleLast(&set, case, false, false);
+        }
+        try testing.expectError(error.CommitSetNeedsRepair, expectOpens(&set));
+    };
+}
+
+test "#788 relocating stores and changing replication wait for every other handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        var set = try Set.init();
+        defer set.deinit();
+        if (source) {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try db.enableReplication(.{});
+        }
+        var idle = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer idle.deinit();
+        try testing.expectError(error.Busy, acceptObjects(&set));
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try testing.expectError(error.Busy, if (source) db.disableReplication() else db.enableReplication(.{}));
+    }
+}
+
+/// A standby applies an unbind and a bind into the same slot, or a bind into
+/// an empty one, beside a reader that closes last.
+fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    var idle = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    var idle_open = true;
+    defer if (idle_open) idle.deinit();
+    {
+        var handle = try replication.Standby.open(a, fixture.main);
+        defer handle.close();
+        for ([_]bool{ true, false }) |unbind| {
+            if (unbind and !reuse) continue;
+            if (unbind) try fixture.source.unbind("two") else try fixture.source.bind("three");
+            const envelope = try fixture.source.cut();
+            defer a.free(envelope);
+            try handle.receive(envelope);
+            try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+        }
+    }
+    {
+        setMutation(mutation);
+        defer setMutation("");
+        idle_open = false;
+        idle.deinit();
+    }
+    {
+        var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer db.deinit();
+        try testing.expect(try (try (try db.storeView(.vector, "three")).vectors()).hasVector("three", "a"));
+    }
+    var handle = try replication.Standby.open(a, fixture.main);
+    handle.close();
+}
+
+test "#788 a standby's reader that saw no change of the stores and closes last" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |reuse| for ([_][]const u8{ "", "close-list-fails" }) |mutation| {
+        errdefer std.debug.print("case reuse={} \"{s}\"\n", .{ reuse, mutation });
+        try staleStandbyReader(reuse, mutation);
+    };
+    // The apply deletes the file of the store that it takes out, so the reader
+    // had no stamp for the slot before the fix either.
+    try staleStandbyReader(true, "stale-list-stamped");
+}

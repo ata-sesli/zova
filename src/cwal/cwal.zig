@@ -292,8 +292,12 @@ pub const fault = struct {
     /// "changed-stamp-stale" (one that fails after a death leaves an earlier
     /// close's stamp); "absent-live-kept" (a stamp from before an earlier
     /// release used the set stays). "live-by-repair" (the repair of a
-    /// store's marker leaves them). "main-stamp-unread" (main's
-    /// file cannot be asked) and "live-main-unread" (and counts as unchanged).
+    /// store's marker leaves them). A last closer whose list of stores is out
+    /// of date (#788): "stale-list-stamped" (records the stores it had),
+    /// "close-list-fails" (cannot read the list again) and
+    /// "stale-close-clean" (and marks the close as clean).
+    /// "main-stamp-unread" (main's file cannot be asked) and
+    /// "live-main-unread" (and counts as unchanged).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -5185,6 +5189,10 @@ pub const Conn = struct {
             const masks = conn.pageMasks();
             if (masks.win | masks.fence == 0) conn.alone_held = true;
         }
+        // The stores to record below: the set's, not those this handle had.
+        var closing: Closing = .{};
+        defer closing.listing.deinit();
+        const known = conn.alone_held and conn.closingStores(&closing);
         // SQLite rolls back an open transaction here, which may run the
         // rollback hook: the page and the lock file stay until it is done.
         conn.finalizeCached();
@@ -5197,7 +5205,8 @@ pub const Conn = struct {
         // opener that is alone may skip reading the markers if no member
         // file changed since (`recover`).
         if (conn.alone_held) if (conn.snap) |page| {
-            if (conn.stampMembers(page)) @atomicStore(u32, &page.clean, closed_cleanly, .seq_cst);
+            // Otherwise the next open asks `live`, as after a death.
+            if (known and conn.stampMembers(page, &closing)) @atomicStore(u32, &page.clean, closed_cleanly, .seq_cst);
             if (hooks) snap_model.written(conn.snap_fd, page);
         };
         if (conn.snap) |page| {
@@ -7694,6 +7703,43 @@ pub const Conn = struct {
         return owner;
     }
 
+    /// The stores that the last close records (`stampMembers`).
+    const Closing = struct {
+        listing: Listing = .{},
+        /// The file of each member, main included.
+        paths: [max_members]?[:0]const u8 = @splat(null),
+        /// The slots of listed stores that this handle opened without.
+        missing: u32 = 0,
+    };
+
+    /// This handle has the set alone and closes. If the members changed since
+    /// it last began a transaction, its own list is out of date: a slot can
+    /// have another store by now, and that store must not get the stamp of the
+    /// one before, nor none (#788). So main's list is read again. False if it
+    /// cannot be: then this close must not record anything.
+    fn closingStores(conn: *Conn, closing: *Closing) bool {
+        closing.missing = conn.missing;
+        const stale = conn.membershipStale(conn.pageMembers().generation) and !fault.mutated("stale-list-stamped");
+        for (0..max_members) |i| {
+            if (conn.has(i)) closing.paths[i] = conn.paths[i];
+        }
+        if (!stale) return true;
+        // The mutation records the outdated list.
+        const failed = fault.mutated("stale-close-clean");
+        // Nothing may be open or running: the list needs a view of its own.
+        const busy = conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0 or c.sqlite3_txn_state(conn.db, null) > c.SQLITE_TXN_NONE;
+        if (busy or fault.mutated("close-list-fails")) return failed;
+        const members = conn.listMembers(&closing.listing) catch |err| {
+            conn.log("close: cannot list the members again: {s}", .{@errorName(err)});
+            return failed;
+        };
+        closing.missing &= closing.listing.mask() & ~members.present;
+        for (1..max_members) |i| {
+            closing.paths[i] = if (members.present & slotBit(i) != 0) closing.listing.paths[i] else null;
+        }
+        return true;
+    }
+
     /// Record every member's stamp; false if one cannot be read. A member
     /// whose WAL kept frames gets none: its file alone lacks their commits,
     /// so a relocation must not take it for the newest without that WAL. The
@@ -7704,24 +7750,26 @@ pub const Conn = struct {
     /// if the set was closed cleanly before: after a crash, the stamp can be
     /// older than the store's last commits. `live` then still shows whether
     /// the file is another one (`asLeft`).
-    fn stampMembers(conn: *Conn, page: *SnapPage) bool {
+    fn stampMembers(conn: *Conn, page: *SnapPage, closing: *const Closing) bool {
         const stamps = &page.stamps;
         var lasting = true;
         for (0..max_members) |i| {
-            if (conn.has(i) and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) {
+            const path = closing.paths[i];
+            if (path != null and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) {
                 // After a death only `live` shows the change.
                 if (!conn.began_clean and !fault.mutated("changed-stamp-stale")) stamps[i] = .{};
                 continue;
             }
             const before = stamps[i];
-            if (!conn.has(i) and conn.began_clean and conn.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
+            if (path == null and conn.began_clean and closing.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
             stamps[i] = .{};
-            if (!conn.has(i) or conn.unsaved & slotBit(i) != 0) continue;
-            if (conn.keepsWalFrames(i) and !fault.mutated("kept-wal-stamped")) continue;
-            stamps[i] = os.fileStamp(conn.paths[i].ptr) orelse return false;
+            const file = path orelse continue;
+            if (conn.unsaved & slotBit(i) != 0) continue;
+            if (walKeepsFrames(file) and !fault.mutated("kept-wal-stamped")) continue;
+            stamps[i] = os.fileStamp(file.ptr) orelse return false;
             // A stamp that outlives its file's time in a power loss would
             // show a change that nobody made. Main's can only show less.
-            if (i != 0 and !stamps[i].sameContent(before) and !os.keepStamp(conn.paths[i].ptr)) lasting = false;
+            if (i != 0 and !stamps[i].sameContent(before) and !os.keepStamp(file.ptr)) lasting = false;
         }
         page.stamps_sum = if (lasting) stampsSum(stamps) else 0;
         return true;
@@ -7765,8 +7813,12 @@ pub const Conn = struct {
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
     /// longer than its header, or cannot be checked.
     pub fn keepsWalFrames(conn: *Conn, i: usize) bool {
+        return walKeepsFrames(conn.paths[i]);
+    }
+
+    fn walKeepsFrames(path: [:0]const u8) bool {
         var buf: [1100]u8 = undefined;
-        const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
+        const wal = memberWalPath(&buf, path) catch return true;
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
         defer os.close(fd);
         const size = fileSize(fd) orelse return true;

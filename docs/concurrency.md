@@ -295,6 +295,11 @@ After a kill, a store can be refused although it lost nothing: another SQLite
 program that opens it, even only to read, copies the commits of the store's WAL
 into the file when it closes.
 
+2.0.0-alpha.2 can record a wrong time: a handle was open while another one
+unbound a store and then bound or split another, ran nothing afterwards and
+closed last. The next open then refuses the new store, in this release too,
+although nothing replaced its file. Accept it as below.
+
 Put the store's own file back. If the file at the path is the one to use,
 accept it with `zova relocate-stores` and its present path. Name every store
 that was changed: a relocation that leaves one out fails too, names it and
