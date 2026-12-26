@@ -1756,7 +1756,7 @@ test "public prepared transactions: a failed prepare that may be durable is foun
     }
 }
 
-test "public prepared transactions: refused on read-only handles and plain WAL; mutation prep-forget-held-ok is caught (#410)" {
+test "public prepared transactions: refused on read-only handles and in memory; mutation prep-forget-held-ok is caught (#410)" {
     if (!cwal_set.available) return error.SkipZigTest;
     var d = Dir.init();
     defer d.deinit();
@@ -1771,11 +1771,10 @@ test "public prepared transactions: refused on read-only handles and plain WAL; 
         try std.testing.expectEqual(zova.PreparedOutcome.unknown, try reader.preparedOutcome(@splat(1)));
     }
     {
-        const plain_path = try d.path("plain.zova");
-        var plain = try Database.create(plain_path);
-        defer plain.deinit();
-        try std.testing.expectError(error.Misuse, plain.beginPreparable(.{ .writes = &.{.main} }));
-        try std.testing.expectError(error.Misuse, plain.preparedOutcome(@splat(1)));
+        var memory = try Database.createMemory();
+        defer memory.deinit();
+        try std.testing.expectError(error.Misuse, memory.beginPreparable(.{ .writes = &.{.main} }));
+        try std.testing.expectError(error.Misuse, memory.preparedOutcome(@splat(1)));
     }
     {
         // The forget guard: with it off, a held id's forget is not refused.

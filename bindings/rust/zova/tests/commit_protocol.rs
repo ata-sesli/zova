@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, CheckpointMode, Database, OpenOptions, ProgressMember, SharedDatabase, Status,
-    Step, StoreRole,
+    create_store, CheckpointMode, Database, OpenOptions, ProgressMember, Status, Step, StoreRole,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -275,7 +274,7 @@ fn a_read_write_open_of_a_main_file_it_cannot_write_is_read_only() {
         assert!(!db.is_read_only().unwrap());
     }
     {
-        let db = SharedDatabase::open_with_options(
+        let db = zova::SharedDatabase::open_with_options(
             &path,
             OpenOptions {
                 read_only: true,

@@ -166,3 +166,9 @@ fn createThing(path: [:0]const u8) Error!void {
     raw.deinit();
     try files.publish();
 }
+
+fn copySet(locks: *SourceLocks, source: *sqlite.Database, bindings: []const Binding) Error!void {
+    for (bindings) |binding| try locks.lockLegacy(binding.store_path);
+    try copyForwardMember(source, "main");
+    for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
+}
