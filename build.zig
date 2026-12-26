@@ -1577,43 +1577,37 @@ fn cwalTestPart(b: *std.Build, part: usize) []const []const u8 {
     return filters.items;
 }
 
-/// The parts of test-replication-crash, one per CI job: the whole suite
-/// takes about 90 minutes of a Debug run on an ARM64 runner, against the
-/// step's 60-minute limit (#370). Parts 4 and 5 are pinned tests only and
-/// have jobs of their own on Windows (#305); elsewhere they run beside parts
-/// 3 and 1.
-const replication_crash_parts = 5;
+/// The parts of test-replication-crash: the whole suite takes about 80 minutes
+/// of a Debug run, too long for one CI job (#370). On Windows each part has a
+/// job of its own (#305); elsewhere two run beside each other.
+const replication_crash_parts = 6;
 
 /// The parts that also take the tests without a pin.
-const replication_crash_shared_parts = 3;
+const replication_crash_shared_parts = 5;
 
 /// Tests of test-replication-crash that run in a given part (1 to
-/// `replication_crash_parts`) whatever their place: the heaviest, so that
-/// the parts take about the same time. "a recovery killed at every event…"
-/// alone takes about a fifth of the suite, so it is the whole of part 4. The
-/// others are placed so that parts 1 with 5, 2 and 3 with 4 stay near a third with
-/// or without #590's tests (local Debug times per test, scaled to the
-/// ARM64 runs of the halves at 3b307452, 55 and 34 minutes). On Windows parts 1
-/// and 5 have a job each: neither may take much more than 20 minutes, or the job
-/// ends before `--test-timeout` names a test that hangs.
+/// `replication_crash_parts`) whatever their name, so that no part takes much
+/// longer than the others: 11 to 15 minutes each (local Debug times per test,
+/// two parts beside each other). "a recovery killed at every event…" takes 11
+/// alone, so it is the whole of part 6; the other one would make part 5 the
+/// longest, and part 2 is the shortest without it. A Windows job takes one to
+/// three times as long, with its build. When a part gets much longer than
+/// that, pin a heavy test elsewhere or add a part: its job must end well
+/// before the 60-minute limit, so that `--test-timeout` can name a test that
+/// hangs.
 const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
-    .{ .name = "a source copy and cut killed at every event keeps every counted envelope, never invalidates, and continues", .part = 5 },
-    .{ .name = "S1 export: power loss, ENOSPC or EIO at each operation of an export leaves no bootstrap or a complete one, and the source exports again", .part = 5 },
-    .{ .name = "A2: power loss at every event of an enable and a disable leaves the set wholly enabled or wholly disabled", .part = 5 },
-    .{ .name = "retention killed at every event: acknowledgements, forgets and expiries are durable before any segment goes, and no segment a standby needs is lost", .part = 5 },
-    .{ .name = "#710 the second database's bind killed or without power at each event: it loses no reported step to the first one's open", .part = 5 },
-    .{ .name = "#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store", .part = 1 },
-    .{ .name = "#416 record store: power lost during or after a recovery from an unsynced record or envelope loses nothing it relied on", .part = 2 },
-    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 4 },
+    .{ .name = "#594 unbind on an enabled set: a kill or power loss at each step of the unbind, the stream's end and the bind after it, and ENOSPC or EIO at each write, keep every returned step; the standby follows", .part = 2 },
+    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 6 },
 };
 
 /// The filters of part `part` (from 0) of test-replication-crash: the tests
-/// in `replication_crash_pinned` in their part, and every other test by its
-/// place in the source file, in turn in each of the shared parts, so that a
-/// new test needs no entry anywhere. Each test is in exactly one part: a filter
-/// matches every test whose name contains it, so the build fails if one
-/// test's filter is part of another test's name, or if a pinned test is
-/// gone, listed twice or given no part.
+/// in `replication_crash_pinned` in their part, and every other test by a
+/// checksum of its name, so that a new test needs no entry anywhere and moves
+/// no other test to another part. By its place in the file, two new tests near
+/// the top once moved 136 others, and one part took twice as long (#305). Each
+/// test is in exactly one part: a filter matches every test whose name
+/// contains it, so the build fails if one test's filter is part of another
+/// test's name, or if a pinned test is gone, listed twice or given no part.
 fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
     const source = @embedFile("src/replication_crash_tests.zig");
     var names: std.ArrayList([]const u8) = .empty;
@@ -1641,11 +1635,11 @@ fn replicationCrashPart(b: *std.Build, part: usize) []const []const u8 {
     var filters: std.ArrayList([]const u8) = .empty;
     // The root's test, which brings in the file.
     filters.append(b.allocator, "replication_crash_tests suite") catch @panic("OOM");
-    for (names.items, 0..) |name, index| {
+    for (names.items) |name| {
         const pinned: ?usize = for (replication_crash_pinned) |pin| {
             if (std.mem.eql(u8, name, pin.name)) break pin.part - 1;
         } else null;
-        const in_part = if (pinned) |pinned_part| pinned_part == part else index % replication_crash_shared_parts == part;
+        const in_part = if (pinned) |pinned_part| pinned_part == part else std.hash.Crc32.hash(name) % replication_crash_shared_parts == part;
         if (in_part) filters.append(b.allocator, b.fmt("replication_crash_tests.test.{s}", .{name})) catch @panic("OOM");
     }
     return filters.items;
