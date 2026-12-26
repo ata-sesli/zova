@@ -1069,6 +1069,7 @@ test "#631 a standby whose store file was replaced is refused, and goes on with 
     defer a.free(file);
     try testing.io.sleep(.fromMilliseconds(20), .awake);
     try fixture.tmp.dir.copyFile(file, fixture.tmp.dir, "older", testing.io, .{});
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
     for ([_][]const u8{ "b", "c" }, 0..) |id, round| {
         try standby_tests.sourcePut(&fixture, "one", id);
         const envelope = try fixture.source.cut();
@@ -1080,7 +1081,10 @@ test "#631 a standby whose store file was replaced is refused, and goes on with 
             try testing.expectEqual(@as(usize, 1), try handle.apply(0));
         }
         if (round == 1) break;
+        const store_time = (try fixture.tmp.dir.statFile(testing.io, file, .{})).mtime;
+        const main_time = try support.testingFileTime(fixture.main);
         try swapStandbyStore(&fixture, file, "older", "newest");
+        errdefer std.debug.print("#631 closed with store {d}, main {d}; now {any}, {any}\n", .{ store_time.nanoseconds, main_time.nanoseconds, fixture.tmp.dir.statFile(testing.io, file, .{}), support.testingFileTime(fixture.main) });
         for (0..2) |_| {
             try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
             try expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(file), "create this standby again" });
