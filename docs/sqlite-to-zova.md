@@ -162,8 +162,8 @@ Use them for user table changes and metadata updates.
 
 Synchronous object mutations are operation-atomic and join a caller-owned
 transaction. A `putObject`, `putObjectChunk`, `assembleObjectFromChunks`, or
-`deleteObject` call owns a `begin immediate` transaction when no transaction is
-active, and otherwise takes an internal savepoint. A failure undoes only that
+`deleteObject` call owns a transaction when none is active, which reserves the
+files the call writes, and otherwise takes an internal savepoint. A failure undoes only that
 operation's chunks, manifests, and metadata, and the caller transaction is
 neither committed nor rolled back for it.
 

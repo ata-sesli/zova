@@ -225,9 +225,9 @@ await pool.close();
 ```
 
 What runs in parallel: `query` and `getObject` run on reader handles, up to
-`readerCount` at a time and alongside the writer. In WAL mode they see the
-last committed state and do not wait for a write. With one writer, `exec` and
-`putObject` run one at a time, in call order. On a CWAL database,
+`readerCount` at a time and alongside the writer. They see the last
+committed state and do not wait for a write. With one writer, `exec` and
+`putObject` run one at a time, in call order.
 `writerCount` up to 64 opens several writers: writes then run on free writers
 in parallel, in no fixed order, a `BEGIN` in `exec` is optimistic, and a
 transaction that conflicts with another writer's commit fails with
@@ -279,10 +279,10 @@ try {
 ```
 
 The binding preserves Zova's status name, numeric status, and native message.
-A write from a WAL transaction whose view predates another handle's commit
-throws with `code === "ZOVA_BUSY_SNAPSHOT"` without waiting: roll back and run
-the transaction again. `docs/concurrency.md` lists, per lock error, whether to
-wait or retry.
+A transaction that conflicts with another handle's commit throws with
+`code === "ZOVA_CONFLICT"`, and waiting does not help: roll back and run all of
+it again. `docs/concurrency.md` lists, per lock error, whether to wait or
+retry.
 
 A result may hold a code this package does not know, from a newer native
 library. Where the value cannot be used without knowing it, the call throws

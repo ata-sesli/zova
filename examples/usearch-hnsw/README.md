@@ -85,7 +85,8 @@ call inside an outer transaction is provisional until that transaction commits.
 Readonly connections can search and reconstruct in memory, but cannot build or
 refresh persistent state. Bound vector stores route through the host services.
 Source/journal writes share their own file; plugin storage is in the main file.
-This does **not** promise cross-file WAL crash atomicity: every reuse validates
+A transaction that writes both files commits both or neither. The source can
+still change without a refresh: every reuse validates
 source coverage, and a mismatched generation reconstructs or fails explicitly.
 
 ## Persistence, recovery and limits

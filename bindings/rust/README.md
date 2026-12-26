@@ -15,7 +15,7 @@ It contains:
 
 1. [How It Fits](#how-it-fits)
 2. [Install From crates.io](#install-from-cratesio)
-3. [Local Build](#local-build)
+3. [Native Build](#native-build)
 4. [Handle Policy](#handle-policy)
 5. [Pools](#pools)
 6. [Example](#example)
@@ -134,8 +134,9 @@ safe surfaces on top of that:
 Use one `SharedDatabase` when you want a simple shared storage handle, such as
 from Tauri commands or worker threads. It is safe, but not parallel: one call on
 that handle runs at a time. Open multiple `Database` or `SharedDatabase` handles
-to the same file for true concurrent SQLite work and let SQLite locking decide
-cross-handle concurrency.
+to the same file for true concurrent SQLite work. Up to 64 read-write handles
+can write to one database; two transactions that touch the same data can
+conflict (see below).
 
 For multi-call units that must not interleave with other calls on the same
 shared handle, use `SharedDatabase::with_exclusive`,
@@ -143,11 +144,11 @@ shared handle, use `SharedDatabase::with_exclusive`,
 
 Use `Database::open_with_options` with `OpenOptions { read_only: true, .. }`
 or `SharedDatabase::open_with_options` for read-only handles, and
-`set_busy_timeout` when an application wants SQLite to wait briefly on
-cross-handle contention. No nonzero timeout is installed by default. A write
-from a WAL transaction whose view predates another handle's commit fails with
-`Status::BusySnapshot` without waiting: roll back and run the transaction
-again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
+`set_busy_timeout` to choose how long a call waits for another handle. A file
+database opened without a busy timeout waits up to 10 seconds. A transaction
+that conflicts with another handle's commit fails with `Status::Conflict`, and
+waiting does not help: roll back and run all of it again.
+`docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 ## Pools
 
@@ -167,8 +168,8 @@ let reader = pool.reader(Some(std::time::Duration::from_millis(50)))?;
 
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `reader_count` reads run at the same time as one write.
-In WAL mode a reader sees the last committed state and does not wait for the
-writer. With one writer, writes run one at a time. On a CWAL database,
+A reader sees the last committed state and does not wait for the writer.
+With one writer, writes run one at a time.
 `writer_count` up to 64 opens several writers: their `begin` is optimistic, a
 transaction that conflicts with another writer's commit fails with
 `Status::Conflict` until it is rolled back, and Zova calls such as `kv_put`

@@ -981,8 +981,8 @@ already received. Return `CANCELED` or `OUT_OF_MEMORY` from a callback to stop.
 Related calls in one hook use a host-owned savepoint with pinned main and bound
 source snapshots. It joins a caller transaction, sees its earlier writes and
 never commits it. A failed hook rolls back only hook work. Source mutations and
-service reentry during callbacks are forbidden. Views are pinned per attached
-database; this does not promise simultaneous cross-file WAL visibility.
+service reentry during callbacks are forbidden. The pinned view shows main and
+every bound store at one commit.
 
 The adapter performs set-wise indexed reads, not one prepared query per input
 key. Integer keys remain borrowed. Vector-ID batches allocate only 16-byte
@@ -1056,8 +1056,8 @@ to 1 MiB (including Value records). It does not bound the algorithm's total CPU
 or private working memory. See the header for precise pointer/count and status
 contracts. Callbacks use authorized query/data/private-storage services on the
 already-owned connection; they never reacquire public handle mutexes or expose
-SQLite handles. Source reads keep the SQL cursor's snapshot, including bound
-stores; this is not a simultaneous snapshot across separate WAL files.
+SQLite handles. Source reads keep the SQL cursor's snapshot, which shows main
+and every bound store at one commit.
 
 Operations are read-only unless a scalar declares `MUTATING`. Mutating scalars
 are called through a standalone SELECT and may write only their private tables
@@ -1181,8 +1181,10 @@ callback, whole-HNSW copying or full-index persistence is introduced.
 
 The journal lives with vectors, including in bound vector stores. Whole-collection
 backup/restore/split preserves identity and retained history; merges establish
-new destination views. Plugin generations remain in main. Main and a bound WAL
-source are **not** cross-file crash-atomic. Always validate persisted generation
+new destination views. Plugin generations remain in main. A transaction that
+writes main and a bound source commits both or neither, across a crash too. A
+later transaction can still change the source without the generation, so always
+validate persisted generation
 coverage against the visible source-local journal before reuse. Compatible older
 generations can reconcile forward; missing/incompatible coverage requires
 reconstruction or a clear error. A main commit marker alone cannot prove freshness.
@@ -1256,7 +1258,9 @@ destination hosts/contexts, a request containing the stored data version and
 `PLAN`/`COPY`, and a zero-initialized result. Plan has no destination. Source
 reads use bounded services inside a pinned transaction, including bound stores;
 source writes are rejected by portable services and discarded by the enclosing
-source savepoint. Host/context/request/row pointers cannot be retained.
+source savepoint. Salvage can also read a set that Zova does not open normally;
+main and its stores can then differ by their last commit.
+Host/context/request/row pointers cannot be retained.
 
 The plugin may recover a valid subset or report a skip; it owns that decision.
 For copy it writes only its destination namespace. The host preserves the
@@ -1266,10 +1270,13 @@ invalid results and rejected checks leave no metadata, partial tables or new
 callbacks. A skipped copy is rolled back too. Earlier caller work survives.
 
 Copy recovery is explicit and per extension; a successful earlier extension is
-not made globally atomic with a later extension or external files. Main plus
-bound WAL stores do not become cross-file crash-atomic. Missing code or salvage
-hooks remain reported skips, never guessed copies. Bundled `trgm` retains its
-native valid-subset salvage and installed-data compatibility.
+not made globally atomic with a later extension or external files. Salvage
+commits its destination in several steps. Each step reaches main and the bound
+stores completely or not at all, across a crash too, but the salvage as a whole
+is not one transaction: if it stops early, the destination is incomplete, so
+salvage again to a new path. Missing code or salvage hooks remain reported
+skips, never guessed copies. Bundled `trgm` retains its native valid-subset
+salvage and installed-data compatibility.
 
 Backup/restore copies persistent metadata/private data, not code, local TEMP
 markers or caches. Supply trusted compatible code on reopen. Every plugin must
