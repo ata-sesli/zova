@@ -55,7 +55,10 @@ the table again starts a new, empty history.
 Every tracking call except reading a page and asking for a consumer's expiry
 runs a transaction of its own. Inside an open transaction these calls fail with
 `ZOVA_OBJECT_TRANSACTION_ACTIVE` and change nothing; the open transaction stays
-as it was.
+as it was. While a write outside a transaction still runs on the same handle,
+such as an `insert` whose `returning` rows are not all read, every tracking call
+but a consumer's expiry fails with `ZOVA_BUSY`: read the rows or reset the
+statement first.
 
 ## Consumers
 

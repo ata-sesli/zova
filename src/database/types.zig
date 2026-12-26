@@ -99,6 +99,10 @@ pub const bundled_extensions = [_]extension_impl.Extension{
     trgm_impl.extension(),
 };
 
+pub const bundled_recoveries = [_]extension_impl.Recovery{
+    .{ .name = trgm_impl.name, .rebuild_hook = trgm_impl.rebuild },
+};
+
 /// Format-16 binding table. `slot` is the store's CWAL member slot (main is
 /// slot 0 and has no row); `epoch` is plain WAL's mirror of the store's own
 /// `<kind>_epoch`.

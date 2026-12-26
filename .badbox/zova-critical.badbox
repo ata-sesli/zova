@@ -429,6 +429,23 @@ rule zig/savepoint-on-copy-source for zig {
   }
 }
 
+# #770: a migration locked only main while it copied main and then each store. A
+# commit over two stores between their copies was half in the new set.
+rule zig/migration-store-unlocked for zig {
+  summary "A migration copies a source without a lock on every store"
+  find code(args...) `copyForwardMember(args)`
+  where group lacks any {
+    code(locks, binding) `locks.lockLegacy(binding.store_path)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A write that changes only stores does not take main's lock; lock every store with `SourceLocks.lockLegacy` before any is read"
+    evidence "members copied while a store is not locked"
+  }
+}
+
 # #760: a store file got its schema under its final name. A process death left a
 # half-made file there, which no open accepted and no create replaced.
 rule zig/new-file-under-final-name for zig {
@@ -640,6 +657,14 @@ test zig/new-file-under-final-name "reports a schema written under the final nam
   expect findings 1
 }
 test zig/new-file-under-final-name "accepts an unfinished file that is published" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/migration-store-unlocked "reports copies under main's lock alone" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-store-unlocked "accepts copies with every store locked" {
   input "fixtures/good.zig"
   expect findings 0
 }
