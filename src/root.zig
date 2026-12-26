@@ -15,7 +15,6 @@ pub const FormatCompatibility = zova.FormatCompatibility;
 pub const DatabaseFormatInfo = zova.DatabaseFormatInfo;
 pub const probeDatabaseFormat = zova.probeDatabaseFormat;
 pub const CommitProtocolProbe = zova.CommitProtocolProbe;
-pub const probeCommitProtocol = zova.probeCommitProtocol;
 pub const classifyCommitProtocol = zova.classifyCommitProtocol;
 pub const migration_required_message = zova.migration_required_message;
 pub const takeErrorDetail = zova.takeErrorDetail;
@@ -307,7 +306,6 @@ test "package exports zova database namespace" {
     try std.testing.expect(@hasDecl(Database, "searchVectorsByIdWithin"));
     try std.testing.expect(@hasDecl(Database, "searchVectorsByIdInWithin"));
     try std.testing.expect(@hasDecl(Database, "openWithOptions"));
-    try std.testing.expect(@hasDecl(Database, "openForObjectStoreManagement"));
     try std.testing.expect(@hasDecl(Database, "setBusyTimeout"));
     try std.testing.expect(@hasDecl(Database, "lastInsertRowid"));
     try std.testing.expect(@hasDecl(Database, "changes"));
@@ -342,7 +340,6 @@ test "package exports zova database namespace" {
     try std.testing.expect(@hasDecl(Database, "createWithExtensions"));
     try std.testing.expect(@hasDecl(Database, "openWithExtensions"));
     try std.testing.expect(@hasDecl(Database, "openWithOptionsAndExtensions"));
-    try std.testing.expect(@hasDecl(Database, "openForObjectStoreManagementWithExtensions"));
     try std.testing.expect(@hasDecl(Database, "installExtension"));
     try std.testing.expect(@hasDecl(Database, "listExtensions"));
     try std.testing.expect(@hasDecl(Database, "extensionInfo"));

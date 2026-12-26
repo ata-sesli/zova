@@ -18,17 +18,12 @@ func cwalSet(t *testing.T) string {
 	main := filepath.Join(dir, "main.zova")
 	vectors := filepath.Join(dir, "vectors.zova")
 	must(t, CreateStore(StoreRoleVector, vectors))
-	db := createPlain(t, main)
+	db, err := Create(main)
+	must(t, err)
 	defer db.Close()
 	must(t, db.BindStore(StoreRoleVector, vectors))
 	must(t, db.Exec("create table t(x)"))
 	must(t, db.CreateVectorCollection("v", VectorCollectionOptions{Dimensions: 2, Metric: VectorMetricL2, ElementType: VectorElementTypeF32}))
-	if err := db.SetCommitProtocol(CommitProtocolCWAL); errorStatusIs(err, StatusUnsupportedZovaVersion) {
-		failIfCWALRequired(t)
-		t.Skip("the native library was built without CWAL")
-	} else {
-		must(t, err)
-	}
 	return main
 }
 
@@ -218,21 +213,6 @@ func TestPoolWritersBeginOptimisticallyAndWriteDisjointMembersInParallel(t *test
 	defer reader.Close()
 	if n, err := reader.KvCount([]byte("ns")); err != nil || n != 50 {
 		t.Fatalf("KvCount = %d, %v; want 50", n, err)
-	}
-}
-
-func TestAPlainWALPoolKeepsOneWriter(t *testing.T) {
-	path := tempZovaPath(t, "plain-pool")
-	must(t, createPlain(t, path).Close())
-	for _, writers := range []uint32{2, 65} {
-		_, err := OpenPool(path, PoolOptions{WriterCount: writers})
-		wantStatus(t, err, StatusInvalidArgument, fmt.Sprintf("a plain WAL pool of %d writers", writers))
-	}
-	pool, err := OpenPool(path, PoolOptions{})
-	must(t, err)
-	defer pool.Close()
-	if pool.WriterCount() != 1 {
-		t.Fatalf("WriterCount = %d, want 1", pool.WriterCount())
 	}
 }
 

@@ -8,6 +8,7 @@ const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const usesCwal = @import("common.zig").usesCwal;
 const StorePlace = @import("common.zig").StorePlace;
 const storePlaces = @import("common.zig").storePlaces;
 const graphTargetTypeFromText = @import("common.zig").graphTargetTypeFromText;
@@ -60,7 +61,6 @@ pub fn runDiagnosticsWithOptions(allocator: std.mem.Allocator, db: *zova.Databas
     for (vector_places) |*place| try validateVectors(allocator, db, place, &report, &issues);
     for (graph_places) |*place| try validateGraphs(allocator, db, place, object_places, vector_places, &report, &issues);
     try validateCommitProtocol(allocator, db, &report, &issues);
-    try checkWalBoundSet(db, &report);
     errdefer report.deinit(allocator);
     if (options.check_constraints) {
         const places: SchemaPlaces = .{ .objects = object_places, .vectors = vector_places, .graphs = graph_places };
@@ -325,21 +325,9 @@ const CheckContext = struct {
     }
 };
 
-/// Detail of the `<kind>_epoch_mismatch` warning on a set with
-/// `wal_bound_set`.
-pub const wal_epoch_mismatch_detail = "this store's epoch differs from main's binding record; in a WAL bound set without the cross-file commit protocol a crash can leave a store at a different commit from main, and the set still opens; the next write to the store sets its epoch from main's again";
-
-/// Detail of the `wal_bound_set` warning.
-pub const wal_bound_set_detail = "this bound set uses plain WAL, without the cross-file commit protocol: a crash during a commit that writes several files can leave them at different commits, and the set still opens that way; open does not detect a stale copy of a store; a read transaction can see each file at a different commit; switch the set to the cross-file commit protocol when transactions must stay consistent across files";
-
-/// Flag a set with a bound store and a member in WAL mode that is not in
-/// CWAL mode. Advisory only: the set is valid, and plain WAL may be the
-/// caller's informed choice (docs/concurrency.md, "Bound stores").
-fn checkWalBoundSet(db: *zova.Database, report: *DiagnosticReport) !void {
-    if (!try isPlainWalSet(db)) return;
-    report.wal_bound_set = true;
-    report.severity_counts.warning += 1;
-}
+/// Detail of the `<kind>_epoch_mismatch` warning on a set without the
+/// cross-file commit protocol.
+pub const wal_epoch_mismatch_detail = "this store's epoch differs from main's binding record; without the cross-file commit protocol a crash can leave a store at a different commit from main; compare the store's data with main's before you use the copy that `zova migrate` writes";
 
 /// A set with a bound store and a member in WAL mode that is not in CWAL
 /// mode. Open does not compare a store's epoch with main's on such a set.
@@ -644,7 +632,7 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
     // Under CWAL a store's own counter is its epoch and main keeps no copy
     // (#310), so only a plain set compares the two. Open accepts an epoch
     // mismatch on a plain WAL set, so check reports it as a warning there.
-    const cwal = db.commitProtocol() == .cwal;
+    const cwal = usesCwal(db);
     const plain_wal = try isPlainWalSet(db);
     var stores = try db.listStores(allocator);
     defer stores.deinit(allocator);

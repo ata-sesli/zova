@@ -212,48 +212,45 @@ test "a savepoint helper whose release fails leaves no transaction of its own op
             if (self.fail) return error.InvalidArgument;
         }
     };
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        if (protocol == .cwal and !cwal_set.available) continue;
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "savepoint-release.zova");
-        var db = try Database.createWithOptions(path, .{ .commit_protocol = protocol });
-        defer db.deinit();
-        try db.exec("pragma foreign_keys = on");
-        try db.exec("create table parent(id integer primary key)");
-        try db.exec("create table child(parent integer references parent(id) deferrable initially deferred)");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "savepoint-release.zova");
+    var db = try Database.create(path);
+    defer db.deinit();
+    try db.exec("pragma foreign_keys = on");
+    try db.exec("create table parent(id integer primary key)");
+    try db.exec("create table child(parent integer references parent(id) deferrable initially deferred)");
 
-        // The release is the commit, and the foreign key fails it.
-        var ctx: Ctx = .{ .db = &db };
-        try std.testing.expectError(error.Constraint, db.withSavepoint("sp", &ctx, Ctx.breakForeignKey));
-        try db.exec("insert into parent(id) values (1)");
+    // The release is the commit, and the foreign key fails it.
+    var ctx: Ctx = .{ .db = &db };
+    try std.testing.expectError(error.Constraint, db.withSavepoint("sp", &ctx, Ctx.breakForeignKey));
+    try db.exec("insert into parent(id) values (1)");
 
-        // SQLite releases no savepoint while a write still runs.
-        for ([_]bool{ false, true }) |fail| {
-            ctx = .{ .db = &db, .fail = fail };
-            try std.testing.expectError(error.Busy, db.withSavepoint("sp", &ctx, Ctx.leaveWriteRunning));
-            ctx.running.?.deinit();
-            try db.begin();
-            try db.rollback();
-        }
-
-        // Another handle sees the later write and nothing of the failed calls.
-        try db.exec("insert into parent(id) values (2)");
-        var other = try Database.open(path);
-        defer other.deinit();
-        try std.testing.expectEqual(@as(i64, 2), try testingCount(&other, "select count(*) from parent"));
-        try std.testing.expectEqual(@as(i64, 0), try testingCount(&other, "select count(*) from child"));
-
-        // A transaction the caller opened stays open, with its earlier write.
-        try db.begin();
-        try db.exec("insert into parent(id) values (3)");
-        ctx = .{ .db = &db };
+    // SQLite releases no savepoint while a write still runs.
+    for ([_]bool{ false, true }) |fail| {
+        ctx = .{ .db = &db, .fail = fail };
         try std.testing.expectError(error.Busy, db.withSavepoint("sp", &ctx, Ctx.leaveWriteRunning));
         ctx.running.?.deinit();
-        try db.commit();
-        try std.testing.expectEqual(@as(i64, 3), try testingCount(&other, "select count(*) from parent"));
+        try db.begin();
+        try db.rollback();
     }
+
+    // Another handle sees the later write and nothing of the failed calls.
+    try db.exec("insert into parent(id) values (2)");
+    var other = try Database.open(path);
+    defer other.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try testingCount(&other, "select count(*) from parent"));
+    try std.testing.expectEqual(@as(i64, 0), try testingCount(&other, "select count(*) from child"));
+
+    // A transaction the caller opened stays open, with its earlier write.
+    try db.begin();
+    try db.exec("insert into parent(id) values (3)");
+    ctx = .{ .db = &db };
+    try std.testing.expectError(error.Busy, db.withSavepoint("sp", &ctx, Ctx.leaveWriteRunning));
+    ctx.running.?.deinit();
+    try db.commit();
+    try std.testing.expectEqual(@as(i64, 3), try testingCount(&other, "select count(*) from parent"));
 }
 
 test "a savepoint helper that ends in a conflict blocks only the caller's own transaction (#664)" {
@@ -275,7 +272,7 @@ test "a savepoint helper that ends in a conflict blocks only the caller's own tr
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "savepoint-conflict.zova");
-    var db = try Database.createWithOptions(path, .{ .commit_protocol = .cwal });
+    var db = try Database.create(path);
     defer db.deinit();
     try db.exec("create table t(v integer)");
     var other = try Database.open(path);

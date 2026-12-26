@@ -810,6 +810,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
             member_paths[index] = members.paths[index];
             member_schemas[index] = members.schemas[index];
             try filesystem.requireCwal(members.paths[index], if (index == 0) .main else .store);
+            // The caller checked main's directory.
+            if (index != 0) try filesystem.refuseNetwork(members.paths[index]);
         }
         var cwal_options: cwal.Options = .{
             .mode = .cwal,

@@ -123,12 +123,12 @@ test "net change: a key changed again after it was read moves to its new revisio
     try testing.expectEqualStrings("c", p2.entries[1].row.present[1].text);
 }
 
-fn snapshot(protocol: zova.Database.CommitProtocol, name: []const u8) !void {
+test "a page reads the log and the rows in one snapshot: the caller's transaction or its own" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], name);
-    var a = try zova.Database.createWithOptions(path, .{ .commit_protocol = protocol });
+    const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "snapshot.zova");
+    var a = try zova.Database.create(path);
     defer a.deinit();
     try a.exec("create table t(id integer primary key, v)");
     try a.trackTable("t", big);
@@ -158,11 +158,6 @@ fn snapshot(protocol: zova.Database.CommitProtocol, name: []const u8) !void {
     try testing.expectEqual(@as(i64, 3), p3.head);
     try testing.expectEqual(@as(usize, 2), p3.entries.len);
     try testing.expectEqualStrings("new", p3.entries[0].row.present[1].text);
-}
-
-test "a page reads the log and the rows in one snapshot: the caller's transaction or its own" {
-    try snapshot(.plain_wal, "snapshot-plain.zova");
-    if (cwal_set.available) try snapshot(.cwal, "snapshot-cwal.zova");
 }
 
 /// A cursor of consumer `c`, after one entry.

@@ -130,37 +130,33 @@ const WriteTrace = struct {
 };
 
 test "a read-only handle is refused before any write (read-only-unchecked)" {
-    for ([_]zova.CreateOptions{ .{ .commit_protocol = .plain_wal }, .{} }) |options| {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "ro.zova");
-        {
-            var db = try Database.createWithOptions(path, options);
-            defer db.deinit();
-            try table(&db, 10, 3);
-        }
-        var ro = try Database.openWithOptions(path, .{ .read_only = true });
-        defer ro.deinit();
-        var trace: WriteTrace = .{};
-        try testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_trace_v2(ro.sqlite_db.handle, c.SQLITE_TRACE_STMT, WriteTrace.callback, &trace));
-        defer _ = c.sqlite3_trace_v2(ro.sqlite_db.handle, 0, null, null);
-        try testing.expectError(error.ReadOnly, ro.startIndexBuild(testing.allocator, "create index ix on t(v)", .{}, null));
-        try testing.expectError(error.ReadOnly, ro.resumeIndexBuild(testing.allocator, "ix", .{}));
-        try testing.expectError(error.ReadOnly, ro.cancelIndexBuild(testing.allocator, "ix", .{}));
-        try testing.expectEqual(@as(usize, 0), trace.writes);
-        // Status reads.
-        try testing.expectEqual(@as(usize, 0), (try ro.listIndexBuilds(testing.allocator)).len);
-
-        // Without the guard SQLite refuses the first write, on plain WAL
-        // with ReadOnly too: the write attempt tells the two apart.
-        online.test_mutation = .read_only_unchecked;
-        defer online.test_mutation = .none;
-        if (ro.startIndexBuild(testing.allocator, "create index ix on t(v)", .{}, null)) |build| build.?.deinit() else |err| {
-            if (options.commit_protocol == .plain_wal) try testing.expectEqual(error.ReadOnly, err);
-        }
-        try testing.expect(trace.writes > 0);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try test_support.testingDbPath(&path_buffer, tmp.sub_path[0..], "ro.zova");
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try table(&db, 10, 3);
     }
+    var ro = try Database.openWithOptions(path, .{ .read_only = true });
+    defer ro.deinit();
+    var trace: WriteTrace = .{};
+    try testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_trace_v2(ro.sqlite_db.handle, c.SQLITE_TRACE_STMT, WriteTrace.callback, &trace));
+    defer _ = c.sqlite3_trace_v2(ro.sqlite_db.handle, 0, null, null);
+    try testing.expectError(error.ReadOnly, ro.startIndexBuild(testing.allocator, "create index ix on t(v)", .{}, null));
+    try testing.expectError(error.ReadOnly, ro.resumeIndexBuild(testing.allocator, "ix", .{}));
+    try testing.expectError(error.ReadOnly, ro.cancelIndexBuild(testing.allocator, "ix", .{}));
+    try testing.expectEqual(@as(usize, 0), trace.writes);
+    // Status reads.
+    try testing.expectEqual(@as(usize, 0), (try ro.listIndexBuilds(testing.allocator)).len);
+
+    // Without the guard the first write is refused; the write attempt
+    // tells the two apart.
+    online.test_mutation = .read_only_unchecked;
+    defer online.test_mutation = .none;
+    if (ro.startIndexBuild(testing.allocator, "create index ix on t(v)", .{}, null)) |build| build.?.deinit() else |_| {}
+    try testing.expect(trace.writes > 0);
 }
 
 test "deinit leaves the build resumable; resume completes it" {

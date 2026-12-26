@@ -18,8 +18,7 @@ type PoolOptions struct {
 	// life of the pool. Zero selects 4; at most 64.
 	ReaderCount uint32
 	// WriterCount is the number of writer handles, fixed for the life of
-	// the pool. Zero selects 1; at most 64. More than one needs a CWAL
-	// database: on plain WAL OpenPool fails with StatusInvalidArgument.
+	// the pool. Zero selects 1; at most 64.
 	WriterCount uint32
 	// ReadOnly opens every handle, the writer included, read-only.
 	ReadOnly bool
@@ -41,8 +40,7 @@ type PoolOptions struct {
 // rolling back a transaction still open on it. Reads on different readers
 // run in parallel with each other and with the writers.
 //
-// On plain WAL the pool has one writer, and its Begin starts an immediate
-// transaction. On CWAL a pool may have up to 64 writers. A writer's Begin is
+// A pool may have up to 64 writers. A writer's Begin is
 // optimistic: it waits for nothing, and when another writer committed a
 // change the transaction read or wrote first, a statement or Commit fails
 // with StatusConflict until the transaction is rolled back. BeginImmediate

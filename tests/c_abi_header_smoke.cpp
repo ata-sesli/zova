@@ -54,7 +54,6 @@ static_assert(sizeof(zova_pool_set_object_compression_request) == 16, "pool comp
 static_assert(ZOVA_COMMIT_SET_BROKEN == 39 && ZOVA_COMMIT_SET_NEEDS_REPAIR == 40 && ZOVA_MEMBER_OWNED == 41 &&
                   ZOVA_UNSUPPORTED_FILESYSTEM == 42 && ZOVA_CONFLICT == 43 && ZOVA_BOUND_STORE_LIMIT == 64,
               "CWAL status values are stable");
-static_assert(ZOVA_COMMIT_PROTOCOL_CWAL == 1 && ZOVA_COMMIT_PROTOCOL_PLAIN_WAL == 2, "commit protocol values are stable");
 static_assert(ZOVA_REPLICATION_BACKPRESSURE == 100 && ZOVA_REPLICATION_HISTORY_INVALIDATED == 101 &&
                   ZOVA_REPLICATION_HISTORY_UNAVAILABLE == 102 && ZOVA_REPLICATION_HISTORY_DISCONTINUITY == 103 &&
                   ZOVA_REPLICATION_HISTORY_MISMATCH == 104 && ZOVA_REPLICATION_ENVELOPE_NOT_READY == 105 &&
@@ -223,9 +222,6 @@ static_assert(sizeof(zova_index_build_status) == 56 && offsetof(zova_index_build
 static_assert(sizeof(zova_index_build_list) == 24 && sizeof(zova_database_list_index_builds_request) == 24 &&
                   offsetof(zova_database_list_index_builds_request, out_list) == 16,
               "index build list layouts are stable");
-static_assert(sizeof(zova_commit_protocol) == 4, "commit protocol is a 32-bit value");
-static_assert(sizeof(zova_database_set_commit_protocol_request) == 16, "set commit protocol request is fixed layout");
-static_assert(offsetof(zova_database_set_commit_protocol_request, protocol) == 8, "set commit protocol request layout is stable");
 static_assert(sizeof(zova_database_create_store_request) == 24 && offsetof(zova_database_create_store_request, member) == 8 &&
                   offsetof(zova_database_create_store_request, out_error_message) == 16,
               "create store request layout is stable");
@@ -325,8 +321,6 @@ int main() {
         zova_database_compact_with_progress(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_reclaim(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_checkpoint(nullptr) != ZOVA_INVALID_ARGUMENT ||
-        zova_database_set_commit_protocol(nullptr) != ZOVA_INVALID_ARGUMENT ||
-        zova_database_commit_protocol(nullptr, nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_enable_replication(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_database_disable_replication(nullptr) != ZOVA_INVALID_ARGUMENT ||
         zova_standby_create(nullptr) != ZOVA_INVALID_ARGUMENT ||
@@ -526,7 +520,7 @@ int main() {
     zova_database_migrate_request migrate_request = {};
     migrate_request.source_path = "src.zova";
     migrate_request.destination_path = "dst.zova";
-    migrate_request.flags = ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL;
+    migrate_request.flags = ZOVA_MIGRATE_NO_VERIFY;
     const auto probe_fn = &zova_database_probe_format;
     const auto migrate_fn = &zova_database_migrate;
     zova_database_open_plugins_request plugins_request = {};
@@ -870,7 +864,7 @@ int main() {
                     simple_request.db == db &&
                     probe_request.path != nullptr &&
                     probe_request.out_info == &format_info &&
-                    migrate_request.flags == (ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL) &&
+                    migrate_request.flags == ZOVA_MIGRATE_NO_VERIFY &&
                     format_info.format_version == 0 &&
                     probe_fn != nullptr &&
                     migrate_fn != nullptr &&

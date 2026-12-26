@@ -19,7 +19,7 @@ const Dir = struct {
 };
 
 /// Main with a table `t` and one default store of each kind, closed.
-fn createSet(dir: *Dir, protocol: Database.CommitProtocol) ![:0]const u8 {
+fn createSet(dir: *Dir) ![:0]const u8 {
     const main = try dir.path(0, "main.zova");
     const objects = try dir.path(1, "objects.zova");
     const vectors = try dir.path(2, "vectors.zova");
@@ -27,17 +27,15 @@ fn createSet(dir: *Dir, protocol: Database.CommitProtocol) ![:0]const u8 {
     try zova.createObjectStore(objects);
     try zova.createVectorStore(vectors);
     try zova.createGraphStore(graphs);
-    var db = try test_support.testingCreatePlain(main);
+    var db = try Database.create(main);
     defer db.deinit();
     try db.bindObjectStore(objects);
     try db.bindVectorStore(vectors);
     try db.bindGraphStore(graphs);
-    _ = try test_support.testingUseWal(&db);
     try db.exec("create table t(x integer primary key)");
     try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
     try db.createGraph("g");
     try db.putGraphNode(.{ .graph_name = "g", .node_id = "root", .kind = "k" });
-    if (protocol == .cwal) try db.setCommitProtocol(.cwal);
     return main;
 }
 
@@ -166,10 +164,10 @@ fn readInt(db: *Database, sql: [:0]const u8) !i64 {
 /// Copies the set once per step of the copy, with another handle's commit
 /// forced at that step. Returns how many copies hold that commit in some
 /// members only; every copy must open and every store in it be whole.
-fn commitSweep(protocol: Database.CommitProtocol, copy: Interloper.Copy) !usize {
+fn commitSweep(copy: Interloper.Copy) !usize {
     var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
     defer dir.tmp.cleanup();
-    const main = try createSet(&dir, protocol);
+    const main = try createSet(&dir);
     var db = try Database.open(main);
     defer db.deinit();
     var writer = try Database.open(main);
@@ -187,7 +185,7 @@ fn commitSweep(protocol: Database.CommitProtocol, copy: Interloper.Copy) !usize 
         const out = try dir.path(4, try std.fmt.bufPrint(&name, "copy-{d}.zova", .{at}));
         var interloper: Interloper = .{ .db = &db, .writer = &writer, .next = i, .at = at };
         interloper.run(copy, out) catch |err| {
-            std.debug.print("{t} {t}: commit at step {d}: {t}\n", .{ protocol, copy, at, err });
+            std.debug.print("{t}: commit at step {d}: {t}\n", .{ copy, at, err });
             return err;
         };
         if (interloper.result) |err| return err;
@@ -224,13 +222,7 @@ fn commitSweep(protocol: Database.CommitProtocol, copy: Interloper.Copy) !usize 
 test "a copy of a CWAL set holds one state, whenever another handle commits" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]Interloper.Copy{ .compact, .compact_unverified, .backup }) |copy|
-        try std.testing.expectEqual(@as(usize, 0), try commitSweep(.cwal, copy));
-}
-
-test "a copy of a plain set holds each store at one state, whenever another handle commits" {
-    // Plain WAL reads each file at a point of its own, so a copy can mix
-    // files (docs/concurrency.md), but never the rows of one store.
-    for ([_]Interloper.Copy{ .compact, .compact_unverified, .backup }) |copy| _ = try commitSweep(.plain_wal, copy);
+        try std.testing.expectEqual(@as(usize, 0), try commitSweep(copy));
 }
 
 /// A failed copy left no file, under its final name or an unfinished one.
@@ -248,7 +240,7 @@ test "a compact copy cancelled or failed at any step leaves no file and no read"
     if (!cwal_set.available) return error.SkipZigTest;
     var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
     defer dir.tmp.cleanup();
-    const main = try createSet(&dir, .cwal);
+    const main = try createSet(&dir);
     var db = try Database.open(main);
     defer db.deinit();
     var writer = try Database.open(main);
@@ -303,7 +295,7 @@ test "a compact copy keeps an index on a registered SQL function while main does
     if (!cwal_set.available) return error.SkipZigTest;
     var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
     defer dir.tmp.cleanup();
-    const main = try createSet(&dir, .cwal);
+    const main = try createSet(&dir);
     var db = try Database.open(main);
     defer db.deinit();
     var writer = try Database.open(main);
@@ -347,14 +339,13 @@ fn copyWith(db: *Database, dir: *Dir, copy: Interloper.Copy, files: bool) !void 
 }
 
 test "a copy beside an unfinished RETURNING write is refused and the write keeps its rows (#662)" {
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| for ([_]bool{ false, true }) |stores| {
-        if (protocol == .cwal and !cwal_set.available) continue;
+    for ([_]bool{ false, true }) |stores| {
         var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
         defer dir.tmp.cleanup();
         var db = if (stores)
-            try Database.open(try createSet(&dir, protocol))
+            try Database.open(try createSet(&dir))
         else
-            try Database.createWithOptions(try dir.path(0, "main.zova"), .{ .commit_protocol = protocol });
+            try Database.create(try dir.path(0, "main.zova"));
         defer db.deinit();
         try db.exec("create table r(n integer primary key, id)");
         try db.exec("create temp table own(n integer primary key, id)");
@@ -384,91 +375,85 @@ test "a copy beside an unfinished RETURNING write is refused and the write keeps
         var copied = try Database.open(try dir.path(5, "copy.zova"));
         defer copied.deinit();
         try std.testing.expectEqual(count, try readInt(&copied, "select count(*) from r"));
-    };
-}
-
-test "a copy is refused beside a write that a rollback left open, and holds what the original has once it is closed (#662)" {
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        if (protocol == .cwal and !cwal_set.available) continue;
-        for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
-            var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
-            defer dir.tmp.cleanup();
-            const main = try createSet(&dir, protocol);
-            var db = try Database.open(main);
-            defer db.deinit();
-            try db.begin();
-            {
-                var write = try db.prepare("insert into t values (1), (2) returning x");
-                defer write.deinit();
-                try std.testing.expectEqual(.row, try write.step());
-                try db.rollback();
-                // SQLite commits this one only when `write` ends too.
-                try db.exec("insert into graph_store._zova_graph_nodes(graph_key, node_id, kind, target_type, created_order) select graph_key, 'late', 'k', 'none', 100 from graph_store._zova_graphs");
-                try std.testing.expectError(error.Busy, copyWith(&db, &dir, copy, files));
-                try expectNoCopy(&dir);
-            }
-            try copyWith(&db, &dir, copy, files);
-            // Whether the late row is saved is for #657 and #658: the copy
-            // must hold what another handle finds in the original.
-            var original = try Database.open(main);
-            defer original.deinit();
-            var copied = try Database.open(try dir.path(5, "copy.zova"));
-            defer copied.deinit();
-            try std.testing.expectEqual(@as(i64, 0), try readInt(&original, "select count(*) from t"));
-            try std.testing.expectEqual(@as(i64, 0), try readInt(&copied, "select count(*) from t"));
-            const kept = try original.hasGraphNode("g", "late");
-            try std.testing.expectEqual(kept, try copied.hasGraphNode("g", "late"));
-        };
     }
 }
 
-test "a copy inside a transaction holds no uncommitted change, and one that only read still copies (#665)" {
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        if (protocol == .cwal and !cwal_set.available) continue;
+test "a copy is refused beside a write that a rollback left open, and holds what the original has once it is closed (#662)" {
+    for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
         var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
         defer dir.tmp.cleanup();
-        var db = try Database.open(try createSet(&dir, protocol));
+        const main = try createSet(&dir);
+        var db = try Database.open(main);
         defer db.deinit();
-        try db.exec("create temp table own(x)");
-        try commitAll(&db, 1);
-
-        for ([_]enum { main, object, vector, graph }{ .main, .object, .vector, .graph }) |member|
-            for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
-                try db.begin();
-                switch (member) {
-                    .main => try db.exec("insert into t values (2)"),
-                    .object => _ = try db.putObject("commit-2"),
-                    .vector => try db.putVector("v", "commit-2", .{ .f32 = &.{ 1, 2 } }),
-                    .graph => {
-                        try db.putGraphNode(.{ .graph_name = "g", .node_id = "commit-2", .kind = "k" });
-                        try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = "root", .edge_type = "e", .to_node_id = "commit-2" });
-                    },
-                }
-                // A single-file compaction runs in no transaction at all.
-                const refusal: anyerror = if (copy == .compact and !files) error.ObjectTransactionActive else error.Busy;
-                try std.testing.expectError(refusal, copyWith(&db, &dir, copy, files));
-                try expectNoCopy(&dir);
-                // The transaction is still open with its write.
-                try std.testing.expect(std.mem.indexOfScalar(bool, &try members(&db, 2), true) != null);
-                try db.rollback();
-            };
-
-        for ([_]bool{ false, true }) |files| {
-            try db.begin();
-            defer db.rollback() catch {};
-            _ = try members(&db, 1);
-            // A TEMP table is in no file of the set.
-            try db.exec("insert into own values (1)");
-            try copyWith(&db, &dir, .backup, files);
-            {
-                var copied = try Database.open(try dir.path(5, "copy.zova"));
-                defer copied.deinit();
-                try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copied, 1));
-                try std.testing.expectEqual([4]bool{ false, false, false, false }, try members(&copied, 2));
-            }
-            // Windows does not delete a file that is open.
-            try std.Io.Dir.cwd().deleteFile(std.testing.io, try dir.path(5, "copy.zova"));
+        try db.begin();
+        {
+            var write = try db.prepare("insert into t values (1), (2) returning x");
+            defer write.deinit();
+            try std.testing.expectEqual(.row, try write.step());
+            try db.rollback();
+            // SQLite commits this one only when `write` ends too.
+            try db.exec("insert into graph_store._zova_graph_nodes(graph_key, node_id, kind, target_type, created_order) select graph_key, 'late', 'k', 'none', 100 from graph_store._zova_graphs");
+            try std.testing.expectError(error.Busy, copyWith(&db, &dir, copy, files));
+            try expectNoCopy(&dir);
         }
+        try copyWith(&db, &dir, copy, files);
+        // Whether the late row is saved is for #657 and #658: the copy
+        // must hold what another handle finds in the original.
+        var original = try Database.open(main);
+        defer original.deinit();
+        var copied = try Database.open(try dir.path(5, "copy.zova"));
+        defer copied.deinit();
+        try std.testing.expectEqual(@as(i64, 0), try readInt(&original, "select count(*) from t"));
+        try std.testing.expectEqual(@as(i64, 0), try readInt(&copied, "select count(*) from t"));
+        const kept = try original.hasGraphNode("g", "late");
+        try std.testing.expectEqual(kept, try copied.hasGraphNode("g", "late"));
+    };
+}
+
+test "a copy inside a transaction holds no uncommitted change, and one that only read still copies (#665)" {
+    var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer dir.tmp.cleanup();
+    var db = try Database.open(try createSet(&dir));
+    defer db.deinit();
+    try db.exec("create temp table own(x)");
+    try commitAll(&db, 1);
+
+    for ([_]enum { main, object, vector, graph }{ .main, .object, .vector, .graph }) |member|
+        for ([_]Interloper.Copy{ .backup, .compact }) |copy| for ([_]bool{ false, true }) |files| {
+            try db.begin();
+            switch (member) {
+                .main => try db.exec("insert into t values (2)"),
+                .object => _ = try db.putObject("commit-2"),
+                .vector => try db.putVector("v", "commit-2", .{ .f32 = &.{ 1, 2 } }),
+                .graph => {
+                    try db.putGraphNode(.{ .graph_name = "g", .node_id = "commit-2", .kind = "k" });
+                    try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = "root", .edge_type = "e", .to_node_id = "commit-2" });
+                },
+            }
+            // A single-file compaction runs in no transaction at all.
+            const refusal: anyerror = if (copy == .compact and !files) error.ObjectTransactionActive else error.Busy;
+            try std.testing.expectError(refusal, copyWith(&db, &dir, copy, files));
+            try expectNoCopy(&dir);
+            // The transaction is still open with its write.
+            try std.testing.expect(std.mem.indexOfScalar(bool, &try members(&db, 2), true) != null);
+            try db.rollback();
+        };
+
+    for ([_]bool{ false, true }) |files| {
+        try db.begin();
+        defer db.rollback() catch {};
+        _ = try members(&db, 1);
+        // A TEMP table is in no file of the set.
+        try db.exec("insert into own values (1)");
+        try copyWith(&db, &dir, .backup, files);
+        {
+            var copied = try Database.open(try dir.path(5, "copy.zova"));
+            defer copied.deinit();
+            try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copied, 1));
+            try std.testing.expectEqual([4]bool{ false, false, false, false }, try members(&copied, 2));
+        }
+        // Windows does not delete a file that is open.
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, try dir.path(5, "copy.zova"));
     }
 }
 
@@ -524,7 +509,7 @@ test "vacuum sees a table tracked, or an index dropped, between its check and it
     for ([_]enum { track, drop_index, insert }{ .track, .drop_index, .insert }) |change| {
         var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
         defer dir.tmp.cleanup();
-        const main = try createSet(&dir, .cwal);
+        const main = try createSet(&dir);
         var db = try Database.open(main);
         defer db.deinit();
         var other = try Database.open(main);
@@ -560,45 +545,42 @@ test "vacuum sees a table tracked, or an index dropped, between its check and it
 }
 
 test "a compact copy keeps the row numbers a consumer reads by (#667)" {
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| {
-        if (protocol == .cwal and !cwal_set.available) continue;
-        for ([_]bool{ false, true }) |store_files| for ([_]bool{ false, true }) |main_changes| {
-            var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
-            defer dir.tmp.cleanup();
-            const main = try createSet(&dir, protocol);
-            const out = try dir.path(4, "copy.zova");
-            {
-                var db = try Database.open(main);
-                defer db.deinit();
-                var other = try Database.open(main);
-                defer other.deinit();
-                try commitAll(&db, 1);
-                try createRows(&db);
-                try trackRows(&db);
-                _ = try db.registerTrackingConsumer("rows", "c", .{});
-                try db.exec("update rows set v = 'C' where v = 'c'");
+    for ([_]bool{ false, true }) |store_files| for ([_]bool{ false, true }) |main_changes| {
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        const main = try createSet(&dir);
+        const out = try dir.path(4, "copy.zova");
+        {
+            var db = try Database.open(main);
+            defer db.deinit();
+            var other = try Database.open(main);
+            defer other.deinit();
+            try commitAll(&db, 1);
+            try createRows(&db);
+            try trackRows(&db);
+            _ = try db.registerTrackingConsumer("rows", "c", .{});
+            try db.exec("update rows set v = 'C' where v = 'c'");
 
-                // Main is copied a second time when it changes meanwhile.
-                var race: VacuumRace = .{ .other = &other, .act = insertOther };
-                if (main_changes) race.install(&db);
-                try db.compactTo(out, .{ .store_files = store_files });
-                _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
-                if (race.result) |err| return err;
-            }
-            var copy = try Database.open(out);
-            defer copy.deinit();
-            try std.testing.expectEqual(@as(i64, 2), try readInt(&copy, "select min(rowid) from rows"));
-            var page = try copy.readTrackingPage(std.testing.allocator, "rows", "c", null, .{});
-            defer page.deinit();
-            try std.testing.expectEqual(@as(usize, 1), page.entries.len);
-            try std.testing.expectEqual(@as(i64, 3), page.entries[0].key[0].integer);
-            try std.testing.expectEqualStrings("C", page.entries[0].row.present[0].text);
-            try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copy, 1));
-            // Only the finished files are left.
-            var opened = try std.Io.Dir.cwd().openDir(std.testing.io, std.fs.path.dirname(out).?, .{ .iterate = true });
-            defer opened.close(std.testing.io);
-            var it = opened.iterate();
-            while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") == null);
-        };
-    }
+            // Main is copied a second time when it changes meanwhile.
+            var race: VacuumRace = .{ .other = &other, .act = insertOther };
+            if (main_changes) race.install(&db);
+            try db.compactTo(out, .{ .store_files = store_files });
+            _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+            if (race.result) |err| return err;
+        }
+        var copy = try Database.open(out);
+        defer copy.deinit();
+        try std.testing.expectEqual(@as(i64, 2), try readInt(&copy, "select min(rowid) from rows"));
+        var page = try copy.readTrackingPage(std.testing.allocator, "rows", "c", null, .{});
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.entries.len);
+        try std.testing.expectEqual(@as(i64, 3), page.entries[0].key[0].integer);
+        try std.testing.expectEqualStrings("C", page.entries[0].row.present[0].text);
+        try std.testing.expectEqual([4]bool{ true, true, true, true }, try members(&copy, 1));
+        // Only the finished files are left.
+        var opened = try std.Io.Dir.cwd().openDir(std.testing.io, std.fs.path.dirname(out).?, .{ .iterate = true });
+        defer opened.close(std.testing.io);
+        var it = opened.iterate();
+        while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") == null);
+    };
 }

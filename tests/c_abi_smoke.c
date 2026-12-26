@@ -1774,8 +1774,7 @@ static void run_bound_store_smoke(const char *db_path) {
     zova_message_free(&msg);
 
     zova_database *db = NULL;
-    /* Binding a store needs plain WAL until #295. */
-    expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = main_path, .out_db = &db, .out_error_message = NULL, .commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL}),
+    expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = main_path, .out_db = &db, .out_error_message = NULL}),
                   ZOVA_OK, "create bound main");
     expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
                       .db = db,
@@ -1859,8 +1858,7 @@ static void run_named_store_smoke(const char *db_path) {
                   ZOVA_OK, "create images object store");
 
     zova_database *db = NULL;
-    /* Binding a store needs plain WAL until #295. */
-    expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = main_path, .out_db = &db, .commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL}),
+    expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = main_path, .out_db = &db}),
                   ZOVA_OK, "create named main");
     expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
                       .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = images_path, .name = "Bad-Name"}),
@@ -2003,6 +2001,33 @@ static void run_relocate_stores_smoke(const char *db_path) {
     expect_status(zova_database_close(db), ZOVA_OK, "close the relocated set");
     remove(main_path);
     remove(new_path);
+}
+
+static void copy_fixture(const char *fixture, const char *destination) {
+    FILE *in = fopen(fixture, "rb");
+    FILE *out = fopen(destination, "wb");
+    if (in == NULL || out == NULL) {
+        fprintf(stderr, "copy %s failed\n", fixture);
+        exit(1);
+    }
+    char bytes[8192];
+    size_t len;
+    while ((len = fread(bytes, 1, sizeof(bytes), in)) > 0) fwrite(bytes, 1, len, out);
+    fclose(in);
+    fclose(out);
+}
+
+/* The format-9 fixture, claiming another format version. */
+static void copy_fixture_with_format(const char *destination, const char *format) {
+    copy_fixture("tests/fixtures/format-9.zova", destination);
+    sqlite3 *raw = NULL;
+    char sql[128];
+    snprintf(sql, sizeof(sql), "update _zova_meta set value = '%s' where key = 'format_version'", format);
+    if (sqlite3_open(destination, &raw) != SQLITE_OK || sqlite3_exec(raw, sql, NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "set the format of %s failed: %s\n", destination, sqlite3_errmsg(raw));
+        exit(1);
+    }
+    sqlite3_close(raw);
 }
 
 static void run_probe_migrate_smoke(const char *db_path) {
@@ -2154,12 +2179,7 @@ static void run_probe_migrate_smoke(const char *db_path) {
         SMOKE_PATH(src, "migrate-future-src.zova");
         SMOKE_PATH(dst, "migrate-future-dst.zova");
         remove(src); remove(dst);
-        zova_database *db = NULL; zova_message msg = {0};
-        /* Plain WAL: the migration probe reads a CWAL member without its WAL. */
-        expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = src, .out_db = &db, .out_error_message = &msg, .commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL}), ZOVA_OK, "create future base");
-        zova_message_free(&msg);
-        expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "update _zova_meta set value = '17' where key = 'format_version'"}), ZOVA_OK, "patch future");
-        expect_status(zova_database_close(db), ZOVA_OK, "close future base");
+        copy_fixture_with_format(src, "17");
         zova_message err = {0};
         expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = src, .destination_path = dst, .flags = 0, .out_error_message = &err}), ZOVA_UNSUPPORTED_FUTURE_FORMAT, "migrate future");
         zova_message_free(&err);
@@ -2169,12 +2189,7 @@ static void run_probe_migrate_smoke(const char *db_path) {
         SMOKE_PATH(src2, "migrate-legacy-src.zova");
         SMOKE_PATH(dst2, "migrate-legacy-dst.zova");
         remove(src2); remove(dst2);
-        zova_database *db2 = NULL; zova_message msg2 = {0};
-        /* Plain WAL, as above. */
-        expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = src2, .out_db = &db2, .out_error_message = &msg2, .commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL}), ZOVA_OK, "create legacy base");
-        zova_message_free(&msg2);
-        expect_status(zova_database_exec(&(zova_database_exec_request){.db = db2, .sql = "update _zova_meta set value = '8' where key = 'format_version'"}), ZOVA_OK, "patch legacy");
-        expect_status(zova_database_close(db2), ZOVA_OK, "close legacy base");
+        copy_fixture_with_format(src2, "8");
         zova_message err2 = {0};
         expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = src2, .destination_path = dst2, .flags = 0, .out_error_message = &err2}), ZOVA_UNSUPPORTED_LEGACY_FORMAT, "migrate legacy");
         zova_message_free(&err2);
@@ -2254,96 +2269,50 @@ static void run_probe_migrate_smoke(const char *db_path) {
         expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = corrupt_src, .destination_path = corrupt_dst2, .flags = ZOVA_MIGRATE_NO_VERIFY, .out_error_message = &cmsg2}), ZOVA_OK, "migrate corrupt no-verify");
         zova_message_free(&cmsg2);
         if (access(corrupt_dst2, F_OK) != 0) { fprintf(stderr, "migrate corrupt no-verify: dest should exist\n"); exit(1); }
-        // ZOVA_MIGRATE_PLAIN_WAL writes a plain-WAL destination
-        SMOKE_PATH(plain_dst, "migrate-plain-dst.zova");
-        remove(plain_dst);
-        zova_message plain_msg = {0};
-        expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = corrupt_src, .destination_path = plain_dst, .flags = ZOVA_MIGRATE_NO_VERIFY | ZOVA_MIGRATE_PLAIN_WAL, .out_error_message = &plain_msg}), ZOVA_OK, "migrate plain wal");
-        zova_message_free(&plain_msg);
-        zova_database *plain_db = NULL;
-        expect_status(zova_database_open(&(zova_database_open_request){.path = plain_dst, .out_db = &plain_db}), ZOVA_OK, "open plain wal migrate");
-        zova_commit_protocol plain_protocol = 0;
-        expect_status(zova_database_commit_protocol(plain_db, &plain_protocol), ZOVA_OK, "plain wal migrate protocol");
-        if (plain_protocol != ZOVA_COMMIT_PROTOCOL_PLAIN_WAL) { fprintf(stderr, "migrate plain wal: wrong protocol %u\n", (unsigned)plain_protocol); exit(1); }
-        zova_database_close(plain_db);
-        remove(plain_dst);
+        // an undefined flag is refused; 1 << 1 asked for plain WAL in 2.0.0-alpha.1
+        zova_message flag_msg = {0};
+        expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = src, .destination_path = busy_dst, .flags = 1u << 1, .out_error_message = &flag_msg}), ZOVA_INVALID_ARGUMENT, "migrate with an undefined flag");
+        zova_message_free(&flag_msg);
+        if (access(busy_dst, F_OK) == 0) { fprintf(stderr, "migrate with an undefined flag: dest should not exist\n"); exit(1); }
         // cleanup
         remove(src); remove(dst); remove(corrupt_src); remove(corrupt_dst); remove(corrupt_dst2); remove(busy_dst);
         // ensure no _zova_ leakage in messages (already checked via not exposing private names)
     }
 }
 
-/* A default create is a one-member CWAL set where the library has CWAL, plain
- * WAL elsewhere; commit_protocol picks plain WAL, and an undefined value is
- * refused before any file is created. */
-static void run_create_commit_protocol_smoke(const char *db_path) {
-    const struct {
-        const char *suffix;
-        uint32_t requested;
-    } cases[] = {
-        {".default.zova", 0},
-        {".cwal.zova", ZOVA_COMMIT_PROTOCOL_CWAL},
-        {".plain.zova", ZOVA_COMMIT_PROTOCOL_PLAIN_WAL},
-    };
-    int have_cwal = -1;
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s%s", db_path, cases[i].suffix);
-        remove(path);
-        zova_database *db = NULL;
-        expect_status(zova_database_create_with_options(&(zova_database_create_options_request){
-                          .path = path,
-                          .out_db = &db,
-                          .commit_protocol = cases[i].requested,
-                      }),
-                      ZOVA_OK,
-                      "create with a commit protocol");
-        zova_commit_protocol protocol = 0;
-        expect_status(zova_database_commit_protocol(db, &protocol), ZOVA_OK, "read the created commit protocol");
-        if (cases[i].requested == 0) {
-            have_cwal = protocol == ZOVA_COMMIT_PROTOCOL_CWAL;
-            if (!have_cwal) {
-                // Only a library without CWAL creates plain WAL by default.
-                expect_status(zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){
-                                  .db = db,
-                                  .protocol = ZOVA_COMMIT_PROTOCOL_CWAL,
-                              }),
-                              ZOVA_UNSUPPORTED_ZOVA_VERSION,
-                              "default create without CWAL");
-            }
-        }
-        uint32_t expected = cases[i].requested == ZOVA_COMMIT_PROTOCOL_PLAIN_WAL || !have_cwal
-                                ? ZOVA_COMMIT_PROTOCOL_PLAIN_WAL
-                                : ZOVA_COMMIT_PROTOCOL_CWAL;
-        if (protocol != expected) {
-            fprintf(stderr, "create %s: unexpected commit protocol %u\n", cases[i].suffix, (unsigned)protocol);
-            exit(1);
-        }
-        expect_status(zova_database_close(db), ZOVA_OK, "close the created database");
-        remove(path);
-    }
-    char refused[1024];
-    snprintf(refused, sizeof(refused), "%s.refused.zova", db_path);
-    remove(refused);
+/* A database that 2.0.0-alpha.1 wrote without CWAL is refused with a message
+ * that names the command, and migrates to a copy that opens. */
+static void run_plain_wal_database_smoke(const char *db_path) {
+    char path[1024];
+    char migrated[1024];
+    snprintf(path, sizeof(path), "%s.alpha1.zova", db_path);
+    snprintf(migrated, sizeof(migrated), "%s.alpha1-migrated.zova", db_path);
+    remove(path);
+    remove(migrated);
+    copy_fixture("tests/fixtures/alpha1-backup-format-16.zova", path);
     zova_database *db = NULL;
-    expect_status(zova_database_create_with_options(&(zova_database_create_options_request){
-                      .path = refused,
-                      .out_db = &db,
-                      .commit_protocol = 3,
-                  }),
-                  ZOVA_INVALID_ARGUMENT,
-                  "create with an undefined commit protocol");
-    if (db != NULL || access(refused, F_OK) == 0) {
-        fprintf(stderr, "create with an undefined commit protocol: a database was created\n");
+    zova_message message = {0};
+    expect_status(zova_database_open_with_options(&(zova_database_open_options_request){
+                      .path = path, .out_db = &db, .out_error_message = &message}),
+                  ZOVA_MIGRATION_REQUIRED, "open a database without CWAL");
+    if (db != NULL || message.data == NULL || strstr(message.data, "zova migrate") == NULL) {
+        fprintf(stderr, "open a database without CWAL: the message does not name the command\n");
         exit(1);
     }
+    zova_message_free(&message);
+    expect_status(zova_database_migrate(&(zova_database_migrate_request){.source_path = path, .destination_path = migrated}),
+                  ZOVA_OK, "migrate a database without CWAL");
+    expect_status(zova_database_open(&(zova_database_open_request){.path = migrated, .out_db = &db}), ZOVA_OK, "open the migrated copy");
+    expect_status(zova_database_close(db), ZOVA_OK, "close the migrated copy");
+    remove(path);
+    remove(migrated);
 }
 
 /* Several writers on a CWAL set (#315): a caller's begin is optimistic and a
  * conflicting transaction fails with ZOVA_CONFLICT until its rollback;
  * begin_immediate reserves every member, so another writer gets ZOVA_BUSY
  * at its timeout; the 65th read-write handle gets ZOVA_BUSY; a pool takes up
- * to 64 writers on CWAL and one on plain WAL. */
+ * to 64 writers. */
 static zova_status mw_exec(zova_database *db, const char *sql) {
     return zova_database_exec(&(zova_database_exec_request){.db = db, .sql = sql});
 }
@@ -2361,17 +2330,8 @@ static void run_multi_writer_smoke(const char *db_path) {
     zova_database *a = NULL;
     expect_status(zova_database_create_with_options(&(zova_database_create_options_request){.path = path, .out_db = &a}), ZOVA_OK,
                   "create the multi-writer database");
-    zova_commit_protocol protocol = 0;
-    expect_status(zova_database_commit_protocol(a, &protocol), ZOVA_OK, "multi-writer protocol");
     expect_status(mw_exec(a, "create table t(x)"), ZOVA_OK, "multi-writer table");
     zova_pool *pool = NULL;
-    if (protocol != ZOVA_COMMIT_PROTOCOL_CWAL) {
-        expect_status(zova_pool_open(&(zova_pool_open_request){.path = path, .writer_count = 2, .out_pool = &pool}),
-                      ZOVA_INVALID_ARGUMENT, "a plain WAL pool keeps one writer");
-        expect_status(zova_database_close(a), ZOVA_OK, "close the plain WAL database");
-        remove(path);
-        return;
-    }
 
     zova_database *b = mw_open(path);
     expect_status(zova_database_begin(&(zova_database_simple_request){.db = a}), ZOVA_OK, "begin a");
@@ -2489,19 +2449,16 @@ int main(int argc, char **argv) {
         run_dynamic_extension_bundle_smoke(db_path, argv[2], argv[3], argv[4]);
     }
 
-    run_create_commit_protocol_smoke(db_path);
+    run_plain_wal_database_smoke(db_path);
     run_multi_writer_smoke(db_path);
 
     zova_database *db = NULL;
     zova_message open_message = {0};
-    // The smoke below switches journal modes and binds stores, which a plain
-    // WAL database allows.
     zova_database_create_options_request create_req = {
         .path = db_path,
         .page_size = 65536,
         .out_db = &db,
         .out_error_message = &open_message,
-        .commit_protocol = ZOVA_COMMIT_PROTOCOL_PLAIN_WAL,
     };
     expect_status(zova_database_create_with_options(&create_req), ZOVA_OK, "create database with options");
     zova_message_free(&open_message);
@@ -4011,9 +3968,6 @@ int main(int argc, char **argv) {
                   ZOVA_INVALID_ARGUMENT,
                   "reclaim without out_result");
 
-    expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "pragma journal_mode=wal"}),
-                  ZOVA_OK,
-                  "switch the database to WAL");
     expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "create table wal_rows(x); insert into wal_rows values(1)"}),
                   ZOVA_OK,
                   "write in WAL mode");
@@ -4029,38 +3983,6 @@ int main(int argc, char **argv) {
         checkpoint_result.members[0].busy != 0 || checkpoint_result.members[0].wal_frames != 0) {
         fprintf(stderr, "truncate checkpoint: unexpected result\n");
         return 1;
-    }
-    expect_status(zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){.db = db, .protocol = 0}),
-                  ZOVA_MISUSE,
-                  "reject commit protocol 0");
-    expect_status(zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){.db = db, .protocol = 3}),
-                  ZOVA_MISUSE,
-                  "reject an undefined commit protocol");
-    if (strstr(zova_database_last_error_message(db), "unknown commit protocol") == NULL) {
-        fprintf(stderr, "reject an undefined commit protocol: unexpected message %s\n", zova_database_last_error_message(db));
-        return 1;
-    }
-    {
-        zova_commit_protocol protocol = 0;
-        expect_status(zova_database_commit_protocol(NULL, &protocol), ZOVA_INVALID_ARGUMENT, "commit protocol without db");
-        expect_status(zova_database_commit_protocol(db, NULL), ZOVA_INVALID_ARGUMENT, "commit protocol without out");
-        expect_status(zova_database_commit_protocol(db, &protocol), ZOVA_OK, "read the commit protocol");
-        if (protocol != ZOVA_COMMIT_PROTOCOL_PLAIN_WAL) {
-            fprintf(stderr, "read the commit protocol: unexpected %u\n", (unsigned)protocol);
-            return 1;
-        }
-    }
-    {
-        // Builds without CWAL refuse; CWAL builds refuse this
-        // handle because it has a registered SQL function.
-        zova_status cwal_status = zova_database_set_commit_protocol(&(zova_database_set_commit_protocol_request){
-            .db = db,
-            .protocol = ZOVA_COMMIT_PROTOCOL_CWAL,
-        });
-        if (cwal_status != ZOVA_UNSUPPORTED_ZOVA_VERSION && cwal_status != ZOVA_MISUSE) {
-            fprintf(stderr, "switch to CWAL: unexpected %s\n", zova_status_name(cwal_status));
-            return 1;
-        }
     }
     if (strcmp(zova_status_name(ZOVA_BUSY_SNAPSHOT), "ZOVA_BUSY_SNAPSHOT") != 0 ||
         strcmp(zova_status_name(ZOVA_COMMIT_SET_BROKEN), "ZOVA_COMMIT_SET_BROKEN") != 0 ||
@@ -4078,7 +4000,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "busy-snapshot, CWAL, replication, tracking and index build status names: unexpected\n");
         return 1;
     }
-    /* The database stays in WAL mode: open refuses a native file out of it. */
     expect_status(zova_database_vacuum(&(zova_database_simple_request){.db = db}), ZOVA_OK, "explicit vacuum");
     expect_status(zova_database_close(db), ZOVA_OK, "close database");
     if (!sql_state.destroyed) {

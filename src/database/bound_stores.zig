@@ -11,9 +11,6 @@ const filesystem = @import("filesystem.zig");
 const sqlite = @import("../sqlite.zig");
 const Schema = @import("../store_schema.zig").Schema;
 
-const BoundGraphStoreInfo = @import("types.zig").BoundGraphStoreInfo;
-const BoundObjectStoreInfo = @import("types.zig").BoundObjectStoreInfo;
-const BoundVectorStoreInfo = @import("types.zig").BoundVectorStoreInfo;
 const Error = @import("types.zig").Error;
 const OpenOptions = @import("types.zig").OpenOptions;
 const attachedMetadataU64 = @import("metadata.zig").attachedMetadataU64;
@@ -551,24 +548,6 @@ pub fn mirrorStoreEpochs(db: *sqlite.Database) Error!void {
 
 // Per-kind entry points. The public `Bound*StoreInfo` types name their epoch
 // field after the store, so the loaders translate the shared row.
-
-pub fn loadBoundObjectStoreInfo(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?BoundObjectStoreInfo {
-    const row = (try loadBoundStoreRow(allocator, db, .object, name)) orelse return null;
-    allocator.free(row.name);
-    return .{ .path = row.path, .store_id = row.store_id, .bound_set_id = row.bound_set_id, .object_epoch = row.epoch };
-}
-
-pub fn loadBoundVectorStoreInfo(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?BoundVectorStoreInfo {
-    const row = (try loadBoundStoreRow(allocator, db, .vector, name)) orelse return null;
-    allocator.free(row.name);
-    return .{ .path = row.path, .store_id = row.store_id, .bound_set_id = row.bound_set_id, .vector_epoch = row.epoch };
-}
-
-pub fn loadBoundGraphStoreInfo(allocator: std.mem.Allocator, db: *sqlite.Database, name: []const u8) Error!?BoundGraphStoreInfo {
-    const row = (try loadBoundStoreRow(allocator, db, .graph, name)) orelse return null;
-    allocator.free(row.name);
-    return .{ .path = row.path, .store_id = row.store_id, .bound_set_id = row.bound_set_id, .graph_epoch = row.epoch };
-}
 
 pub fn copyStoreId(value: []const u8) Error![64]u8 {
     if (!isValidStoreId(value)) return error.BoundStoreInvalid;

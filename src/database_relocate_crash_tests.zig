@@ -166,7 +166,7 @@ fn killSweep(crash: *Crash, live: bool, stride: usize) !struct { kills: usize, s
         while (outcomes.next()) {
             // The second round reads the recorded paths before the repair.
             for ([_]bool{ false, true }) |read_paths| {
-                var set = try Set.init(.cwal);
+                var set = try Set.init();
                 defer set.deinit();
                 if (live) {
                     var child = try test_child.spawn(commitAndDie, .{set.main}, .{});
@@ -244,7 +244,7 @@ test "mutation relocate-one-by-one: a kill between two saved paths is caught" {
 test "a relocation killed at each named step is finished by the same call" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "relocate-committed", "relocate-checkpointed" }) |point| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         for (moved_names) |names| try set.rename(names[0], names[1]);
         const moves = try movesOf(&set);
@@ -276,7 +276,7 @@ fn commitSweep(stride: usize, seed: ?u64) !void {
     events: while (at < 2000) : (at += stride) {
         var outcomes: cwal.PowerLossOutcomes = .init(at);
         while (outcomes.next()) {
-            var set = try Set.init(.cwal);
+            var set = try Set.init();
             defer set.deinit();
             const finished = try crash.finishesBefore(&set, at, commitBoth, .{set.main});
             for (moved_names) |names| {
@@ -334,7 +334,7 @@ fn bindSweep(stride: usize, seed: ?u64) !void {
         events: while (at < 4000) : (at += stride) {
             var outcomes: cwal.PowerLossOutcomes = .init(at);
             while (outcomes.next()) {
-                var set = try Set.init(.cwal);
+                var set = try Set.init();
                 defer set.deinit();
                 const old = try set.path("e.zova");
                 const new = try set.path("extra.zova");
@@ -383,7 +383,7 @@ fn bindSweep(stride: usize, seed: ?u64) !void {
 
 test "a relocation killed before its checkpoint, with another file at the old path: an ordinary open refuses and the same call repairs the set" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     for (moved_names) |names| try set.rename(names[0], names[1]);
     try zova.createVectorStore(set.images);
@@ -406,7 +406,7 @@ fn holdOpen(main: [:0]const u8) !void {
 
 test "a relocation is Busy while another process has the set open" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     var child = try test_child.spawn(holdOpen, .{set.main}, .{});
     defer child.kill();
@@ -436,7 +436,7 @@ fn relocateOld(set: *Set, mutation: []const u8) !u32 {
 
 test "mutation relocate-rolls-back: an older copy loses a commit of main" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try copy(&set, "stores/images.zova", "old.zova");
     // The commit is in the WALs only: a clean close checkpoints main, and
@@ -453,7 +453,7 @@ test "mutation relocate-rolls-back: an older copy loses a commit of main" {
 
 test "mutation relocate-any-bind: a copy from before the last bind is accepted" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     try copy(&set, "stores/images.zova", "old.zova");
     {
@@ -469,7 +469,7 @@ test "mutation relocate-any-bind: a copy from before the last bind is accepted" 
 
 test "mutation relocate-ignores-old-wal: commits left behind in the old WAL are lost" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set = try Set.init(.cwal);
+    var set = try Set.init();
     defer set.deinit();
     var child = try test_child.spawn(commitStoreAndDie, .{set.main}, .{});
     try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
@@ -491,7 +491,7 @@ fn commitStoreAndDie(main: [:0]const u8) !void {
 test "mutation missing-stamp-erased: a failed open makes the newest file look unproven" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "", "missing-stamp-erased" }) |mutation| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try set.rename("stores/images.zova", "old.zova");
         {
@@ -506,7 +506,7 @@ test "mutation missing-stamp-erased: a failed open makes the newest file look un
 test "mutation kept-wal-stamped: a file moved without its WAL looks proven" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "", "kept-wal-stamped" }) |mutation| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         const path = blk: {
             cwal.fault.mutate = mutation;
@@ -521,7 +521,7 @@ test "mutation kept-wal-stamped: a file moved without its WAL looks proven" {
 test "mutation relocate-clean-lost: a relocation that recovery failed makes the newest file look unproven" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "", "relocate-clean-lost" }) |mutation| {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         try set.rename("stores/images.zova", "old.zova");
         {
@@ -555,7 +555,7 @@ fn provenSweep(stride: usize, seed: ?u64, mutation: []const u8) !usize {
     events: while (at < 2000) : (at += stride) {
         var outcomes: cwal.PowerLossOutcomes = .init(at);
         while (outcomes.next()) {
-            var set = try Set.init(.cwal);
+            var set = try Set.init();
             defer set.deinit();
             const finished = try crash.finishesBefore(&set, at, commitImages, .{set.main});
             // What the store holds with its WAL, read from a copy.
@@ -611,7 +611,7 @@ fn powerLossLog(seed: u64) ![]u8 {
     var crash: Crash = .{ .seed = seed };
     var at: usize = 1;
     while (at < 2000) : (at += 1) {
-        var set = try Set.init(.cwal);
+        var set = try Set.init();
         defer set.deinit();
         for (moved_names) |names| try set.rename(names[0], names[1]);
         const moves = try movesOf(&set);

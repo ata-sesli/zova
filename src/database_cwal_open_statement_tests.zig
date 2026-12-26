@@ -1281,11 +1281,11 @@ test "#658: a write is saved, and the query keeps its view, when its read cannot
 }
 
 test "#666: ending a write early returns the error of its commit, once" {
-    for ([_]Database.CommitProtocol{ .plain_wal, .cwal }) |protocol| for ([_][]const u8{ "reset", "finalize", "step", "deinit" }) |end| {
-        errdefer std.debug.print("^ {t}, {s}\n", .{ protocol, end });
+    for ([_][]const u8{ "reset", "finalize", "step", "deinit" }) |end| {
+        errdefer std.debug.print("^ {s}\n", .{end});
         var d = Dir.init();
         defer d.deinit();
-        var db = try Database.createWithOptions(try d.path("main.zova"), .{ .commit_protocol = protocol });
+        var db = try Database.create(try d.path("main.zova"));
         defer db.deinit();
         try db.exec("pragma foreign_keys = on; create table p(a primary key); create table c(a references p deferrable initially deferred)");
         for ([_]struct { [:0]const u8, []const u8 }{
@@ -1306,7 +1306,7 @@ test "#666: ending a write early returns the error of its commit, once" {
             try std.testing.expectEqualStrings(case[1], try Pair.value(&db, "select count(*) from c"));
         }
         try db.exec("insert into p values (1); insert into c values (1)");
-    };
+    }
 }
 
 test "#658: a read-only handle's transactions beside an open query" {
