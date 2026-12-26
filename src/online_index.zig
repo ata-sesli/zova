@@ -222,6 +222,12 @@ pub const Mutation = enum {
     /// `bound-ignores-backlog`: the run's entry at the batch size is the
     /// next bound even with pending entries below it.
     bound_ignores_backlog,
+    /// `merge-one-step`: a batch that merges stops after the first pending
+    /// entry below the run's candidate, whatever lies below the next one.
+    merge_one_step,
+    /// `merge-tie-below`: a pending entry equal to the run's candidate
+    /// counts as below it.
+    merge_tie_below,
     /// `desc-predicate`: the coverage compares descending columns as
     /// ascending.
     desc_predicate,
@@ -1424,22 +1430,30 @@ pub const Build = struct {
         try writeLiteral(w, self.name);
     }
 
-    /// EXPLAIN QUERY PLAN of the backlog pop (tests: it must read the
-    /// backlog index in order, with no sort).
+    /// EXPLAIN QUERY PLAN of the backlog pop and of the read of one pending
+    /// entry (tests: both must read the backlog index in order, with no
+    /// sort).
     pub fn backlogPlan(self: *Build, allocator: std.mem.Allocator) Error![]u8 {
-        const inner = try self.render(writePending, .{ self.entry_list, "10" });
-        defer self.allocator.free(inner);
-        const sql = try std.mem.concatWithSentinel(self.allocator, u8, &.{ "explain query plan ", inner }, 0);
+        const pop = try self.render(writePending, .{ self.entry_list, "10" });
+        defer self.allocator.free(pop);
+        const at = try self.render(writePendingAt, .{});
+        defer self.allocator.free(at);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try self.appendPlan(allocator, &out, pop);
+        try self.appendPlan(allocator, &out, at);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn appendPlan(self: *Build, allocator: std.mem.Allocator, out: *std.ArrayList(u8), query: []const u8) Error!void {
+        const sql = try std.mem.concatWithSentinel(self.allocator, u8, &.{ "explain query plan ", query }, 0);
         defer self.allocator.free(sql);
         var stmt = try self.db.prepare(sql);
         defer stmt.deinit();
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
         while (try stmt.step() == .row) {
             try out.appendSlice(allocator, stmt.columnText(3));
             try out.append(allocator, '\n');
         }
-        return out.toOwnedSlice(allocator);
     }
 
     fn adapt(self: *Build, elapsed_ns: u64) void {
@@ -1732,10 +1746,12 @@ pub const Build = struct {
             } else freeLiterals(a, cand);
         }
         if (hi == null) {
-            hi = try self.nextBound(n);
-            run_count = if (hi) |h| try self.countBelow(.run, n, h) else self.run_last - self.run_pos + 1;
-            pop_count = if (hi) |h| try self.countBelow(.backlog, n, h) else -1;
+            const selection = try self.stepBack(n);
+            hi = selection.hi;
+            run_count = selection.run_count;
+            pop_count = selection.pop_count;
         }
+        if (builtin.is_test and self.options.mutation == .none) try self.checkSelection(n, .{ .hi = hi, .run_count = run_count, .pop_count = pop_count });
 
         const tb = monotonicNs();
         try setImposter(db, self, root, &imposter);
@@ -2100,10 +2116,130 @@ pub const Build = struct {
         return owns;
     }
 
+    /// What a batch appends: the entries of both sources below `hi`, the
+    /// next bound. Without one (the last batch) all of them:
+    /// `pop_count` is -1, and `run_count` what is left of the run.
+    const Selection = struct {
+        hi: ?[][]u8,
+        run_count: i64,
+        pop_count: i64,
+    };
+
+    /// The batch's selection when pending entries may lie below the run's
+    /// (n+1)th entry: `hi` is the (n+1)th entry of both sources merged
+    /// (#459). Both are sorted already, so it is found by stepping back
+    /// from the run's candidate, one entry for each pending entry below it.
+    ///
+    /// The run's i-th entry is its row `run_pos + i`: a snapshot fills a new
+    /// table with one ordered insert, and nothing deletes from it. Both
+    /// sources are this connection's temp tables, which nothing writes
+    /// between the batch's consume and its pop.
+    fn stepBack(self: *Build, n: i64) Error!Selection {
+        const m = self.columns.len;
+        var compare: ?sqlite.Statement = null;
+        defer if (compare) |*stmt| stmt.deinit();
+        const at_sql = try self.render(writePendingAt, .{});
+        defer self.allocator.free(at_sql);
+        var at = try self.db.prepare(at_sql);
+        defer at.deinit();
+        // More than n / 2 steps cost more than sorting both sources. They
+        // are needed exactly if this pending entry is below its run entry.
+        const most = @divTrunc(n, 2);
+        try at.bindInt64(1, most);
+        if (try at.step() == .row and try self.pendingBelowRun(&compare, &at, m, n - most, .run_first)) return self.mergedSelection(n);
+
+        // After j steps the batch holds j pending entries and n - j of the run.
+        var j: i64 = 0;
+        {
+            const sql = try self.render(writePending, .{ self.entry_list, "?1" });
+            defer self.allocator.free(sql);
+            var pending = try self.db.prepare(sql);
+            defer pending.deinit();
+            try pending.bindInt64(1, most);
+            while (try pending.step() == .row and try self.pendingBelowRun(&compare, &pending, 0, n - j, .run_first)) {
+                j += 1;
+                if (self.options.mutation == .merge_one_step) break;
+            }
+        }
+        if (j > 0) {
+            // The entry after the batch is the last one taken, unless the
+            // run has one below it.
+            try at.reset();
+            try at.bindInt64(1, j - 1);
+            if (try at.step() != .row) return error.SqliteError;
+            const tie: Tie = if (self.options.mutation == .merge_tie_below) .pending_first else .run_first;
+            if (!try self.pendingBelowRun(&compare, &at, m, n - j, tie)) {
+                // A row whose entry is again what it was at the snapshot
+                // has the same entry in both sources: neither is below it.
+                const equal = try self.pendingBelowRun(&compare, &at, m, n - j, .pending_first);
+                return .{ .hi = try self.literalRow(&at), .run_count = if (equal) n - j else n - j + 1, .pop_count = j - 1 };
+            }
+        }
+        const hi = try self.runEntryAt(self.run_pos + n - j) orelse
+            return .{ .hi = null, .run_count = self.run_last - self.run_pos + 1, .pop_count = -1 };
+        return .{ .hi = hi, .run_count = n - j, .pop_count = j };
+    }
+
+    /// The same selection by sorting both sources and counting what is
+    /// below `hi`.
+    fn mergedSelection(self: *Build, n: i64) Error!Selection {
+        const hi = try self.mergedBound(n) orelse
+            return .{ .hi = null, .run_count = self.run_last - self.run_pos + 1, .pop_count = -1 };
+        errdefer freeLiterals(self.allocator, hi);
+        return .{ .hi = hi, .run_count = try self.countBelow(.run, n, hi), .pop_count = try self.countBelow(.backlog, n, hi) };
+    }
+
+    /// Which of two equal entries `pendingBelowRun` puts first.
+    const Tie = enum(i64) { run_first = 1, pending_first = -1 };
+
+    /// Whether the pending entry in `pending`'s row, from column `first` on,
+    /// is before the run's `i`-th entry left. One past the run's end is
+    /// after every other. `compare` keeps the statement for the next call.
+    fn pendingBelowRun(self: *Build, compare: *?sqlite.Statement, pending: *sqlite.Statement, first: usize, i: i64, tie: Tie) Error!bool {
+        const pos = self.run_pos + i;
+        if (pos > self.run_last) return true;
+        if (compare.* == null) {
+            const sql = try self.render(writeComparePending, .{});
+            defer self.allocator.free(sql);
+            compare.* = try self.db.prepare(sql);
+        }
+        const stmt = &compare.*.?;
+        try stmt.reset();
+        try stmt.bindInt64(1, pos);
+        try stmt.bindInt64(2, @backingInt(tie));
+        for (0..self.columns.len) |col| {
+            if (c.sqlite3_bind_value(stmt.handle, @intCast(col + 3), c.sqlite3_column_value(pending.handle, @intCast(first + col))) != c.SQLITE_OK) return error.SqliteError;
+        }
+        if (try stmt.step() != .row) return error.SqliteError;
+        return stmt.columnInt64(0) == 1;
+    }
+
+    /// Test builds only, on every batch: `selection` is the one a sort of
+    /// both sources gives, and the run's rows are 1 to `run_last` without a
+    /// gap.
+    fn checkSelection(self: *Build, n: i64, selection: Selection) Error!void {
+        {
+            const sql = try self.render(writeRunRows, .{});
+            defer self.allocator.free(sql);
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            if (try stmt.step() != .row) return error.SqliteError;
+            if (stmt.columnInt64(0) != self.run_last or stmt.columnInt64(1) != @min(1, self.run_last) or stmt.columnInt64(2) != self.run_last) return error.Corrupt;
+        }
+        const expected = try self.mergedSelection(n);
+        defer if (expected.hi) |h| freeLiterals(self.allocator, h);
+        const same_hi = if (expected.hi) |h| selection.hi != null and for (h, selection.hi.?) |x, y| {
+            if (!std.mem.eql(u8, x, y)) break false;
+        } else true else selection.hi == null;
+        if (same_hi and expected.run_count == selection.run_count and expected.pop_count == selection.pop_count) return;
+        std.debug.print("selection of {d} at {d} of {d}: run {d}, backlog {d}, same bound {}; expected run {d}, backlog {d}\n", .{ n, self.run_pos, self.run_last, selection.run_count, selection.pop_count, same_hi, expected.run_count, expected.pop_count });
+        return error.Corrupt;
+    }
+
     /// The (n+1)th entry at or above the bound, of the run and the backlog
-    /// merged: the next bound. Null if there are at most n.
-    fn nextBound(self: *Build, n: i64) Error!?[][]u8 {
-        const sql = try self.render(writeNextBound, .{});
+    /// sorted together. Null if there are at most n.
+    fn mergedBound(self: *Build, n: i64) Error!?[][]u8 {
+        const sql = try self.render(writeMergedBound, .{});
         defer self.allocator.free(sql);
         var stmt = try self.db.prepare(sql);
         defer stmt.deinit();
@@ -2805,7 +2941,30 @@ pub const Build = struct {
         try w.print(" from temp._zova_ib_run_{x} where rowid = ?1", .{self.tag});
     }
 
-    fn writeNextBound(self: *Build, w: *std.Io.Writer) !void {
+    /// The pending entry at offset ?1: its literals, then its values.
+    fn writePendingAt(self: *Build, w: *std.Io.Writer) !void {
+        try self.writeLiterals(w);
+        try w.print(", {s} from (", .{self.entry_list});
+        try self.writePending(w, self.entry_list, "1 offset ?1");
+        try w.writeByte(')');
+    }
+
+    /// 1 if the entry ?3, ?4, ... is before the run's row ?1 or there is no
+    /// such row, else 0. ?2 decides a tie (`Tie`).
+    fn writeComparePending(self: *Build, w: *std.Io.Writer) !void {
+        try w.print("select pending from (select {s}, 0 as pending from temp._zova_ib_run_{x} where rowid = ?1 union all select ", .{ self.entry_list, self.tag });
+        for (0..self.columns.len) |i| try w.print("?{d}, ", .{i + 3});
+        try w.writeAll("1) order by ");
+        try self.writeOrder(w, "");
+        try w.writeAll(", pending * ?2 limit 1");
+    }
+
+    /// The run's row count, and its first and last row.
+    fn writeRunRows(self: *Build, w: *std.Io.Writer) !void {
+        try w.print("select count(*), coalesce(min(rowid), 0), coalesce(max(rowid), 0) from temp._zova_ib_run_{x}", .{self.tag});
+    }
+
+    fn writeMergedBound(self: *Build, w: *std.Io.Writer) !void {
         const list = self.entry_list;
         try self.writeLiterals(w);
         try w.print(" from (select * from (select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit ?2) union all select * from (", .{ list, self.tag });

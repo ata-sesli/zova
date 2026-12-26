@@ -1,6 +1,7 @@
 # Online index: choosing a merge batch's end without a merge (#459, #484)
 
-Status: proposal, 2026-12-26, on ff0fc642 (2.0.0-alpha.2). Nothing is built yet.
+Status: built and tested on ff0fc642 (2.0.0-alpha.2), 2026-12-26. The measurement below is still to be done;
+the change is kept only if it passes.
 
 ## Problem
 
@@ -16,7 +17,7 @@ with three passes over up to n+1 rows of each source:
 In the traced rerun on #484 (unique shape, 1M rows) that was 8.0 ms of a mean 15.7 ms batch body, and 87% of the
 batches under writers took this path. It usually merges only a few entries.
 
-## Proposal
+## Design
 
 Both sources are already sorted: the run by its rowid, the backlog by its index
 `_zova_ib_chg_<tag>_e`. So `hi` can be found by stepping back from the run's
@@ -49,14 +50,26 @@ strict counts) on 400,000 random pairs of short lists, ties and exhausted source
 
 ## Statements
 
-- The backlog is read by one statement in the order of its index. It stops after j + 1 rows.
+- The backlog is read by one statement in the order of its index. It stops after j + 1 rows. B(j-1), and the
+  entry for the limit below, are read again by offset, in the same order.
 - `B(j) < R(n-j)` is one statement, reset for each step: a point lookup of the run row
   by rowid, `union all` the bound values of B(j), sorted by the build's own `writeOrder`, with the
   source as the last key so that a tie counts as "not below". Collation, `DESC` and NULL order come
   from the code that orders the merge today. There is no second comparison rule.
 - `hi` is turned into literals by the same `writeLiterals`.
 
-`countBelow` stays for the first check (is any pending entry below the candidate). `nextBound` goes.
+`countBelow` stays for the first check (is any pending entry below the candidate). `nextBound`, now
+`mergedBound`, and the two counts stay for large merges.
+
+**Limit.** A step costs more than sorting a row, so for a merge of nearly n entries the step back was up to
+28% slower than the three passes (one-column index). Above n / 2 steps the batch therefore uses the three passes.
+No step is wasted on finding that out: B(j) < R(n-j) holds for every j up to the last step and for
+none after it, so more than n / 2 steps are needed exactly if B(n/2) < R(n - n/2). That is one comparison.
+
+**What the rule relies on.** R(i) is the row `run_pos + i`, so the run's rowids must have no gap. A snapshot drops
+and creates the table and fills it with one ordered insert; nothing deletes from it or updates it, and a
+resume takes a new snapshot. Popping only marks backlog rows. Both sources are temp tables of the build's own
+connection, and nothing writes them between the batch's consume and its pop, so both are read in one state.
 
 ## What does not change
 
@@ -69,10 +82,19 @@ strict counts) on 400,000 random pairs of short lists, ties and exhausted source
 
 - Now: three passes over up to n+1 rows, whatever the backlog holds.
 - Then: j + 1 lookups, where j is the number of backlog entries that the batch merges.
-- Worst case: the backlog has many entries below the candidate, so j comes close to n. Each step is then
-  a lookup and a two-row sort. I expect about the present cost there, and will measure it. If it is
-  worse, the build can keep the present statement for a backlog above a limit.
+- Worst case, more than n / 2 merged entries: the three passes and one comparison.
 - At the end of the run R(n-j) is missing for the first steps, and a step needs no comparison.
+
+Time of the selection alone, best of 5, for a batch of n = 8,000 (ReleaseFast, in-memory database, busy PC:
+it chose the limit and does not count as the measurement):
+
+| merged entries | composite, now | composite, before | one column, now | one column, before |
+|---:|---:|---:|---:|---:|
+| 1 | 0.18 ms | 14.6 ms | 0.13 ms | 7.7 ms |
+| 30 | 0.29 ms | 15.0 ms | 0.25 ms | 7.9 ms |
+| 1,000 | 4.8 ms | 18.2 ms | 4.3 ms | 9.9 ms |
+| 3,000 | 13.7 ms | 24.9 ms | 12.7 ms | 14.1 ms |
+| 7,999 | 44.5 ms | 42.9 ms | 25.6 ms | 24.8 ms |
 
 One effect to expect in the G4 table: cheaper merge batches let `adapt` choose larger ones, so
 the number of batches should fall and holds stay near 20 ms.
@@ -81,11 +103,12 @@ the number of batches should fall and holds stay near 20 ms.
 
 1. The existing equality tests (each shape against an offline `CREATE INDEX` under writes, batch
    sizes from 1 to the whole table, resume, unique, CWAL, crash).
-2. New: at every batch of those builds, the new selection equals the present statements, which move to the test.
+2. New: in test builds every batch compares its selection with the three passes and checks that the run's rowids
+   are 1 to its last without a gap (`checkSelection`), so all of those builds check both, after a resume too.
    Shapes: NOCASE, `DESC`, NULLs, embedded NUL text, blobs, partial and unique; backlogs of
    0, 1, n and more than n entries, ties, and an exhausted run.
 3. A mutation for the tie rule and one for the step back, both of which must be detected.
-4. The query plan: no sort of more than two rows on the merge path.
+4. The query plan: both reads of the backlog use its index, without a sort.
 
 ## Measurement
 
