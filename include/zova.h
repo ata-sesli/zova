@@ -2391,7 +2391,8 @@ typedef struct zova_store_move {
  *
  * The present path of a store may be given too: that accepts a file which
  * was changed or replaced outside Zova, for which an open fails with
- * ZOVA_COMMIT_SET_NEEDS_REPAIR.
+ * ZOVA_COMMIT_SET_NEEDS_REPAIR. Every such store must be in moves; one that
+ * is not makes the call fail with that error too.
  *
  * ZOVA_BOUND_STORE_INVALID: a file is not the store this set has bound.
  * ZOVA_BOUND_STORE_EXISTS: another copy of the store is at its recorded

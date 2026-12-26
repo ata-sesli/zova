@@ -673,6 +673,68 @@ test "#631 mutation changed-stamp-lost: a failed relocation accepts the file" {
     try testing.expectError(error.ChangedStoreOpened, failedAcceptance("changed-stamp-lost"));
 }
 
+/// `images` was moved, the older object store is at its path, and the
+/// relocation names `images` alone. Returns the relocation of both.
+fn relocateImagesOnly(set: *Set) ![2]StoreMove {
+    try olderObjects(set, .store);
+    try set.rename("stores/images.zova", "images.zova");
+    const both = [_]StoreMove{
+        .{ .kind = .vector, .name = "images", .path = try set.path("images.zova") },
+        .{ .kind = .object, .path = set.objects },
+    };
+    if (Database.relocateStores(set.main, both[0..1], .{})) |_| return error.ChangedStoreOpened else |err| if (err != error.CommitSetNeedsRepair) return err;
+    try expectDetail(error.CommitSetNeedsRepair, &.{ "object_store \"default\"", "objects.zova", "does not name it" });
+    return both;
+}
+
+test "#631 a relocation accepts no changed store that it does not name" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        var set = try Set.init(.cwal);
+        defer set.deinit();
+        if (source) {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try db.enableReplication(.{});
+        }
+        const both = try relocateImagesOnly(&set);
+        // The next opens still refuse the set, and the next relocation too.
+        try set.rename("images.zova", "stores/images.zova");
+        try expectChanged(&set);
+        try set.rename("stores/images.zova", "images.zova");
+        try testing.expectError(error.CommitSetNeedsRepair, Database.relocateStores(set.main, both[0..1], .{}));
+        if (source) {
+            // Its own files back: nothing interrupted the history.
+            try set.rename("images.zova", "stores/images.zova");
+            try set.rename("objects.zova", "older.zova");
+            try set.rename("newest.zova", "objects.zova");
+            try testing.expect(!try historyInvalidated(&set));
+            try testing.expect(try hasObject(&set, "later"));
+            try set.rename("objects.zova", "newest.zova");
+            try set.rename("older.zova", "objects.zova");
+            try set.rename("stores/images.zova", "images.zova");
+        }
+        // Only the object store's file is unproven.
+        const result = try Database.relocateStores(set.main, &both, .{});
+        try testing.expectEqual(@as(u32, 2), result.unproven);
+        try testing.expect(!try hasObject(&set, "later"));
+        try testing.expect(try hasObject(&set, "payload"));
+        if (source) try testing.expect(try historyInvalidated(&set));
+        try commitAll(set.main);
+        try expectRows(set.main, 2);
+    }
+}
+
+test "#631 mutation relocate-unnamed-changed: a relocation of one store accepts another" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init(.cwal);
+    defer set.deinit();
+    setMutation("relocate-unnamed-changed");
+    defer setMutation("");
+    try testing.expectError(error.ChangedStoreOpened, relocateImagesOnly(&set));
+    try testing.expect(!try hasObject(&set, "later"));
+}
+
 /// What changes a store's file but not its contents or its size and time.
 fn harmless(change: enum { renamed, linked, rights, copied }) !void {
     var set = try Set.init(.cwal);

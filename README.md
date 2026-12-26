@@ -540,8 +540,9 @@ database no longer opens until it has their new paths:
 
   If the database refuses to open because a store file was changed or replaced
   outside Zova, and that file is the one to use, give the command the file's
-  present path. On a replication source, accepting a file that was changed
-  since the last clean close interrupts the replication history.
+  present path, and name every store that was changed. On a replication source,
+  accepting a file that was changed since the last clean close interrupts the
+  replication history.
 
   While a prepared transaction holds the main database, the command fails with
   `Busy` and changes nothing. Then put a symbolic link to each moved file at its

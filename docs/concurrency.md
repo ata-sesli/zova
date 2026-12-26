@@ -383,13 +383,14 @@ wrote to the store, and when the same contents were copied there again without
 their modification time. A renamed file, a file whose rights changed, and a
 whole set that was restored together are accepted.
 
-Put the store's own file back. If the file at the path is the one to use, accept
-it with `zova relocate-stores` and its present path. The commits that it lacks
-are gone; the command cannot tell and prints `proven=false`. On a
-replication source, a store accepted that way, at its present or at a new path,
-interrupts the history: [mint a new
-one](replication.md#unsupported-cases) and create the standbys again. A standby
-cannot accept a file; create it again.
+Put the store's own file back. If the file at the path is the one to use,
+accept it with `zova relocate-stores` and its present path. Name every store
+that was changed: a relocation that leaves one out fails too, names it and
+changes nothing. The commits that an accepted file lacks are gone; the command
+cannot tell and prints `proven=false`. On a replication source, a store
+accepted that way, at its present or at a new path, interrupts the history:
+[mint a new one](replication.md#unsupported-cases) and create the standbys
+again. A standby cannot accept a file; create it again.
 
 An open does **not** detect:
 
