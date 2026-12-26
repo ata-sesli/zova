@@ -283,7 +283,8 @@ pub const fault = struct {
     /// open keeps a stamp its file does not match), and stamps that outlive a
     /// slot's store ("live-slot-kept"), a relocation ("live-accepted-kept"), a
     /// protection change ("live-protection-kept") and a standby's new
-    /// incarnation ("live-incarnation-kept"). "main-stamp-unread" (main's
+    /// incarnation ("live-incarnation-kept"). "live-by-repair" (the repair of a
+    /// store's marker leaves them). "main-stamp-unread" (main's
     /// file cannot be asked) and "live-main-unread" (and counts as unchanged).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
@@ -6692,13 +6693,19 @@ pub const Conn = struct {
         if (!shown) return;
         conn.log("a store was claimed under another name since the last close", .{});
         @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
-        if (live) for (&page.live) |*stamp| {
-            if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
-        };
+        if (live) voidLive(page);
         if (!fault.mutated("forgotten-unsynced")) {
             try conn.syncSnap();
         } else if (hooks) snap_model.written(conn.snap_fd, page);
         test_delay.hit("claim-forgotten");
+    }
+
+    /// No stamp in `live` of this layout's page counts any more, once the
+    /// caller has synced it.
+    fn voidLive(page: *SnapPage) void {
+        for (&page.live) |*stamp| {
+            if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
+        }
     }
 
     fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
@@ -7578,10 +7585,13 @@ pub const Conn = struct {
             if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
         }
         if (reset != 0 and !fault.mutated("changed-by-repair")) {
-            // This changes the stores, and a death leaves the clean-close
-            // flag: the next open must not take that for a change outside
-            // Zova (`changedOutside`).
-            @atomicStore(u64, &conn.snap.?.stamps_sum, 0, .seq_cst);
+            // The other set's bind and this change the stores, and a death
+            // leaves the clean-close flag, or `stamps_live` a little later:
+            // the next open must not take that for a change outside Zova
+            // (`changedOutside`, `changedSinceDeath`).
+            const page = conn.snap.?;
+            @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
+            if (@atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-by-repair")) voidLive(page);
             try conn.syncSnap();
         }
         for (0..max_members) |i| {

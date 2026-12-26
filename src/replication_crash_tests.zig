@@ -6585,7 +6585,7 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
     // The claim of the store forgets the stamps too, unless the other set's
     // main had this one's path. Without that (`changed-elsewhere`), the repair
     // alone has to.
-    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair" }, 0..) |mutation, n| {
+    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair", "changed-elsewhere,live-by-repair" }, 0..) |mutation, n| {
         // Dead at each step of recording the store as this set's again, and
         // just after it.
         var refused: usize = 0;
@@ -6605,7 +6605,7 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
                 refused += 1;
             }
         }
-        try testing.expectEqual(n == 2, refused != 0);
+        try testing.expectEqual(n >= 2, refused != 0);
     }
 }
 
