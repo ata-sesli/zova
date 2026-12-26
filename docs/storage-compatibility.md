@@ -1,7 +1,7 @@
 # Zova storage compatibility
 
-This document is the normative storage compatibility contract for the Zova 1.x
-series. It states what Zova promises about `.zova` files across releases, what it
+This document is the normative storage compatibility contract for `.zova` files.
+It states what Zova promises about them across releases, what it
 deliberately does not promise, and how a database moves from one storage format
 to the next.
 
@@ -17,7 +17,7 @@ in another.
 | Version | Meaning | Declared in | Current |
 | --- | --- | --- | --- |
 | Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `2.0.0-alpha.1` |
-| C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.1` (`2.0.0-alpha.1` numeric components) |
+| C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.1` (`2.0.0` numeric components) |
 | SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.53.4` |
 | Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `16` |
 
@@ -37,6 +37,17 @@ format either. Only `format_version` describes what a `.zova` file contains.
 - Downgrades are unsupported. No release migrates a database backward, and no
   release promises to open a format newer than itself.
 - `_zova_meta.format_version` remains the sole authoritative Zova format value.
+
+## What 2.0 opens and migrates
+
+- Zova 2.0 opens storage format 16 only.
+- It migrates the databases that 1.x releases wrote (formats 9 through 15), and
+  format-16 databases without CWAL, which 2.0.0-alpha.1 and the browser package
+  wrote. An experimental CWAL set of 1.6.0 must be clean first
+  ([details](#commit-protocol-of-the-migrated-set)).
+- No 1.x release opens a format-16 database, and there is no way back: keep the
+  original until the migrated copy is proven.
+- The 2.0 pre-releases may still change the storage format before 2.0.0.
 
 ## Opening a database never migrates
 
@@ -730,10 +741,11 @@ create table _zova_bound_stores (
   main is not attached. A bind when all 30 slots are taken fails with
   `BoundStoreLimit` (`ZOVA_BOUND_STORE_LIMIT`, `64`) and leaves the store file
   untouched.
-- `epoch` replaces format 15's three per-kind columns. In a set
-  without CWAL it mirrors the store's own `<kind>_epoch`, as the per-kind
-  column did; the store keeps its key. A CWAL set neither writes nor reads the
-  column: the store's `<kind>_epoch` alone is the epoch (#310).
+- `epoch` replaces format 15's three per-kind columns. A CWAL set neither
+  writes nor reads the column: the store's own `<kind>_epoch` alone is the
+  epoch (#310). Only a set without CWAL, as 2.0.0-alpha.1 could write, mirrors
+  the store's value there. So `zova doctor` reports `<kind>_epoch_mismatch`
+  only for such a set.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind
@@ -754,7 +766,9 @@ so builds without a CWAL open path still refuse the file before SQLite opens
 it. What changes is the meaning of a marker row's `mask`: bit `s` is the
 member in slot `s` (main is bit 0, each store the `slot` of its
 `_zova_bound_stores` row), not the member's position in a list of bound kinds.
-Open validation accepts `commit_protocol` absent or exactly `cwal-2`.
+Open validation accepts `commit_protocol` absent or exactly `cwal-2`, and a
+native open then refuses a database without it (see
+[Databases without CWAL](#databases-without-cwal)).
 
 - A `cwal-1` set, made by a Zova 1.6.0 build with `-Dexperimental-cwal`, is
   refused with `MigrationRequired` (`ZOVA_MIGRATION_REQUIRED`, `35`) before
@@ -955,10 +969,10 @@ set.
 
 ### Change tracking objects (format 16, internal)
 
-Change tracking (#408) keeps a net-change log per tracked table in private
-objects of main. It is internal in this release: no public API creates
-them. They are part of format 16, not a format change, and open validation
-checks them:
+[Change tracking](change-tracking.md) (#408) keeps a net-change log per tracked
+table in private objects of main. The public calls that track a table create
+them; the objects themselves are not a public interface. They are part of
+format 16, not a format change, and open validation checks them:
 
 - `_zova_ct_state` and `_zova_ct_consumers` must both be absent or both have
   their exact definitions. `_zova_ct_state.id` (an `AUTOINCREMENT` key, so an
@@ -998,7 +1012,7 @@ Lifecycle:
 
 ### Online index build state (format 16, internal)
 
-An online index build (#412) keeps its durable state in one private table
+An [online index build](online-index.md) (#412) keeps its durable state in one private table
 of main, created by the first build. It is part of format 16, not a format
 change. Builds are for tables in main only: a table in a bound store or an
 attached database is refused with `InvalidArgument` before anything is

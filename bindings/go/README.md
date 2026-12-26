@@ -230,18 +230,19 @@ github.com/ata-sesli/zova/bindings/go/v2
 The Zova C ABI serializes calls on one database handle, so one native handle is
 safe but not parallel. The Go wrapper keeps its own `DB` mutex as a simple
 Go-level guard around the same contract. Open multiple `DB` handles to the same
-file for parallel work; SQLite locking rules still apply across handles.
+file for parallel work. Up to 64 read-write handles can write to one database;
+two transactions that touch the same data can conflict (see below).
 
 Object writers also use their parent `DB` lock. Zova writer operations reject
 active user transactions, so finish or cancel writers outside explicit
 application transactions.
 
 Use `OpenWithOptions` with `OpenOptions{ReadOnly: true}` for read-only handles,
-and `SetBusyTimeout` when an application wants SQLite to wait briefly on
-cross-handle contention. No nonzero timeout is installed by default. A write
-from a WAL transaction whose view predates another handle's commit fails with
-`StatusBusySnapshot` without waiting: roll back and run the transaction again.
-`docs/concurrency.md` lists, per lock error, whether to wait or retry.
+and `SetBusyTimeout` to choose how long a call waits for another handle. A
+file database opened without a busy timeout waits up to 10 seconds. A
+transaction that conflicts with another handle's commit fails with
+`StatusConflict`, and waiting does not help: roll back and run all of it
+again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 A result may hold a code this module does not know, from a newer native
 library. Where the value cannot be used without knowing it, the call returns an
@@ -277,8 +278,8 @@ reader, err := pool.Reader(ctx)
 
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `ReaderCount` reads run at the same time as one write.
-In WAL mode a reader sees the last committed state and does not wait for the
-writer. With one writer, writes run one at a time. On a CWAL database,
+A reader sees the last committed state and does not wait for the writer.
+With one writer, writes run one at a time.
 `WriterCount` up to 64 opens several writers: their `Begin` is optimistic, a
 transaction that conflicts with another writer's commit fails with
 `StatusConflict` until it is rolled back, and Zova calls such as `KvPut` or

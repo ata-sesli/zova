@@ -1536,8 +1536,9 @@ the bundled SQLite version, and the Zova storage format recorded in
 `_zova_meta.format_version`. Changing one never implies a change in another.
 
 For the 1.x series, every release can migrate databases created by every earlier
-1.x release. Format 9, used by released Zova 0.26.1, is the only pre-1.0 format
-guaranteed a migration into 1.0. The current format is 16, reached
+1.x release, and Zova 2.0 migrates them too. Format 9, used by released Zova
+0.26.1, is the only pre-1.0 format guaranteed a migration into 1.0. The current
+format is 16, reached
 through the sequential 9 → 10 → 11 → 12 → 13 → 14 → 15 → 16 registry; format-10
 through format-15 databases migrate through the remaining steps. Older formats are rejected rather than migrated. Open never
 migrates silently, and downgrades are unsupported.

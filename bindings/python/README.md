@@ -101,17 +101,18 @@ Zova status exceptions.
 
 One Python `Database` object owns one native handle. The native C ABI serializes
 calls on that handle, so one handle is safe but not parallel. Open additional
-database handles when an application needs independent concurrent connections;
-SQLite locking rules still apply across handles. PyO3 classes remain unsendable
+database handles when an application needs independent concurrent connections.
+Up to 64 read-write handles can write to one database; two transactions that
+touch the same data can conflict (see below). PyO3 classes remain unsendable
 in this release even though the native C ABI serializes its own calls.
 
 Use `Database.open(path, read_only=True)` for read-only handles, and
-`Database.set_busy_timeout(milliseconds)` when an application wants SQLite to
-wait briefly on cross-handle contention. No nonzero timeout is installed by
-default. A write from a WAL transaction whose view predates another handle's
-commit raises `ZovaError` with `status_name == "ZOVA_BUSY_SNAPSHOT"` without
-waiting: roll back and run the transaction again. `docs/concurrency.md` lists,
-per lock error, whether to wait or retry.
+`Database.set_busy_timeout(milliseconds)` to choose how long a call waits for
+another handle. A file database opened without a busy timeout waits up to 10
+seconds. A transaction that conflicts with another handle's commit raises
+`ZovaError` with `status_name == "ZOVA_CONFLICT"`, and waiting does not help:
+roll back and run all of it again. `docs/concurrency.md` lists, per lock
+error, whether to wait or retry.
 
 A result may hold a code this package does not know, from a newer native
 library. Where the value cannot be used without knowing it, the call raises
@@ -141,8 +142,8 @@ with zova.Pool.open("app.zova", reader_count=4) as pool:
 
 What runs in parallel: each reader and the writer are separate SQLite
 connections, so up to `reader_count` reads run at the same time as one write.
-In WAL mode a reader sees the last committed state and does not wait for the
-writer. With one writer, writes run one at a time. On a CWAL database,
+A reader sees the last committed state and does not wait for the writer.
+With one writer, writes run one at a time.
 `writer_count` up to 64 opens several writers: their `begin()` is
 optimistic, a transaction that conflicts with another writer's commit raises
 `ZovaError` with `status_name == "ZOVA_CONFLICT"` until it is rolled back,

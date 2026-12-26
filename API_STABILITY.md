@@ -183,8 +183,9 @@ thread pool.
   savepoint when joining a caller transaction.
 - Migration-required, unsupported-future, unsupported-legacy, and
   no-migration-path are distinct outcomes.
-- A write from a stale WAL read view is `ZOVA_BUSY_SNAPSHOT`, distinct from
-  `ZOVA_BUSY` since 1.6.0. `docs/concurrency.md` states, per lock error,
+- A write from an old read view is `ZOVA_CONFLICT` on a native database on
+  files. In 1.6.x it was `ZOVA_BUSY_SNAPSHOT`, which keeps its number.
+  `docs/concurrency.md` states, per lock error,
   whether the call waits for the busy timeout, whether the transaction stays
   open, and whether to retry the call or the whole transaction.
 - From 2.0.0 each CWAL status has one meaning and one reaction:
@@ -221,10 +222,11 @@ thread pool.
     ended transaction is still open has started nothing: finish or close that
     query, then retry (`docs/concurrency.md`). It is distinct from `ZOVA_BUSY` and `ZOVA_BUSY_SNAPSHOT`.
   - `ZOVA_BUSY` (10) from a CWAL open: the set has no free read-write slot
-    (64 read-write handles are open), or a protocol switch or repair holds
-    it. Open read-only, or retry after a writer closes.
+    (64 read-write handles are open), or another handle holds the set, for
+    example to recover it. Open read-only, or retry after a writer closes.
   - `ZOVA_MIGRATION_REQUIRED` (35) from open: an older, migratable storage
-    format, such as any 1.x database. Run `zova migrate`.
+    format, such as any 1.x database, or a database that 2.0.0-alpha.1 wrote
+    without CWAL. Run `zova migrate`.
   - `ZOVA_BOUND_STORE_LIMIT` (64): the database already has 30 bound stores.
     Unbind a store first; retrying the same bind does not help.
   - Replication statuses (alpha, numbered 100–109):
@@ -286,8 +288,9 @@ locks and statuses of its own; see
 
 Synchronous object mutations are operation-atomic and join a caller-owned
 transaction. `putObject`, `putObjectWithOptions`, chunk writes, object
-assembly, and `deleteObject` own a `begin immediate` transaction when no
-transaction is active, and otherwise take an internal savepoint. A failure
+assembly, and `deleteObject` own a transaction when none is active, and
+otherwise take an internal savepoint. On a CWAL set that transaction reserves
+only the files the call writes, not every file as `beginImmediate` does. A failure
 undoes only that operation's own chunks, manifests, and metadata; the caller
 transaction is never committed or rolled back on its behalf, and earlier caller
 work in the same transaction survives.
