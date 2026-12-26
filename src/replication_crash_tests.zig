@@ -5413,6 +5413,15 @@ test "#710 a torn unbind, its store bound to another database since: the first o
         if (live) |*db| db.deinit();
         const back = if (moveDatabase(s.store, s.spare, false)) |_| blk: {
             try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = s.store, .data = own });
+            // The set died, and the copy has another modification time: it
+            // counts as a replaced store until a relocation accepts it.
+            if (Database.open(s.a)) |opened| {
+                var db = opened;
+                db.deinit();
+                break :blk error.NotRefused;
+            } else |err| if (err != error.CommitSetNeedsRepair) break :blk err;
+            try expectDetail(error.CommitSetNeedsRepair, &.{ s.store, "changed or replaced outside Zova" });
+            _ = Database.relocateStores(s.a, &.{.{ .kind = .vector, .name = "img", .path = s.store }}, .{}) catch |err| break :blk err;
             break :blk s.checkPair();
         } else |err| err;
         for ([_]anyerror!void{ refused, kept, back }, [_][]const u8{ "a refused", "b", "a with its own copy" }) |result, what| result catch |err| {
