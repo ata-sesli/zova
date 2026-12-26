@@ -117,7 +117,8 @@ handle commits in between and an ordinary transaction does not meet a `Conflict`
 - **Other SQLite connections.** While Zova has a database open, do not open its
   files with another SQLite library in the same process, such as Python's
   `sqlite3`. `application_id` and `journal_mode` cannot be changed.
-- **Network filesystems** are refused with `ZOVA_UNSUPPORTED_FILESYSTEM`.
+- **Network filesystems** are refused with `ZOVA_UNSUPPORTED_FILESYSTEM`, for the
+  main file and for every bound store.
 - **Read-only directories.** A read-write open there gives a read-only handle when
   the needed files exist; `isReadOnly` reports it.
 - **Calls refused inside a transaction,** such as vacuum and compact, all return

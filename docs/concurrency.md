@@ -408,7 +408,8 @@ CWAL works on Windows x86_64 from Windows 10 version 1607 and Windows Server
   - Resolving a prepared transaction returns `ZOVA_CANT_OPEN` instead,
     because its outcome can be recorded by then. Repeat it with the same
     decision.
-- **Network shares** are refused, also through a mapped drive or a junction.
+- **Network shares** are refused, for main and for every bound store, also
+  through a mapped drive or a junction.
 
 ### A crash that leaves a set unusable
 
@@ -1044,7 +1045,9 @@ database is written only through its own worker connection.
   A read-write open in these places succeeds as a read-only handle;
   `isReadOnly` (`zova_database_is_read_only`) reports it, and writes return
   `ZOVA_READ_ONLY`. FUSE and 9P mounts are not detected. On Windows any
-  network share counts as a network filesystem.
+  network share counts as a network filesystem. A set with one bound store on
+  a network filesystem does not open either: move the store's file to a local
+  one, then call `relocateStores` (`zova_database_relocate_stores`).
 - **A store file that was read-only for a while can leave a read-only `-shm`
   behind.** A set whose main file is writable opens read-write even if a bound
   store's file is not; writes to that store return `ZOVA_READ_ONLY`. On Linux

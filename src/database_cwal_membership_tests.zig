@@ -11,6 +11,7 @@ const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_child = @import("cwal/child.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 const sqlite = @import("sqlite.zig");
 const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -1390,6 +1391,15 @@ test "#356: a bind after a partial checkpoint of main left its database file tor
         var ro = try Database.openWithOptions(main, .{ .read_only = true });
         defer ro.deinit();
         try std.testing.expectEqual(@as(usize, 1), try storeCount(&ro));
+    }
+
+    // Such an open reads the stores only afterwards, and still refuses one on
+    // a network filesystem.
+    {
+        defer filesystem.test_network_file = null;
+        filesystem.test_network_file = "store.zova";
+        try std.testing.expectError(error.UnsupportedFilesystem, Database.open(main));
+        try std.testing.expectError(error.UnsupportedFilesystem, Database.openWithOptions(main, .{ .read_only = true }));
     }
 
     try a.bindNamedStore(.vector, "extra", extra);

@@ -13,7 +13,6 @@ const boundedCommandUsageMessage = @import("parse.zig").boundedCommandUsageMessa
 const checkErrorFormat = @import("render.zig").checkErrorFormat;
 const cli_json_version = @import("common.zig").cli_json_version;
 const deepCheckErrorFormat = @import("render.zig").deepCheckErrorFormat;
-const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
 const doctorCheckErrorFormat = @import("render.zig").doctorCheckErrorFormat;
 const isExtensionHealthError = @import("common.zig").isExtensionHealthError;
@@ -22,13 +21,11 @@ const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const beginInspectionRead = @import("common.zig").beginInspectionRead;
 const endInspectionRead = @import("common.zig").endInspectionRead;
 const openErrorFormat = @import("render.zig").openErrorFormat;
-const openDatabaseWithOptions = @import("common.zig").openDatabaseWithOptions;
 const openReportedDatabase = @import("common.zig").openReportedDatabase;
 const parseBoundedCommandArgs = @import("parse.zig").parseBoundedCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
 const reportHasIssue = @import("render.zig").reportHasIssue;
 const migrationRequiredMessage = @import("render.zig").migrationRequiredMessage;
-const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
 const runDiagnosticsWithOptions = @import("diagnostics.zig").runDiagnosticsWithOptions;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
@@ -82,9 +79,6 @@ pub fn checkCommand(
                 break :open_db zova.Database.openForExtensionInspectionWithExtensions(path, .{}, ctx.registry) catch |inspect_err| {
                     return openErrorFormat(stderr, "check", format, inspect_err);
                 };
-            }
-            if (deep) {
-                if (try writeBoundStoreOpenFailureCheck(ctx, allocator, stderr, format, path, err)) |exit_code| return exit_code;
             }
             return openErrorFormat(stderr, "check", format, err);
         };
@@ -145,7 +139,6 @@ pub fn doctorCommand(
                     return openErrorFormat(stderr, "doctor", parsed.format, inspect_err);
                 };
             }
-            if (try writeBoundStoreOpenFailureDoctor(ctx, allocator, stderr, parsed.format, parsed.path, path, err)) |exit_code| return exit_code;
             if (protocol) |probe| switch (err) {
                 error.MigrationRequired, error.UnsupportedZovaVersion => return doctorProtocolRefusalFormat(stderr, parsed.format, parsed.path, probe, err),
                 else => {},
@@ -223,104 +216,6 @@ fn doctorProtocolRefusalFormat(stderr: *std.Io.Writer, format: OutputFormat, sou
         },
     }
     return ExitCode.open;
-}
-
-fn writeBoundStoreOpenFailureCheck(
-    ctx: CommandContext,
-    allocator: std.mem.Allocator,
-    stderr: *std.Io.Writer,
-    format: OutputFormat,
-    path: [:0]const u8,
-    open_err: anyerror,
-) !?u8 {
-    var db = openDatabaseWithOptions(ctx, path, .{}) catch return null;
-    defer db.deinit();
-
-    var has_bound_store = false;
-    if (try db.boundObjectStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundVectorStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundGraphStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (!has_bound_store) return null;
-
-    var report = try runDiagnostics(allocator, &db, 10);
-    if (report.issue_count == 0) {
-        report.deinit(allocator);
-        report = try diagnosticErrorReport(allocator, 10, .bound_store, "bound_store_open_failed", @errorName(open_err));
-    }
-    defer report.deinit(allocator);
-
-    switch (format) {
-        .text => {
-            try writeDeepCheckFailureText(stderr, report);
-            if (reportHasIssue(report, .bound_store, "missing_or_unreadable_store")) {
-                try stderr.writeAll("suggested_actions:\n");
-                try writeMissingBoundStoreActions(stderr, path, report);
-            }
-        },
-        .json => try writeDeepCheckFailureJson(stderr, report),
-    }
-    return ExitCode.check_failed;
-}
-
-fn writeBoundStoreOpenFailureDoctor(
-    ctx: CommandContext,
-    allocator: std.mem.Allocator,
-    stderr: *std.Io.Writer,
-    format: OutputFormat,
-    source_path: []const u8,
-    path: [:0]const u8,
-    open_err: anyerror,
-) !?u8 {
-    var db = openDatabaseWithOptions(ctx, path, .{}) catch return null;
-    defer db.deinit();
-
-    var has_bound_store = false;
-    if (try db.boundObjectStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundVectorStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (try db.boundGraphStore(allocator)) |info_value| {
-        var info = info_value;
-        info.deinit(allocator);
-        has_bound_store = true;
-    }
-    if (!has_bound_store) return null;
-
-    quickCheck(&db) catch |err| return try doctorCheckErrorFormat(stderr, format, source_path, "sqlite quick_check failed", err);
-
-    var summary = loadDatabaseSummary(allocator, &db, path) catch |err| return try doctorCheckErrorFormat(stderr, format, source_path, "summary failed", err);
-    defer summary.deinit(allocator);
-
-    var report = try runDiagnostics(allocator, &db, 10);
-    if (report.issue_count == 0) {
-        report.deinit(allocator);
-        report = try diagnosticErrorReport(allocator, 10, .bound_store, "bound_store_open_failed", @errorName(open_err));
-    }
-    defer report.deinit(allocator);
-
-    switch (format) {
-        .text => try writeDoctorText(stderr, source_path, summary, report),
-        .json => try writeDoctorJson(stderr, source_path, summary, report),
-    }
-    return ExitCode.check_failed;
 }
 
 fn writeCheckText(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {

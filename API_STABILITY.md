@@ -22,7 +22,8 @@ below except where it breaks 1.x on purpose:
   same handle is active outside a transaction fails with `ZOVA_MISUSE`. A SQL
   statement that writes is allowed there, is saved when it ends, and can fail with
   `ZOVA_CONFLICT`.
-- Databases on network filesystems are refused.
+- Databases on network filesystems are refused, and so is a database with a bound
+  store on one.
 - Intel macOS is not supported.
 - The Go module path ends in `/v2`.
 

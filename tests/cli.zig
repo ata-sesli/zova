@@ -3134,6 +3134,84 @@ fn expectMissingStoreRefused(args: []const []const u8, main_path: [:0]const u8, 
     try std.testing.expectEqual(main_before, try fileSha256(main_path));
 }
 
+test "cli check and doctor change nothing in a replicated database whose -repl folder is away (#777)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |with_store| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "away.zova");
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "away.objects.zova");
+        {
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.exec("create table t(x); insert into t values (1)");
+            if (with_store) {
+                try zova.createObjectStore(store_path);
+                try db.bindObjectStore(store_path);
+            }
+        }
+        var enabled = try runCli(&.{ "zova", "replication", "enable", main_path });
+        defer enabled.deinit();
+        try expectCliCode(&enabled, 0);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try tmp.dir.rename("away.zova-repl", tmp.dir, "elsewhere", io);
+        const before = try databaseFilesSha256(tmp.dir);
+        for ([_][]const []const u8{
+            &.{ "zova", "check", main_path },
+            &.{ "zova", "check", "--deep", main_path },
+            &.{ "zova", "check", "--deep", "--json", main_path },
+            &.{ "zova", "doctor", main_path },
+            &.{ "zova", "doctor", "--json", main_path },
+        }) |args| {
+            var result = try runCli(args);
+            defer result.deinit();
+            try expectCliCode(&result, 3);
+            try expectContains(result.stderr, "CommitSetNeedsRepair");
+            try std.testing.expectEqual(before, try databaseFilesSha256(tmp.dir));
+        }
+
+        // With the folder back, the database replicates as before.
+        try tmp.dir.rename("elsewhere", tmp.dir, "away.zova-repl", io);
+        {
+            var db = try zova.Database.open(main_path);
+            defer db.deinit();
+            try std.testing.expect(db.replicationEnabled());
+            try db.exec("insert into t values (2)");
+            if (with_store) _ = try db.putObject("after the folder came back");
+        }
+        var token = try runCli(&.{ "zova", "replication", "token", main_path });
+        defer token.deinit();
+        try expectCliCode(&token, 0);
+        var healthy = try runCli(&.{ "zova", "doctor", main_path });
+        defer healthy.deinit();
+        try expectCliCode(&healthy, 0);
+    }
+}
+
+/// One hash over the names and contents of the files in `dir`, less the
+/// ones a reader writes for its locks.
+fn databaseFilesSha256(dir: std.Io.Dir) ![32]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sum: [32]u8 = @splat(0);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.endsWith(u8, entry.name, "-shm") or std.mem.indexOf(u8, entry.name, "-cwal-") != null) continue;
+        const data = try dir.readFileAlloc(io, entry.name, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(data);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(entry.name);
+        hash.update(&.{0});
+        hash.update(data);
+        // The order of the entries does not matter.
+        for (&sum, hash.finalResult()) |*byte, other| byte.* ^= other;
+    }
+    return sum;
+}
+
 test "cli deep check includes bound graph store quick check" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

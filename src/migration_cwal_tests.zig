@@ -295,6 +295,42 @@ test "migrate refuses a format-16 source that is already what it would write" {
     );
 }
 
+test "migrate refuses a CWAL set of a newer format as that, not as one that needs no migration" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/newer.zova", .{tmp.sub_path[0..]}, 0);
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination = try std.fmt.bufPrintSentinel(&dest_buffer, ".zig-cache/tmp/{s}/newer-out.zova", .{tmp.sub_path[0..]}, 0);
+    {
+        var db = try Database.create(path);
+        defer db.deinit();
+    }
+    // A newer release can also use a commit protocol this one does not know.
+    for ([_][:0]const u8{
+        "update _zova_meta set value = '999' where key = 'format_version'",
+        "update _zova_meta set value = 'cwal-3' where key = 'commit_protocol'",
+    }) |sql| {
+        {
+            var raw = try sqlite.Database.open(path);
+            defer raw.deinit();
+            try raw.exec(sql);
+        }
+        const before = try std.Io.Dir.cwd().readFileAlloc(io(), path, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(before);
+        try std.testing.expectError(error.UnsupportedFutureFormat, zova.migrateDatabase(path, destination, .{}));
+        try std.testing.expectEqual(@as(?zova.MigrationRefusal, null), zova.migrationRefusal(path));
+        var plan = try zova.planMigration(std.testing.allocator, path, destination, .{}, zova.bundledExtensionRegistry());
+        defer plan.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(?zova.Error, error.UnsupportedFutureFormat), plan.failure);
+        try std.testing.expect(!exists(destination));
+        const after = try std.Io.Dir.cwd().readFileAlloc(io(), path, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
+    }
+}
+
 const PlainSource = struct {
     stem: []const u8,
     /// `<stem><suffix>` is a store file.
