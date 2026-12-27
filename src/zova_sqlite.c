@@ -452,8 +452,9 @@ int zova_schema_cookies(sqlite3 *db, const char *zSchema, int *pMain, int *pTemp
   return rc;
 }
 
-/* A number that is another one after a schema of the connection was cleared,
-** which SQLite does when the database has a newer one (S4 item 11). */
+/* A number that grows when a schema of the connection is cleared, which SQLite
+** does when the database has a newer one (S4 item 11). A detached database is
+** taken out of it. */
 sqlite3_uint64 zova_schema_loads(sqlite3 *db){
   sqlite3_uint64 n = 0;
   int i;

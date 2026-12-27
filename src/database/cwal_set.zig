@@ -2181,6 +2181,14 @@ pub fn isStandby(conn: *Conn) bool {
     return conn.replica;
 }
 
+/// Before a transaction that declares only some members and then runs the
+/// caller's SQL (`Database.beginPreparable`): look at every member's schema.
+pub fn checkEverySchema(db: *sqlite.Database) sqlite.Error!void {
+    if (!available) return;
+    const coordination = coordinationOf(db) orelse return;
+    coordination.conn.checkEverySchema() catch |err| return stepError(coordination.conn, err);
+}
+
 /// Mark the transaction that just began as preparable
 /// (`Database.beginPreparable`).
 pub fn markPreparable(db: *sqlite.Database) void {

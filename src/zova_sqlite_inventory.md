@@ -13,7 +13,9 @@ read-only views of the parsed schema for change capture (#408:
 `zova_table_key`), and what a compiled statement does with TEMP and with the
 other databases (#654: `zova_temp_write_reads`, `zova_prepare_again`), and
 whether a `RELEASE` ends the transaction (#732: `zova_release_ends`), and
-setting the change counts (#659: `zova_set_changes`). The
+setting the change counts (#659: `zova_set_changes`), and whether SQLite
+loaded a schema again, after which every statement is prepared again (#824:
+`zova_schema_loads`, `zova_expire_statements`). The
 browser package keeps compiling stock `sqlite3.c` (decision O2).
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
@@ -44,6 +46,7 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3GetToken` | 186355 | online index builds (#412): `zova_sql_token`, SQLite's own tokens of a CREATE INDEX statement |
 | `sqlite3IsIdChar` | 186272 | online index builds: tells a keyword token from an operator |
 | `sqlite3Reprepare` | 148792 | `zova_prepare_again` (#654): prepare a statement again, bindings kept |
+| `sqlite3ExpirePreparedStatements(db, 1)` | 93211 | `zova_expire_statements` (#824): each statement is prepared again before its next start; one that runs goes on |
 
 `sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
 not used: the pager's count is authoritative after writes past the end.
@@ -61,6 +64,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `DbPage`, `Btree`, `Pager` | | opaque handles passed to S1 functions |
 | `SQLITE_MAX_ATTACHED` | | size of the per-database truncation table |
 | `struct Schema` fields `schema_cookie`, `tblHash`, `trigHash` | 18515 | change capture: the parsed schema (S4 items 11-14) |
+| `struct Schema` field `iGeneration` | 18517 | `zova_schema_loads` (#824): grows each time SQLite clears a loaded schema |
 | `struct Hash`, `HashElem`; `sqliteHashFirst`, `sqliteHashNext`, `sqliteHashData` | 15420 | change capture: iterate TEMP triggers |
 | `struct Table` fields `zName`, `pTrigger`, `pIndex`, `iPKey`, `eTabType`, `tabFlags` | 19441 | change capture: trigger order and key |
 | `IsOrdinaryTable`, `HasRowid` | 19525 | change capture: table kind |

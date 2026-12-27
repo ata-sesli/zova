@@ -193,6 +193,10 @@ pub const fault = struct {
     /// reconciles while a dead commit on main is unresolved),
     /// "reader-reconciles" (a read-only open changes the page's slots),
     /// "schema-no-discard" (schemas read outside a cut stay cached),
+    /// "schema-unchecked" (a transaction or statement starts without a
+    /// look at the schemas of changed members), "statements-unexpired"
+    /// (statements prepared before a schema was loaded again stay as they
+    /// are) (both #824),
     /// "attach-no-discard" (those a late attach read do), "route-by-page"
     /// (a member is active when the page says so), "row-no-slot-ok" (a store
     /// whose slot is missing is left out silently), "reconcile-no-slot-repair"
@@ -4535,6 +4539,8 @@ pub const Conn = struct {
     /// (`soloCommit`): its wal-index header.
     schema_hdr: [48]u8 = @splat(0),
     /// `zova_schema_loads` when the statements were last known to fit.
+    /// A detach takes its database out of that number, so it sets this to
+    /// one that no sum has.
     schema_loads: u64 = 0,
     /// The version of each member that SQLite reads (`noteView`), as long as
     /// it holds a read of the member. `unknown_view` equals no version.
@@ -9834,6 +9840,7 @@ pub const Conn = struct {
         conn.rebuild &= ~b;
         conn.foreign[s] = null;
         conn.read_touched &= ~b;
+        conn.schema_loads = std.math.maxInt(u64);
         conn.occ_fails[s] = 0;
         conn.ckpt_skipped[s] = false;
         if (retain != .release and !fault.mutated("own-release-early")) {
@@ -10207,14 +10214,15 @@ pub const Conn = struct {
     /// compare each schema SQLite has with the file's, where the file changed
     /// since the last time. SQLite itself compares only those of the
     /// databases a statement uses, so it misses a new table of main that
-    /// takes a name from a store (#824).
-    fn checkSchemas(conn: *Conn) Error!void {
+    /// takes a name from a store (#824). `header` is `onlyHeader` if no
+    /// commit can have ended since the transaction got its version of the
+    /// file; null makes the next check pin a set's only member again.
+    fn checkSchemas(conn: *Conn, header: ?[48]u8) Error!void {
         if (fault.mutated("schema-unchecked")) return;
         const moved = conn.schemasMoved();
         const all = conn.cut_mask;
         conn.cut_mask &= moved;
         defer conn.cut_mask = all;
-        const header = conn.onlyHeader();
         if (moved != 0) try conn.pinMembers(0);
         conn.schemasChecked(header);
     }
@@ -10223,7 +10231,7 @@ pub const Conn = struct {
     fn schemasMoved(conn: *Conn) u32 {
         var moved: u32 = 0;
         for (0..max_members) |m| {
-            if (conn.has(m) and conn.schema_ver[m] != conn.cut_ver[m]) moved |= slotBit(m);
+            if (conn.has(m) and (conn.schema_ver[m] != conn.cut_ver[m] or conn.cut_ver[m] == unknown_view)) moved |= slotBit(m);
         }
         if (conn.onlyHeader()) |header| if (!std.mem.eql(u8, &header, &conn.schema_hdr)) {
             moved |= conn.present;
@@ -10638,7 +10646,7 @@ pub const Conn = struct {
         test_delay.hit("snap");
         if (fault.mutated("no-snapshot-open")) return conn.pinMembers(gap_us);
         try conn.openSnapshots(gap_us);
-        try conn.checkSchemas();
+        try conn.checkSchemas(null);
         conn.stats.snapshot_reads += 1;
     }
 
@@ -10730,6 +10738,31 @@ pub const Conn = struct {
         test_delay.hit("schemas-settled");
     }
 
+    /// Outside any transaction, with the versions of this moment in
+    /// `cut_ver`, before a transaction that does not begin on every member:
+    /// `checkSchemas` in a read of its own. `Conflict`: a statement of an
+    /// earlier transaction is still open, and SQLite goes on reading what
+    /// that one reads, with the schemas of then; whether that is too old is
+    /// up to the caller's own check (`keepViews`).
+    fn settleMoved(conn: *Conn) Error!void {
+        const moved = conn.schemasMoved();
+        if (moved == 0) return;
+        const all = conn.cut_mask;
+        conn.cut_mask = moved;
+        defer conn.cut_mask = all;
+        conn.settleSchemas() catch |err| if (err != error.Conflict) return err;
+    }
+
+    /// Before a transaction that declares only some members and then runs
+    /// the caller's SQL: a name without a schema can mean a table of one it
+    /// did not declare.
+    pub fn checkEverySchema(conn: *Conn) Error!void {
+        if (conn.mode != .cwal or fault.mutated("schema-unchecked")) return;
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
+        conn.takeVersions();
+        try conn.settleMoved();
+    }
+
     /// Drop every schema SQLite has loaded. `writable_schema=reset` does it
     /// and also turns the setting off, so the caller's is put back. While a
     /// virtual table is being connected, SQLite would only mark the schemas:
@@ -10793,7 +10826,7 @@ pub const Conn = struct {
         try conn.execStart(start);
         conn.txn = .occ;
         try conn.openSnapshots(0);
-        try conn.checkSchemas();
+        try conn.checkSchemas(null);
     }
 
     /// Begin a declared transaction: R[s] SH on each read member and EX on
@@ -10841,7 +10874,8 @@ pub const Conn = struct {
         const all = conn.cut_mask;
         conn.cut_mask = conn.r_ex | conn.r_sh;
         defer conn.cut_mask = all;
-        try conn.checkSchemas();
+        // The reservations keep every other commit out of the footprint.
+        try conn.checkSchemas(conn.onlyHeader());
     }
 
     /// Take the declared reservations (R[s] SH for read members, EX for
@@ -10944,15 +10978,11 @@ pub const Conn = struct {
                     try conn.settleSchemas();
                     continue;
                 }
-                const moved = conn.schemasMoved();
-                if (checked or moved == 0) break;
                 // Once is enough: what changes from here on is not older
                 // than this statement.
+                if (checked or conn.schemasMoved() == 0) break;
                 checked = true;
-                const all = conn.cut_mask;
-                conn.cut_mask = moved;
-                defer conn.cut_mask = all;
-                try conn.settleSchemas();
+                try conn.settleMoved();
                 continue;
             }
             if (restarts >= 8) return error.Fenced;

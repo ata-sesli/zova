@@ -2972,6 +2972,7 @@ pub const Database = struct {
             footprint.write |= f.write;
         }
         for (scope.reads) |member| footprint.read |= Footprint.readOf(try self.preparedSlot(member)).read;
+        try cwal_set.checkEverySchema(&self.sqlite_db);
         try self.sqlite_db.beginDeclared(footprint);
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};

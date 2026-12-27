@@ -158,6 +158,15 @@ fn openWrite(self: *Fixture) !void {
     try testing.expect(try self.open.?.step() == .row);
 }
 
+fn openQuery(self: *Fixture) !void {
+    self.open = try self.a.sqlite_db.prepare("select 1 from vector_store.other, log union all select 2 union all select 3");
+    try testing.expect(try self.open.?.step() == .row);
+}
+
+fn beginPreparable(self: *Fixture) !void {
+    try self.a.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "default" } }} });
+}
+
 fn begin(self: *Fixture) !void {
     try self.a.begin();
 }
@@ -201,6 +210,9 @@ const cases = [_]Case{
     .{ .name = "begin beside an open write, question", .start = beginBesideWrite, .act = ask(question), .waits = true },
     .{ .name = "a write beside an open write", .start = openWrite, .act = write, .waits = true },
     .{ .name = "a question beside an open write", .start = openWrite, .act = ask(question), .waits = true },
+    .{ .name = "a write beside an open query", .start = openQuery, .act = write, .waits = true },
+    .{ .name = "a question beside an open query", .start = openQuery, .act = ask(question), .reads = true },
+    .{ .name = "preparable, writes the store, question", .start = beginPreparable, .act = ask(question), .waits = true },
     .{ .name = "begin, write", .start = begin, .act = write },
     .{ .name = "begin, write prepared before", .before = keep(insert), .start = begin, .act = writeKept },
     .{ .name = "begin, query", .start = begin, .act = ask(count), .reads = true },
@@ -274,11 +286,106 @@ fn runCase(f: *Fixture, case: Case, beside: bool) !void {
     if (case.start != null) try case.act(f);
 }
 
-test "a handle uses the tables as they are, whatever another handle changed" {
-    if (!cwal_set.available) return error.SkipZigTest;
+fn runAll() !usize {
     var wrong: usize = 0;
     for ([_]bool{ false, true }) |read_only| {
         for ([_]bool{ false, true }) |beside| wrong += try runCases(read_only, beside);
     }
-    try testing.expectEqual(@as(usize, 0), wrong);
+    return wrong;
+}
+
+test "a handle uses the tables as they are, whatever another handle changed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), try runAll());
+}
+
+test "mutations schema-unchecked and statements-unexpired: a handle uses outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    for ([_][]const u8{ "schema-unchecked", "statements-unexpired" }) |mutation| {
+        cwal.fault.mutate = mutation;
+        try testing.expect(try runAll() > 0);
+    }
+}
+
+test "a preparable transaction does not write a store when main, which it did not declare, has the table" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init(false);
+    defer f.deinit();
+    try f.run(&f.b, "create table vector_store.v#(a)");
+    try testing.expectEqual(@as(i64, 0), try f.number(&f.a, count));
+    try f.run(&f.b, "create table main.v#(a)");
+    try beginPreparable(&f);
+    if (f.run(&f.a, insert)) |_| return error.TestUnexpectedResult else |_| {}
+    try f.a.rollback();
+    try testing.expectEqual(@as(i64, 0), try f.number(&f.b, "select count(*) from vector_store.v#"));
+}
+
+/// `a` asks for the index of a new table of `b` in main, each way.
+fn askOneFile(a: *Database, b: *Database, round: usize) !void {
+    var buf: [128]u8 = undefined;
+    for ([_]enum { query, write, immediate, begin }{ .query, .write, .immediate, .begin }, 0..) |way, i| {
+        const n = round * 10 + i;
+        // A commit of its own must not hide the next one of `b`.
+        try a.exec("insert into log values (0)");
+        try b.exec(try std.fmt.bufPrintZ(&buf, "create table w{d}(x unique)", .{n}));
+        const ask_index = try std.fmt.bufPrintZ(&buf, "insert into log select count(*) from pragma_index_list('w{d}', 'main')", .{n});
+        switch (way) {
+            .query => {
+                var st = try a.sqlite_db.prepare(ask_index["insert into log ".len..]);
+                defer st.deinit();
+                try testing.expect(try st.step() == .row);
+                try testing.expectEqual(@as(i64, 1), st.columnInt64(0));
+                continue;
+            },
+            .write => try a.exec(ask_index),
+            .immediate, .begin => {
+                try if (way == .begin) a.begin() else a.beginImmediate();
+                errdefer a.rollback() catch {};
+                try a.exec(ask_index);
+                try a.commit();
+            },
+        }
+        var st = try a.sqlite_db.prepare("select x from log order by rowid desc limit 1");
+        defer st.deinit();
+        try testing.expect(try st.step() == .row);
+        try testing.expectEqual(@as(i64, 1), st.columnInt64(0));
+    }
+}
+
+test "the tables of a set with one file, before, while and after it has a store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var dir = membership.Dir.init();
+    defer dir.deinit();
+    const main = try dir.path("main.zova");
+    const store = try dir.path("s.zova");
+    try zova.createVectorStore(store);
+    {
+        var db = try Database.create(main);
+        defer db.deinit();
+        try db.exec("create table log(x)");
+    }
+    var a = try Database.open(main);
+    defer a.deinit();
+    var b = try Database.open(main);
+    defer b.deinit();
+    try askOneFile(&a, &b, 1);
+    try b.bindVectorStore(store);
+    try askOneFile(&a, &b, 2);
+    // A new table of main takes the name of one in the store that `a` knows.
+    try b.exec("create table vector_store.v(x)");
+    try a.exec("insert into v values (1)");
+    try b.exec("create table main.v(x)");
+    try a.exec("insert into v values (2)");
+    var st = try b.sqlite_db.prepare("select (select count(*) from main.v where x = 2), (select count(*) from vector_store.v)");
+    {
+        defer st.deinit();
+        try testing.expect(try st.step() == .row);
+        try testing.expectEqual(@as(i64, 1), st.columnInt64(0));
+        try testing.expectEqual(@as(i64, 1), st.columnInt64(1));
+    }
+    try b.exec("drop table vector_store.v");
+    try b.unbindVectorStore();
+    try askOneFile(&a, &b, 3);
 }
