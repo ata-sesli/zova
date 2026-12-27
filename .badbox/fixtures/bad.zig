@@ -177,3 +177,8 @@ fn takeName(from: []const u8, to: []const u8) Error!void {
     }
     try cwd.rename(from, cwd, to, io);
 }
+
+fn applyImages(conn: *Conn, images: []const Image) Error!void {
+    if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
+    for (images) |image| try conn.applyImage(image);
+}

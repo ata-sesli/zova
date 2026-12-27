@@ -10267,6 +10267,14 @@ pub const Conn = struct {
         if (!fault.mutated("statements-unexpired")) zova_expire_statements(conn.db.?);
     }
 
+    /// Member m's schema is about to change without SQLite noticing: the next
+    /// transaction compares it again.
+    fn forgetSchema(conn: *Conn, m: usize) void {
+        if (fault.mutated("images-keep-schema")) return;
+        conn.schema_ver[m] = unknown_view;
+        conn.schema_hdr = @splat(0);
+    }
+
     /// SQLite helpers (`zova_sqlite.c`).
     extern fn zova_schema_loads(db: *c.sqlite3) u64;
     extern fn zova_expire_statements(db: *c.sqlite3) void;
@@ -13452,7 +13460,10 @@ pub const Conn = struct {
     /// through the page module, and truncate each member to its final size.
     fn applyImages(conn: *Conn, sc: *const Sidecar) Error!void {
         var pages: [max_members]u32 = @splat(0);
-        for (sc.members[0..sc.nmembers]) |m| pages[m.slot] = try conn.pageCount(m.slot);
+        for (sc.members[0..sc.nmembers]) |m| {
+            pages[m.slot] = try conn.pageCount(m.slot);
+            conn.forgetSchema(m.slot);
+        }
         if (!conn.page_apply_registered) {
             if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
             conn.page_apply_registered = true;

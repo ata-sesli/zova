@@ -561,6 +561,23 @@ rule zig/left-side-file-deleted for zig {
   }
 }
 
+# #824: page images changed a schema without SQLite's notice, and the handle
+# took the commit for one it knew. Its next write went to another file.
+rule zig/images-keep-schema for zig {
+  summary "Page images are applied and the handle keeps the schema it loaded"
+  find code(db) `zova_page_apply_register(db)`
+  where group lacks any {
+    code(conn, slot) `conn.forgetSchema(slot)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call forgetSchema for each member that the images change"
+    evidence "page images applied without that"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -811,6 +828,14 @@ test zig/left-side-file-deleted "reports a WAL deleted at the final name" {
   expect findings 1
 }
 test zig/left-side-file-deleted "accepts the side files of an unfinished file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/images-keep-schema "reports images beside a schema that stays known" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/images-keep-schema "accepts images that make it unknown" {
   input "fixtures/good.zig"
   expect findings 0
 }
