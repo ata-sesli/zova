@@ -534,17 +534,20 @@ database no longer opens until it has their new paths:
   [file copy of](docs/concurrency.md#cross-file-commit-protocol). The command cannot
   recognize an older copy when only commits of that one store followed; then
   it prints `proven=false` and a warning for that file, as it does for any file
-  whose size or modification time differs from the last clean close, or whose
-  WAL file still held commits after it. An older copy that has the size and the
+  whose size or modification time differs from what Zova left, or whose
+  WAL file still held commits after the last close. An older copy that has the size and the
   modification time of the newest file prints `proven=true`: one made within the
   same clock tick (15.6 ms on some Windows versions) as the last write, or one
   whose modification time was set to match.
 
   If the database refuses to open because a store file was changed or replaced
   outside Zova, and that file is the one to use, give the command the file's
-  present path, and name every store that was changed. On a replication source,
-  accepting a file that was changed since the last clean close interrupts the
-  replication history.
+  present path, and name every store that was changed. If the file has a WAL with
+  commits beside it, the command refuses it:
+  [A store file that was replaced](docs/concurrency.md#a-store-file-that-was-replaced)
+  says what to do. On a replication source,
+  accepting a file that was changed since the database was last used interrupts
+  the replication history.
 
   While a prepared transaction holds the main database, the command fails with
   `Busy` and changes nothing. Then put a symbolic link to each moved file at its
@@ -642,8 +645,8 @@ across a crash, and a read transaction sees every file at one commit. See
 
 Replacing or restoring a single file of a set outside Zova's APIs is
 unsupported. An open refuses [some
-cases](docs/concurrency.md#a-store-file-that-was-replaced), but not one after a
-power loss or a killed process. Copy a set with `backup`.
+cases](docs/concurrency.md#a-store-file-that-was-replaced), but not all, for
+example not every one after a power loss. Copy a set with `backup`.
 
 This is local, manual storage placement. It is not distributed storage or cloud
 sync, and Zova does not look for a moved store file by itself.

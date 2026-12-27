@@ -100,6 +100,11 @@ type StoreMove struct {
 // store's -wal file, if it has one, must be beside its new file. A second call
 // with the same moves changes nothing.
 //
+// The present path of a store accepts a file that was changed or replaced
+// outside Zova. Every such store must be in moves, and none may have a WAL
+// with commits beside it: StatusCommitSetNeedsRepair otherwise, whose
+// message says what to do.
+//
 // It returns the indexes of the moves whose file nothing shows to be the newest
 // copy of its store. An older copy that only commits of that store alone
 // followed is not refused, and those commits are then missing.

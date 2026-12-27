@@ -899,6 +899,12 @@ pub const Applier = struct {
             if (want[slot] != null) target |= bit;
             if (want[slot] != before[slot]) changed |= bit;
         }
+        // A slot may get another store, or the same one's next incarnation.
+        for (1..sidecar_module.max_members) |slot| {
+            if ((changed & target) >> @intCast(slot) & 1 == 0 or cwal.fault.mutated("live-incarnation-kept")) continue;
+            var buffer: [max_path_bytes]u8 = undefined;
+            try conn.liveForget(slot, try memberPath(&buffer, self.main_path, @intCast(slot), want[slot].?));
+        }
         const page = conn.pageMembers();
         const added = target & ~page.present;
         if (added != 0) conn.changeMembers(.{ .grow = added, .activate = added });

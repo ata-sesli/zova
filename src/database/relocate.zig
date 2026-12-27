@@ -167,7 +167,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
             if (!conn.has(row.slot) and conn.owned_elsewhere & bit != 0) return refuseShared(row.path, row);
             // The caller accepts the files it names, no other (#631).
             if (conn.changed & bit != 0 and !mutated("relocate-unnamed-changed")) {
-                filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" at {s} was changed or replaced outside Zova since this database was closed, and this call does not name it; nothing was changed; put the store's own file back, or, if this file is the one to use, name it in the same call with its present path", .{ row.kind.role(), row.name, row.path });
+                filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" at {s} was changed or replaced outside Zova since this database last used it, and this call does not name it; nothing was changed; put the store's own file back, or, if this file is the one to use, name it in the same call with its present path", .{ row.kind.role(), row.name, row.path });
                 return error.CommitSetNeedsRepair;
             }
         }
@@ -198,6 +198,20 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
         return error.BoundStoreInvalid;
     }
     try checkOldPath(conn, move, row.path, store_id);
+    if (conn.changed & (@as(u32, 1) << @intCast(slot)) != 0) try checkChangedWal(conn, move, slot);
+}
+
+/// A file that something other than Zova changed or replaced must not have a
+/// WAL with frames beside it (#631). They follow the last checkpoint of the
+/// store's own file; on an older copy, which lacks the pages of that
+/// checkpoint, they make a damaged store. Nothing tells the store's own file
+/// with another time from such a copy, so the caller decides.
+fn checkChangedWal(conn: *cwal.Conn, move: StoreMove, slot: usize) Error!void {
+    if (!conn.keepsWalFrames(slot) or mutated("relocate-changed-wal")) return;
+    var wal_buffer: [max_path_bytes + 8]u8 = undefined;
+    const wal = try cwal_set.walPath(&wal_buffer, move.path);
+    filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova, and {s} holds commits that may belong to another copy of the {s} \"{s}\" and would then damage this one; nothing was changed. Put the store's own file back together with its own WAL and its modification time; or, to use this file without those commits, move {s} away, then relocate the store again", .{ move.path, wal, move.kind.role(), move.name, wal });
+    return error.CommitSetNeedsRepair;
 }
 
 /// Another set has the file at `path` of the store `row` open, or lists it
@@ -245,6 +259,7 @@ fn checkOldPath(conn: *cwal.Conn, move: StoreMove, old: []const u8, store_id: []
 /// another handle has the set open or a prepared transaction holds main.
 pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Relocation) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
+    cwal_set.hit("relocate-opened");
     if (!(conn.holdAloneOverPrepares() catch |err| return cwal_set.mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
     saveRows(db, relocation.moves) catch |err| {
@@ -254,6 +269,7 @@ pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Reloc
         };
         return err;
     };
+    conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
     cwal_set.hit("relocate-committed");
     _ = conn.checkpointMember(0) catch false;
     cwal_set.hit("relocate-checkpointed");

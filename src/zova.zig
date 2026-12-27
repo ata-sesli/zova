@@ -1872,6 +1872,10 @@ pub const Database = struct {
     /// each store's `-wal`, if it has one, must be beside its new file.
     /// Calling it again with the same moves changes nothing.
     ///
+    /// The present path of a store accepts a file that was changed or replaced
+    /// outside Zova. Every such store must be in `moves`, and none may have a
+    /// WAL with commits beside it (`CommitSetNeedsRepair`).
+    ///
     /// Each file must be the store main has bound (`BoundStoreInvalid`), and
     /// its recorded path must not hold another copy (`BoundStoreExists`) or
     /// commits left in a WAL (`CommitSetNeedsRepair`). A set with a commit
@@ -4815,6 +4819,8 @@ pub const Database = struct {
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
         if (replicated) try cwal_set.writePendingUnbind(conn, &self.sqlite_db, slot);
         cwal_set.setMemberOp(conn, false, slot, "unbind-window");
+        errdefer if (!committed) cwal_set.storeStays(conn, slot);
+        try cwal_set.storeLeaving(conn, slot);
         try self.sqlite_db.commit();
         committed = true;
         cwal_set.hit("unbind-committed");

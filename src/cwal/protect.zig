@@ -292,6 +292,22 @@ fn syncFile(path: [:0]const u8) Error!void {
     if (cwal.hooks) cwal.raw_file.synced(path);
 }
 
+/// Sync the database file at `path`, through `DbFile`. `Io` if this process
+/// cannot write it: Windows syncs only a file opened for writing.
+pub fn syncDatabaseFile(path: [:0]const u8) Error!void {
+    const f = try DbFile.open(path, true) orelse return error.Io;
+    defer f.close();
+    if (cwal.hooks) {
+        if (cwal.raw_file.failStep("live-sync")) {
+            cwal.raw_file.syncFailed(path);
+            return error.Io;
+        }
+        cwal.raw_file.syncing(path);
+    }
+    try f.sync();
+    if (cwal.hooks) cwal.raw_file.synced(path);
+}
+
 /// Whether the hidden WAL of `path` holds a frame, the database file being
 /// there or not.
 pub fn leftFrames(path: []const u8) Error!bool {

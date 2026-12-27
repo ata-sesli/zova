@@ -2376,7 +2376,8 @@ typedef struct zova_store_move {
  * path, and no other database uses that file. ZOVA_MEMBER_OWNED: the store
  * would still be shared with the database that this one is a file copy of.
  * ZOVA_COMMIT_SET_NEEDS_REPAIR: commits were left behind at the recorded
- * path, a crash interrupted a commit, or a file is an older copy.
+ * path, a crash interrupted a commit, a file is an older copy, or a file that
+ * was changed has a WAL with commits beside it.
  * ZOVA_BUSY also while a prepared transaction holds main.
  * ZOVA_REPLICATION_STANDBY for a standby; ZOVA_MIGRATION_REQUIRED for a
  * database without CWAL, which must be migrated first. The message says what to do. A

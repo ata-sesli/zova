@@ -599,7 +599,7 @@ pub fn mapError(err: anyerror) Error {
     };
     if (available and err == error.ProtocolViolation) if (cwal.store_changed.take()) |path| {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
-        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database was closed, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
@@ -2629,6 +2629,7 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     // Never protected: the frames of the hidden name are a deleted
     // database's (#706). A candidate has none there while its header is plain.
     if ((leftReplicationWal(path) catch return false) and !(isProtected(path) catch return false) and !mutated("undo-stops-at-left-wal")) return true;
+    if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch return false;
     protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch return false;
     if (conn.has(slot)) cwal.setFileProtection(conn, slot, false);
     return true;
@@ -2672,6 +2673,18 @@ pub fn undoBind(conn: *Conn, slot: u8, path: [:0]const u8, replicated: bool, key
 pub fn setMemberOp(conn: *Conn, activate: bool, slot: u8, point: ?[]const u8) void {
     if (!available) unreachable;
     conn.setMemberOp(if (activate) .activate else .remove, slot, point);
+}
+
+/// Before an unbind's removal commit: what `-cwal-snap` says of the store's
+/// file counts only if that commit tears (#631). `storeStays` once it failed.
+pub fn storeLeaving(conn: *Conn, slot: u8) Error!void {
+    if (!available) unreachable;
+    conn.liveLeaving(slot) catch |err| return mapError(err);
+}
+
+pub fn storeStays(conn: *Conn, slot: u8) void {
+    if (!available) unreachable;
+    conn.liveStays(slot, conn.paths[slot]);
 }
 
 /// Inside an unbind's removal transaction, which holds R[m] EX on every
@@ -3237,11 +3250,15 @@ fn mapProtectError(err: anyerror) Error {
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
     const wal = cwal.OpenWal.of(conn, slot);
+    // Both write the file's header, which gets a new stamp below (#631).
+    if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch |err| return mapError(err);
     if (on) protect.protect(path, wal) catch |err| return mapProtectError(err) else protect.unprotect(path, wal) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return mapProtectError(err);
     };
     cwal.setFileProtection(conn, slot, on);
+    // Also of a header that a transition before this one wrote and then died.
+    if (!mutated("live-protection-unstamped")) conn.liveSynced(slot);
     _ = db;
 }
 
