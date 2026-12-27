@@ -20,6 +20,14 @@ pub const default_list_limit = 10;
 
 pub const max_list_limit = 100;
 
+/// Tests set this to run once a command has made its change (or has failed to
+/// make it), before the command reads the database again for its report.
+pub var report_hook: ?*const fn () void = null;
+
+pub fn beforeReport() void {
+    if (@import("builtin").is_test) if (report_hook) |hook| hook();
+}
+
 pub fn defaultIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }

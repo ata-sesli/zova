@@ -12,6 +12,7 @@ const RelocateStoresArgs = @import("types.zig").RelocateStoresArgs;
 const SplitCommandArgs = @import("types.zig").SplitCommandArgs;
 const SplitRole = @import("types.zig").SplitRole;
 const argsContain = @import("parse.zig").argsContain;
+const beforeReport = @import("common.zig").beforeReport;
 const cli_json_version = @import("common.zig").cli_json_version;
 const graphStoreUsageMessage = @import("parse.zig").graphStoreUsageMessage;
 const objectStoreUsageMessage = @import("parse.zig").objectStoreUsageMessage;
@@ -24,6 +25,7 @@ const parseStoreMove = @import("parse.zig").parseStoreMove;
 const invalid_store_move_message = @import("parse.zig").invalid_store_move_message;
 const relocateStoresUsageMessage = @import("parse.zig").relocateStoresUsageMessage;
 const readWriteErrorFormat = @import("render.zig").readWriteErrorFormat;
+const scalarU64 = @import("common.zig").scalarU64;
 const splitUsageMessage = @import("parse.zig").splitUsageMessage;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const vectorStoreUsageMessage = @import("parse.zig").vectorStoreUsageMessage;
@@ -222,9 +224,6 @@ pub fn graphStoreCommand(
     }
 }
 
-/// Tests set this to run after a successful bind, before its result is read.
-pub var bound_hook: ?*const fn () void = null;
-
 /// bind, info and unbind of a store of `kind`: the store `--name` names, or
 /// `default` without it. info without `--name` lists every store of the kind
 /// (#299).
@@ -251,10 +250,11 @@ fn storeAction(
             var db = openDatabaseWithOptions(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
             db.bindNamedStore(kind, name, store_z) catch |err| {
-                if (err == error.BoundStoreExists and !(kindHasStore(&db, allocator, kind) catch true)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, role, main_path, store_path);
+                beforeReport();
+                if (err == error.BoundStoreExists and (needsSplit(&db, allocator, kind) catch false)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, role, main_path, store_path);
                 return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             };
-            if (@import("builtin").is_test) if (bound_hook) |hook| hook();
+            beforeReport();
             // The bind is done, whatever this read finds: another process can
             // have unbound the store, or bound another one by its name (#796).
             var info = db.namedStoreInfo(allocator, kind, name) catch null;
@@ -393,10 +393,20 @@ fn objectStoreErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: O
 /// `BoundStoreLimit` (#299), as `ZOVA_BOUND_STORE_LIMIT` documents it.
 const bound_store_limit_message = "every bound-store slot is taken: a database binds at most 30 stores; unbind a store first, retrying the same bind does not help";
 
-/// Whether `kind` has a bound store. A bind that fails with
-/// `BoundStoreExists` while it has none means main still holds data of
-/// `kind`, which `zova split` moves; otherwise the store, or its file, is
-/// already bound.
+/// For a bind that failed with `BoundStoreExists`: whether main holds data of
+/// `kind` and no store of the kind is bound, so that `zova split` helps.
+/// Otherwise the store, or its file, is or was already bound. The data is read
+/// first, so that a store that another process splits off or binds in between
+/// is seen.
+fn needsSplit(db: *zova.Database, allocator: std.mem.Allocator, kind: zova.StoreKind) !bool {
+    const held = try scalarU64(db, switch (kind) {
+        .object => "select exists(select 1 from main._zova_objects) or exists(select 1 from main._zova_chunks) or exists(select 1 from main._zova_object_chunks)",
+        .vector => "select exists(select 1 from main._zova_vector_collections) or exists(select 1 from main._zova_vectors)",
+        .graph => "select exists(select 1 from main._zova_graphs) or exists(select 1 from main._zova_graph_nodes) or exists(select 1 from main._zova_graph_edge_types) or exists(select 1 from main._zova_graph_edges)",
+    });
+    return held != 0 and !try kindHasStore(db, allocator, kind);
+}
+
 fn kindHasStore(db: *zova.Database, allocator: std.mem.Allocator, kind: zova.StoreKind) !bool {
     var stores = try db.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
