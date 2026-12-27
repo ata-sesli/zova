@@ -4791,8 +4791,8 @@ pub const Database = struct {
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
         if (replicated) try cwal_set.writePendingUnbind(conn, &self.sqlite_db, slot);
         cwal_set.setMemberOp(conn, false, slot, "unbind-window");
-        errdefer if (!committed) cwal_set.forgetDeparting(conn, slot, true) catch {};
-        try cwal_set.forgetDeparting(conn, slot, false);
+        errdefer if (!committed) cwal_set.storeStays(conn, slot);
+        try cwal_set.storeLeaving(conn, slot);
         try self.sqlite_db.commit();
         committed = true;
         cwal_set.hit("unbind-committed");

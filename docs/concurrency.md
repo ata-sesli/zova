@@ -341,9 +341,9 @@ An open does **not** detect:
   during a checkpoint of that file. If the store's last commit also wrote
   another file, recovery can take it for an interrupted one and discard it in
   the other files too;
-- a store file replaced after such an end, if the store was bound, an unbind of
-  it failed, or replication was enabled or disabled, and neither a checkpoint of
-  the store nor a clean close followed;
+- a store file replaced after such an end, if the store was bound, or replication
+  was enabled or disabled, and neither a checkpoint of the store nor a clean
+  close followed;
 - a store file deleted or replaced while a program has the set open;
 - an older copy that was given the recorded size and modification time;
 - a replacement made while the main file had another name, or before the first

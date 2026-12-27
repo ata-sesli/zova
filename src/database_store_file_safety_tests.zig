@@ -2918,6 +2918,126 @@ test "#631 mutation live-departed-kept: an unbound store's changed file is refus
     try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
 }
 
+/// Child: unbind the object store, whose commit writes main and the vector
+/// store. A reader keeps it out of main's file, which still lists the store.
+fn unbindObjects(main: [:0]const u8) !void {
+    var reader = try Database.openWithOptions(main, .{ .read_only = true });
+    defer reader.deinit();
+    try reader.exec("begin; select count(*) from t");
+    // The unbind's last checkpoints wait this long for the reader.
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 20 });
+    defer db.deinit();
+    try db.unbindObjectStore();
+}
+
+const Replaced = struct { refused: usize = 0, unbound: usize = 0 };
+
+/// An older copy, which lacks a commit over every file, takes the place of the
+/// object store after `unbindObjects` ended at any event. The set opens only if
+/// that unbound the store, and in no case loses the commit.
+fn olderAfterUnbind(source: bool, mutation: []const u8) !Replaced {
+    var ends: Replaced = .{};
+    var at: usize = 1;
+    while (at < 1000) : (at += 1) {
+        errdefer if (mutation.len == 0) std.debug.print("#631 unbind, source {}, event {d}\n", .{ source, at });
+        var set = try Set.init();
+        defer set.deinit();
+        if (source) try enableSource(&set);
+        try copy(&set, "objects.zova", "older.zova");
+        try killed(commitAndDie, .{ set.main, Kill{ .cross = true } }, &.{});
+        var buffer: [24]u8 = undefined;
+        var child = try cwal_child.spawn(unbindObjects, .{set.main}, .{ .env = &.{
+            .{ "CWAL_MUTATE", mutation },
+            .{ "CWAL_CRASH_TAG", live_tags },
+            .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffer, "{d}", .{at}) },
+        } });
+        const outcome = try cwal_child.outcome(&child);
+        try testing.expect(outcome != .failed);
+        {
+            // The older copy has no WAL of its own.
+            try set.rename("objects.zova", "newest.zova");
+            for (all_wal_files) |suffix| try renameSuffix(&set, "objects.zova", "newest.zova", suffix);
+            try set.rename("older.zova", "objects.zova");
+        }
+        setMutation(mutation);
+        defer setMutation("");
+        const opened = Database.open(set.main);
+        if (opened) |handle| {
+            var db = handle;
+            defer db.deinit();
+            if (try db.boundObjectStore(a)) |found| {
+                var info = found;
+                info.deinit(a);
+                return error.OlderCopyAccepted;
+            }
+            ends.unbound += 1;
+        } else |err| {
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
+            try expectDetail(err, &.{ "objects.zova", "changed or replaced outside Zova" });
+            try set.rename("objects.zova", "older.zova");
+            try set.rename("newest.zova", "objects.zova");
+            for (all_wal_files) |suffix| try renameSuffix(&set, "newest.zova", "objects.zova", suffix);
+            try expectRows(set.main, 2);
+            ends.refused += 1;
+        }
+        if (outcome == .finished) return ends;
+    }
+    return error.SweepTooLong;
+}
+
+test "#631 an older copy after an unbind that was killed at any event: refused, unless the store is unbound" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        const ends = try olderAfterUnbind(source, "");
+        std.debug.print("#631 older copy after an unbind, source {}: {d} refused, {d} unbound\n", .{ source, ends.refused, ends.unbound });
+        try testing.expect(ends.refused > 5 and ends.unbound > 5);
+    }
+}
+
+/// Child: an unbind that fails, and what `after` says before the death.
+fn failUnbindAndDie(main: [:0]const u8, after: enum { nothing, checkpoint }) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", "write-wal" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "full" } });
+    if (db.unbindObjectStore()) |_| return error.UnbindDidNotFail else |_| {}
+    cwal_child.setHooks(&.{ .{ "CWAL_FAIL_TAG", "" }, .{ "CWAL_FAIL_AT", "" }, .{ "CWAL_FAIL_KIND", "" } });
+    if (after == .checkpoint) {
+        _ = try db.putObject("later");
+        _ = try db.checkpoint(.truncate);
+    }
+    return die();
+}
+
+test "#631 an older copy after a failed unbind and a kill is refused, and the store's own file opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "live-leaving-kept" }) |mutation| for ([_]bool{ false, true }) |checkpoint| {
+        errdefer std.debug.print("#631 failed unbind, checkpoint {}, mutation \"{s}\"\n", .{ checkpoint, mutation });
+        var set = try Set.init();
+        defer set.deinit();
+        try copy(&set, "objects.zova", "older.zova");
+        const env = [_][2][]const u8{.{ "CWAL_MUTATE", mutation }};
+        if (checkpoint) try killed(failUnbindAndDie, .{ set.main, .checkpoint }, &env) else try killed(failUnbindAndDie, .{ set.main, .nothing }, &env);
+        try putOlder(&set, true);
+        if (checkpoint and mutation.len != 0) {
+            try testing.expect(!try hasObject(&set, "later"));
+            continue;
+        }
+        try expectChanged(&set);
+        try putNewest(&set, true);
+        try testing.expectEqual(checkpoint, try hasObject(&set, "later"));
+    };
+}
+
+test "#631 mutation live-departed-early: a torn unbind lets an older copy in" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.OlderCopyAccepted, olderAfterUnbind(false, "live-departed-early"));
+}
+
+test "#631 mutation live-leaving-passed: a torn unbind hides the older copy until a commit is lost" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (olderAfterUnbind(false, "live-leaving-passed")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
+}
+
 /// The older copy is accepted after an open without the store.
 fn olderOpensAfterAbsence(case: Case, page: []const [2]u32) !void {
     var set = try Set.init();

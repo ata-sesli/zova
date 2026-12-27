@@ -2662,11 +2662,16 @@ pub fn setMemberOp(conn: *Conn, activate: bool, slot: u8, point: ?[]const u8) vo
     conn.setMemberOp(if (activate) .activate else .remove, slot, point);
 }
 
-/// Before an unbind's removal commit: `-cwal-snap` says nothing more of the
-/// store's file (#631). `stays` once that commit failed.
-pub fn forgetDeparting(conn: *Conn, slot: u8, stays: bool) Error!void {
+/// Before an unbind's removal commit: what `-cwal-snap` says of the store's
+/// file counts only if that commit tears (#631). `storeStays` once it failed.
+pub fn storeLeaving(conn: *Conn, slot: u8) Error!void {
     if (!available) unreachable;
-    conn.liveDepart(slot, stays) catch |err| return mapError(err);
+    conn.liveLeaving(slot) catch |err| return mapError(err);
+}
+
+pub fn storeStays(conn: *Conn, slot: u8) void {
+    if (!available) unreachable;
+    conn.liveStays(slot, conn.paths[slot]);
 }
 
 /// Inside an unbind's removal transaction, which holds R[m] EX on every
