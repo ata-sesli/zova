@@ -280,6 +280,8 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
             members.missing |= @as(u32, 1) << @intCast(slot);
             continue;
         };
+        // Before recovery changes any member.
+        try filesystem.refuseEmptied(path, error.CommitSetNeedsRepair);
         var schema_buffer: [96]u8 = undefined;
         const schema = memberSchemaName(&schema_buffer, stmt.columnText(0), stmt.columnText(1)) orelse return error.BoundStoreInvalid;
         try members.add(path, schema, @intCast(slot));
@@ -304,6 +306,7 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
             // it plain once it is active. The reconcile drops the key.
             if (members.replication and !try isProtected(pending.path)) return members;
             if (paths.ensurePathExists(pending.path)) |_| {
+                try filesystem.refuseEmptied(pending.path, error.CommitSetNeedsRepair);
                 try members.add(pending.path, schema, pending.slot);
                 members.pending |= @as(u32, 1) << @intCast(pending.slot);
             } else |_| {}
@@ -339,6 +342,7 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
     for (record.cut.slice()[1..]) |member| {
         var path_buffer: [max_path_bytes]u8 = undefined;
         const path = standby.memberPath(&path_buffer, main_path, member.slot, member.incarnation) catch |err| return standbyError(err);
+        try filesystem.refuseEmptied(path, error.CommitSetNeedsRepair);
         var schema_buffer: [96]u8 = undefined;
         const schema = (if (rows) fileSchemaName(&db.?, &schema_buffer, member.slot) else null) orelse
             std.fmt.bufPrint(&schema_buffer, "m{d}", .{member.slot}) catch unreachable;
@@ -373,6 +377,8 @@ fn standbyError(err: anyerror) Error {
         error.ReplicationEnvelopeOutOfOrder => error.ReplicationEnvelopeOutOfOrder,
         error.ReplicationFormatCorrupt => error.ReplicationFormatCorrupt,
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
+        error.NotZovaDatabase => error.NotZovaDatabase,
+        error.CommitSetNeedsRepair => error.CommitSetNeedsRepair,
         error.NoMemory => error.NoMemory,
         else => mapError(err),
     };
@@ -554,7 +560,7 @@ pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
 /// `sqlite.Database.openWithFlags`); a protected file through the CWAL VFS,
 /// which maps its WAL to the hidden name.
 pub fn openReadOnly(path: [:0]const u8) Error!sqlite.Database {
-    if (!try isProtected(path)) return sqlite.Database.openWithFlags(path, .read_only);
+    if (!try isProtected(path)) return filesystem.openExisting(path, .read_only);
     return openThroughVfs(path, sqlite.c.SQLITE_OPEN_READONLY);
 }
 
@@ -595,6 +601,8 @@ pub fn mapError(err: anyerror) Error {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
+    // Refused in the VFS: a member that no list before the open had.
+    if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
     return switch (err) {
@@ -2122,7 +2130,10 @@ pub fn refuseOtherFile(path: [:0]const u8, identity: anytype) Error!void {
             filesystem.setDetail(err, "there is no file at {s}; nothing was bound and nothing was changed", .{path});
             return err;
         },
-        .short => return otherFile(path),
+        .short => {
+            try filesystem.refuseEmptied(path, error.NotZovaDatabase);
+            return otherFile(path);
+        },
         .full => if (!std.mem.eql(u8, &header, magic)) return otherFile(path),
     }
     if (try isProtected(path) or cwal.wasClaimed(path)) return;
@@ -2169,6 +2180,7 @@ fn otherFile(path: []const u8) Error {
 /// was (#292, #293).
 pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Error!void {
     if (!available) unreachable;
+    try filesystem.refuseEmptied(path, error.NotZovaDatabase);
     conn.claimMember(slot, path) catch |err| return switch (err) {
         error.ProtocolViolation => error.BoundStoreExists,
         else => mapError(err),
@@ -2323,6 +2335,7 @@ pub fn takenStore(path: []const u8, binding: []const u8) Error!bool {
 /// Open the main file at `path` read-only through the CWAL VFS, which can
 /// attach a protected store: a dead bind of another set can leave one.
 pub fn openForSalvage(path: [:0]const u8) Error!sqlite.Database {
+    try filesystem.refuseEmptied(path, error.NotZovaDatabase);
     return openThroughVfs(path, sqlite.c.SQLITE_OPEN_READONLY);
 }
 
@@ -3129,7 +3142,7 @@ pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!
     var schemas: [cwal.max_members][:0]const u8 = undefined;
     schemas[0] = "main";
     for (stores, 1..) |store, index| {
-        try db.attachDatabase(store.path, store.schema);
+        try filesystem.attachExisting(&db, store.path, store.schema);
         schemas[index] = store.schema;
     }
     try enable(&db, schemas[0 .. stores.len + 1]);

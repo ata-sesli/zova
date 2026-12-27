@@ -140,3 +140,11 @@ fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
     const info = (try db.namedStoreInfo(allocator, .object, "default")).?;
     try out.print("{s}", .{info.store_id});
 }
+
+fn openStore(path: [:0]const u8) Error!sqlite.Database {
+    var db = try sqlite.Database.openWithFlags(path, .read_only);
+    try db.attachDatabase(path, "store");
+    errdefer db.deinit();
+    try db.exec("pragma query_only=on");
+    return db;
+}

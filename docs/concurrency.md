@@ -369,6 +369,27 @@ An open does **not** detect:
 
 Copy and restore a set only as a whole, with `zova backup`.
 
+### An empty file in place of a database or store
+
+A copy that fails on a full disk, or a wrong command, can leave an empty file at
+the path of the main file or a store. The WAL of the file that was there
+(`-wal`, or `-zwal` on a replication-enabled set) can still hold its last
+commits, but SQLite takes an empty file for a new database and deletes the WAL
+beside it.
+
+Zova therefore refuses a file of 0 or 1 byte that has a WAL or a rollback
+journal with bytes in it beside it. Every open and every command that reads the
+file does so, and changes no file. The error is `NotZovaDatabase` for the main
+file, for a file opened by itself and in salvage; `CommitSetNeedsRepair` for a
+store of the set that is opened; and `BoundStoreInvalid` for a store named to
+`zova relocate-stores`. The message names the empty file and the WAL.
+
+Put the database's or the store's own file back at that path, and leave the WAL
+where it is: the next open finds every commit. Other programs do not make this
+check, so do not open the empty file with them, the `sqlite3` shell included.
+Neither does an `ATTACH` in your own SQL on an in-memory database, which SQLite
+runs by itself; a database with a file refuses every `ATTACH`.
+
 ### Cross-file commit protocol
 
 Every database on files uses the cross-file commit protocol (CWAL). A

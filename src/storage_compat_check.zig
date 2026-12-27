@@ -216,6 +216,7 @@ fn hexDigest(digest: [32]u8) [64]u8 {
 
 /// A database records `store_role` only when it is a bound store file; main
 /// databases leave it absent.
+// badbox-ignore zig/existing-file-opened-unchecked: a fixture this program has just copied
 fn hasStoreRole(path: [:0]const u8) !bool {
     var raw = try sqlite.Database.openWithFlags(path, .read_only);
     defer raw.deinit();

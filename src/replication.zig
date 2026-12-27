@@ -397,6 +397,8 @@ fn mapError(err: anyerror) Error {
         error.ReplicationFormatCorrupt => error.ReplicationFormatCorrupt,
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
         error.DestinationExists => error.DestinationExists,
+        error.NotZovaDatabase => error.NotZovaDatabase,
+        error.CommitSetNeedsRepair => error.CommitSetNeedsRepair,
         error.NoMemory => error.NoMemory,
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.ProtocolViolation => error.CommitSetNeedsRepair,

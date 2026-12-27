@@ -642,6 +642,7 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
 
     try ensureSourcePathExists(source_path);
 
+    try filesystem.refuseEmptied(source_path, error.NotZovaDatabase);
     var source = try sqlite.Database.open(source_path);
     defer source.deinit();
 
@@ -690,7 +691,7 @@ pub fn openForLogicalInspection(path: [:0]const u8) Error!Database {
     try ensureSourcePathExists(path);
     try commit_protocol.refuseRawFlag(path);
 
-    var raw = try sqlite.Database.openWithFlags(path, .read_only);
+    var raw = try filesystem.openExisting(path, .read_only);
     errdefer raw.deinit();
     try commit_protocol.refuseSqliteFlag(&raw);
     try enableForeignKeys(&raw);
@@ -1080,7 +1081,7 @@ fn migrateOpfsStaging(
         if (binding_count != 0) return error.BoundStoreInvalid;
         try preflightMigrationSet(source_path, .read_only, source_format_version, bindings[0..0]);
 
-        var copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
+        var copy_source = try filesystem.openExisting(source_path, .read_only);
         defer copy_source.deinit();
         try copyForwardMember(&copy_source, destination_path, options.progress, .main, 0);
     }
@@ -1677,7 +1678,7 @@ pub const Database = struct {
         else if (without_cwal == .salvage)
             try cwal_set.openForSalvage(path)
         else
-            try sqlite.Database.openWithFlags(path, flags);
+            try filesystem.openExisting(path, flags);
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.

@@ -81,6 +81,7 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
             if (err == error.NotZovaDatabase) filesystem.setDetail(err, "there is no file at {s}; nothing was changed", .{move.path});
             return err;
         };
+        try filesystem.refuseEmptied(move.path, error.BoundStoreInvalid);
         try filesystem.requireWritableLocal(move.path);
         if (!filesystem.isWritable(move.path)) {
             filesystem.setDetail(error.ReadOnly, "{s} is not writable", .{move.path});
