@@ -6,7 +6,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zova = @import("zova.zig");
-const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const history_fx = @import("replication_history_tests.zig");
@@ -230,7 +229,8 @@ test "dropLostStores beside a store that was changed, and beside one that was mo
     // The other store changed outside Zova: its own file must come back.
     const stamp = (try set.tmp.dir.statFile(testing.io, "objects.zova", .{})).mtime;
     try setModified(&set, "objects.zova", .fromNanoseconds(1_000_000_000));
-    try expectRefused(&set, error.CommitSetNeedsRepair, set.objects, &.{images});
+    // Windows gives the path with other separators.
+    try expectRefused(&set, error.CommitSetNeedsRepair, std.fs.path.basename(set.objects), &.{images});
     try setModified(&set, "objects.zova", stamp);
 
     // The other store moved: a link at its recorded path is enough.
@@ -674,52 +674,52 @@ test "dropLostStores accepts a store that was changed outside Zova, if the call 
 
 test "a refused dropLostStores leaves the proof that a moved file is the newest copy" {
     if (!cwal_set.available) return error.SkipZigTest;
-    // Refused by recovery, and after it.
-    for ([_]bool{ false, true, true }, [_][]const u8{ "", "", "lost-clean-lost" }) |prepared, mutation| {
-        errdefer std.debug.print("case prepared {}, mutation \"{s}\"\n", .{ prepared, mutation });
-        var set = try Set.init();
-        defer set.deinit();
-        if (prepared) try (Prepared{ .images = true }).make(set.main);
-        try delete(&set, "stores/images.zova");
-        try set.rename("objects.zova", "moved.zova");
-        const moves = [_]zova.StoreMove{.{ .kind = .object, .path = try set.path("moved.zova") }};
-        {
-            cwal.fault.mutate = mutation;
-            defer cwal.fault.mutate = "";
-            if (prepared) try testing.expectError(error.Busy, dropMoving(&set, &.{images}, &moves)) else try testing.expectError(error.NotZovaDatabase, drop(&set, &.{images}));
-        }
-        var dropped = try Database.dropLostStores(a, set.main, &.{images}, .{
-            .confirm_data_loss = true,
-            .prepared = if (prepared) &.{(Prepared{}).choice(.abort)} else &.{},
-            .moves = &moves,
-        });
-        defer dropped.deinit(a);
-        try testing.expectEqual(@intFromBool(mutation.len != 0), dropped.unproven);
+    for ([_]bool{ false, true }) |prepared| {
+        errdefer std.debug.print("case prepared {}\n", .{prepared});
+        try testing.expectEqual(0, try unprovenAfterRefusal(prepared));
     }
+}
+
+/// How many files a removal calls unproven that also moves `objects`, after
+/// one that was refused: by recovery, or with `prepared` after it.
+pub fn unprovenAfterRefusal(prepared: bool) !u32 {
+    var set = try Set.init();
+    defer set.deinit();
+    if (prepared) try (Prepared{ .images = true }).make(set.main);
+    try delete(&set, "stores/images.zova");
+    try set.rename("objects.zova", "moved.zova");
+    const moves = [_]zova.StoreMove{.{ .kind = .object, .path = try set.path("moved.zova") }};
+    if (prepared) try testing.expectError(error.Busy, dropMoving(&set, &.{images}, &moves)) else try testing.expectError(error.NotZovaDatabase, drop(&set, &.{images}));
+    var dropped = try Database.dropLostStores(a, set.main, &.{images}, .{
+        .confirm_data_loss = true,
+        .prepared = if (prepared) &.{(Prepared{}).choice(.abort)} else &.{},
+        .moves = &moves,
+    });
+    defer dropped.deinit(a);
+    return dropped.unproven;
 }
 
 test "a refused dropLostStores leaves the proof that a store was changed" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_][]const u8{ "", "lost-clean-lost" }) |mutation| {
-        errdefer std.debug.print("case mutation \"{s}\"\n", .{mutation});
-        var set = try Set.init();
-        defer set.deinit();
-        try (Prepared{ .images = true }).make(set.main);
-        try set.rename("stores/images.zova", "aside.zova");
-        try setModified(&set, "objects.zova", .fromNanoseconds(1_000_000_000));
-        {
-            cwal.fault.mutate = mutation;
-            defer cwal.fault.mutate = "";
-            try testing.expectError(error.Busy, dropMoving(&set, &.{images}, &.{.{ .kind = .object, .path = set.objects }}));
-        }
-        try set.rename("aside.zova", "stores/images.zova");
-        if (mutation.len == 0) {
-            try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
-            continue;
-        }
-        var db = try Database.open(set.main);
-        db.deinit();
-    }
+    try testing.expect(try refusedWithChangedStore());
+}
+
+/// Whether an open refuses a set whose `objects` was changed outside Zova,
+/// after a removal that accepts the change was refused.
+pub fn refusedWithChangedStore() !bool {
+    var set = try Set.init();
+    defer set.deinit();
+    try (Prepared{ .images = true }).make(set.main);
+    try set.rename("stores/images.zova", "aside.zova");
+    try setModified(&set, "objects.zova", .fromNanoseconds(1_000_000_000));
+    try testing.expectError(error.Busy, dropMoving(&set, &.{images}, &.{.{ .kind = .object, .path = set.objects }}));
+    try set.rename("aside.zova", "stores/images.zova");
+    var db = Database.open(set.main) catch |err| {
+        try testing.expectEqual(error.CommitSetNeedsRepair, err);
+        return true;
+    };
+    db.deinit();
+    return false;
 }
 
 test "dropLostStores refuses a moved store as relocateStores does, and changes nothing" {

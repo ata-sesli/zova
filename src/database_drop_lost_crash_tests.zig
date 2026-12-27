@@ -476,6 +476,22 @@ test "a removal with a failing write or sync is done, or leaves the set as it wa
     };
 }
 
+test "a removal that fails leaves the proof that the lost store's file was changed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try tornAndLost(&set, .{});
+    var child = try test_child.spawn(dropFailing, .{set.main}, .{ .env = &.{ .{ "CWAL_FAIL_TAG", "write-wal" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_KIND", "eio" } } });
+    try testing.expectEqual(test_child.Result{ .exited = 0 }, try child.wait());
+    try moveImages(&set, false);
+    const own = (try set.tmp.dir.statFile(testing.io, "stores/images.zova", .{})).mtime;
+    try drop_tests.setModified(&set, "stores/images.zova", changed_time);
+    try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+    try drop_tests.setModified(&set, "stores/images.zova", own);
+    try moveImages(&set, true);
+    try testing.expect(!try doneWithStoreBack(&set));
+}
+
 /// End the removal at each CWAL event in turn, with the store back after it.
 fn backSweep(crash: *Crash, torn: Torn) !void {
     var ends: [2]usize = @splat(0);
@@ -750,29 +766,29 @@ test "a commit, a removal and the call after it, each killed: whole or absent" {
     }
 }
 
-test "mutation recovered-under-main-only: a recovery that dies between two of its cuts is caught" {
+test "mutation recovered-under-main-only: recoveries that die between two of their cuts are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var crash: Crash = .{ .files = true, .mutation = "recovered-under-main-only" };
-    try testing.expectError(error.TestUnexpectedResult, untilCaught(&crash));
-}
-
-/// The third call dies as in `Three.sweep`, but the one after it runs with the
-/// mutation. An error once a set is left with half of a commit.
-fn untilCaught(crash: *Crash) !void {
-    var at: usize = 1;
-    while (at < 2000) : (at += 1) {
+    for ([_][]const u8{ "", "recovered-under-main-only" }) |mutation| {
         var set = try Set.init();
         defer set.deinit();
         try (Three{}).makeFirst(&set);
         try killedAt(&set, "sync-m1", "", dropImages);
         try moveImages(&set, false);
-        const finished = try crash.finishesBefore(&set, at, openOnly, .{set.main});
-        if (finished) return;
-        var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", crash.mutation }} });
-        // It leaves the half commit, or refuses the set for it.
-        if (!std.meta.eql(try child.wait(), .{ .exited = 0 })) return error.TestUnexpectedResult;
-        try moveImages(&set, true);
-        _ = Three.check(&set) catch return error.TestUnexpectedResult;
+        // Each cuts main and dies before it cuts `objects`: the first takes
+        // the removal from main, the second the commit under it. `objects`
+        // then has both, and main neither.
+        for (0..2) |_| {
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", "recover-truncate" }, .{ "CWAL_CRASH_AT", "2" } } });
+            try testing.expectEqual(test_child.Result.killed, try child.wait());
+        }
+        const caught = caught: {
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+            // It leaves half of the commit, or refuses the set for it.
+            if (!std.meta.eql(try child.wait(), .{ .exited = 0 })) break :caught true;
+            try moveImages(&set, true);
+            break :caught if (Three.check(&set)) |done| done else |_| true;
+        };
+        try testing.expectEqual(mutation.len != 0, caught);
     }
 }
 
@@ -978,7 +994,7 @@ fn moveFiles(set: *Set, comptime name: []const u8, away: bool) !void {
 }
 
 /// A call after the dead removal of an `Under`, which it rolls back before it
-/// is refused.
+/// is refused, unless it is a relocation, which rolls nothing back.
 const Refused = enum {
     /// Another lost store: `fresh` is lost as well.
     unnamed,
@@ -1023,7 +1039,8 @@ const Refused = enum {
         const before = if (changed) (try set.tmp.dir.statFile(testing.io, "fresh.zova", .{})).mtime else undefined;
         if (changed) try drop_tests.setModified(&set, "fresh.zova", changed_time);
         const err: zova.Error = switch (self) {
-            .unnamed, .unlisted => error.BoundStoreNotFound,
+            .unnamed => error.NotZovaDatabase,
+            .unlisted => error.BoundStoreNotFound,
             .undecidable => error.InvalidArgument,
             .in_the_way => error.Busy,
             .relocation, .open => error.CommitSetNeedsRepair,
@@ -1037,7 +1054,7 @@ const Refused = enum {
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
             errdefer std.debug.print("detail: {s}\n", .{detail});
             const told = std.mem.indexOf(u8, detail, "a commit that a crash had interrupted was rolled back, and nothing else was changed") != null;
-            try testing.expectEqual(mutation.len == 0, told);
+            try testing.expectEqual(mutation.len == 0 and self != .relocation, told);
             try testing.expectEqual(!told, std.mem.indexOf(u8, detail, "nothing was changed") != null);
         }
         // The next refusal has nothing left to roll back.
@@ -1116,8 +1133,9 @@ fn commitGraph(main: [:0]const u8, path: [:0]const u8) !void {
 }
 
 /// `images` is an older copy, without the commit of `commitOver`, when an
-/// unbind of it dies half written. Opens the set twice.
-fn unbindOlder(set: *Set, after: After, mutation: []const u8) !void {
+/// unbind of it dies half written. Opens the set twice; unless `known`,
+/// nothing says how the last process left the files.
+fn unbindOlder(set: *Set, after: After, known: bool) !void {
     const path = try set.path("fresh.zova");
     try zova.createVectorStore(path);
     try bindFresh(set.main, path);
@@ -1132,8 +1150,9 @@ fn unbindOlder(set: *Set, after: After, mutation: []const u8) !void {
     try set.rename("older.zova", "stores/images.zova");
     try deleteAny(set, "stores/images.zova-wal");
     try deleteAny(set, "stores/images.zova-shm");
+    if (!known) try drop_tests.delete(set, "main.zova-cwal-snap");
     for (0..2) |_| {
-        child = try test_child.spawn(expectNoHalf, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        child = try test_child.spawn(expectNoHalf, .{set.main}, .{});
         switch (try child.wait()) {
             .exited => |code| switch (code) {
                 0 => {},
@@ -1163,14 +1182,16 @@ fn expectNoHalf(main: [:0]const u8) !void {
 
 test "a dead unbind of an older copy of a store: the commit that the copy lacks is dropped whole, or the set refused" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for (std.enums.values(After)) |after| {
-        errdefer std.debug.print("case after={t}\n", .{after});
+    for (std.enums.values(After)) |after| for ([_]bool{ true, false }) |known| {
+        errdefer std.debug.print("case after={t} known={}\n", .{ after, known });
         var set = try Set.init();
         defer set.deinit();
-        const opened = unbindOlder(&set, after, "");
-        // Dropped only while it is every file's newest commit and in its WAL.
-        if (after == .death) try opened else try testing.expectError(error.CommitSetNeedsRepair, opened);
-    }
+        const opened = unbindOlder(&set, after, known);
+        // Refused if `-cwal-snap` shows that the store's file was replaced
+        // (#631): the copy lacks a finished commit. Without that, the commit is
+        // dropped, but only while it is every file's newest and in its WAL.
+        if (after == .death and !known) try opened else try testing.expectError(error.CommitSetNeedsRepair, opened);
+    };
 }
 
 /// Child: the removal of both stores.
@@ -1306,6 +1327,23 @@ test "mutation drop-keeps-markers: a set that opens no more after a crash is cau
         var child = try test_child.spawn(dropImages, .{set.main}, .{ .env = &.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_KILL", "drop-checkpointed" } } });
         try testing.expectEqual(test_child.Result.killed, try child.wait());
         if (mutation.len == 0) try expectWhole(&set, false) else try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+    }
+}
+
+test "mutation lost-clean-lost: a refused removal that takes away the proof of which files are unchanged is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer mutate("");
+    for ([_]bool{ false, true }) |lost| {
+        errdefer std.debug.print("case lost={}\n", .{lost});
+        mutate(if (lost) "lost-clean-lost" else "");
+        for ([_]bool{ false, true }) |prepared| try testing.expectEqual(@intFromBool(lost), try drop_tests.unprovenAfterRefusal(prepared));
+    }
+    // A refusal does not clear the clean-close flag either while a changed
+    // store is not accepted (#631). So that proof goes only without both.
+    for ([_][]const u8{ "", "changed-flag-early", "lost-clean-lost", "changed-flag-early,lost-clean-lost" }) |mutation| {
+        errdefer std.debug.print("case changed store, mutation \"{s}\"\n", .{mutation});
+        mutate(mutation);
+        try testing.expectEqual(std.mem.indexOfScalar(u8, mutation, ',') == null, try drop_tests.refusedWithChangedStore());
     }
 }
 
