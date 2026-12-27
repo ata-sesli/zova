@@ -99,6 +99,10 @@ fn savedPaths(set: *Set, moves: *const [2]StoreMove) !usize {
 pub const Crash = struct {
     seed: ?u64 = null,
     mutation: []const u8 = "",
+    /// Kill only at the events of a power-loss sweep (`tags`): between two of
+    /// them the files are the same, and the next open makes the shared memory
+    /// again. For sweeps of several deaths, whose every kill takes a second.
+    files: bool = false,
     /// What the power losses must have undone at least once: a call that only
     /// rolls a commit back writes nothing before it has cut the WALs.
     loss: enum { unsynced_writes, undone_truncates } = .unsynced_writes,
@@ -124,8 +128,8 @@ pub const Crash = struct {
             env[3] = .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{seed + event}) };
             env[4] = .{ "CWAL_CRASH_TAG", tags };
             env[5] = .{ "CWAL_PL_LOG", try set.path(log_name) };
-        }
-        var child = try cwal_child.spawn(body, args, .{ .env = env[0..if (self.seed == null) 2 else 6] });
+        } else env[2] = .{ "CWAL_CRASH_TAG", tags };
+        var child = try cwal_child.spawn(body, args, .{ .env = env[0..if (self.seed != null) 6 else if (self.files) 3 else 2] });
         switch (try cwal_child.outcome(&child)) {
             .finished => return true,
             .failed => return error.TestUnexpectedResult,

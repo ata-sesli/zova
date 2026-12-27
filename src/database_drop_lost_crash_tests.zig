@@ -412,7 +412,7 @@ test "a refused relocation or open leaves a torn commit that an open rolls back 
                 .wrong_file => set.objects,
                 .no_file => try set.path("none.zova"),
             } else null;
-            var crash: Crash = .{};
+            var crash: Crash = .{ .files = true };
             const finished = try crash.finishesBefore(&set, at, expectNotRelocated, .{ set.main, if (other) .object else .vector, if (other) objects.name else images.name, path });
             if (case == .torn_store) {
                 try set.rename("moved.zova", "aside");
@@ -497,10 +497,10 @@ fn backSweep(crash: *Crash, torn: Torn) !void {
     try testing.expect(ends[0] > 10 and ends[1] > 0);
 }
 
-test "a removal killed at every CWAL event is done, or leaves the set as it was with the store back" {
+test "a removal killed at every event that changes a file is done, or leaves the set as it was with the store back" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |source| {
-        var crash: Crash = .{};
+        var crash: Crash = .{ .files = true };
         try backSweep(&crash, .{ .source = source });
     }
 }
@@ -525,7 +525,7 @@ test "a removal killed half written: every end of the open that takes it back, w
     // `away`: that open runs before the store is back, and is refused as one
     // without the removal is.
     for ([_]bool{ false, true }) |away| {
-        var crash: Crash = .{};
+        var crash: Crash = .{ .files = true };
         var at: usize = 1;
         while (at < 2000) : (at += 1) {
             errdefer std.debug.print("case away={}, the open ended at event {d}\n", .{ away, at });
@@ -745,14 +745,14 @@ const Three = struct {
 test "a commit, a removal and the call after it, each killed: whole or absent" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]Three{ .{}, .{ .source = true }, .{ .again = .removal }, .{ .again = .removal, .source = true } }) |three| {
-        var crash: Crash = .{};
+        var crash: Crash = .{ .files = true };
         try three.sweep(&crash);
     }
 }
 
 test "mutation recovered-under-main-only: a recovery that dies between two of its cuts is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var crash: Crash = .{ .mutation = "recovered-under-main-only" };
+    var crash: Crash = .{ .files = true, .mutation = "recovered-under-main-only" };
     try testing.expectError(error.TestUnexpectedResult, untilCaught(&crash));
 }
 
@@ -1065,15 +1065,15 @@ test "mutation rollback-untold: a refusal that claims that nothing was changed i
     for ([_]Refused{ .undecidable, .open }) |refused| try refused.expect("rollback-untold");
 }
 
-test "a commit under a dead removal: whole or absent when the removal is killed again at any CWAL event" {
+test "a commit under a dead removal: whole or absent when the removal is killed again at any event that changes a file" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var crash: Crash = .{};
+    var crash: Crash = .{ .files = true };
     try sweepUnders(&crash, .removal);
 }
 
-test "a commit under a dead removal: whole or absent when the next open is killed at any CWAL event" {
+test "a commit under a dead removal: whole or absent when the next open is killed at any event that changes a file" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var crash: Crash = .{};
+    var crash: Crash = .{ .files = true };
     try sweepUnders(&crash, .open);
 }
 
@@ -1895,9 +1895,9 @@ fn sweepListed(crash: *Crash) !void {
     try testing.expect(ends[0] > 10 and ends[1] > 0);
 }
 
-test "a removal that resolves prepared transactions, killed at any CWAL event: all of it or nothing" {
+test "a removal that resolves prepared transactions, killed at any event that changes a file: all of it or nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var crash: Crash = .{};
+    var crash: Crash = .{ .files = true };
     try sweepListed(&crash);
 }
 
