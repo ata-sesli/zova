@@ -1,7 +1,7 @@
 # Online index: choosing a merge batch's end without a merge (#459, #484)
 
-Status: built and tested on ff0fc642 (2.0.0-alpha.2), 2026-12-26. The measurement below is still to be done;
-the change is kept only if it passes.
+Status: built and tested on ff0fc642 (2.0.0-alpha.2), 2026-12-26. Measured on
+2026-12-27 with one pass; the maintainer has not yet decided whether that is enough to keep the change.
 
 ## Problem
 
@@ -115,7 +115,7 @@ the number of batches should fall and holds stay near 20 ms.
 `zova_online_index_benchmark <btrfs folder> 400000 1 40 <shape> gate 50 trace`, ReleaseFast, real fsync,
 quiet PC. Four runs, one pass each: `unique` (the shape traced on #484) with ff0fc642, then with the change;
 `composite` with the change, then with ff0fc642. Scaled from the trial below that takes 13 to 16 minutes, and the script
-stops after 20. The maintainer chose this on 2026-12-27 in place of three pairs per shape with 1M rows (about 2 hours).
+stops after 20 (the real run took 5). The maintainer chose this on 2026-12-27 in place of three pairs per shape with 1M rows (about 2 hours).
 
 Reported from the trace: bound, append and hold per merge batch (mean, p50, p99), the merged entries per
 batch, the hold divided by its estimate (#484's tail; the estimate is the previous batch's time per entry), and every
@@ -125,12 +125,6 @@ G4 value of both builds side by side.
 each online build and which compares the index with its table. The writers differ from run to run, so the indexes of two runs
 cannot be compared with each other. The tests cover the same choice of batches.
 
-**What it does not show:**
-
-- Rare slow batches: with one pass a single slow sync can decide a maximum or a p99.
-- The spread of a G4 value, for the same reason. A value that is a little worse cannot be told from noise.
-- 1M rows, the size of the G4 qualification.
-
 A trial on ff0fc642 (2026-12-26, composite, 100,000 rows, 1 pass, busy PC, so not a measurement) shows the
 shape of the work: at most 31 backlog entries fell into one batch (p50 2 to 6), so the step back is short.
 The bound took 6.2 to 7.5 ms on average, up to 19 ms, of a mean hold of 20 to 23 ms at 25% and 50% load.
@@ -138,6 +132,76 @@ The bound took 6.2 to 7.5 ms on average, up to 19 ms, of a mean hold of 20 to 23
 Keep the change if results are equal, the bound's share of merge batches falls by at least half, and no G4 value gets
 worse beyond the spread of its passes. Otherwise drop it and record why.
 If a result is unclear, that is reported and the maintainer decides; there are no extra runs.
+
+## Result
+
+Measured on 2026-12-27 with nothing else running on the PC: four runs in 293 s, binaries checked by their sha256
+(ff0fc642 before, a9df3aa1 after). Every finished index passed `integrity_check`.
+
+Merge batches under writers (25%, 50% and 75% load):
+
+| | unique, before | unique, after | composite, before | composite, after |
+|---|---:|---:|---:|---:|
+| batches (merging) | 318 (270) | 160 (139) | 299 (256) | 162 (147) |
+| entries per merge batch | 3,761 | 7,789 | 3,977 | 7,501 |
+| bound, mean / p99 | 7.71 / 19.84 ms | 0.42 / 0.71 ms | 8.03 / 17.39 ms | 0.43 / 0.76 ms |
+| append, mean / p99 | 5.74 / 14.61 ms | 11.29 / 24.60 ms | 5.91 / 13.07 ms | 11.13 / 25.90 ms |
+| hold, mean / p99 | 20.84 / 41.82 ms | 20.19 / 34.32 ms | 21.05 / 37.27 ms | 26.35 / 36.72 ms |
+| bound's share of the hold | 37.0% | 2.1% | 38.1% | 1.6% |
+| hold / its estimate, p99 / max | 2.53 / 3.07 | 1.72 / 1.78 | 2.19 / 5.70 | 1.84 / 48.36 |
+
+G4 values, the limits unchanged:
+
+| Value | Load | Limit | unique, before | unique, after | composite, before | composite, after |
+|---|---|---:|---:|---:|---:|---:|
+| a build time / offline | no writers | 4.00 | 3.29 | 3.88 | 3.60 | 3.88 |
+| b longest hold, ms | no writers | 100 | 37.88 | 60.28 | 46.98 | 52.63 |
+| b longest hold, ms | 25% | 100 | 42.83 | 34.32 | **114.05** | **967.15** |
+| b longest hold, ms | 50% | 100 | 43.08 | 35.54 | 36.35 | 35.57 |
+| b longest hold, ms | 75% | 100 | 36.25 | 40.60 | 40.78 | 33.00 |
+| c schedule | 25% | 1.15 | 1.04 | 1.06 | 1.03 | 1.01 |
+| c schedule | 50% | 1.15 | 1.05 | 1.06 | 1.03 | 1.03 |
+| c schedule | 75% | 1.15 | 1.05 | 1.04 | 1.03 | 1.02 |
+| d lock amplification | 25% | 4.50 | 4.23 | 1.91 | 3.81 | **6.36** |
+| d lock amplification | 50% | 4.50 | **5.13** | 2.13 | 3.83 | 2.04 |
+| d lock amplification | 75% | 4.50 | **5.81** | 2.06 | **5.05** | 2.33 |
+| d* lock amplification | 25% | 4.50 | 3.09 | 1.33 | 2.76 | 2.55 |
+| d* lock amplification | 50% | 4.50 | 3.67 | 1.51 | 2.71 | 1.53 |
+| d* lock amplification | 75% | 4.50 | 4.23 | 1.47 | 3.59 | 1.70 |
+| e writer p99, ms | 25% | 100 | 49.30 | 36.62 | 41.92 | **287.64** |
+| e writer p99, ms | 50% | 100 | 41.94 | 41.49 | 38.06 | 36.31 |
+| e writer p99, ms | 75% | 100 | 39.81 | 37.77 | 38.85 | 38.80 |
+| b longest hold, ms | cancel, no writers | 100 | 42.04 | 81.03 | 54.97 | 31.76 |
+| b longest hold, ms | cancel, 50% | 100 | 34.73 | 35.61 | 42.52 | 35.09 |
+| c schedule | cancel, 50% | 1.15 | 1.02 | 1.00 | 1.01 | 1.01 |
+| e writer p99, ms | cancel, 50% | 100 | 36.64 | 41.85 | 38.79 | 39.38 |
+
+Bold: over the limit. 14 of the 42 values are higher with the change. Two are over the limit only with it: d and e of
+composite at 25%. Three are over it only without the change, all of them d.
+
+**The outlier.** Composite at 25% with the change, batch 16:
+
+    T,composite,paced25,0,40,16,10365,10360,6,12942,378527,25727043,1343640,939697933,967147143,3213891741,41523663,1,1,611301,24964081,151661,83,12818,3191975831,21914466,0,0
+
+It held the lock for 967.1 ms: 939.7 ms of that was the commit, 25.0 ms the append and 0.6 ms the bound. The
+acknowledgement after it took 3,213.9 ms, 3,192.0 ms of that waiting. The time went into the disk, like the slow device
+syncs of #484, and not into the choice of the batch's end. The 114 ms hold without the change is of the same kind but
+smaller: 57.6 ms commit, 27.9 ms bound. Whether d and e of that load would be under the limit without this one batch
+was not calculated.
+
+**Values without writers.** `cancel0` merges nothing, and in `online0` one batch per run merges, with 5 to 16 ms of
+bound in the whole build. Their differences, a's 3.29 to 3.88 included, therefore hardly come from the changed code. In
+unique `online0` the commits took 394 ms instead of 242 ms, and the acknowledgements 314 ms instead of 258 ms. That is
+the noise of one pass, but one pass cannot prove it.
+
+**What one pass cannot show:**
+
+- Rare slow batches: a single slow sync decides a maximum or a p99, as it did here.
+- The spread of a G4 value, for the same reason. A value that is a little worse cannot be told from noise, so "no G4
+  value worse beyond the spread" can be neither confirmed nor denied.
+- 1M rows, the size of the G4 qualification.
+
+No conclusion yet: the maintainer decides whether this is enough or two more rounds follow.
 
 ## #484
 
