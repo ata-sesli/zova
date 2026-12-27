@@ -112,13 +112,24 @@ the number of batches should fall and holds stay near 20 ms.
 
 ## Measurement
 
-`zova_online_index_benchmark <btrfs folder> 1000000 1 40 <shape> gate 50 trace`, ReleaseFast, real fsync,
-quiet PC. One pass of one shape is one run, and ff0fc642 and the change take turns, so both see the same
-conditions and no run is long. Three such pairs for `unique` (the shape traced on #484) and three for
-`composite`. Scaled from the trial below, one pass should take 8 to 10 minutes: about 20 minutes for a pair and 2 hours for
-all six pairs, which can be spread over several windows. Reported from the trace: bound, append and hold per
-merge batch (mean, p50, p99), the merged entries per batch, the hold divided by its estimate (#484's tail),
-and the whole G4 table for both.
+`zova_online_index_benchmark <btrfs folder> 400000 1 40 <shape> gate 50 trace`, ReleaseFast, real fsync,
+quiet PC. Four runs, one pass each: `unique` (the shape traced on #484) with ff0fc642, then with the change;
+`composite` with the change, then with ff0fc642. Scaled from the trial below that takes 13 to 16 minutes, and the script
+stops after 20. The maintainer chose this on 2026-12-27 in place of three pairs per shape with 1M rows (about 2 hours).
+
+Reported from the trace: bound, append and hold per merge batch (mean, p50, p99), the merged entries per
+batch, the hold divided by its estimate (#484's tail; the estimate is the previous batch's time per entry), and every
+G4 value of both builds side by side.
+
+**Equal results** here means that every finished index passes `integrity_check`, which the benchmark runs after
+each online build and which compares the index with its table. The writers differ from run to run, so the indexes of two runs
+cannot be compared with each other. The tests cover the same choice of batches.
+
+**What it does not show:**
+
+- Rare slow batches: with one pass a single slow sync can decide a maximum or a p99.
+- The spread of a G4 value, for the same reason. A value that is a little worse cannot be told from noise.
+- 1M rows, the size of the G4 qualification.
 
 A trial on ff0fc642 (2026-12-26, composite, 100,000 rows, 1 pass, busy PC, so not a measurement) shows the
 shape of the work: at most 31 backlog entries fell into one batch (p50 2 to 6), so the step back is short.
@@ -126,6 +137,7 @@ The bound took 6.2 to 7.5 ms on average, up to 19 ms, of a mean hold of 20 to 23
 
 Keep the change if results are equal, the bound's share of merge batches falls by at least half, and no G4 value gets
 worse beyond the spread of its passes. Otherwise drop it and record why.
+If a result is unclear, that is reported and the maintainer decides; there are no extra runs.
 
 ## #484
 
