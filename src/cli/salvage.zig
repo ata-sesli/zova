@@ -6,6 +6,7 @@ const zova = @import("zova");
 const CommandContext = @import("types.zig").CommandContext;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
+const isMissingFile = @import("common.zig").isMissingFile;
 const ExitCode = @import("common.zig").ExitCode;
 const OutputFormat = @import("types.zig").OutputFormat;
 const SalvageCounts = @import("types.zig").SalvageCounts;
@@ -99,11 +100,13 @@ pub fn salvageCommand(
                     return openErrorFormat(stderr, "salvage", parsed.format, salvage_err);
                 };
             }
-            // Only another database's store explains this one: a main file
-            // that another set holds may have its commits elsewhere.
-            if (err == error.MemberOwned) {
-                var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch
-                    return openErrorFormat(stderr, "salvage", parsed.format, err);
+            // Only another database's store explains `MemberOwned`: a main
+            // file that another set holds may have its commits elsewhere.
+            // The other two also say that a store has no file (#630), and
+            // then what stops the salvage open is the reason to give.
+            if (err == error.MemberOwned or err == error.NotZovaDatabase or err == error.CantOpen) {
+                var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err|
+                    return openErrorFormat(stderr, "salvage", parsed.format, if (err == error.MemberOwned) err else salvage_err);
                 const left_out = leftOutStores(&salvaged) catch 0;
                 if (left_out != 0) break :open_salvage_db salvaged;
                 salvaged.deinit();
@@ -155,7 +158,8 @@ pub fn salvageCommand(
     // A set refused for another installation's prepares (#407) is not torn.
     var foreign_prepares = false;
     for (summary.preparedListed()) |entry| foreign_prepares = foreign_prepares or !entry.installed;
-    if (refused_cwal_set and !foreign_prepares) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
+    // Nor is one that a commit marker shows to lack a store (#630).
+    if (refused_cwal_set and !foreign_prepares and !hasMissingStore(&db)) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
@@ -163,7 +167,7 @@ pub fn salvageCommand(
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
-    addPreparedTransactionsIssue(allocator, summary.preparedListed(), summary.prepared_count, &report) catch |err| {
+    addPreparedTransactionsIssue(allocator, summary.preparedListed(), summary.prepared_count, hasMissingStore(&db), &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
@@ -177,6 +181,10 @@ pub fn salvageCommand(
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
     plan.left_out = leftOut(allocator, &db, summary) catch |err| {
+        plan.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    listMissingStores(allocator, &db, &plan.findings) catch |err| {
         plan.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
@@ -685,6 +693,13 @@ fn writeFindingsText(writer: *std.Io.Writer, findings: SalvageFindings) !void {
         try writeJsonString(writer, index.sql);
         try writer.writeAll("\n");
     }
+    try writer.writeAll("missing_stores:\n");
+    if (findings.missing_stores.items.len == 0) try writer.writeAll("  none\n");
+    for (findings.missing_stores.items) |store| {
+        try writer.print("  store={t}:{s} path=", .{ store.kind, store.name });
+        try writeJsonString(writer, store.path);
+        try writer.writeAll("\n");
+    }
 }
 
 fn writeFindingsJson(writer: *std.Io.Writer, findings: SalvageFindings) !void {
@@ -709,6 +724,15 @@ fn writeFindingsJson(writer: *std.Io.Writer, findings: SalvageFindings) !void {
         try writer.writeAll(" }");
     }
     try writer.writeAll(if (findings.unfinished_indexes.items.len == 0) "]" else "\n  ]");
+    try writer.writeAll(",\n  \"missing_stores\": [");
+    for (findings.missing_stores.items, 0..) |store, index| {
+        try writer.print("{s}\n    {{ \"kind\": \"{t}\", \"name\": ", .{ if (index == 0) "" else ",", store.kind });
+        try writeJsonString(writer, store.name);
+        try writer.writeAll(", \"path\": ");
+        try writeJsonString(writer, store.path);
+        try writer.writeAll(" }");
+    }
+    try writer.writeAll(if (findings.missing_stores.items.len == 0) "]" else "\n  ]");
 }
 
 fn writeSalvageCountsJson(writer: *std.Io.Writer, counts: SalvageCounts) !void {
@@ -1295,6 +1319,32 @@ fn leftOut(allocator: std.mem.Allocator, source: *zova.Database, summary: Databa
         }
     }
     return result;
+}
+
+fn hasMissingStore(source: *zova.Database) bool {
+    var rows = source.prepare("select path from _zova_bound_stores") catch return false;
+    defer rows.deinit();
+    while ((rows.step() catch return false) == .row) if (isMissingFile(rows.columnText(0))) return true;
+    return false;
+}
+
+/// The stores that the salvage open left out because they have no file (#630).
+fn listMissingStores(allocator: std.mem.Allocator, source: *zova.Database, findings: *SalvageFindings) !void {
+    if (try leftOutStores(source) == 0) return;
+    var rows = try source.prepare("select role, name, path from _zova_bound_stores order by slot");
+    defer rows.deinit();
+    while (try rows.step() == .row) {
+        if (!isMissingFile(rows.columnText(2))) continue;
+        const role = rows.columnText(0);
+        const kind = inline for (std.enums.values(zova.StoreKind)) |kind| {
+            if (std.mem.eql(u8, role, @tagName(kind) ++ "_store")) break kind;
+        } else continue;
+        const name = try allocator.dupe(u8, rows.columnText(1));
+        errdefer allocator.free(name);
+        const path = try allocator.dupe(u8, rows.columnText(2));
+        errdefer allocator.free(path);
+        try findings.missing_stores.append(allocator, .{ .kind = kind, .name = name, .path = path });
+    }
 }
 
 /// The name and SQL of each index whose online build had not finished, so

@@ -642,6 +642,7 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
 
     try ensureSourcePathExists(source_path);
 
+    try filesystem.refuseEmptied(source_path, error.NotZovaDatabase);
     var source = try sqlite.Database.open(source_path);
     defer source.deinit();
 
@@ -690,7 +691,7 @@ pub fn openForLogicalInspection(path: [:0]const u8) Error!Database {
     try ensureSourcePathExists(path);
     try commit_protocol.refuseRawFlag(path);
 
-    var raw = try sqlite.Database.openWithFlags(path, .read_only);
+    var raw = try filesystem.openExisting(path, .read_only);
     errdefer raw.deinit();
     try commit_protocol.refuseSqliteFlag(&raw);
     try enableForeignKeys(&raw);
@@ -1093,7 +1094,7 @@ fn migrateOpfsStaging(
         if (binding_count != 0) return error.BoundStoreInvalid;
         try preflightMigrationSet(source_path, .read_only, source_format_version, bindings[0..0]);
 
-        var copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
+        var copy_source = try filesystem.openExisting(source_path, .read_only);
         defer copy_source.deinit();
         try copyForwardMember(&copy_source, destination_path, options.progress, .main, 0);
     }
@@ -1615,10 +1616,11 @@ pub const Database = struct {
     }
 
     /// Experimental: open a CWAL set whose open was refused with
-    /// `CommitSetNeedsRepair`, or with `MemberOwned` because a store that it
-    /// lists is bound to another database, for salvage only. Such a store is
-    /// left out: `listStores` and the store views do not have it (#716).
-    /// Every other member is opened
+    /// `CommitSetNeedsRepair`, with `MemberOwned` because a store that it
+    /// lists is bound to another database, or because a store that it lists
+    /// has no file, for salvage only. Such a store is left out: `listStores`
+    /// and the store views do not have it (#716, #630). A set without CWAL
+    /// is read too. Every other member is opened
     /// read-only through plain SQLite, outside the protocol: no recovery,
     /// no checkpoint, extension hooks not run (as
     /// `openForExtensionInspection`). Each member is read as its file and
@@ -1645,14 +1647,17 @@ pub const Database = struct {
     }
 
     /// Attach the stores of a refused set, without those that are another
-    /// database's now, and return the rows of the rest.
+    /// database's now or have no file, and return the rows of the rest.
     fn attachSalvagedStores(raw: *sqlite.Database, options: OpenOptions) Error!BoundStoreRows {
         const allocator = std.heap.c_allocator;
         var rows = try loadBoundStoreRows(allocator, raw);
         errdefer rows.deinit(allocator);
         var keep: [max_bound_store_slot]bool = @splat(true);
         for (rows.items, 0..) |*row, index| {
-            try ensureStoreExists(row.kind.role(), row.name, row.path);
+            if (isMissingPath(row.path)) {
+                keep[index] = false;
+                continue;
+            }
             // A store too damaged to say is attached, which checks it again.
             keep[index] = !(cwal_set.takenStore(row.path, row.bound_set_id) catch false);
         }
@@ -1686,7 +1691,7 @@ pub const Database = struct {
         else if (without_cwal == .salvage)
             try cwal_set.openForSalvage(path)
         else
-            try sqlite.Database.openWithFlags(path, flags);
+            try filesystem.openExisting(path, flags);
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -4722,8 +4727,13 @@ pub const Database = struct {
         try self.rejectBoundStoreId(store_id_alloc);
         var bound_set_id: [64]u8 = undefined;
         randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
+        inline for (.{ "bound_set_id", comptime kind.epochKey() }, .{ @as([]const u8, &bound_set_id), "0" }) |key, value| {
+            setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), key, value) catch |err| {
+                // SQLite's message does not say which file is damaged (#466).
+                if (err == error.Corrupt) filesystem.setDetail(err, "the {s} of the store {s} cannot be written: {s}; nothing was bound", .{ key, path, self.sqlite_db.errorMessage() });
+                return err;
+            };
+        }
         try insertBoundStoreRowAt(&self.sqlite_db, kind, name, slot, stored_path, store_id_alloc, &bound_set_id);
         try self.sqlite_db.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
         if (mode == .split) {
@@ -6287,6 +6297,7 @@ const reserveDestinationZovaFile = @import("database/paths.zig").reserveDestinat
 const deleteDestinationFile = @import("database/paths.zig").deleteDestinationFile;
 
 const ensurePathExists = @import("database/paths.zig").ensurePathExists;
+const isMissingPath = @import("database/paths.zig").isMissingPath;
 
 const missingPathError = @import("database/paths.zig").missingPathError;
 

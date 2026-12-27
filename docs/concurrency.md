@@ -270,9 +270,12 @@ While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.
 
-A set whose store file is lost for good cannot be opened, not even read-only. No
-command unbinds the lost store or copies the rest, `zova salvage` included, so
-the way back is a backup of the whole set.
+A set whose store file is lost for good cannot be opened, not even read-only. A
+backup of the whole set from before the loss is the best way back. Without one,
+`zova salvage` copies what the other files hold into a new database, and names
+each store that has no file, with its path, under `missing_stores`. The files
+may disagree about the last commit that wrote more than one of them. A
+replication source is refused.
 
 ### A store file that was replaced
 
@@ -310,6 +313,27 @@ An open does **not** detect:
   2.0.0-alpha.1, or if that close left commits in a file's WAL.
 
 Copy and restore a set only as a whole, with `zova backup`.
+
+### An empty file in place of a database or store
+
+A copy that fails on a full disk, or a wrong command, can leave an empty file at
+the path of the main file or a store. The WAL of the file that was there
+(`-wal`, or `-zwal` on a replication-enabled set) can still hold its last
+commits, but SQLite takes an empty file for a new database and deletes the WAL
+beside it.
+
+Zova therefore refuses a file of 0 or 1 byte that has a WAL or a rollback
+journal with bytes in it beside it. Every open and every command that reads the
+file does so, and changes no file. The error is `NotZovaDatabase` for the main
+file, for a file opened by itself and in salvage; `CommitSetNeedsRepair` for a
+store of the set that is opened; and `BoundStoreInvalid` for a store named to
+`zova relocate-stores`. The message names the empty file and the WAL.
+
+Put the database's or the store's own file back at that path, and leave the WAL
+where it is: the next open finds every commit. Other programs do not make this
+check, so do not open the empty file with them, the `sqlite3` shell included.
+Neither does an `ATTACH` in your own SQL on an in-memory database, which SQLite
+runs by itself; a database with a file refuses every `ATTACH`.
 
 ### Cross-file commit protocol
 
