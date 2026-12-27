@@ -167,6 +167,11 @@ fn beginPreparable(self: *Fixture) !void {
     try self.a.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "default" } }} });
 }
 
+/// A question reads main too.
+fn beginPreparableBoth(self: *Fixture) !void {
+    try self.a.beginPreparable(.{ .reads = &.{.main}, .writes = &.{.{ .store = .{ .kind = .vector, .name = "default" } }} });
+}
+
 fn begin(self: *Fixture) !void {
     try self.a.begin();
 }
@@ -212,7 +217,7 @@ const cases = [_]Case{
     .{ .name = "a question beside an open write", .start = openWrite, .act = ask(question), .waits = true },
     .{ .name = "a write beside an open query", .start = openQuery, .act = write, .waits = true },
     .{ .name = "a question beside an open query", .start = openQuery, .act = ask(question), .reads = true },
-    .{ .name = "preparable, writes the store, question", .start = beginPreparable, .act = ask(question), .waits = true },
+    .{ .name = "preparable, writes the store, question", .start = beginPreparableBoth, .act = ask(question), .waits = true },
     .{ .name = "begin, write", .start = begin, .act = write },
     .{ .name = "begin, write prepared before", .before = keep(insert), .start = begin, .act = writeKept },
     .{ .name = "begin, query", .start = begin, .act = ask(count), .reads = true },
@@ -329,8 +334,8 @@ fn askOneFile(a: *Database, b: *Database, round: usize) !void {
         const n = round * 10 + i;
         // A commit of its own must not hide the next one of `b`.
         try a.exec("insert into log values (0)");
-        try b.exec(try std.fmt.bufPrintZ(&buf, "create table w{d}(x unique)", .{n}));
-        const ask_index = try std.fmt.bufPrintZ(&buf, "insert into log select count(*) from pragma_index_list('w{d}', 'main')", .{n});
+        try b.exec(try std.fmt.bufPrintSentinel(&buf, "create table w{d}(x unique)", .{n}, 0));
+        const ask_index = try std.fmt.bufPrintSentinel(&buf, "insert into log select count(*) from pragma_index_list('w{d}', 'main')", .{n}, 0);
         switch (way) {
             .query => {
                 var st = try a.sqlite_db.prepare(ask_index["insert into log ".len..]);
