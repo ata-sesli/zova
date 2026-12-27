@@ -73,9 +73,7 @@ pub const File = struct {
             // gone. A WAL with pages would stay behind under the old name.
             if (!publication.removeSidecars(self.unfinished, true)) return error.CantOpen;
             try refuseLeft(self.final, self.use);
-            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const left = self.use.deletesLeftWal() and try leftWal(self.final, &buffer) != null;
-            try if (left) replaceLeftWal(self.unfinished, self.final) else renameNew(self.unfinished, self.final);
+            try renameNew(self.unfinished, self.final);
         }
         self.published = true;
     }
@@ -210,21 +208,16 @@ pub fn storePath(gpa: std.mem.Allocator, main_path: []const u8, kind: bound_stor
 }
 
 /// What a file is for, which decides what a deleted database may have left
-/// at its final name. All but the copies delete a WAL or journal, as
-/// SQLite does with one beside an empty database file.
+/// at its final name. None goes beside a WAL or journal with pages (#821).
 pub const Use = union(enum) {
     copy,
     /// The final name of the copy's main.
     copied_store: []const u8,
     convert,
     create,
-    /// A store that no database lists yet. It goes beside everything: the
-    /// bind checks what a deleted store left there.
+    /// A store that no database lists yet. It goes beside everything else:
+    /// the bind checks what a deleted store left there.
     create_store,
-
-    fn deletesLeftWal(self: Use) bool {
-        return self == .convert or self == .create or self == .create_store;
-    }
 };
 
 /// What `CopyFiles` checks before it writes a copy whose main file or store
@@ -238,7 +231,7 @@ pub fn checkName(final: [:0]const u8, main: ?[]const u8) Error!void {
 /// Fails with `DestinationExists` when a deleted database left something at
 /// `final` that `use` does not go beside.
 fn refuseLeft(final: []const u8, use: Use) Error!void {
-    if (!use.deletesLeftWal()) try refuseLeftWal(final);
+    try refuseLeftWal(final);
     try refuseLeftCommits(final, use);
 }
 
@@ -257,28 +250,13 @@ fn unfinishedStem(final: []const u8) []const u8 {
     return final[0..end];
 }
 
-/// Give `from` the name `to`, where a deleted database left a WAL or
-/// journal. Taking the name first keeps another program from creating a
-/// database there whose WAL this would delete. A crash can leave the empty
-/// file.
-fn replaceLeftWal(from: [:0]const u8, to: [:0]const u8) Error!void {
-    try paths.reserveDestinationZovaFile(to);
-    errdefer paths.deleteDestinationFile(to);
-    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
-        const path = std.fmt.bufPrint(&buffer, "{s}{s}", .{ to, suffix }) catch return error.CantOpen;
-        std.Io.Dir.cwd().deleteFile(io(), path) catch |err| if (err != error.FileNotFound) return error.CantOpen;
-    }
-    const cwd = std.Io.Dir.cwd();
-    cwd.rename(from, cwd, to, io()) catch return error.CantOpen;
-}
-
-/// SQLite would replay the WAL or journal of a deleted database into a copy
-/// that takes its name.
+/// SQLite would replay the WAL or journal of a deleted database into a file
+/// that takes its name. Deleting it is not an option: the database may only
+/// have been moved, and then its last commits are in no other file (#821).
 fn refuseLeftWal(final: []const u8) Error!void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try leftWal(final, &buffer) orelse return;
-    filesystem.setDetail(error.DestinationExists, "{s} holds pages of a database that was at {s}; delete it, or copy to another name", .{ path, final });
+    filesystem.setDetail(error.DestinationExists, "{s} holds pages of a database that was at {s}; delete it, or use another name", .{ path, final });
     return error.DestinationExists;
 }
 

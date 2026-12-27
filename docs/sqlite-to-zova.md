@@ -18,7 +18,8 @@ a server.
 - On native builds the new file is a CWAL set, whose protocol uses SQLite's
   `application_id`. A value your application set there is replaced.
 - Converting to a name where a deleted Zova database left prepared transactions
-  (`<name>-prep/`) or commits (`<name>-zwal`) fails with `DestinationExists`
+  (`<name>-prep/`) or commits (`<name>-zwal`), or any deleted database a
+  non-empty `<name>-wal` or `<name>-journal`, fails with `DestinationExists`
   before anything is written
   ([details](storage-compatibility.md#names-a-deleted-database-used)).
 - Existing BLOB columns are not automatically converted into Zova objects.

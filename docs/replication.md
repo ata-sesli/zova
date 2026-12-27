@@ -98,8 +98,8 @@ with `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint.
 A standby whose store file is missing opens neither for its own handle nor
 read-only: both fail with `ZOVA_NOT_ZOVA_DATABASE`, or `ZOVA_CANTOPEN` if the
 file's directory is missing too, and name the file. An apply that meets one
-fails the same way. Put the file back, or, if it is lost, create the standby
-again from a new export.
+fails the same way. Put the file back together with its `-zwal` or `-wal` file, if
+it has one, or, if it is lost, create the standby again from a new export.
 
 A deleted replicating database can leave its `-zwal` file behind. If one with
 commits is at the name of a file of the set, `enable` fails with
@@ -419,7 +419,10 @@ The costs that follow from the design are:
 
 - **Disk:** the history keeps envelopes up to the retention limit (4 GiB by
   default, plus about one 64 MiB segment), and the WAL can hold up to the
-  copy-lag limit (1 GiB by default) not yet copied.
+  copy-lag limit (1 GiB by default) not yet copied. Each database file of the
+  set also has an archive of its copied pages in `<main>-repl/`. A cut empties
+  an archive only once it holds more than 64 MiB, so an archive takes up to
+  about 64 MiB after a cut, and more while no cut runs.
 - **Latency to standbys:** a commit reaches an envelope after up to the
   minimum cut interval, plus the producer's copy, plus your transport.
 - **Source restrictions:** enable, disable and remint need the set alone;

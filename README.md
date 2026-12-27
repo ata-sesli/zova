@@ -526,8 +526,9 @@ database no longer opens until it has their new paths:
   zova relocate-stores main.zova object-store:default=/new/objects.zova vector-store:images=/new/images.zova
   ```
 
-  Close every handle of the database first. Move a store's `-wal` file, if it
-  has one, together with the store. The command moves, copies and deletes no
+  Close every handle of the database first. Move a store's `-wal` file, or its
+  `-zwal` file on a set with replication enabled, together with the store, if it has
+  one: it can hold the last commits. The command moves, copies and deletes no
   file, and it can be repeated. It refuses a file that is not the bound store,
   a set that still has another copy of the store at the recorded path, and a
   copy that a commit across several files shows to be older. The other copy may

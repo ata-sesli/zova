@@ -193,6 +193,10 @@ pub const fault = struct {
     /// reconciles while a dead commit on main is unresolved),
     /// "reader-reconciles" (a read-only open changes the page's slots),
     /// "schema-no-discard" (schemas read outside a cut stay cached),
+    /// "schema-unchecked" (a transaction or statement starts without a
+    /// look at the schemas of changed members), "statements-unexpired"
+    /// (statements prepared before a schema was loaded again stay as they
+    /// are) (both #824),
     /// "attach-no-discard" (those a late attach read do), "route-by-page"
     /// (a member is active when the page says so), "row-no-slot-ok" (a store
     /// whose slot is missing is left out silently), "reconcile-no-slot-repair"
@@ -319,6 +323,8 @@ pub const fault = struct {
     /// "stale-close-clean" (and marks the close as clean).
     /// "main-stamp-unread" (main's file cannot be asked) and
     /// "live-main-unread" (and counts as unchanged).
+    /// "relisted-unnamed" (a refusal does not name the store whose path is
+    /// another one in main's WAL than in its file, #820).
     /// "recovered-once" (recovery does not look
     /// at the commits under those that it dropped, #630),
     /// "recovered-under-main-only" (only if it dropped one of main). Before a removal of
@@ -1770,6 +1776,27 @@ pub const raw_file = struct {
                 const p = os.fdPath(fd, &buf) orelse return .write;
                 overlay.add(p, @intCast(offset), bytes);
                 return .held;
+            }
+
+            /// Read `bytes` at `offset` as the page cache shows them, with
+            /// the writes that the power-loss model holds: false past the
+            /// end. Null without the model, or when a read fails: read the
+            /// file as usual.
+            pub fn read(fd: c_int, bytes: []u8, offset: u64) ?bool {
+                if (!fault.powerLoss()) return null;
+                var buf: PathBuf = undefined;
+                const p = os.fdPath(fd, &buf) orelse return null;
+                if (offset + bytes.len > seenSize(p, @intCast(fileSize(fd) orelse return null))) return false;
+                @memset(bytes, 0);
+                var done: usize = 0;
+                while (done < bytes.len) {
+                    const n = os.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+                    if (n < 0) return null;
+                    if (n == 0) break;
+                    done += @intCast(n);
+                }
+                view(p, offset, bytes);
+                return true;
             }
 
             /// Before the sync: false when it fails (some held writes reach
@@ -4428,6 +4455,9 @@ pub const Stats = struct {
     resolved: u64 = 0,
     /// Times every schema was dropped and read again at a cut (#644).
     schema_settles: u64 = 0,
+    /// Times SQLite had loaded a schema again, and every statement had to be
+    /// prepared again (`schemasChecked`).
+    schema_moves: u64 = 0,
     /// Reads outside a cut that failed and were tried again (#644).
     raw_retries: u64 = 0,
     /// Resolutions refused because a member's store identity no longer
@@ -4504,6 +4534,16 @@ pub const Conn = struct {
     declared: ?Masks = null,
     /// The members this handle took a WAL read lock on since `declare`.
     read_touched: u32 = 0,
+    /// The version of each member at which SQLite last compared the schema it
+    /// has with the file's (`pinMembers`, #824). `unknown_view` is none.
+    schema_ver: [max_members]u64 = @splat(std.math.maxInt(u64)),
+    /// The same for a set's only member, whose commits change no version
+    /// (`soloCommit`): its wal-index header.
+    schema_hdr: [48]u8 = @splat(0),
+    /// `zova_schema_loads` when the statements were last known to fit.
+    /// A detach takes its database out of that number, so it sets this to
+    /// one that no sum has.
+    schema_loads: u64 = 0,
     /// The version of each member that SQLite reads (`noteView`), as long as
     /// it holds a read of the member. `unknown_view` equals no version.
     view_ver: [max_members]u64 = @splat(0),
@@ -7283,6 +7323,12 @@ pub const Conn = struct {
             if (conn.has(s)) {
                 if (std.mem.eql(u8, conn.paths[s], path)) continue;
                 conn.log("slot {d}: main's file lists {s}, its WAL {s}", .{ s, conn.paths[s], path });
+                // A standby's rows name the source's files.
+                if (!conn.replica and std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?) and !fault.mutated("relisted-unnamed")) {
+                    relisted.set(conn.schemas[s]);
+                    relisted_from.set(conn.paths[s]);
+                    relisted_to.set(path);
+                }
                 return error.ProtocolViolation;
             }
             for (0..max_members) |j| {
@@ -9802,6 +9848,7 @@ pub const Conn = struct {
         conn.rebuild &= ~b;
         conn.foreign[s] = null;
         conn.read_touched &= ~b;
+        conn.schema_loads = std.math.maxInt(u64);
         conn.occ_fails[s] = 0;
         conn.ckpt_skipped[s] = false;
         if (retain != .release and !fault.mutated("own-release-early")) {
@@ -10170,6 +10217,59 @@ pub const Conn = struct {
             test_delay.hitm("pin-m", i);
         }
     }
+
+    /// Inside a transaction that has the members at the versions `cut_ver`:
+    /// compare each schema SQLite has with the file's, where the file changed
+    /// since the last time. SQLite itself compares only those of the
+    /// databases a statement uses, so it misses a new table of main that
+    /// takes a name from a store (#824). `header` is `onlyHeader` if no
+    /// commit can have ended since the transaction got its version of the
+    /// file; null makes the next check pin a set's only member again.
+    fn checkSchemas(conn: *Conn, header: ?[48]u8) Error!void {
+        if (fault.mutated("schema-unchecked")) return;
+        const moved = conn.schemasMoved();
+        const all = conn.cut_mask;
+        conn.cut_mask &= moved;
+        defer conn.cut_mask = all;
+        if (moved != 0) try conn.pinMembers(0);
+        conn.schemasChecked(header);
+    }
+
+    /// The members that changed since `schemasChecked`.
+    fn schemasMoved(conn: *Conn) u32 {
+        var moved: u32 = 0;
+        for (0..max_members) |m| {
+            if (conn.has(m) and (conn.schema_ver[m] != conn.cut_ver[m] or conn.cut_ver[m] == unknown_view)) moved |= slotBit(m);
+        }
+        if (conn.onlyHeader()) |header| if (!std.mem.eql(u8, &header, &conn.schema_hdr)) {
+            moved |= conn.present;
+        };
+        return moved;
+    }
+
+    /// The live header of a set's only member.
+    fn onlyHeader(conn: *Conn) ?[48]u8 {
+        if (@popCount(conn.present) != 1) return null;
+        return conn.firstHeader(lowestSlot(conn.present));
+    }
+
+    /// The pins compared the schemas of the members in the cut, `header` of
+    /// a set's only one read before them.
+    fn schemasChecked(conn: *Conn, header: ?[48]u8) void {
+        for (0..max_members) |m| {
+            if (conn.inCut(m)) conn.schema_ver[m] = conn.cut_ver[m];
+        }
+        conn.schema_hdr = header orelse @splat(0);
+        const loads = zova_schema_loads(conn.db.?);
+        if (loads == conn.schema_loads) return;
+        conn.schema_loads = loads;
+        conn.stats.schema_moves += 1;
+        if (!fault.mutated("statements-unexpired")) zova_expire_statements(conn.db.?);
+    }
+
+    /// SQLite helpers (`zova_sqlite.c`).
+    extern fn zova_schema_loads(db: *c.sqlite3) u64;
+    extern fn zova_expire_statements(db: *c.sqlite3) void;
 
     /// Open a snapshot at the cut on every member. error.Retry: a snapshot
     /// could not open there, or a checkpoint raced the opens.
@@ -10545,14 +10645,16 @@ pub const Conn = struct {
         try conn.execStart(start);
         conn.txn = .read;
         if (!headers) {
+            const header = conn.onlyHeader();
             try conn.pinMembers(gap_us);
-            if (fault.mutated("no-seq-check") or @atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+            if (fault.mutated("no-seq-check") or @atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return conn.schemasChecked(header);
             conn.stats.seq_retries += 1;
             return error.Retry;
         }
         test_delay.hit("snap");
         if (fault.mutated("no-snapshot-open")) return conn.pinMembers(gap_us);
         try conn.openSnapshots(gap_us);
+        try conn.checkSchemas(null);
         conn.stats.snapshot_reads += 1;
     }
 
@@ -10644,6 +10746,34 @@ pub const Conn = struct {
         test_delay.hit("schemas-settled");
     }
 
+    /// Outside any transaction, with the versions of this moment in
+    /// `cut_ver`, before a transaction that does not begin on every member:
+    /// `checkSchemas` in a read of its own. `Conflict`: a statement of an
+    /// earlier transaction is still open, and SQLite goes on reading what
+    /// that one reads, with the schemas of then; whether that is too old is
+    /// up to the caller's own check (`keepViews`). While a statement writes,
+    /// SQLite could not end that read; the schemas were checked when it
+    /// started.
+    fn settleMoved(conn: *Conn) Error!void {
+        const moved = conn.schemasMoved();
+        if (moved == 0 or conn.openWriter() != null) return;
+        const all = conn.cut_mask;
+        conn.cut_mask = moved;
+        defer conn.cut_mask = all;
+        conn.settleSchemas() catch |err| if (err != error.Conflict) return err;
+    }
+
+    /// Before a transaction that declares only some members and then runs
+    /// the caller's SQL: a name without a schema can mean a table of one it
+    /// did not declare.
+    // badbox-ignore zig/autocommit-is-not-idle: `settleMoved` does nothing while a write runs
+    pub fn checkEverySchema(conn: *Conn) Error!void {
+        if (conn.mode != .cwal or fault.mutated("schema-unchecked")) return;
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
+        conn.takeVersions();
+        try conn.settleMoved();
+    }
+
     /// Drop every schema SQLite has loaded. `writable_schema=reset` does it
     /// and also turns the setting off, so the caller's is put back. While a
     /// virtual table is being connected, SQLite would only mark the schemas:
@@ -10697,8 +10827,9 @@ pub const Conn = struct {
         if (!headers) {
             try conn.execStart(start);
             conn.txn = .occ;
+            const header = conn.onlyHeader();
             try conn.pinMembers(0);
-            if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+            if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return conn.schemasChecked(header);
             conn.stats.seq_retries += 1;
             return error.Retry;
         }
@@ -10706,6 +10837,7 @@ pub const Conn = struct {
         try conn.execStart(start);
         conn.txn = .occ;
         try conn.openSnapshots(0);
+        try conn.checkSchemas(null);
     }
 
     /// Begin a declared transaction: R[s] SH on each read member and EX on
@@ -10750,6 +10882,11 @@ pub const Conn = struct {
         if (conn.keepViews(conn.r_ex | conn.r_sh)) return error.Conflict;
         conn.txn = .declared;
         try conn.execStart(start);
+        const all = conn.cut_mask;
+        conn.cut_mask = conn.r_ex | conn.r_sh;
+        defer conn.cut_mask = all;
+        // The reservations keep every other commit out of the footprint.
+        try conn.checkSchemas(conn.onlyHeader());
     }
 
     /// Take the declared reservations (R[s] SH for read members, EX for
@@ -10836,6 +10973,7 @@ pub const Conn = struct {
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         conn.autoCheckpoint();
         var restarts: u32 = 0;
+        var checked = fault.mutated("schema-unchecked");
         while (true) {
             conn.resetTxn();
             conn.takeVersions();
@@ -10847,8 +10985,15 @@ pub const Conn = struct {
             }
             const fenced = conn.cut_fence & conn.present;
             if (fenced == 0) {
-                if (!conn.schemasStale()) break;
-                try conn.settleSchemas();
+                if (conn.schemasStale()) {
+                    try conn.settleSchemas();
+                    continue;
+                }
+                // Once is enough: what changes from here on is not older
+                // than this statement.
+                if (checked or conn.schemasMoved() == 0) break;
+                checked = true;
+                try conn.settleMoved();
                 continue;
             }
             if (restarts >= 8) return error.Fenced;
@@ -11507,6 +11652,8 @@ pub const Conn = struct {
         if (@popCount(conn.hook_w) >= 2) conn.stats.cross_commits += 1;
         if (conn.hook_solo) {
             conn.stats.solo_commits += 1;
+            // This handle's own commit: its schema is still the last.
+            if (std.mem.eql(u8, &conn.schema_hdr, &conn.solo_hdr)) conn.schema_hdr = conn.onlyHeader() orelse @splat(0);
             // A solo commit carries no membership change, so the value
             // needs no page update of its own.
             if (conn.replica) @atomicStore(u64, &conn.snap.?.repl.standby_applied_k, conn.replica_k, .seq_cst);
@@ -11528,6 +11675,8 @@ pub const Conn = struct {
         for (0..max_members) |m| {
             if (w & slotBit(m) == 0) continue;
             if (bump) {
+                // This handle's own commit: its schema is still the last.
+                if (conn.schema_ver[m] == d.ver[m]) conn.schema_ver[m] += 1;
                 d.ver[m] += 1;
                 // SQLite reads its own commit from here on.
                 conn.view_ver[m] = d.ver[m];
@@ -13964,6 +14113,14 @@ pub threadlocal var marker_reset: StorePath = .{};
 pub threadlocal var store_changed: StorePath = .{};
 /// Whether that set is a standby.
 pub threadlocal var store_changed_standby: bool = false;
+
+/// The schema name of the store that made this thread's last recovery fail
+/// with `ProtocolViolation`: main's file lists it at `relisted_from`, where
+/// there is a file, and main's WAL at `relisted_to`, as after a relocation
+/// that ended before its checkpoint (#820).
+pub threadlocal var relisted: StorePath = .{};
+pub threadlocal var relisted_from: StorePath = .{};
+pub threadlocal var relisted_to: StorePath = .{};
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

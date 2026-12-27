@@ -271,6 +271,10 @@ The open fails with `NotZovaDatabase`, also while another handle has the set
 open, and creates no file. If a process died after its last commit, the open
 fails with `CommitSetNeedsRepair` until the file is back. The message names the
 store and its recorded path in both cases.
+If a relocation was interrupted after it saved the new paths, and you then put a
+store back at its old path, the open fails with `CommitSetNeedsRepair` as well.
+The message names both paths; call `zova relocate-stores` with the present path
+of every store that the relocation moved.
 While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.
@@ -348,7 +352,7 @@ the call moved is looked for at its former path. Then name its new path with
 
 Check first that the file is lost, and not on a disk that is not mounted: Zova
 cannot tell the difference. If the file comes back later, the set ignores it.
-Files that were left beside the lost one, such as a `-wal` file, stay there;
+Files that were left beside the lost one, such as a `-wal` or `-zwal` file, stay there;
 remove them yourself, or move them away before you create a store at that path.
 
 #### Prepared transactions of a lost store
@@ -755,6 +759,13 @@ begins and keeps it until the transaction ends:
   release can be tried again. After any other refusal the writes are gone and
   the transaction is still open: every commit and release fails, until you roll
   back the transaction, or roll back to the savepoint that started it.
+- **Tables another handle changed.** A transaction, and a statement outside one,
+  uses the tables as they are when it starts, in every member. So a name without
+  a schema means the table in main as soon as another handle has created one
+  there, even if the same name was a store's table before. (Plain SQLite with
+  attached files can go on using the store's table.) A statement that was
+  prepared before the change is prepared again when it next starts, and fails if
+  its SQL no longer fits the tables.
 - **`PRAGMA` outside a transaction.** These read every member at one commit,
   like a query, so they never return what a writer that died left behind:
   `user_version`, `application_id`, `schema_version`, `page_count`,
@@ -980,8 +991,9 @@ size leaves the transaction in doubt.
    it reads and the members it writes (at least one): main, or a bound store
    by kind and name. A member it writes is read too. It waits up to the busy
    timeout for its members and never fails with `Conflict`. A call that
-   reaches an undeclared member fails. `commit` and `rollback` end it as
-   usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
+   reaches an undeclared member fails. So does SQL whose table name, without a
+   schema, now means a table that another handle created in an undeclared
+   member. `commit` and `rollback` end it as usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
    and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
    success its changes are durable but invisible, and every member it
