@@ -67,10 +67,13 @@ pub const MigrationStep = struct {
     /// old one. A row that the old table lost, and only its indexes still
     /// show, would be gone without an error, so `checkStagedCopy` always
     /// checks a file with one of these tables first.
-    rebuilds: []const Rebuilt = &.{},
+    rebuilds: []const Table = &.{},
+    /// Tables that keep their rows and indexes and get other columns.
+    alters: []const Table = &.{},
 
-    /// A table that the step builds again, and the statement that creates it.
-    pub const Rebuilt = struct { table: []const u8, sql: [:0]const u8 };
+    /// A table that the step changes, and the statement that creates it as
+    /// the step leaves it.
+    pub const Table = struct { table: []const u8, sql: [:0]const u8 };
 };
 
 pub const bound_object_store_role = "object_store";

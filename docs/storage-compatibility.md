@@ -282,33 +282,40 @@ again: the object tables of formats 9 and 10 (`_zova_objects`, `_zova_chunks`,
 `_zova_object_chunks`) and the list of stores of formats 9 to 15
 (`_zova_bound_stores`). Triggers and indexes on those tables are created again
 from their own text, after the rows are written. No trigger of the application
-on those tables fires during the migration.
+fires during the migration, on any of Zova's tables.
 
 Up to 2.0.0-alpha.2, a migration dropped every trigger and index of the
 application on those tables. A view, trigger or foreign key that named one of
-them could make the migration fail, or name a missing table afterwards. A later
-migration does not repair a file that such a release has migrated: drop those
-objects there and create them again.
+them could make the migration fail, or name a missing table afterwards.
+Triggers on `_zova_meta` fired for Zova's own writes. A later migration does not
+repair a file that such a release has migrated: drop those objects there and
+create them again.
 
 These cases need a change by the application:
 
-- An index on one of those tables that sorts by the application's own collation
-  or calls its own function. Zova cannot build it. The migration is refused with
-  `SqliteError` (`ZOVA_SQLITE_ERROR`) before anything is copied, also with
-  `--no-verify`, and the dry run reports it. The message names the file, the
-  index and the table. Drop the index, migrate, then create it in the new
-  database.
+- An index, on a table that a step builds again, that sorts by the application's
+  own collation or calls its own function. Zova cannot build it. The migration
+  is refused with `SqliteError` (`ZOVA_SQLITE_ERROR`) before anything is copied,
+  also with `--no-verify`, and the dry run reports it. The message names the
+  file, the index and the table. Drop the index, migrate, then create it in the
+  new database.
 - An index on the `object_epoch`, `vector_epoch` or `graph_epoch` column of
   `_zova_bound_stores`. Format 16 does not have these columns, so the migration
   is refused in the same way. So is an index with a name in double quotes that
   is a column in only one of the two formats, such as `"object_epoch"` or
   `"slot"`: SQLite reads the double-quoted name of a missing column as text, so
-  the index would hold something else.
-- A view or trigger that reads one of these columns. It is copied as it is, and
-  SQLite reports the missing column when it is used, unless the name is in
-  double quotes: then SQLite reads it as text. For a trigger on
+  the index would hold something else. The same holds for `"encoding"` in an
+  index on `_zova_chunks`, a column that format 14 added. Zova looks only for the
+  name in double quotes, so it also refuses an index that has it in a comment.
+- An index named `_zova_object_chunks_chunk_hash_idx` in formats 9 and 10. Format
+  13 has an index of Zova's with this name. The migration is refused in the same
+  way: drop yours, migrate, then create it under another name.
+- A view or trigger that reads a column that format 16 does not have. It is
+  copied as it is, and SQLite reports the missing column when it is used, unless
+  the name is in double quotes: then SQLite reads it as text. For a trigger on
   `_zova_bound_stores` that is the next write to the list, such as a bind, which
-  then fails: drop the trigger first.
+  then fails: drop the trigger first. The other way round, `"slot"` or
+  `"encoding"` in double quotes was a text and is the column afterwards.
 
 Zova's tables are private, and a later format can change them again. Prefer
 Zova's calls over SQL that names them.

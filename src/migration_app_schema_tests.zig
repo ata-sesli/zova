@@ -21,7 +21,7 @@ const Rebuilt = struct {
     column: []const u8,
 };
 
-/// Every table in `MigrationStep.rebuilds`.
+/// Every table in `MigrationStep.rebuilds`; `alters` has only `_zova_chunks`.
 const rebuilt_tables = [_]Rebuilt{
     .{ .table = "_zova_objects", .key = "object_id", .column = "chunker" },
     .{ .table = "_zova_chunks", .key = "chunk_hash", .column = "size_bytes" },
@@ -254,7 +254,7 @@ fn expectRefused(format: u8, bound: bool, table: Rebuilt, template: []const u8, 
     const main = try source.path(&buffer, "");
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     // An object store has the object tables, too.
-    const in_store = bound and format < 11 and !std.mem.eql(u8, table.table, "_zova_bound_stores");
+    const in_store = bound and format < 14 and !std.mem.eql(u8, table.table, "_zova_bound_stores");
     const path = try source.path(&path_buffer, if (in_store) ".objects" else "");
     {
         var raw = try sqlite.Database.open(path);
@@ -297,6 +297,113 @@ fn expectRefused(format: u8, bound: bool, table: Rebuilt, template: []const u8, 
     try source.migrate(true);
 }
 
+test "a migration refuses an index with the name of a column that a step adds in double quotes (#807)" {
+    const cases = [_][]const u8{
+        "create index \"app \"\"ix\" on {T} (\"encoding\")",
+        "create index \"app \"\"ix\" on {T} (size_bytes || \"Encoding\")",
+        "create index \"app \"\"ix\" on {T} (size_bytes) where \"encoding\" = 0",
+    };
+    for ([_]u8{ 9, 10, 11, 12, 13 }) |format| for ([_]bool{ false, true }) |bound| for (cases) |case|
+        try expectRefused(format, bound, rebuilt_tables[1], case, "double quotes");
+}
+
+test "a migration keeps an index on a table that a step only adds a column to (#807)" {
+    for ([_]u8{ 11, 13, 14 }) |format| for ([_]bool{ true, false }) |verify| {
+        errdefer std.debug.print("format {d}, verify {}\n", .{ format, verify });
+        var source = try Source.init(format, false);
+        defer source.deinit();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const from = try source.path(&buffers[0], "");
+        {
+            var raw = try sqlite.Database.open(from);
+            defer raw.deinit();
+            try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+            try raw.exec("create index ix on _zova_chunks (size_bytes collate app_order) where size_bytes <> 'encoding'");
+            // Format 14 has the column, so its name in double quotes is one.
+            if (format == 14) try raw.exec("create index quoted on _zova_chunks (\"encoding\")");
+        }
+        try source.migrate(verify);
+        const sql = "select sql from sqlite_schema where name in ('ix', 'quoted') order by name";
+        const want = try rowsOf(from, sql);
+        defer allocator.free(want);
+        const got = try rowsOf(try newPath(&source, &buffers[1], "new"), sql);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    };
+}
+
+test "a migration refuses the name of Zova's own index, and says so (#807)" {
+    const name = "_zova_object_chunks_chunk_hash_idx";
+    const cases = [_][:0]const u8{
+        "create index " ++ name ++ " on _zova_object_chunks (offset)",
+        "create table app (x); create index " ++ name ++ " on app (x)",
+    };
+    for ([_]u8{ 9, 10 }) |format| for (cases) |sql| {
+        errdefer std.debug.print("format {d}: {s}\n", .{ format, sql });
+        var source = try Source.init(format, false);
+        defer source.deinit();
+        var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+        const from = try source.path(&buffers[0], "");
+        var raw = try sqlite.Database.open(from);
+        defer raw.deinit();
+        try raw.exec(sql);
+        const parts = [_][]const u8{ from, name, "Nothing was migrated", "under another name" };
+        try std.testing.expectError(error.SqliteError, source.migrate(true));
+        try expectParts(&parts, filesystem.takeDetail(error.SqliteError) orelse return error.TestExpectedDetail);
+        var plan = try zova.planMigration(allocator, from, try newPath(&source, &buffers[1], "new"), .{}, zova.bundledExtensionRegistry());
+        defer plan.deinit(allocator);
+        try std.testing.expectEqual(@as(?zova.Error, error.SqliteError), plan.failure);
+        try expectParts(&parts, zova.takeErrorDetail(error.SqliteError) orelse return error.TestExpectedDetail);
+        try raw.exec("drop index " ++ name);
+        try source.migrate(true);
+    };
+    // With Zova's own text it is what a later step creates.
+    var source = try Source.init(10, false);
+    defer source.deinit();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    {
+        var raw = try sqlite.Database.open(try source.path(&buffer, ""));
+        defer raw.deinit();
+        try raw.exec("create index " ++ name ++ " on _zova_object_chunks(chunk_hash)");
+    }
+    try source.migrate(true);
+}
+
+test "no trigger of the application fires during a migration (#807)" {
+    for ([_]u8{ 9, 10, 11, 12, 13, 14, 15 }) |format| for ([_]bool{ false, true }) |bound| {
+        errdefer std.debug.print("format {d}, stores {}\n", .{ format, bound });
+        var source = try Source.init(format, bound);
+        defer source.deinit();
+        const members: []const []const u8 = if (bound) &.{ "", ".objects", ".vectors", ".graphs" } else &.{""};
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        for (members) |suffix| {
+            var raw = try sqlite.Database.open(try source.path(&buffer, suffix));
+            defer raw.deinit();
+            const make = try rows(&raw,
+                \\select printf('create trigger "%s on %s" after %s on %s begin insert into app_log values (''%s %s''); end;', e, name, e, name, e, name)
+                \\from sqlite_schema, (select 'insert' as e union all select 'update' union all select 'delete')
+                \\where type = 'table' and name like '\_zova\_%' escape '\'
+            );
+            defer allocator.free(make);
+            try std.testing.expect(std.mem.indexOf(u8, make, "on _zova_meta") != null);
+            for (make) |*byte| if (byte.* == '|') {
+                byte.* = ' ';
+            };
+            const sql = try std.fmt.allocPrintSentinel(allocator, "create table app_log (what); {s}", .{make}, 0);
+            defer allocator.free(sql);
+            try raw.exec(sql);
+        }
+        try source.migrate(true);
+        for (members) |suffix| {
+            errdefer std.debug.print("file \"{s}\"\n", .{suffix});
+            var name: [16]u8 = undefined;
+            const fired = try rowsOf(try newPath(&source, &buffer, try std.fmt.bufPrint(&name, "new{s}", .{suffix})), "select * from app_log");
+            defer allocator.free(fired);
+            try std.testing.expectEqualStrings("", fired);
+        }
+    };
+}
+
 test "a step keeps the connection's settings, and no cascade deletes a row (#807)" {
     const c = sqlite.c;
     for ([_]u8{ 10, 15 }) |format| for ([_]c_int{ 0, 1 }) |keys| for ([_]c_int{ 0, 1 }) |legacy| for ([_]bool{ true, false }) |succeeds| {
@@ -323,14 +430,14 @@ test "a step keeps the connection's settings, and no cascade deletes a row (#807
             try db.exec("pragma foreign_keys = off");
             try db.exec(orphan);
         }
-        const settings = [_]c_int{ c.SQLITE_DBCONFIG_ENABLE_FKEY, c.SQLITE_DBCONFIG_LEGACY_ALTER_TABLE };
-        for (settings, [_]c_int{ keys, legacy }) |op, value|
+        const settings = [_]c_int{ c.SQLITE_DBCONFIG_ENABLE_FKEY, c.SQLITE_DBCONFIG_LEGACY_ALTER_TABLE, c.SQLITE_DBCONFIG_ENABLE_TRIGGER };
+        for (settings, [_]c_int{ keys, legacy, keys }) |op, value|
             try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_config(db.handle, op, value, @as(?*c_int, null)));
         if (succeeds) {
             try std.testing.expectEqual(@as(u32, format) + 1, try migration.runMigrationStep(&db));
             try expectRows(n, &db, child, table);
         } else try std.testing.expectError(error.NotZovaDatabase, migration.runMigrationStep(&db));
-        for (settings, [_]c_int{ keys, legacy }) |op, want| {
+        for (settings, [_]c_int{ keys, legacy, keys }) |op, want| {
             var value: c_int = -1;
             try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_config(db.handle, op, @as(c_int, -1), &value));
             try std.testing.expectEqual(want, value);

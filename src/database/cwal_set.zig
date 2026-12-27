@@ -3126,6 +3126,8 @@ pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!
     if (comptime !available) return error.UnsupportedZovaVersion;
     var db = try sqlite.Database.open(main_path);
     defer db.deinit();
+    // The application's triggers on Zova's tables must not change the copy.
+    try stopTriggers(&db);
     var schemas: [cwal.max_members][:0]const u8 = undefined;
     schemas[0] = "main";
     for (stores, 1..) |store, index| {
@@ -3133,6 +3135,11 @@ pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!
         schemas[index] = store.schema;
     }
     try enable(&db, schemas[0 .. stores.len + 1]);
+}
+
+/// From now on, no trigger fires on this connection.
+pub fn stopTriggers(db: *sqlite.Database) Error!void {
+    if (sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_ENABLE_TRIGGER, @as(c_int, 0), @as(?*c_int, null)) != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
 
 /// Finish an enable that committed `application_id` but crashed before

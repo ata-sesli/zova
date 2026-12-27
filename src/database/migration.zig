@@ -161,7 +161,7 @@ pub const migration_steps = [_]MigrationStep{
     } },
     .{ .from_version = 11, .to_version = 12, .apply = migrateFormat11To12 },
     .{ .from_version = 12, .to_version = 13, .apply = migrateFormat12To13 },
-    .{ .from_version = 13, .to_version = 14, .apply = migrateFormat13To14 },
+    .{ .from_version = 13, .to_version = 14, .apply = migrateFormat13To14, .alters = &.{.{ .table = object_impl.chunks_table, .sql = object_impl.chunks_schema_sql }} },
     .{ .from_version = 14, .to_version = 15, .apply = migrateFormat14To15 },
     .{ .from_version = 15, .to_version = 16, .apply = migrateFormat15To16, .rebuilds = &.{.{ .table = bound_stores_table, .sql = bound_stores_schema_sql }} },
 };
@@ -412,12 +412,14 @@ fn versionText(buffer: *[16]u8, version: u32) []const u8 {
 /// application when a step renames one of Zova's tables: they then name the
 /// old table, which the step drops (#807). Foreign keys keep their text only
 /// if they are off, which SQLite allows only outside a transaction. Off, the
-/// drop also deletes no row of the application by a cascade.
+/// drop also deletes no row of the application by a cascade. No trigger of
+/// the application fires on the steps' own writes, such as the new version.
 const AppNames = struct {
     const c = sqlite.c;
     const settings = [_]struct { op: c_int, value: c_int }{
         .{ .op = c.SQLITE_DBCONFIG_ENABLE_FKEY, .value = 0 },
         .{ .op = c.SQLITE_DBCONFIG_LEGACY_ALTER_TABLE, .value = 1 },
+        .{ .op = c.SQLITE_DBCONFIG_ENABLE_TRIGGER, .value = 0 },
     };
 
     db: *sqlite.Database,
@@ -429,7 +431,7 @@ const AppNames = struct {
         for (settings, &self.before) |setting, *before| {
             if (c.sqlite3_db_config(db.handle, setting.op, @as(c_int, -1), before) != c.SQLITE_OK) return error.SqliteError;
         }
-        self.set(.{ settings[0].value, settings[1].value });
+        self.set(.{ settings[0].value, settings[1].value, settings[2].value });
         return self;
     }
 
@@ -451,10 +453,10 @@ const AppSchema = struct {
     arena: std.heap.ArenaAllocator,
     items: std.ArrayList(Item) = .empty,
 
-    fn read(db: *sqlite.Database, rebuilds: []const MigrationStep.Rebuilt) Error!AppSchema {
+    fn read(db: *sqlite.Database, tables: []const MigrationStep.Table) Error!AppSchema {
         var self: AppSchema = .{ .arena = .init(std.heap.c_allocator) };
         errdefer self.deinit();
-        if (rebuilds.len == 0) return self;
+        if (tables.len == 0) return self;
         const allocator = self.arena.allocator();
         // In the order they were created: SQLite fires triggers by it. An
         // index of a constraint has no text and comes with the table.
@@ -463,8 +465,8 @@ const AppSchema = struct {
             \\where type in ('trigger', 'index') and sql is not null and tbl_name = ?1 collate nocase order by rowid
         );
         defer stmt.deinit();
-        for (rebuilds) |rebuild| {
-            try stmt.bindTextBorrowed(1, rebuild.table);
+        for (tables) |table| {
+            try stmt.bindTextBorrowed(1, table.table);
             while (try stmt.step() == .row) {
                 const sql = stmt.columnText(2);
                 // Zova's own, which the step to format 13 creates.
@@ -472,7 +474,7 @@ const AppSchema = struct {
                 try self.items.append(allocator, .{
                     .kind = try allocator.dupe(u8, stmt.columnText(0)),
                     .name = try allocator.dupe(u8, stmt.columnText(1)),
-                    .table = rebuild.table,
+                    .table = table.table,
                     .sql = try allocator.dupeSentinel(u8, sql, 0),
                 });
             }
@@ -493,8 +495,10 @@ const AppSchema = struct {
     /// cannot create one of them again: an index that needs a collation or
     /// function of the application, or a column that the new table lacks.
     /// Each is tried on an empty table, on a connection without the
-    /// application's functions, as the step has it.
+    /// application's functions, as the step has it. An index on a table that
+    /// a step only alters stays, but its columns must mean the same.
     fn expectCreatable(db: *sqlite.Database, from: u32, path: []const u8) Error!void {
+        try expectIndexNameFree(db, from, path);
         for (&migration_steps) |*step| {
             if (step.from_version < from) continue;
             var on_tables = try read(db, step.rebuilds);
@@ -510,14 +514,48 @@ const AppSchema = struct {
                     return refuse(path, item, reason[0..@min(reason.len, 200)]);
                 };
                 if (try readsOtherwise(item, db, &trial) or try readsOtherwise(item, &trial, db))
-                    return refuse(path, item, "it has a name in double quotes that is a column in only one of the two formats");
+                    return refuse(path, item, one_format_only);
+            }
+        }
+        for (&migration_steps) |*step| {
+            if (step.from_version < from) continue;
+            var on_tables = try read(db, step.alters);
+            defer on_tables.deinit();
+            if (on_tables.items.items.len == 0) continue;
+            var altered = try sqlite.Database.open(":memory:");
+            defer altered.deinit();
+            for (step.alters) |alter| try altered.exec(alter.sql);
+            for (on_tables.items.items) |item| {
+                if (try readsOtherwise(item, db, &altered) or try readsOtherwise(item, &altered, db))
+                    return refuse(path, item, one_format_only);
             }
         }
     }
 
+    const one_format_only = "it has a name in double quotes that is a column in only one of the two formats";
+
+    /// The step to format 13 creates an index, and nothing else may have its
+    /// name. The step to format 11 drops one with the same text. A source of
+    /// format 11 or 12 with this name is not valid.
+    fn expectIndexNameFree(db: *sqlite.Database, from: u32, path: []const u8) Error!void {
+        if (from >= 11) return;
+        var stmt = try db.prepare("select type, name, tbl_name, sql from main.sqlite_schema where name = ?1 collate nocase");
+        defer stmt.deinit();
+        try stmt.bindTextBorrowed(1, object_impl.object_chunks_chunk_hash_index);
+        if (try stmt.step() != .row) return;
+        if (schemaSqlEqual(stmt.columnText(3), object_impl.object_chunks_chunk_hash_index_sql)) return;
+        const err = error.SqliteError;
+        const kind = stmt.columnText(0);
+        const table = stmt.columnText(2);
+        @import("filesystem.zig").setDetail(err, "{s} has the {s} \"{s}\" on the table \"{s}\", but a migration creates an index of Zova's with this name. Nothing was migrated. Drop the {s}, migrate, then create it under another name", .{
+            path, kind, stmt.columnText(1), table[0..@min(table.len, 200)], kind,
+        });
+        return err;
+    }
+
     fn refuse(path: []const u8, item: Item, reason: []const u8) Error {
         const err = error.SqliteError;
-        @import("filesystem.zig").setDetail(err, "{s} has the {s} \"{s}\" on Zova's table {s}, which a migration builds again, but Zova cannot create the {s} again: {s}. Nothing was migrated. Drop the {s}, migrate, then create it in the new database", .{
+        @import("filesystem.zig").setDetail(err, "{s} has the {s} \"{s}\" on Zova's table {s}, which a migration changes, and Zova cannot build the {s} for the new table: {s}. Nothing was migrated. Drop the {s}, migrate, then create it in the new database", .{
             path, item.kind, item.name[0..@min(item.name.len, 200)], item.table, item.kind, reason, item.kind,
         });
         return err;
@@ -853,7 +891,7 @@ pub fn rebindMigrationSet(
     var staged = try sqlite.Database.open(staged_main_path);
     defer staged.deinit();
     // Not the application's change, so none of its triggers fires (#807).
-    if (sqlite.c.sqlite3_db_config(staged.handle, sqlite.c.SQLITE_DBCONFIG_ENABLE_TRIGGER, @as(c_int, 0), @as(?*c_int, null)) != sqlite.c.SQLITE_OK) return error.SqliteError;
+    try cwal_set.stopTriggers(&staged);
 
     var update = try staged.prepare("update _zova_bound_stores set path = ?1 where role = ?2 and name = 'default'");
     defer update.deinit();
