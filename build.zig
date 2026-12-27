@@ -1154,7 +1154,7 @@ pub fn build(b: *std.Build) void {
                 "replicated_prepare_remint_tests",
                 // One standby test and one source test that need the hooks.
                 "replication_standby_tests promotion suite",
-                "promotion: another handle finishes it",
+                "promotion: another handle is Busy",
                 "replication_prepare_source_tests kills suite",
                 "kills: between release and cut",
             },
