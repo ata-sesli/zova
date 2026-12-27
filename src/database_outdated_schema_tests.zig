@@ -401,3 +401,43 @@ test "the tables of a set with one file, before, while and after it has a store"
     try b.unbindVectorStore();
     try askOneFile(&a, &b, 3);
 }
+
+/// `a` resolves a prepared transaction, of `b` or its own, that created a
+/// table in main. Whether its next write uses that table.
+fn resolves(own: bool, stores: bool) !bool {
+    const made = "select count(*) from pragma_index_list('v#', 'main')";
+    var f: Fixture = undefined;
+    try f.init(false);
+    defer f.deinit();
+    if (stores) try f.run(&f.b, "create table vector_store.v#(a)");
+    try testing.expectEqual(@as(i64, 0), try f.number(&f.a, "select count(*) from log"));
+    const by = if (own) &f.a else &f.b;
+    try by.beginPreparable(.{ .writes = &.{.main} });
+    try f.run(by, "create table main.v#(a unique); insert into main.v#(a) values (1)");
+    const xid: zova.PreparedXid = @splat(7);
+    _ = try by.prepareTransaction(xid);
+    if (stores) try testing.expectEqual(@as(i64, 0), try f.number(&f.a, count));
+    _ = try f.a.resolvePrepared(xid, .commit);
+    // A write first: a query reads every file, and notices more.
+    if (stores) try f.run(&f.a, insert) else try f.run(&f.a, "insert into log " ++ made);
+    if (stores) try f.wroteMain() else f.answer = try f.number(&f.a, "select x from log order by rowid desc limit 1");
+    return f.answer == 1;
+}
+
+test "a handle that resolves a prepared transaction uses the tables it created" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |own| {
+        errdefer std.debug.print("its own transaction={}\n", .{own});
+        try testing.expect(try resolves(own, true));
+        try testing.expect(try resolves(own, false));
+    }
+}
+
+test "mutation images-keep-schema: a handle that resolves uses outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "images-keep-schema";
+    defer cwal.fault.mutate = "";
+    // Its own transaction ended with a rollback, after which SQLite loads the
+    // schemas again.
+    try testing.expect(!try resolves(false, true));
+}

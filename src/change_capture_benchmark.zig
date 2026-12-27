@@ -44,10 +44,10 @@
 //!   (one member: they serialize; a Conflict or Busy is retried);
 //! - split: one thread writes `t` in main with the UPDATE as a statement
 //!   outside a transaction (it reads only main), the other puts vectors
-//!   into a bound vector store (another member). A `begin` transaction
-//!   would count the vector member as read and starve behind the vector
-//!   writer's commits (#545), so its retries would measure starvation,
-//!   not the two members committing at once;
+//!   into a bound vector store (another member);
+//! - split_begin: as split, with the UPDATE in a transaction (BEGIN, UPDATE,
+//!   COMMIT). It counts only main as read (#546); before, it counted every
+//!   member and starved behind the vector writer's commits (#545);
 //! - prepared: one writer; each transaction declares main, updates `t`,
 //!   prepares and commits by resolution (two-phase);
 //! - prepared4: as prepared, also updating a row of each of four untracked
@@ -466,7 +466,7 @@ pub fn main(init: std.process.Init) !void {
 
 // ------------------------------------------------------------ CWAL writers
 
-const Scenario = enum { solo, same, split, prepared, prepared4 };
+const Scenario = enum { solo, same, split, split_begin, prepared, prepared4 };
 const mw_ops = 2000;
 const mw_rows = 1000;
 
@@ -702,9 +702,9 @@ fn mwSample(dir: []const u8, scenario: Scenario, tracked: bool, pass: usize, out
     var shared: MwShared = .{ .path = path, .tracked = tracked, .dump = dump };
     var writers: [2]MwWriter = .{
         .{ .kind = if (scenario == .prepared or scenario == .prepared4) .prepared else .table, .index = 0, .extra = if (scenario == .prepared4) 4 else 0, .statement = scenario == .split },
-        .{ .kind = if (scenario == .split) .vectors else .table, .index = 1 },
+        .{ .kind = if (scenario == .split or scenario == .split_begin) .vectors else .table, .index = 1 },
     };
-    const count: usize = if (scenario == .same or scenario == .split) 2 else 1;
+    const count: usize = if (scenario == .same or scenario == .split or scenario == .split_begin) 2 else 1;
     var threads: [2]std.Thread = undefined;
     for (0..count) |i| threads[i] = try std.Thread.spawn(.{}, mwThread, .{ &shared, &writers[i] });
     while (shared.ready.load(.acquire) < count) std.atomic.spinLoopHint();

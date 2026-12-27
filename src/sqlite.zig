@@ -329,6 +329,9 @@ pub const Coordinator = struct {
     /// SQLite is about to read `schema` without starting a statement: a blob
     /// handle or a backup.
     reads_schema: *const fn (context: *anyopaque, schema: []const u8) void,
+    /// Whether the members that the next statements name count as read
+    /// (`countReads`).
+    count_reads: *const fn (context: *anyopaque, on: bool) void,
     /// Set the authorizer the protocol consults after its own checks.
     set_authorizer: *const fn (context: *anyopaque, callback: ?Authorizer, user: ?*anyopaque) void,
     /// Run a `savepoint` statement, `sql`, which starts a transaction when
@@ -832,6 +835,22 @@ pub const Database = struct {
     pub fn rollback(self: *Database) Error!void {
         if (self.coordinator()) |co| if (co.rollback(co.context)) return;
         try self.exec("rollback");
+    }
+
+    /// Whether the members that the next statements name count as read by a
+    /// `begin` transaction (#546). To create a TEMP table, SQLite names every
+    /// database, and for `create … if not exists` it names main if the object
+    /// exists, though it reads no row of them. Off only for such statements of
+    /// Zova: what they learn from a schema is checked at the commit anyway.
+    pub fn countReads(self: *const Database, on: bool) void {
+        if (self.coordinator()) |co| co.count_reads(co.context, on);
+    }
+
+    /// `exec` for SQL that creates and uses TEMP tables only.
+    pub fn execTemp(self: *Database, sql: [:0]const u8) Error!void {
+        self.countReads(false);
+        defer self.countReads(true);
+        try self.exec(sql);
     }
 
     /// Before SQLite reads `schema` in a way that starts no statement.

@@ -41,6 +41,9 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) std.fmt.BufPrin
 
 pub const max_members = 31;
 
+/// A mask that names every slot, whether a member has it or not.
+const all_members: u32 = std.math.maxInt(u32);
+
 /// The mask bit of member slot `s`.
 fn slotBit(s: usize) u32 {
     return @as(u32, 1) << @intCast(s);
@@ -2781,7 +2784,7 @@ fn ioFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv
         if (fault.mutated("no-statement-trace") or fault.mutated("trace-missing-trusted")) return c.SQLITE_NOTFOUND;
         // A statement that uses this database starts.
         if (f.kind == .main_db) if (connFor(f)) |conn| {
-            conn.txn_read |= slotBit(f.member);
+            if (conn.counts_reads) conn.txn_read |= slotBit(f.member);
         };
         return c.SQLITE_NOTFOUND;
     }
@@ -4502,6 +4505,9 @@ pub const Stats = struct {
     /// Times SQLite had loaded a schema again, and every statement had to be
     /// prepared again (`schemasChecked`).
     schema_moves: u64 = 0,
+    /// Files read for their schema, at a begin or for a comparison
+    /// (`pinMembers`).
+    pins: u64 = 0,
     /// Reads outside a cut that failed and were tried again (#644).
     raw_retries: u64 = 0,
     /// Resolutions refused because a member's store identity no longer
@@ -4584,6 +4590,15 @@ pub const Conn = struct {
     /// The same for a set's only member, whose commits change no version
     /// (`soloCommit`): its wal-index header.
     schema_hdr: [48]u8 = @splat(0),
+    /// The changes counted (`Data.schema_gen`) when SQLite had the schema of
+    /// every member as in its file, and the membership then. As long as both
+    /// are the same no file is read to compare them, whatever rows other
+    /// handles commit. Null if not known, and for a set with one member,
+    /// whose commits count nothing (`soloCommit`).
+    schemas_at: ?struct { gen: u32, generation: u64 } = null,
+    /// SQLite goes on reading some member as it was before the versions the
+    /// transaction noted (`keepViews`).
+    views_old: bool = false,
     /// `zova_schema_loads` when the statements were last known to fit.
     /// A detach takes its database out of that number, so it sets this to
     /// one that no sum has.
@@ -4592,6 +4607,9 @@ pub const Conn = struct {
     /// that names the member started, or `readsSchema`. Until the begin is
     /// complete, and if this is not known, all of them.
     txn_read: u32 = all_members,
+    /// Off while a statement of Zova names databases that it does not read
+    /// (`sqlite.Database.countReads`).
+    counts_reads: bool = true,
     /// SQLite reports each statement that starts (`SQLITE_FCNTL_TRACE`).
     traces_statements: bool = false,
     /// `Data.schema_gen` when the transaction began.
@@ -10296,6 +10314,7 @@ pub const Conn = struct {
             if (!conn.inCut(i)) continue;
             if (i != 0 and gap_us != 0) os.sleepUs(gap_us);
             var buf: [96]u8 = undefined;
+            conn.stats.pins += 1;
             const sql = bufPrintZ(&buf, "select 1 from {s}.sqlite_schema limit 0", .{conn.schemas[i]}) catch return error.Io;
             try conn.stepCached(&conn.pin_stmts[i], sql, null);
             test_delay.hitm("pin-m", i);
@@ -10312,15 +10331,20 @@ pub const Conn = struct {
     fn checkSchemas(conn: *Conn, header: ?[48]u8) Error!void {
         if (fault.mutated("schema-unchecked")) return;
         const moved = conn.schemasMoved();
-        const all = conn.cut_mask;
-        conn.cut_mask &= moved;
-        defer conn.cut_mask = all;
-        if (moved != 0) try conn.pinMembers(0);
+        if (moved != 0) {
+            const all = conn.cut_mask;
+            conn.cut_mask &= moved;
+            defer conn.cut_mask = all;
+            try conn.pinMembers(0);
+        }
         conn.schemasChecked(header);
     }
 
     /// The members that changed since `schemasChecked`.
     fn schemasMoved(conn: *Conn) u32 {
+        if (conn.schemas_at) |at| {
+            if (at.gen == conn.cut_schema and at.generation == conn.generation and !conn.views_old) return 0;
+        }
         var moved: u32 = 0;
         for (0..max_members) |m| {
             if (conn.has(m) and (conn.schema_ver[m] != conn.cut_ver[m] or conn.cut_ver[m] == unknown_view)) moved |= slotBit(m);
@@ -10328,7 +10352,17 @@ pub const Conn = struct {
         if (conn.onlyHeader()) |header| if (!std.mem.eql(u8, &header, &conn.schema_hdr)) {
             moved |= conn.present;
         };
+        if (moved == 0) conn.noteSchemas();
         return moved;
+    }
+
+    /// SQLite has the schema of each member in the cut as it is there.
+    fn noteSchemas(conn: *Conn) void {
+        const old = conn.views_old and !fault.mutated("old-schemas-noted");
+        const every = conn.cut_mask & conn.present == conn.present or fault.mutated("some-schemas-noted");
+        if (old) conn.schemas_at = null;
+        if (old or !every or @popCount(conn.present) == 1) return;
+        conn.schemas_at = .{ .gen = conn.cut_schema, .generation = conn.generation };
     }
 
     /// The live header of a set's only member.
@@ -10344,11 +10378,21 @@ pub const Conn = struct {
             if (conn.inCut(m)) conn.schema_ver[m] = conn.cut_ver[m];
         }
         conn.schema_hdr = header orelse @splat(0);
+        conn.noteSchemas();
         const loads = zova_schema_loads(conn.db.?);
         if (loads == conn.schema_loads) return;
         conn.schema_loads = loads;
         conn.stats.schema_moves += 1;
         if (!fault.mutated("statements-unexpired")) zova_expire_statements(conn.db.?);
+    }
+
+    /// Member m's schema is about to change without SQLite noticing: the next
+    /// transaction compares it again.
+    fn forgetSchema(conn: *Conn, m: usize) void {
+        if (fault.mutated("images-keep-schema")) return;
+        conn.schema_ver[m] = unknown_view;
+        conn.schema_hdr = @splat(0);
+        conn.schemas_at = null;
     }
 
     /// SQLite helpers (`zova_sqlite.c`).
@@ -11170,6 +11214,7 @@ pub const Conn = struct {
     /// in `mask` that it holds as it was (#679). Note those versions instead;
     /// returns whether one of them is not the current one.
     fn keepViews(conn: *Conn, mask: u32) bool {
+        conn.views_old = false;
         if (fault.mutated("held-view-unchecked")) return false;
         const read = conn.membersRead() & mask;
         var changed = false;
@@ -11178,6 +11223,7 @@ pub const Conn = struct {
             conn.cut_ver[m] = conn.view_ver[m];
             changed = true;
         }
+        conn.views_old = changed;
         return changed;
     }
 
@@ -11371,6 +11417,7 @@ pub const Conn = struct {
     /// each member's `ver`, the open windows and the fenced members, under
     /// one unchanged `seq`.
     fn takeVersions(conn: *Conn) void {
+        conn.views_old = false;
         const p = conn.snap.?;
         while (true) {
             const s1 = conn.evenSeq();
@@ -11650,7 +11697,7 @@ pub const Conn = struct {
             }
         }
         conn.pageLock();
-        while (single and marked(conn.view(), partial_flag) != null) {
+        while (single and !fault.mutated("partial-fence-ignored") and marked(conn.view(), partial_flag) != null) {
             conn.pageUnlock();
             if (!conn.awaitPartials(deadline)) return 1;
             conn.pageLock();
@@ -11960,6 +12007,9 @@ pub const Conn = struct {
         if (bump and conn.hook_marks & schema_flag != 0) {
             // As `schema_ver`: its own change is no news to this handle.
             if (conn.cut_schema == d.schema_gen) conn.cut_schema +%= 1;
+            if (conn.schemas_at) |*at| if (at.gen == d.schema_gen) {
+                at.gen +%= 1;
+            };
             if (!fault.mutated("schema-uncounted-owner")) countSchema(d, conn.hook_marks);
         }
         // The commit's membership change becomes visible with it (#295).
@@ -13733,7 +13783,10 @@ pub const Conn = struct {
     /// through the page module, and truncate each member to its final size.
     fn applyImages(conn: *Conn, sc: *const Sidecar) Error!void {
         var pages: [max_members]u32 = @splat(0);
-        for (sc.members[0..sc.nmembers]) |m| pages[m.slot] = try conn.pageCount(m.slot);
+        for (sc.members[0..sc.nmembers]) |m| {
+            pages[m.slot] = try conn.pageCount(m.slot);
+            conn.forgetSchema(m.slot);
+        }
         if (!conn.page_apply_registered) {
             if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
             conn.page_apply_registered = true;

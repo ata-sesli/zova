@@ -184,7 +184,7 @@ pub fn begin(db: *sqlite.Database, owner: []const u8) Error!Scope {
     {
         var temporary = try TemporaryWriteScope.begin(db);
         defer temporary.end();
-        try db.exec("create temp table if not exists _zova_plugin_generations(owner text primary key, generation integer not null)");
+        try db.execTemp("create temp table if not exists _zova_plugin_generations(owner text primary key, generation integer not null)");
     }
     if (r.generation == std.math.maxInt(i64)) return error.InvalidArgument;
     r.generation += 1;

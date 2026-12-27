@@ -1192,6 +1192,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .footprint_violation = footprintViolation,
         .denied_reason = deniedReason,
         .reads_schema = readsSchema,
+        .count_reads = countReads,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
@@ -2180,6 +2181,10 @@ fn deniedReason(context: *anyopaque) ?[:0]const u8 {
 
 fn readsSchema(context: *anyopaque, schema: []const u8) void {
     connFrom(context).readsSchema(schema);
+}
+
+fn countReads(context: *anyopaque, on: bool) void {
+    connFrom(context).counts_reads = on;
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {
