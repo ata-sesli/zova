@@ -63,6 +63,11 @@ pub const MigrationStep = struct {
     from_version: u32,
     to_version: u32,
     apply: *const fn (db: *sqlite.Database) Error!void,
+    /// Tables whose rows the step copies into a new table before it drops the
+    /// old one. A row that the old table lost, and only its indexes still
+    /// show, would be gone without an error, so `checkStagedCopy` always
+    /// checks a file with one of these tables first.
+    rebuilds: []const []const u8 = &.{},
 };
 
 pub const bound_object_store_role = "object_store";
@@ -613,7 +618,9 @@ pub const RestoreOptions = struct {
 
 /// Options for `migrateDatabase`.
 pub const MigrateOptions = struct {
-    /// Open and validate the migrated destination set after copying.
+    /// Open and validate the migrated destination set after copying. Without
+    /// it, a source file in which a step builds a table again from its rows is
+    /// still checked for damage first.
     verify: bool = true,
     /// Receives copy, migrate, verify, and publish progress. The event after
     /// the destination main database is published follows the commit, so an

@@ -41,7 +41,8 @@ zova migrate app.zova app-2.zova
 3. **Migrate.** Bound stores are copied too, each to a new file beside the
    destination: `app-2.objects.zova`, `app-2.vectors.zova`, `app-2.graphs.zova`.
    They keep working without a name in your code, because they become the stores
-   named `default`.
+   named `default`. A damaged file is refused with `ZOVA_CORRUPT`, and the
+   message names it: restore that file from a backup first.
 4. **Point the application at the new file,** and keep the old files until you
    are satisfied. There is no way back from a 2.0 file to 1.x.
 

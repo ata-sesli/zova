@@ -845,6 +845,11 @@ enum {
     ZOVA_RESTORE_STORE_FILES = 1u << 1
 };
 
+/*
+ * ZOVA_MIGRATE_NO_VERIFY skips the verification of the migrated copy. A source
+ * file in which a format step builds a table again from its rows is checked for
+ * damage all the same (ZOVA_CORRUPT); see docs/storage-compatibility.md.
+ */
 enum {
     ZOVA_MIGRATE_NO_VERIFY = 1u << 0
 };
