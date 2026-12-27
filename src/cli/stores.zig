@@ -222,6 +222,9 @@ pub fn graphStoreCommand(
     }
 }
 
+/// Tests set this to run after a successful bind, before its result is read.
+pub var bound_hook: ?*const fn () void = null;
+
 /// bind, info and unbind of a store of `kind`: the store `--name` names, or
 /// `default` without it. info without `--name` lists every store of the kind
 /// (#299).
@@ -248,12 +251,16 @@ fn storeAction(
             var db = openDatabaseWithOptions(ctx, main_z, .{}) catch |err| return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, openErrorFormat);
             defer db.deinit();
             db.bindNamedStore(kind, name, store_z) catch |err| {
-                if (err == error.BoundStoreExists and !try kindHasStore(&db, allocator, kind)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, role, main_path, store_path);
+                if (err == error.BoundStoreExists and !(kindHasStore(&db, allocator, kind) catch true)) return boundStoreMigrationRequiredFormat(stderr, command_name, parsed.format, role, main_path, store_path);
                 return readWriteErrorFormat(stderr, command_name, parsed.format, main_path, err, objectStoreErrorFormat);
             };
-            var info = (try db.namedStoreInfo(allocator, kind, name)).?;
-            defer info.deinit(allocator);
-            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, info.path, info.store_id, false, true, null);
+            if (@import("builtin").is_test) if (bound_hook) |hook| hook();
+            // The bind is done, whatever this read finds: another process can
+            // have unbound the store, or bound another one by its name (#796).
+            var info = db.namedStoreInfo(allocator, kind, name) catch null;
+            defer if (info) |*store| store.deinit(allocator);
+            const store_id: ?[]const u8 = if (info) |store| if (std.mem.eql(u8, store.path, store_path)) store.store_id else null else null;
+            try writeObjectStoreSuccess(stdout, parsed.format, command_name, main_path, store_path, store_id, false, true, null);
         },
         .info => {
             var db = openDatabaseWithOptions(ctx, main_z, .{ .read_only = true }) catch |err| return openErrorFormat(stderr, command_name, parsed.format, err);

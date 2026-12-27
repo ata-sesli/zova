@@ -11,6 +11,8 @@ pub const zova_exe_path = cli_options.zova_exe_path;
 /// The CHECK-constraint reader of `check --deep` and `doctor`, exported for
 /// tests/cli.zig.
 pub const check_constraints = @import("cli/check_constraints.zig");
+/// Exported for the hook that tests/cli.zig sets.
+pub const stores = @import("cli/stores.zig");
 
 const CommandContext = @import("cli/types.zig").CommandContext;
 const ExitCode = @import("cli/common.zig").ExitCode;

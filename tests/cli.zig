@@ -3223,6 +3223,81 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
     }
 }
 
+/// Another handle's work between a bind and the report of its result (#796).
+const AfterBind = struct {
+    var main: [:0]const u8 = undefined;
+    var other: [:0]const u8 = undefined;
+    var kind: zova.StoreKind = undefined;
+    var replace: bool = undefined;
+    var failure: ?anyerror = null;
+
+    fn run() void {
+        failure = null;
+        change() catch |err| {
+            failure = err;
+        };
+    }
+
+    /// Unbind the store and, with `replace`, bind another by the same name.
+    fn change() !void {
+        var db = try zova.Database.open(main);
+        defer db.deinit();
+        try db.unbindNamedStore(kind, "late");
+        if (replace) try db.bindNamedStore(kind, "late", other);
+    }
+};
+
+test "cli bind reports the bind when another handle unbinds the store at once (#796)" {
+    cli.stores.bound_hook = AfterBind.run;
+    defer cli.stores.bound_hook = null;
+    for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| for ([_]bool{ false, true }) |replace| {
+        errdefer std.debug.print("{s}, another store bound: {}\n", .{ @tagName(kind), replace });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "late-main.zova");
+        const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "late-store.zova");
+        const other_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "late-other.zova");
+        const group = switch (kind) {
+            inline else => |tag| @tagName(tag) ++ "-store",
+        };
+        {
+            var db = try zova.Database.create(main_path);
+            db.deinit();
+        }
+        for ([_][:0]const u8{ store_path, other_path }) |path| switch (kind) {
+            .object => try zova.createObjectStore(path),
+            .vector => try zova.createVectorStore(path),
+            .graph => try zova.createGraphStore(path),
+        };
+        AfterBind.main = main_path;
+        AfterBind.other = other_path;
+        AfterBind.kind = kind;
+        AfterBind.replace = replace;
+        for ([_]bool{ false, true }) |json| {
+            var bind = try runCli(if (json) &.{ "zova", group, "bind", "--json", "--name", "late", main_path, store_path } else &.{ "zova", group, "bind", "--name", "late", main_path, store_path });
+            defer bind.deinit();
+            if (AfterBind.failure) |err| return err;
+            try expectCliCode(&bind, 0);
+            try std.testing.expectEqualStrings("", bind.stderr);
+            try std.testing.expect(std.mem.indexOf(u8, bind.stdout, "store_id") == null);
+            if (json) {
+                var report = try parseJson(bind.stdout);
+                defer report.deinit();
+                try expectJsonString(report.value.object, "status", "ok");
+                try expectJsonString(report.value.object, "path", store_path);
+                try expectJsonBool(report.value.object, "bound", true);
+            } else {
+                var line: [std.fs.max_path_bytes + 16]u8 = undefined;
+                try expectContains(bind.stdout, try std.fmt.bufPrint(&line, "\npath: {s}\nbound: true\n", .{store_path}));
+            }
+            var db = try zova.Database.open(main_path);
+            defer db.deinit();
+            if (replace) try db.unbindNamedStore(kind, "late");
+        }
+    };
+}
+
 test "cli check without --deep names every store with a malformed epoch, and checks nothing else of Zova's (#466)" {
     if (!try cwalBuild()) return;
     var tmp = std.testing.tmpDir(.{});
