@@ -1768,7 +1768,9 @@ test "R6 mutation no-root-check: the marker-only image is rolled back with a sta
     registerOnce();
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
-    cwal.fault.mutate = "no-root-check";
+    // Recovery looks again after it dropped a commit (#630), and would refuse
+    // the stale marker at once.
+    cwal.fault.mutate = "no-root-check,recovered-once";
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var image: Paths = .{};
