@@ -4382,6 +4382,9 @@ test "cli check without --deep names every store with a malformed epoch, and che
     try expectContains(deep.stderr, "issue_count: 12\n");
     try expectContains(deep.stderr, "bound_store_issues: 11\n");
     try expectContains(deep.stderr, "chunk_issues: 1\n");
+    // The first issue follows its heading, whatever else the report counts.
+    try expectContains(deep.stderr, "check_constraints: ");
+    try expectContains(deep.stderr, "\nissues:\n  area=");
     var check = try runCli(&.{ "zova", "check", "--json", main_path });
     defer check.deinit();
     errdefer std.debug.print("{s}\n", .{check.stderr});

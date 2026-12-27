@@ -442,7 +442,6 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
         \\graph_issues: {d}
         \\error_issues: {d}
         \\issues_truncated: {}
-        \\issues:
         \\
     , .{
         if (report.issue_count != 0) "failed" else "incomplete",
@@ -471,6 +470,7 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
     if (report.issue_counts.extension != 0) {
         try stderr.writeAll("extension issues: detected\n");
     }
+    try stderr.writeAll("issues:\n");
     try writeIssueLinesText(stderr, report.issues);
     if (report.issue_counts.extension != 0) {
         try stderr.writeAll("suggested_actions:\n");
