@@ -1103,7 +1103,7 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
         try testing.expectError(error.Misuse, handle.apply(0));
         applied = handle.positions().applied;
     }
-    try testing.expectError(error.Busy, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
     try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
     var handle = try replication.Standby.open(a, fixture.main);
     try testing.expectEqual(applied, try handle.promote());
@@ -1114,41 +1114,33 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
     try testing.expect(!try hasVector(&db, "one", "b"));
 }
 
-/// Another handle that gets in while `promote` has let the standby go.
+/// Another handle that comes while `promote` has closed the standby's files.
 const Second = struct {
     var main: [:0]const u8 = "";
-    /// Its own `promote` passes the same point.
-    var entered = false;
-    var promoted: ?replication.Position = null;
-    var failed: ?anyerror = null;
+    var result: ?anyerror = null;
 
-    fn promoteOnce(name: []const u8) void {
-        if (entered or !std.mem.eql(u8, name, "promote-released")) return;
-        entered = true;
-        if (run()) |p| promoted = p else |err| failed = err;
-    }
-
-    fn run() !replication.Position {
-        var handle = try replication.Standby.open(testing.allocator, main);
-        return handle.promote();
+    fn openOnce(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "promote-released")) return;
+        var handle = replication.Standby.open(testing.allocator, main) catch |err| {
+            result = err;
+            return;
+        };
+        handle.close();
     }
 };
 
-test "promotion: another handle finishes it while the first has closed the standby's files, and both return the same position (#304)" {
+test "promotion: another handle is Busy while the first has closed the standby's files, and has none of them open then (#304, #804)" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
     var fixture: ZovaStandby = undefined;
     try fixture.init(true);
     defer fixture.deinit();
     Second.main = fixture.main;
-    Second.entered = false;
-    Second.promoted = null;
-    Second.failed = null;
-    cwal.test_delay.point_hook = Second.promoteOnce;
+    Second.result = null;
+    cwal.test_delay.point_hook = Second.openOnce;
     defer cwal.test_delay.point_hook = null;
     var handle = try replication.Standby.open(testing.allocator, fixture.main);
-    const promoted = try handle.promote();
-    if (Second.failed) |err| return err;
-    try testing.expectEqual(promoted, Second.promoted orelse return error.HookNotReached);
+    _ = try handle.promote();
+    try testing.expectEqual(error.Busy, Second.result orelse return error.HookNotReached);
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
     var db = try Database.open(fixture.main);
     defer db.deinit();

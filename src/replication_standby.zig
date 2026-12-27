@@ -454,8 +454,9 @@ pub const Applier = struct {
     /// 5. The page's marker counter passes the floor (`raiseMarkerCounter`);
     ///    the connection and the files in `<main>-standby` close, which
     ///    releases the standby's lock: Windows renames no directory with an
-    ///    open file in it (#304). Another handle that opens the standby now
-    ///    can only finish this promotion.
+    ///    open file in it (#304). The set stays held alone until step 8 is
+    ///    done (`cwal.Conn.closeAlone`), so that an open can tell this
+    ///    promotion from one that a crash stopped (#804).
     /// 6. `<main>-standby` is renamed `<main>-stores`, which ends the replica
     ///    role, and the parent directory is synced. The next open has the
     ///    set alone and rebuilds the prepares' holds from their files.
@@ -509,9 +510,12 @@ pub const Applier = struct {
         if (late) try self.writePrepares(&node);
         raiseMarkerCounter(conn, node.marker_floor);
         alone = false;
-        try conn.releaseAlone();
         const wait_ms = conn.wait_ms;
-        conn.close();
+        const early = cwal.fault.mutated("promotion-unlocked");
+        if (early) try conn.releaseAlone();
+        const alive = if (early) -1 else conn.closeAlone();
+        defer if (alive >= 0) os.close(alive);
+        if (early) conn.close();
         self.conn = null;
         self.releaseFiles();
         sidecar_module.crashPoint("promote-released");
@@ -979,6 +983,10 @@ pub const Applier = struct {
             .hold_gate = true,
         }) catch |err| {
             if (err != error.OpenAgain) return err;
+            // A promotion gave up the lock that this applier has now, and
+            // renames the directory next, which Windows refuses while a file
+            // in it is open here (#804).
+            if ((promoting(self.main_path) or !sidecar_module.exists(self.main_path)) and !cwal.fault.mutated("standby-waits-for-promotion")) return error.Busy;
             // Only this applier's lock lets anyone change what the record
             // says, so nothing has to be read again.
             os.sleepUs(1000);

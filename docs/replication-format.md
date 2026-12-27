@@ -1096,8 +1096,9 @@ Each step is durable before the next:
    `DestinationExists`. Each transaction prepared and unresolved at the
    applied cut is checked (see "Open prepares" below).
 2. The fence `<main>-standby/promote` is created and synced with its
-   directory. While it exists the standby receives and applies nothing,
-   ordinary read-only opens fail with `Busy`, and only `promote` continues.
+   directory. While it exists the standby receives and applies nothing, and
+   only `promote` continues. Ordinary read-only opens fail with `Busy` while
+   the promotion runs, and with `CommitSetNeedsRepair` after a crash ended it.
 3. The prepare file of each of those transactions is written to
    `<main>-prep/<xid>.zprep`: a temporary file, synced, then renamed, then
    `<main>-prep` and its parent directory synced.
@@ -1120,6 +1121,12 @@ Each step is durable before the next:
 8. `apply`, the fence, `envelopes/`, `prepared/` and `members/map` are
    removed from `<main>-stores`. A crash can leave them behind, and nothing reads them.
 
+From step 1 to the end the promoting process holds the set alone
+(`<main>-cwal-alive`, locked exclusively), also after it closed the standby's
+files for step 6. From step 6 on, an open waits until the promotion is done,
+and another `Standby.open` returns `Busy` until step 6. An open that finds an
+unfinished promotion and nobody with that lock knows that it was interrupted.
+
 `promote` returns the promoted cut: the standby's applied position, in the
 history it followed, after the final apply.
 
@@ -1129,7 +1136,7 @@ what is left is what a crash there leaves.
 A crash before step 6 leaves a standby: `Standby.open` followed by `promote`
 finishes the promotion, and writes the same prepare files and node state. Before the fence, the
 standby can also go on receiving and applying. A crash between steps 6 and 7
-leaves role `promoting` with the standby renamed: a reader's open fails with
+leaves role `promoting` with the standby renamed: a reader's open then fails with
 `CommitSetNeedsRepair`, and a read-write open that has the set alone sets the
 role `promoted`, with the prepares' holds in place. After step 7,
 `Standby.open` fails with `ReplicationNeedsBootstrap` because the set is

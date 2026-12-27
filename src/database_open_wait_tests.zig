@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 const replication = @import("replication.zig");
 const standby_tests = @import("replication_standby_tests.zig");
 const test_child = @import("test_child.zig");
@@ -140,7 +141,7 @@ fn openIt(operation: Operation, main: []const u8, read_only: bool) !void {
     defer testing.allocator.free(main_z);
     var db = Database.openWithOptions(main_z, .{ .read_only = read_only, .busy_timeout_ms = 100 }) catch |err| {
         // A standby opens no reader from the promotion's fence on.
-        if (operation == .promote and err == error.Busy) return;
+        if (operation == .promote and read_only and err == error.Busy) return;
         return err;
     };
     defer db.deinit();
@@ -221,8 +222,6 @@ test "#791 an open beside an operation that holds the set alone waits for it" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (std.enums.values(Operation)) |operation| for ([_]bool{ true, false }) |read_only| {
         if (!operation.holdsAlone()) continue;
-        // Only its applier writes a standby.
-        if (operation == .promote and !read_only) continue;
         for ([_]bool{ false, true }) |one_process| {
             errdefer std.debug.print("case {t} read_only={} one_process={}\n", .{ operation, read_only, one_process });
             if (!try beside(operation, read_only, one_process, "")) return error.WaitsForever;
@@ -333,15 +332,13 @@ fn steps(operation: Operation) []const []const u8 {
         .enable => &.{ "repl_enable_switch", "repl_enable_checkpoints", "repl_enable_protect_store", "repl_enable_protect_main", "repl_enable_state" },
         .disable => &.{ "repl_disable_role", "repl_disable_state", "repl_disable_checkpoints", "repl_disable_unprotect_store", "repl_disable_unprotect_main" },
         .remint => &.{ "repl_remint_invalidate", "repl_remint_mint", "repl_remint_restart", "repl_remint_start" },
-        // At "promote-retire" the set lacks its last mark, and a reader takes
-        // the promotion for an interrupted one: no lock tells them apart.
-        .promote => &.{ "promote-fence", "promote-prepares", "promote-state", "promote-released", "promote-promoted" },
+        .promote => &.{ "promote-fence", "promote-prepares", "promote-state", "promote-released", "promote-retire", "promote-promoted" },
         else => unreachable,
     };
 }
 
 /// An open begins at every step of `operation`.
-fn everyStep(operation: Operation, read_only: bool) !void {
+fn everyStep(operation: Operation, read_only: bool, mutation: []const u8) !void {
     var fixture: Fixture = undefined;
     try fixture.init(operation);
     defer fixture.deinit();
@@ -350,7 +347,7 @@ fn everyStep(operation: Operation, read_only: bool) !void {
     var list: std.Io.Writer = .fixed(&buffer);
     for (points, 0..) |point, i| try list.print("{s}{s}", .{ if (i == 0) "" else ",", point });
     var holder = try cwal_child.spawn(run, .{ operation, fixture.main, fixture.moved }, .{ .env = &.{
-        .{ "CWAL_PAUSE", list.buffered() }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "h" },
+        .{ "CWAL_PAUSE", list.buffered() }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "h" }, .{ "CWAL_MUTATE", mutation },
     } });
     var holder_open = true;
     defer if (holder_open) holder.kill();
@@ -382,10 +379,98 @@ fn everyStep(operation: Operation, read_only: bool) !void {
 test "#791 an open at any step of an operation that holds the set alone reports nothing of it" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]Operation{ .relocate, .enable, .disable, .remint, .promote }) |operation| for ([_]bool{ true, false }) |read_only| {
-        if (operation == .promote and !read_only) continue;
         errdefer std.debug.print("case {t} read_only={}\n", .{ operation, read_only });
-        try everyStep(operation, read_only);
+        try everyStep(operation, read_only, "");
     };
+}
+
+test "#804 mutation promotion-unlocked: a reader takes a running promotion for an interrupted one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.TestExpectedEqual, everyStep(.promote, true, "promotion-unlocked"));
+}
+
+/// `renamed`: the main file is an ordinary set's already.
+fn openStandby(main: []const u8, renamed: bool) !void {
+    try testing.expectError(if (renamed) error.ReplicationNeedsBootstrap else error.Busy, replication.Standby.open(testing.allocator, main));
+}
+
+/// Another handle opens the standby at every step of its promotion: it must
+/// not wait with files of the standby open, which the promotion renames.
+fn standbyBeside(mutation: []const u8) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(.promote);
+    defer fixture.deinit();
+    const points = comptime steps(.promote);
+    var holder = try cwal_child.spawn(run, .{ .promote, fixture.main, fixture.moved }, .{ .env = &.{
+        .{ "CWAL_PAUSE", comptime list: {
+            var text: []const u8 = points[0];
+            for (points[1..]) |point| text = text ++ "," ++ point;
+            break :list text;
+        } },
+        .{ "CWAL_PAUSE_DIR", fixture.dir },
+        .{ "CWAL_LABEL", "h" },
+    } });
+    var holder_open = true;
+    defer if (holder_open) holder.kill();
+    var renamed = false;
+    inline for (points) |point| {
+        errdefer std.debug.print("step {s}\n", .{point});
+        try fixture.reached("h." ++ point);
+        if (comptime std.mem.eql(u8, point, "promote-retire")) renamed = true;
+        var other = try cwal_child.spawn(openStandby, .{ fixture.main, renamed }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        var other_open = true;
+        defer if (other_open) other.kill();
+        if (!try endsWithin(&other, if (mutation.len == 0) 60_000 else 3_000)) return error.WaitsForever;
+        other_open = false;
+        try testing.expectEqual(.finished, try cwal_child.outcome(&other));
+        try fixture.go("h." ++ point);
+    }
+    if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
+    holder_open = false;
+    try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    db.deinit();
+}
+
+test "#804 another handle of a standby does not wait for its promotion" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try standbyBeside("");
+    try testing.expectError(error.WaitsForever, standbyBeside("standby-waits-for-promotion"));
+}
+
+test "#804 a promotion that was killed at any step: what an open says, and that its advice works" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (steps(.promote), 0..) |point, step| {
+        errdefer std.debug.print("killed at {s}\n", .{point});
+        var fixture: Fixture = undefined;
+        try fixture.init(.promote);
+        defer fixture.deinit();
+        try fixture.killed(.promote, point);
+        // The standby is renamed at "promote-retire".
+        const advice: ?[]const u8 = if (step < 4) "was interrupted; open the standby and promote it again" else if (step == 4) "was interrupted; open the set read-write once" else null;
+        if (advice) |text| for (0..2) |_| {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+            const detail = filesystem.takeDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
+            try testing.expect(std.mem.indexOf(u8, detail, text) != null);
+        };
+        if (step < 4) {
+            try testing.expectError(error.ReplicationStandby, Database.openWithOptions(fixture.main, .{}));
+            {
+                cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "dead-promotion-busy" }});
+                defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+                try testing.expectError(error.Busy, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+            }
+            var handle = try replication.Standby.open(testing.allocator, fixture.main);
+            _ = try handle.promote();
+        } else if (step == 4) {
+            var db = try Database.openWithOptions(fixture.main, .{});
+            db.deinit();
+        }
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(fixture.main, .{ .read_only = read_only });
+            db.deinit();
+        }
+    }
 }
 
 test "#791 mutation open-error-unconfirmed: an open reports what it read in the middle of a change" {

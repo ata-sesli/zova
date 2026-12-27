@@ -4552,6 +4552,8 @@ pub const Conn = struct {
     /// until it closes. An open in between would use a changed store whose
     /// acceptance is not saved, and the relocation would then be `Busy`.
     keeps_alive: bool = false,
+    /// `close` leaves the `-alive` file open and puts it here (`closeAlone`).
+    alive_to: ?*c_int = null,
     /// A re-mint over prepares (#489) failed and so did its own
     /// translation back or on: some prepare file may not have the
     /// identities now. The next resolve or re-mint on this handle
@@ -5257,6 +5259,17 @@ pub const Conn = struct {
         try conn.exec(sql);
     }
 
+    /// `close` for a handle that holds the set alone (`holdAlone`) and has more
+    /// to change in its files. No other handle opens the set until the caller
+    /// closes the file that this returns, or its process ends.
+    pub fn closeAlone(conn: *Conn) c_int {
+        var alive: c_int = -1;
+        conn.alone_held = false;
+        conn.alive_to = &alive;
+        conn.close();
+        return alive;
+    }
+
     pub fn close(conn: *Conn) void {
         // `opened_alone` lets ioLock grant SQLite's EXCLUSIVE lock under the
         // gate while the open runs. A close retakes the gate: its checkpoint
@@ -5299,6 +5312,7 @@ pub const Conn = struct {
             if (hooks) snap_model.closed(conn.paths[0]);
         }
         conn.snap = null;
+        if (conn.alive_to) |to| std.mem.swap(c_int, to, &conn.alive_fd);
         // Closing the lock file releases this handle's writer slot and
         // reservations.
         for ([_]*c_int{ &conn.lock_fd, &conn.snap_fd, &conn.alive_fd }) |fd| {

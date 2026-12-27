@@ -2806,7 +2806,7 @@ fn checkPromotion(fixture: *fixtures.ZovaStandby, envelope: []const u8) !bool {
             try testing.expectEqual(@as(i64, 2), try queryInt(&reader, "select count(*) from main._zova_bound_stores"));
         } else |err| {
             try testing.expect(fenced);
-            try testing.expectEqual(error.Busy, err);
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
         }
         try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
         var handle = try replication.Standby.open(a, fixture.main);

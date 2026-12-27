@@ -980,6 +980,8 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
     // A replication standby (#363): read-only handles follow its applier
     // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
     const is_standby = options.read_only and replication_sidecar.exists(path);
+    // A standby being promoted (#365) opens no reader until it is a set.
+    if (is_standby and standby.promoting(path)) return unfinishedPromotion(path, look);
     return openSet(path, options, relocation, look, is_standby) catch |err| {
         // A promotion moves the files whose names this open has read. The
         // one that starts again is `Busy` until they are, then opens the
@@ -989,11 +991,30 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
     };
 }
 
+/// The answer to a reader of a standby whose promotion began: `Busy` while a
+/// process does it, which holds the set alone (`cwal.Conn.closeAlone`).
+/// Without one it was interrupted, and only another promotion ends that
+/// (#804).
+fn unfinishedPromotion(path: [:0]const u8, look: *Look) OpenError {
+    if (!available or mutated("dead-promotion-busy")) return error.Busy;
+    const os = cwal.os;
+    // Under the gate, which `look` may have: a promotion gives the set up for
+    // a moment to take it alone (`cwal.Conn.takeAlone`).
+    const gate = if (look.gate >= 0) -1 else Look.openLockFile(path, "gate") orelse return error.Busy;
+    defer if (gate >= 0) os.close(gate);
+    if (gate >= 0) os.lockFile(gate, .exclusive, .wait) catch return error.Busy;
+    const alive = Look.openLockFile(path, "alive") orelse return error.Busy;
+    defer os.close(alive);
+    os.lockFile(alive, .shared, .no_wait) catch return error.Busy;
+    if (!standby.promoting(path)) return error.OpenAgain;
+    look.confirmed = true;
+    filesystem.setDetail(error.CommitSetNeedsRepair, "a promotion of {s} was interrupted; open the standby and promote it again, as \"zova replication standby promote\" does, to finish it", .{path});
+    return error.CommitSetNeedsRepair;
+}
+
 fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, look: *Look, is_standby: bool) OpenError!*Conn {
     open_detail = null;
     ensureRegistered();
-    // A standby being promoted (#365) opens no reader until it is a set.
-    if (is_standby and standby.promoting(path)) return error.Busy;
     // Test point: a reader found a standby and has read nothing of it yet.
     if (is_standby) cwal.test_delay.hit("standby-found");
     // A standby's reader may recover it, which takes the gate.
@@ -1091,10 +1112,10 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
             continue;
         }
         // A promotion fenced the standby while this handle waited for the
-        // gate (#365): it renames the member files next.
+        // gate (#365), and ended: it holds the set alone. Look again.
         if (standby.promoting(path)) {
             opened.close();
-            return error.Busy;
+            return error.OpenAgain;
         }
         opened.unlockGate();
         break opened;

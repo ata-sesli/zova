@@ -330,9 +330,11 @@ Promotion returns `ZOVA_BUSY`, changing nothing, while a reader has the
 standby open. After a crash or another error (on Windows also `ZOVA_BUSY`
 because another program has one of the standby's files open), open the standby
 and promote again; if opening returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the
-set is already promoted. If a read-only open returns
-`ZOVA_COMMIT_SET_NEEDS_REPAIR`, open the set read-write once, with no other
-handle open, to finish the promotion.
+set is already promoted. While a promotion runs, a read-only open returns
+`ZOVA_BUSY` or waits until it is done. After an interrupted one it returns
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, and its message says how to finish the
+promotion: promote the standby again, or, if the set is already promoted, open
+it read-write once with no other handle open.
 
 A transaction prepared on the source and unresolved at the promoted position
 is prepared on the promoted set too, under the same id. It holds its members
