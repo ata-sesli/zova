@@ -526,21 +526,39 @@ database no longer opens until it has their new paths:
   zova relocate-stores main.zova object-store:default=/new/objects.zova vector-store:images=/new/images.zova
   ```
 
-  Close every handle of the database first. Move a store's `-wal` file, or its
-  `-zwal` file on a set with replication enabled, together with the store, if it has
-  one: it can hold the last commits. The command moves, copies and deletes no
-  file, and it can be repeated. It refuses a file that is not the bound store,
-  a set that still has another copy of the store at the recorded path, and a
-  copy that a commit across several files shows to be older. The other copy may
-  stay if it belongs to the database that this one is a
-  [file copy of](docs/concurrency.md#cross-file-commit-protocol). The command cannot
-  recognize an older copy when only commits of that one store followed; then
-  it prints `proven=false` and a warning for that file, as it does for any file
-  whose size or modification time differs from what Zova left, or whose
-  WAL file still held commits after the last close. An older copy that has the size and the
+  Close every handle of the database first. If a store has a `-wal` or a `-zwal`
+  file beside it, or both, move every one of them together with the store: they can
+  hold the last commits. Do not overwrite one that is already there. The command
+  moves, copies and deletes no file, and it can be repeated. It refuses a file that
+  is not the bound store, a set that still has another copy of the store at the
+  recorded path, and a copy that a commit across several files shows to be older.
+  The other copy may stay if it belongs to the database that this one is a [file
+  copy of](docs/concurrency.md#cross-file-commit-protocol). The command cannot
+  recognize an older copy when only commits of that one store followed; then it
+  prints `proven=false` and a warning for that file, as it does for any file whose
+  size or modification time differs from what Zova left, or whose WAL file still
+  held commits after the last close. An older copy that has the size and the
   modification time of the newest file prints `proven=true`: one made within the
-  same clock tick (15.6 ms on some Windows versions) as the last write, or one
-  whose modification time was set to match.
+  same clock tick (15.6 ms on some Windows versions) as the last write, or one whose
+  modification time was set to match.
+
+  A store may have taken the old name of another one, and two may have swapped
+  their names: name all of them in one call. Each `-wal` and `-zwal` file must be
+  beside the file of its own store. The command refuses one that is beside
+  another store's file and names both stores.
+
+  It also refuses correct names if it cannot tell whose commits such a file
+  holds. That happens after a crash, in four cases: the store's last commit was
+  the one that began or restarted its WAL; the database was opened again, and
+  crashed again before another commit to that store; a relocation was killed
+  before it saved the new paths; or `<main>-cwal-snap` was deleted. Then put every
+  file back at its old name, together with its own `-wal` and `-zwal` files, open
+  and close the database once, and move the files again. A prepared transaction
+  that is still undecided keeps its WAL: resolve it before you close the database.
+
+  If the command finds a WAL at the old name and another one at the new name, it
+  says which of them the store used last, if it can tell. Keep both until the
+  database opens.
 
   If the database refuses to open because a store file was changed or replaced
   outside Zova, and that file is the one to use, give the command the file's

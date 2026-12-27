@@ -129,8 +129,9 @@
 //! from the log, the next batch waits so that the build holds the write
 //! lock at most that share of the time; writers waiting in SQLite's
 //! backoff (sleeps of up to 100 ms) take the lock meanwhile. The pause is
-//! taken before the next batch's transaction, with no lock held. Without
-//! writers there is no pause.
+//! taken before the next batch's transaction, with no lock held. It counts
+//! the ack's whole time, its wait for the lock included. Without writers
+//! there is no pause.
 //!
 //! Every batch checks that the index's catalog row is the one the build
 //! last wrote (name, table and statement) before it writes the b-tree: an

@@ -3766,7 +3766,8 @@ pub const Data = extern struct {
     /// Per slot, bumped when a commit on it ends (its window closes). A
     /// one-member set's commit (`soloCommit`) bumps none.
     ver: [max_members]u64,
-    /// Per slot, the wal-index header saved when its window opened.
+    /// Per slot, the wal-index header saved when its window opened. It stays
+    /// after the window closes, which `hadWal` uses.
     hdr: [max_members][48]u8,
     /// Per writer slot, its commit in flight.
     commit: [max_writers]Entry,
@@ -11580,6 +11581,25 @@ pub const Conn = struct {
             conn.pageUnlock();
         }
         conn.commitEnded();
+    }
+
+    /// Whether the WAL file at `wal` is one of member `m`: its salts are those
+    /// of the header that the window of the member's last commit saved (#827).
+    /// False if nothing shows it: that commit started or restarted the WAL, or
+    /// the member had none since a handle opened the set alone.
+    pub fn hadWal(conn: *Conn, m: usize, wal: [:0]const u8) bool {
+        if (conn.ended == .unknown) return false;
+        const salts = walSalts(wal) orelse return false;
+        return !std.mem.allEqual(u8, &salts, 0) and std.mem.eql(u8, &salts, conn.view().hdr[m][32..40]);
+    }
+
+    /// The salts of the WAL file at `path`; null if it has no frame.
+    fn walSalts(path: [:0]const u8) ?[8]u8 {
+        const fd = os.open(path, .{}) catch return null;
+        defer os.close(fd);
+        var header: [wal_header_size + 1]u8 = undefined;
+        if (os.pread(fd, &header, header.len, 0) != header.len) return null;
+        return header[16..24].*;
     }
 
     fn commitEnded(conn: *Conn) void {
