@@ -1,6 +1,6 @@
 {
   "name": "zova-wasm",
-  "version": "2.0.0-alpha.2",
+  "version": "2.0.0-alpha.3",
   "description": "Zova for browsers: SQL, KV, objects, vectors and graphs in memory or OPFS storage.",
   "type": "module",
   "license": "MIT",

@@ -38,7 +38,7 @@ func TestABIVersionAndStatusNames(t *testing.T) {
 	if major != 2 || minor != 0 || patch != 0 {
 		t.Fatalf("unexpected ABI version: %d.%d.%d", major, minor, patch)
 	}
-	if got := ABIVersion(); got != "2.0.0-alpha.2" {
+	if got := ABIVersion(); got != "2.0.0-alpha.3" {
 		t.Fatalf("unexpected ABI version string: %q", got)
 	}
 	if got := StatusName(StatusOK); got != "ZOVA_OK" {

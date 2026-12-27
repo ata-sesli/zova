@@ -446,7 +446,8 @@ An open does **not** detect:
 - a store file replaced after a process was killed during a checkpoint of that
   file, and any store file replaced after one was killed during a checkpoint of
   the main file, or while it enabled or disabled replication, **if the set was
-  not opened in between**. The first open that finds no other process using the
+  not opened in between**. A close, a bind and an unbind checkpoint the main file
+  too. The first open that finds no other process using the
   set brings the check back when it has recovered the files, also a read-only
   one. It does not if it is killed before that, or cannot write and sync the
   files. While another process still has the set open, the check stays off until
