@@ -987,8 +987,9 @@ size leaves the transaction in doubt.
    it reads and the members it writes (at least one): main, or a bound store
    by kind and name. A member it writes is read too. It waits up to the busy
    timeout for its members and never fails with `Conflict`. A call that
-   reaches an undeclared member fails. `commit` and `rollback` end it as
-   usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
+   reaches an undeclared member fails. So does SQL whose table name, without a
+   schema, now means a table that another handle created in an undeclared
+   member. `commit` and `rollback` end it as usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
    and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
    success its changes are durable but invisible, and every member it
