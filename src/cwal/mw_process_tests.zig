@@ -977,8 +977,12 @@ const Scenario = struct {
     }
 
     /// A refused set: opening it is refused too, and every member still has
-    /// every transaction that was acknowledged.
+    /// every transaction that was acknowledged. As in `directedOutside`, the
+    /// open leaves out the check that comes before what the scenario is about.
     fn checkRefused(sc: *Scenario) !void {
+        const saved = cwal.fault.mutate;
+        cwal.fault.mutate = "live-unseen";
+        defer cwal.fault.mutate = saved;
         var paths: Paths = .{};
         paths.fill(sc.dir, sc.members);
         if (cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = .reader })) |conn| {
@@ -4189,8 +4193,8 @@ test "mw K1 an outside checkpoint of a dead commit is killed (#416)" {
 
 test "mw K2 fence recovery beside a live checkpoint from outside (#416)" {
     try directed("K2 live checkpoint", 3, liveCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
-    try directed("K2 scanned checkpoint", 3, scannedCheckpoint(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
-    try directed("K2 scanned checkpoint, snapshot read", 3, scannedCheckpoint(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+    try directedOutside("K2 scanned checkpoint", 3, scannedCheckpoint(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+    try directedOutside("K2 scanned checkpoint, snapshot read", 3, scannedCheckpoint(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
 }
 
 test "mw K6 a wal-index made anew over a copied dead commit (#416)" {
