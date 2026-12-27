@@ -2,7 +2,8 @@
 
 Design only, for approval. Nothing is built or measured yet. Read on main
 ebcd5d8c (2.0.0-alpha.3). Statements marked "by reading" come from the code,
-not from a run.
+not from a run. Second version: corrected after the review by the verification
+session (outside readers, file size, two refusals, more tests).
 
 ## Summary
 
@@ -10,9 +11,9 @@ not from a run.
   into its own file (the sidecar), and then puts the WALs back to their state
   from before. That last step cuts each WAL durably. After a checkpoint the cut
   removes the whole WAL file's contents and costs about 490 µs.
-- **Proposal: a prepare does not cut the WAL at all.** It only publishes the
-  old end again, as it does today just before the cut. The next write
-  overwrites the leftover frames.
+- **Proposal: a prepare does not cut the WAL,** unless it wrote more than 16 MiB
+  into it. It only publishes the old end again, as it does today just before
+  the cut. The next write overwrites the leftover frames.
 - That is safe because no recovery can accept those frames: a prepare's commit
   frame reaches the disk with a deliberately wrong salt (#401). Kills between
   the sidecar and the rollback already leave exactly such a WAL, and recovery
@@ -95,7 +96,11 @@ either. So a WAL file that is longer than its published end is already normal.
 ## The change
 
 `rollBackMember` gets one more argument: whether the commit is a prepare. If
-so, it skips `cutRolledBack`. Two callers pass it:
+so, it skips `cutRolledBack`, unless the leftover frames exceed the size at
+which an automatic checkpoint empties a WAL (`auto_truncate_factor` times the
+autocheckpoint size: 4000 frames, 16 MiB at the defaults). Both states are
+valid for a later recovery, so it need not know which one was chosen. Two
+callers pass it:
 
 - `preparePhaseTwo`: always a prepare.
 - `recoverFence`: `rec.op & prep_flag != 0`, for a prepare that died or failed
@@ -105,6 +110,17 @@ All else stays: the order of the steps, the wait for readers, the check that
 nothing was checkpointed, the lowered `nBackfillAttempted`, and the refusals.
 `discardUnpublished`, `failedCommit`, and the recovery of a closed set do not
 change.
+
+**Two checks must stop judging by the file's size.** They take a WAL above 32
+bytes for one that holds commits, and would refuse a store after a crash that
+left only frames of a prepare:
+
+- binding a store again after an interrupted unbind that was given up, in a set
+  with replication (`claimedOrphan`, `repairOrphan`);
+- relocating a store that was changed outside Zova (`relocate.zig:236`).
+
+Both will look for a valid commit instead (`walLastCommit` already does this,
+with SQLite's own rules). With a real commit in the WAL they refuse as today.
 
 ### Alternatives
 
@@ -121,15 +137,27 @@ change.
   one in a hundred follows a checkpoint and takes about 0.5 ms longer than the
   others. That extra time should go.
 - **Size of the `-wal` file.** After such a prepare the file keeps its size
-  (about 4 MiB at the default checkpoint size) instead of shrinking to 32
-  bytes. An ordinary commit after a checkpoint leaves the file at that size as
-  well. A TRUNCATE checkpoint and the last close still empty or remove it.
+  instead of shrinking. The leftovers add at most 16 MiB at the defaults,
+  because a larger prepare is still cut. Without that limit one large prepare
+  could leave a large file for a long time: automatic checkpoints count the
+  published frames, not the bytes of the file. A TRUNCATE checkpoint and the last close still empty or remove it.
 - **Contents of the `-wal` file.** The pages of a transaction that was aborted
   stay readable in the raw file until later writes overwrite them. Today they
   are cut off at the prepare. No query can see them. The pages of an ordinary
   transaction that spilled and rolled back stay in the same way today.
 - **Fewer failures.** A failed truncation or sync at this step makes the
   prepare fail today. That failure can no longer happen.
+- **A reader outside Zova, in a rare case.** The documentation allows another
+  SQLite connection, such as the `sqlite3` shell, to read a store while the set
+  is open. If it starts to read in the short time in which the prepare's frames
+  are published, it sees rows that are not decided yet, today as well. Normally
+  the rollback then waits for it. But if all four read marks of the WAL were
+  taken, or the connection cannot write the `-shm` file, the rollback cannot
+  recognise it. Today its reads then fail, because the frames are gone. Without
+  the cut it goes on reading the undecided rows, and once the next write
+  overwrites the frames, it can read **mixed rows without an error**. I found no
+  reliable way to recognise such a reader. Zova's own handles read at a cut that
+  the window protects; test 8 checks this.
 - Nothing else: same results, same errors, same `Busy` cases.
 
 ## What is stored
@@ -162,18 +190,19 @@ the first frame. The database file was synced by the checkpoint before. So the
 store is in its state from before the prepare with the new header, and with the
 old one too, whatever part of the frames reached the disk.
 
-Two code paths look at the size of a WAL file and have to be tested with the
-longer file. By reading, both stay correct:
+Other code that looks at the size of a WAL file has to be tested with the
+longer file. By reading, it stays correct, apart from the two checks above:
 
 - `keepsWalFrames`, `hasFrames` and `requireNoFrames` treat a file above 32
-  bytes as "may hold a commit". Every caller empties the WAL first (TRUNCATE
+  bytes as "may hold a commit". Every other caller empties the WAL first (TRUNCATE
   checkpoint) or treats it as the slower, careful case. SQLite's TRUNCATE
   checkpoint has no shortcut for a WAL without a valid frame.
 - `tornFramesCopied` and `undoAttempted` bound their frames by the published
   numbers, not by the file's end.
 
-**Readers and checkpointers:** nothing changes. Readers use only frames up to
-their snapshot's end, and a checkpoint copies only published ones.
+**Zova's readers and checkpointers:** nothing changes. They use only frames up
+to their snapshot's end, and a checkpoint copies only published ones. For
+readers outside Zova see above.
 **Replication:** the source copies published frames only, and a standby
 receives the open transactions from the sidecars.
 
@@ -197,11 +226,24 @@ cut must fail then.
    WAL. After each: right rows, `integrity_check`, right outcome.
 5. **Leftover frames.** After an abort, commits of one frame up to more frames
    than the prepare had; after each, lose `-shm` and compare the rows.
+   The same with a second, shorter prepare in place of the commits, with a
+   prepare that spilled pages before its commit, and with a crash and an open
+   right after the leftovers.
 6. **Paths that look at the WAL's size.** After an abort that left frames:
-   close and open, unbind, relocate, compact, backup, enable replication, bind
-   of the store by another database.
+   close and open, unbind, relocate, compact, backup, enable and disable
+   replication, dropping lost stores, salvage, bind of the store by another
+   database. The two checks named above each with leftovers only (accepted) and
+   with a real commit (refused).
 7. **From outside.** The WAL emptied or shortened beside a dead prepare is
-   still refused, and nothing is changed.
+   still refused, and nothing is changed. A plain connection commits over the
+   leftovers while the set is closed: its rows are right, and the open reacts
+   as today.
+8. **Readers.** Zova readers of every kind start at each step of the prepare,
+   with all four read marks taken, and read on after the next write has
+   overwritten the frames: never a row of the prepare. A plain connection that
+   can raise its mark makes the rollback wait, as today.
+9. **A large prepare,** just below and just above the limit: file size after
+   it, and after the next checkpoints.
 
 ### Mutations
 
@@ -211,6 +253,8 @@ One for each rule the change relies on; each must be caught by a named test.
 |---|---|
 | `prep-valid-commit-frame` (exists) | the wrong salt; needs a new catch in test 4, where today's cut hides it after the rollback |
 | `prep-cut-kept` | the prepare cuts as before (test 1) |
+| `prep-large-uncut` | the size limit is ignored (test 9) |
+| `leftovers-as-commits` | the two checks judge by the size again (test 6) |
 | `dead-commit-uncut` | an ordinary dead commit is not cut either (existing recovery sweeps) |
 | `fence-prep-as-commit` | the recovery of a dead prepare ignores that it is one and cuts (test 3) |
 | `emptied-wal-trusted` (exists) | an emptied WAL beside a dead prepare is accepted (test 7) |
@@ -243,10 +287,18 @@ leaves its frames" as a new step.
 1. **May a prepared transaction leave its frames in the WAL instead of cutting
    them off?** This changes a rule of crash recovery, but no file format.
    Recommendation: yes.
-2. **For every prepare, or only for one that follows a checkpoint?**
-   Recommendation: every prepare. It is one rule instead of two, and it saves
-   one full sync per store in each prepare on a real disk.
+2. **For every prepare up to 16 MiB, or only for one that follows a
+   checkpoint?** Recommendation: every prepare up to that size. On a real disk
+   this also saves one full sync per store in each ordinary prepare.
 3. **Is it all right that the pages of an aborted prepared transaction stay in
    the raw `-wal` file until they are overwritten?** Ordinary transactions that
    roll back after a spill already do this. Recommendation: yes, with one
    sentence in the documentation.
+4. **Do you accept the rare case of the outside reader?** Another SQLite program
+   that starts reading during a prepare, while all read marks are taken or
+   without write access to the `-shm` file, could read mixed rows without an
+   error; today it gets an error. Zova's own handles are not affected. If you do
+   not accept it, #555 should not be built in this form. Recommendation: accept
+   it and document it, because a program that reads a set from outside already
+   sees undecided rows at that moment. This is a real weakening, so it is your
+   decision.
