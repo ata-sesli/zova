@@ -14,6 +14,7 @@ const Schema = @import("../store_schema.zig").Schema;
 const Error = @import("types.zig").Error;
 const OpenOptions = @import("types.zig").OpenOptions;
 const attachedMetadataU64 = @import("metadata.zig").attachedMetadataU64;
+const readMetDamage = @import("metadata.zig").readMetDamage;
 const attachedMetadataValueAlloc = @import("metadata.zig").attachedMetadataValueAlloc;
 const bound_graph_store_schema_name = @import("types.zig").bound_graph_store_schema_name;
 const bound_object_store_schema_name = @import("types.zig").bound_object_store_schema_name;
@@ -305,7 +306,8 @@ pub fn attachRows(allocator: std.mem.Allocator, db: *sqlite.Database, rows: *con
 /// Compare main's binding row with the attached store in one read
 /// transaction, so another handle's commit cannot fall between the two
 /// reads. Outside WAL mode that transaction sees every file at one commit,
-/// so an epoch mismatch means a wrong or stale store.
+/// so an epoch mismatch means a wrong or stale store. A malformed or unreadable
+/// epoch in the store shows neither, and does not stop the open (#466).
 ///
 /// On a plain WAL set (`isPlainWalSet`) the epochs are not compared: each
 /// file commits, and is read, on its own, so a commit or a crash can leave a
@@ -319,7 +321,11 @@ pub fn validateConfiguredBoundStore(db: *sqlite.Database, expected: *const Bound
     if (row.slot != expected.slot or !std.mem.eql(u8, row.path, expected.path)) return error.BoundStoreInvalid;
     const schema = row.schema();
     try validateAttachedIdentity(db, &row, schema.sqliteName());
-    if (!plain_wal_set and try attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey()) != row.epoch) return error.BoundStoreInvalid;
+    if (!plain_wal_set) {
+        const epoch: ?u64 = attachedMetadataU64(db, schema.sqliteName(), row.kind.epochKey()) catch |err|
+            if (err == error.BoundStoreInvalid or readMetDamage(db, err)) null else return err;
+        if (epoch) |own| if (own < epoch_limit and own != row.epoch) return error.BoundStoreInvalid;
+    }
     try db.rollback();
 }
 
@@ -480,7 +486,7 @@ pub fn updateBoundStoreRow(db: *sqlite.Database, kind: StoreKind, name: []const 
 
 /// A store whose epoch has reached this cannot be written: the counter stays
 /// in the range of an SQLite integer, as in 1.6.
-const epoch_limit: u64 = std.math.maxInt(i64);
+pub const epoch_limit: u64 = std.math.maxInt(i64);
 
 /// The store's own epoch. An error names the store: the rest of it can be
 /// read, so nothing else shows which one is damaged (#466).

@@ -197,6 +197,192 @@ test "planMigration plans every bound store and flags existing destinations like
     try std.testing.expectError(error.DestinationExists, zova.migrateDatabase(source, destination, .{}));
 }
 
+/// The index entry of the store's epoch now names a row that is not there, so
+/// SQLite reports a read of the epoch as Corrupt.
+fn damageEpoch(store_path: [:0]const u8, kind: []const u8) !void {
+    const offset, const page_size = place: {
+        var store = try sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        var stmt = try store.prepare("select (rootpage - 1) * page_size, page_size from sqlite_schema, pragma_page_size where name = 'sqlite_autoindex__zova_meta_1'");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        break :place .{ @as(u64, @intCast(stmt.columnInt64(0))), @as(usize, @intCast(stmt.columnInt64(1))) };
+    };
+    const file = try std.Io.Dir.cwd().openFile(io(), store_path, .{ .mode = .read_write });
+    defer file.close(io());
+    var page: [65536]u8 = undefined;
+    try std.testing.expectEqual(page_size, try file.readPositionalAll(io(), page[0..page_size], offset));
+    var buffer: [16]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buffer, "{s}_epoch", .{kind});
+    const entry = std.mem.indexOf(u8, page[0..page_size], key) orelse return error.NoIndexEntry;
+    try file.writePositionalAll(io(), &.{0x7e}, offset + entry + key.len);
+}
+
+/// Damage in the table itself: the value of `key` is long, and the chain of
+/// pages that holds it is broken.
+fn breakEpochValue(store_path: [:0]const u8, comptime key: []const u8) !void {
+    {
+        var store = try sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        try store.exec("update _zova_meta set value = replace(hex(zeroblob(50000)), '0', '7') where key = '" ++ key ++ "'");
+    }
+    const file = try std.Io.Dir.cwd().openFile(io(), store_path, .{ .mode = .read_write });
+    defer file.close(io());
+    var header: [2]u8 = undefined;
+    _ = try file.readPositionalAll(io(), &header, 16);
+    const stored = std.mem.readInt(u16, &header, .big);
+    const page_size: usize = if (stored == 1) 65536 else stored;
+    var page: [65536]u8 = undefined;
+    var offset: u64 = 0;
+    // The first bytes of such a page name the next one.
+    while (try file.readPositionalAll(io(), page[0..page_size], offset) == page_size) : (offset += page_size) {
+        if (!std.mem.allEqual(u8, page[4..page_size], '7')) continue;
+        return file.writePositionalAll(io(), &.{ 0x7f, 0xff, 0xff, 0xff }, offset);
+    }
+    return error.NoOverflowPage;
+}
+
+test "a store whose epoch cannot be repaired in the copy stops the migration, and names no command that refuses too (#466)" {
+    const Case = struct { stale: bool, err: zova.Error, text: []const u8 };
+    for ([_]Case{
+        .{ .stale = true, .err = error.BoundStoreInvalid, .text = "stale store" },
+        .{ .stale = false, .err = error.Corrupt, .text = "from a backup" },
+    }) |case| {
+        errdefer std.debug.print("stale {}\n", .{case.stale});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        const source = try stageBoundSet(dir, "15");
+        defer std.testing.allocator.free(source);
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.vectors.zova", .{source[0 .. source.len - ".zova".len]}, 0);
+        if (case.stale) {
+            {
+                var store = try sqlite.Database.open(store_path);
+                defer store.deinit();
+                try store.exec("update _zova_meta set value = value + 1 where key = 'vector_epoch'");
+            }
+            try damageEpoch(store_path, "vector");
+        } else try breakEpochValue(store_path, "vector_epoch");
+        const before = try fileSha256(store_path);
+        var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const destination = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{dir}, 0);
+        try std.testing.expectError(case.err, zova.migrateDatabase(source, destination, .{}));
+        const detail = zova.takeErrorDetail(case.err) orelse return error.NoDetail;
+        try std.testing.expect(std.mem.indexOf(u8, detail, case.text) != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, std.fs.path.basename(store_path)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "salvage") == null);
+        try std.testing.expectEqual(before, try fileSha256(store_path));
+        try std.testing.expectEqual(@as(usize, 4), try entryCount(dir));
+    }
+}
+
+test "a read of _zova_meta that failed for another reason is no damage (#466)" {
+    const readMetDamage = @import("database/metadata.zig").readMetDamage;
+    var db = try sqlite.Database.open(":memory:");
+    defer db.deinit();
+    for ([_]anyerror{ error.NoMemory, error.Busy, error.Locked, error.Interrupt, error.CantOpen }) |err| try std.testing.expect(!readMetDamage(&db, err));
+    try std.testing.expect(readMetDamage(&db, error.Corrupt));
+    for ([_]c_int{ sqlite.c.SQLITE_IOERR, sqlite.c.SQLITE_IOERR | (1 << 8), sqlite.c.SQLITE_FULL, sqlite.c.SQLITE_ERROR }) |code| {
+        _ = sqlite.c.sqlite3_set_errmsg(db.handle, code, null);
+        try std.testing.expectEqual(code == sqlite.c.SQLITE_ERROR, readMetDamage(&db, error.SqliteError));
+    }
+}
+
+// One store whose own epoch is damaged used to stop the whole migration.
+test "a store with a malformed epoch migrates with the epoch its database recorded (#466)" {
+    const kinds = [_][]const u8{ "object", "vector", "graph" };
+    const suffixes = [_][]const u8{ "objects", "vectors", "graphs" };
+    const damaged_index = "";
+    const damages = [_][]const u8{
+        damaged_index,
+        "update _zova_meta set value = '9223372036854775807' where key = '{s}_epoch'",
+        "update _zova_meta set value = '18446744073709551615' where key = '{s}_epoch'",
+        "delete from _zova_meta where key = '{s}_epoch'",
+        "update _zova_meta set value = 'not-an-integer' where key = '{s}_epoch'",
+        "update _zova_meta set value = '-1' where key = '{s}_epoch'",
+        "update _zova_meta set value = '' where key = '{s}_epoch'",
+        "update _zova_meta set value = '9223372036854775808' where key = '{s}_epoch'",
+    };
+    inline for (.{ "10", "15" }) |format| {
+        for (kinds, suffixes) |kind, suffix| {
+            inline for (damages) |damage| {
+                errdefer std.debug.print("format {s}, {s}: {s}\n", .{ format, kind, damage });
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+                const source = try stageBoundSet(dir, format);
+                defer std.testing.allocator.free(source);
+                var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.{s}.zova", .{ source[0 .. source.len - ".zova".len], suffix }, 0);
+                var sql_buffer: [256]u8 = undefined;
+                if (damage.len == 0) {
+                    try damageEpoch(store_path, kind);
+                } else {
+                    var store = try sqlite.Database.open(store_path);
+                    defer store.deinit();
+                    try store.exec(try std.fmt.bufPrintSentinel(&sql_buffer, damage, .{kind}, 0));
+                }
+                const recorded = recorded: {
+                    var main = try sqlite.Database.openWithFlags(source, .read_only);
+                    defer main.deinit();
+                    var row = try main.prepare(try std.fmt.bufPrintSentinel(&sql_buffer, "select {s}_epoch from _zova_bound_stores where role = '{s}_store'", .{ kind, kind }, 0));
+                    defer row.deinit();
+                    try std.testing.expectEqual(.row, try row.step());
+                    break :recorded row.columnInt64(0);
+                };
+                try std.testing.expect(recorded > 0);
+                const before = try fileSha256(store_path);
+
+                var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const destination = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{dir}, 0);
+                {
+                    var plan = try zova.planMigration(std.testing.allocator, source, destination, .{}, zova.bundledExtensionRegistry());
+                    defer plan.deinit(std.testing.allocator);
+                    try std.testing.expectEqual(@as(?zova.Error, null), plan.failure);
+                }
+                try zova.migrateDatabase(source, destination, .{});
+                try std.testing.expectEqual(before, try fileSha256(store_path));
+
+                var db = try zova.Database.open(destination);
+                defer db.deinit();
+                var stores = try db.listStores(std.testing.allocator);
+                defer stores.deinit(std.testing.allocator);
+                try std.testing.expectEqual(@as(usize, 3), stores.items.len);
+                for (stores.items) |store| {
+                    if (std.mem.eql(u8, @tagName(store.kind), kind)) try std.testing.expectEqual(@as(u64, @intCast(recorded)), store.epoch);
+                }
+                // The store takes writes again, which a malformed epoch refuses.
+                _ = try db.putObject("after the migration");
+                try db.createVectorCollection("after", .{ .dimensions = 1, .metric = .l2 });
+                try db.createGraph("after");
+            }
+        }
+    }
+}
+
+test "a store whose epoch differs from the recorded one still stops the migration" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    const source = try stageBoundSet(dir, "15");
+    defer std.testing.allocator.free(source);
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.graphs.zova", .{source[0 .. source.len - ".zova".len]}, 0);
+    {
+        var store = try sqlite.Database.open(store_path);
+        defer store.deinit();
+        try store.exec("update _zova_meta set value = value + 1 where key = 'graph_epoch'");
+    }
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const destination = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{dir}, 0);
+    try std.testing.expectError(error.BoundStoreInvalid, zova.migrateDatabase(source, destination, .{}));
+    try std.testing.expectEqual(@as(usize, 4), try entryCount(dir));
+}
+
 test "planMigration runs the same source and bound-store preflight as migrateDatabase" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

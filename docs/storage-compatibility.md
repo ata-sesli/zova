@@ -799,18 +799,48 @@ create table _zova_bound_stores (
   every write to it fails. So does a call that returns
   its epoch, such as `listStores`, unless the epoch is only too large. The error
   names the store. To repair a missing or invalid epoch, unbind the store and
-  bind it again: that sets the epoch to 0 and keeps the store's data.
+  bind it again: that sets the epoch to 0 and keeps the store's data. Do not do
+  so for an epoch that cannot be read: the bind can fail with `Corrupt`, and
+  then the store stays out of the set. Use `zova salvage`.
   `zova check` runs SQLite's `quick_check` first. When that fails, the file has
-  more damage than its epoch, and `check` reports the failure without reading
-  the epochs or naming the store.
+  damage that SQLite notices without reading the epoch, and `check` and
+  `doctor` name the file and stop there.
+  A backup or compact into one file has no store epoch; with `--store-files`
+  the copy keeps a malformed one, and one that cannot be read either stays so in
+  the copy or makes the command fail.
+  `zova salvage` copies a store whose epoch is malformed or cannot be read, and
+  gives every store a new one. It copies nothing out of `_zova_meta`, so it
+  accepts any damage in that table that leaves the store's identity readable.
+  When SQLite's check of the store's whole file fails for that damage, the copy
+  may lack data or hold old data: a page that a disk error replaced by an older
+  version of itself looks sound, only that check can notice it, and it fails
+  already. Salvage then reports `store_file_check_failed` with the store's
+  file, also in a dry run, and calls the set partially recoverable. Every other
+  failed check of a store's file, and every one of main's, stops salvage. A
+  stale page that leaves the file's structure whole is not noticed by any check.
+  A store whose identity cannot be read is not recognized as a store, and every
+  command refuses the set.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind
 order over the roles present (objects, vectors, graphs: 1, 2, 3 when all three
 are bound), and `epoch` takes the row's own kind column, which migration
-preflight has already checked against the store. Store files change only in
-their `format_version`. A file without bound stores changes only in
-`_zova_meta.format_version`.
+preflight has already checked against the store. A store whose own epoch is
+missing, not a whole number from 0 to 9223372036854775806, or cannot be read
+takes the row's value in the migrated copy, and the source stays as it is. A
+valid epoch that differs from the row's still stops the migration with
+`BoundStoreInvalid`. For an epoch that cannot be read, the copy gets a new index
+of `_zova_meta`, and SQLite checks the table. If the epoch can be read then, it
+counts as any other. If the damage is in the table itself, the migration stops
+with `Corrupt`, names the store, and writes nothing. No other command copies a
+1.x set in that state: restore the store from a backup.
+Store files otherwise change only in their `format_version`. A file without
+bound stores changes only in `_zova_meta.format_version`.
+
+`zova migrate` treats the epochs of a format-16 set without CWAL in the same way,
+with one difference: in WAL mode the files of such a set do not commit together,
+so the epochs are not compared, and a store keeps its own valid value. Damage in
+the table itself stops it too, and `zova salvage` copies the set.
 
 Zova 1.x releases classify format 16 as `unsupported_future` and refuse it
 with `UnsupportedFutureFormat`.

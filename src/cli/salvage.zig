@@ -25,6 +25,7 @@ const cli_json_version = @import("common.zig").cli_json_version;
 const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
+const addDamagedStoresIssue = @import("diagnostics.zig").addDamagedStoresIssue;
 const addLeftOutStoresIssue = @import("diagnostics.zig").addLeftOutStoresIssue;
 const leftOutStores = @import("diagnostics.zig").leftOutStores;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
@@ -42,6 +43,9 @@ const openErrorFormat = @import("render.zig").openErrorFormat;
 const parseHex32 = @import("parse.zig").parseHex32;
 const parseSalvageCommandArgs = @import("parse.zig").parseSalvageCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
+const salvageQuickCheck = @import("common.zig").salvageQuickCheck;
+const StoreSlots = @import("common.zig").StoreSlots;
+const takeCheckDetail = @import("common.zig").takeCheckDetail;
 const quoteSqlIdentifierAlloc = @import("common.zig").quoteSqlIdentifierAlloc;
 const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
 const salvageCommandUsageMessage = @import("parse.zig").salvageCommandUsageMessage;
@@ -115,8 +119,12 @@ pub fn salvageCommand(
     };
     defer db.deinit();
 
-    if (quickCheck(&db)) |_| {} else |err| {
-        const report = try diagnosticErrorReport(allocator, parsed.limit, .sqlite, "sqlite_quick_check", @errorName(err));
+    var damaged_stores: StoreSlots = .empty;
+    if (salvageQuickCheck(allocator, &db, &damaged_stores)) |_| {} else |err| {
+        const file = takeCheckDetail(err) orelse "";
+        const detail = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ @errorName(err), if (file.len == 0) "" else ": ", file });
+        defer allocator.free(detail);
+        const report = try diagnosticErrorReport(allocator, parsed.limit, .sqlite, "sqlite_quick_check", detail);
         var summary = try emptyDatabaseSummary(allocator);
         defer summary.deinit(allocator);
         var plan = buildSalvagePlan(summary, report);
@@ -155,6 +163,10 @@ pub fn salvageCommand(
     for (summary.preparedListed()) |entry| foreign_prepares = foreign_prepares or !entry.installed;
     // Nor is one that a commit marker shows to lack a store (#630).
     if (refused_cwal_set and !foreign_prepares and !hasMissingStore(&db)) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
+        report.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    addDamagedStoresIssue(allocator, &db, damaged_stores, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
@@ -960,7 +972,7 @@ fn bindDestinationStores(
     destination: *zova.Database,
     destination_path: [:0]const u8,
 ) !void {
-    var stores = try source.listStores(allocator);
+    var stores = try source.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
 
     const stem = destination_path[0 .. destination_path.len - ".zova".len];
@@ -984,7 +996,7 @@ fn bindDestinationStores(
 /// Whether the source has a bound store not named `default`, which salvage
 /// binds into the destination with `bindDestinationStores`.
 fn hasNamedStores(allocator: std.mem.Allocator, source: *zova.Database) !bool {
-    var stores = try source.listStores(allocator);
+    var stores = try source.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     for (stores.items) |store| {
         if (!std.mem.eql(u8, store.name, zova.default_store_name)) return true;
@@ -1936,7 +1948,7 @@ fn graphTargetReferenceAvailable(
 }
 
 fn verifySalvageDestination(allocator: std.mem.Allocator, destination: *zova.Database) !bool {
-    quickCheck(destination) catch return false;
+    quickCheck(allocator, destination) catch return false;
     var report = runDiagnostics(allocator, destination, 0) catch return false;
     defer report.deinit(allocator);
     return report.issue_count == 0;

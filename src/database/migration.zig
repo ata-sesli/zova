@@ -33,6 +33,9 @@ const format_version = @import("types.zig").format_version;
 const isZovaPath = @import("paths.zig").isZovaPath;
 const magic_value = @import("types.zig").magic_value;
 const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
+const setAttachedMetadataValue = @import("metadata.zig").setAttachedMetadataValue;
+const readMetDamage = @import("metadata.zig").readMetDamage;
+const epoch_limit = @import("bound_stores.zig").epoch_limit;
 const parseFormatVersion = @import("format.zig").parseFormatVersion;
 const classifyFormatVersion = @import("format.zig").classifyFormatVersion;
 const readFormatClassification = @import("format.zig").readFormatClassification;
@@ -457,6 +460,7 @@ pub const MigrateBindingPlan = struct {
     /// True once this attempt exclusively created the staging file; cleanup
     /// only ever removes staging files this attempt owns.
     staged: bool = false,
+    /// The epoch main recorded for the store.
     epoch: u64,
 
     pub fn deinit(self: *MigrateBindingPlan, allocator: std.mem.Allocator) void {
@@ -523,7 +527,9 @@ pub fn collectMigrationBindings(
 
 /// Validate one recorded bound store before any copying: the file must exist,
 /// carry a genuine migratable format-9 schema under its role, and its stored
-/// identity must match the main database's binding row exactly.
+/// identity must match the main database's binding row exactly. A malformed
+/// epoch says nothing about the store's identity or age, so it alone does not
+/// stop the migration (#466); a well-formed one that differs does.
 pub fn validateMigrationStoreBinding(
     binding: *MigrateBindingPlan,
     access: SourceAccess,
@@ -549,10 +555,82 @@ pub fn validateMigrationStoreBinding(
     defer std.heap.c_allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, binding.bound_set_id)) return error.BoundStoreInvalid;
 
-    const epoch_text = (try metadataValueAlloc(std.heap.c_allocator, &store, binding.epoch_key)) orelse return error.BoundStoreInvalid;
-    defer std.heap.c_allocator.free(epoch_text);
-    const stored_epoch = std.fmt.parseInt(u64, epoch_text, 10) catch return error.BoundStoreInvalid;
-    if (stored_epoch != binding.epoch) return error.BoundStoreInvalid;
+    const own = storedEpoch(&store, binding.epoch_key) catch |err| if (readMetDamage(&store, err)) null else return err;
+    if (own) |epoch| if (epoch != binding.epoch) return error.BoundStoreInvalid;
+}
+
+/// The epoch a store file holds, or null when it is missing or one that no
+/// write can count on from.
+fn storedEpoch(store: *sqlite.Database, epoch_key: []const u8) Error!?u64 {
+    const text = (try metadataValueAlloc(std.heap.c_allocator, store, epoch_key)) orelse return null;
+    defer std.heap.c_allocator.free(text);
+    const epoch = std.fmt.parseInt(u64, text, 10) catch return null;
+    return if (epoch < epoch_limit) epoch else null;
+}
+
+/// What main knows about the epoch of a store that is copied.
+pub const RecordedEpoch = struct {
+    key: []const u8,
+    value: u64,
+    /// The store in the source, for messages.
+    store_path: []const u8,
+    /// The files of the source commit together, so another epoch in the store
+    /// means a wrong or stale store. In WAL mode without CWAL they do not.
+    exact: bool,
+    /// Whether `zova salvage` reads the source: it does not before format 16.
+    salvageable: bool,
+};
+
+/// Give the copy of a store whose epoch is malformed or cannot be read the
+/// one main recorded: the migrated set would refuse every write to it
+/// otherwise (#466). SQLite reads the epoch through the index of
+/// `_zova_meta`, so the copy's index is built again first; damage that is
+/// still there afterwards is in the table, and stops the migration.
+pub fn repairCopiedEpoch(copy: *sqlite.Database, recorded: RecordedEpoch) Error!void {
+    if (storedEpoch(copy, recorded.key) catch |err| if (readMetDamage(copy, err)) null else return err) |_| return;
+    rebuildEpoch(copy, recorded) catch |err| {
+        if (err != error.Constraint and !readMetDamage(copy, err)) return err;
+        const advice = if (recorded.salvageable and salvageCopies(copy)) "`zova salvage` copies its data" else "restore the store from a backup, then migrate again";
+        @import("filesystem.zig").setDetail(error.Corrupt, "the {s} in {s} cannot be read, and the damage around it cannot be repaired in a copy, so the set is not migrated and nothing was written; {s}", .{ recorded.key, recorded.store_path, advice });
+        return error.Corrupt;
+    };
+}
+
+/// Whether `zova salvage` copies this store: its file is sound, or only its
+/// `_zova_meta` is damaged (`onlyMetadataFails` in cli/common.zig).
+fn salvageCopies(copy: *sqlite.Database) bool {
+    if (checkFinds(copy, "select 1 from pragma_quick_check where quick_check <> 'ok' limit 1") == false) return true;
+    // An error is SQLite's answer for some damage.
+    if (checkFinds(copy, "select 1 from pragma_quick_check('_zova_meta') where quick_check <> 'ok' limit 1") == false) return false;
+    return checkFinds(copy,
+        \\select 1 from sqlite_schema s, pragma_quick_check(s.name) c
+        \\where s.type = 'table' and s.rootpage > 0 and s.name <> '_zova_meta' and c.quick_check <> 'ok' limit 1
+    ) == false;
+}
+
+/// Whether `sql` returns a row; null if it fails.
+fn checkFinds(db: *sqlite.Database, sql: [:0]const u8) ?bool {
+    var stmt = db.prepare(sql) catch return null;
+    defer stmt.deinit();
+    return (stmt.step() catch return null) == .row;
+}
+
+fn rebuildEpoch(copy: *sqlite.Database, recorded: RecordedEpoch) Error!void {
+    try copy.exec("reindex _zova_meta");
+    if (try storedEpoch(copy, recorded.key)) |own| {
+        if (recorded.exact and own != recorded.value) {
+            @import("filesystem.zig").setDetail(error.BoundStoreInvalid, "the {s} in {s} is {d}, and its database recorded {d}, so it is a wrong or stale store; nothing was written", .{ recorded.key, recorded.store_path, own, recorded.value });
+            return error.BoundStoreInvalid;
+        }
+    } else {
+        if (recorded.value >= epoch_limit) return error.BoundStoreInvalid;
+        var buffer: [20]u8 = undefined;
+        const text = std.fmt.bufPrint(&buffer, "{d}", .{recorded.value}) catch unreachable;
+        try setAttachedMetadataValue(copy, "main", recorded.key, text);
+    }
+    var stmt = try copy.prepare("pragma integrity_check(_zova_meta)");
+    defer stmt.deinit();
+    if (try stmt.step() != .row or !std.mem.eql(u8, stmt.columnText(0), "ok")) return error.Corrupt;
 }
 
 /// Copy one source member forward into a fresh staging file. Migration of the
