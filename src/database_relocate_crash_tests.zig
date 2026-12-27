@@ -687,6 +687,124 @@ test "a store that only main's WAL lists is named too when its file is missing" 
     _ = try db.storeView(.graph, "later");
 }
 
+/// How the set is open, or was closed, when a store's file goes away (#811).
+const Beside = enum { bound_it, checkpointed, reopened, reader, nobody };
+
+test "#811 a missing store file is named whoever has the set open" {
+    // Windows does not rename a file that a handle has open.
+    if (!cwal_set.available or !cwal.hooks or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for (std.enums.values(Beside)) |beside| {
+        errdefer std.debug.print("#811 beside: {s}\n", .{@tagName(beside)});
+        var set = try Set.init();
+        defer set.deinit();
+        const later = try set.path("stores/later.zova");
+        try zova.createGraphStore(later);
+        var other: ?Database = try Database.open(set.main);
+        defer if (other) |*db| db.deinit();
+        try other.?.bindNamedStore(.graph, "later", later);
+        switch (beside) {
+            .bound_it => {},
+            .checkpointed => _ = try other.?.checkpoint(.truncate),
+            .reopened, .reader, .nobody => {
+                other.?.deinit();
+                other = null;
+                if (beside != .nobody) other = try Database.openWithOptions(set.main, .{ .read_only = beside == .reader });
+            },
+        }
+        try set.rename("stores/later.zova", "stores/moved.zova");
+        const before = try listStores(&set);
+        if (beside != .nobody) {
+            cwal.fault.mutate = "missing-store-attached";
+            defer cwal.fault.mutate = "";
+            try testing.expectError(error.SqliteError, Database.open(set.main));
+        }
+        try set.expectMissing(error.NotZovaDatabase, "graph_store \"later\"", later);
+        try testing.expectEqualStrings(before, try listStores(&set));
+        try set.rename("stores/moved.zova", "stores/later.zova");
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(set.main, .{ .read_only = read_only });
+            defer db.deinit();
+            _ = try db.storeView(.graph, "later");
+        }
+    }
+}
+
+/// The names in `stores/`, sorted.
+fn listStores(set: *Set) ![]const u8 {
+    const arena = set.arena.allocator();
+    var dir = try set.tmp.dir.openDir(testing.io, "stores", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    return std.mem.join(arena, "\n", names.items);
+}
+
+test "#811 the only process died after a commit: the missing store is named, and the set needs its file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const run = struct {
+        fn run(main: [:0]const u8) !void {
+            var db = try Database.open(main);
+            try commitPair(&db);
+            test_child.exit(0);
+        }
+    }.run;
+    var child = try cwal_child.spawn(run, .{set.main}, .{});
+    try testing.expectEqual(.finished, try cwal_child.outcome(&child));
+    try set.rename("stores/images.zova", "stores/moved.zova");
+    try set.expectMissing(error.CommitSetNeedsRepair, "vector_store \"images\"", set.images);
+    try set.rename("stores/moved.zova", "stores/images.zova");
+    try set.expectOpens();
+}
+
+/// Moves the store away between the open's check and SQLite's open.
+const LateMove = struct {
+    var set: *Set = undefined;
+    var moved = false;
+
+    fn hit(name: []const u8) void {
+        if (moved or !std.mem.eql(u8, name, "attach-checked")) return;
+        moved = true;
+        set.rename("stores/later.zova", "stores/moved.zova") catch @panic("rename");
+    }
+};
+
+test "#811 a store file that goes away after the check is named too" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const later = try set.path("stores/later.zova");
+    try zova.createGraphStore(later);
+    var other = try Database.open(set.main);
+    defer other.deinit();
+    try startRead(&other);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.bindNamedStore(.graph, "later", later);
+    }
+    try other.rollback();
+    LateMove.set = &set;
+    LateMove.moved = false;
+    cwal.test_delay.point_hook = LateMove.hit;
+    defer cwal.test_delay.point_hook = null;
+    try testing.expectError(error.CantOpen, other.begin());
+    try testing.expect(LateMove.moved);
+    try testing.expect(std.mem.indexOf(u8, other.sqlite_db.errorMessage(), "the graph_store \"later\" is not at its recorded path") != null);
+    // SQLite made no empty file in its place.
+    try testing.expect(!cwal.os.exists(later));
+    try set.rename("stores/moved.zova", "stores/later.zova");
+    try other.begin();
+    try other.rollback();
+}
+
 fn startRead(db: *Database) !void {
     try db.begin();
     var stmt = try db.prepare("select count(*) from t");

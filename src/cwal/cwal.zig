@@ -9643,7 +9643,10 @@ pub const Conn = struct {
                     }
                     // The set's members changed since the listing: a
                     // standby's apply may have removed the file (#594).
-                    if (tries < 8 and conn.pageMembers().generation != listed.generation) continue :refresh;
+                    if (tries < 8 and conn.pageMembers().generation != listed.generation) {
+                        _ = missing.take();
+                        continue :refresh;
+                    }
                     return err;
                 };
             }
@@ -9672,8 +9675,7 @@ pub const Conn = struct {
         // SQLite would only say that it cannot open it, and the claim would
         // leave its lock files where the store was.
         if (id == null and !os.exists(path) and !fault.mutated("missing-store-attached")) {
-            missing.set(path);
-            missing_schema.set(if (conn.replica) "" else schema);
+            conn.setMissing(path, schema);
             return error.Sqlite;
         }
         for (0..max_members) |j| {
@@ -9719,7 +9721,12 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = was_internal;
         var sql_buf: [1200]u8 = undefined;
-        try conn.rawExec(bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ path, conn.id, s, schema }) catch return error.Io);
+        // Test point: the store's file was there, and SQLite has not opened it.
+        test_delay.hit("attach-checked");
+        conn.rawExec(bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ path, conn.id, s, schema }) catch return error.Io) catch |err| {
+            if (err == error.Sqlite and !os.exists(path) and !fault.mutated("missing-store-attached")) conn.setMissing(path, schema);
+            return err;
+        };
         attached = true;
         try conn.rawExec(bufPrintZ(&sql_buf, "pragma {s}.synchronous={s}", .{ schema, conn.synchronous }) catch return error.Io);
         if (conn.cache_pages != 0) try conn.rawExec(bufPrintZ(&sql_buf, "pragma {s}.cache_size={d}", .{ schema, conn.cache_pages }) catch return error.Io);
@@ -9736,6 +9743,11 @@ pub const Conn = struct {
         conn.attach_serial[s] +%= 1;
         conn.stats.attaches += 1;
         conn.log("attached member {d} as {s}", .{ s, schema });
+    }
+
+    fn setMissing(conn: *Conn, path: []const u8, schema: []const u8) void {
+        missing.set(path);
+        missing_schema.set(if (conn.replica) "" else schema);
     }
 
     /// Detach member `s`, outside any transaction, and keep or give up its
@@ -13515,7 +13527,9 @@ pub const Conn = struct {
         // A write member this handle has not attached (a bind's store whose
         // activation died, #295) is attached first; a read-only member of
         // the footprint needs only its reservation.
-        if (rec.wmask & ~conn.present != 0 and conn.resolver != null) conn.refreshMembers(true) catch {};
+        if (rec.wmask & ~conn.present != 0 and conn.resolver != null) conn.refreshMembers(true) catch {
+            _ = missing.take();
+        };
         // The store of a dead activation, which another set claimed since
         // (#710): the commit is incomplete, and only main is put back.
         const taken = if (MemberOp.kindOf(rec.op) == .activate) rec.wmask & ~conn.present & conn.left_alone & slotBit(MemberOp.slotOf(rec.op)) else 0;

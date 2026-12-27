@@ -3052,7 +3052,9 @@ pub fn finishUnbind(conn: *Conn, slot: u8) void {
     if (!available) unreachable;
     _ = conn.checkpointMainFull() catch {};
     if (conn.has(slot)) _ = conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch {};
-    conn.refreshMembers(true) catch {};
+    conn.refreshMembers(true) catch {
+        _ = cwal.missing.take();
+    };
     if (conn.has(slot)) conn.detachMember(slot, .until_checkpoint) catch {};
 }
 
