@@ -2,7 +2,7 @@
 
 Design only, for approval. Nothing is built or measured yet. Read on main
 ebcd5d8c (2.0.0-alpha.3). Statements marked "by reading" come from the code,
-not from a run. Second version: corrected after the review by the verification
+not from a run. third version: corrected after two reviews by the verification
 session (outside readers, file size, two refusals, more tests).
 
 ## Summary
@@ -156,8 +156,13 @@ with SQLite's own rules). With a real commit in the WAL they refuse as today.
   recognise it. Today its reads then fail, because the frames are gone. Without
   the cut it goes on reading the undecided rows, and once the next write
   overwrites the frames, it can read **mixed rows without an error**. I found no
-  reliable way to recognise such a reader. Zova's own handles read at a cut that
-  the window protects; test 8 checks this.
+  reliable way to recognise such a reader.
+- **Zova itself reads this way in two places.** An open database is safe: it
+  reads at a cut that the window protects. But salvage opens each file plainly,
+  also beside another process that has the set open. And a bind that checks
+  whether another database already lists the store opens that database's main
+  file plainly (`listsStoreIn`). It reads only the list of stores, for a moment,
+  and a prepare does not change that list. Both have the same rare case.
 - Nothing else: same results, same errors, same `Busy` cases.
 
 ## What is stored
@@ -241,7 +246,8 @@ cut must fail then.
 8. **Readers.** Zova readers of every kind start at each step of the prepare,
    with all four read marks taken, and read on after the next write has
    overwritten the frames: never a row of the prepare. A plain connection that
-   can raise its mark makes the rollback wait, as today.
+   can raise its mark makes the rollback wait, as today. A bind's check of
+   another database that prepares at that moment gives the right answer.
 9. **A large prepare,** just below and just above the limit: file size after
    it, and after the next checkpoints.
 
@@ -297,8 +303,9 @@ leaves its frames" as a new step.
 4. **Do you accept the rare case of the outside reader?** Another SQLite program
    that starts reading during a prepare, while all read marks are taken or
    without write access to the `-shm` file, could read mixed rows without an
-   error; today it gets an error. Zova's own handles are not affected. If you do
-   not accept it, #555 should not be built in this form. Recommendation: accept
+   error; today it gets an error. Open Zova databases are not affected, but salvaging a
+   set while another process uses it is, and in theory a bind's look into another
+   database. If you do not accept it, #555 should not be built in this form. Recommendation: accept
    it and document it, because a program that reads a set from outside already
    sees undecided rows at that moment. This is a real weakening, so it is your
    decision.

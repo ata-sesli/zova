@@ -1,11 +1,13 @@
 # A `begin` transaction validates only the members it read (#546)
 
-Design note, 2026-12-27, second version. No code yet. Everything here comes from
+Design note, 2026-12-27, third version. No code yet. Everything here comes from
 reading main at `ebcd5d8c` and the bundled SQLite 3.53.4; nothing was run for
 it. Line numbers are from that commit.
 
-The second version adds the schema rule (rule 4). The verification session
-found reads that the first version did not count; they are listed there.
+The second version added the schema rule (rule 4), for reads that the first
+version did not count. The third version changes how that rule works: a counter
+alone let two commits through that overlap in time. Both gaps were found by the
+verification session.
 
 ## The problem
 
@@ -171,8 +173,8 @@ member's bit in a new field `txn_read`, and returns.
   nothing. `Blob.open` (`src/sqlite.zig:1046`) is the only place in the engine
   that calls it. SQLite's backup reads pages directly, and only
   `backupSchemaReporting` (`src/database/backup.zig:491`) uses it. Both tell the
-  coordinator the member (rule 2). I have not checked whether a caller's
-  transaction can reach the backup at all; if not, its rule costs nothing.
+  coordinator the member (rule 2). A backup can run inside a caller's transaction that has only
+  read (`backupTo`).
 - `begin` runs one small statement per member to open the view. `txn_read` is
   therefore set after that: to none, or to all if an older statement is open
   (rule 3).
@@ -180,25 +182,75 @@ member's bit in a new field `txn_read`, and returns.
   built in (`sqlite3_compileoption_used`). If not, every member counts, as
   today. A missing option costs speed and never correctness.
 
-**The schema rule** uses the way that membership changes already take:
+### The schema rule
 
-- The commit hook of a transaction that changed a schema marks its entry on the
-  shared page. SQLite knows whether it did (`DBFLAG_SchemaChange`, read through
-  a small function in `src/zova_sqlite.c`). A reset of the schemas inside the
-  transaction clears that flag, so the engine has to remember it from before.
-- The page update that closes the commit's windows raises a new counter,
-  `schema_generation`. Three places do this for membership changes today: the
-  owner, a death check, and fence recovery.
-- `begin` notes the counter together with its view, and the commit hook of an
-  optimistic transaction compares it under the page lock.
-- The commit of a prepared transaction writes ready-made pages, so SQLite does
-  not know that they change a schema. It is marked if its page 1 has another
-  schema cookie than the base it was prepared on.
+Today every transaction from `begin` keeps a shared reservation on every member
+it did not write, until its commit is visible. So no schema change and no bind
+can overlap its commit. Without these reservations a counter that is compared
+at the commit is not enough:
 
-A schema change whose windows are still open does not count yet. That is
-correct: this transaction then comes before it in the serial order. Nothing
-that has to come after the schema change can have committed, since its
-reservations are held until the windows close.
+- **Two transactions.** T1 sees no `v.t2` and creates `a.t9`; T2 sees no `a.t9`
+  and creates `v.t2`. Both compare the counter before either has raised it, and
+  both commit. Each would have to come before the other.
+- **With a reader.** T1 sees no `v.t2` and writes to `a`. After T1's check, but
+  before its commit is visible, T2 creates `v.t2` and finishes. A reader that
+  begins now sees `v.t2` but not T1's row, so T2 came before T1. But T1 did not
+  see `v.t2`.
+
+Binding and unbinding a store would have the same gap, because a transaction
+that uses only stores would no longer count main.
+
+Below, a **structure change** is a commit that changes a schema, or that binds
+or unbinds a store. Four parts:
+
+1. **A counter,** `schema_generation`, on the shared page. The page update that
+   closes a schema change's windows raises it; the owner, a death check and
+   fence recovery all go through such an update. `begin` (or the `savepoint`
+   that begins a transaction) takes it in the same cut as its view. The commit
+   hook of a transaction compares it under the page lock. Membership has its
+   counter already.
+2. **A structure change marks its entry** on the shared page. While a marked
+   entry or a marked fence is there, the commit of a transaction gets
+   `Conflict`. The commit of a transaction that does not count every member is
+   marked as such, too.
+3. **A structure change does not overlap such a commit.**
+   - Inside `begin`, a transaction that changed a schema counts every member, as
+     today. Every other writer holds an exclusive reservation on some member, so
+     the reservations keep them apart. Nothing new is needed.
+   - A single statement such as `create table`, a bind or unbind, a declared
+     transaction with a limited footprint and a prepared transaction's commit do
+     not reserve every member. Their hook waits until no commit of part 2 is in
+     progress, up to the busy timeout, before it takes the page lock. It checks
+     again under the lock. The wait is for a commit in progress only, never for a
+     transaction that is merely open. A commit in progress takes no further
+     reservation, so the wait cannot deadlock.
+   - Many writers could keep it waiting. If the test shows that, a waiting
+     change leaves a short-lived mark with an end time, and transactions that
+     want to commit meanwhile get their `Conflict` at once. They would get it
+     after the change anyway. A dead waiter's mark runs out.
+4. **Dead commits are settled first.** Nobody else may ever touch the members of
+   a dead marked entry, and it would then block every commit for good. The hook
+   has this problem with read members today, and takes their reservation to run
+   the death check. It will do the same for one written member of each marked
+   entry it finds, and so will a waiting structure change.
+
+**Which commits changed a schema:** the hook compares each written member's
+schema cookie (`sqlite3BtreeGetMeta`, through a small function in
+`src/zova_sqlite.c`) with the one at `begin`. SQLite's own flag
+`DBFLAG_SchemaChange` is not usable: a reload of the schemas clears it, and
+`create temp table` sets it. The comparison ignores `TEMP` and a change that was
+rolled back. A prepared commit is compared with the base it was prepared on.
+A caller who sets `pragma schema_version` back to its old value is not noticed.
+
+`begin` has the cookie at hand only if the schema in memory matches its view,
+which is the open point above. So that fix comes first.
+
+A set with one member needs none of this: a writer there has written that
+member, and SQLite itself refuses an outdated view.
+
+Single statements and declared transactions keep today's rules for their own
+reads. A single statement does not count an empty `pragma_…` answer on main
+either.
 
 The counter is a new field on the shared page, the file through which the open
 handles of a set coordinate. Its layout number goes from 11 to 12, as it went
@@ -238,8 +290,11 @@ on the shared page, the fence after a crash.
 A transaction commits only if, at its commit, every member it read is as it was
 in its view, and it holds a shared reservation on each until the commit is
 visible. So it could have run entirely at the moment of its commit, with the
-same result. A member it did not read influenced it at most through its schema, and
-no schema change was committed since `begin` (rule 4). This is the
+same result. A member it did not read influenced it at most through its schema or
+through the list of stores. No structure change was committed between `begin`
+and its commit check, and none overlaps the time from that check until the
+commit is visible. So every structure change comes wholly before its view or
+wholly after its commit, for every reader too. This is the
 argument that already holds for single statements, which do not have rule 4
 today. I do not propose to change them here.
 
@@ -260,7 +315,8 @@ already has a mask of read members. It gets fewer bits.
 | --- | --- |
 | Before the commit's entry is on the page | Nothing was written, as today |
 | With the entry on the page, before the commit is decided | The next handle that needs one of the entry's members decides the commit. Until then those members are fenced. A member that the transaction did not read is no longer among them, so its writers are not held up |
-| After a schema change is decided, before its counter is raised | The windows are still open. Whoever finishes the commit raises the counter in the update that closes them, as for a membership change |
+| After a structure change is decided, before its counter is raised | The windows and the marked entry are still there. Whoever finishes the commit raises the counter in the update that closes them. Until then a transaction's commit settles it first or fails |
+| While a structure change waits | It has changed nothing on the shared page, except perhaps the mark with the end time |
 | During recovery | As today. Recovery uses the same mask |
 | Machine loses power | As today. Recovery reads WAL files and markers, not the read set |
 
@@ -284,6 +340,11 @@ runs the death check first, as today.
    For the schema rule: the example above for each listed `PRAGMA` with an
    *empty* answer and its `pragma_…` function, a failed prepare, a prepare that
    is never run, a name found in a later member, and a dropped `left join`.
+   Both overlaps described under "The schema rule", the second one also with a
+   bind and an unbind as T2.
+   What must still work: `create temp table` in a transaction gives no other
+   transaction a `Conflict`; a single `create table` succeeds beside continuous
+   writers of another store, and beside an open transaction that wrote there.
 3. A safety net in test builds: the file layer records every member from which
    a page or frame is read while a transaction is open. The commit fails the
    test if one is not in the read set. Reads that load a schema are exempt,
@@ -297,7 +358,8 @@ runs the death check first, as today.
    skew, the read-only anomaly, progress under contention (X6), and the kill
    sweeps with transactions that read a subset. Also a kill at each step of a
    schema change, and a prepared schema change, each followed by the recovery
-   and by the commit of a transaction that began before.
+   and by the commit of a transaction that began before. A dead structure
+   change whose members nobody touches again must not block commits elsewhere.
 7. A transaction on main makes progress beside a continuous vector writer.
 
 Existing tests that expect a `Conflict` over an unread member must change.
@@ -307,7 +369,9 @@ Mutations, each of which a test must catch: no member counted; a blob open not
 counted; members held before `begin` not counted; the read set cleared at a
 savepoint rollback; a schema change that is not marked; a counter that is not
 raised by the owner, by a death check, or by fence recovery (one mutation
-each); a counter that is not compared; the safe fallback ignored when the option is missing; and
+each); a counter that is not compared; a marked entry that is ignored; a structure
+change that does not wait; a dead marked entry that is not settled; `TEMP`
+counted as a schema change; the safe fallback ignored when the option is missing; and
 the existing `occ-no-read-validation`.
 
 The change needs the multi-writer checks of #316 again: the suites above, the
@@ -358,7 +422,12 @@ changelog; `notes/cwal-multiwriter-engine.md` ("OCC read set");
    the new version cannot have the same set open at the same time, as it was
    from alpha.2 to alpha.3. The database files keep their format, so either
    version can open a set that the other has closed. I recommend yes.
-5. **May a write beside an open query stay as it is?** Such a write (outside a
+5. **May a single `create table`, a bind or an unbind wait briefly?** It then
+   waits for commits that are in progress in other stores, and returns `Busy` if
+   they do not end within the busy timeout. Today it does not wait for them. An
+   open transaction that is not committing does not hold it up. I recommend
+   yes.
+6. **May a write beside an open query stay as it is?** Such a write (outside a
    transaction) also counts every member today, because the query reads all of
    them at one commit. That rule was approved separately (#658). I recommend
    leaving it out of #546.
