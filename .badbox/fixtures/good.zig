@@ -172,3 +172,9 @@ fn copySet(locks: *SourceLocks, source: *sqlite.Database, bindings: []const Bind
     try copyForwardMember(source, "main");
     for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
 }
+
+fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
+    try db.bindNamedStore(.object, "default", "objects.zova");
+    const info = try db.namedStoreInfo(allocator, .object, "default") orelse return;
+    try out.print("{s}", .{info.store_id});
+}

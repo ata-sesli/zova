@@ -10,6 +10,7 @@ const CommandContext = @import("types.zig").CommandContext;
 const ExitCode = @import("common.zig").ExitCode;
 const OutputFormat = @import("types.zig").OutputFormat;
 const argsContain = @import("parse.zig").argsContain;
+const beforeReport = @import("common.zig").beforeReport;
 const cli_json_version = @import("common.zig").cli_json_version;
 const openDatabase = @import("common.zig").openDatabase;
 const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
@@ -232,7 +233,9 @@ pub fn replicationCommand(
             defer db.deinit();
             const result = if (parsed.action == .set) db.setReplicationOptions(parsed.options) else db.remintHistory();
             result catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
-            const position = db.historyPosition() catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.path, err, operationalErrorFormat);
+            beforeReport();
+            // The change is made, whatever this read finds (#796).
+            const position = db.historyPosition() catch null;
             try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
         },
         .status => {
@@ -261,7 +264,9 @@ pub fn replicationCommand(
             const signals: StopSignals = .install();
             defer signals.uninstall();
             producer.run() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
-            const position = producer.db.historyPosition() catch |err| return operationalErrorFormat(stderr, command, parsed.format, err);
+            beforeReport();
+            // The run ended well, whatever this read finds (#796).
+            const position = producer.db.historyPosition() catch null;
             try writePositionSuccess(stdout, parsed.format, command, parsed.path, position);
         },
         .@"export" => {
@@ -359,7 +364,10 @@ fn stopSignalProducer() void {
 
 const StopSignals = @import("stop_signals.zig").StopSignals(stopSignalProducer);
 
-fn writePositionSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: []const u8, path: []const u8, position: zova.replication.Position) !void {
+/// Without a position, the command's work is done but its position could not
+/// be read: the report leaves the history out (#796).
+fn writePositionSuccess(stdout: *std.Io.Writer, format: OutputFormat, command: []const u8, path: []const u8, read_position: ?zova.replication.Position) !void {
+    const position = read_position orelse return writeToggleSuccess(stdout, format, command, path, null);
     const history_id = std.fmt.bytesToHex(position.history_id, .lower);
     switch (format) {
         .text => {
