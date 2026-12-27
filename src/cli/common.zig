@@ -309,8 +309,11 @@ pub fn scalarU64(db: *zova.Database, sql: [:0]const u8) !u64 {
     };
 }
 
-pub fn sqliteMetaValueAlloc(allocator: std.mem.Allocator, db: *sqlite.Database, key: []const u8) !?[]u8 {
-    var stmt = try db.prepare("select value from _zova_meta where key = ?");
+/// `schema`: the store's schema name in `db`, a plain identifier.
+pub fn sqliteMetaValueAlloc(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, key: []const u8) !?[]u8 {
+    var sql_buffer: [128]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = ?", .{schema}, 0) catch unreachable;
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
 
     try stmt.bindText(1, key);
