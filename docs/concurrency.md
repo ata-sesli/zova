@@ -271,6 +271,10 @@ The open fails with `NotZovaDatabase`, also while another handle has the set
 open, and creates no file. If a process died after its last commit, the open
 fails with `CommitSetNeedsRepair` until the file is back. The message names the
 store and its recorded path in both cases.
+If a relocation was interrupted after it saved the new paths, and you then put a
+store back at its old path, the open fails with `CommitSetNeedsRepair` as well.
+The message names both paths; call `zova relocate-stores` with the present path
+of every store that the relocation moved.
 While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.

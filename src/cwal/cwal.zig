@@ -319,6 +319,8 @@ pub const fault = struct {
     /// "stale-close-clean" (and marks the close as clean).
     /// "main-stamp-unread" (main's file cannot be asked) and
     /// "live-main-unread" (and counts as unchanged).
+    /// "relisted-unnamed" (a refusal does not name the store whose path is
+    /// another one in main's WAL than in its file, #820).
     /// "recovered-once" (recovery does not look
     /// at the commits under those that it dropped, #630),
     /// "recovered-under-main-only" (only if it dropped one of main). Before a removal of
@@ -7283,6 +7285,12 @@ pub const Conn = struct {
             if (conn.has(s)) {
                 if (std.mem.eql(u8, conn.paths[s], path)) continue;
                 conn.log("slot {d}: main's file lists {s}, its WAL {s}", .{ s, conn.paths[s], path });
+                // A standby's rows name the source's files.
+                if (!conn.replica and std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?) and !fault.mutated("relisted-unnamed")) {
+                    relisted.set(conn.schemas[s]);
+                    relisted_from.set(conn.paths[s]);
+                    relisted_to.set(path);
+                }
                 return error.ProtocolViolation;
             }
             for (0..max_members) |j| {
@@ -13964,6 +13972,14 @@ pub threadlocal var marker_reset: StorePath = .{};
 pub threadlocal var store_changed: StorePath = .{};
 /// Whether that set is a standby.
 pub threadlocal var store_changed_standby: bool = false;
+
+/// The schema name of the store that made this thread's last recovery fail
+/// with `ProtocolViolation`: main's file lists it at `relisted_from`, where
+/// there is a file, and main's WAL at `relisted_to`, as after a relocation
+/// that ended before its checkpoint (#820).
+pub threadlocal var relisted: StorePath = .{};
+pub threadlocal var relisted_from: StorePath = .{};
+pub threadlocal var relisted_to: StorePath = .{};
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

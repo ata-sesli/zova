@@ -778,7 +778,7 @@ fn touch(set: *Set, name: []const u8) !void {
     try file.setTimestampsNow(testing.io);
 }
 
-fn copyWithTime(set: *Set, from: []const u8, to: []const u8) !void {
+pub fn copyWithTime(set: *Set, from: []const u8, to: []const u8) !void {
     try copy(set, from, to);
     const stat = try set.tmp.dir.statFile(testing.io, from, .{});
     const file = try set.tmp.dir.openFile(testing.io, to, .{ .mode = .read_write });

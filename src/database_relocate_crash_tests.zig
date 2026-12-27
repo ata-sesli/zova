@@ -8,6 +8,8 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const relocate_tests = @import("database_relocate_tests.zig");
+const filesystem = @import("database/filesystem.zig");
+const copyWithTime = @import("database_store_file_safety_tests.zig").copyWithTime;
 const sqlite = @import("sqlite.zig");
 const test_child = @import("test_child.zig");
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
@@ -401,6 +403,71 @@ test "a relocation killed before its checkpoint, with another file at the old pa
     try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
     _ = try Database.relocateStores(set.main, &moves, .{});
     try testing.expectEqual(State{ .new = 2, .committed = false }, try stateOf(&set, &moves));
+}
+
+test "#820 a relocation killed before its checkpoint, with the stores put back: the open names both paths, and either way out works" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // `both`: the store was copied back with its time. `replaced`: another file is at the
+    // old one, which an open refuses as a changed store (#631).
+    for ([_]enum { relocate, move, both, replaced }{ .relocate, .move, .both, .replaced }) |way| {
+        errdefer std.debug.print("#820 way: {t}\n", .{way});
+        var set = try Set.init();
+        defer set.deinit();
+        for (moved_names) |names| try set.rename(names[0], names[1]);
+        if (way == .replaced) try zova.createObjectStore(set.objects);
+        const moves = try movesOf(&set);
+        var child = try test_child.spawn(relocateBoth, .{ set.main, moves[0].path, moves[1].path }, .{ .env = &.{.{ "CWAL_KILL", "relocate-committed" }} });
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+        switch (way) {
+            .relocate, .move => for (moved_names) |names| try putBack(&set, .{ names[1], names[0] }),
+            .both => for (moved_names) |names| try copyWithTime(&set, names[1], names[0]),
+            .replaced => {
+                try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+                const detail = filesystem.takeDetail(error.CommitSetNeedsRepair) orelse return error.TestUnexpectedResult;
+                try testing.expect(std.mem.indexOf(u8, detail, "was changed or replaced") != null);
+                try testing.expect(std.mem.indexOf(u8, detail, std.fs.path.basename(set.objects)) != null);
+            },
+        }
+
+        if (way != .replaced) {
+            cwal.fault.mutate = "relisted-unnamed";
+            defer cwal.fault.mutate = "";
+            try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+            try testing.expect(filesystem.takeDetail(error.CommitSetNeedsRepair) == null);
+        }
+        if (way != .replaced) for ([_]bool{ false, true }) |read_only| {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = read_only }));
+            try expectRelisted("object_store \"default\"", set.objects, moves[0].path, way != .both);
+        };
+        const back = [_]StoreMove{ .{ .kind = .object, .path = set.objects }, .{ .kind = .vector, .name = "images", .path = set.images } };
+        switch (way) {
+            .relocate => {
+                // One store alone does not do: the message names the other.
+                try testing.expectError(error.CommitSetNeedsRepair, Database.relocateStores(set.main, back[0..1], .{}));
+                try expectRelisted("vector_store \"images\"", set.images, moves[1].path, true);
+                _ = try Database.relocateStores(set.main, &back, .{});
+            },
+            .move => for (moved_names) |names| try putBack(&set, names),
+            .both, .replaced => _ = try Database.relocateStores(set.main, &moves, .{}),
+        }
+        try testing.expectEqual(State{ .new = if (way == .relocate) 0 else 2, .committed = false }, try stateOf(&set, &moves));
+    }
+}
+
+fn putBack(set: *Set, names: [2][]const u8) !void {
+    try set.rename(names[0], names[1]);
+    moveWal(set, names) catch |err| if (err != error.FileNotFound) return err;
+}
+
+/// The last refusal names the store and both its paths. `free`: there is no
+/// file at the path `new`, so the store can be moved there.
+fn expectRelisted(store: []const u8, old: []const u8, new: []const u8, free: bool) !void {
+    const detail = filesystem.takeDetail(error.CommitSetNeedsRepair) orelse return error.TestUnexpectedResult;
+    errdefer std.debug.print("detail: {s}\n", .{detail});
+    for ([_][]const u8{ store, std.fs.path.basename(old), std.fs.path.basename(new), "zova relocate-stores", "nothing was changed" }) |part| {
+        try testing.expect(std.mem.indexOf(u8, detail, part) != null);
+    }
+    try testing.expectEqual(free, std.mem.indexOf(u8, detail, "or move the store to the saved path") != null);
 }
 
 /// Child: have the set open until told to end.

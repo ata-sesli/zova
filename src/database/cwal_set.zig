@@ -510,14 +510,20 @@ fn missingStore(path: []const u8, schema: ?[]const u8) Error {
             };
             break :blk {};
         };
-        for (std.enums.values(bound_stores.StoreKind)) |kind| {
-            const rest = std.mem.cutPrefix(u8, named, kind.role()) orelse continue;
-            break :blk bound_stores.ensureStoreExists(kind.role(), if (rest.len == 0) "default" else rest[1..], path);
-        }
-        break :blk paths.ensurePathExists(path);
+        const store = storeOfSchema(named) orelse break :blk paths.ensurePathExists(path);
+        break :blk bound_stores.ensureStoreExists(store.role, store.name, path);
     };
     // It is back since.
     return if (found) |_| error.Busy else |err| err;
+}
+
+/// The store that `memberSchemaName` gave the name `schema`.
+fn storeOfSchema(schema: []const u8) ?struct { role: []const u8, name: []const u8 } {
+    for (std.enums.values(bound_stores.StoreKind)) |kind| {
+        const rest = std.mem.cutPrefix(u8, schema, kind.role()) orelse continue;
+        return .{ .role = kind.role(), .name = if (rest.len == 0) "default" else rest[1..] };
+    }
+    return null;
 }
 
 /// A store's attached schema name (#309): its role (`object_store`,
@@ -642,6 +648,7 @@ pub fn mapError(err: anyerror) Error {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
+    if (available and err == error.ProtocolViolation) if (cwal.relisted.take()) |schema| relistedDetail(schema);
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
     if (err == error.Sqlite) if (takeMissingStore()) |refused| return refused;
@@ -667,6 +674,21 @@ pub fn mapError(err: anyerror) Error {
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
         else => error.SqliteError,
     };
+}
+
+/// The detail of an open refused because a relocation saved a new path of the
+/// store `schema` and ended before main's database file had it, and there is a
+/// file at the path before it (#820). Another open cannot tell which file is
+/// the store's; a relocation is told.
+fn relistedDetail(schema: []const u8) void {
+    const store = storeOfSchema(schema) orelse return;
+    const old = cwal.relisted_from.take() orelse return;
+    const new = cwal.relisted_to.take() orelse return;
+    const format = "a relocation saved {s} as the path of the {s} \"{s}\" but did not finish, and there is a file at its path before that, {s}; nothing was changed; save the store's present path with `zova relocate-stores`, naming in one call every store that the relocation moved";
+    const args = .{ new, store.role, store.name, old };
+    if (filesystem.canAccess(new, .{})) {
+        filesystem.setDetail(error.CommitSetNeedsRepair, format, args);
+    } else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ ", or move the store to the saved path, together with its -wal file if it has one", args);
 }
 
 /// The message for a read-write open refused because every writer slot is
