@@ -121,6 +121,18 @@ fn setMetadataValue(db: *sqlite.Database, key: []const u8, value: []const u8) Er
     try stmt.expectDone();
 }
 
+/// Whether the last call on `db`, a read of `_zova_meta` that failed with
+/// `err`, met damage: SQLite found the page malformed, or could not evaluate
+/// the value. Out of memory, `Busy` and an I/O error say nothing about the
+/// file, though `SqliteError` stands for the last one too.
+pub fn readMetDamage(db: *sqlite.Database, err: anyerror) bool {
+    return switch (err) {
+        error.Corrupt => true,
+        error.SqliteError => sqlite.c.sqlite3_errcode(db.handle) == sqlite.c.SQLITE_ERROR,
+        else => false,
+    };
+}
+
 pub fn setAttachedMetadataValue(
     db: *sqlite.Database,
     schema_name: []const u8,

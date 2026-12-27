@@ -20,6 +20,8 @@
 #undef NTDDI_VERSION
 #define NTDDI_VERSION 0x0A000006
 #include <windows.h>
+#include <winioctl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -263,6 +265,51 @@ static void *map_file(HANDLE h, DWORD size, int writable) {
     return p;
 }
 
+/* What Zova records of a store's file (#631). */
+typedef struct {
+    LONG64 written, size;
+} Stamp;
+
+static Stamp stamp_of(const WCHAR *path) {
+    FILE_BASIC_INFO b;
+    LARGE_INTEGER size;
+    Stamp s;
+    HANDLE h = open_as(path, FILE_READ_ATTRIBUTES, SHARE_RWD, OPEN_EXISTING, 0);
+    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandleEx(h, FileBasicInfo, &b, sizeof b) || !GetFileSizeEx(h, &size)) fatal("stamp");
+    CloseHandle(h);
+    s.written = b.LastWriteTime.QuadPart;
+    s.size = size.QuadPart;
+    return s;
+}
+
+static int same_stamp(Stamp a, Stamp b) { return a.written == b.written && a.size == b.size; }
+
+/* What SQLite does to a database file in a checkpoint: pages written, then
+ * FlushFileBuffers. 'w' keeps the size, 'g' grows the file, 't' truncates
+ * it. 's' also sets the time explicitly, before the sync. */
+static int checkpoint(HANDLE h, char how) {
+    static char page[4096];
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size)) return 0;
+    page[0]++;
+    if (write_at(h, 0, page, sizeof page) || write_at(h, 8192, page, sizeof page)) return 0;
+    if (how == 'g' && write_at(h, (DWORD)size.QuadPart, page, sizeof page)) return 0;
+    if (how == 't') {
+        size.QuadPart -= 4096;
+        if (!SetFilePointerEx(h, size, NULL, FILE_BEGIN) || !SetEndOfFile(h)) return 0;
+    }
+    if (how == 's') {
+        FILE_BASIC_INFO b;
+        FILETIME now;
+        memset(&b, 0, sizeof b);
+        GetSystemTimePreciseAsFileTime(&now);
+        b.LastWriteTime.LowPart = now.dwLowDateTime;
+        b.LastWriteTime.HighPart = (LONG)now.dwHighDateTime;
+        if (!SetFileInformationByHandle(h, FileBasicInfo, &b, sizeof b)) return 0;
+    }
+    return FlushFileBuffers(h) != 0;
+}
+
 /* What a CWAL writer has when it is killed: R[1..31] and a slot byte on one
  * handle, `-alive` shared on another, and a mapped, DMS-locked `-shm`. */
 enum { KILL_R = 1, KILL_SLOT = 64, KILL_DMS = 128 };
@@ -338,6 +385,27 @@ static int child_main(const WCHAR *role) {
         hear();
         for (i = 1; p[1] == 0; i++) InterlockedExchange64(&p[0], i);
         return 0;
+    }
+    if (wcsncmp(role, L"stamp-", 6) == 0) {
+        /* A process with the store open that checkpoints when told to. */
+        HANDLE h = must_open(in_dir(L"store"), SHARE_RW);
+        Stamp *page = map_file(must_open(in_dir(L"stamp-page"), SHARE_RWD), 4096, 1);
+        if (!page) return 3;
+        say('r');
+        for (;;) {
+            char what;
+            DWORD n;
+            if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), &what, 1, &n, NULL) || n != 1) return 0;
+            if (what == 'c') {
+                CloseHandle(h);
+                h = NULL;
+            } else if (!checkpoint(h, what)) {
+                return 3;
+            } else {
+                *page = stamp_of(in_dir(L"store"));
+            }
+            say('d');
+        }
     }
     if (wcscmp(role, L"suicide") == 0) {
         HANDLE h = must_open(in_dir(L"lock"), SHARE_RWD);
@@ -811,6 +879,174 @@ static void probe_change_time(void) {
     change_time_rounds("Q8 (50 ms pause)", 50);
 }
 
+static void order(Child *c, char what) {
+    DWORD n;
+    if (!WriteFile(c->in, &what, 1, &n, NULL) || report(c) != 'd') fatal("checkpoint child");
+}
+
+/* Is the time that a checkpointer reads after its sync, with its handle
+ * open, the file's time from then on (#631)? Each round: one or two processes
+ * with the store open, a checkpoint, and then the file is looked at again
+ * while the handles are open, after they closed, or after a kill. */
+static void stamp_rounds(char how, int second, int kill, DWORD pause_ms) {
+    enum { ROUNDS = 40 };
+    Stamp *page = map_file(must_open(in_dir(L"stamp-page"), SHARE_RWD), 4096, 1);
+    int i, open_same = 0, end_same = 0, moved = 0;
+    char what[200];
+    if (!page) fatal("stamp page");
+    for (i = 0; i < ROUNDS; i++) {
+        Child a = spawn(L"stamp-a"), b = {0};
+        Stamp before = stamp_of(in_dir(L"store")), after;
+        if (report(&a) != 'r') fatal("child");
+        if (second) {
+            /* A second process checkpointed earlier; its handle is the last
+             * one to go. */
+            b = spawn(L"stamp-b");
+            if (report(&b) != 'r') fatal("child");
+            order(&b, 'w');
+        }
+        Sleep(20);
+        order(&a, how);
+        moved += page->written != before.written;
+        Sleep(pause_ms);
+        open_same += same_stamp(*page, stamp_of(in_dir(L"store")));
+        if (kill) {
+            TerminateProcess(a.process, 1);
+            if (second) TerminateProcess(b.process, 1);
+        } else {
+            order(&a, 'c');
+            if (second) order(&b, 'c');
+        }
+        /* A child exits at the end of its input. */
+        CloseHandle(a.in);
+        a.in = NULL;
+        if (second) CloseHandle(b.in);
+        b.in = NULL;
+        reap(&a);
+        if (second) reap(&b);
+        after = stamp_of(in_dir(L"store"));
+        end_same += same_stamp(*page, after);
+        if (i == 0) printf("INFO  Q9  recorded %lld, %lld bytes; at the end %lld, %lld bytes\n", (long long)page->written, (long long)page->size, (long long)after.written, (long long)after.size);
+    }
+    snprintf(what, sizeof what, "%s%s, %lu ms, %s", how == 'w' ? "same size" : how == 'g' ? "grown" : how == 't' ? "truncated" : "time set", second ? ", two processes" : "", pause_ms, kill ? "killed" : "closed");
+    printf("INFO  Q9  %s: of %d, %d moved the time, %d as recorded while open, %d at the end\n", what, ROUNDS, moved, open_same, end_same);
+    check("Q9", moved == ROUNDS && open_same == ROUNDS && end_same == ROUNDS, what);
+    UnmapViewOfFile(page);
+}
+
+static void probe_stamp(void) {
+    static char zeros[65536];
+    HANDLE h = must_open(in_dir(L"store"), SHARE_RW);
+    int kill, second;
+    if (write_at(h, 0, zeros, sizeof zeros)) fatal("store");
+    CloseHandle(h);
+    for (kill = 0; kill < 2; kill++) {
+        for (second = 0; second < 2; second++) {
+            stamp_rounds('w', second, kill, 0);
+            stamp_rounds('w', second, kill, 100);
+            stamp_rounds('g', second, kill, 0);
+            stamp_rounds('t', second, kill, 0);
+            stamp_rounds('s', second, kill, 0);
+        }
+    }
+}
+
+/* -- a power loss --------------------------------------------------------- */
+
+static int diskpart(const char *fmt, ...) {
+    char script[2048];
+    WCHAR line[1024];
+    va_list args;
+    int rc;
+    va_start(args, fmt);
+    vsnprintf(script, sizeof script, fmt, args);
+    va_end(args);
+    write_text(in_dir(L"diskpart.txt"), script);
+    swprintf(line, 1024, L"diskpart /s \"%ls\\diskpart.txt\" > \"%ls\\diskpart.log\"", dir, dir);
+    rc = _wsystem(line);
+    if (rc != 0) {
+        swprintf(line, 1024, L"type \"%ls\\diskpart.log\"", dir);
+        _wsystem(line);
+    }
+    return rc == 0;
+}
+
+/* Is the recorded time on the disk once the sync returned, so that the file
+ * has it after a power loss too? A small virtual disk is copied sector by
+ * sector right after the checkpoints, with the files open, and the copy is
+ * mounted: Windows then replays the journal, as after a power loss. */
+static void probe_stamp_power_loss(void) {
+    enum { FILES = 4, MIB = 64 };
+    static const char how[FILES] = {'w', 'g', 't', 's'};
+    static const char *const name[FILES] = {"same size", "grown", "truncated", "time set"};
+    static char zeros[65536], chunk[1 << 20];
+    WCHAR mount[MAX_PATH], volume[MAX_PATH], path[MAX_PATH];
+    Stamp recorded[FILES], old[FILES];
+    HANDLE file[FILES], h, disk, copy, original;
+    VOLUME_DISK_EXTENTS extents;
+    LARGE_INTEGER at;
+    DWORD n;
+    long long got = 0;
+    int i;
+    CreateDirectoryW(in_dir(L"mnt"), NULL);
+    CreateDirectoryW(in_dir(L"mnt2"), NULL);
+    if (!diskpart("create vdisk file=\"%ls\\disk.vhd\" maximum=%d type=fixed\nselect vdisk file=\"%ls\\disk.vhd\"\nattach vdisk\ncreate partition primary\nformat fs=ntfs quick\nassign mount=\"%ls\\mnt\"\n", dir, MIB, dir, dir)) fatal("virtual disk");
+    for (i = 0; i < FILES; i++) {
+        swprintf(path, MAX_PATH, L"%ls\\mnt\\store%d", dir, i);
+        h = must_open(path, SHARE_RW);
+        if (write_at(h, 0, zeros, sizeof zeros) || !FlushFileBuffers(h)) fatal("store");
+        CloseHandle(h);
+        old[i] = stamp_of(path);
+    }
+    swprintf(mount, MAX_PATH, L"%ls\\mnt\\", dir);
+    if (!GetVolumeNameForVolumeMountPointW(mount, volume, MAX_PATH)) fatal("volume name");
+    volume[wcslen(volume) - 1] = 0;
+    h = open_as(volume, RW, SHARE_RW, OPEN_EXISTING, 0);
+    if (h == INVALID_HANDLE_VALUE || !DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &extents, sizeof extents, &n, NULL)) fatal("volume");
+    /* The files as they were are on the disk, not only in the journal. */
+    if (!FlushFileBuffers(h)) fatal("volume flush");
+    CloseHandle(h);
+    swprintf(path, MAX_PATH, L"\\\\.\\PhysicalDrive%lu", extents.Extents[0].DiskNumber);
+    disk = open_as(path, GENERIC_READ, SHARE_RW, OPEN_EXISTING, 0);
+    copy = open_as(in_dir(L"copy.vhd"), RW, 0, CREATE_ALWAYS, 0);
+    if (disk == INVALID_HANDLE_VALUE || copy == INVALID_HANDLE_VALUE) fatal("disk copy");
+    Sleep(1000);
+    for (i = 0; i < FILES; i++) {
+        swprintf(path, MAX_PATH, L"%ls\\mnt\\store%d", dir, i);
+        file[i] = must_open(path, SHARE_RW);
+        if (!checkpoint(file[i], how[i])) fatal("checkpoint");
+        recorded[i] = stamp_of(path);
+    }
+    while (got < (long long)MIB << 20) {
+        if (!ReadFile(disk, chunk, sizeof chunk, &n, NULL)) fatal("disk read");
+        if (n == 0) break;
+        if (!WriteFile(copy, chunk, n, &n, NULL)) fatal("disk copy write");
+        got += n;
+    }
+    CloseHandle(disk);
+    for (i = 0; i < FILES; i++) CloseHandle(file[i]);
+    if (!diskpart("select vdisk file=\"%ls\\disk.vhd\"\ndetach vdisk\n", dir)) fatal("detach");
+    /* A fixed virtual disk is its sectors and a footer of 512 bytes. */
+    original = open_as(in_dir(L"disk.vhd"), GENERIC_READ, SHARE_RW, OPEN_EXISTING, 0);
+    at.QuadPart = (long long)MIB << 20;
+    if (original == INVALID_HANDLE_VALUE || !SetFilePointerEx(original, at, NULL, FILE_BEGIN) || !ReadFile(original, chunk, 512, &n, NULL) || n != 512 || memcmp(chunk, "conectix", 8) != 0) fatal("disk footer");
+    if (!SetFilePointerEx(copy, at, NULL, FILE_BEGIN) || !WriteFile(copy, chunk, 512, &n, NULL)) fatal("copy footer");
+    CloseHandle(original);
+    CloseHandle(copy);
+    if (!diskpart("select vdisk file=\"%ls\\copy.vhd\"\nattach vdisk\nselect partition 1\nassign mount=\"%ls\\mnt2\"\n", dir, dir)) fatal("attach the copy");
+    info("Q9", "bytes of the disk copied", got);
+    for (i = 0; i < FILES; i++) {
+        Stamp after;
+        char what[200];
+        swprintf(path, MAX_PATH, L"%ls\\mnt2\\store%d", dir, i);
+        after = stamp_of(path);
+        printf("INFO  Q9  power loss, %s: before %lld, recorded %lld (%lld bytes), after %lld (%lld bytes)\n", name[i], (long long)old[i].written, (long long)recorded[i].written, (long long)recorded[i].size, (long long)after.written, (long long)after.size);
+        snprintf(what, sizeof what, "after a power loss the file has the recorded size and time: %s", name[i]);
+        check("Q9", recorded[i].written != old[i].written && same_stamp(recorded[i], after), what);
+    }
+    diskpart("select vdisk file=\"%ls\\copy.vhd\"\ndetach vdisk\n", dir);
+}
+
 /* A ReadFile that returns less than a view already showed is stale. */
 static void probe_view(void) {
     HANDLE h = must_open(in_dir(L"view"), SHARE_RW);
@@ -885,6 +1121,8 @@ int wmain(int argc, WCHAR **argv) {
     probe_kill();
     probe_directory_flush();
     probe_change_time();
+    probe_stamp();
+    probe_stamp_power_loss();
     probe_view();
     probe_identity();
     probe_index(rounds, 0);

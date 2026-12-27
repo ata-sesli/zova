@@ -97,6 +97,17 @@ pub const SplitCommandArgs = struct {
     name: []const u8 = "default",
 };
 
+pub const DropLostStoresArgs = struct {
+    format: OutputFormat,
+    main_path: []const u8,
+    confirmed: bool,
+    stores: []const zova.LostStore,
+    /// `--relocate <kind>-store:<name>=<path>`.
+    moves: []const zova.StoreMove,
+    /// `--commit-prepared <id>` and `--abort-prepared <id>`.
+    prepared: []const zova.PreparedChoice,
+};
+
 pub const RelocateStoresArgs = struct {
     format: OutputFormat,
     main_path: []const u8,
@@ -242,6 +253,17 @@ pub const SplitCommandParseError = error{
     DuplicateStoreName,
     MissingStoreName,
     InvalidStoreName,
+};
+
+pub const DropLostStoresParseError = error{
+    DuplicateJson,
+    DuplicateConfirm,
+    UnknownFlag,
+    MissingMainPath,
+    MissingStore,
+    MissingRelocation,
+    MissingPreparedId,
+    OutOfMemory,
 };
 
 pub const RelocateStoresParseError = error{

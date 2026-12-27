@@ -186,6 +186,21 @@ pub fn setDetail(err: anyerror, comptime format: []const u8, args: anytype) void
     detail = err;
 }
 
+/// Put `now` in place of `was` in the last refusal's detail, if it has that.
+pub fn correctDetail(was: []const u8, now: []const u8) void {
+    if (detail == null) return;
+    const at = std.mem.indexOf(u8, detail_buffer[0..detail_len], was) orelse return;
+    const len = detail_len - was.len + now.len;
+    if (len > detail_buffer.len) {
+        detail = null;
+        return;
+    }
+    const rest = detail_buffer[at + was.len .. detail_len];
+    @memmove(detail_buffer[at + now.len ..][0..rest.len], rest);
+    @memcpy(detail_buffer[at..][0..now.len], now);
+    detail_len = len;
+}
+
 /// Forget this thread's last refusal.
 pub fn clearDetail() void {
     detail = null;
@@ -226,6 +241,27 @@ pub fn refuseEmptied(path: []const u8, err: Error) Error!void {
 pub fn openExisting(path: [:0]const u8, flags: sqlite.OpenFlags) Error!sqlite.Database {
     try refuseEmptied(path, error.NotZovaDatabase);
     return sqlite.Database.openWithFlags(path, flags);
+}
+
+/// Until `closeUnchanged`, or `keepWal` is taken back with `mayCheckpoint`,
+/// closing `db` copies nothing from its WAL into the database file.
+pub fn keepWal(db: *sqlite.Database) void {
+    _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+}
+
+pub fn mayCheckpoint(db: *sqlite.Database) void {
+    _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 0), @as(?*c_int, null));
+}
+
+/// Close a connection that `keepWal` holds and that wrote nothing. With no
+/// commit in the WAL, the close changes nothing in the database file and
+/// removes the `-wal` and `-shm` that reading it made.
+pub fn closeUnchanged(db: *sqlite.Database) void {
+    const wal = std.mem.span(sqlite.c.sqlite3_filename_wal(sqlite.c.sqlite3_db_filename(db.handle, "main")));
+    const io = @import("paths.zig").defaultIo();
+    const empty = if (std.Io.Dir.cwd().statFile(io, wal, .{})) |stat| stat.size == 0 else |err| err == error.FileNotFound;
+    if (empty) mayCheckpoint(db);
+    db.deinit();
 }
 
 /// Attach the store at `path`, which must exist already, as `openExisting`.

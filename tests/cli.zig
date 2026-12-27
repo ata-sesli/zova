@@ -1605,7 +1605,7 @@ test "cli relocate-stores opens a set again whose store files were moved" {
     try std.testing.expectEqual(@as(u8, 3), check.code);
     try expectContains(check.stderr, "check open failed: NotZovaDatabase: the ");
     try expectContains(check.stderr, "is not at its recorded path ");
-    try expectContains(check.stderr, "`zova relocate-stores`; if it is lost, restore a backup, or copy what the other files hold with `zova salvage`\n");
+    try expectContains(check.stderr, "`zova relocate-stores`; if it is lost, restore a backup, copy what the other files hold with `zova salvage`, or give up the store and all its data with `zova drop-lost-stores`\n");
     // An error that recorded no detail prints its name alone, not the detail
     // that a call on this thread left unread before.
     try std.testing.expectError(error.NotZovaDatabase, zova.Database.open(main_path));
@@ -1657,6 +1657,203 @@ test "cli relocate-stores opens a set again whose store files were moved" {
     try std.testing.expectEqual(@as(u8, 0), again.code);
     try expectContains(again.stdout, "relocate-stores: ok");
     try expectContains(again.stdout, "store: kind=object name=default path=");
+}
+
+test "cli drop-lost-stores removes lost stores only with a confirmation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+    const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+    {
+        try zova.createObjectStore(objects);
+        try zova.createVectorStore(images);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(objects);
+        try db.bindNamedStore(.vector, "images", images);
+    }
+    try tmp.dir.deleteFile(std.testing.io, "images.zova");
+
+    const store = "vector-store:images";
+    for ([_][]const []const u8{
+        &.{ "zova", "drop-lost-stores" },
+        &.{ "zova", "drop-lost-stores", main_path, "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", "--wat", main_path, store, "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, images, "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, "file-store:images", "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, "vector-store:Bad-Name", "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--relocate" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--relocate", "object-store:default" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--commit-prepared" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--abort-prepared", "0707" },
+    }) |case| {
+        var result = try runCli(case);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u8, 2), result.code);
+    }
+    var unconfirmed = try runCli(&.{ "zova", "drop-lost-stores", main_path, store });
+    defer unconfirmed.deinit();
+    try std.testing.expectEqual(@as(u8, 2), unconfirmed.code);
+    try expectContains(unconfirmed.stderr, "--confirm-data-loss");
+    try expectContains(unconfirmed.stderr, "backup");
+
+    var there = try runCli(&.{ "zova", "drop-lost-stores", main_path, store, "object-store:default", "--confirm-data-loss" });
+    defer there.deinit();
+    try expectCliCode(&there, 3);
+    try expectContains(there.stderr, "drop-lost-stores: failed: BoundStoreExists");
+    try expectContains(there.stderr, objects);
+
+    var dropped = try runCli(&.{ "zova", "drop-lost-stores", "--json", main_path, "--confirm-data-loss", store });
+    defer dropped.deinit();
+    try expectCliCode(&dropped, 0);
+    var json = try parseJson(dropped.stdout);
+    defer json.deinit();
+    try expectJsonString(json.value.object, "command", "drop-lost-stores");
+    const items = json.value.object.get("dropped").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try expectJsonString(items[0].object, "kind", "vector");
+    try expectJsonString(items[0].object, "name", "images");
+    try expectJsonString(items[0].object, "path", images);
+
+    var check = try runCli(&.{ "zova", "check", "--deep", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    var again = try runCli(&.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss" });
+    defer again.deinit();
+    try expectCliCode(&again, 3);
+    try expectContains(again.stderr, "BoundStoreNotFound");
+
+    try tmp.dir.deleteFile(std.testing.io, "objects.zova");
+    var text = try runCli(&.{ "zova", "drop-lost-stores", main_path, "object-store:default", "--confirm-data-loss" });
+    defer text.deinit();
+    try expectCliCode(&text, 0);
+    try expectContains(text.stdout, "dropped: kind=object name=default path=");
+    try expectContains(text.stdout, "warning: all data of these stores is given up");
+}
+
+test "cli drop-lost-stores refused after it rolled a commit back says so" {
+    for ([_]bool{ false, true }) |json| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+        const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+        // The files as a crash leaves them that interrupted a commit of main
+        // and `objects`: only main has it. Those of `images` are lost.
+        {
+            try zova.createObjectStore(objects);
+            try zova.createVectorStore(images);
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.exec("create table t(v)");
+            try db.bindObjectStore(objects);
+            try db.bindNamedStore(.vector, "images", images);
+            _ = try db.putObject("before");
+            for ([_][2][]const u8{ .{ "objects.zova", "torn-objects" }, .{ "objects.zova-wal", "torn-objects-wal" } }) |copy| try tmp.dir.copyFile(copy[0], tmp.dir, copy[1], io, .{});
+            try db.begin();
+            try db.exec("insert into t values(1)");
+            _ = try db.putObject("torn");
+            try db.commit();
+            for ([_][2][]const u8{ .{ "main.zova", "torn-main" }, .{ "main.zova-wal", "torn-main-wal" } }) |copy| try tmp.dir.copyFile(copy[0], tmp.dir, copy[1], io, .{});
+        }
+        while (true) {
+            var it = tmp.dir.iterate();
+            const name = while (try it.next(io)) |entry| {
+                if (entry.kind == .file and !std.mem.startsWith(u8, entry.name, "torn-")) break entry.name;
+            } else break;
+            try tmp.dir.deleteFile(io, name);
+        }
+        for ([_][2][]const u8{ .{ "torn-main", "main.zova" }, .{ "torn-main-wal", "main.zova-wal" }, .{ "torn-objects", "objects.zova" }, .{ "torn-objects-wal", "objects.zova-wal" } }) |copy| try tmp.dir.rename(copy[0], tmp.dir, copy[1], io);
+
+        const args = [_][]const u8{ "zova", "drop-lost-stores", main_path, "vector-store:images", "--confirm-data-loss", "--abort-prepared", "11111111111111111111111111111111", "--json" };
+        const rolled_back = "a commit that a crash had interrupted was rolled back, and nothing else was changed";
+        for ([_]bool{ true, false }) |first| {
+            var refused = try runCli(args[0 .. args.len - @intFromBool(!json)]);
+            defer refused.deinit();
+            errdefer std.debug.print("first={}: {s}{s}\n", .{ first, refused.stdout, refused.stderr });
+            try std.testing.expect(refused.code != 0);
+            const told = std.mem.indexOf(u8, refused.stdout, rolled_back) != null or std.mem.indexOf(u8, refused.stderr, rolled_back) != null;
+            const claims = std.mem.indexOf(u8, refused.stdout, "nothing was changed") != null or std.mem.indexOf(u8, refused.stderr, "nothing was changed") != null;
+            try std.testing.expectEqual(first, told);
+            try std.testing.expectEqual(!first, claims);
+        }
+        var dropped = try runCli(args[0..5]);
+        defer dropped.deinit();
+        try expectCliCode(&dropped, 0);
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try std.testing.expect(try db.hasObject(zova.objectId("before")));
+        try std.testing.expect(!try db.hasObject(zova.objectId("torn")));
+    }
+}
+
+test "cli drop-lost-stores resolves prepared transactions and saves the new paths of moved stores" {
+    const committed = "07070707070707070707070707070707";
+    for ([_]bool{ false, true }) |json| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+        const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+        const moved = try testingDbPath(&buffers[3], tmp.sub_path[0..], "moved.zova");
+        {
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.exec("create table t(v)");
+            try zova.createObjectStore(objects);
+            try zova.createVectorStore(images);
+            try db.bindNamedStore(.object, "default", objects);
+            try db.bindNamedStore(.vector, "images", images);
+            try db.beginPreparable(.{ .writes = &.{.main} });
+            try db.exec("insert into t values(1)");
+            _ = try db.prepareTransaction(@splat(7));
+        }
+        try tmp.dir.deleteFile(std.testing.io, "images.zova");
+        try tmp.dir.rename("objects.zova", tmp.dir, "moved.zova", std.testing.io);
+        const relocation = try std.fmt.allocPrint(std.testing.allocator, "object-store:default={s}", .{moved});
+        defer std.testing.allocator.free(relocation);
+        const args = [_][]const u8{ "zova", "drop-lost-stores", main_path, "vector-store:images", "--confirm-data-loss", "--relocate", relocation, "--commit-prepared", committed, "--json" };
+
+        var undecided = try runCli(args[0..7]);
+        defer undecided.deinit();
+        try expectCliCode(&undecided, 3);
+        errdefer std.debug.print("{s}\n", .{undecided.stderr});
+        try expectContains(undecided.stderr, "is busy: prepared transactions are in the way");
+        try expectContains(undecided.stderr, committed);
+
+        var dropped = try runCli(args[0 .. args.len - @intFromBool(!json)]);
+        defer dropped.deinit();
+        try expectCliCode(&dropped, 0);
+        if (json) {
+            var value = try parseJson(dropped.stdout);
+            defer value.deinit();
+            const root = value.value.object;
+            try std.testing.expectEqual(1, root.get("dropped").?.array.items.len);
+            const store = root.get("stores").?.array.items[0].object;
+            try expectJsonString(store, "path", moved);
+            try std.testing.expect(store.get("proven").?.bool);
+            const prepared = root.get("prepared").?.array.items[0].object;
+            try expectJsonString(prepared, "id", committed);
+            try expectJsonString(prepared, "decision", "commit");
+        } else {
+            try expectContains(dropped.stdout, "store: kind=object name=default path=");
+            try expectContains(dropped.stdout, "proven=true");
+            try expectContains(dropped.stdout, "prepared: " ++ committed ++ " decision=commit");
+        }
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try std.testing.expectEqual(.committed, try db.preparedOutcome(@splat(7)));
+        var count = try db.sqlite_db.prepare("select count(*) from t");
+        defer count.deinit();
+        _ = try count.step();
+        try std.testing.expectEqual(1, count.columnInt64(0));
+    }
 }
 
 test "cli graph-store commands create bind inspect repair and unbind" {
@@ -2152,10 +2349,10 @@ fn changeStoreFile(main_path: [:0]const u8, store_path: [:0]const u8, sql: [:0]c
     try main.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
 }
 
-/// Damage that `quick_check` does not see: the index entry of the object
-/// store's epoch now names a row that is not there, so SQLite reports a read
-/// of the epoch as Corrupt.
-fn damageObjectEpoch(main_path: [:0]const u8, store_path: [:0]const u8) !void {
+/// Damage that `quick_check` does not see: the index entry of the store's
+/// epoch now names a row that is not there, so SQLite reports a read of the
+/// epoch as Corrupt.
+fn damageEpoch(main_path: [:0]const u8, store_path: [:0]const u8, key: []const u8) !void {
     const offset, const page_size = place: {
         var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
         defer store.deinit();
@@ -2170,10 +2367,37 @@ fn damageObjectEpoch(main_path: [:0]const u8, store_path: [:0]const u8) !void {
         defer file.close(io);
         var page: [65536]u8 = undefined;
         try std.testing.expectEqual(page_size, try file.readPositionalAll(io, page[0..page_size], offset));
-        const key = std.mem.indexOf(u8, page[0..page_size], "object_epoch") orelse return error.NoIndexEntry;
-        try file.writePositionalAll(io, &.{0x7e}, offset + key + "object_epoch".len);
+        const entry = std.mem.indexOf(u8, page[0..page_size], key) orelse return error.NoIndexEntry;
+        try file.writePositionalAll(io, &.{0x7e}, offset + entry + key.len);
     }
     try changeStoreFile(main_path, store_path, "select 1");
+}
+
+/// Damage in the table itself: the value of `key` is long, and the chain of
+/// pages that holds it is broken.
+fn breakEpochValue(main_path: [:0]const u8, store_path: [:0]const u8, key: []const u8) !void {
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        var buffer: [128]u8 = undefined;
+        try store.exec(try std.fmt.bufPrintSentinel(&buffer, "update _zova_meta set value = replace(hex(zeroblob(50000)), '0', '7') where key = '{s}'", .{key}, 0));
+    }
+    const io = defaultIo();
+    const file = try std.Io.Dir.cwd().openFile(io, store_path, .{ .mode = .read_write });
+    defer file.close(io);
+    var header: [2]u8 = undefined;
+    _ = try file.readPositionalAll(io, &header, 16);
+    const stored = std.mem.readInt(u16, &header, .big);
+    const page_size: usize = if (stored == 1) 65536 else stored;
+    var page: [65536]u8 = undefined;
+    var offset: u64 = 0;
+    // The first bytes of such a page name the next one.
+    while (try file.readPositionalAll(io, page[0..page_size], offset) == page_size) : (offset += page_size) {
+        if (!std.mem.allEqual(u8, page[4..page_size], '7')) continue;
+        try file.writePositionalAll(io, &.{ 0x7f, 0xff, 0xff, 0xff }, offset);
+        return changeStoreFile(main_path, store_path, "select 1");
+    }
+    return error.NoOverflowPage;
 }
 
 /// Until file times move on: a clean close's stamp cannot see a same-size
@@ -2597,6 +2821,281 @@ fn folderDigest(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     return std.mem.join(allocator, "\n", lines.items);
 }
 
+test "cli salvage and migrate copy every store of a set with one malformed epoch (#466)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Damage = struct { name: []const u8, sql: ?[:0]const u8 };
+    const damaged_index = "index-damaged";
+    const damaged_value = "value-damaged";
+    const unreadable = "unreadable";
+    const damages = [_]Damage{
+        .{ .name = "missing", .sql = "delete from _zova_meta where key like '%_epoch'" },
+        .{ .name = "text", .sql = "update _zova_meta set value = 'not-an-integer' where key like '%_epoch'" },
+        .{ .name = "negative", .sql = "update _zova_meta set value = '-1' where key like '%_epoch'" },
+        .{ .name = "too-large", .sql = "update _zova_meta set value = '99999999999999999999' where key like '%_epoch'" },
+        .{ .name = "limit", .sql = "update _zova_meta set value = '9223372036854775807' where key like '%_epoch'" },
+        .{ .name = "over-limit", .sql = "update _zova_meta set value = '9223372036854775808' where key like '%_epoch'" },
+        .{ .name = "u64", .sql = "update _zova_meta set value = '18446744073709551615' where key like '%_epoch'" },
+        .{ .name = damaged_index, .sql = null },
+        .{ .name = damaged_value, .sql = null },
+        .{ .name = unreadable, .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as " ++
+            "select key, case when key like '%_epoch' then abs(-9223372036854775807 - 1) else value end as value from saved_meta" },
+    };
+    const tables = .{ .{ "_zova_objects", "objects" }, .{ "_zova_vectors", "vectors" }, .{ "_zova_graph_nodes", "graphs" } };
+    for ([_][]const u8{ "objects", "vectors", "graphs" }) |damaged| {
+        for (damages) |damage| {
+            // `cwal`: a 2.0 set with a named store besides. The other two are
+            // format-16 sets without CWAL, one of them out of WAL mode.
+            for ([_][]const u8{ "cwal", "wal", "delete" }) |protocol| {
+                errdefer std.debug.print("{s} epoch in {s}, {s}\n", .{ damage.name, damaged, protocol });
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/set", .{tmp.sub_path[0..]});
+                defer allocator.free(dir);
+                const plain = try copyStateSet(allocator, dir, "wal-state-format-16", &.{ ".zova", ".objects.zova", ".vectors.zova", ".graphs.zova" });
+                defer allocator.free(plain);
+                const cwal = std.mem.eql(u8, protocol, "cwal");
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const source = if (cwal) try testingDbPath(&buffer, tmp.sub_path[0..], "set/source.zova") else plain;
+                if (cwal) {
+                    try zova.migrateDatabase(plain, source, .{});
+                    var db = try zova.Database.open(source);
+                    defer db.deinit();
+                    var named_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    const named = try testingDbPath(&named_buffer, tmp.sub_path[0..], "set/named.zova");
+                    try zova.createObjectStore(named);
+                    try db.bindNamedStore(.object, "extra", named);
+                }
+                const stem = source[0 .. source.len - ".zova".len];
+                var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                if (std.mem.eql(u8, protocol, "delete")) {
+                    for ([_][]const u8{ "", ".objects", ".vectors", ".graphs" }) |member| {
+                        var raw = try zova.sqlite.Database.open(try std.fmt.bufPrintSentinel(&store_buffer, "{s}{s}.zova", .{ stem, member }, 0));
+                        defer raw.deinit();
+                        try raw.exec("pragma journal_mode = delete");
+                    }
+                }
+                // Migration names a format-16 copy's stores after their names.
+                const suffix = if (cwal) ".default" else "";
+                const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.{s}{s}.zova", .{ stem, damaged, suffix }, 0);
+                var key_buffer: [16]u8 = undefined;
+                const key = try std.fmt.bufPrint(&key_buffer, "{s}_epoch", .{damaged[0 .. damaged.len - 1]});
+                if (damage.sql) |sql|
+                    try changeStoreFile(source, store_path, sql)
+                else if (damage.name.ptr == damaged_index)
+                    try damageEpoch(source, store_path, key)
+                else
+                    try breakEpochValue(source, store_path, key);
+                const digest = try folderDigest(allocator, dir);
+                defer allocator.free(digest);
+                const files = [_][32]u8{ try fileSha256(source), try fileSha256(store_path) };
+
+                var out_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                for ([_][]const u8{ "salvage", "migrate" }) |command| {
+                    if (cwal and std.mem.eql(u8, command, "migrate")) continue;
+                    errdefer std.debug.print("{s}\n", .{command});
+                    var name_buffer: [32]u8 = undefined;
+                    const out = try testingDbPath(&out_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "{s}.zova", .{command}));
+                    var result = try runCli(&.{ "zova", command, source, out });
+                    defer result.deinit();
+                    errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+                    // Migration copies pages. It builds a damaged index
+                    // again in the copy, and refuses other damage.
+                    if ((damage.name.ptr == unreadable or damage.name.ptr == damaged_value) and std.mem.eql(u8, command, "migrate")) {
+                        try std.testing.expect(result.code != 0);
+                        try expectContains(result.stderr, "zova salvage");
+                        try expectContains(result.stderr, std.fs.path.basename(store_path));
+                        try expectPathMissing(out);
+                        continue;
+                    }
+                    try expectCliCode(&result, 0);
+                    // `quick_check` does not see the damaged index entry.
+                    const file_damaged = damage.name.ptr == damaged_value;
+                    if (std.mem.eql(u8, command, "salvage")) try std.testing.expectEqual(file_damaged, std.mem.indexOf(u8, result.stdout, "store_file_check_failed") != null);
+                    var db = try zova.Database.open(out);
+                    defer db.deinit();
+                    var stores = try db.listStores(allocator);
+                    defer stores.deinit(allocator);
+                    // The repaired store takes the epoch the source's main
+                    // recorded; its other stores keep their own.
+                    if (std.mem.eql(u8, command, "migrate")) for (stores.items) |store| {
+                        var main = try zova.sqlite.Database.openWithFlags(source, .read_only);
+                        defer main.deinit();
+                        var stmt = try main.prepare("select epoch from _zova_bound_stores where slot = ?1");
+                        defer stmt.deinit();
+                        try stmt.bindInt64(1, store.slot);
+                        try std.testing.expectEqual(.row, try stmt.step());
+                        try std.testing.expectEqual(@as(u64, @intCast(stmt.columnInt64(0))), store.epoch);
+                    };
+                    inline for (tables) |table| {
+                        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                        var from = try zova.sqlite.Database.openWithFlags(try std.fmt.bufPrintSentinel(&path_buffer, "{s}." ++ table[1] ++ "{s}.zova", .{ stem, suffix }, 0), .read_only);
+                        defer from.deinit();
+                        const rows = try countRawRows(&from, "select count(*) from " ++ table[0]);
+                        try std.testing.expect(rows > 0);
+                        const schema = if (stores.items.len == 0) "main" else comptime table[1][0 .. table[1].len - 1] ++ "_store";
+                        var sql_buffer: [128]u8 = undefined;
+                        try std.testing.expectEqual(rows, try countRawRows(&db.sqlite_db, try std.fmt.bufPrintSentinel(&sql_buffer, "select count(*) from {s}." ++ table[0], .{schema}, 0)));
+                    }
+                }
+                if (!cwal) {
+                    var doctor = try runCli(&.{ "zova", "doctor", "--json", source });
+                    defer doctor.deinit();
+                    errdefer std.debug.print("doctor {s}{s}\n", .{ doctor.stdout, doctor.stderr });
+                    try expectCliCode(&doctor, 4);
+                    // `quick_check` sees the broken chain of pages before
+                    // doctor reads the epoch.
+                    try expectContains(doctor.stderr, if (damage.name.ptr == damaged_value) std.fs.path.basename(store_path) else key);
+                }
+                const after = try folderDigest(allocator, dir);
+                defer allocator.free(after);
+                try std.testing.expectEqual(files, [_][32]u8{ try fileSha256(source), try fileSha256(store_path) });
+                // An open of a CWAL set writes in the files beside it.
+                if (!cwal) try std.testing.expectEqualStrings(digest, after);
+            }
+        }
+    }
+}
+
+/// Put back an older version of one table page of a store, as a disk error
+/// can: every table passes SQLite's check, and only that of the file fails.
+fn makePageStale(main_path: [:0]const u8, store_path: [:0]const u8, comptime set: []const u8, table: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const io = defaultIo();
+    var versions: [2][]u8 = undefined;
+    var read: usize = 0;
+    defer for (versions[0..read]) |bytes| allocator.free(bytes);
+    var buffer: [512]u8 = undefined;
+    // The older row has no page of its own, the newer one has two.
+    for ([_]usize{ 10, 9000 }) |len| {
+        try changeStoreFile(main_path, store_path, try std.fmt.bufPrintSentinel(&buffer, "update {s} set " ++ set ++ " where rowid = (select min(rowid) from {s}); pragma wal_checkpoint(truncate)", .{ table, len, len, table }, 0));
+        versions[read] = try std.Io.Dir.cwd().readFileAlloc(io, store_path, allocator, .unlimited);
+        read += 1;
+    }
+    const page_size = 4096;
+    var offset: usize = page_size;
+    while (offset < versions[0].len) : (offset += page_size) {
+        const old = versions[0][offset..][0..page_size];
+        const new = versions[1][offset..][0..page_size];
+        // 13: a leaf page of a table.
+        if (old[0] != 13 or new[0] != 13 or std.mem.eql(u8, old, new)) continue;
+        const file = try std.Io.Dir.cwd().openFile(io, store_path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, old, offset);
+        return changeStoreFile(main_path, store_path, "select 1");
+    }
+    return error.NoChangedPage;
+}
+
+fn rawText(allocator: std.mem.Allocator, path: [:0]const u8, sql: [:0]const u8) ![:0]u8 {
+    var db = try zova.sqlite.Database.openWithFlags(path, .read_only);
+    defer db.deinit();
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return allocator.dupeSentinel(u8, stmt.columnText(0), 0);
+}
+
+/// Salvage a set of which one page of the `kind` store is stale: into a new
+/// file, or a dry run.
+fn salvageStalePage(comptime kind: usize, auto_vacuum: bool, damaged_metadata: bool, json: bool, dry_run: bool) !CliResult {
+    const allocator = std.testing.allocator;
+    const name = .{ "objects", "vectors", "graphs" }[kind];
+    const set = .{ "data = zeroblob({d}), size_bytes = {d}, encoding = 0", "vector_id = hex(zeroblob({d} + 0 * {d}))", "payload = zeroblob({d} + 0 * {d})" }[kind];
+    const table = .{ "_zova_chunks", "_zova_vectors", "_zova_graph_edges" }[kind];
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/set", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const plain = try copyStateSet(allocator, dir, "wal-state-format-16", &.{ ".zova", ".objects.zova", ".vectors.zova", ".graphs.zova" });
+    defer allocator.free(plain);
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (!auto_vacuum) {
+        var raw = try zova.sqlite.Database.open(try testingDbPath(&store_buffer, tmp.sub_path[0..], "set/wal-state-format-16." ++ name ++ ".zova"));
+        defer raw.deinit();
+        try raw.exec("pragma journal_mode = delete; pragma auto_vacuum = none; vacuum; pragma journal_mode = wal");
+    }
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source = try testingDbPath(&buffer, tmp.sub_path[0..], "set/source.zova");
+    try zova.migrateDatabase(plain, source, .{});
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "set/source." ++ name ++ ".default.zova");
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(i64, if (auto_vacuum) 2 else 0), try countRawRows(&store, "pragma auto_vacuum"));
+    }
+    // An epoch that takes pages of its own must exist before the stale page.
+    if (damaged_metadata) try breakEpochValue(source, store_path, name[0 .. name.len - 1] ++ "_epoch");
+    if (kind == 1) {
+        // The triggers of an update call functions that only Zova defines.
+        const triggers = "from sqlite_schema where type = 'trigger' and name in ('_zova_vector_change_update', '_zova_vector_change_move')";
+        const create = try rawText(allocator, store_path, "select group_concat(sql, ';') " ++ triggers);
+        defer allocator.free(create);
+        try changeStoreFile(source, store_path, "drop trigger _zova_vector_change_update; drop trigger _zova_vector_change_move");
+        try makePageStale(source, store_path, set, table);
+        try changeStoreFile(source, store_path, create);
+    } else try makePageStale(source, store_path, set, table);
+    {
+        // The stale page is one that no check of a single table finds.
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        try std.testing.expectEqual(0, try countRawRows(&store, "select count(*) from sqlite_schema s, pragma_quick_check(s.name) c where s.type = 'table' and s.rootpage > 0 and s.name <> '_zova_meta' and c.quick_check <> 'ok'"));
+        try std.testing.expect(try countRawRows(&store, "select count(*) from pragma_quick_check where quick_check <> 'ok'") > 0);
+    }
+    var out_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try testingDbPath(&out_buffer, tmp.sub_path[0..], "out.zova");
+    var args: [6][]const u8 = undefined;
+    var len: usize = 0;
+    for ([_]?[]const u8{ "zova", "salvage", if (json) "--json" else null, if (dry_run) "--dry-run" else null, source, if (dry_run) null else out }) |arg| {
+        args[len] = arg orelse continue;
+        len += 1;
+    }
+    var result = try runCli(args[0..len]);
+    errdefer result.deinit();
+    if (result.code != 0) try expectPathMissing(out);
+    return result;
+}
+
+test "cli salvage never reports a store with a stale page as sound (#466)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    const names = [_][]const u8{ "source.objects.default.zova", "source.vectors.default.zova", "source.graphs.default.zova" };
+    inline for (0..names.len) |kind| for ([_]bool{ true, false }) |auto_vacuum| for ([_]bool{ true, false }) |json| for ([_]bool{ true, false }) |dry_run| {
+        errdefer std.debug.print("{s} auto_vacuum={} json={} dry_run={}\n", .{ names[kind], auto_vacuum, json, dry_run });
+        {
+            // Nothing explains the failed check of the file.
+            var result = try salvageStalePage(kind, auto_vacuum, false, json, dry_run);
+            defer result.deinit();
+            errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+            try expectCliCode(&result, 4);
+            try expectContains(result.stderr, "sqlite_quick_check");
+            try expectContains(result.stderr, names[kind]);
+        }
+        // The damage of `_zova_meta` explains it, and hides the stale page.
+        var result = try salvageStalePage(kind, auto_vacuum, true, json, dry_run);
+        defer result.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+        try expectCliCode(&result, if (dry_run) 4 else 0);
+        const text = if (dry_run) result.stderr else result.stdout;
+        try expectContains(text, "store_file_check_failed");
+        try expectContains(text, names[kind]);
+        try expectContains(text, "may be incomplete or old");
+        try expectContains(text, if (json) "\"recoverability\": \"partially_recoverable\"" else "recoverability: partially_recoverable\n");
+    };
+}
+
+test "mutation: salvage that accepts every fault of a store's file reports a stale page as sound (#466)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    cli.common.salvage_accepts_any_fault = true;
+    defer cli.common.salvage_accepts_any_fault = false;
+    for ([_]bool{ true, false }) |auto_vacuum| {
+        var result = try salvageStalePage(2, auto_vacuum, false, false, false);
+        defer result.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+        try expectCliCode(&result, 0);
+        try expectContains(result.stdout, "recoverability: recoverable\n");
+    }
+}
+
 test "cli reads a database without CWAL with info, format, doctor and salvage, and names its conversion everywhere else (#687)" {
     if (!try cwalBuild()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -2650,6 +3149,7 @@ test "cli reads a database without CWAL with info, format, doctor and salvage, a
         &.{ "zova", "index", "build", path, "create index t_x on t(x)" },
         &.{ "zova", "extension", "install", path, "trgm" },
         &.{ "zova", "relocate-stores", path, "object-store:default=moved.zova" },
+        &.{ "zova", "drop-lost-stores", path, "object-store:default", "--confirm-data-loss" },
     }) |args| {
         errdefer std.debug.print("{s} {s}\n", .{ args[1], args[2] });
         var result = try runCli(args);
@@ -3041,7 +3541,7 @@ test "cli salvage of a set with a lost store reports its prepares, and refuses i
     try expectContains(salvage.stdout, "store_missing");
     try expectContains(salvage.stdout, "prepared_transactions_outstanding");
     try expectContains(salvage.stdout, &xid_hex);
-    try expectContains(salvage.stdout, "cannot be resolved while a store file is missing");
+    try expectContains(salvage.stdout, "name them to `zova drop-lost-stores`");
     try std.testing.expectEqual(main_before, try fileSha256(main_path));
 
     try createCwalSet(source_main, source_store);
@@ -3371,7 +3871,7 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
         }
         if (plain) try makePlain(&paths);
         for (cases, paths[1..]) |case, store_path| {
-            if (case.sql) |sql| try changeStoreFile(main_path, store_path, sql) else try damageObjectEpoch(main_path, store_path);
+            if (case.sql) |sql| try changeStoreFile(main_path, store_path, sql) else try damageEpoch(main_path, store_path, "object_epoch");
         }
         var before: [paths.len][32]u8 = undefined;
         for (paths, &before) |path, *digest| digest.* = try fileSha256(path);
@@ -3828,7 +4328,7 @@ test "cli bind names the store whose epoch is on a damaged page, and binds nothi
         _ = try db.putObject("one");
         try db.unbindObjectStore();
     }
-    try damageObjectEpoch(main_path, store_path);
+    try damageEpoch(main_path, store_path, "object_epoch");
     for ([_]bool{ false, true }) |json| {
         var bind = try runCli(if (json) &.{ "zova", "object-store", "bind", "--json", main_path, store_path } else &.{ "zova", "object-store", "bind", main_path, store_path });
         defer bind.deinit();
@@ -3882,6 +4382,9 @@ test "cli check without --deep names every store with a malformed epoch, and che
     try expectContains(deep.stderr, "issue_count: 12\n");
     try expectContains(deep.stderr, "bound_store_issues: 11\n");
     try expectContains(deep.stderr, "chunk_issues: 1\n");
+    // The first issue follows its heading, whatever else the report counts.
+    try expectContains(deep.stderr, "check_constraints: ");
+    try expectContains(deep.stderr, "\nissues:\n  area=");
     var check = try runCli(&.{ "zova", "check", "--json", main_path });
     defer check.deinit();
     errdefer std.debug.print("{s}\n", .{check.stderr});
@@ -5562,8 +6065,12 @@ fn beginBlockingWrite(path: [:0]const u8) !zova.Database {
 /// `text` and `json` (the same command with `--json`) both report the busy
 /// message for `path` (#299).
 fn expectWriterBusy(text: []const []const u8, json: []const []const u8, path: []const u8) !void {
+    return expectBusyFor(text, json, path, "another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command");
+}
+
+fn expectBusyFor(text: []const []const u8, json: []const []const u8, path: []const u8, reason: []const u8) !void {
     var expected_buffer: [std.fs.max_path_bytes + 160]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "zova: {s} is busy: another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command", .{path});
+    const expected = try std.fmt.bufPrint(&expected_buffer, "zova: {s} is busy: {s}", .{ path, reason });
     var text_result = try runCli(text);
     defer text_result.deinit();
     try expectCliCode(&text_result, 3);
@@ -5763,20 +6270,24 @@ test "cli read-write command reports Busy when every writer slot of a CWAL set i
     while (open < writers.len) : (open += 1) writers[open] = try zova.Database.open(db_path);
     try std.testing.expectError(error.Busy, zova.Database.open(db_path));
 
-    try expectWriterBusy(
+    const reason = "every CWAL writer slot is taken: a set admits at most 64 read-write handles at once; close one, or open read-only";
+    try expectBusyFor(
         &.{ "zova", "reclaim", db_path },
         &.{ "zova", "reclaim", "--json", db_path },
         db_path,
+        reason,
     );
-    try expectWriterBusy(
+    try expectBusyFor(
         &.{ "zova", "extension", "install", db_path, "trgm" },
         &.{ "zova", "extension", "install", "--json", db_path, "trgm" },
         db_path,
+        reason,
     );
-    try expectWriterBusy(
+    try expectBusyFor(
         &.{ "zova", "vector-store", "unbind", db_path },
         &.{ "zova", "vector-store", "unbind", "--json", db_path },
         db_path,
+        reason,
     );
     // Read-only commands need no slot.
     var info = try runCli(&.{ "zova", "info", db_path });
@@ -9576,6 +10087,7 @@ test "cli migrate --dry-run plans a bound set and creates nothing" {
     try expectJsonBool(root, "verify", true);
     try expectJsonString(root, "preflight", "passed");
     try std.testing.expectEqual(std.json.Value.null, std.meta.activeTag(root.get("failure") orelse return error.MissingJsonField));
+    try std.testing.expectEqual(std.json.Value.null, std.meta.activeTag(root.get("failure_message") orelse return error.MissingJsonField));
     try expectJsonArrayLen(root, "members", 4);
     const members = root.get("members").?.array.items;
     try expectJsonString(members[0].object, "role", "main");
@@ -9632,6 +10144,51 @@ test "cli migrate --dry-run plans a bound set and creates nothing" {
     defer existing_text.deinit();
     try std.testing.expectEqual(@as(u8, 3), existing_text.code);
     try expectContains(existing_text.stdout, "migrate --dry-run: would fail: DestinationExists");
+}
+
+test "cli migrate and its dry run name an index that Zova cannot create again (#807)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source = try testingDbPath(&source_buffer, tmp.sub_path[0..], "old.zova");
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "new.zova");
+    try copyFixtureFile("tests/fixtures/format-10.zova", source);
+    {
+        var raw = try zova.sqlite.Database.open(source);
+        defer raw.deinit();
+        try std.testing.expectEqual(zova.sqlite.c.SQLITE_OK, zova.sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", zova.sqlite.c.SQLITE_UTF8, null, sameOrder, null));
+        try raw.exec("create index app_ix on _zova_objects (chunker collate app_order)");
+    }
+    const hash = try fileSha256(source);
+    const parts = [_][]const u8{ source, "app_ix", "_zova_objects", "app_order", "Drop the index, migrate, then create it" };
+    for ([_][]const []const u8{ &.{}, &.{"--no-verify"} }) |options| for ([_]bool{ true, false }) |dry_run| for ([_]bool{ true, false }) |json| {
+        errdefer std.debug.print("options {d}, dry run {}, json {}\n", .{ options.len, dry_run, json });
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(std.testing.allocator);
+        try args.appendSlice(std.testing.allocator, &.{ "zova", "migrate" });
+        try args.appendSlice(std.testing.allocator, options);
+        if (dry_run) try args.append(std.testing.allocator, "--dry-run");
+        if (json) try args.append(std.testing.allocator, "--json");
+        try args.appendSlice(std.testing.allocator, &.{ source, dest });
+        var result = try runCli(args.items);
+        defer result.deinit();
+        try expectCliCode(&result, 3);
+        const output = if (dry_run) result.stdout else result.stderr;
+        for (parts) |part| try expectContains(output, part);
+        if (json) {
+            var parsed = try parseJson(output);
+            defer parsed.deinit();
+            try expectJsonString(parsed.value.object, if (dry_run) "failure" else "error", "SqliteError");
+            try std.testing.expect(parsed.value.object.get(if (dry_run) "failure_message" else "message").? == .string);
+        }
+        try expectPathMissing(dest);
+        try std.testing.expectEqualSlices(u8, &hash, &try fileSha256(source));
+    };
+}
+
+fn sameOrder(_: ?*anyopaque, _: c_int, _: ?*const anyopaque, _: c_int, _: ?*const anyopaque) callconv(.c) c_int {
+    return 0;
 }
 
 test "cli migrate --dry-run reports unsupported sources and extension needs" {

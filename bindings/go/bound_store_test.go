@@ -133,6 +133,103 @@ func TestRelocateStoresOpensASetWhoseStoreFileWasMoved(t *testing.T) {
 	}
 }
 
+func TestDropLostStoresOpensASetWithoutTheLostStore(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.zova")
+	images := filepath.Join(dir, "images.zova")
+	vectors := filepath.Join(dir, "vectors.zova")
+	must(t, CreateStore(StoreRoleObject, images))
+	must(t, CreateStore(StoreRoleVector, vectors))
+	db, err := Create(main)
+	must(t, err)
+	must(t, db.BindNamedStore(StoreRoleObject, "images", images))
+	must(t, db.BindStore(StoreRoleVector, vectors))
+	must(t, db.Close())
+
+	lost := []LostStore{{StoreRoleObject, "images"}}
+	confirmed := DropLostStoresOptions{ConfirmDataLoss: true}
+	if _, err := DropLostStores(main, lost, confirmed); !errorStatusIs(err, StatusBoundStoreExists) {
+		t.Fatalf("drop a store that is there: got %v", err)
+	}
+	must(t, os.Remove(images))
+	if _, err := Open(main); !errorStatusIs(err, StatusNotZovaDatabase) {
+		t.Fatalf("open a set whose store is lost: got %v", err)
+	}
+	if _, err := DropLostStores(main, lost, DropLostStoresOptions{}); !errorStatusIs(err, StatusInvalidArgument) {
+		t.Fatalf("drop without a confirmation: got %v", err)
+	}
+	if _, err := DropLostStores(main, nil, confirmed); !errorStatusIs(err, StatusInvalidArgument) {
+		t.Fatalf("drop no store: got %v", err)
+	}
+	if _, err := DropLostStores(main, append(lost, LostStore{Role: StoreRoleObject}), confirmed); !errorStatusIs(err, StatusBoundStoreNotFound) {
+		t.Fatalf("drop a store that is not bound: got %v", err)
+	}
+	dropped, err := DropLostStores(main, lost, confirmed)
+	must(t, err)
+	if len(dropped.Stores) != 1 || dropped.Stores[0].Role != StoreRoleObject || dropped.Stores[0].Name != "images" || dropped.Stores[0].Path != images {
+		t.Fatalf("dropped stores: got %+v", dropped)
+	}
+	if _, err := DropLostStores(main, lost, confirmed); !errorStatusIs(err, StatusBoundStoreNotFound) {
+		t.Fatalf("drop the store again: got %v", err)
+	}
+	db, err = Open(main)
+	must(t, err)
+	defer db.Close()
+	left, err := db.ListStores()
+	must(t, err)
+	if len(left) != 1 || left[0].Path != vectors {
+		t.Fatalf("stores that are left: got %+v", left)
+	}
+}
+
+func TestDropLostStoresResolvesAPreparedTransactionAndMovesAStore(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.zova")
+	images := filepath.Join(dir, "images.zova")
+	vectors := filepath.Join(dir, "vectors.zova")
+	moved := filepath.Join(dir, "moved.zova")
+	must(t, CreateStore(StoreRoleObject, images))
+	must(t, CreateStore(StoreRoleVector, vectors))
+	db, err := Create(main)
+	must(t, err)
+	must(t, db.BindStore(StoreRoleObject, images))
+	must(t, db.BindStore(StoreRoleVector, vectors))
+	must(t, db.BeginPreparable(PreparableScope{Writes: []PreparedMember{PreparedMain}}))
+	must(t, db.Exec("create table prepared(v)"))
+	xid := PreparedXID{7}
+	_, err = db.PrepareTransaction(xid)
+	must(t, err)
+	must(t, db.Close())
+	must(t, os.Remove(images))
+	must(t, os.Rename(vectors, moved))
+
+	lost := []LostStore{{Role: StoreRoleObject}}
+	options := DropLostStoresOptions{ConfirmDataLoss: true, Moves: []StoreMove{{Role: StoreRoleVector, Path: moved}}}
+	if _, err := DropLostStores(main, lost, options); !errorStatusIs(err, StatusBusy) {
+		t.Fatalf("drop beside an undecided prepared transaction: got %v", err)
+	}
+	options.Prepared = []PreparedChoice{{xid, PreparedCommit}}
+	dropped, err := DropLostStores(main, lost, options)
+	must(t, err)
+	if len(dropped.Stores) != 1 || len(dropped.Unproven) != 0 {
+		t.Fatalf("dropped stores: got %+v", dropped)
+	}
+	db, err = Open(main)
+	must(t, err)
+	defer db.Close()
+	left, err := db.ListStores()
+	must(t, err)
+	if len(left) != 1 || left[0].Path != moved {
+		t.Fatalf("stores that are left: got %+v", left)
+	}
+	outcome, err := db.PreparedOutcome(xid)
+	must(t, err)
+	if outcome != PreparedOutcomeCommitted {
+		t.Fatalf("outcome: got %v", outcome)
+	}
+	must(t, db.Exec("insert into prepared values(1)"))
+}
+
 func TestSplitStoreMovesObjects(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Create(filepath.Join(dir, "main.zova"))

@@ -595,7 +595,12 @@ graph methods.
 already bound. To move a store file, unbind it first. After store files were
 moved, `zova.relocate_stores(path, [(role, name, new_path), ...])` saves their new
 paths, so that a CWAL set opens again; it returns the indexes of the files that it
-could not show to be the newest copy of their store. See
+could not show to be the newest copy of their store.
+`zova.drop_lost_stores(path, [(role, name), ...], confirm_data_loss=True)` removes
+stores whose files are lost, with all their data, so that a CWAL set opens again.
+`prepared=[(xid, "commit"), ...]` and `moves=[(role, name, new_path), ...]` resolve
+prepared transactions that are in the way and save the new paths of moved stores
+in the same commit. See
 [Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).
 
 ## Low-Level Surfaces

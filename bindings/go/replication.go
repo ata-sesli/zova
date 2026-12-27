@@ -717,7 +717,10 @@ func (s *Standby) Wait(token CommitToken, which StandbyPosition, timeout time.Du
 // StatusBusy while a reader has the standby open (nothing changes);
 // StatusDestinationExists if <path>-stores exists. After a crash or another
 // error, open the standby and promote again; if OpenStandby fails with
-// StatusReplicationNeedsBootstrap, the set is already promoted.
+// StatusReplicationNeedsBootstrap, the set is already promoted. While a
+// promotion runs, OpenStandby fails with StatusBusy. After an interrupted one
+// a read-only open of the set fails with StatusCommitSetNeedsRepair, whose
+// message says how to finish it.
 func (s *Standby) Promote() (ReplicationPosition, error) {
 	if s == nil {
 		return ReplicationPosition{}, closedError("standby")

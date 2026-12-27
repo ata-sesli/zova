@@ -20,6 +20,10 @@ const openDatabaseWithOptions = @import("common.zig").openDatabaseWithOptions;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const parseObjectStoreCommandArgs = @import("parse.zig").parseObjectStoreCommandArgs;
 const parseRelocateStoresArgs = @import("parse.zig").parseRelocateStoresArgs;
+const parseDropLostStoresArgs = @import("parse.zig").parseDropLostStoresArgs;
+const dropLostStoresUsageMessage = @import("parse.zig").dropLostStoresUsageMessage;
+const unconfirmed_drop_message = @import("parse.zig").unconfirmed_drop_message;
+const DropLostStoresArgs = @import("types.zig").DropLostStoresArgs;
 const parseSplitCommandArgs = @import("parse.zig").parseSplitCommandArgs;
 const parseStoreMove = @import("parse.zig").parseStoreMove;
 const invalid_store_move_message = @import("parse.zig").invalid_store_move_message;
@@ -111,27 +115,98 @@ fn writeRelocateStoresSuccess(stdout: *std.Io.Writer, parsed: RelocateStoresArgs
     switch (parsed.format) {
         .text => {
             try stdout.print("relocate-stores: ok\nmain_path: {s}\n", .{parsed.main_path});
-            for (moves, 0..) |move, index| {
-                const unproven = result.unproven >> @intCast(index) & 1 != 0;
-                try stdout.print("store: kind={s} name={s} path={s} proven={}\n", .{ @tagName(move.kind), move.name, move.path, !unproven });
-                if (unproven) try stdout.print("warning: {s}: " ++ unproven_message ++ "\n", .{move.path});
-            }
+            try writeMovesText(stdout, moves, result.unproven);
         },
         .json => {
             try stdout.print("{{\n  \"cli_json_version\": {d},\n  \"status\": \"ok\",\n  \"command\": \"relocate-stores\",\n  \"main_path\": ", .{cli_json_version});
             try writeJsonString(stdout, parsed.main_path);
             try stdout.writeAll(",\n  \"stores\": [");
-            for (moves, 0..) |move, index| {
-                const unproven = result.unproven >> @intCast(index) & 1 != 0;
-                try stdout.print("{s}\n    {{\"kind\": \"{s}\", \"name\": ", .{ if (index == 0) "" else ",", @tagName(move.kind) });
-                try writeJsonString(stdout, move.name);
+            try writeMovesJson(stdout, moves, result.unproven);
+            try stdout.writeAll("]\n}\n");
+        },
+    }
+}
+
+fn writeMovesText(stdout: *std.Io.Writer, moves: []const zova.StoreMove, unproven_moves: u32) !void {
+    for (moves, 0..) |move, index| {
+        const unproven = unproven_moves >> @intCast(index) & 1 != 0;
+        try stdout.print("store: kind={s} name={s} path={s} proven={}\n", .{ @tagName(move.kind), move.name, move.path, !unproven });
+        if (unproven) try stdout.print("warning: {s}: " ++ unproven_message ++ "\n", .{move.path});
+    }
+}
+
+/// The items of a JSON array, up to its closing bracket.
+fn writeMovesJson(stdout: *std.Io.Writer, moves: []const zova.StoreMove, unproven_moves: u32) !void {
+    for (moves, 0..) |move, index| {
+        const unproven = unproven_moves >> @intCast(index) & 1 != 0;
+        try stdout.print("{s}\n    {{\"kind\": \"{s}\", \"name\": ", .{ if (index == 0) "" else ",", @tagName(move.kind) });
+        try writeJsonString(stdout, move.name);
+        try stdout.writeAll(", \"path\": ");
+        try writeJsonString(stdout, move.path);
+        try stdout.print(", \"proven\": {}", .{!unproven});
+        if (unproven) try stdout.writeAll(", \"warning\": \"" ++ unproven_message ++ "\"");
+        try stdout.writeAll("}");
+    }
+    if (moves.len != 0) try stdout.writeAll("\n  ");
+}
+
+/// `drop-lost-stores`: remove stores whose files are lost, so that a CWAL set
+/// opens again without them. It opens the set itself, as `relocate-stores`.
+pub fn dropLostStoresCommand(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const command = "drop-lost-stores";
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const parsed = parseDropLostStoresArgs(arena.allocator(), args) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const format: OutputFormat = if (argsContain(args, "--json")) .json else .text;
+        return usageErrorFormat(stderr, command, format, dropLostStoresUsageMessage(err));
+    };
+    if (!parsed.confirmed) return usageErrorFormat(stderr, command, parsed.format, unconfirmed_drop_message);
+
+    const main_z = try arena.allocator().dupeSentinel(u8, parsed.main_path, 0);
+    const result = zova.Database.dropLostStores(arena.allocator(), main_z, parsed.stores, .{
+        .confirm_data_loss = true,
+        .prepared = parsed.prepared,
+        .moves = parsed.moves,
+    }) catch |err| return readWriteErrorFormat(stderr, command, parsed.format, parsed.main_path, err, splitErrorFormat);
+    try writeDropLostStoresSuccess(stdout, parsed, result);
+    return ExitCode.ok;
+}
+
+const dropped_message = "all data of these stores is given up; references to them elsewhere in the set stay";
+
+fn writeDropLostStoresSuccess(stdout: *std.Io.Writer, parsed: DropLostStoresArgs, result: zova.DropLostStoresResult) !void {
+    switch (parsed.format) {
+        .text => {
+            try stdout.print("drop-lost-stores: ok\nmain_path: {s}\n", .{parsed.main_path});
+            for (result.dropped.items) |info| try stdout.print("dropped: kind={s} name={s} path={s}\n", .{ @tagName(info.kind), info.name, info.path });
+            try stdout.writeAll("warning: " ++ dropped_message ++ "\n");
+            try writeMovesText(stdout, parsed.moves, result.unproven);
+            for (parsed.prepared) |choice| try stdout.print("prepared: {x} decision={s}\n", .{ &choice.xid, @tagName(choice.decision) });
+        },
+        .json => {
+            try stdout.print("{{\n  \"cli_json_version\": {d},\n  \"status\": \"ok\",\n  \"command\": \"drop-lost-stores\",\n  \"main_path\": ", .{cli_json_version});
+            try writeJsonString(stdout, parsed.main_path);
+            try stdout.writeAll(",\n  \"dropped\": [");
+            for (result.dropped.items, 0..) |info, index| {
+                try stdout.print("{s}\n    {{\"kind\": \"{s}\", \"name\": ", .{ if (index == 0) "" else ",", @tagName(info.kind) });
+                try writeJsonString(stdout, info.name);
                 try stdout.writeAll(", \"path\": ");
-                try writeJsonString(stdout, move.path);
-                try stdout.print(", \"proven\": {}", .{!unproven});
-                if (unproven) try stdout.writeAll(", \"warning\": \"" ++ unproven_message ++ "\"");
+                try writeJsonString(stdout, info.path);
                 try stdout.writeAll("}");
             }
-            try stdout.writeAll("\n  ]\n}\n");
+            try stdout.writeAll("\n  ],\n  \"warning\": \"" ++ dropped_message ++ "\",\n  \"stores\": [");
+            try writeMovesJson(stdout, parsed.moves, result.unproven);
+            try stdout.writeAll("],\n  \"prepared\": [");
+            for (parsed.prepared, 0..) |choice, index| {
+                try stdout.print("{s}{{\"id\": \"{x}\", \"decision\": \"{s}\"}}", .{ if (index == 0) "" else ", ", &choice.xid, @tagName(choice.decision) });
+            }
+            try stdout.writeAll("]\n}\n");
         },
     }
 }

@@ -2003,6 +2003,122 @@ static void run_relocate_stores_smoke(const char *db_path) {
     remove(new_path);
 }
 
+/* A CWAL set whose store file is lost opens again without the store after
+ * zova_database_drop_lost_stores. */
+static void run_drop_lost_stores_smoke(const char *db_path) {
+    SMOKE_PATH(main_path, "drop-main.zova");
+    SMOKE_PATH(lost_path, "drop-lost.zova");
+    SMOKE_PATH(other_path, "drop-other.zova");
+    SMOKE_PATH(moved_path, "drop-moved.zova");
+    remove(main_path);
+    remove(lost_path);
+    remove(other_path);
+    remove(moved_path);
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = lost_path, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}),
+                  ZOVA_OK, "create the store to lose");
+    expect_status(zova_database_create_store(&(zova_database_create_store_request){
+                      .path = other_path, .member = ZOVA_PROGRESS_MEMBER_VECTOR_STORE}),
+                  ZOVA_OK, "create the store to move");
+    zova_database *db = NULL;
+    expect_status(zova_database_create(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_OK, "create the CWAL main");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = lost_path, .name = "images"}),
+                  ZOVA_OK, "bind the store to lose");
+    expect_status(zova_database_bind_store(&(zova_database_bind_store_request){
+                      .db = db, .member = ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .path = other_path}),
+                  ZOVA_OK, "bind the store to move");
+    zova_prepared_member writes = {.member = ZOVA_PROGRESS_MEMBER_MAIN};
+    zova_prepared_xid xid;
+    memset(xid.bytes, 7, sizeof(xid.bytes));
+    expect_status(zova_database_begin_preparable(&(zova_database_begin_preparable_request){
+                      .db = db, .writes = &writes, .write_count = 1}),
+                  ZOVA_OK, "begin a preparable transaction");
+    expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "create table prepared(v)"}),
+                  ZOVA_OK, "write in the preparable transaction");
+    expect_status(zova_database_prepare_transaction(db, &xid, NULL, NULL), ZOVA_OK, "prepare the transaction");
+    expect_status(zova_database_close(db), ZOVA_OK, "close the set");
+
+    zova_lost_store store = {.member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .name = "images"};
+    zova_store_list list = {0};
+    zova_message message = {0};
+    zova_database_drop_lost_stores_request request = {
+        .path = main_path, .stores = &store, .stores_len = 1, .confirm_data_loss = 1,
+        .out_list = &list, .out_error_message = &message};
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_BOUND_STORE_EXISTS, "drop a store that is there");
+    remove(lost_path);
+    if (rename(other_path, moved_path) != 0) {
+        fprintf(stderr, "move the other store failed\n");
+        exit(1);
+    }
+    expect_status(zova_database_open(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_NOT_ZOVA_DATABASE, "open a set whose store is lost");
+    request.confirm_data_loss = 0;
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_INVALID_ARGUMENT, "drop without a confirmation");
+    if (message.data == NULL || strstr(message.data, "confirmation") == NULL) {
+        fprintf(stderr, "the refusal does not name the confirmation\n");
+        exit(1);
+    }
+    request.confirm_data_loss = 1;
+    store.member = 0;
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_INVALID_ARGUMENT, "drop an unknown role");
+    store.member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE;
+    request.stores_len = 0;
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_INVALID_ARGUMENT, "drop no store");
+    request.stores_len = 1;
+    zova_store_move move = {.member = ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .path = moved_path};
+    uint32_t unproven = 9;
+    request.moves = &move;
+    request.moves_len = 1;
+    request.out_unproven = &unproven;
+    expect_status(zova_database_drop_lost_stores(&(zova_database_drop_lost_stores_request){
+                      .path = main_path, .stores = (zova_lost_store[]){store, {.member = ZOVA_PROGRESS_MEMBER_OBJECT_STORE}},
+                      .stores_len = 2, .confirm_data_loss = 1, .moves = &move, .moves_len = 1}),
+                  ZOVA_BOUND_STORE_NOT_FOUND, "drop a store that is not bound");
+    zova_prepared_choice choice = {.decision = 9};
+    memset(choice.xid.bytes, 7, sizeof(choice.xid.bytes));
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_BUSY, "drop beside an undecided prepared transaction");
+    request.prepared = &choice;
+    request.prepared_len = 1;
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_INVALID_ARGUMENT, "drop with an unknown decision");
+    choice.decision = ZOVA_PREPARED_COMMIT;
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_OK, "drop the lost store");
+    if (unproven != 0) {
+        fprintf(stderr, "the moved store is reported as unproven\n");
+        exit(1);
+    }
+    if (list.len != 1 || list.items[0].member != ZOVA_PROGRESS_MEMBER_OBJECT_STORE ||
+        strcmp(list.items[0].name, "images") != 0 || strcmp(list.items[0].path, lost_path) != 0) {
+        fprintf(stderr, "the call does not return the dropped store\n");
+        exit(1);
+    }
+    zova_store_list_free(&list);
+    expect_status(zova_database_drop_lost_stores(&request), ZOVA_BOUND_STORE_NOT_FOUND, "drop the store again");
+    zova_message_free(&message);
+
+    expect_status(zova_database_open(&(zova_database_open_request){.path = main_path, .out_db = &db}),
+                  ZOVA_OK, "open the set without the store");
+    expect_status(zova_database_list_stores(&(zova_database_list_stores_request){.db = db, .out_list = &list}),
+                  ZOVA_OK, "list the stores that are left");
+    if (list.len != 1 || strcmp(list.items[0].path, moved_path) != 0) {
+        fprintf(stderr, "the set does not list only the moved store at its new path\n");
+        exit(1);
+    }
+    zova_store_list_free(&list);
+    uint32_t outcome = 0;
+    expect_status(zova_database_prepared_outcome(db, &xid, &outcome), ZOVA_OK, "read the outcome");
+    if (outcome != ZOVA_PREPARED_OUTCOME_COMMITTED) {
+        fprintf(stderr, "the prepared transaction is not committed\n");
+        exit(1);
+    }
+    expect_status(zova_database_exec(&(zova_database_exec_request){.db = db, .sql = "insert into prepared values(1)"}),
+                  ZOVA_OK, "write to the table of the prepared transaction");
+    expect_status(zova_database_close(db), ZOVA_OK, "close the set without the store");
+    remove(main_path);
+    remove(moved_path);
+}
+
 static void copy_fixture(const char *fixture, const char *destination) {
     FILE *in = fopen(fixture, "rb");
     FILE *out = fopen(destination, "wb");
@@ -2431,6 +2547,7 @@ int main(int argc, char **argv) {
     run_bound_store_smoke(db_path);
     run_named_store_smoke(db_path);
     run_relocate_stores_smoke(db_path);
+    run_drop_lost_stores_smoke(db_path);
 
     char backup_path[1024];
     char compact_path[1024];

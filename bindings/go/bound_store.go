@@ -41,7 +41,7 @@ type BoundStoreInfo struct {
 	Epoch      uint64
 }
 
-// StoreEntry describes one bound store, from ListStores.
+// StoreEntry describes one bound store, from ListStores or DropLostStores.
 type StoreEntry struct {
 	Role StoreRole
 	Name string
@@ -100,6 +100,11 @@ type StoreMove struct {
 // store's -wal file, if it has one, must be beside its new file. A second call
 // with the same moves changes nothing.
 //
+// The present path of a store accepts a file that was changed or replaced
+// outside Zova. Every such store must be in moves, and none may have a WAL
+// with commits beside it: StatusCommitSetNeedsRepair otherwise, whose
+// message says what to do.
+//
 // It returns the indexes of the moves whose file nothing shows to be the newest
 // copy of its store. An older copy that only commits of that store alone
 // followed is not refused, and those commits are then missing.
@@ -115,25 +120,11 @@ func RelocateStores(path string, moves []StoreMove, busyTimeoutMS uint32) ([]int
 		return nil, err
 	}
 	defer freeCString(cPath)
-
-	// The array holds pointers to C strings, so it is in C memory as well.
-	size := C.size_t(max(len(moves), 1)) * C.sizeof_zova_store_move
-	cMoves := (*C.zova_store_move)(C.calloc(1, size))
-	defer C.free(unsafe.Pointer(cMoves))
-	for i := range moves {
-		target := &unsafe.Slice(cMoves, len(moves))[i]
-		target.member = C.uint32_t(moves[i].Role)
-		if moves[i].Name != "" {
-			if target.name, err = cString("store name", moves[i].Name); err != nil {
-				return nil, err
-			}
-			defer freeCString(target.name)
-		}
-		if target.path, err = cString("store path", moves[i].Path); err != nil {
-			return nil, err
-		}
-		defer freeCString(target.path)
+	cMoves, freeMoves, err := newCMoves(moves)
+	if err != nil {
+		return nil, err
 	}
+	defer freeMoves()
 
 	message := newCMessage()
 	defer freeCMessage(message)
@@ -151,13 +142,177 @@ func RelocateStores(path string, moves []StoreMove, busyTimeoutMS uint32) ([]int
 	if err := statusWithMessage(status, takeMessage(message)); err != nil {
 		return nil, err
 	}
+	return unprovenIndexes(moves, unproven), nil
+}
+
+// newCMoves copies moves into C memory, the array too: it holds pointers to C
+// strings. free frees all of it.
+func newCMoves(moves []StoreMove) (cMoves *C.zova_store_move, free func(), err error) {
+	size := C.size_t(max(len(moves), 1)) * C.sizeof_zova_store_move
+	cMoves = (*C.zova_store_move)(C.calloc(1, size))
+	targets := unsafe.Slice(cMoves, len(moves))
+	free = func() {
+		for i := range targets {
+			freeCString(targets[i].name)
+			freeCString(targets[i].path)
+		}
+		C.free(unsafe.Pointer(cMoves))
+	}
+	for i := range moves {
+		targets[i].member = C.uint32_t(moves[i].Role)
+		if moves[i].Name != "" {
+			if targets[i].name, err = cString("store name", moves[i].Name); err != nil {
+				free()
+				return nil, nil, err
+			}
+		}
+		if targets[i].path, err = cString("store path", moves[i].Path); err != nil {
+			free()
+			return nil, nil, err
+		}
+	}
+	return cMoves, free, nil
+}
+
+func unprovenIndexes(moves []StoreMove, unproven *C.uint32_t) []int {
 	var indexes []int
 	for i := range moves {
 		if uint32(*unproven)>>i&1 != 0 {
 			indexes = append(indexes, i)
 		}
 	}
-	return indexes, nil
+	return indexes
+}
+
+// LostStore names a bound store whose file is lost, for DropLostStores.
+type LostStore struct {
+	Role StoreRole
+	// Name is the store's name. Empty means DefaultStoreName.
+	Name string
+}
+
+// DropLostStoresOptions are the options of DropLostStores.
+type DropLostStoresOptions struct {
+	// ConfirmDataLoss must be true: all data of the stores is given up for
+	// good.
+	ConfirmDataLoss bool
+	// BusyTimeoutMS is how long to wait until no other handle has the set open.
+	BusyTimeoutMS uint32
+	// Prepared has the coordinator's decision for each prepared transaction
+	// that is in the way.
+	Prepared []PreparedChoice
+	// Moves has the present files of stores that are not lost but were moved,
+	// renamed or changed outside Zova, under the rules of RelocateStores.
+	Moves []StoreMove
+}
+
+// PreparedChoice is the coordinator's decision for one prepared transaction.
+type PreparedChoice struct {
+	XID      PreparedXID
+	Decision PreparedDecision
+}
+
+// DroppedStores is the result of DropLostStores.
+type DroppedStores struct {
+	// Stores has the removed stores with their recorded paths.
+	Stores []StoreEntry
+	// Unproven has the indexes of the Moves whose file nothing shows to be the
+	// newest copy of its store, as from RelocateStores.
+	Unproven []int
+}
+
+// DropLostStores removes bound stores whose files are lost from the CWAL set
+// whose main file is path, so that the set opens again without them. All data
+// of the stores is given up for good, so the call fails with
+// StatusInvalidArgument unless ConfirmDataLoss is set. A backup made before the
+// loss is better; a file that was only moved needs RelocateStores instead.
+//
+// stores must have every store that has no file, and no other handle may have
+// the set open (StatusBusy). A store that was only moved goes into Moves, and
+// its new path is saved in the same commit. The stores go in one commit: a call
+// that ended before it can be made again, and after it fails with
+// StatusBoundStoreNotFound. References to the stores elsewhere in the set stay,
+// and past commits that also wrote them are no longer whole.
+//
+// Prepared must have a decision for each prepared transaction that wrote a lost
+// store, holds main, or holds a store whose newest commit over several files
+// wrote a lost store; otherwise the call fails with StatusBusy and names them.
+// The same commit carries the decisions out. Of a committed transaction it
+// keeps only what that wrote outside the lost stores.
+//
+// It fails with StatusBoundStoreExists when a file is at a store's recorded
+// path, StatusInvalidArgument for a decision against the recorded outcome or
+// for an unknown transaction, StatusCommitSetNeedsRepair when a crash
+// interrupted a commit that a store in Moves lacks and its file could be an
+// older copy, StatusReplicationStandby for a standby, and
+// StatusMigrationRequired for a set that does not use CWAL. The history of a
+// replication source is interrupted and must be minted again, also when the
+// call fails while it removes the stores, but not when it is refused.
+func DropLostStores(path string, stores []LostStore, options DropLostStoresOptions) (DroppedStores, error) {
+	var dropped DroppedStores
+	cPath, err := cString("database path", path)
+	if err != nil {
+		return dropped, err
+	}
+	defer freeCString(cPath)
+
+	// The array holds pointers to C strings, so it is in C memory as well.
+	size := C.size_t(max(len(stores), 1)) * C.sizeof_zova_lost_store
+	cStores := (*C.zova_lost_store)(C.calloc(1, size))
+	defer C.free(unsafe.Pointer(cStores))
+	for i := range stores {
+		target := &unsafe.Slice(cStores, len(stores))[i]
+		target.member = C.uint32_t(stores[i].Role)
+		if stores[i].Name != "" {
+			if target.name, err = cString("store name", stores[i].Name); err != nil {
+				return dropped, err
+			}
+			defer freeCString(target.name)
+		}
+	}
+	cMoves, freeMoves, err := newCMoves(options.Moves)
+	if err != nil {
+		return dropped, err
+	}
+	defer freeMoves()
+	size = C.size_t(max(len(options.Prepared), 1)) * C.sizeof_zova_prepared_choice
+	cPrepared := (*C.zova_prepared_choice)(C.calloc(1, size))
+	defer C.free(unsafe.Pointer(cPrepared))
+	for i, choice := range options.Prepared {
+		target := &unsafe.Slice(cPrepared, len(options.Prepared))[i]
+		*(*PreparedXID)(unsafe.Pointer(&target.xid)) = choice.XID
+		target.decision = C.uint32_t(choice.Decision)
+	}
+
+	message := newCMessage()
+	defer freeCMessage(message)
+	list := newCStoreList()
+	defer freeCStoreList(list)
+	unproven := (*C.uint32_t)(C.calloc(1, C.sizeof_uint32_t))
+	defer C.free(unsafe.Pointer(unproven))
+	request := C.zova_database_drop_lost_stores_request{
+		path:              cPath,
+		stores:            cStores,
+		stores_len:        C.size_t(len(stores)),
+		busy_timeout_ms:   C.uint32_t(options.BusyTimeoutMS),
+		prepared:          cPrepared,
+		prepared_len:      C.size_t(len(options.Prepared)),
+		moves:             cMoves,
+		moves_len:         C.size_t(len(options.Moves)),
+		out_list:          list,
+		out_unproven:      unproven,
+		out_error_message: message,
+	}
+	if options.ConfirmDataLoss {
+		request.confirm_data_loss = 1
+	}
+	status := C.zova_database_drop_lost_stores(&request)
+	if err := statusWithMessage(status, takeMessage(message)); err != nil {
+		return dropped, err
+	}
+	dropped.Stores, err = storeEntries(list)
+	dropped.Unproven = unprovenIndexes(options.Moves, unproven)
+	return dropped, err
 }
 
 // BindStore binds the store file at path as the default store of role. The
@@ -334,11 +489,8 @@ func (db *DB) boundStore(role StoreRole, name *C.char) (*BoundStoreInfo, error) 
 // ListStores reports every bound store, ordered by slot, read from one
 // snapshot.
 func (db *DB) ListStores() ([]StoreEntry, error) {
-	list := (*C.zova_store_list)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_store_list{}))))
-	defer func() {
-		C.zova_store_list_free(list)
-		C.free(unsafe.Pointer(list))
-	}()
+	list := newCStoreList()
+	defer freeCStoreList(list)
 	err := db.withLock(func() error {
 		request := C.zova_database_list_stores_request{
 			db:       db.ptr,
@@ -349,6 +501,19 @@ func (db *DB) ListStores() ([]StoreEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return storeEntries(list)
+}
+
+func newCStoreList() *C.zova_store_list {
+	return (*C.zova_store_list)(C.calloc(1, C.size_t(unsafe.Sizeof(C.zova_store_list{}))))
+}
+
+func freeCStoreList(list *C.zova_store_list) {
+	C.zova_store_list_free(list)
+	C.free(unsafe.Pointer(list))
+}
+
+func storeEntries(list *C.zova_store_list) ([]StoreEntry, error) {
 	if list.len == 0 {
 		return []StoreEntry{}, nil
 	}

@@ -129,7 +129,19 @@ pub const fault = struct {
     /// whose truncation of those frames failed keeps committing),
     /// "no-txn-epoch"
     /// (marker numbers continue from the newest published one), "no-open-gate"
-    /// (opens and closes do not take the open/close gate), "no-late-alone"
+    /// (opens and closes do not take the open/close gate),
+    /// "open-waits-with-gate" (an open waits, with the gate, for a handle
+    /// that holds the set alone, #791), "open-unchecked" (an open uses what
+    /// was read before it had the gate, though it changed since),
+    /// "open-error-unconfirmed" (an open reports an error of that reading
+    /// without looking again), "open-error-restarts" (an open starts again
+    /// after every error of either reading, also one that no change of the
+    /// set explains), "standby-error-unconfirmed" (also when a
+    /// promotion moved the standby's files meanwhile),
+    /// "relocation-shares-set" (a relocation lets an open in between its
+    /// recovery and its save),
+    /// "alone-gate-times-out" (a handle that holds the set alone waits for
+    /// the gate only up to its busy timeout), "no-late-alone"
     /// (no `-alive` check after SQLite has mapped the wal-indexes),
     /// "no-early-heads" (the late-alone path reads the wal-index heads after
     /// SQLite has mapped them), "heads-process-wide" (a shared open reads
@@ -269,6 +281,57 @@ pub const fault = struct {
     /// (`truncateDurably`, #370): "recover-truncate-unsynced",
     /// "fence-truncate-unsynced", "discard-truncate-unsynced" and
     /// "rollback-truncate-unsynced".
+    /// A member file's stamp while the set is open (`LiveStamp`, #631):
+    /// "live-unseen" (a change that a stamp shows after a death is ignored),
+    /// "live-with-main" (it counts although main changed too), "live-kept" (a
+    /// checkpoint writes the file under its old stamp), "live-unsynced" (the
+    /// stamp's end stays in memory), "live-sync-once" (a failed sync of it is
+    /// not repeated), "live-partial-unsynced" (an incomplete checkpoint leaves
+    /// no stamp), "live-partial-copied" (its failed sync counts as done),
+    /// "live-any-sum" (a torn stamp counts), "live-any-who" (a handle stamps
+    /// the slot of a store it does not have), "live-early" (stamps from before
+    /// another build count once an open began), "live-file-listed" (a store
+    /// that only main's WAL lists is not compared), "live-elsewhere" (the
+    /// stamps count after another name's commits), "live-restored-kept" (an
+    /// open keeps a stamp its file does not match), and stamps that outlive a
+    /// slot's store ("live-slot-kept"), a relocation ("live-accepted-kept"), a
+    /// store's unbind ("live-departed-kept"), a
+    /// protection change ("live-protection-kept") and a standby's new
+    /// incarnation ("live-incarnation-kept"). The first open after a death
+    /// gives no stamp to main ("live-main-unsettled") or a store
+    /// ("live-store-unsettled"), gives it to a file it did not sync
+    /// ("live-settled-unsynced"), or goes through the members once, main first
+    /// ("live-settled-in-order"); a protection change gives none
+    /// ("live-protection-unstamped"). What shows that a store which was
+    /// away, or whose relocation failed, came back as an older copy:
+    /// "absent-stamp-unread" (after a clean close `live` is not asked),
+    /// "stamps-not-carried" (an open that dies loses a clean close's stamps),
+    /// "live-accepted-early" (a relocation drops the stamp before it is saved),
+    /// "changed-stamp-stale" (one that fails after a death leaves an earlier
+    /// close's stamp); "absent-live-kept" (a stamp from before an earlier
+    /// release used the set stays). "live-by-repair" (the repair of a
+    /// store's marker leaves them). An unbind that tore: "live-departed-early"
+    /// (its store has no stamp when it is back) and "live-leaving-passed" (one
+    /// pass judges the commits under it too); one that failed:
+    /// "live-leaving-kept" (its store never gets a stamp again). A last closer whose list of stores is out
+    /// of date (#788): "stale-list-stamped" (records the stores it had),
+    /// "close-list-fails" (cannot read the list again) and
+    /// "stale-close-clean" (and marks the close as clean).
+    /// "main-stamp-unread" (main's file cannot be asked) and
+    /// "live-main-unread" (and counts as unchanged).
+    /// "recovered-once" (recovery does not look
+    /// at the commits under those that it dropped, #630),
+    /// "recovered-under-main-only" (only if it dropped one of main). Before a removal of
+    /// a lost store is durable: "lost-checkpointed" (a checkpoint or the
+    /// close copies the torn commit), "lost-shared" (another open gets in),
+    /// "lost-clean-lost" (a refused open takes away the proof of which files
+    /// are unchanged), "moved-always" (a store that is where main has it counts
+    /// as moved),
+    /// "lost-swept-early" (the open takes away the file of a prepare whose
+    /// outcome recovery can still take back),
+    /// "lost-accepted-early" (a refused one has ended the history for a store
+    /// that it accepts as changed),
+    /// "lost-released-early" (one gets in between a refusal and the close).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -331,9 +394,15 @@ pub const fault = struct {
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
     /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
-    /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
+    /// prep-sidecar-alloc (reading a sidecar, #416). open-read-<error> and
+    /// open-check-<error> are the readings of the set by an open, before it
+    /// has the gate and then under it (#791, `cwal_set.failReading`). A prepare's directory
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
-    /// is the marker update of one member (#659).
+    /// is the marker update of one member (#659), sync-snap the write of
+    /// `-cwal-snap` to the disk (#631), live-sync the sync of a member's
+    /// database file before it gets a stamp (`Conn.liveSynced`),
+    /// accept-changed the step of `acceptChanged` after a source's history is
+    /// interrupted (#630).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -1332,8 +1401,9 @@ const share_delete = struct {
 /// `-cwal-snap` files it opened.
 const snap_model = struct {
     const os_page = 4096;
-    /// Versions kept. When full, the oldest written version goes.
-    const max_versions = 8;
+    /// Versions kept. When full, the oldest written version goes: enough for
+    /// the last clean close to stay through a session of a few checkpoints.
+    const max_versions = 16;
     const magic: u32 = 0x4c444d53;
     const Header = extern struct { magic: u32, count: u32 };
     const Page = [snap_page_size]u8;
@@ -2208,7 +2278,17 @@ pub const test_delay = struct {
     /// attempted-m (m's nBackfillAttempted about to be lowered),
     /// slot-locked (an open holds a writer slot's byte and has not looked
     /// whether a dead writer's commit is still in it), open-sqlite (an open
-    /// has its writer slot, SQLite not open yet).
+    /// has its writer slot, SQLite not open yet), claim-forgotten and
+    /// claim-recorded (an open made the stamps of an earlier close void, and
+    /// recorded itself as a member's owner), live-unsynced, live-unknown and
+    /// live-known (a file's `LiveStamp` ended in memory, on the disk too, and
+    /// set anew) (all #631), read-file (a file's protection is known, and
+    /// the file is not open yet), standby-found (a reader found a standby,
+    /// and has read nothing of it), open-gate (an open has read the set's
+    /// files, but does not hold the gate yet), open-gated (it holds the gate,
+    /// and has not looked for other handles), alone (a handle holds the set
+    /// alone, and no longer the gate), lost-closing (a removal of lost stores
+    /// that did not commit closes).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -2492,6 +2572,9 @@ fn ioRead(file: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: 
 /// changed in a copy, in one write, so no write leaves 2 on disk.
 fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.kind == .main_db) if (connFor(f)) |conn| {
+        conn.liveChanging(f.member) catch return c.SQLITE_IOERR_WRITE;
+    };
     if (f.protected) {
         if (versionRange(offset, @intCast(amount))) |range| {
             const copy = std.heap.c_allocator.alloc(u8, @intCast(amount)) catch return c.SQLITE_IOERR_NOMEM;
@@ -2569,6 +2652,9 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
 
 fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.kind == .main_db) if (connFor(f)) |conn| {
+        conn.liveChanging(f.member) catch return c.SQLITE_IOERR_TRUNCATE;
+    };
     fault.event("truncate");
     if (fault.shouldFail("truncate")) return c.SQLITE_IOERR_TRUNCATE;
     // Model truncation as ordered after earlier writes to the file, and
@@ -2581,6 +2667,18 @@ fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_in
 }
 
 fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
+    const f = asFile(file);
+    const rc = syncFile(file, flags);
+    if (f.kind == .main_db) if (connFor(f)) |conn| {
+        // A sync that failed took the error with it: another one would
+        // succeed without the lost writes.
+        conn.db_unsynced &= ~slotBit(f.member);
+        if (rc == c.SQLITE_OK) conn.liveKnown(f.member);
+    };
+    return rc;
+}
+
+fn syncFile(file: [*c]c.sqlite3_file, flags: c_int) c_int {
     const f = asFile(file);
     fault.event("sync");
     if (fault.shouldFail(switch (f.kind) {
@@ -2631,6 +2729,7 @@ fn ioLock(file: [*c]c.sqlite3_file, level: c_int) callconv(.c) c_int {
     // it skips the shared-memory checkpoint lock. Gate it the same way.
     if (level == c.SQLITE_LOCK_EXCLUSIVE and f.kind == .main_db) {
         if (connFor(f)) |conn| {
+            if (conn.lost_pending and !fault.mutated("lost-checkpointed")) return c.SQLITE_BUSY;
             // Allowed only while no other handle has the set open: an alone
             // opener switching a member to WAL mode, a last close, a
             // `holdAlone` holder.
@@ -2708,6 +2807,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         // A checkpoint runs only under R[m] EX (`checkpointMember`), or
         // while no other handle has the set open.
         if (offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
+            if (cn.lost_pending and !fault.mutated("lost-checkpointed")) return c.SQLITE_BUSY;
             const own = cn.ckpt_member != null and cn.ckpt_member.? == f.member;
             if (!fault.mutated("no-ckpt-gate") and !cn.alone_held and !own) {
                 cn.stats.checkpoint_denied += 1;
@@ -2736,6 +2836,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             // it releases the lock: the counter includes a live process
             // exactly while it holds the lock (see resetCheckpointers).
             test_delay.point("ckpt-pre-dec");
+            cn.syncPartialCheckpoint(f);
             cn.ckpt_ex[f.member] = false;
             _ = @atomicRmw(u64, &cn.snap.?.ckpt, .Sub, 1, .seq_cst);
             test_delay.point("ckpt-post-dec");
@@ -3138,6 +3239,54 @@ pub const FileStamp = extern struct {
     }
 };
 
+/// What a member's database file must be while its set is open, or after its
+/// last process died (#631). Only a checkpoint, and a change of its protection,
+/// writes the file. Before the first write the stamp becomes unknown, on the
+/// disk too, and once the file is synced it shows the new size and time, while
+/// the checkpoint lock, or having the set alone, still keeps others out. After
+/// a death in between, the next open that has the set alone syncs the file and
+/// gives it its stamp (`Conn.settleLive`). So a stamp that counts is never older than
+/// the file, whatever a power loss keeps of the page.
+pub const LiveStamp = extern struct {
+    size: u64 = 0,
+    mtime_ns: i64 = 0,
+    /// `whoOf` the file's path. A handle that has not seen a membership change
+    /// yet can still checkpoint the store that had the slot before.
+    who: u64 = 0,
+    /// `sumOf` the rest, or one of the values below.
+    sum: u64 = unknown,
+
+    /// Shows nothing, and so does the disk.
+    const unknown: u64 = 0;
+    /// Shows nothing, but the disk may still show the stamp before.
+    const unsynced: u64 = 1;
+    /// `who` of a store whose unbind may not have committed (`liveLeaving`).
+    const leaving: u64 = 1;
+
+    fn of(stamp: FileStamp, who: u64) LiveStamp {
+        var live: LiveStamp = .{ .size = stamp.size, .mtime_ns = @truncate(@as(i128, stamp.mtime_sec) * std.time.ns_per_s + stamp.mtime_nsec), .who = who };
+        live.sum = live.sumOf();
+        return live;
+    }
+
+    fn sumOf(live: LiveStamp) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&live)[0..@offsetOf(LiveStamp, "sum")]) | 2;
+    }
+
+    fn known(live: LiveStamp) bool {
+        return live.sum == live.sumOf() or fault.mutated("live-any-sum") and live.sum > unsynced;
+    }
+
+    fn shows(live: LiveStamp, now: FileStamp) bool {
+        const other: LiveStamp = .of(now, live.who);
+        return live.size == other.size and live.mtime_ns == other.mtime_ns;
+    }
+
+    fn whoOf(path: []const u8) u64 {
+        return std.hash.Wyhash.hash(1, path) | 2;
+    }
+};
+
 /// Header and checkpoint info of a member's wal-index (`-shm`), read raw:
 /// the first connection to open the member truncates it.
 const ShmHead = [136]u8;
@@ -3234,6 +3383,8 @@ fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!?*c.sqlite3 {
         return null;
     }
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    // What it writes stays in the WAL, so the file keeps its `LiveStamp`.
+    _ = c.sqlite3_wal_autocheckpoint(db, 0);
     _ = c.sqlite3_busy_timeout(db, wait_ms);
     if (c.sqlite3_exec(db, "pragma locking_mode=exclusive", null, null, null) != c.SQLITE_OK) return error.Sqlite;
     return switch (c.sqlite3_exec(db, "select count(*) from sqlite_schema", null, null, null) & 0xff) {
@@ -3673,9 +3824,10 @@ pub const SnapPage = extern struct {
     /// finds another value refuses the set: another process runs a build
     /// with an incompatible page.
     layout: u32,
-    /// 1 when the last handle closed (`close`, with no window open and no
-    /// member fenced) rather than died; cleared by the next opener that is
-    /// alone, before it shares `-alive`. See `recover`.
+    /// `closed_cleanly` when the last handle closed (`close`, with no window
+    /// open and no member fenced) rather than died; the next opener that is
+    /// alone clears it before it shares `-alive`. See `recover`. `stamps_live`
+    /// from then on: `live` counts. 0 if neither holds.
     clean: u32,
     /// Members of `present` a bind added that its activation has not
     /// committed yet (#295 section 4.1): attached by every handle, routed
@@ -3695,7 +3847,12 @@ pub const SnapPage = extern struct {
     /// handles, zero on any other set. The durable state is the replication
     /// state file (`repl_state.zig`).
     repl: ReplShared,
+    /// Per slot, its member file while the set is open (#631).
+    live: [max_members]LiveStamp,
 };
+
+const closed_cleanly: u32 = 1;
+const stamps_live: u32 = 2;
 
 /// The shared page's replication fields (layout 7): `repl_source.Shared`.
 const ReplShared = repl_source.Shared;
@@ -3706,7 +3863,27 @@ const snap_page_size = 16384;
 /// 7: `repl` (#358), so that a build without replication never shares a
 /// replicated set's page. 8: `Data.holds` (#401). 9: the cut announcement
 /// and owed tokens in `repl` (#411). 10: export pins in `repl` (#414).
-pub const snap_layout: u32 = 10;
+/// 11: `live` (#631); the rest is as in 10.
+pub const snap_layout: u32 = 11;
+
+/// What a page that no process has open says about how its last one ended.
+const Ended = enum {
+    /// Nothing: a death, a power loss, or a build with another layout.
+    unknown,
+    /// By a clean close: `stamps` counts, and so does `ctr`.
+    closed,
+    /// By a death: `live` counts.
+    died,
+
+    fn of(page: *const SnapPage) Ended {
+        const clean = @atomicLoad(u32, &page.clean, .seq_cst);
+        return switch (@atomicLoad(u32, &page.layout, .seq_cst)) {
+            snap_layout => if (clean == closed_cleanly) .closed else if (clean == stamps_live) .died else .unknown,
+            10 => if (clean == closed_cleanly) .closed else .unknown,
+            else => .unknown,
+        };
+    }
+};
 
 comptime {
     std.debug.assert(@sizeOf(Entry) == 32);
@@ -3730,6 +3907,7 @@ comptime {
     std.debug.assert(@offsetOf(SnapPage, "stamps") == 10288);
     std.debug.assert(@offsetOf(SnapPage, "repl") == 12024);
     std.debug.assert(@sizeOf(ReplShared) == 656);
+    std.debug.assert(@offsetOf(SnapPage, "live") == 12680 and @sizeOf(LiveStamp) == 32);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 12304);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
@@ -3898,13 +4076,29 @@ pub const Role = enum { writer, reader };
 /// `MemberChanged`: a commit resolution found a member it writes changed
 /// since the prepare (its base, #405, or its store identity, #407), or an
 /// abort its lowest write member (its store identity).
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged };
+/// `OpenAgain`: only `Conn.open` returns it. Another handle holds the set
+/// alone (`holdAlone`) and may be changing what the caller read before the
+/// open, or one did so before this open got the gate (`Options.current`). The
+/// caller reads all of it again and opens again.
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged, OpenAgain };
 
 /// The error of a rename or a delete that failed: `Busy` if another handle
 /// refuses it, which only Windows does.
 pub fn ioOrBusy(err: os.Error) error{ Io, Busy } {
     return if (err == error.Busy) error.Busy else error.Io;
 }
+
+/// Whether the set is still as the caller of `Conn.open` read it before:
+/// its members and everything else the open was given (`Options.current`).
+pub const Current = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) Answer,
+
+    /// `failed`: the caller could not read the set again, for want of a file
+    /// descriptor for example. That says nothing about the set, and the caller
+    /// keeps the error, which ends the open.
+    pub const Answer = enum { same, changed, failed };
+};
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
@@ -3993,6 +4187,11 @@ pub const Options = struct {
     missing: u32 = 0,
     /// The open repairs the paths of moved stores: see `Relocation`.
     relocation: ?*Relocation = null,
+    /// The open goes on without stores whose files are lost: see `Lost`.
+    lost: ?*Lost = null,
+    /// Asked under the gate, before the open uses what the caller read
+    /// without it (`OpenAgain`).
+    current: ?Current = null,
     /// Reads a store that another set claimed last, before this handle may
     /// claim it (#710, `Claim`). Null: whoever finds a store unowned claims
     /// it.
@@ -4008,21 +4207,47 @@ pub const Options = struct {
 /// src/database/relocate.zig). It needs the set alone (`Busy` otherwise),
 /// always reads the markers, and refuses to roll back a commit: a store
 /// file that is an older copy looks like a commit the crash interrupted.
+/// Together with `Lost`, where no other open can repair the set, it rolls one
+/// back if each moved store that lacks it is in `unchanged`.
 pub const Relocation = struct {
     /// Checks the moved files with every member owned through `owners`,
     /// before recovery changes a file. An error stops the open.
     verify: *const fn (self: *Relocation, conn: *Conn, owners: []const ?*c.sqlite3) Error!void,
-    /// Slots whose file still has the size and modification time that the
-    /// last close recorded, with no crash since.
+    /// Slots whose file, before any rollback, still has the size and
+    /// modification time that the last close recorded, with no crash since.
     unchanged: u32 = 0,
+    /// The slots of the stores whose file is not the one that main records,
+    /// or that was changed, as the last `verify` found them.
+    moved: u32 = 0,
     /// `verify` found a store that main lists but that is not bound itself.
     /// An interrupted bind looks like that too, so recovery reads the
     /// markers before it refuses.
     unbound: bool = false,
-    /// Recovery stopped before it changed a file: `verify` failed, or a
-    /// commit would have been rolled back (`torn`).
+    /// Recovery stopped: `verify` failed, or a commit would have been rolled
+    /// back (`torn`). It has changed no file unless
+    /// `Conn.recovery_cut`.
     refused: bool = false,
     torn: bool = false,
+};
+
+/// An open that goes on without stores whose files are lost (#630,
+/// src/database/drop_lost.zig). It needs the set alone (`Busy` otherwise)
+/// and always reads the markers. A commit that wrote a lost store counts as
+/// complete if every other member of it has the commit, and is rolled back
+/// like any other torn commit if one of those lacks it.
+pub const Lost = struct {
+    /// Checks main's list with every member owned through `owners`, before
+    /// recovery changes a file, and sets `slots`. An error stops the open.
+    /// Runs again if recovery lists the members again (`recoverOnce`).
+    verify: *const fn (self: *Lost, conn: *Conn, owners: []const ?*c.sqlite3) Error!void,
+    /// The slots of the lost stores, as the last `verify` found them.
+    slots: u32 = 0,
+    /// Main does not list one of the stores. Its row can be gone by a torn
+    /// unbind only: recovery then takes that back and lists the members
+    /// again, and otherwise stops the open with nothing changed.
+    unlisted: bool = false,
+    /// `verify` stopped the open.
+    refused: bool = false,
 };
 
 /// The members a set lists (#295): per slot, the member's resolved path
@@ -4326,6 +4551,10 @@ pub const Conn = struct {
     file_rows: u32 = 0,
     /// Per slot, the binding id of main's row as recovery reads it.
     listed: [max_members]?BindingId = @splat(null),
+    /// The stores that main lists as recovery reads it, through its WAL.
+    wal_listed: ?u32 = null,
+    /// Per slot, `LiveStamp.who` from before `liveLeaving`, for `liveStays`.
+    leaving_who: [max_members]u64 = @splat(LiveStamp.leaving),
     /// Stores that main lists, claimed for recovery while their record names
     /// another set. The claim stays exclusive and the record as it is until
     /// recovery succeeded (#716).
@@ -4388,6 +4617,12 @@ pub const Conn = struct {
     /// `holdAlone`: no other handle has the set open; the gates let this
     /// one write and checkpoint without reservations.
     alone_held: bool = false,
+    /// A relocation's handle: it has `-alive` exclusively from its recovery
+    /// until it closes. An open in between would use a changed store whose
+    /// acceptance is not saved, and the relocation would then be `Busy`.
+    keeps_alive: bool = false,
+    /// `close` leaves the `-alive` file open and puts it here (`closeAlone`).
+    alive_to: ?*c_int = null,
     /// A re-mint over prepares (#489) failed and so did its own
     /// translation back or on: some prepare file may not have the
     /// identities now. The next resolve or re-mint on this handle
@@ -4553,16 +4788,35 @@ pub const Conn = struct {
     /// `Options.missing`, and `Options.relocation` while `open` runs.
     missing: u32 = 0,
     relocation: ?*Relocation = null,
+    /// `Options.lost`, while `open` runs.
+    lost: ?*Lost = null,
+    /// This handle opened the set without its lost stores, and the commit that
+    /// removes them (`lostRemoved`) is not done. A commit that wrote one of
+    /// them counts as complete here, but an open with the store's file back
+    /// may have to roll it back. So nothing copies it into a database file,
+    /// and the close is that of a handle that died.
+    lost_pending: bool = false,
+    /// `Options.current`.
+    current: ?Current = null,
     /// The set was closed cleanly before this handle recovered it alone.
     began_clean: bool = false,
-    /// Stores whose file something other than Zova changed since that close
-    /// (`changedOutside`), which a relocation accepts.
+    /// How the last process ended before that recovery.
+    ended: Ended = .unknown,
+    /// Stores whose file something other than Zova changed since then
+    /// (`checkChanged`), which a relocation accepts.
     changed: u32 = 0,
+    /// Such stores that only main's file, or a torn unbind, still lists.
+    leaving: u32 = 0,
+    /// Members whose database file has writes of this handle that no sync
+    /// followed yet.
+    db_unsynced: u32 = 0,
     /// Slots a relocation found unproven (`Relocation.unchanged`) and has
     /// not saved the path of: a close leaves them the stamp they had, if
     /// `changed` has them, or none, so that the next relocation finds them
     /// unproven too.
     unsaved: u32 = 0,
+    /// The recovery of this open has rolled a commit back.
+    recovery_cut: bool = false,
     /// `Options.store_id`, and the store identities `prepare` captured for
     /// its write members (`captureMember` writes them).
     store_id: ?StoreIdFn = null,
@@ -4580,6 +4834,10 @@ pub const Conn = struct {
     /// Per slot, ownership claimed for a store that is not attached yet (a
     /// bind's prepared store, `claimMember`).
     claimed_fd: [max_members]c_int = @splat(-1),
+    /// When the wait for the binds that hold this handle's stores ends
+    /// (`acquireMember`, #795), 0 until one is met. One open, refresh or bind
+    /// waits `wait_ms` in all, for however many stores.
+    claim_deadline: u64 = 0,
     /// The ownership of members this handle detached, each kept until
     /// main's database file no longer lists its store (`Retain`). Per file,
     /// not per slot: a slot can be bound again meanwhile.
@@ -4596,6 +4854,8 @@ pub const Conn = struct {
     pub fn open(paths: []const []const u8, options: Options) Error!*Conn {
         recovery_absent = 0;
         recovery_unopened = null;
+        recovery_dropped = false;
+        forgetMissing();
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
         if (paths.len == 0 or paths.len > max_members) return error.ProtocolViolation;
@@ -4627,6 +4887,8 @@ pub const Conn = struct {
             .ctr_floor = options.ctr_floor,
             .missing = options.missing,
             .relocation = options.relocation,
+            .lost = options.lost,
+            .current = options.current,
             .peek = options.peek,
             .shares = options.shares,
             .rows_unread = options.rows_unread,
@@ -4673,14 +4935,22 @@ pub const Conn = struct {
             }
         }
 
+        conn.lost_pending = options.lost != null;
         if (options.mode == .cwal) {
             // A member publishes only after its WAL sync, which SQLite runs
             // at commit only with synchronous=FULL or EXTRA.
             if (!std.ascii.eqlIgnoreCase(options.synchronous, "FULL") and !std.ascii.eqlIgnoreCase(options.synchronous, "EXTRA")) return error.ProtocolViolation;
+            // A standby lists its members' files itself, so each must be
+            // there: seen before this handle makes a lock file or recovers.
+            if (options.replica) for (1..max_members) |i| {
+                if (conn.has(i)) if (conn.missingMember(conn.paths[i], conn.schemas[i])) return error.Sqlite;
+            };
             try conn.acquireMembers();
             try conn.openCoordination();
             if (options.replication) conn.repl = repl_source.Source.open(conn.paths[0], &conn.snap.?.repl) catch return error.Io;
-            if (conn.changed != 0) try conn.acceptChanged();
+            // A removal of lost stores can still be refused, so it does this
+            // itself, right before its commit.
+            if (!conn.lost_pending or fault.mutated("lost-accepted-early")) try conn.acceptChanged();
         }
         try conn.openSqlite(options);
         if (options.mode == .cwal and try conn.aloneAfterMapping()) {
@@ -4721,17 +4991,29 @@ pub const Conn = struct {
                 if (r.unstarted() catch return error.Io) try conn.replStart() else try conn.replCheckOpen();
             };
             if (options.role == .writer) conn.resetCheckpointers();
+            if (options.relocation != null and !fault.mutated("relocation-shares-set")) {
+                if (!lock(conn.alive_fd, .exclusive, .no_wait)) return error.Busy;
+                conn.keeps_alive = true;
+            }
+            // From recovery until the lost stores are removed no other handle
+            // gets in: it would take the torn commit for a whole one, and its
+            // close would checkpoint it.
+            if (conn.lost_pending and !fault.mutated("lost-shared") and !try conn.takeAlone(true)) return error.Busy;
             if (options.hold_gate) {
                 conn.gate_saved_alone = conn.opened_alone;
                 conn.opened_alone = false;
             } else conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);
-            if (options.role == .writer and !conn.replica) {
+            // Not before a lost store is removed (#630): if it comes back
+            // instead, recovery takes back the commit that recorded an
+            // outcome and that the store lacks. The file is then the vote.
+            if (options.role == .writer and !conn.replica and (!conn.lost_pending or fault.mutated("lost-swept-early"))) {
                 conn.sweepResolved();
                 conn.sweepRetired();
             }
         }
         conn.relocation = null;
+        conn.lost = null;
         return conn;
     }
 
@@ -4851,7 +5133,10 @@ pub const Conn = struct {
             if (i == 0 or !conn.has(i)) continue;
             var sql_buf: [1200]u8 = undefined;
             const sql = bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ conn.paths[i], id, i, conn.schemas[i] }) catch return error.Io;
-            try conn.rawExec(sql);
+            conn.rawExec(sql) catch |err| {
+                if (err == error.Sqlite) _ = conn.missingMember(conn.paths[i], conn.schemas[i]);
+                return err;
+            };
         }
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
@@ -5010,8 +5295,9 @@ pub const Conn = struct {
     }
 
     /// Take `-alive` exclusively if no other handle has the set open, and
-    /// keep it until `releaseAlone`: openers then wait at their `-alive`
-    /// check, and this handle writes and checkpoints without reservations.
+    /// keep it until `releaseAlone`: openers then start again (`OpenAgain`)
+    /// until it is shared, and this handle writes and checkpoints without
+    /// reservations.
     /// Before that, it finishes or recovers what dead handles left (death
     /// checks and fence recovery on every member). False, with nothing
     /// changed, when another handle has the set open. Runs under the gate,
@@ -5020,20 +5306,25 @@ pub const Conn = struct {
     ///
     /// `Busy` while a prepared transaction holds a member.
     pub fn holdAlone(conn: *Conn) Error!bool {
-        return conn.takeAlone(false);
+        const alone = try conn.takeAlone(false);
+        if (alone) test_delay.hit("alone");
+        return alone;
     }
 
     /// `holdAlone` over outstanding prepared transactions (#416), for a
     /// transition that writes no held member: every hold stays and every
     /// other check runs, and `gateWrite` refuses a write of a held member.
     pub fn holdAloneOverPrepares(conn: *Conn) Error!bool {
-        return conn.takeAlone(true);
+        const alone = try conn.takeAlone(true);
+        if (alone) test_delay.hit("alone");
+        return alone;
     }
 
     fn takeAlone(conn: *Conn, over_prepares: bool) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
-        if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
-        defer os.unlockFile(conn.gate_fd);
+        // An open that still has the gate keeps it.
+        if (!conn.gate_held and !lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
+        defer if (!conn.gate_held) os.unlockFile(conn.gate_fd);
         if (!lock(conn.alive_fd, .exclusive, .no_wait)) {
             if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
             return false;
@@ -5043,7 +5334,7 @@ pub const Conn = struct {
         const acquired = conn.acquireDeclared(conn.present, conn.present);
         conn.hold_exempt = exempt_was;
         acquired catch |err| {
-            _ = lock(conn.alive_fd, .shared, .wait);
+            if (!conn.keeps_alive) _ = lock(conn.alive_fd, .shared, .wait);
             return err;
         };
         conn.releaseAll();
@@ -5051,12 +5342,20 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Share `-alive` again after `holdAlone`.
+    /// Share `-alive` again after `holdAlone`, unless this is a relocation's
+    /// handle.
     pub fn releaseAlone(conn: *Conn) Error!void {
         conn.alone_held = false;
+        if (conn.keeps_alive) return;
         if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
         defer os.unlockFile(conn.gate_fd);
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+    }
+
+    /// The commit that removes the lost stores is durable: checkpoints and
+    /// the close are those of any other handle again.
+    pub fn lostRemoved(conn: *Conn) void {
+        conn.lost_pending = false;
     }
 
     /// Run `sql` with the authorizer's marker-table checks suspended, for a
@@ -5068,7 +5367,19 @@ pub const Conn = struct {
         try conn.exec(sql);
     }
 
+    /// `close` for a handle that holds the set alone (`holdAlone`) and has more
+    /// to change in its files. No other handle opens the set until the caller
+    /// closes the file that this returns, or its process ends.
+    pub fn closeAlone(conn: *Conn) c_int {
+        var alive: c_int = -1;
+        conn.alone_held = false;
+        conn.alive_to = &alive;
+        conn.close();
+        return alive;
+    }
+
     pub fn close(conn: *Conn) void {
+        if (conn.lost_pending) test_delay.hit("lost-closing");
         // `opened_alone` lets ioLock grant SQLite's EXCLUSIVE lock under the
         // gate while the open runs. A close retakes the gate: its checkpoint
         // is allowed only through `alone_held` below, which refuses it while
@@ -5081,10 +5392,16 @@ pub const Conn = struct {
         // The last handle to close checkpoints on close (SQLite's EXCLUSIVE
         // lock, see ioLock) if no commit is unfinished. A failed conversion
         // drops the shared `-alive` lock, which a closer under the gate may.
-        if (conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, .exclusive, .no_wait)) {
+        const pending = conn.lost_pending and !fault.mutated("lost-checkpointed");
+        if (pending) conn.alone_held = false;
+        if (!pending and conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, .exclusive, .no_wait)) {
             const masks = conn.pageMasks();
             if (masks.win | masks.fence == 0) conn.alone_held = true;
         }
+        // The stores to record below: the set's, not those this handle had.
+        var closing: Closing = .{};
+        defer closing.listing.deinit();
+        const known = conn.alone_held and conn.closingStores(&closing);
         // SQLite rolls back an open transaction here, which may run the
         // rollback hook: the page and the lock file stay until it is done.
         conn.finalizeCached();
@@ -5093,11 +5410,17 @@ pub const Conn = struct {
         conn.db = null;
         if (conn.repl) |r| r.close();
         conn.repl = null;
+        // Lost stores were not removed: this handle has the set alone, and
+        // committed nothing.
+        if (pending and conn.began_clean and !conn.recovery_cut and !fault.mutated("lost-clean-lost")) if (conn.snap) |page| {
+            if (conn.asRecorded(&page.stamps)) @atomicStore(u32, &page.clean, closed_cleanly, .seq_cst);
+        };
         // The last handle closed with every commit finished: the next
         // opener that is alone may skip reading the markers if no member
         // file changed since (`recover`).
         if (conn.alone_held) if (conn.snap) |page| {
-            if (conn.stampMembers(page)) @atomicStore(u32, &page.clean, 1, .seq_cst);
+            // Otherwise the next open asks `live`, as after a death.
+            if (known and conn.stampMembers(page, &closing)) @atomicStore(u32, &page.clean, closed_cleanly, .seq_cst);
             if (hooks) snap_model.written(conn.snap_fd, page);
         };
         if (conn.snap) |page| {
@@ -5105,6 +5428,7 @@ pub const Conn = struct {
             if (hooks) snap_model.closed(conn.paths[0]);
         }
         conn.snap = null;
+        if (conn.alive_to) |to| std.mem.swap(c_int, to, &conn.alive_fd);
         // Closing the lock file releases this handle's writer slot and
         // reservations.
         for ([_]*c_int{ &conn.lock_fd, &conn.snap_fd, &conn.alive_fd }) |fd| {
@@ -5287,6 +5611,15 @@ pub const Conn = struct {
         _ = try r.lock(true);
         defer r.unlock();
         try r.invalidate(.discontinuity, 0);
+    }
+
+    /// Record a discontinuity at the slot of a store that the set loses
+    /// (#630), unless the history is invalidated already.
+    pub fn replInterrupt(conn: *Conn, slot: usize) Error!void {
+        const r = conn.repl orelse return;
+        _ = r.lock(true) catch return error.Io;
+        defer r.unlock();
+        r.invalidate(.discontinuity, slot) catch return error.Io;
     }
 
     /// Give up the source history unless it is invalidated already
@@ -6152,6 +6485,7 @@ pub const Conn = struct {
     /// not rebuild one.
     fn openCoordination(conn: *Conn) Error!void {
         conn.gate_fd = try conn.openLockFile("gate");
+        test_delay.hit("open-gate");
         if (!fault.mutated("no-open-gate")) {
             if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
             conn.gate_held = true;
@@ -6160,15 +6494,22 @@ pub const Conn = struct {
         conn.lock_fd = try conn.openLockFile("lock");
         try conn.mapSnap();
 
+        test_delay.hit("open-gated");
         fault.event("open-alive");
         if (lock(conn.alive_fd, .exclusive, .no_wait)) {
+            try conn.requireCurrent();
             conn.opened_alone = true;
             // `recover` reads the heads once it owns every member (#351).
             if (fault.mutated("heads-before-ownership")) conn.readShmHeads();
             try conn.recoverAlone();
         } else {
-            if (conn.relocation != null) return error.Busy;
-            if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+            if (conn.relocation != null or conn.lost != null) return error.Busy;
+            // Never wait here for a handle that holds the set alone: it needs
+            // the gate to give that up (`releaseAlone`), and both would wait
+            // forever (#791).
+            const wait: os.Wait = if (fault.mutated("open-waits-with-gate")) .wait else .no_wait;
+            os.lockFile(conn.alive_fd, .shared, wait) catch |err| return if (err == error.Busy) error.OpenAgain else error.Io;
+            try conn.requireCurrent();
             // No recovery runs, which would have done it.
             try conn.recordRecovered();
             // The handle that opened alone initialised the page before it
@@ -6196,6 +6537,20 @@ pub const Conn = struct {
         }
         if (conn.role == .writer) try conn.claimWriterSlot();
         test_delay.hit("open-sqlite");
+    }
+
+    /// This open has the gate, and no handle holds the set alone: from here
+    /// on, nothing changes what the caller read before, unless it changed
+    /// already.
+    fn requireCurrent(conn: *Conn) Error!void {
+        const current = conn.current orelse return;
+        const answer = current.check(current.context);
+        if (fault.mutated("open-unchecked")) return;
+        return switch (answer) {
+            .same => {},
+            .changed => error.OpenAgain,
+            .failed => error.Io,
+        };
     }
 
     /// Open and map `-cwal-snap`, if this handle has not done it yet.
@@ -6350,8 +6705,9 @@ pub const Conn = struct {
     const Claim = union(enum) {
         /// Main, or a set without `peek`.
         any,
-        /// A bind, which may take a store nobody holds. The record stays as
-        /// it was until `recordClaim`.
+        /// A bind, which may take a store nobody holds, unless its record
+        /// names another database that exists. The record stays as it was
+        /// until `recordClaim`.
         bind,
         /// The pending key of a bind that died.
         key,
@@ -6375,8 +6731,12 @@ pub const Conn = struct {
 
     /// Why `acquireMember` failed with MemberOwned.
     const Refused = enum {
-        /// A bind of another set is claiming the store at the moment.
+        /// This process cannot tell: it cannot write the store, so it cannot
+        /// read it alone.
         busy,
+        /// A handle that has not recorded itself, or not decided yet, holds
+        /// the store alone at the moment: a bind, or an open of a dead set.
+        claiming,
         /// Another set has the store open.
         held,
         /// Nobody has it open, and it is another set's by its record.
@@ -6462,7 +6822,9 @@ pub const Conn = struct {
     fn mayTake(conn: *Conn, path: [:0]const u8, claim: Claim, recorded: Recorded, fd: c_int) Error!Taking {
         if (recorded == .none and claim != .key) return .yes;
         switch (claim) {
-            .any, .bind => return .yes,
+            .any => return .yes,
+            // `acquireMemberOnce` decides it.
+            .bind => unreachable,
             // The list may be old: `addWalListed`, or a refresh, decides by
             // main's list as it is now.
             .file => return .no,
@@ -6541,6 +6903,12 @@ pub const Conn = struct {
 
     /// `acquireMemberOnce`, repeated for `os.remnant_ms` while another set owns
     /// the member: that set's last process may be a dead one.
+    ///
+    /// While a bind claims the store, nothing shows yet whose it is: wait for
+    /// it (#795), then Busy, or MemberOwned if the record names another
+    /// database by then. A bind waits for nothing that this handle can hold
+    /// while it has the claim (`cwal_set.claimStore`), so the two waits form no
+    /// circle.
     fn acquireMember(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
         const as: Claim = switch (claim) {
@@ -6551,43 +6919,89 @@ pub const Conn = struct {
         };
         while (true) {
             refused.* = .busy;
-            return conn.acquireMemberOnce(path, id, as, refused) catch |err| {
-                if (err != error.MemberOwned or refused.* == .recorded or refused.* == .shared or monotonicNs() >= deadline) return err;
+            return conn.acquireMemberOnce(path, id, as, null, refused) catch |err| {
+                if (err != error.MemberOwned) return err;
+                if (refused.* == .claiming and !fault.mutated("bind-owns-at-once")) {
+                    if (conn.claim_deadline == 0) conn.claim_deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+                    if (monotonicNs() >= conn.claim_deadline) {
+                        if (try conn.recordNamesOther(path, id)) return err;
+                        return error.Busy;
+                    }
+                    test_delay.hit("claim-waits");
+                } else if (refused.* == .recorded or refused.* == .shared or monotonicNs() >= deadline) return err;
                 os.sleepUs(1000);
                 continue;
             };
         }
     }
 
+    /// Whether the record beside the store at `path` names another database
+    /// that exists. Locks nothing.
+    fn recordNamesOther(conn: *const Conn, path: [:0]const u8, id: []const u8) Error!bool {
+        if (fault.mutated("claimed-store-busy")) return false;
+        const fd = try openSideFile(path, "own");
+        defer os.close(fd);
+        return try conn.recordedSet(fd, id) == .other;
+    }
+
     /// Whether the record in `fd` names a database at another path, which so
     /// claimed the store since the last close here: another set, or this one
-    /// while main had another name. Its handles stamped the store in the
-    /// `-cwal-snap` of that path, and the stamps in this one no longer show
-    /// what the store's file must be (#631). That is recorded before this
-    /// set's name replaces the evidence. A replicated set is used under
-    /// another name only together with its side files, so its stamps stay
-    /// right, and a change they show must interrupt its history. The caller
-    /// holds the store's ownership exclusively.
+    /// while main had another name. Its handles used the `-cwal-snap` of that
+    /// path. Another spelling of this path (a letter's case) names the same
+    /// main and the same `-cwal-snap`.
     fn claimedElsewhere(conn: *Conn, fd: c_int) Error!bool {
         var buf: [1300]u8 = undefined;
         const text = try readRecord(fd, &buf) orelse return false;
         const record = OwnerRecord.parse(text) orelse return false;
         if (std.mem.eql(u8, record.path, conn.paths[0])) return false;
-        if (conn.archives and !fault.mutated("changed-after-move")) return true;
-        if (fault.mutated("changed-elsewhere")) return true;
+        const main = conn.main_id orelse return true;
+        if (record.dev != main.dev or record.ino != main.ino or fault.mutated("changed-by-spelling")) return true;
+        var snaps: [2]FileId = undefined;
+        for ([_][]const u8{ record.path, conn.paths[0] }, &snaps) |path, *snap| {
+            var name: [1400]u8 = undefined;
+            const file = bufPrintZ(&name, "{s}-cwal-snap", .{path}) catch return true;
+            snap.* = fileId(file.ptr) orelse return true;
+        }
+        return !snaps[0].same(snaps[1]);
+    }
+
+    /// A store was claimed elsewhere (`claimedElsewhere`). Its handles there
+    /// stamped it in another `-cwal-snap`, and the stamps in this one no
+    /// longer show what the store's file must be (#631). That is durable
+    /// before this set's name replaces the evidence. A replicated set is used
+    /// under another name only together with its side files, so its stamps
+    /// stay right, and a change they show must interrupt its history. The
+    /// caller holds the store's ownership exclusively.
+    fn forgetStamps(conn: *Conn) Error!void {
+        if (conn.archives and !fault.mutated("changed-after-move")) return;
+        if (fault.mutated("changed-elsewhere")) return;
         try conn.mapSnap();
         const page = conn.snap.?;
-        if (@atomicLoad(u32, &page.layout, .seq_cst) != snap_layout or @atomicLoad(u32, &page.clean, .seq_cst) != 1) return true;
-        if (@atomicLoad(u64, &page.stamps_sum, .seq_cst) == 0) return true;
-        conn.log("a store was claimed by {s} since the last close", .{record.path});
+        if (Ended.of(page) == .unknown) return;
+        var shown = @atomicLoad(u64, &page.stamps_sum, .seq_cst) != 0;
+        const live = @atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-elsewhere");
+        if (live) for (&page.live) |*stamp| {
+            if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) shown = true;
+        };
+        if (!shown) return;
+        conn.log("a store was claimed under another name since the last close", .{});
         @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
+        if (live) voidLive(page);
         if (!fault.mutated("forgotten-unsynced")) {
             try conn.syncSnap();
         } else if (hooks) snap_model.written(conn.snap_fd, page);
-        return true;
+        test_delay.hit("claim-forgotten");
     }
 
-    fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
+    /// No stamp in `live` of this layout's page counts any more, once the
+    /// caller has synced it.
+    fn voidLive(page: *SnapPage) void {
+        for (&page.live) |*stamp| {
+            if (@atomicLoad(u64, &stamp.sum, .seq_cst) != LiveStamp.unknown) @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
+        }
+    }
+
+    fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, not_listed: ?[]const u8, refused: *Refused) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
         defer os.close(gate);
@@ -6596,8 +7010,17 @@ pub const Conn = struct {
         errdefer os.close(fd);
         const unowned = if (os.lockFile(fd, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
         if (unowned) {
-            // The binder keeps the lock exclusive until `recordClaim`.
-            if (claim == .bind) return fd;
+            // The binder keeps the lock exclusive until `recordClaim`. While
+            // the store may be another database's, its opens must not see that
+            // lock (#795): it goes with the gate here.
+            if (claim == .bind) {
+                var buf: [1300]u8 = undefined;
+                if (try conn.recordedSet(fd, id) != .other) return fd;
+                const record = OwnerRecord.parse((try readRecord(fd, &buf)) orelse return fd) orelse return fd;
+                if (not_listed) |other| if (std.mem.eql(u8, record.path, other)) return fd;
+                refused.* = .recorded;
+                return error.MemberOwned;
+            }
             // Test mutation: claim first, as before #710.
             if (claim != .any and !fault.mutated("claim-before-record")) switch (try conn.recordedSet(fd, id)) {
                 .ours => {},
@@ -6608,24 +7031,31 @@ pub const Conn = struct {
                     },
                     .yes => if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
                         refused.* = .unrecorded;
-                        _ = try conn.claimedElsewhere(fd);
+                        if (try conn.claimedElsewhere(fd)) try conn.forgetStamps();
                         return fd;
                     },
                 },
             };
-            const elsewhere_since = try conn.claimedElsewhere(fd);
+            const by_other = try conn.claimedElsewhere(fd);
+            const late = fault.mutated("forgotten-late");
+            if (by_other and !late) try conn.forgetStamps();
             const wrote = os.pwrite(fd, id.ptr, id.len, 0);
             if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
             os.truncate(fd, id.len) catch return error.Io;
             // So that the next open at the other path finds this one.
-            if (elsewhere_since) os.sync(fd, .full) catch return error.Io;
+            if (by_other) os.sync(fd, .full) catch return error.Io;
+            test_delay.hit("claim-recorded");
+            if (by_other and late) try conn.forgetStamps();
             // flock(2) converts by unlocking first; openers wait at the gate.
             if (!lock(fd, .shared, .wait)) return error.Io;
             return fd;
         }
         // Owned: by holders of shared locks, whose set the record names, or
         // by a bind that has not recorded itself yet and holds it exclusively.
-        if (!lock(fd, .shared, .no_wait)) return error.MemberOwned;
+        if (!lock(fd, .shared, .no_wait)) {
+            refused.* = .claiming;
+            return error.MemberOwned;
+        }
         var buf: [1300]u8 = undefined;
         const recorded = try readRecord(fd, &buf);
         if (recorded != null and std.mem.eql(u8, recorded.?, id)) return fd;
@@ -6646,6 +7076,8 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         try writeOwner(fd, full, id);
+        // The slot may still show the store that had it before.
+        if (!fault.mutated("live-slot-kept")) try conn.liveForget(s, full);
         test_delay.hit("bind-recorded");
     }
 
@@ -6681,21 +7113,6 @@ pub const Conn = struct {
             try protect.syncParent(path);
         }
         if (!lock(fd, .shared, .wait)) return error.Io;
-    }
-
-    /// The main file of the set that claimed the store of slot `s` last, if
-    /// it is another one's and still at its path: between `claimMember` and
-    /// `recordClaim` (#716).
-    pub fn claimedBefore(conn: *Conn, s: usize, buf: *[1300]u8) Error!?[:0]const u8 {
-        const fd = conn.claimed_fd[s];
-        if (fd < 0) return error.ProtocolViolation;
-        const id = try conn.identity();
-        defer allocator.free(id);
-        if (try conn.recordedSet(fd, id) != .other) return null;
-        var text_buf: [1300]u8 = undefined;
-        const text = (try readRecord(fd, &text_buf)) orelse return null;
-        const recorded = OwnerRecord.parse(text) orelse return null;
-        return bufPrintZ(buf, "{s}", .{recorded.path}) catch error.Io;
     }
 
     /// Recovery kept every commit that names the stores it claimed from
@@ -6739,19 +7156,26 @@ pub const Conn = struct {
         defer allocator.free(full);
         const id = try conn.identity();
         defer allocator.free(id);
-        const gate = try openSideFile(full, "mgate");
-        errdefer os.close(gate);
-        if (!lock(gate, .exclusive, .wait)) return error.Io;
-        const own = try openSideFile(full, "own");
-        errdefer os.close(own);
-        const free = if (os.lockFile(own, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
-        // A bind's exclusive lock comes before its record: `held` for now.
-        const readable = free or lock(own, .shared, .no_wait);
-        const other = readable and !fault.mutated("claim-before-record") and try conn.recordedSet(own, id) == .other;
-        if (free and !other) return .{ .unowned = .{ .gate = gate, .own = own } };
-        os.close(own);
-        os.close(gate);
-        return if (other) .other else .held;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (true) {
+            const gate = try openSideFile(full, "mgate");
+            errdefer os.close(gate);
+            if (!lock(gate, .exclusive, .wait)) return error.Io;
+            const own = try openSideFile(full, "own");
+            errdefer os.close(own);
+            const free = if (os.lockFile(own, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
+            // A bind's exclusive lock comes before its record: wait for it
+            // (#795), then `held`.
+            const readable = free or lock(own, .shared, .no_wait);
+            const other = readable and !fault.mutated("claim-before-record") and try conn.recordedSet(own, id) == .other;
+            if (free and !other) return .{ .unowned = .{ .gate = gate, .own = own } };
+            os.close(own);
+            os.close(gate);
+            if (other) return .other;
+            if (readable or monotonicNs() >= deadline or fault.mutated("bind-owns-at-once")) return .held;
+            test_delay.hit("claim-waits");
+            os.sleepUs(1000);
+        }
     }
 
     /// Whom the record of the store at `path` names, and the store's own
@@ -6807,8 +7231,10 @@ pub const Conn = struct {
     /// The main database that the record beside `path` names (`buf` holds it),
     /// null without a record. Creates and locks nothing.
     pub fn recordedOwner(path: []const u8, buf: *[1300]u8) Error!?[]const u8 {
+        const full = try fullPath(path);
+        defer allocator.free(full);
         var name_buf: [1100]u8 = undefined;
-        const own = bufPrintZ(&name_buf, "{s}-cwal-own", .{path}) catch return error.Io;
+        const own = bufPrintZ(&name_buf, "{s}-cwal-own", .{full}) catch return error.Io;
         const fd = os.open(own, .{ .access = .read }) catch |err| return if (err == error.NotFound) null else error.Io;
         defer os.close(fd);
         const text = (try readRecord(fd, buf)) orelse return null;
@@ -6824,6 +7250,7 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         var refused: Refused = .busy;
+        conn.claim_deadline = 0;
         return conn.acquireMember(full, id, .key, &refused) catch |err| {
             if (err != error.MemberOwned) return err;
             return if (refused == .busy) error.Busy else null;
@@ -6869,6 +7296,7 @@ pub const Conn = struct {
         defer conn.db = null;
         try resolver(conn, &listing);
         conn.listed = listing.bindings;
+        conn.wal_listed = listing.mask();
         const id = try conn.identity();
         defer allocator.free(id);
         for (1..max_members) |s| {
@@ -6900,7 +7328,7 @@ pub const Conn = struct {
                 // reached it, or the store has no part of it left: like a
                 // commit one of its members lacks, recovery drops it.
                 const file_row = conn.rows_unread or conn.file_rows & slotBit(s) != 0;
-                if (row and !file_row and !conn.archives and conn.relocation == null and refused != .busy and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
+                if (row and !file_row and !conn.archives and conn.relocation == null and refused != .busy and refused != .claiming and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
                 continue;
             };
             conn.owned_elsewhere &= ~slotBit(s);
@@ -6932,19 +7360,34 @@ pub const Conn = struct {
         const p = conn.snap.?;
         // Read and clear the clean-close flag before recovery: from here
         // until this handle's last close, a death leaves it clear.
-        const clean = @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout and @atomicLoad(u32, &p.clean, .seq_cst) == 1;
+        const ended: Ended = .of(p);
+        const clean = ended == .closed;
         conn.began_clean = clean;
-        conn.changed = if (clean) conn.changedOutside(p) else 0;
-        if (conn.changed != 0 and conn.relocation == null) {
-            // The flag stays, so that the next open answers the same.
-            store_changed.set(conn.paths[@ctz(conn.changed)]);
-            store_changed_standby = conn.replica;
-            return conn.refuseRecovery("a store's file was changed outside Zova", @atomicLoad(u64, &p.ctr, .seq_cst));
-        }
+        conn.ended = ended;
+        conn.changed = 0;
+        try conn.checkChanged();
+        // The stamps of another layout's page are no stamps. They are gone
+        // from the disk before `clean` can say that they count.
+        if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) p.live = @splat(.{});
+        // An earlier release cleared the flag and may have changed any file:
+        // `settleLive` compares the members' stamps, and another store's goes.
+        if (ended == .unknown and !fault.mutated("absent-live-kept")) for (&p.live, 0..) |*stamp, i| {
+            if (!conn.has(i)) try conn.liveUnknown(stamp);
+        };
         if ((clean or fault.mutated("reset-unclean")) and conn.relocation == null and (conn.unrecorded | conn.owned_elsewhere != 0 or fault.mutated("reset-without-record"))) try conn.restoreReset();
         // `acceptChanged` clears the flag for a store that was changed.
         const kept = conn.changed != 0 and !fault.mutated("changed-flag-early");
-        if (!kept) @atomicStore(u32, &p.clean, 0, .seq_cst);
+        if (!kept and clean) {
+            carryStamps(p);
+            // So that `live` counts from here, not only once this open ends
+            // well. The rest of the page is as in layout 10, whose stamps in
+            // `live` must be gone from the disk first.
+            if (@atomicLoad(u32, &p.layout, .seq_cst) == 10) {
+                try conn.syncSnap();
+                @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
+            }
+        }
+        if (!kept) @atomicStore(u32, &p.clean, if (conn.changed != 0) 0 else conn.openedClean(), .seq_cst);
         // The cleared flag reaches the disk before any commit can take a
         // number (#561). The page is a shared mapping: writeback stores its
         // OS pages in any order, so a power loss could otherwise keep an
@@ -6959,14 +7402,17 @@ pub const Conn = struct {
             test_delay.hit("snap-synced");
         }
         const max_txn = conn.recover(clean) catch |err| {
-            // A relocation's recovery drops no commit and writes no database
-            // file, so after one that failed the stamps still show which
-            // files are as the last close left them.
-            if (conn.relocation != null and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, 1, .seq_cst);
+            // The recovery for a relocation or a removal of lost stores
+            // writes no database file, so after one that failed and dropped
+            // no commit the stamps still show which files are as the last
+            // close left them.
+            if ((conn.relocation != null or conn.lost != null and !fault.mutated("lost-clean-lost")) and !conn.recovery_cut and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, closed_cleanly, .seq_cst);
             return err;
         };
+        try conn.settleLive(clean);
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
-        if (@atomicLoad(u32, &p.layout, .seq_cst) != snap_layout) {
+        const layout = @atomicLoad(u32, &p.layout, .seq_cst);
+        if (layout != snap_layout and layout != 10) {
             // Another layout's header: its counters mean something else.
             @atomicStore(u64, &p.ctr, 0, .seq_cst);
             @atomicStore(u64, &p.ckpt, 0, .seq_cst);
@@ -6990,6 +7436,7 @@ pub const Conn = struct {
         @atomicStore(u32, &p.pending, conn.pending, .seq_cst);
         @atomicStore(u64, &p.generation, 0, .seq_cst);
         @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
+        if (conn.changed == 0) @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
         // A holder that died mid-update left `seq` odd.
         @atomicStore(u64, &p.seq, (seq | 1) + 1, .seq_cst);
         conn.generation = 0;
@@ -6997,49 +7444,294 @@ pub const Conn = struct {
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
     }
 
-    /// The stores whose file has another size or modification time than the
-    /// last handle left it with, although main has the same: something other
-    /// than Zova changed or replaced that file alone, perhaps with an older
-    /// copy, which nothing else would show (#631). A restore of the whole set
-    /// changes main too, or keeps all times. None if main cannot be asked, or
-    /// if the last close is no proof: not every member got a stamp, or the
-    /// stamps are not that close's (`stamps_sum`). A store that another set
-    /// claimed since is not among the members yet (`acquireMembers`).
-    fn changedOutside(conn: *Conn, page: *const SnapPage) u32 {
-        if (page.stamps_sum != stampsSum(&page.stamps) and !fault.mutated("changed-any-stamps")) return 0;
+    /// Refuse a set with a store that something other than Zova changed since
+    /// its last process ended, or let a relocation decide (`changed`). Nothing
+    /// is written, so the next open answers the same.
+    fn checkChanged(conn: *Conn) Error!void {
+        const p = conn.snap.?;
+        conn.leaving = 0;
+        conn.changed |= switch (conn.ended) {
+            .unknown => 0,
+            .closed => conn.changedStores(p, true),
+            .died => conn.changedStores(p, false),
+        };
+        if (conn.changed == 0 or conn.relocation != null) return;
+        store_changed.set(conn.paths[@ctz(conn.changed)]);
+        store_changed_standby = conn.replica;
+        return conn.refuseRecovery("a store's file was changed outside Zova", @atomicLoad(u64, &p.ctr, .seq_cst));
+    }
+
+    /// `clean` of a set that this handle opens alone, until it is recovered:
+    /// a death meanwhile leaves the stamps that count now.
+    fn openedClean(conn: *Conn) u32 {
+        const p = conn.snap.?;
+        const live = conn.ended != .unknown and @atomicLoad(u32, &p.layout, .seq_cst) == snap_layout;
+        return if (live or fault.mutated("live-early")) stamps_live else 0;
+    }
+
+    /// The stores whose file has another size or modification time than Zova
+    /// left it with, although main has the same: something other than Zova
+    /// changed or replaced that file alone, perhaps with an older copy, which
+    /// nothing else would show (#631). A restore of the whole set changes main
+    /// too, or keeps all times. None if main cannot be asked. A store that the
+    /// page says nothing of is left out, and so is one that another set
+    /// claimed since, which is not among the members yet (`acquireMembers`).
+    fn changedStores(conn: *Conn, page: *const SnapPage, closed: bool) u32 {
+        const main = if (fault.mutated("main-stamp-unread")) null else conn.asLeft(page, closed, 0);
+        const same = main orelse fault.mutated(if (closed) "changed-main-unread" else "live-main-unread");
+        if (!same and !fault.mutated(if (closed) "changed-with-main" else "live-with-main")) return 0;
         var changed: u32 = 0;
-        for (0..max_members) |i| {
-            if (!conn.has(i)) continue;
-            const then = page.stamps[i];
-            if (then.size == 0 and !fault.mutated("changed-no-stamp")) return 0;
-            const now = (if (i == 0 and fault.mutated("main-stamp-unread")) null else os.fileStamp(conn.paths[i].ptr)) orelse {
-                if (i == 0 and !fault.mutated("changed-main-unread")) return 0;
-                continue;
-            };
-            if (if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then)) continue;
-            if (i == 0 and !fault.mutated("changed-with-main")) return 0;
-            if (i != 0) changed |= slotBit(i);
+        for (1..max_members) |i| {
+            if (!conn.has(i) or conn.asLeft(page, closed, i) orelse true) continue;
+            if (page.live[i].who == LiveStamp.leaving and (conn.wal_listed orelse 0) & slotBit(i) == 0) conn.leaving |= slotBit(i) else changed |= slotBit(i);
         }
-        return if (fault.mutated("changed-unseen")) 0 else changed;
+        return if (fault.mutated(if (closed) "changed-unseen" else "live-unseen")) 0 else changed;
+    }
+
+    /// Whether member `i`'s file is as Zova left it, or null if the page or
+    /// the file cannot tell. A clean close's stamp counts first. It gives none
+    /// to a store that the last handle did not have, because the file was
+    /// missing or unusable: `live` still shows what a checkpoint left of it.
+    fn asLeft(conn: *Conn, page: *const SnapPage, closed: bool, i: usize) ?bool {
+        const now = os.fileStamp(conn.paths[i].ptr) orelse return null;
+        const then = page.stamps[i];
+        if (closed and stampsCount(page) and (then.size != 0 or fault.mutated("changed-no-stamp"))) {
+            return if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then);
+        }
+        if (closed and fault.mutated("absent-stamp-unread")) return null;
+        const live = &page.live[i];
+        if (@atomicLoad(u32, &page.layout, .seq_cst) != snap_layout or !live.known()) return null;
+        return live.shows(now);
+    }
+
+    /// Whether `stamps` are those of the last clean close, and synced.
+    fn stampsCount(page: *const SnapPage) bool {
+        return page.stamps_sum == stampsSum(&page.stamps) or fault.mutated("changed-any-stamps");
+    }
+
+    /// Before the page stops saying that the set was closed cleanly: what that
+    /// close left of each file goes to `live`, also of a store that this handle
+    /// does not have. So neither a death nor a close loses it before the store
+    /// is back.
+    fn carryStamps(page: *SnapPage) void {
+        if (!stampsCount(page) or fault.mutated("stamps-not-carried")) return;
+        for (&page.live, page.stamps) |*live, then| {
+            if (then.size == 0 or live.known() and live.shows(then)) continue;
+            live.* = .of(then, live.who);
+        }
+    }
+
+    /// Member `i`'s database file is about to change: a checkpoint holds its
+    /// lock, or this handle has the set alone.
+    fn liveChanging(conn: *Conn, i: usize) Error!void {
+        const p = conn.snap orelse return;
+        conn.db_unsynced |= slotBit(i);
+        if (fault.mutated("live-kept")) return;
+        const who = LiveStamp.whoOf(conn.paths[i]);
+        for (&p.live, 0..) |*stamp, j| {
+            // Another handle may have the store under another spelling of its
+            // path, so the slot's own stamp goes in any case.
+            if (j == i or stamp.who == who) try conn.liveUnknown(stamp);
+        }
+    }
+
+    /// Make `stamp` unknown, on the disk too, unless it is.
+    fn liveUnknown(conn: *Conn, stamp: *LiveStamp) Error!void {
+        if (@atomicLoad(u64, &stamp.sum, .seq_cst) == LiveStamp.unknown) return;
+        // A death or a failed sync in between leaves `unsynced`, so that the
+        // next caller syncs again.
+        @atomicStore(u64, &stamp.sum, if (fault.mutated("live-sync-once")) LiveStamp.unknown else LiveStamp.unsynced, .seq_cst);
+        test_delay.hit("live-unsynced");
+        if (!fault.mutated("live-unsynced")) {
+            try conn.syncSnap();
+        } else if (hooks) snap_model.written(conn.snap_fd, conn.snap.?);
+        @atomicStore(u64, &stamp.sum, LiveStamp.unknown, .seq_cst);
+        test_delay.hit("live-unknown");
+    }
+
+    /// Member `i`'s database file is synced, and nothing else changes it now.
+    fn liveKnown(conn: *Conn, i: usize) void {
+        const p = conn.snap orelse return;
+        const stamp = &p.live[i];
+        const who = LiveStamp.whoOf(conn.paths[i]);
+        if (stamp.who != who and !fault.mutated("live-any-who")) return;
+        const now: LiveStamp = .of(os.fileStamp(conn.paths[i].ptr) orelse return, who);
+        stamp.size = now.size;
+        stamp.mtime_ns = now.mtime_ns;
+        if (fault.mutated("live-any-who")) stamp.who = who;
+        @atomicStore(u64, &stamp.sum, now.sum, .seq_cst);
+        if (hooks) snap_model.written(conn.snap_fd, p);
+        test_delay.hit("live-known");
+    }
+
+    /// Slot `s` has, or is about to get, the store at `path`, whose file
+    /// something other than a checkpoint changes: a bind, a relocation or a
+    /// change of its protection. It has no stamp until `liveSynced` or its next
+    /// checkpoint.
+    pub fn liveForget(conn: *Conn, s: usize, path: []const u8) Error!void {
+        const p = conn.snap orelse return;
+        const who = LiveStamp.whoOf(path);
+        for (&p.live, 0..) |*stamp, j| {
+            if (j != s and stamp.who != who) continue;
+            try conn.liveUnknown(stamp);
+            stamp.who = if (j == s) who else 0;
+        }
+    }
+
+    /// Before the commit that takes slot `s` out of the set. Main's file can
+    /// still list the store after a death, but once that commit is whole, what
+    /// is in the store's file is no longer this set's business. So the stamp
+    /// counts only while the set has the store (`changedStores`), and no
+    /// checkpoint gives it another one. A store that gets the slot drops it.
+    pub fn liveLeaving(conn: *Conn, s: usize) Error!void {
+        const p = conn.snap orelse return;
+        if (fault.mutated("live-departed-kept") or fault.mutated("live-slot-kept")) return;
+        const stamp = &p.live[s];
+        const then = stamp.*;
+        conn.leaving_who[s] = then.who;
+        if (!then.known() or fault.mutated("live-departed-early")) {
+            try conn.liveUnknown(stamp);
+            stamp.who = LiveStamp.leaving;
+            return;
+        }
+        @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
+        var left = then;
+        left.who = LiveStamp.leaving;
+        stamp.who = left.who;
+        @atomicStore(u64, &stamp.sum, left.sumOf(), .seq_cst);
+        try conn.syncSnap();
+        test_delay.hit("live-leaving");
+    }
+
+    /// That commit failed: the store keeps slot `s`. This handle can lack it,
+    /// and its path, if its file is lost (#630).
+    pub fn liveStays(conn: *Conn, s: usize) void {
+        const p = conn.snap orelse return;
+        const stamp = &p.live[s];
+        if (stamp.who != LiveStamp.leaving or fault.mutated("live-leaving-kept")) return;
+        const known = stamp.known();
+        @atomicStore(u64, &stamp.sum, if (known) LiveStamp.unsynced else stamp.sum, .seq_cst);
+        stamp.who = if (conn.has(s)) LiveStamp.whoOf(conn.paths[s]) else conn.leaving_who[s];
+        if (known) @atomicStore(u64, &stamp.sum, stamp.sumOf(), .seq_cst);
+        if (hooks) snap_model.written(conn.snap_fd, p);
+    }
+
+    /// The checkpoint of `f`'s member ends with copied pages that SQLite did
+    /// not sync, since a reader kept it from copying every frame. Sync them,
+    /// or a death would leave the file without a stamp. If that fails, a later
+    /// sync would not report the lost writes, so SQLite copies every frame
+    /// again: it still has the checkpoint lock, and any reader can use a lower
+    /// nBackfill.
+    fn syncPartialCheckpoint(conn: *Conn, f: *File) void {
+        if (conn.db_unsynced & slotBit(f.member) == 0 or fault.mutated("live-partial-unsynced")) return;
+        if (ioSync(@ptrCast(f), if (os.full_fsync) c.SQLITE_SYNC_FULL else c.SQLITE_SYNC_NORMAL) == c.SQLITE_OK or fault.mutated("live-partial-copied")) return;
+        const attempted = conn.attemptedOf(f.member) orelse return;
+        const backfill: *u32 = @ptrFromInt(@intFromPtr(attempted) - 128 + 96);
+        @atomicStore(u32, backfill, 0, .seq_cst);
+        conn.log("member {d}: sync after a partial checkpoint failed, nBackfill 0", .{f.member});
+    }
+
+    /// Nothing changes member `i`'s database file now, but a process that died
+    /// or a write past SQLite may have left it unsynced: sync it, or a power
+    /// loss could keep its stamp and an older file. If that fails, the file
+    /// stays without a stamp, and a change of it unseen.
+    pub fn liveSynced(conn: *Conn, i: usize) void {
+        if (!fault.mutated("live-settled-unsynced")) protect.syncDatabaseFile(conn.paths[i]) catch |err| {
+            conn.log("member {d}: no stamp, its sync failed: {s}", .{ i, @errorName(err) });
+            return;
+        };
+        conn.liveKnown(i);
+    }
+
+    /// The file of member `i` as it is now, if `settleLive` gives it a stamp.
+    fn settles(conn: *Conn, i: usize) ?FileStamp {
+        // `acceptChanged` drops the stamp of a store that was changed.
+        if (!conn.has(i) or conn.changed & slotBit(i) != 0) return null;
+        // Main's file lists it still, but its unbind is done.
+        if (conn.snap.?.live[i].who == LiveStamp.leaving) if (conn.wal_listed) |listed| if (listed & slotBit(i) == 0) return null;
+        return os.fileStamp(conn.paths[i].ptr);
+    }
+
+    /// Recovery is done, and this handle still has the set alone: `live` gets
+    /// this handle's paths, and every file a stamp. One that its file does not
+    /// match goes, or a later death would show a change that this open has
+    /// accepted, as with a set restored as a whole. After a clean close, a
+    /// file as that close left it needs no sync if its checkpoint was complete.
+    /// Any other file without a stamp does (`liveSynced`): a process died in
+    /// its checkpoint, for example.
+    ///
+    /// All stamps that do not match go first, and main gets its new one last.
+    /// A death in between must not leave main as its stamp shows it beside a
+    /// store that still has the stamp of a file from before the restore.
+    fn settleLive(conn: *Conn, clean: bool) Error!void {
+        const p = conn.snap.?;
+        const proven = clean and p.stamps_sum == stampsSum(&p.stamps);
+        // The mutation goes through the members once, main first.
+        const in_order = fault.mutated("live-settled-in-order");
+        if (!in_order) for (&p.live, 0..) |*stamp, i| {
+            const now = conn.settles(i) orelse continue;
+            if (stamp.known() and (stamp.shows(now) or fault.mutated("live-restored-kept"))) continue;
+            try conn.liveUnknown(stamp);
+        };
+        for (0..max_members) |n| {
+            const i = if (in_order) n else (n + 1) % max_members;
+            const stamp = &p.live[i];
+            const now = conn.settles(i) orelse continue;
+            const who = LiveStamp.whoOf(conn.paths[i]);
+            if (stamp.known()) {
+                if (stamp.shows(now)) {
+                    if (stamp.who != who) stamp.* = .of(now, who);
+                    continue;
+                }
+                if (!in_order) continue;
+                try conn.liveUnknown(stamp);
+            }
+            test_delay.hit(if (i == 0) "live-settle-main" else "live-settle-store");
+            if (proven and now.sameContent(p.stamps[i]) and !conn.keepsWalFrames(i)) {
+                stamp.* = .of(now, who);
+                continue;
+            }
+            stamp.* = .{ .who = who };
+            if (!fault.mutated(if (i == 0) "live-main-unsettled" else "live-store-unsettled")) conn.liveSynced(i);
+        }
     }
 
     /// A relocation takes stores that something other than Zova changed, and
     /// checked them. A source history cannot go on from them: the standbys
     /// may have commits that such a file lacks (F10). The interruption is
     /// recorded before the evidence, the clean-close flag, goes.
-    fn acceptChanged(conn: *Conn) Error!void {
+    pub fn acceptChanged(conn: *Conn) Error!void {
+        if (conn.changed == 0) return;
         if (conn.repl) |r| if (!fault.mutated("changed-history-goes-on")) {
             _ = r.lock(true) catch return error.Io;
             defer r.unlock();
             r.invalidate(.discontinuity, @ctz(conn.changed)) catch return error.Io;
         };
         test_delay.hit("changed-accepted");
-        @atomicStore(u32, &conn.snap.?.clean, 0, .seq_cst);
+        if (fault.shouldFail("accept-changed")) return error.Io;
+        const p = conn.snap.?;
+        // `live` refuses the file until the relocation is saved
+        // (`acceptedSaved`), also after a death or a failure.
+        if (conn.began_clean) carryStamps(p);
+        if (fault.mutated("live-accepted-early")) try conn.acceptedSaved();
+        @atomicStore(u32, &p.clean, 0, .seq_cst);
         try conn.syncSnap();
+        @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
+        if (hooks) snap_model.written(conn.snap_fd, p);
+    }
+
+    /// The relocation that takes the changed stores is saved: what
+    /// `-cwal-snap` still says of the files before them goes. A death before
+    /// this leaves them refused, and the same relocation can be repeated.
+    pub fn acceptedSaved(conn: *Conn) Error!void {
+        for (0..max_members) |i| {
+            if (conn.changed & slotBit(i) != 0 and !fault.mutated("live-accepted-kept")) try conn.liveForget(i, conn.paths[i]);
+        }
     }
 
     /// Write `-cwal-snap`'s mapping to the disk.
     fn syncSnap(conn: *Conn) Error!void {
+        if (fault.shouldFail("sync-snap")) return error.Io;
         os.syncMapping(@ptrCast(@alignCast(conn.snap.?)), snap_page_size, conn.snap_fd) catch return error.Io;
         if (hooks) snap_model.synced(conn.snap_fd, conn.snap.?);
     }
@@ -7051,24 +7743,31 @@ pub const Conn = struct {
     /// dropped from the members whose newest commit it is. A dead or failed
     /// commit's members were fenced, so nothing committed on them after it.
     /// Checks every member before truncating any, so that a refusal leaves
-    /// the set as the crash left it, but for a torn unbind (`recoverOnce`).
-    /// Idempotent, so a crash during recovery leaves it to be run again.
-    /// Returns the newest marker number found.
+    /// the set as the crash left it, without what an earlier pass dropped.
+    /// Repeated until nothing is torn. The commit under a dropped one is as a
+    /// rule whole: its members were not fenced when the newer one began. But
+    /// the removal of a lost store (`Lost`) can follow a commit that the store
+    /// lacks (#630), and a dead bind can hide that the store has another set
+    /// (#710). Once such a commit of main is dropped, main's list has the
+    /// store again. A pass takes back only what a member lacks: dropping a
+    /// member's newest commit never puts its marker under a commit it has.
+    /// So a crash between two passes changes nothing: each one is what the
+    /// next open would do. Idempotent, so a crash during recovery leaves it to
+    /// be run again. Returns the newest marker number found.
     fn recover(conn: *Conn, clean: bool) Error!u64 {
         var max_txn: u64 = 0;
-        var ended = clean;
-        while (!try conn.recoverOnce(ended, &max_txn)) ended = false;
+        var began_clean = clean;
+        while (try conn.recoverOnce(began_clean, &max_txn)) {
+            test_delay.pause("recover-again");
+            test_delay.hit("recover-again");
+            began_clean = false;
+        }
         try conn.recordRecovered();
         return max_txn;
     }
 
-    /// False if the members must be listed and checked again: an older
-    /// commit names a store that this open lacks, and main's newest commit
-    /// is torn, so the list may be that commit's. A torn unbind takes the
-    /// store from main's list, and another set may have bound it since
-    /// (#710). The torn commits found so far are dropped then, so the next
-    /// list comes from commits that recovery keeps. It has the store, or the
-    /// open is refused with its name.
+    /// Whether it dropped a commit, so that the members must be listed and
+    /// checked again. `clean`: the set was closed cleanly (`began_clean`).
     fn recoverOnce(conn: *Conn, clean: bool, max_txn: *u64) Error!bool {
         conn.taken = 0;
         fault.event("recover-begin");
@@ -7101,8 +7800,10 @@ pub const Conn = struct {
         // checkpointed changes the member's stamp. The page's counter, of the
         // current layout, is past every marker number, so `recoverAlone`
         // needs no maximum from the members.
-        if (conn.relocation) |r| r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
-        last_recovery_read_markers = conn.relocation != null or conn.owned_elsewhere != 0 or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
+        if (conn.relocation) |r| if (!conn.recovery_cut) {
+            r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
+        };
+        last_recovery_read_markers = conn.relocation != null or conn.lost != null or conn.owned_elsewhere != 0 or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
             // A standby reader's member list is the apply record's cut,
             // read before this open held `-alive`: an applier may have
@@ -7111,7 +7812,7 @@ pub const Conn = struct {
             // applier's list is its own record, under the standby's lock.)
             if (conn.replica and conn.role == .reader) try conn.addWalListed(&owners);
             try conn.resetShms(if (owning) &owners else null);
-            return true;
+            return false;
         }
         // The late-alone path read them before SQLite mapped the -shm files.
         if (conn.opened_alone and !fault.mutated("heads-before-ownership")) {
@@ -7120,10 +7821,17 @@ pub const Conn = struct {
             }
         }
         try conn.addWalListed(&owners);
+        if (conn.lost) |l| l.verify(l, conn, &owners) catch |err| {
+            l.refused = true;
+            return err;
+        };
+        // The list has the stores that a process bound before it died.
+        if (!fault.mutated("live-file-listed")) try conn.checkChanged();
         if (conn.relocation) |r| r.verify(r, conn, &owners) catch |err| {
             r.refused = true;
             return err;
         };
+        const lost = if (conn.lost) |l| l.slots else 0;
         var markers: [max_members]Marker = @splat(.{});
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
@@ -7143,7 +7851,6 @@ pub const Conn = struct {
         };
         var keep: [max_members]i64 = @splat(0);
         var done: u32 = 0;
-        var again = false;
         var newest_only = fault.mutated("single-newest-recovery");
         while (true) {
             // The newest number not yet handled.
@@ -7166,29 +7873,33 @@ pub const Conn = struct {
             // Main alone still has the dead activation of a store that
             // another set took (#710).
             const taken = if (holders == 1) mask & conn.taken else 0;
-            if (mask & ~conn.present & ~taken != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
+            // The members whose files can tell whether they have the commit.
+            const needed = mask & ~taken & ~lost;
+            if (needed & ~conn.present != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
                 conn.log("marker {d} names a store that a torn commit of main may have unlisted", .{n});
-                again = true;
                 break;
             }
-            if (mask & conn.owned_elsewhere & ~taken != 0) {
+            if (needed & conn.owned_elsewhere != 0) {
                 // The commit needs a store another set has claimed (#295
                 // section 9.3): main still lists it.
                 conn.log("marker {d} names a store another set owns", .{n});
-                elsewhere.set(conn.elsewhere[@ctz(mask & conn.owned_elsewhere & ~taken)].?);
+                elsewhere.set(conn.elsewhere[@ctz(needed & conn.owned_elsewhere)].?);
                 return error.MemberOwned;
             }
-            if (mask & holders != holders or mask & ~conn.present & ~taken != 0) {
-                recovery_absent = mask & ~conn.present & ~taken;
+            if (mask & holders != holders or needed & ~conn.present != 0) {
+                recovery_absent = needed & ~conn.present;
                 return conn.refuseRecovery("marker outside its member set", n);
             }
             var torn = taken != 0;
+            var lacking: u32 = 0;
             for (0..max_members) |i| {
-                if (mask & ~taken & slotBit(i) == 0) continue;
+                if (needed & slotBit(i) == 0) continue;
                 const lacks = if (fault.mutated("ne-rule")) markers[i].txn != n else markers[i].txn < n;
-                if (lacks) torn = true;
+                if (lacks) lacking |= slotBit(i);
             }
-            if (torn) if (conn.relocation) |r| if (!fault.mutated("relocate-rolls-back")) {
+            if (lacking != 0) torn = true;
+            // An older copy of a moved store lacks a commit too.
+            if (torn) if (conn.relocation) |r| if ((conn.lost == null or lacking & r.moved & ~r.unchanged != 0) and !fault.mutated("relocate-rolls-back")) {
                 r.refused = true;
                 r.torn = true;
                 return conn.refuseRecovery("a relocation rolls nothing back", n);
@@ -7240,11 +7951,22 @@ pub const Conn = struct {
                 newest_only = false;
                 break;
             }
+            // It may be the unbind of a store whose file was changed. The next
+            // pass sees main's list without it, before it drops anything that
+            // only an older copy of that store lacks.
+            if (torn and conn.leaving != 0 and holders & 1 != 0 and !fault.mutated("live-leaving-passed")) break;
         }
-        if (conn.relocation) |r| if (r.unbound) {
+        var again = false;
+        for (fds) |fd| again = again or fd >= 0;
+        if (conn.relocation) |r| if (r.unbound and !again) {
             r.refused = true;
             return conn.refuseRecovery("a moved store is not bound", max_txn.*);
         };
+        if (conn.lost) |l| if (l.unlisted and !again) {
+            l.refused = true;
+            return conn.refuseRecovery("a lost store is not bound", max_txn.*);
+        };
+        if (again) conn.recovery_cut = true;
         test_delay.pause("recover-truncate");
         test_delay.hit("recover-truncate");
         for (0..max_members) |i| {
@@ -7253,10 +7975,12 @@ pub const Conn = struct {
             const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
             try truncateDurably(fds[i], wal, keep[i], "recover");
         }
+        if (again) recovery_dropped = true;
         // A wal-index built before the truncation (by a dead handle, or by
         // this one on the late-alone path) may list frames past it.
         try conn.resetShms(if (owning) &owners else null);
-        return !again;
+        if (fds[0] < 0 and fault.mutated("recovered-under-main-only")) return false;
+        return again and !fault.mutated("recovered-once") and !fault.mutated("single-newest-recovery");
     }
 
     /// Whether a bind of another set put the marker of member `i` back to 0
@@ -7310,10 +8034,13 @@ pub const Conn = struct {
             if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
         }
         if (reset != 0 and !fault.mutated("changed-by-repair")) {
-            // This changes the stores, and a death leaves the clean-close
-            // flag: the next open must not take that for a change outside
-            // Zova (`changedOutside`).
-            @atomicStore(u64, &conn.snap.?.stamps_sum, 0, .seq_cst);
+            // The other set's bind and this change the stores, and a death
+            // leaves the clean-close flag, or `stamps_live` a little later:
+            // the next open must not take that for a change outside Zova
+            // (`changedStores`).
+            const page = conn.snap.?;
+            @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
+            if (@atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-by-repair")) voidLive(page);
             try conn.syncSnap();
         }
         for (0..max_members) |i| {
@@ -7363,6 +8090,43 @@ pub const Conn = struct {
         return owner;
     }
 
+    /// The stores that the last close records (`stampMembers`).
+    const Closing = struct {
+        listing: Listing = .{},
+        /// The file of each member, main included.
+        paths: [max_members]?[:0]const u8 = @splat(null),
+        /// The slots of listed stores that this handle opened without.
+        missing: u32 = 0,
+    };
+
+    /// This handle has the set alone and closes. If the members changed since
+    /// it last began a transaction, its own list is out of date: a slot can
+    /// have another store by now, and that store must not get the stamp of the
+    /// one before, nor none (#788). So main's list is read again. False if it
+    /// cannot be: then this close must not record anything.
+    fn closingStores(conn: *Conn, closing: *Closing) bool {
+        closing.missing = conn.missing;
+        const stale = conn.membershipStale(conn.pageMembers().generation) and !fault.mutated("stale-list-stamped");
+        for (0..max_members) |i| {
+            if (conn.has(i)) closing.paths[i] = conn.paths[i];
+        }
+        if (!stale) return true;
+        // The mutation records the outdated list.
+        const failed = fault.mutated("stale-close-clean");
+        // Nothing may be open or running: the list needs a view of its own.
+        const busy = conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0 or c.sqlite3_txn_state(conn.db, null) > c.SQLITE_TXN_NONE;
+        if (busy or fault.mutated("close-list-fails")) return failed;
+        const members = conn.listMembers(&closing.listing) catch |err| {
+            conn.log("close: cannot list the members again: {s}", .{@errorName(err)});
+            return failed;
+        };
+        closing.missing &= closing.listing.mask() & ~members.present;
+        for (1..max_members) |i| {
+            closing.paths[i] = if (members.present & slotBit(i) != 0) closing.listing.paths[i] else null;
+        }
+        return true;
+    }
+
     /// Record every member's stamp; false if one cannot be read. A member
     /// whose WAL kept frames gets none: its file alone lacks their commits,
     /// so a relocation must not take it for the newest without that WAL. The
@@ -7371,21 +8135,28 @@ pub const Conn = struct {
     /// store whose file is missing keeps its stamp (#629), which shows a
     /// relocation that the file it is given is as that close left it. Only
     /// if the set was closed cleanly before: after a crash, the stamp can be
-    /// older than the store's last commits.
-    fn stampMembers(conn: *Conn, page: *SnapPage) bool {
+    /// older than the store's last commits. `live` then still shows whether
+    /// the file is another one (`asLeft`).
+    fn stampMembers(conn: *Conn, page: *SnapPage, closing: *const Closing) bool {
         const stamps = &page.stamps;
         var lasting = true;
         for (0..max_members) |i| {
-            if (conn.has(i) and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) continue;
+            const path = closing.paths[i];
+            if (path != null and conn.unsaved & conn.changed & slotBit(i) != 0 and !fault.mutated("changed-stamp-lost")) {
+                // After a death only `live` shows the change.
+                if (!conn.began_clean and !fault.mutated("changed-stamp-stale")) stamps[i] = .{};
+                continue;
+            }
             const before = stamps[i];
-            if (!conn.has(i) and conn.began_clean and conn.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
+            if (path == null and conn.began_clean and closing.missing & slotBit(i) != 0 and !fault.mutated("missing-stamp-erased")) continue;
             stamps[i] = .{};
-            if (!conn.has(i) or conn.unsaved & slotBit(i) != 0) continue;
-            if (conn.keepsWalFrames(i) and !fault.mutated("kept-wal-stamped")) continue;
-            stamps[i] = os.fileStamp(conn.paths[i].ptr) orelse return false;
+            const file = path orelse continue;
+            if (conn.unsaved & slotBit(i) != 0) continue;
+            if (walKeepsFrames(file) and !fault.mutated("kept-wal-stamped")) continue;
+            stamps[i] = os.fileStamp(file.ptr) orelse return false;
             // A stamp that outlives its file's time in a power loss would
             // show a change that nobody made. Main's can only show less.
-            if (i != 0 and !stamps[i].sameContent(before) and !os.keepStamp(conn.paths[i].ptr)) lasting = false;
+            if (i != 0 and !stamps[i].sameContent(before) and !os.keepStamp(file.ptr)) lasting = false;
         }
         page.stamps_sum = if (lasting) stampsSum(stamps) else 0;
         return true;
@@ -7408,6 +8179,14 @@ pub const Conn = struct {
         return same;
     }
 
+    /// Whether each member file has the content of its stamp, but for those
+    /// that a relocation found unproven, and no WAL has a frame.
+    fn asRecorded(conn: *Conn, stamps: *const [max_members]FileStamp) bool {
+        const same = conn.sameContent(stamps) | conn.unsaved;
+        for (0..max_members) |i| if (conn.has(i) and same & slotBit(i) == 0) return false;
+        return !conn.anyWalFrames();
+    }
+
     /// Whether every member file has the stamp the last closer recorded.
     fn membersUnchanged(conn: *Conn, stamps: *const [max_members]FileStamp) bool {
         for (0..max_members) |i| {
@@ -7428,9 +8207,13 @@ pub const Conn = struct {
 
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
     /// longer than its header, or cannot be checked.
-    fn keepsWalFrames(conn: *Conn, i: usize) bool {
+    pub fn keepsWalFrames(conn: *Conn, i: usize) bool {
+        return walKeepsFrames(conn.paths[i]);
+    }
+
+    fn walKeepsFrames(path: [:0]const u8) bool {
         var buf: [1100]u8 = undefined;
-        const wal = memberWalPath(&buf, conn.paths[i]) catch return true;
+        const wal = memberWalPath(&buf, path) catch return true;
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
         defer os.close(fd);
         const size = fileSize(fd) orelse return true;
@@ -8836,9 +9619,11 @@ pub const Conn = struct {
     /// a resolver only the generation is adopted. Runs when the generation
     /// changed, or always with `force`; loops until it is stable.
     pub fn refreshMembers(conn: *Conn, force: bool) Error!void {
+        forgetMissing();
         if (conn.mode != .cwal) return;
         if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         conn.releaseRetained();
+        conn.claim_deadline = 0;
         var tries: u32 = 0;
         refresh: while (true) : (tries += 1) {
             const page = conn.pageMembers();
@@ -8878,8 +9663,14 @@ pub const Conn = struct {
                 const key = listing.pending & slotBit(s) != 0;
                 var refused: Refused = .busy;
                 conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?, if (key) .key else .{ .row = .{ .binding = listing.bindings[s] } }, &refused) catch |err| {
+                    // Nothing to undo in a dead bind's store that is gone.
+                    if (key and err == error.Sqlite and missing.take() != null) {
+                        conn.log("slot {d}: a dead bind's store is gone", .{s});
+                        conn.left_alone |= slotBit(s);
+                        continue;
+                    }
                     if (key and err == error.MemberOwned) {
-                        // Another set's bind has not recorded itself yet.
+                        // Nothing shows whether it belongs to another set.
                         if (refused == .busy) return error.Busy;
                         conn.log("slot {d}: a dead bind's store belongs to another set now", .{s});
                         conn.left_alone |= slotBit(s);
@@ -8887,7 +9678,10 @@ pub const Conn = struct {
                     }
                     // The set's members changed since the listing: a
                     // standby's apply may have removed the file (#594).
-                    if (tries < 8 and conn.pageMembers().generation != listed.generation) continue :refresh;
+                    if (tries < 8 and conn.pageMembers().generation != listed.generation) {
+                        _ = missing.take();
+                        continue :refresh;
+                    }
                     return err;
                 };
             }
@@ -8913,6 +9707,9 @@ pub const Conn = struct {
         const b = slotBit(s);
         if (s == 0 or conn.present & b != 0) return error.ProtocolViolation;
         const id = fileId(path.ptr);
+        // SQLite would only say that it cannot open it, and the claim would
+        // leave its lock files where the store was.
+        if (id == null and conn.missingMember(path, schema)) return error.Sqlite;
         for (0..max_members) |j| {
             if (!conn.has(j)) continue;
             if (std.mem.eql(u8, conn.paths[j], path)) return error.ProtocolViolation;
@@ -8956,7 +9753,12 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = was_internal;
         var sql_buf: [1200]u8 = undefined;
-        try conn.rawExec(bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ path, conn.id, s, schema }) catch return error.Io);
+        // Test point: the store's file was there, and SQLite has not opened it.
+        test_delay.hit("attach-checked");
+        conn.rawExec(bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ path, conn.id, s, schema }) catch return error.Io) catch |err| {
+            if (err == error.Sqlite) _ = conn.missingMember(path, schema);
+            return err;
+        };
         attached = true;
         try conn.rawExec(bufPrintZ(&sql_buf, "pragma {s}.synchronous={s}", .{ schema, conn.synchronous }) catch return error.Io);
         if (conn.cache_pages != 0) try conn.rawExec(bufPrintZ(&sql_buf, "pragma {s}.cache_size={d}", .{ schema, conn.cache_pages }) catch return error.Io);
@@ -8973,6 +9775,14 @@ pub const Conn = struct {
         conn.attach_serial[s] +%= 1;
         conn.stats.attaches += 1;
         conn.log("attached member {d} as {s}", .{ s, schema });
+    }
+
+    /// Whether the store at `path` has no file; then it is `missing`.
+    fn missingMember(conn: *Conn, path: [:0]const u8, schema: []const u8) bool {
+        if (os.exists(path) or fault.mutated("missing-store-attached")) return false;
+        missing.set(path);
+        missing_schema.set(if (conn.replica) "" else schema);
+        return true;
     }
 
     /// Detach member `s`, outside any transaction, and keep or give up its
@@ -9097,12 +9907,35 @@ pub const Conn = struct {
         return mask;
     }
 
+    /// Before the first claim of a bind: its busy timeout starts.
+    pub fn startClaims(conn: *Conn) void {
+        conn.claim_deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+    }
+
+    /// Whether the busy timeout of the bind's claims is over.
+    pub fn claimsOver(conn: *const Conn) bool {
+        return monotonicNs() >= conn.claim_deadline;
+    }
+
+    pub const Claimed = enum {
+        yes,
+        /// Not claimed, and no other handle saw a claim: the record names
+        /// another database that exists, and that may still list the store.
+        others,
+        /// Not claimed: another handle claims the store at the moment.
+        busy,
+    };
+
     /// Claim the store file at `path` for slot `s` before it is a member
-    /// (bind step 5): `MemberOwned` if another set owns it,
+    /// (bind step 5): `MemberOwned` if another set owns it, `Busy` if another
+    /// bind holds it until the busy timeout ends (`startClaims`),
     /// `ProtocolViolation` if it is already a member of this set. Its record
     /// stays as it was until `recordClaim`, so a refused bind changes
-    /// nothing. Attaching slot `s` keeps the claim.
-    pub fn claimMember(conn: *Conn, s: usize, path: []const u8) Error!void {
+    /// nothing. Attaching slot `s` keeps the claim. `not_listed` is the
+    /// database that the record names if the caller found that it does not
+    /// list the store, and keeps it so: then this does not wait, but answers
+    /// `busy`.
+    pub fn claimMember(conn: *Conn, s: usize, path: []const u8, not_listed: ?[]const u8) Error!Claimed {
         if (s == 0 or s >= max_members or conn.has(s) or conn.claimed_fd[s] >= 0) return error.ProtocolViolation;
         const full = try fullPath(path);
         defer allocator.free(full);
@@ -9116,7 +9949,12 @@ pub const Conn = struct {
         const identity_text = try conn.identity();
         defer allocator.free(identity_text);
         var refused: Refused = .busy;
-        conn.claimed_fd[s] = try conn.acquireMember(full, identity_text, .bind, &refused);
+        conn.claimed_fd[s] = (if (not_listed == null) conn.acquireMember(full, identity_text, .bind, &refused) else conn.acquireMemberOnce(full, identity_text, .bind, not_listed, &refused)) catch |err| {
+            if (err != error.MemberOwned) return err;
+            if (refused == .recorded) return .others;
+            return if (not_listed != null and refused == .claiming) .busy else err;
+        };
+        return .yes;
     }
 
     /// Give up a claim of slot `s` that was never attached, as `retain`
@@ -9156,14 +9994,17 @@ pub const Conn = struct {
 
     /// Take the open/close gate exclusively for a membership change,
     /// polling up to the busy timeout (`Busy`). Opens and closes wait
-    /// meanwhile; open handles keep reading and writing.
+    /// meanwhile; open handles keep reading and writing. A handle that holds
+    /// the set alone waits without end: no gate holder waits for it (#791),
+    /// and it must not stop halfway because an open looked at the set.
     pub fn lockGate(conn: *Conn) Error!void {
         if (conn.mode != .cwal or conn.gate_held) return error.ProtocolViolation;
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        const alone = (conn.alone_held or conn.keeps_alive) and !fault.mutated("alone-gate-times-out");
         while (true) {
             os.lockFile(conn.gate_fd, .exclusive, .no_wait) catch |err| {
                 if (err != error.Busy) return error.Io;
-                if (monotonicNs() > deadline) return error.Busy;
+                if (!alone and monotonicNs() > deadline) return error.Busy;
                 os.sleepUs(1000);
                 continue;
             };
@@ -10355,11 +11196,12 @@ pub const Conn = struct {
         if (conn.mode != .cwal or conn.replica or fault.mutated("no-markers")) return;
         // A membership commit's markers also go to `marker_extra`, and it
         // writes them on main alone too: under #295's fix B they replace
-        // every marker of a present member that named a removed store.
+        // every marker of a present member that named a removed store. So do
+        // those of a commit that drops a lost store (#630).
         const mask = (conn.write_locked | conn.marker_extra) & ~conn.temp_r & conn.present;
         // A prepare's markers go to one member too (#401): resolution
         // commits its images under its own marker number.
-        if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
+        if (@popCount(mask) < 2 and ((conn.member_op == 0 and conn.marker_extra == 0) or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
         if (fault.mutated("commit-unmarked")) return;
         const n = if (fault.mutated("marker-number-race")) conn.racedNumber() else @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
@@ -10436,6 +11278,7 @@ pub const Conn = struct {
     /// Inside a declared transaction that holds R[s] EX on each member in
     /// `mask`: the next commit's markers also go to those members (#295,
     /// fix B), which the marker write makes write members of the commit.
+    /// With main in `mask`, main gets one also if it is the only member.
     pub fn setMarkerExtra(conn: *Conn, mask: u32) void {
         conn.marker_extra = mask & conn.present;
     }
@@ -11038,6 +11881,21 @@ pub const Conn = struct {
 
         pub fn deinit(sc: *Sidecar) void {
             std.heap.c_allocator.free(sc.bytes);
+        }
+
+        /// The part of the prepare outside the members in `lost` (#630), as
+        /// a view of the same bytes, which `sc` still owns.
+        pub fn without(sc: *const Sidecar, lost: u32) Sidecar {
+            var rest = sc.*;
+            rest.wmask &= ~lost;
+            rest.rmask &= ~lost;
+            rest.nmembers = 0;
+            for (sc.members[0..sc.nmembers]) |m| {
+                if (lost & slotBit(m.slot) != 0) continue;
+                rest.members[rest.nmembers] = m;
+                rest.nmembers += 1;
+            }
+            return rest;
         }
     };
     pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize, store: [16]u8 = @splat(0), base: BaseIdentity = .{} };
@@ -12236,11 +13094,14 @@ pub const Conn = struct {
         const lowest: usize = @ctz(sc.wmask);
         conn.resolve_xid = xid;
         defer conn.resolve_xid = null;
-        // An abort writes only its record, on the lowest write member.
-        try conn.beginDeclared(0, if (commit_it) sc.wmask else slotBit(lowest));
         var recorded = false;
-        var outcome: Outcome = undefined;
-        {
+        // A removal of lost stores records in main what it resolves (#630),
+        // with the set alone: before this handle opened. It can have died
+        // before it took away the file and the hold.
+        var outcome: Outcome = if (lowest == 0 or fault.mutated("resolve-main-unread")) .unknown else try conn.outcomeOn(0, &xid);
+        if (outcome == .unknown) {
+            // An abort writes only its record, on the lowest write member.
+            try conn.beginDeclared(0, if (commit_it) sc.wmask else slotBit(lowest));
             errdefer {
                 conn.rollbackOpen();
                 conn.endCommit();
@@ -12405,6 +13266,46 @@ pub const Conn = struct {
     pub fn checkTranslatable(conn: *Conn, sc: *const Sidecar) Error!void {
         if (try conn.sidecarStores(sc) == .other) return error.MemberChanged;
         try conn.checkBase(sc);
+    }
+
+    /// In a declared transaction of a caller that has the set alone and
+    /// writes every member of `sc`: the images of the prepare, after which
+    /// SQL can change the same members before the commit (#630). The images
+    /// have the prepare's markers, which the commit's own replace.
+    pub fn applyPrepared(conn: *Conn, sc: *const Sidecar) Error!void {
+        try conn.applyImages(sc);
+        conn.internal = true;
+        defer conn.internal = false;
+        for (sc.members[0..sc.nmembers]) |m| {
+            const schema = conn.schemas[m.slot];
+            var stmt: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(conn.db, "insert into temp.zova_page_apply(schema) values (?1)", -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+            defer _ = c.sqlite3_finalize(stmt);
+            _ = c.sqlite3_bind_text(stmt, 1, schema.ptr, @intCast(schema.len), c.SQLITE_STATIC);
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.Sqlite;
+        }
+    }
+
+    /// In the open transaction: record `xid`'s outcome in main and nowhere
+    /// else (#630). The images of a prepare carry its row on the lowest
+    /// member that it wrote, which may be lost.
+    pub fn recordInMain(conn: *Conn, xid: *const Xid, committed: bool, written: u32) Error!void {
+        var buf: [200]u8 = undefined;
+        for (1..max_members) |m| {
+            if (written & slotBit(m) == 0) continue;
+            const sql = bufPrintZ(&buf, "delete from \"{s}\"." ++ outcome_table ++ " where xid = ?1", .{conn.schemas[m]}) catch return error.Io;
+            _ = conn.outcomeStep(sql, xid) catch |err| switch (err) {
+                error.NoTable => {},
+                error.Constraint => return error.Sqlite,
+                else => |e| return e,
+            };
+        }
+        const sql = if (committed) "insert or replace into main." ++ outcome_table ++ "(xid, outcome) values (?1, 1)" else "insert or replace into main." ++ outcome_table ++ "(xid, outcome) values (?1, 2)";
+        _ = conn.outcomeStep(sql, xid) catch |err| return switch (err) {
+            error.NoTable => error.ProtocolViolation,
+            error.Constraint => error.Sqlite,
+            else => |e| e,
+        };
     }
 
     /// Each member of `sc` in `mask` still has its recorded store identity.
@@ -12660,7 +13561,9 @@ pub const Conn = struct {
         // A write member this handle has not attached (a bind's store whose
         // activation died, #295) is attached first; a read-only member of
         // the footprint needs only its reservation.
-        if (rec.wmask & ~conn.present != 0 and conn.resolver != null) conn.refreshMembers(true) catch {};
+        if (rec.wmask & ~conn.present != 0 and conn.resolver != null) conn.refreshMembers(true) catch {
+            _ = missing.take();
+        };
         // The store of a dead activation, which another set claimed since
         // (#710): the commit is incomplete, and only main is put back.
         const taken = if (MemberOp.kindOf(rec.op) == .activate) rec.wmask & ~conn.present & conn.left_alone & slotBit(MemberOp.slotOf(rec.op)) else 0;
@@ -13020,6 +13923,10 @@ pub threadlocal var recovery_absent: u32 = 0;
 /// could not open for writing, when that made it fail; else null.
 pub threadlocal var recovery_unopened: ?u8 = null;
 
+/// Whether this thread's last `Conn.open` rolled back an interrupted commit,
+/// also if it failed after that.
+pub threadlocal var recovery_dropped: bool = false;
+
 /// The path of the store that made an open fail, for the error's detail.
 pub const StorePath = struct {
     buf: [1100]u8 = undefined,
@@ -13046,6 +13953,19 @@ pub threadlocal var unclaimed: StorePath = .{};
 /// beside a WAL, which SQLite would delete (#792).
 pub threadlocal var emptied: StorePath = .{};
 
+/// The store without a file that made this thread's last attach fail with
+/// `Sqlite`, and its schema name, empty on a standby, whose rows name the
+/// source's files.
+pub threadlocal var missing: StorePath = .{};
+pub threadlocal var missing_schema: StorePath = .{};
+
+/// Before each attach, so that no failure inherits an older one's store.
+fn forgetMissing() void {
+    if (fault.mutated("old-missing-kept")) return;
+    missing.len = 0;
+    missing_schema.len = 0;
+}
+
 /// The store of another set that made this thread's last recovery fail with
 /// `MemberOwned`: a commit that recovery keeps needs it.
 pub threadlocal var elsewhere: StorePath = .{};
@@ -13061,7 +13981,7 @@ pub threadlocal var marker_reset: StorePath = .{};
 
 /// The store that made this thread's last recovery fail with
 /// `ProtocolViolation`: something other than Zova changed its file since the
-/// set was closed (#631).
+/// set's last process ended (#631).
 pub threadlocal var store_changed: StorePath = .{};
 /// Whether that set is a standby.
 pub threadlocal var store_changed_standby: bool = false;

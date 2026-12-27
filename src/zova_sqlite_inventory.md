@@ -35,7 +35,9 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3PagerUnref` | 65477 | release the page |
 | `sqlite3PagerPagecount` | 63606 | the pager's size before a truncation |
 | `sqlite3PagerTruncateImage` | 63698 | shrink the image at commit |
-| `sqlite3BtreeTxnState` | 84552 | `zova_page_read`: refuse a b-tree without a transaction |
+| `pageReinit` | 75707 | decode a page again after its image is written (S4 item 21) |
+| `btreeSetNPage` | 77728 | the b-tree layer's page count, from page 1's header (S4 item 21) |
+| `sqlite3BtreeTxnState` | 84552 | `zova_page_read`: refuse a b-tree without a transaction; the module: the images of a schema are complete only if it has some |
 | `sqlite3HashFind` | 38868 | change capture (#408): a schema's table or trigger by name |
 | `sqlite3PrimaryKeyIndex` | 127611 | change capture: a WITHOUT ROWID table's key |
 | `sqlite3StrICmp` | 36804 | change capture: table names, as `sqlite3TriggerList` compares them |
@@ -43,10 +45,8 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3IsIdChar` | 186272 | online index builds: tells a keyword token from an operator |
 | `sqlite3Reprepare` | 148792 | `zova_prepare_again` (#654): prepare a statement again, bindings kept |
 
-`pageReinit` (75707), which `sqlite_dbpage` uses through the pager's reinit
-callback, is not called: the module never refreshes decoded b-tree pages (see
-S4 item 7). `sqlite3BtreeLastPage` is not used either; the pager's count is
-authoritative after writes past the end.
+`sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
+not used: the pager's count is authoritative after writes past the end.
 
 ## S2: structures and macros read
 
@@ -56,7 +56,7 @@ authoritative after writes past the end.
 | `struct sqlite3` fields `aDb`, `nDb` | 18678 | members of the connection |
 | `struct Db` field `pBt` | 18490 | a member's b-tree (NULL when closed) |
 | `struct Btree` field `pBt` | 72530 | the shared b-tree |
-| `struct BtShared` field `pageSize` | 72610 | read by `PENDING_BYTE_PAGE` |
+| `struct BtShared` fields `pageSize`, `pPage1`, `nPage` | 72610 | read by `PENDING_BYTE_PAGE`; the page count that SQL after the images goes by |
 | `PENDING_BYTE_PAGE`, `PENDING_BYTE` | 72794 | the page the module refuses |
 | `DbPage`, `Btree`, `Pager` | | opaque handles passed to S1 functions |
 | `SQLITE_MAX_ATTACHED` | | size of the per-database truncation table |
@@ -117,7 +117,8 @@ S1 functions.
    refreshed by page writes. After `COMMIT` the applier resets the
    connection's cache with `sqlite3_db_release_memory` (188268) before it
    reads a written schema through the b-tree, and it never reads a target
-   schema through the b-tree inside the apply transaction (H5).
+   schema through the b-tree inside the apply transaction (H5), except as
+   item 21 allows.
 8. `sqlite3BtreeBeginTrans(pBt, 1, 0)` takes the WAL write lock through
    `sqlite3WalBeginWriteTransaction` (71217, `xShmLock`) on that member only,
    and returns `SQLITE_BUSY_SNAPSHOT` when the read snapshot is stale (H4).
@@ -186,6 +187,18 @@ S1 functions.
     saves both and restores them, as `zova_set_changes` does. Nothing else in
     SQLite uses them, except the SQL functions `changes()` and
     `total_changes()`.
+21. SQL on a target schema may follow its images in their transaction once
+    the row `(schema)` says that they are complete (#630). Four things of the
+    b-tree layer are older than the images. Decoded pages: `pageReinit`, as
+    the pager calls it when it restores a page, decodes one again if it is in
+    use, as page 1 is in every transaction, and else marks it for
+    `btreeInitPage`. The page count: `btreeSetNPage` reads it from page 1's
+    header, as a rollback to a savepoint does. The size: the truncation runs
+    before the SQL, not in `xSync`, which would cut what the SQL allocates;
+    `sqlite3PagerTruncateImage` allows it with no savepoint open. The parsed
+    schema: `OP_Transaction` (100708) compares the statement's cookie with
+    the one in page 1 and has the statement compiled again on the schema that
+    the images bring.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

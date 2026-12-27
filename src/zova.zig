@@ -183,7 +183,7 @@ pub const PreparedToken = cwal_set.PreparedToken;
 pub const PreparedTokenState = cwal_set.PreparedTokenState;
 
 /// A coordinator's decision for a prepared transaction (#410).
-pub const PreparedDecision = enum { commit, abort };
+pub const PreparedDecision = @import("database/types.zig").PreparedDecision;
 
 /// A member of a set that a preparable transaction declares (#410): main,
 /// or the bound store `name` of `kind`.
@@ -572,6 +572,10 @@ const ExtensionOpenMode = @import("database/types.zig").ExtensionOpenMode;
 /// Moves, options and result for `Database.relocateStores`.
 pub const StoreMove = @import("database/bound_stores.zig").StoreMove;
 pub const RelocateOptions = @import("database/types.zig").RelocateOptions;
+pub const LostStore = @import("database/bound_stores.zig").LostStore;
+pub const DropLostStoresOptions = @import("database/types.zig").DropLostStoresOptions;
+pub const DropLostStoresResult = @import("database/types.zig").DropLostStoresResult;
+pub const PreparedChoice = @import("database/types.zig").PreparedChoice;
 pub const RelocateResult = @import("database/types.zig").RelocateResult;
 
 /// Options for `Database.backupTo`.
@@ -624,12 +628,19 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 
 /// Convert an existing SQLite database file into a new `.zova` database.
 ///
-/// The source is opened as plain SQLite and is never mutated. The destination
-/// must use the `.zova` extension and must not already exist. On native builds
-/// it is a CWAL set, and its `application_id` is the protocol's, not the
-/// source's. Source schema objects with `_zova_` names are rejected because
-/// that namespace is reserved for Zova-owned metadata inside `.zova` files.
-/// The destination gets its name once it is complete, as `backupTo` describes.
+/// The source is read as plain SQLite and is never mutated: commits in its
+/// `-wal` are copied and stay there (#805). The one exception is a rollback
+/// journal that a crash left: SQLite first rolls the unfinished transaction
+/// back, as at any open. A Zova database or store fails with
+/// `ZovaNameConflict` before SQLite opens it for writing, or after that
+/// rollback, when its schema can't be read without it.
+///
+/// The destination must use the `.zova` extension and must not already exist.
+/// On native builds it is a CWAL set, and its `application_id` is the
+/// protocol's, not the source's. Source schema objects with `_zova_` names are
+/// rejected because that namespace is reserved for Zova-owned metadata inside
+/// `.zova` files. The destination gets its name once it is complete, as
+/// `backupTo` describes.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
 /// database left a `-prep` directory with an unresolved prepared transaction,
@@ -643,8 +654,10 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
     try ensureSourcePathExists(source_path);
 
     try filesystem.refuseEmptied(source_path, error.NotZovaDatabase);
+    if (try isZovaFile(source_path)) return refuseZovaSource(source_path);
     var source = try sqlite.Database.open(source_path);
-    defer source.deinit();
+    if (!cwal_set.mutated("convert-checkpoints-source")) filesystem.keepWal(&source);
+    defer filesystem.closeUnchanged(&source);
 
     try rejectReservedZovaNames(&source);
 
@@ -668,6 +681,27 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
     try files.enableCwal();
     cwal_set.hit("copy-finished");
     try files.publish();
+}
+
+/// Whether the database file at `path` is Zova's, as its header or its own
+/// pages show without a lock and without its WAL (#805). Changes no file, so
+/// not a Zova set either whose recovery is due: plain SQLite knows no commit
+/// across files, and would keep main's part of one that died.
+fn isZovaFile(path: [:0]const u8) Error!bool {
+    if (cwal_set.mutated("convert-opens-zova-file")) return false;
+    if (try commit_protocol.rawFlagSet(path) or try cwal_set.isProtected(path)) return true;
+    // Stores and older formats have no mark in the header.
+    if (!filesystem.opens_immutable) return false;
+    var db = filesystem.openImmutable(path) catch return false;
+    defer db.deinit();
+    // The file can be torn while another connection writes it, or while a
+    // rollback journal is due. `rejectReservedZovaNames` refuses it then.
+    return tableExists(&db, "_zova_meta") catch false;
+}
+
+fn refuseZovaSource(path: []const u8) Error {
+    filesystem.setDetail(error.ZovaNameConflict, "{s} is a Zova database or store already, not a plain SQLite database; nothing was converted and nothing was changed", .{path});
+    return error.ZovaNameConflict;
 }
 
 /// Restore a backup `.zova` file into a new destination `.zova` file.
@@ -986,6 +1020,12 @@ pub fn migrateDatabaseInternal(
             defer store_source.deinit();
             try copyForwardMember(&store_source, binding.staging_path, options.progress, member, slot);
             if (fault_hook) |hook| try hook(.after_store_copy);
+            {
+                var copy = try sqlite.Database.open(binding.staging_path);
+                defer copy.deinit();
+                try migration_impl.repairCopiedEpoch(&copy, .{ .key = binding.epoch_key, .value = binding.epoch, .store_path = binding.store_path, .exact = true, .salvageable = false });
+            }
+            // After the repair: this check refuses the damage that it repairs.
             try migration_impl.checkStagedCopy(binding.staging_path, binding.store_path, options.verify);
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
@@ -1038,9 +1078,9 @@ pub fn migrateDatabaseInternal(
     if (fault_hook) |hook| try hook(.after_main_publication);
 }
 
-/// Migrate a format-16 database without CWAL: `backupTo` writes the copy as
-/// a CWAL set, with every store in a file of its own when the source has
-/// store files. Nothing of the source changes, and no other handle commits
+/// Migrate a format-16 database without CWAL: it is copied as `backupTo`
+/// copies it, into a CWAL set with every store in a file of its own when the
+/// source has store files. Nothing of the source changes, and no other handle commits
 /// to it meanwhile.
 fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8, options: MigrateOptions, registry: ExtensionRegistry) Error!void {
     try filesystem.requireWritableLocal(destination_path);
@@ -1050,7 +1090,19 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
     try locks.acquire(source_path);
     var source = try Database.openCopySource(source_path, registry, .inspect);
     defer source.deinit();
-    try source.backupTo(destination_path, .{ .verify = options.verify, .store_files = true, .progress = options.progress });
+    var files: CopyFiles = try .init(destination_path, .copy);
+    defer files.deinit();
+    try source.copySetPages(&files, true, options.progress);
+    var stores = try source.listStoresWithoutEpochs(std.heap.c_allocator);
+    defer stores.deinit(std.heap.c_allocator);
+    const plain_wal = try isPlainWalSet(&source.sqlite_db, stores.items);
+    for (files.stores[0..files.count]) |*file| for (stores.items) |*store| {
+        if (store.kind != file.kind or !std.mem.eql(u8, store.name, file.name)) continue;
+        var copy = try sqlite.Database.open(file.unfinished);
+        defer copy.deinit();
+        try migration_impl.repairCopiedEpoch(&copy, .{ .key = store.kind.epochKey(), .value = store.epoch, .store_path = store.path, .exact = !plain_wal, .salvageable = true });
+    };
+    try source.finishCopy(&files, options.verify, options.progress);
 }
 
 /// Browser OPFS migration stage: the pool cannot rename or link files, so
@@ -1058,7 +1110,7 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
 /// single-file source into `destination_path` in the same pool and emit no
 /// publish events; the browser runtime publishes the verified copy over the
 /// source in one journaled SQLite transaction. Bound-store sets are rejected.
-// badbox-ignore zig/migration-store-unlocked: a source with stores is refused, and main is locked
+// badbox-ignore zig/migration-store-unlocked, zig/source-opened-checkpoints: a source with stores is refused, and main is locked; the browser has no WAL
 fn migrateOpfsStaging(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,
@@ -1455,6 +1507,20 @@ pub const Database = struct {
     /// Open a database file of any name. `without_cwal` says what to do with
     /// one that is not a CWAL set.
     fn openPathAs(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal) Error!Database {
+        var look: cwal_set.Look = .{};
+        defer look.release();
+        while (true) return openPathOnce(path, requested, registry, extension_mode, without_cwal, &look) catch |err| {
+            // Another handle has the set alone, to relocate a store for
+            // example, and can change anything read so far, or did. This one
+            // holds nothing of the set now, so that the other can finish
+            // (#791).
+            if (look.again(path, err)) continue;
+            return look.gaveUp(err);
+        };
+    }
+
+    fn openPathOnce(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
         try ensurePathExists(path);
         if (!requested.read_only) try refuseWritableStandby(path);
         // Where main lives decides how it opens (#296): never on a network
@@ -1471,7 +1537,7 @@ pub const Database = struct {
                     filesystem.setDetail(error.ReadOnly, "{s} is a replication-enabled set on a read-only filesystem, which Zova does not open; disable replication on writable media first", .{path});
                     return error.ReadOnly;
                 }
-                return openPlain(path, options, registry, extension_mode, without_cwal, true);
+                return openPlain(path, options, registry, extension_mode, without_cwal, true, look);
             },
             // Without a WAL there are no files a reader must find.
             .read_only_directory => if (without_cwal != .read or try cwal_set.isProtected(path) or try wal_mode.fileIsWal(path)) try requireReaderFiles(path),
@@ -1482,10 +1548,10 @@ pub const Database = struct {
         if (try commit_protocol.rawFlagSet(path)) {
             if (!cwal_set.available) return error.UnsupportedZovaVersion;
             if (without_cwal != .read or !try migration_impl.leftCwal(path)) {
-                return openCwal(path, options, registry, extension_mode, null);
+                return openCwal(path, options, registry, extension_mode, null, null, look);
             }
         }
-        return openPlain(path, options, registry, extension_mode, without_cwal, false);
+        return openPlain(path, options, registry, extension_mode, without_cwal, false, look);
     }
 
     /// A replication standby (#363) has a sidecar directory,
@@ -1626,7 +1692,9 @@ pub const Database = struct {
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
         try refuseProtectedSalvage(path);
-        return openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false);
+        // Nothing changes a set that no open accepts.
+        var look: cwal_set.Look = .{ .confirmed = true };
+        return @errorCast(openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look));
     }
 
     /// Salvage does not read the main file of a replication-enabled set
@@ -1635,7 +1703,7 @@ pub const Database = struct {
     /// disabled first.
     fn refuseProtectedSalvage(member: []const u8) Error!void {
         if (!try cwal_set.isProtected(member)) return;
-        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} is a file of a replication-enabled set, which salvage does not read; open the set read-write once, with no other handle open, or disable replication, then salvage", .{member});
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} is a file of a replication-enabled set, which salvage does not read; open the set read-write once, with no other handle open, or disable replication, then salvage; if a store's file is lost, remove the store with `zova drop-lost-stores` first", .{member});
         return error.CommitSetNeedsRepair;
     }
 
@@ -1675,7 +1743,7 @@ pub const Database = struct {
     /// Open a set through plain SQLite. With `immutable`, on read-only
     /// media, every member opens with `immutable=1`, a CWAL set's too:
     /// nothing can change the files (#296).
-    fn openPlain(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, immutable: bool) Error!Database {
+    fn openPlain(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, immutable: bool, look: *cwal_set.Look) cwal_set.OpenError!Database {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
         // `immutable=1` ignores the WAL, so every member's must be empty.
         if (immutable) try requireRecovered(path);
@@ -1711,7 +1779,7 @@ pub const Database = struct {
                 try cwal_set.finishEnable(&raw);
                 raw_open = false;
                 raw.deinit();
-                return openCwal(path, options, registry, extension_mode, null);
+                return openCwal(path, options, registry, extension_mode, null, null, look);
             }
             try commit_protocol.refuseSqliteFlag(&raw);
         }
@@ -1765,9 +1833,11 @@ pub const Database = struct {
 
     /// Open a set whose main file holds the CWAL flag (database/cwal_set.zig).
     /// With `relocation`, for `relocateStores`.
-    fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, relocation: ?*relocate.Relocation) Error!Database {
+    /// With `drop`, for `dropLostStores`: the stores it names have no file.
+    /// Both, if that call also names moved stores.
+    fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *cwal_set.Look) cwal_set.OpenError!Database {
         if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path, if (relocation) |r| r.moves else &.{});
-        const conn = try cwal_set.open(path, options, relocation);
+        const conn = try cwal_set.open(path, options, relocation, drop, look);
         var raw = cwal_set.connection(conn);
         errdefer cwal_set.close(conn, &raw);
         // 2.0.0-alpha.1 could switch a set to plain WAL, and a crash could
@@ -1794,8 +1864,11 @@ pub const Database = struct {
         // A copied, restored or moved set is a new node (#402).
         try cwal_set.checkInstallation(conn);
         // Prepares made before the history take its identities (#416),
-        // before this handle can resolve, cut or export.
-        try cwal_set.translatePrepares(conn);
+        // before this handle can resolve, cut or export. Not when lost
+        // stores are removed: one that wrote such a store ends the history,
+        // but the removal can still be refused (#630). It ends the history
+        // itself, and the next open translates the rest.
+        if (drop == null or cwal_set.mutated("drop-translates")) try cwal_set.translatePrepares(conn);
         try enableForeignKeys(&raw);
         // Validate in one read transaction: outside one, each statement
         // would begin its own read of every member (#303).
@@ -1811,6 +1884,11 @@ pub const Database = struct {
         defer rows.deinit(std.heap.c_allocator);
         // A bind's pending store is attached but not routed to (#295).
         const active = cwal_set.activeMembers(conn);
+        if (drop) |d| {
+            var keep: [max_bound_store_slot]bool = undefined;
+            for (rows.items, 0..) |*row, i| keep[i] = d.slots() & (@as(u32, 1) << @intCast(row.slot)) == 0;
+            try rows.retain(std.heap.c_allocator, keep[0..rows.items.len]);
+        }
         for (rows.items) |row| {
             // The open skips a store whose file is gone, since main's
             // database file can still list one it unbound (#356); a store
@@ -1834,11 +1912,13 @@ pub const Database = struct {
         }
         try raw.commit();
         validated = true;
-        cwal_set.requireRows(conn);
+        if (drop == null) cwal_set.requireRows(conn);
         // Main adopts a history the node state minted (#402) and the paths
-        // of a promotion's overrides (#406), unless busy.
-        try cwal_set.adoptHistory(conn, &raw);
-        if (relocation == null) try cwal_set.adoptPaths(conn, &raw);
+        // of a promotion's overrides (#406), unless busy. A drop leaves both
+        // to the next open: a commit to main would hide the torn one that an
+        // open with the lost store back must roll back.
+        if (drop == null) try cwal_set.adoptHistory(conn, &raw);
+        if (relocation == null and drop == null) try cwal_set.adoptPaths(conn, &raw);
         if (options.read_only) try raw.setQueryOnly(true);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -1872,6 +1952,10 @@ pub const Database = struct {
     /// each store's `-wal`, if it has one, must be beside its new file.
     /// Calling it again with the same moves changes nothing.
     ///
+    /// The present path of a store accepts a file that was changed or replaced
+    /// outside Zova. Every such store must be in `moves`, and none may have a
+    /// WAL with commits beside it (`CommitSetNeedsRepair`).
+    ///
     /// Each file must be the store main has bound (`BoundStoreInvalid`), and
     /// its recorded path must not hold another copy (`BoundStoreExists`) or
     /// commits left in a WAL (`CommitSetNeedsRepair`). A set with a commit
@@ -1890,20 +1974,114 @@ pub const Database = struct {
         try refuseWritableStandby(path);
         try filesystem.requireWritableLocal(path);
         if (!filesystem.isWritable(path)) return error.ReadOnly;
-        if (!try commit_protocol.rawFlagSet(path)) {
-            // The error `open` gives. It finishes a stopped enable, though,
-            // also when it then misses the moved store.
-            if (openInternal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect)) |opened| {
-                var db = opened;
-                db.deinit();
-            } else |err| if (!try commit_protocol.rawFlagSet(path)) return err;
-        }
-        try relocate.precheck(path, moves);
-        var relocation: relocate.Relocation = .init(moves);
-        var db = try openCwal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect, &relocation);
+        try requireCwalFlag(path, options.busy_timeout_ms);
+        var relocation: relocate.Relocation = undefined;
+        var look: cwal_set.Look = .{};
+        defer look.release();
+        // Starts again as an open does; a set that is open is `Busy`.
+        var db = while (true) break openRelocated(path, moves, options, &relocation, &look) catch |err| {
+            if (look.again(path, err)) continue;
+            return look.gaveUp(err);
+        };
         defer db.deinit();
-        try relocate.save(db.cwal_conn.?, &db.sqlite_db, &relocation);
+        relocate.save(db.cwal_conn.?, &db.sqlite_db, &relocation) catch |err| return look.gaveUp(err);
         return .{ .unproven = relocation.unproven() };
+    }
+
+    fn openRelocated(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions, relocation: *relocate.Relocation, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
+        try relocate.precheck(path, moves);
+        relocation.* = .init(moves);
+        return openCwal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect, relocation, null, look);
+    }
+
+    /// Fail with the error `open` gives unless `path` is a CWAL set. An open
+    /// finishes a stopped enable, though, also when it then misses a store.
+    fn requireCwalFlag(path: [:0]const u8, busy_timeout_ms: u32) Error!void {
+        if (try commit_protocol.rawFlagSet(path)) return;
+        if (openInternal(path, .{ .busy_timeout_ms = busy_timeout_ms }, ExtensionRegistry.empty(), .inspect)) |opened| {
+            var db = opened;
+            db.deinit();
+        } else |err| if (!try commit_protocol.rawFlagSet(path)) return err;
+    }
+
+    /// Remove bound stores whose files are lost from the CWAL set whose main
+    /// file is `path`, so that the set opens again without them. **All data
+    /// of the stores is given up for good.** A backup made before the loss is
+    /// better, and so is `relocateStores` if a file was only moved; to first
+    /// copy what the other files hold, use `zova salvage`.
+    ///
+    /// Every store without a file must be in `stores` (`NotZovaDatabase`, or
+    /// `CantOpen` if its directory is gone too), and none of them may have a
+    /// file at its recorded path (`BoundStoreExists`). A store that was only
+    /// moved, renamed or changed outside Zova goes into `options.moves` with
+    /// its present path, under the rules of `relocateStores`; its new path is
+    /// saved in the same commit. Without
+    /// `options.confirm_data_loss` the call fails with `InvalidArgument`. No
+    /// other handle may have the set open (`Busy`). No store file is read,
+    /// changed or deleted. The stores go in one commit; a call that ended
+    /// before it can be made again, and after it fails with
+    /// `BoundStoreNotFound`.
+    ///
+    /// References to the stores elsewhere in the set stay, and Zova cannot
+    /// find them. A commit that wrote a lost store and other files stays in
+    /// the other files, so past commits are no longer whole. A commit that a
+    /// crash interrupted is rolled back as in an ordinary open, unless only
+    /// a lost store lacks it. If a store in `options.moves` lacks it, that
+    /// file could be an older copy: the call then rolls the commit back only
+    /// if the file is as the last close left it, and otherwise fails with
+    /// `CommitSetNeedsRepair`.
+    ///
+    /// Prepared transactions: `options.prepared` must have the coordinator's
+    /// decision for each one that wrote a lost store, holds main, or holds a
+    /// store whose newest cross-file commit also wrote a lost store;
+    /// otherwise `Busy`, with a detail that names them. The commit that
+    /// removes the stores carries the decisions out. Of a committed
+    /// transaction it keeps only what that wrote outside the lost stores.
+    /// The outcomes are recorded in main, where `preparedOutcome`,
+    /// `resolvePrepared` and `forgetPrepared` find them. `InvalidArgument`
+    /// for a decision against an outcome that is already recorded, and for a
+    /// transaction that the set does not know.
+    ///
+    /// A replication source loses its history (`remintHistory`), also if the
+    /// call fails or the process dies while it removes the stores, though a
+    /// refusal does not end it. The same holds for a file in `options.moves`
+    /// that was changed outside Zova: a refusal leaves it as not accepted. A
+    /// standby is refused (`ReplicationStandby`) and must be bootstrapped
+    /// again.
+    ///
+    /// Free the result with `deinit`.
+    pub fn dropLostStores(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
+        if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        if (!isZovaPath(path)) return error.NotZovaPath;
+        try drop_lost.checkArguments(stores, options);
+        try ensurePathExists(path);
+        try refuseWritableStandby(path);
+        try filesystem.requireWritableLocal(path);
+        if (!filesystem.isWritable(path)) return error.ReadOnly;
+        try requireCwalFlag(path, options.busy_timeout_ms);
+        var drop: drop_lost.Drop = undefined;
+        var moved: relocate.Relocation = undefined;
+        var look: cwal_set.Look = .{};
+        defer look.release();
+        // Starts again as an open does; a set that is open is `Busy`.
+        var db = while (true) break openWithoutLost(path, stores, options, &drop, &moved, &look) catch |err| {
+            if (look.again(path, err)) continue;
+            return look.gaveUp(err);
+        };
+        defer db.deinit();
+        const dropped = drop_lost.save(allocator, db.cwal_conn.?, &db.sqlite_db, &drop, if (options.moves.len != 0) &moved else null) catch |err| return look.gaveUp(err);
+        for (dropped.items) |*info| info.epoch = 0;
+        return .{ .dropped = dropped, .unproven = moved.unproven() };
+    }
+
+    fn openWithoutLost(path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions, drop: *drop_lost.Drop, moved: *relocate.Relocation, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
+        try drop_lost.precheck(path, stores);
+        if (options.moves.len != 0) try relocate.precheck(path, options.moves);
+        drop.* = .init(stores, options);
+        moved.* = .init(options.moves);
+        return openCwal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect, if (options.moves.len != 0) moved else null, drop, look);
     }
 
     /// This handle cannot write: it was opened read-only, or a read-write
@@ -3376,6 +3554,8 @@ pub const Database = struct {
     fn restoreIntoMemory(self: *Database, registry: ExtensionRegistry) Error!Database {
         var raw = try sqlite.Database.open(":memory:");
         errdefer raw.deinit();
+        // The caller gets this connection, with triggers on (#813).
+        try cwal_set.stopTriggers(&raw);
         {
             // See `backupTo`.
             const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
@@ -3387,6 +3567,7 @@ pub const Database = struct {
         }
         // badbox-ignore zig/protocol-state-kept-without-connection: always cleared; only the read above asks for the connection
         try clearCommitProtocol(&raw);
+        try cwal_set.startTriggers(&raw);
         try enableForeignKeys(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -4368,6 +4549,7 @@ pub const Database = struct {
 
         var destination = try sqlite.Database.open(destination_path);
         defer destination.deinit();
+        try cwal_set.stopTriggers(&destination);
         try self.inlineBoundStoresIntoDatabase(&destination, progress);
     }
 
@@ -4388,6 +4570,10 @@ pub const Database = struct {
     /// reports only the start and end, in the store's pages. The statements
     /// share one transaction, so another handle's commit cannot leave the
     /// copy of one store with rows of two commits (#655).
+    ///
+    /// Triggers are off in `destination`, so none of the application's fires
+    /// (#813). Of Zova's own, only those of the vector history are on the
+    /// tables written here, and `copyVectorStorage` copies that history.
     // badbox-ignore zig/autocommit-is-not-idle, zig/stale-store-list: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else; every caller has updated the store list
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;
@@ -4475,6 +4661,7 @@ pub const Database = struct {
             }
             var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
+            try cwal_set.stopTriggers(&dest);
             try clearCommitProtocol(&dest);
         }
         // Every member of a native copy uses WAL, as its source's do
@@ -4815,6 +5002,8 @@ pub const Database = struct {
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
         if (replicated) try cwal_set.writePendingUnbind(conn, &self.sqlite_db, slot);
         cwal_set.setMemberOp(conn, false, slot, "unbind-window");
+        errdefer if (!committed) cwal_set.storeStays(conn, slot);
+        try cwal_set.storeLeaving(conn, slot);
         try self.sqlite_db.commit();
         committed = true;
         cwal_set.hit("unbind-committed");
@@ -6695,6 +6884,7 @@ const validateZovaSchema = @import("database/validation.zig").validateZovaSchema
 const commit_protocol = @import("database/commit_protocol.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const drop_lost = @import("database/drop_lost.zig");
 const relocate = @import("database/relocate.zig");
 const store_routing = @import("database/store_routing.zig");
 const replication = @import("replication.zig");
@@ -6761,6 +6951,7 @@ comptime {
         _ = @import("database_windows_tests.zig");
         _ = @import("database_journal_mode_tests.zig");
         _ = @import("database_moved_store_tests.zig");
+        _ = @import("database_drop_lost_tests.zig");
         _ = @import("database_relocate_tests.zig");
         _ = @import("database/filesystem.zig");
     }

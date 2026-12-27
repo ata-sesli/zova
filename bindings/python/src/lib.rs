@@ -19,9 +19,10 @@ mod tracking;
 mod vector;
 
 use database::{
-    convert_sqlite_to_zova, create_store, migrate_database, probe_format, relocate_stores,
-    restore_backup, restore_backup_to_memory, PyBoundStoreInfo, PyCheckpointedMember, PyDatabase,
-    PyFormatInfo, PyReclaimedMember, PySavepointContext, PySplitStoreCounts, PyStoreEntry,
+    convert_sqlite_to_zova, create_store, drop_lost_stores, migrate_database, probe_format,
+    relocate_stores, restore_backup, restore_backup_to_memory, PyBoundStoreInfo,
+    PyCheckpointedMember, PyDatabase, PyFormatInfo, PyReclaimedMember, PySavepointContext,
+    PySplitStoreCounts, PyStoreEntry,
 };
 use error::{ClosedHandleError, UnknownCodeError, ZovaError};
 use extension::{
@@ -133,6 +134,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert_sqlite_to_zova, m)?)?;
     m.add_function(wrap_pyfunction!(create_store, m)?)?;
     m.add_function(wrap_pyfunction!(relocate_stores, m)?)?;
+    m.add_function(wrap_pyfunction!(drop_lost_stores, m)?)?;
     m.add_function(wrap_pyfunction!(restore_backup, m)?)?;
     m.add_function(wrap_pyfunction!(restore_backup_to_memory, m)?)?;
     m.add_function(wrap_pyfunction!(probe_format, m)?)?;

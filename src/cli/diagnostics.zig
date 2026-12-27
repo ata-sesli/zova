@@ -16,6 +16,7 @@ const graphTargetTypeFromText = @import("common.zig").graphTargetTypeFromText;
 const lowerHexAlloc = @import("common.zig").lowerHexAlloc;
 const parseHex32 = @import("parse.zig").parseHex32;
 const sqliteMetaValueAlloc = @import("common.zig").sqliteMetaValueAlloc;
+const StoreSlots = @import("common.zig").StoreSlots;
 const startsWithZovaPrefix = @import("common.zig").startsWithZovaPrefix;
 const check_constraints = @import("check_constraints.zig");
 
@@ -483,6 +484,27 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
     report.issues = try issues.toOwnedSlice(allocator);
 }
 
+/// One `bound_store` issue per store in `slots`, which failed the check of its
+/// whole file though salvage copies it (`salvageQuickCheck`, #466).
+pub fn addDamagedStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, slots: StoreSlots, report: *DiagnosticReport) !void {
+    if (slots.count() == 0) return;
+    var stores = try db.listStoresWithoutEpochs(allocator);
+    defer stores.deinit(allocator);
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    for (stores.items) |store| {
+        if (!slots.isSet(@intCast(store.slot))) continue;
+        const detail = try std.fmt.allocPrint(allocator, "the check of the whole file {s} ({s} \"{s}\") failed: its table _zova_meta is damaged; no other damage was found, but old data that a disk error brought back can look sound, so what is copied from this store may be incomplete or old", .{ store.path, store.kind.role(), store.name });
+        defer allocator.free(detail);
+        try addDiagnosticIssue(allocator, report, &issues, .bound_store, "store_file_check_failed", detail, null, null, null, null, null);
+    }
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
 /// Salvage of a set with prepared transactions outstanding (#407): the
 /// salvage output carries none of them, and only the installation they were
 /// prepared on can resolve them.
@@ -491,9 +513,10 @@ pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []co
     var detail: std.Io.Writer.Allocating = .init(allocator);
     defer detail.deinit();
     const writer = &detail.writer;
-    // Without a store's file the set does not open, so nothing resolves them.
+    // Without a store's file the set does not open, so only the call that
+    // removes the store can resolve them.
     const advice = if (store_missing)
-        "they cannot be resolved while a store file is missing, so put the file back first if their changes are needed"
+        "if their changes are needed, put the missing store file back and resolve them, or, if it is lost, name them to `zova drop-lost-stores`, which removes the store and keeps what they wrote elsewhere"
     else
         "resolve them on the installation they were prepared on";
     try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; {s}:", .{ count, advice });

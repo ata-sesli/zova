@@ -20,6 +20,8 @@ const OutputFormat = @import("types.zig").OutputFormat;
 const ParsedGlobalArgs = @import("types.zig").ParsedGlobalArgs;
 const SalvageCommandArgs = @import("types.zig").SalvageCommandArgs;
 const SalvageCommandParseError = @import("types.zig").SalvageCommandParseError;
+const DropLostStoresArgs = @import("types.zig").DropLostStoresArgs;
+const DropLostStoresParseError = @import("types.zig").DropLostStoresParseError;
 const RelocateStoresArgs = @import("types.zig").RelocateStoresArgs;
 const RelocateStoresParseError = @import("types.zig").RelocateStoresParseError;
 const SplitCommandArgs = @import("types.zig").SplitCommandArgs;
@@ -418,15 +420,85 @@ pub const invalid_store_move_message = "relocate-stores requires the new file of
 /// contain `=`: a store name cannot.
 pub fn parseStoreMove(arg: []const u8) ?struct { kind: zova.StoreKind, name: []const u8, path: []const u8 } {
     const equals = std.mem.indexOfScalar(u8, arg, '=') orelse return null;
-    const colon = std.mem.indexOfScalar(u8, arg[0..equals], ':') orelse return null;
-    const name = arg[colon + 1 .. equals];
+    const store = parseStoreRef(arg[0..equals]) orelse return null;
     const path = arg[equals + 1 ..];
-    if (!zova.isValidStoreName(name) or path.len == 0) return null;
+    if (path.len == 0) return null;
+    return .{ .kind = store.kind, .name = store.name, .path = path };
+}
+
+/// The store of a `<kind>-store:<name>` argument.
+pub fn parseStoreRef(arg: []const u8) ?zova.LostStore {
+    const colon = std.mem.indexOfScalar(u8, arg, ':') orelse return null;
+    const name = arg[colon + 1 ..];
+    if (!zova.isValidStoreName(name)) return null;
     inline for (comptime std.meta.tags(zova.StoreKind)) |kind| {
-        if (std.mem.eql(u8, arg[0..colon], @tagName(kind) ++ "-store")) return .{ .kind = kind, .name = name, .path = path };
+        if (std.mem.eql(u8, arg[0..colon], @tagName(kind) ++ "-store")) return .{ .kind = kind, .name = name };
     }
     return null;
 }
+
+/// The lists and paths of the result are in `arena`.
+pub fn parseDropLostStoresArgs(arena: std.mem.Allocator, args: []const []const u8) DropLostStoresParseError!DropLostStoresArgs {
+    var format: OutputFormat = .text;
+    var confirmed = false;
+    var main_path: ?[]const u8 = null;
+    var stores: std.ArrayList(zova.LostStore) = .empty;
+    var moves: std.ArrayList(zova.StoreMove) = .empty;
+    var prepared: std.ArrayList(zova.PreparedChoice) = .empty;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "--json")) {
+            if (format == .json) return error.DuplicateJson;
+            format = .json;
+        } else if (std.mem.eql(u8, arg, "--confirm-data-loss")) {
+            if (confirmed) return error.DuplicateConfirm;
+            confirmed = true;
+        } else if (std.mem.eql(u8, arg, "--relocate")) {
+            index += 1;
+            if (index == args.len) return error.MissingRelocation;
+            const move = parseStoreMove(args[index]) orelse return error.MissingRelocation;
+            try moves.append(arena, .{ .kind = move.kind, .name = move.name, .path = try arena.dupeSentinel(u8, move.path, 0) });
+        } else if (std.mem.eql(u8, arg, "--commit-prepared") or std.mem.eql(u8, arg, "--abort-prepared")) {
+            index += 1;
+            if (index == args.len) return error.MissingPreparedId;
+            const xid = parsePreparedId(args[index]) orelse return error.MissingPreparedId;
+            try prepared.append(arena, .{ .xid = xid, .decision = if (arg[2] == 'c') .commit else .abort });
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.UnknownFlag;
+        } else if (main_path == null) {
+            main_path = arg;
+        } else {
+            try stores.append(arena, parseStoreRef(arg) orelse return error.MissingStore);
+        }
+    }
+    const main = main_path orelse return error.MissingMainPath;
+    if (stores.items.len == 0) return error.MissingStore;
+    return .{ .format = format, .main_path = main, .confirmed = confirmed, .stores = stores.items, .moves = moves.items, .prepared = prepared.items };
+}
+
+/// The id of a prepared transaction as `zova info` prints it.
+fn parsePreparedId(arg: []const u8) ?[16]u8 {
+    var xid: [16]u8 = undefined;
+    if (arg.len != 2 * xid.len) return null;
+    _ = std.fmt.hexToBytes(&xid, arg) catch return null;
+    return xid;
+}
+
+pub fn dropLostStoresUsageMessage(err: DropLostStoresParseError) []const u8 {
+    return switch (err) {
+        error.DuplicateJson => "duplicate --json",
+        error.DuplicateConfirm => "duplicate --confirm-data-loss",
+        error.UnknownFlag => "unknown flag",
+        error.MissingMainPath => "drop-lost-stores requires <main.zova>",
+        error.MissingStore => "drop-lost-stores requires each lost store as <kind>-store:<name>, for example object-store:default",
+        error.MissingRelocation => "--relocate requires the present file of a store that is not lost as <kind>-store:<name>=<path>, for example object-store:default=/new/objects.zova",
+        error.MissingPreparedId => "--commit-prepared and --abort-prepared require the id of a prepared transaction as `zova info` prints it, 32 hexadecimal digits",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
+pub const unconfirmed_drop_message = "drop-lost-stores gives up all data of the stores for good; restore a backup made before the loss if there is one, or copy what the other files hold with `zova salvage` first; to go on, add --confirm-data-loss";
 
 pub fn parseObjectStoreCommandArgs(args: []const []const u8) ObjectStoreCommandParseError!ObjectStoreCommandArgs {
     if (args.len == 0) return error.MissingAction;

@@ -96,22 +96,29 @@ fn savedPaths(set: *Set, moves: *const [2]StoreMove) !usize {
 /// Ends children at their CWAL events: with a kill, or with `seed` by a power
 /// loss, which keeps, drops or tears each write that is not synced yet. The
 /// sweeps with a seed run once per `cwal.PowerLossRounds` round.
-const Crash = struct {
+pub const Crash = struct {
     seed: ?u64 = null,
     mutation: []const u8 = "",
-    /// How many power losses came while a write was not synced.
+    /// Kill only at the events of a power-loss sweep (`tags`): between two of
+    /// them the files are the same, and the next open makes the shared memory
+    /// again. For sweeps of several deaths, whose every kill takes a second.
+    files: bool = false,
+    /// What the power losses must have undone at least once: a call that only
+    /// rolls a commit back writes nothing before it has cut the WALs.
+    loss: enum { unsynced_writes, undone_truncates } = .unsynced_writes,
+    /// How many power losses came while a write (`loss`) was not synced.
     unsynced: usize = 0,
 
     /// The events of a power-loss sweep: all but the locks and barriers of
     /// the shared memory, two thirds of the events, which leave the files as
     /// they are.
-    const tags = "open-alive,open-create,lock,recover-begin,recover-reset-shm,reset-held,ckpt-reset,ckpt-pre-inc,ckpt-locked,ckpt-pre-dec,ckpt-post-dec,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+    const tags = "open-alive,open-create,lock,recover-begin,recover-truncate,recover-fsync,recover-reset-shm,rollback-truncate,rollback-fsync,discard-truncate,discard-fsync,fence-begin,fence-truncate,fence-fsync,prep-sidecar-fsync,prep-sidecar-durable,reset-held,ckpt-reset,ckpt-pre-inc,ckpt-locked,ckpt-pre-dec,ckpt-post-dec,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
     /// What the last power loss did, in the set's directory.
     const log_name = "power-loss.log";
 
     /// Run `body` in a child until its event `event`. Whether it finished
     /// before.
-    fn finishesBefore(self: *Crash, set: *Set, event: usize, comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body))) !bool {
+    pub fn finishesBefore(self: *Crash, set: *Set, event: usize, comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body))) !bool {
         var buffers: [2][24]u8 = undefined;
         var env: [6][2][]const u8 = undefined;
         env[0] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffers[0], "{d}", .{event}) };
@@ -121,8 +128,8 @@ const Crash = struct {
             env[3] = .{ "CWAL_SEED", try std.fmt.bufPrint(&buffers[1], "{d}", .{seed + event}) };
             env[4] = .{ "CWAL_CRASH_TAG", tags };
             env[5] = .{ "CWAL_PL_LOG", try set.path(log_name) };
-        }
-        var child = try cwal_child.spawn(body, args, .{ .env = env[0..if (self.seed == null) 2 else 6] });
+        } else env[2] = .{ "CWAL_CRASH_TAG", tags };
+        var child = try cwal_child.spawn(body, args, .{ .env = env[0..if (self.seed != null) 6 else if (self.files) 3 else 2] });
         switch (try cwal_child.outcome(&child)) {
             .finished => return true,
             .failed => return error.TestUnexpectedResult,
@@ -131,7 +138,8 @@ const Crash = struct {
         if (self.seed != null) {
             const line = try readLog(set);
             defer a.free(line);
-            if (std.mem.indexOf(u8, line, "unsynced_writes=0 ") == null) self.unsynced += 1;
+            var none: [32]u8 = undefined;
+            if (std.mem.indexOf(u8, line, try std.fmt.bufPrint(&none, "{t}=0 ", .{self.loss})) == null) self.unsynced += 1;
         }
         return false;
     }
@@ -141,9 +149,9 @@ const Crash = struct {
     }
 
     /// Print a sweep's result. A power-loss sweep must have lost writes.
-    fn report(self: *const Crash, comptime format: []const u8, args: anytype) !void {
+    pub fn report(self: *const Crash, comptime format: []const u8, args: anytype) !void {
         if (self.seed) |seed| {
-            std.debug.print("power loss, seed {d}, round {d}, {d} with unsynced writes: ", .{ seed, cwal.PowerLossRounds.round, self.unsynced });
+            std.debug.print("power loss, seed {d}, round {d}, {d} with {t}: ", .{ seed, cwal.PowerLossRounds.round, self.unsynced, self.loss });
         } else std.debug.print("kill: ", .{});
         std.debug.print(format ++ "\n", args);
         if (self.seed != null) try testing.expect(self.unsynced > 0);
@@ -640,4 +648,196 @@ test "the seed of a power loss picks its outcome" {
         std.debug.print("power loss of a relocation: seeds 1 and {d} differ at {d} of {d} events\n", .{ seed, differ, std.mem.count(u8, first, "\n") });
         try testing.expect(differ > 0);
     }
+}
+
+test "a store that only main's WAL lists is named too when its file is missing" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const later = try set.path("stores/later.zova");
+    const own = try set.path("stores/later.zova-cwal-own");
+    try zova.createGraphStore(later);
+    // Its read keeps the bind in main's WAL, and so does its handle later.
+    var other = try Database.openWithOptions(set.main, .{ .read_only = true });
+    defer other.deinit();
+    try startRead(&other);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.bindNamedStore(.graph, "later", later);
+    }
+    try other.rollback();
+    try set.rename("stores/later.zova", "stores/moved.zova");
+    try set.tmp.dir.deleteFile(testing.io, "stores/later.zova-cwal-own");
+    {
+        cwal.fault.mutate = "missing-store-attached";
+        defer cwal.fault.mutate = "";
+        try testing.expectError(error.SqliteError, Database.open(set.main));
+        try testing.expect(cwal.os.exists(own));
+        try set.tmp.dir.deleteFile(testing.io, "stores/later.zova-cwal-own");
+    }
+    try set.expectMissing(error.NotZovaDatabase, "graph_store \"later\"", later);
+    // So does a handle that was open before the bind.
+    try testing.expectError(error.CantOpen, other.begin());
+    try testing.expect(std.mem.indexOf(u8, other.sqlite_db.errorMessage(), "the graph_store \"later\" is not at its recorded path") != null);
+    // Nothing is made for a store that is not there.
+    try testing.expect(!cwal.os.exists(own));
+
+    try set.rename("stores/moved.zova", "stores/later.zova");
+    try other.begin();
+    try other.rollback();
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    _ = try db.storeView(.graph, "later");
+}
+
+/// How the set is open, or was closed, when a store's file goes away (#811).
+const Beside = enum { bound_it, checkpointed, reopened, reader, nobody };
+
+test "#811 a missing store file is named whoever has the set open" {
+    // Windows does not rename a file that a handle has open.
+    if (!cwal_set.available or !cwal.hooks or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for (std.enums.values(Beside)) |beside| {
+        errdefer std.debug.print("#811 beside: {s}\n", .{@tagName(beside)});
+        var set = try Set.init();
+        defer set.deinit();
+        const later = try set.path("stores/later.zova");
+        try zova.createGraphStore(later);
+        var other: ?Database = try Database.open(set.main);
+        defer if (other) |*db| db.deinit();
+        try other.?.bindNamedStore(.graph, "later", later);
+        switch (beside) {
+            .bound_it => {},
+            .checkpointed => _ = try other.?.checkpoint(.truncate),
+            .reopened, .reader, .nobody => {
+                other.?.deinit();
+                other = null;
+                if (beside != .nobody) other = try Database.openWithOptions(set.main, .{ .read_only = beside == .reader });
+            },
+        }
+        try set.rename("stores/later.zova", "stores/moved.zova");
+        const before = try listStores(&set);
+        if (beside != .nobody) {
+            cwal.fault.mutate = "missing-store-attached";
+            defer cwal.fault.mutate = "";
+            try testing.expectError(error.SqliteError, Database.open(set.main));
+        }
+        try set.expectMissing(error.NotZovaDatabase, "graph_store \"later\"", later);
+        try testing.expectEqualStrings(before, try listStores(&set));
+        try set.rename("stores/moved.zova", "stores/later.zova");
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(set.main, .{ .read_only = read_only });
+            defer db.deinit();
+            _ = try db.storeView(.graph, "later");
+        }
+    }
+}
+
+/// The names in `stores/`, sorted.
+fn listStores(set: *Set) ![]const u8 {
+    const arena = set.arena.allocator();
+    var dir = try set.tmp.dir.openDir(testing.io, "stores", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    return std.mem.join(arena, "\n", names.items);
+}
+
+test "#811 the only process died after a commit: the missing store is named, and the set needs its file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const run = struct {
+        fn run(main: [:0]const u8) !void {
+            var db = try Database.open(main);
+            try commitPair(&db);
+            test_child.exit(0);
+        }
+    }.run;
+    var child = try cwal_child.spawn(run, .{set.main}, .{});
+    try testing.expectEqual(.finished, try cwal_child.outcome(&child));
+    try set.rename("stores/images.zova", "stores/moved.zova");
+    try set.expectMissing(error.CommitSetNeedsRepair, "vector_store \"images\"", set.images);
+    try set.rename("stores/moved.zova", "stores/images.zova");
+    try set.expectOpens();
+}
+
+/// Moves the store away between the open's check and SQLite's open.
+const LateMove = struct {
+    var set: *Set = undefined;
+    var moved = false;
+
+    fn hit(name: []const u8) void {
+        if (moved or !std.mem.eql(u8, name, "attach-checked")) return;
+        moved = true;
+        set.rename("stores/later.zova", "stores/moved.zova") catch @panic("rename");
+    }
+};
+
+test "#811 a store file that goes away after the check is named too" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const later = try set.path("stores/later.zova");
+    try zova.createGraphStore(later);
+    var other = try Database.open(set.main);
+    defer other.deinit();
+    try startRead(&other);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.bindNamedStore(.graph, "later", later);
+    }
+    try other.rollback();
+    LateMove.set = &set;
+    LateMove.moved = false;
+    cwal.test_delay.point_hook = LateMove.hit;
+    defer cwal.test_delay.point_hook = null;
+    try testing.expectError(error.CantOpen, other.begin());
+    try testing.expect(LateMove.moved);
+    try testing.expect(std.mem.indexOf(u8, other.sqlite_db.errorMessage(), "the graph_store \"later\" is not at its recorded path") != null);
+    // SQLite made no empty file in its place.
+    try testing.expect(!cwal.os.exists(later));
+    try set.rename("stores/moved.zova", "stores/later.zova");
+    try other.begin();
+    try other.rollback();
+}
+
+fn startRead(db: *Database) !void {
+    try db.begin();
+    var stmt = try db.prepare("select count(*) from t");
+    defer stmt.deinit();
+    _ = try stmt.step();
+}
+
+test "a dead bind whose store file is gone does not keep the set from opening beside another handle" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const later = try set.path("stores/later.zova");
+    try zova.createGraphStore(later);
+    var other = try Database.openWithOptions(set.main, .{ .read_only = true });
+    defer other.deinit();
+    var child = try cwal_child.spawn(bindLater, .{ set.main, later }, .{ .env = &.{.{ "CWAL_KILL", "bind-attached" }} });
+    try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+    try set.tmp.dir.deleteFile(testing.io, "stores/later.zova");
+    {
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+    }
+    try set.expectOpens();
+    try other.begin();
+    try other.rollback();
+}
+
+fn bindLater(main: [:0]const u8, later: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.bindNamedStore(.graph, "later", later);
 }

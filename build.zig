@@ -986,7 +986,7 @@ pub fn build(b: *std.Build) void {
         "test-migration",
         "Run storage-format migration tests",
         "src/test_migration_root.zig",
-        &.{ "migration_red_tests", "migration_tests", "migration_parity_tests", "migration_plan_tests", "progress_tests", "migration_cwal_tests", "format_16_state_fixture_tests", "migration_damaged_source_tests" },
+        &.{ "migration_red_tests", "migration_tests", "migration_parity_tests", "migration_plan_tests", "progress_tests", "migration_cwal_tests", "format_16_state_fixture_tests", "migration_damaged_source_tests", "migration_app_schema_tests" },
         target,
         optimize,
         zova_build_options,
@@ -1087,8 +1087,8 @@ pub fn build(b: *std.Build) void {
         // Two parts, one per CI job on Windows, where the whole suite could
         // reach a job's 60 minutes (#644).
         for ([_][]const []const u8{
-            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_copy_crash_tests" },
-            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_open_statement_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_store_file_safety_tests", "database_emptied_file_tests" },
+            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_drop_lost_crash_tests", "database_copy_crash_tests" },
+            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_open_statement_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_store_file_safety_tests", "database_open_wait_tests", "database_emptied_file_tests", "database_convert_source_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{
                 .name = b.fmt("test-cwal-membership-{d}", .{part}),
@@ -1152,9 +1152,11 @@ pub fn build(b: *std.Build) void {
                 "replicated_prepare_reenable_tests",
                 "replicated_prepare_process_tests",
                 "replicated_prepare_remint_tests",
-                // One standby test and one source test that need the hooks.
+                // The standby tests and one source test that need the hooks.
                 "replication_standby_tests promotion suite",
-                "promotion: another handle finishes it",
+                "promotion: another handle is Busy",
+                "#811 a standby's store file",
+                "#811 an error after a missing store file",
                 "replication_prepare_source_tests kills suite",
                 "kills: between release and cut",
             },

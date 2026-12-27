@@ -230,7 +230,9 @@ export class Standby {
    * open (nothing changes) and `ZOVA_DESTINATION_EXISTS` if `<path>-stores`
    * exists. After a crash or another error, open the standby and promote
    * again; if `open` throws `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is
-   * already promoted.
+   * already promoted. While a promotion runs, `open` throws `ZOVA_BUSY`.
+   * After an interrupted one a read-only open of the set throws
+   * `ZOVA_COMMIT_SET_NEEDS_REPAIR`, whose message says how to finish it.
    */
   promote(): ReplicationPosition {
     return callNative(() => this.#native.promote());

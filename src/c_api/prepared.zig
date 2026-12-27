@@ -90,7 +90,7 @@ pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_
     return okDb(handle);
 }
 
-fn decision(raw: u32) ?zova.PreparedDecision {
+pub fn decision(raw: u32) ?zova.PreparedDecision {
     return switch (raw) {
         types.ZOVA_PREPARED_COMMIT => .commit,
         types.ZOVA_PREPARED_ABORT => .abort,

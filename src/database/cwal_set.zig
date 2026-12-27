@@ -93,6 +93,14 @@ const Members = struct {
         }
     }
 
+    fn same(self: *const Members, other: *const Members) bool {
+        if (self.len != other.len or self.pending != other.pending or self.replication != other.replication or self.missing != other.missing or self.rows_unread != other.rows_unread) return false;
+        for (0..self.len) |i| {
+            if (self.slots[i] != other.slots[i] or !std.mem.eql(u8, self.paths[i], other.paths[i]) or !std.mem.eql(u8, self.schemas[i], other.schemas[i])) return false;
+        }
+        return true;
+    }
+
     fn add(self: *Members, path: []const u8, schema: []const u8, slot: u8) Error!void {
         if (self.len == max_set_members) return error.BoundStoreInvalid;
         const owned_path = try allocator.dupeSentinel(u8, path, 0);
@@ -482,6 +490,36 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     out.pending |= @as(u32, 1) << @intCast(pending.slot);
 }
 
+/// After an `error.Sqlite` of CWAL: the error, and its detail, of the store
+/// whose missing file made it. Null if another cause did.
+pub fn takeMissingStore() ?Error {
+    if (!available) return null;
+    const path = cwal.missing.take() orelse return null;
+    return missingStore(path, cwal.missing_schema.take());
+}
+
+/// A store that main's list names has no file at `path`: the error, and its
+/// detail, that an open gives when main's database file lists it. A standby
+/// has no `schema`: its rows name the source's files.
+fn missingStore(path: []const u8, schema: ?[]const u8) Error {
+    const found = blk: {
+        const named = schema orelse {
+            paths.ensurePathExists(path) catch |err| {
+                filesystem.setDetail(err, "the standby's store file {s} is missing; put it back there, together with its -wal file if it has one, or create this standby again from a new export", .{path});
+                return err;
+            };
+            break :blk {};
+        };
+        for (std.enums.values(bound_stores.StoreKind)) |kind| {
+            const rest = std.mem.cutPrefix(u8, named, kind.role()) orelse continue;
+            break :blk bound_stores.ensureStoreExists(kind.role(), if (rest.len == 0) "default" else rest[1..], path);
+        }
+        break :blk paths.ensurePathExists(path);
+    };
+    // It is back since.
+    return if (found) |_| error.Busy else |err| err;
+}
+
 /// A store's attached schema name (#309): its role (`object_store`,
 /// `vector_store`, `graph_store`) for the `default` store, `<role>_<name>`
 /// otherwise. Null if it does not fit `buffer`.
@@ -494,6 +532,7 @@ const filesystem = @import("filesystem.zig");
 const replication_identity = @import("replication_identity.zig");
 const replication = @import("../replication.zig");
 const store_routing = @import("store_routing.zig");
+const drop_lost = @import("drop_lost.zig");
 const relocate = @import("relocate.zig");
 const node_state = store_routing.node_state;
 const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
@@ -550,7 +589,9 @@ pub fn walPath(buffer: []u8, path: []const u8) Error![:0]u8 {
 /// file is read through the CWAL VFS, which undoes its page-1 transform;
 /// SQLite's unix VFS would refuse it as not a database.
 pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
-    if (!try isProtected(path)) return filesystem.openImmutable(path);
+    const protected = try isProtected(path);
+    hit("read-file");
+    if (!protected) return filesystem.openImmutable(path);
     const uri = try filesystem.immutableUri(allocator, path);
     defer allocator.free(uri);
     return openThroughVfs(uri, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI);
@@ -599,10 +640,11 @@ pub fn mapError(err: anyerror) Error {
     };
     if (available and err == error.ProtocolViolation) if (cwal.store_changed.take()) |path| {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
-        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database was closed, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
+    if (err == error.Sqlite) if (takeMissingStore()) |refused| return refused;
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
     return switch (err) {
@@ -743,6 +785,180 @@ fn prepareFileDetail(path: []const u8, xid: *const cwal.Xid, comptime problem: [
     filesystem.setDetail(error.CommitSetNeedsRepair, "the prepare file {s} " ++ problem ++ "; its transaction is still prepared: restore the file instead of retrying, and do not salvage the database to get past this, since a salvage drops every prepared transaction", .{file});
 }
 
+/// What an open read of the set before it had the gate (#791). Another
+/// handle can bind or relocate a store, switch replication or promote the
+/// standby in between, and close. `cwal.Conn.open` asks again under the gate.
+const Unlocked = struct {
+    path: [:0]const u8,
+    is_standby: bool,
+    routing: ?*store_routing.Routing,
+    members: *const Members,
+    look: *Look,
+    /// Why the set could not be read again. It ends the open.
+    failed: ?Error = null,
+
+    fn current(context: *anyopaque) cwal.Current.Answer {
+        const self: *Unlocked = @ptrCast(@alignCast(context));
+        self.look.confirmed = true;
+        const same = self.unchanged() catch |err| {
+            // The open that starts again meets an error of the set itself,
+            // and reports it. It does so once: the second reading has fewer
+            // free file descriptors than the first, and may fail where the
+            // first one never does.
+            if (mutated("open-error-restarts") or (Look.explained(err) and !self.look.failed_check)) {
+                self.look.failed_check = true;
+                return .changed;
+            }
+            self.failed = err;
+            return .failed;
+        };
+        self.look.failed_check = false;
+        return if (same) .same else .changed;
+    }
+
+    fn unchanged(self: *const Unlocked) Error!bool {
+        try failReading("open-check-");
+        // A standby's members are its applier's (`standbyListMoved`), until
+        // it is promoted.
+        if (self.is_standby) return replication_sidecar.exists(self.path) and !standby.promoting(self.path);
+        const routing = self.routing.?;
+        const node = try store_routing.readNodeState(self.path);
+        if (!node_state.same(if (node) |*n| n else null, routing.node)) return false;
+        var members = try listedMembers(self.path, routing);
+        defer members.deinit();
+        return members.same(self.members);
+    }
+};
+
+/// What an open reads before it has the gate can be half of a change that
+/// another handle is making, and fail for that reason alone. So the caller of
+/// `open` reads again after such an error, this time while nobody can change
+/// the set (`hold`), and believes only that second error.
+pub const Look = struct {
+    gate: c_int = -1,
+    /// An error of the open now is one of the set: it was read under the
+    /// gate, here or by `cwal.Conn.open`.
+    confirmed: bool = false,
+    /// The last reading under the gate failed with an error that a change of
+    /// the set explains (`Unlocked.current`).
+    failed_check: bool = false,
+    /// An attempt rolled back a commit that a crash had interrupted.
+    rolled_back: bool = false,
+
+    /// Call before each reading of the set.
+    pub fn begin(_: *Look) void {
+        // What a plain read of a file answers once another handle switched
+        // replication on, after the open had looked which layout the file
+        // has (`openImmutable`).
+        sqlite.not_a_database = false;
+    }
+
+    /// Whether another handle that is changing the set, or changed it, can be
+    /// the cause of `err`. Any other error, for want of file descriptors or
+    /// memory for example or of a failed read, is the caller's at once.
+    fn explained(err: OpenError) bool {
+        return switch (err) {
+            error.CommitSetNeedsRepair,
+            error.CommitSetBroken,
+            error.BoundStoreNotFound,
+            error.BoundStoreInvalid,
+            error.MemberOwned,
+            error.Corrupt,
+            error.PreparedMemberChanged,
+            error.ReplicationNeedsBootstrap,
+            error.ReplicationStandby,
+            => true,
+            else => false,
+        };
+    }
+
+    /// The error of a call that gives up. Its detail must not say that
+    /// nothing was changed after a rollback.
+    pub fn gaveUp(self: *const Look, err: OpenError) Error {
+        if (self.rolled_back and !mutated("rollback-untold")) filesystem.correctDetail("nothing was changed", "a commit that a crash had interrupted was rolled back, and nothing else was changed");
+        return @errorCast(err);
+    }
+
+    /// Wait until no handle holds the set of `path` alone, and keep the gate,
+    /// without which none can begin to, until `release`. False if this
+    /// process cannot: the set has no such files, or they are not writable.
+    pub fn hold(self: *Look, path: []const u8) bool {
+        if (!available or mutated("open-error-unconfirmed")) return false;
+        self.confirmed = true;
+        const os = cwal.os;
+        const gate = openLockFile(path, "gate") orelse return false;
+        const alive = openLockFile(path, "alive") orelse {
+            os.close(gate);
+            return false;
+        };
+        defer os.close(alive);
+        while (true) {
+            os.lockFile(gate, .exclusive, .wait) catch break;
+            os.lockFile(alive, .shared, .no_wait) catch |err| {
+                if (err != error.Busy) break;
+                // That handle needs the gate to finish.
+                os.unlockFile(gate);
+                os.sleepUs(1000);
+                continue;
+            };
+            self.gate = gate;
+            return true;
+        }
+        os.close(gate);
+        return false;
+    }
+
+    /// `open` takes the gate itself.
+    pub fn release(self: *Look) void {
+        if (available and self.gate >= 0) cwal.os.close(self.gate);
+        self.gate = -1;
+    }
+
+    fn openLockFile(path: []const u8, name: []const u8) ?c_int {
+        var buffer: [std.c.PATH_MAX]u8 = undefined;
+        const file = std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-{s}", .{ path, name }, 0) catch return null;
+        return cwal.os.open(file, .{ .access = .read_write }) catch null;
+    }
+
+    /// Whether the open that failed with `err` starts again.
+    pub fn again(self: *Look, path: []const u8, err: OpenError) bool {
+        self.release();
+        // `Busy` says nothing about the set, and may have taken the whole
+        // busy timeout.
+        if (err == error.Busy) return false;
+        if (err != error.OpenAgain) {
+            if (self.confirmed or !(explained(err) or (err == error.SqliteError and sqlite.not_a_database) or mutated("open-error-restarts")) or !self.hold(path)) return false;
+            filesystem.clearDetail();
+            return true;
+        }
+        self.confirmed = false;
+        if (available) cwal.os.sleepUs(1000);
+        return true;
+    }
+};
+
+/// Test hook: the reading of the set by an open fails with the error that
+/// CWAL_FAIL_TAG names after `tag`.
+fn failReading(comptime tag: []const u8) Error!void {
+    if (!available) return;
+    inline for (.{ .{ "descriptors", error.CantOpen }, .{ "memory", error.NoMemory }, .{ "io", error.SqliteError }, .{ "repair", error.CommitSetNeedsRepair } }) |case| {
+        if (cwal.fault.shouldFail(tag ++ case[0])) return case[1];
+    }
+}
+
+/// Main's member list before the open.
+fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Error!Members {
+    return readMembers(path, routing) catch |err| switch (err) {
+        // A crash during a checkpoint of main leaves its database file torn
+        // until the next checkpoint. Open with main alone: an opener that
+        // finds no other handle adds the stores main lists through its WAL
+        // before recovery (`cwal.Conn.addWalListed`); another opener attaches
+        // the page's members after the open (`reconcileOpen`).
+        error.Corrupt => try mainOnly(path),
+        else => return err,
+    };
+}
+
 /// How often a standby reader recovers again after finding itself alone
 /// (`open`) before it gives up with `Busy`.
 const max_standby_open_attempts = 100;
@@ -778,17 +994,58 @@ fn markerFloor(routing: ?*store_routing.Routing) u64 {
     return node.marker_floor;
 }
 
+/// `OpenAgain`: another handle holds the set alone, or changed what this open
+/// had read. `zova.Database` starts its open again (`Look.again`).
+pub const OpenError = Error || error{OpenAgain};
+
 /// With `relocation`, its moves' files take the place of the recorded ones,
-/// for as long as the handle is open (relocate.zig).
-pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation) Error!*Conn {
+/// for as long as the handle is open (relocate.zig). With `drop`, the set is
+/// opened without the lost stores it names (drop_lost.zig).
+pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *Look) OpenError!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
-    open_detail = null;
-    ensureRegistered();
     // A replication standby (#363): read-only handles follow its applier
     // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
     const is_standby = options.read_only and replication_sidecar.exists(path);
     // A standby being promoted (#365) opens no reader until it is a set.
-    if (is_standby and standby.promoting(path)) return error.Busy;
+    if (is_standby and standby.promoting(path)) return unfinishedPromotion(path, look);
+    return openSet(path, options, relocation, drop, look, is_standby) catch |err| {
+        // A promotion moves the files whose names this open has read. The
+        // one that starts again is `Busy` until they are, then opens the
+        // new set.
+        if (is_standby and err != error.Busy and !mutated("standby-error-unconfirmed") and (standby.promoting(path) or !replication_sidecar.exists(path))) return error.OpenAgain;
+        return err;
+    };
+}
+
+/// The answer to a reader of a standby whose promotion began: `Busy` while a
+/// process does it, which holds the set alone (`cwal.Conn.closeAlone`).
+/// Without one it was interrupted, and only another promotion ends that
+/// (#804).
+fn unfinishedPromotion(path: [:0]const u8, look: *Look) OpenError {
+    if (!available or mutated("dead-promotion-busy")) return error.Busy;
+    const os = cwal.os;
+    // Under the gate, which `look` may have: a promotion gives the set up for
+    // a moment to take it alone (`cwal.Conn.takeAlone`).
+    const gate = if (look.gate >= 0) -1 else Look.openLockFile(path, "gate") orelse return error.Busy;
+    defer if (gate >= 0) os.close(gate);
+    if (gate >= 0) os.lockFile(gate, .exclusive, .wait) catch return error.Busy;
+    const alive = Look.openLockFile(path, "alive") orelse return error.Busy;
+    defer os.close(alive);
+    os.lockFile(alive, .shared, .no_wait) catch return error.Busy;
+    if (!standby.promoting(path)) return error.OpenAgain;
+    look.confirmed = true;
+    filesystem.setDetail(error.CommitSetNeedsRepair, "a promotion of {s} was interrupted; open the standby and promote it again, as \"zova replication standby promote\" does, to finish it", .{path});
+    return error.CommitSetNeedsRepair;
+}
+
+fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *Look, is_standby: bool) OpenError!*Conn {
+    open_detail = null;
+    ensureRegistered();
+    // Test point: a reader found a standby and has read nothing of it yet.
+    if (is_standby) cwal.test_delay.hit("standby-found");
+    // A standby's reader may recover it, which takes the gate.
+    if (is_standby) look.release();
+    try failReading("open-read-");
     // The set's routing, read once (G9) and kept with the connection.
     var routing: ?*store_routing.Routing = if (is_standby) null else try store_routing.load(path);
     defer if (routing) |r| r.deinit();
@@ -803,16 +1060,9 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
         // until its own handle has the set open (`recoverForReader`).
         var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
         defer if (recovery) |*applier| applier.close();
-        var members = if (is_standby) try standbyMembers(path) else readMembers(path, routing.?) catch |err| switch (err) {
-            // A crash during a checkpoint of main leaves its database file torn
-            // until the next checkpoint. Open with main alone: an opener that
-            // finds no other handle adds the stores main lists through its WAL
-            // before recovery (`cwal.Conn.addWalListed`); another opener attaches
-            // the page's members after the open (`reconcileOpen`).
-            error.Corrupt => try mainOnly(path),
-            else => return err,
-        };
+        var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?);
         defer members.deinit();
+        var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
         // record, and has not opened yet.
         if (is_standby) cwal.test_delay.hit("standby-members");
@@ -842,18 +1092,32 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
             .ctr_floor = markerFloor(routing),
             .missing = members.missing,
             .relocation = if (relocation) |r| &r.engine else null,
+            .lost = if (drop) |d| &d.engine else null,
+            .current = .{ .context = &unlocked, .check = Unlocked.current },
             .peek = if (is_standby) null else peekStore,
             .shares = if (is_standby) null else sharesStore,
             .rows_unread = members.rows_unread,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
-        const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+        look.release();
+        const attempt = cwal.Conn.open(member_paths[0..members.len], cwal_options);
+        look.rolled_back = look.rolled_back or cwal.recovery_dropped;
+        const opened = attempt catch |err| {
+            // Not every return below reports it.
+            defer cwal.missing.len = 0;
+            if (err == error.OpenAgain) return error.OpenAgain;
+            if (unlocked.failed) |failed| return failed;
             // An apply changed the standby's members after this handle read
             // its list, and may have removed a listed store's file since
             // (#594): list them again.
             if (is_standby and attempts < max_standby_open_attempts and standbyListMoved(path, members.cut_generation)) continue;
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
-            if (relocation) |r| if (r.refusedError(path)) |refused| return refused;
+            if (relocation) |r| if (r.refusedError(path, drop != null)) |refused| return refused;
+            if (drop) |d| if (d.refusedError()) |refused| return refused;
+            if (drop != null and err == error.ProtocolViolation) if (cwal.store_changed.take()) |changed| {
+                filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or, if this file is the one to use, name it with its present path in the same call", .{changed});
+                return error.CommitSetNeedsRepair;
+            };
             if (cwal.recovery_unopened) |slot| {
                 const index = std.mem.indexOfScalar(u8, members.slots[0..members.len], slot);
                 if (index) |n| if (unwritableSideFilesDetail(mapError(err), members.paths[n])) return mapError(err);
@@ -884,10 +1148,10 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
             continue;
         }
         // A promotion fenced the standby while this handle waited for the
-        // gate (#365): it renames the member files next.
+        // gate (#365), and ended: it holds the set alone. Look again.
         if (standby.promoting(path)) {
             opened.close();
-            return error.Busy;
+            return error.OpenAgain;
         }
         opened.unlockGate();
         break opened;
@@ -1206,6 +1470,13 @@ pub fn autoCheckpointNs(db: *const sqlite.Database) u64 {
 
 /// A failed CWAL step: the SQLite error it stopped on, when there is one.
 fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
+    if (err == error.Sqlite) if (takeMissingStore()) |refused| {
+        if (refused == error.Busy) return error.Busy;
+        var buffer: [2048]u8 = undefined;
+        const text = std.fmt.bufPrintSentinel(&buffer, "{s}", .{filesystem.takeDetail(refused) orelse "a store's file is missing"}, 0) catch "a store's file is missing";
+        _ = sqlite.c.sqlite3_set_errmsg(conn.db, sqlite.c.SQLITE_CANTOPEN, text.ptr);
+        return error.CantOpen;
+    };
     return switch (err) {
         error.Sqlite => @errorCast(mapSqliteResultCode(sqlite.c.sqlite3_extended_errcode(conn.db))),
         error.Broken, error.Fenced => error.CommitSetBroken,
@@ -2047,6 +2318,11 @@ pub fn mutated(name: []const u8) bool {
 pub fn freeSlot(conn: *Conn, db: *sqlite.Database, file_slots: u32) Error!u8 {
     if (!available) unreachable;
     var taken = conn.pageMembers().present | file_slots;
+    // A prepared transaction that read a store which was lost and dropped
+    // since still holds its slot (#630); it would hold a new store there.
+    if (!mutated("bind-held-slot")) for (conn.holdsNow()) |hold| if (hold.state != 0) {
+        taken |= hold.wmask | hold.rmask;
+    };
     {
         var stmt = try db.prepare("select slot from main._zova_bound_stores");
         defer stmt.deinit();
@@ -2181,15 +2457,27 @@ fn otherFile(path: []const u8) Error {
 pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Error!void {
     if (!available) unreachable;
     try filesystem.refuseEmptied(path, error.NotZovaDatabase);
-    conn.claimMember(slot, path) catch |err| return switch (err) {
-        error.ProtocolViolation => error.BoundStoreExists,
-        else => mapError(err),
-    };
     errdefer conn.releaseClaim(slot, .release);
-    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity) else try refuseListedStore(conn, slot, path);
+    try claimStore(conn, slot, path);
+    hit("bind-claimed");
+    if (try isProtected(path)) {
+        try repairOrphan(conn, slot, path, identity);
+    } else {
+        // Another set's main, which plain SQLite must not open: closing it
+        // would copy main's part of a commit that died into the file (#805).
+        if (!mutated("bind-opens-main") and try commit_protocol.rawFlagSet(path)) return otherFile(path);
+    }
     var store = try sqlite.Database.open(path);
+    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) {
+        // A file that is not the store keeps its commits in its WAL.
+        if (!mutated("bind-checkpoints-other-file")) filesystem.keepWal(&store);
+        checkIdentity(&store, path, identity) catch |err| {
+            filesystem.closeUnchanged(&store);
+            return err;
+        };
+        filesystem.mayCheckpoint(&store);
+    }
     defer store.deinit();
-    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try checkIdentity(&store, path, identity);
     conn.recordClaim(slot, path) catch |err| return mapError(err);
     try syncFully(&store);
     if (mutated("no-prepare-truncate")) return;
@@ -2210,25 +2498,72 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     try checkpointTruncate(&store, "main");
 }
 
-/// `MemberOwned` if the database that claimed the store last still lists it,
-/// or if its list cannot be read for certain (#716). A bind there would make
-/// the store unusable for that database, and one that died or failed would
-/// leave it without the marker by which the other database's recovery tells
-/// a whole commit from a torn one. The caller has claimed the store and
-/// changed nothing yet; this changes no file either.
-fn refuseListedStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
-    if (mutated("bind-over-listed")) return;
-    var buffer: [1300]u8 = undefined;
-    // Without one, nothing shows whose the store was. A database that was
-    // moved keeps its store: this bind changes the store's binding, so that
-    // database's open fails.
-    const other = (conn.claimedBefore(slot, &buffer) catch |err| return mapError(err)) orelse return;
-    switch (listsStore(conn, other, path, null) catch .unclear) {
-        .no => return,
-        .yes, .absent => filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other }),
-        .unclear => filesystem.setDetail(error.MemberOwned, "{s} was last a store of {s}, and it is not certain that this database no longer lists it; the store was not bound; open {s} once, close it, and bind the store again, or move the file away if it is not that database", .{ path, other, other }),
+/// Claim the store at `path`: `MemberOwned` if the database that claimed it
+/// last still lists it, or if its list cannot be read for certain (#716). A
+/// bind there would make the store unusable for that database, and one that
+/// died or failed would leave it without the marker by which the other
+/// database's recovery tells a whole commit from a torn one. Changes no file.
+///
+/// The store is claimed only once that database is found not to list it: an
+/// open of that database that met the claim would have to wait, or fail
+/// (#795). It can hold that database's gate then, so nothing here waits for
+/// that gate with the claim taken.
+fn claimStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
+    conn.startClaims();
+    while (true) {
+        if (try claimOnce(conn, slot, path, null) == .yes) return;
+        var buffer: [1300]u8 = undefined;
+        // Without one, nothing shows whose the store was. A database that was
+        // moved keeps its store: this bind changes the store's binding, so
+        // that database's open fails.
+        const recorded = (cwal.Conn.recordedOwner(path, &buffer) catch |err| return mapError(err)) orelse {
+            // Given up since the claim was refused.
+            if (conn.claimsOver()) return error.Busy;
+            cwal.os.sleepUs(1000);
+            continue;
+        };
+        var other_buffer: [1300]u8 = undefined;
+        const other = std.fmt.bufPrintSentinel(&other_buffer, "{s}", .{recorded}, 0) catch return error.CantOpen;
+        const late = mutated("bind-claims-listed");
+        if (late or mutated("bind-over-listed")) {
+            if (try claimOnce(conn, slot, path, other) != .yes) return error.Busy;
+            hit("bind-claimed-listed");
+            if (!late) return;
+        }
+        if (try isProtected(path)) return protectedElsewhere(path);
+        hit("bind-visits");
+        // Null if that database's gate stays taken.
+        const visit: ?cwal.Visit = cwal.Visit.begin(other, conn.wait_ms) catch null;
+        defer if (visit) |v| v.end();
+        switch (if (visit) |v| listsStoreIn(v, other, path, null) catch .unclear else .unclear) {
+            .no => {},
+            .yes, .absent => {
+                filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other });
+                return error.MemberOwned;
+            },
+            .unclear => {
+                filesystem.setDetail(error.MemberOwned, "{s} was last a store of {s}, and it is not certain that this database no longer lists it; the store was not bound; open {s} once, close it, and bind the store again, or move the file away if it is not that database", .{ path, other, other });
+                return error.MemberOwned;
+            },
+        }
+        // The visit keeps that database from listing the store again.
+        if (late or try claimOnce(conn, slot, path, other) == .yes) return;
+        // The store changed hands meanwhile.
+        if (conn.claimsOver()) return error.Busy;
+        cwal.os.sleepUs(1000);
     }
-    return error.MemberOwned;
+}
+
+fn claimOnce(conn: *Conn, slot: u8, path: [:0]const u8, not_listed: ?[]const u8) Error!cwal.Conn.Claimed {
+    return conn.claimMember(slot, path, not_listed) catch |err| return switch (err) {
+        error.ProtocolViolation => error.BoundStoreExists,
+        else => mapError(err),
+    };
+}
+
+fn protectedElsewhere(path: []const u8) Error {
+    filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
+    return error.BoundStoreInvalid;
 }
 
 /// `absent`: by a path where no file is.
@@ -2256,6 +2591,13 @@ pub fn othersStore(conn: *Conn, old: [:0]const u8) Error!bool {
 /// as its next open would find it, and by the binding `expected`, if given.
 /// An error means unclear.
 fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8, expected: ?*const cwal.BindingId) !Listed {
+    const visit = try cwal.Visit.begin(main, conn.wait_ms);
+    defer visit.end();
+    return listsStoreIn(visit, main, path, expected);
+}
+
+/// As `listsStore`, during a visit of that database.
+fn listsStoreIn(visit: cwal.Visit, main: [:0]const u8, path: [:0]const u8, expected: ?*const cwal.BindingId) !Listed {
     const binding = blk: {
         var store = try openQuietly(path);
         defer store.deinit();
@@ -2266,8 +2608,6 @@ fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8, expected: ?*c
         break :blk if (isValidStoreId(value)) value[0..64].* else return .no;
     };
     if (expected) |id| if (!std.mem.eql(u8, id, &binding)) return .no;
-    const visit = try cwal.Visit.begin(main, conn.wait_ms);
-    defer visit.end();
     var db = try openQuietly(main);
     defer db.deinit();
     if (!try tableExists(&db, "_zova_bound_stores")) {
@@ -2361,7 +2701,8 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     // still has that binding's id, so only the record can tell.
     const unbound = !found.frames and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
     if (!unbound) {
-        if (found.ours and found.frames) filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) }) else filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
+        if (!(found.ours and found.frames)) return protectedElsewhere(path);
+        filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) });
         return error.BoundStoreInvalid;
     }
     {
@@ -2629,6 +2970,7 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     // Never protected: the frames of the hidden name are a deleted
     // database's (#706). A candidate has none there while its header is plain.
     if ((leftReplicationWal(path) catch return false) and !(isProtected(path) catch return false) and !mutated("undo-stops-at-left-wal")) return true;
+    if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch return false;
     protect.unprotect(path, if (conn.has(slot)) cwal.OpenWal.of(conn, slot) else null) catch return false;
     if (conn.has(slot)) cwal.setFileProtection(conn, slot, false);
     return true;
@@ -2674,6 +3016,18 @@ pub fn setMemberOp(conn: *Conn, activate: bool, slot: u8, point: ?[]const u8) vo
     conn.setMemberOp(if (activate) .activate else .remove, slot, point);
 }
 
+/// Before an unbind's removal commit: what `-cwal-snap` says of the store's
+/// file counts only if that commit tears (#631). `storeStays` once it failed.
+pub fn storeLeaving(conn: *Conn, slot: u8) Error!void {
+    if (!available) unreachable;
+    conn.liveLeaving(slot) catch |err| return mapError(err);
+}
+
+pub fn storeStays(conn: *Conn, slot: u8) void {
+    if (!available) unreachable;
+    conn.liveStays(slot);
+}
+
 /// Inside an unbind's removal transaction, which holds R[m] EX on every
 /// member: the stores whose marker names `slot` (fix B, section 4.5). The
 /// commit writes its own marker into each.
@@ -2697,6 +3051,30 @@ pub fn setMarkerExtra(conn: *Conn, mask: u32) void {
     conn.setMarkerExtra(mask);
 }
 
+/// Mark the set's source history, if it has one, as interrupted by the loss
+/// of the store in `slot` (#630): the standbys may have commits of the store
+/// that the set now gives up.
+pub fn interruptHistory(conn: *Conn, slot: usize) Error!void {
+    if (!available) unreachable;
+    if (mutated("drop-history-goes-on")) return;
+    conn.replInterrupt(slot) catch |err| return mapError(err);
+}
+
+/// After the commit that removed the lost stores in `slots`: drop the
+/// overrides that routed to them, and the stamps the set kept for them.
+pub fn forgetLost(conn: *Conn, slots: u32) void {
+    if (!available) unreachable;
+    conn.missing &= ~slots;
+    var list: [max_bound_store_slot]u8 = undefined;
+    var n: usize = 0;
+    for (1..max_bound_store_slot + 1) |slot| if (slots & (@as(u32, 1) << @intCast(slot)) != 0) {
+        list[n] = @intCast(slot);
+        n += 1;
+    };
+    // An override of a slot whose row is gone routes nothing.
+    dropMovedOverrides(conn, list[0..n]) catch filesystem.clearDetail();
+}
+
 /// Unbind steps 4 and 5 (section 4.5), best effort once the removal
 /// committed: checkpoint main and the store, then detach it, keeping its
 /// ownership until main's database file no longer lists it.
@@ -2704,7 +3082,9 @@ pub fn finishUnbind(conn: *Conn, slot: u8) void {
     if (!available) unreachable;
     _ = conn.checkpointMainFull() catch {};
     if (conn.has(slot)) _ = conn.checkpointPolled(slot, sqlite.c.SQLITE_CHECKPOINT_TRUNCATE) catch {};
-    conn.refreshMembers(true) catch {};
+    conn.refreshMembers(true) catch {
+        _ = cwal.missing.take();
+    };
     if (conn.has(slot)) conn.detachMember(slot, .until_checkpoint) catch {};
 }
 
@@ -3126,6 +3506,8 @@ pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!
     if (comptime !available) return error.UnsupportedZovaVersion;
     var db = try sqlite.Database.open(main_path);
     defer db.deinit();
+    // The application's triggers on Zova's tables must not change the copy.
+    try stopTriggers(&db);
     var schemas: [cwal.max_members][:0]const u8 = undefined;
     schemas[0] = "main";
     for (stores, 1..) |store, index| {
@@ -3133,6 +3515,20 @@ pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!
         schemas[index] = store.schema;
     }
     try enable(&db, schemas[0 .. stores.len + 1]);
+}
+
+/// From now on, no trigger fires on this connection.
+pub fn stopTriggers(db: *sqlite.Database) Error!void {
+    return setTriggers(db, false);
+}
+
+/// Triggers fire on this connection again.
+pub fn startTriggers(db: *sqlite.Database) Error!void {
+    return setTriggers(db, true);
+}
+
+fn setTriggers(db: *sqlite.Database, on: bool) Error!void {
+    if (sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_ENABLE_TRIGGER, @as(c_int, @intFromBool(on)), @as(?*c_int, null)) != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
 
 /// Finish an enable that committed `application_id` but crashed before
@@ -3237,11 +3633,15 @@ fn mapProtectError(err: anyerror) Error {
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
     const wal = cwal.OpenWal.of(conn, slot);
+    // Both write the file's header, which gets a new stamp below (#631).
+    if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch |err| return mapError(err);
     if (on) protect.protect(path, wal) catch |err| return mapProtectError(err) else protect.unprotect(path, wal) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return mapProtectError(err);
     };
     cwal.setFileProtection(conn, slot, on);
+    // Also of a header that a transition before this one wrote and then died.
+    if (!mutated("live-protection-unstamped")) conn.liveSynced(slot);
     _ = db;
 }
 

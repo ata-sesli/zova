@@ -1,6 +1,7 @@
 //! Shared CLI database, SQLite, validation, and formatting primitives.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova");
 const sqlite = zova.sqlite;
 
@@ -193,16 +194,86 @@ pub fn fileSizeWithSuffix(allocator: std.mem.Allocator, path: [:0]const u8, suff
     return fileSize(joined);
 }
 
-/// SQLite `quick_check` of main and of every attached bound store.
-pub fn quickCheck(db: *zova.Database) !void {
-    try quickCheckSchema(db, "pragma quick_check");
-    var list = try db.prepare("select name from pragma_database_list where seq >= 2 order by seq");
-    defer list.deinit();
-    while ((try list.step()) == .row) {
-        var sql_buffer: [128]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "pragma \"{s}\".quick_check", .{list.columnText(0)}, 0) catch return error.CheckFailed;
-        try quickCheckSchema(db, sql);
+/// SQLite `quick_check` of main and of every attached bound store. After a
+/// failure, `takeCheckDetail` names the file.
+pub fn quickCheck(allocator: std.mem.Allocator, db: *zova.Database) !void {
+    return quickCheckFiles(allocator, db, null);
+}
+
+/// `quickCheck` for salvage, which copies nothing out of a store's
+/// `_zova_meta`: a store passes if that table is damaged and every other one
+/// is sound (#466). Its slot is then set in `failed`: SQLite reads a stale
+/// page of another table as a sound one, and only the check of the whole file
+/// can notice it, which that damage makes fail anyway.
+pub fn salvageQuickCheck(allocator: std.mem.Allocator, db: *zova.Database, failed: *StoreSlots) !void {
+    return quickCheckFiles(allocator, db, failed);
+}
+
+/// Bound stores by slot.
+pub const StoreSlots = std.StaticBitSet(zova.max_bound_store_slot + 1);
+
+fn quickCheckFiles(allocator: std.mem.Allocator, db: *zova.Database, passed_failing: ?*StoreSlots) !void {
+    check_detail.err = null;
+    quickCheckSchema(db, "main", null) catch |err| {
+        check_detail.set(err, "the main database");
+        return err;
+    };
+    var stores = try db.listStoresWithoutEpochs(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |*store| {
+        const schema = store.schema();
+        quickCheckSchema(db, schema.sqliteName(), null) catch |err| {
+            if (passed_failing) |slots| if (onlyMetadataFails(db, schema.sqliteName())) {
+                if (!(builtin.is_test and salvage_accepts_any_fault)) slots.set(@intCast(store.slot));
+                continue;
+            };
+            var buffer: [std.fs.max_path_bytes + 100]u8 = undefined;
+            check_detail.set(err, std.fmt.bufPrint(&buffer, "the {s} \"{s}\" ({s})", .{ store.kind.role(), store.name, store.path }) catch store.name);
+            return err;
+        };
     }
+}
+
+/// Whether `_zova_meta` itself is damaged, and every other table of the store
+/// is sound. A failed check that no single table explains is damage of the
+/// file, such as a page that two tables use or none does.
+fn onlyMetadataFails(db: *zova.Database, schema: []const u8) bool {
+    if (!(builtin.is_test and salvage_accepts_any_fault)) {
+        if (quickCheckSchema(db, schema, "_zova_meta")) |_| return false else |err| switch (err) {
+            error.CheckFailed, error.Corrupt => {},
+            else => return false,
+        }
+    }
+    var sql_buffer: [256]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select name from \"{s}\".sqlite_schema where type = 'table' and rootpage > 0 and name <> '_zova_meta'", .{schema}, 0) catch return false;
+    var tables = db.prepare(sql) catch return false;
+    defer tables.deinit();
+    while ((tables.step() catch return false) == .row) quickCheckSchema(db, schema, tables.columnText(0)) catch return false;
+    return true;
+}
+
+/// Test mutation: salvage also accepts a store of which only the check of the
+/// whole file fails, and reports none that it accepts.
+pub var salvage_accepts_any_fault = false;
+
+/// Where the last `quickCheck` failed, for the message.
+threadlocal var check_detail: struct {
+    err: ?anyerror = null,
+    buffer: [std.fs.max_path_bytes + 128]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *@This(), err: anyerror, place: []const u8) void {
+        const text = std.fmt.bufPrint(&self.buffer, "in {s}", .{place}) catch return;
+        self.len = text.len;
+        self.err = err;
+    }
+} = .{};
+
+/// The file in which the last `quickCheck` failed with `err`.
+pub fn takeCheckDetail(err: anyerror) ?[]const u8 {
+    if ((check_detail.err orelse return null) != err) return null;
+    check_detail.err = null;
+    return check_detail.buffer[0..check_detail.len];
 }
 
 fn hasAttachedSchema(db: *zova.Database, comptime schema: []const u8) bool {
@@ -211,9 +282,12 @@ fn hasAttachedSchema(db: *zova.Database, comptime schema: []const u8) bool {
     return true;
 }
 
-fn quickCheckSchema(db: *zova.Database, sql: [:0]const u8) !void {
-    var stmt = try db.prepare(sql);
+/// `table`: only that table and its indexes.
+fn quickCheckSchema(db: *zova.Database, schema: []const u8, table: ?[]const u8) !void {
+    var stmt = try db.prepare("select quick_check from pragma_quick_check(?1, ?2)");
     defer stmt.deinit();
+    if (table) |name| try stmt.bindText(1, name);
+    try stmt.bindText(2, schema);
     while ((try stmt.step()) == .row) {
         if (!std.mem.eql(u8, stmt.columnText(0), "ok")) return error.CheckFailed;
     }

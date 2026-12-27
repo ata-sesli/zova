@@ -2819,7 +2819,7 @@ fn checkPromotion(fixture: *fixtures.ZovaStandby, envelope: []const u8) !bool {
             try testing.expectEqual(@as(i64, 2), try queryInt(&reader, "select count(*) from main._zova_bound_stores"));
         } else |err| {
             try testing.expect(fenced);
-            try testing.expectEqual(error.Busy, err);
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
         }
         try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
         var handle = try replication.Standby.open(a, fixture.main);
@@ -5427,6 +5427,15 @@ test "#710 a torn unbind, its store bound to another database since: the first o
         if (live) |*db| db.deinit();
         const back = if (moveDatabase(s.store, s.spare, false)) |_| blk: {
             try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = s.store, .data = own });
+            // The set died, and the copy has another modification time: it
+            // counts as a replaced store until a relocation accepts it.
+            if (Database.open(s.a)) |opened| {
+                var db = opened;
+                db.deinit();
+                break :blk error.NotRefused;
+            } else |err| if (err != error.CommitSetNeedsRepair) break :blk err;
+            try expectDetail(error.CommitSetNeedsRepair, &.{ s.store, "changed or replaced outside Zova" });
+            _ = Database.relocateStores(s.a, &.{.{ .kind = .vector, .name = "img", .path = s.store }}, .{}) catch |err| break :blk err;
             break :blk s.checkPair();
         } else |err| err;
         for ([_]anyerror!void{ refused, kept, back }, [_][]const u8{ "a refused", "b", "a with its own copy" }) |result, what| result catch |err| {
@@ -6599,7 +6608,7 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
     // The claim of the store forgets the stamps too, unless the other set's
     // main had this one's path. Without that (`changed-elsewhere`), the repair
     // alone has to.
-    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair" }, 0..) |mutation, n| {
+    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair", "changed-elsewhere,live-by-repair" }, 0..) |mutation, n| {
         // Dead at each step of recording the store as this set's again, and
         // just after it.
         var refused: usize = 0;
@@ -6619,7 +6628,7 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
                 refused += 1;
             }
         }
-        try testing.expectEqual(n == 2, refused != 0);
+        try testing.expectEqual(n >= 2, refused != 0);
     }
 }
 

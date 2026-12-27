@@ -156,6 +156,7 @@ pub const CopyFiles = struct {
         if (self.count == 0) return;
         var main = try sqlite.Database.open(self.main.unfinished);
         defer main.deinit();
+        try cwal_set.stopTriggers(&main);
         try main.begin();
         {
             var update = try main.prepare("update main._zova_bound_stores set path = ?1 where role = ?2 and name = ?3");

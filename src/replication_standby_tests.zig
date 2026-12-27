@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
+const filesystem = @import("database/filesystem.zig");
 const format = @import("replication_format.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const standby = if (cwal_set.available) @import("replication_standby.zig") else struct {};
@@ -432,6 +433,39 @@ test "redo: a failure at each apply point, also during redo, converges to the so
             try fixture.expectFilesAt(steps.len - 1);
         }
     }
+}
+
+test "redo: an open that fails after a bind's map record frees the map once, with any number of stores" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    {
+        var applier = try standby.Applier.open(a, fixture.main, .{});
+        defer applier.close();
+        try fixture.receiveAll(&applier);
+    }
+    // The map starts empty, and redo of the earlier envelopes adds to it.
+    var k: u64 = steps.len;
+    try testing.expectError(error.Io, standby.Applier.open(a, fixture.main, .{ .fail_at = .{ .point = .before_commit, .k = k } }));
+    // One more store each time, so that one record finds the list full.
+    for (8..18) |slot| {
+        try fixture.source.add(@intCast(slot), 100 + slot);
+        const envelope = try fixture.source.cut();
+        defer a.free(envelope);
+        {
+            var applier = try standby.Applier.open(a, fixture.main, .{});
+            defer applier.close();
+            try testing.expectEqual(k, applier.appliedPosition().k);
+            try testing.expect(try applier.receive(envelope));
+        }
+        k += 1;
+        try testing.expectError(error.Io, standby.Applier.open(a, fixture.main, .{ .fail_at = .{ .point = .before_commit, .k = k } }));
+    }
+    var applier = try standby.Applier.open(a, fixture.main, .{});
+    defer applier.close();
+    try testing.expectEqual(k, applier.appliedPosition().k);
 }
 
 test "apply refuses a bootstrap of main, and the standby stays at its cut" {
@@ -902,6 +936,164 @@ test "a read-only open completes an interrupted apply and leaves later received 
     try testing.expectEqual(@as(u64, 3), handle.positions().applied.k);
 }
 
+/// The file of the standby's store in `slot`. A `ZovaSource` counts its
+/// incarnations down from the largest.
+fn memberFile(buffer: *[std.Io.Dir.max_path_bytes]u8, main: []const u8, slot: u8) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buffer, "{s}" ++ sidecar_module.dir_suffix ++ "/" ++ standby.members_name ++ "/{d}-{d}.zova", .{ main, slot, std.math.maxInt(u64) - @as(u64, slot - 1) }, 0);
+}
+
+/// `result` is the refusal of a standby whose store file `file` is missing.
+fn expectMissingFile(result: anytype, file: []const u8) !void {
+    try testing.expectError(error.NotZovaDatabase, result);
+    const detail = filesystem.takeDetail(error.NotZovaDatabase) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, detail, std.fs.path.basename(file)) != null);
+    try testing.expect(std.mem.indexOf(u8, detail, "create this standby again") != null);
+}
+
+fn plantMissing() void {
+    cwal.missing.buf[0..5].* = "older".*;
+    cwal.missing.len = 5;
+    cwal.missing_schema.len = 0;
+}
+
+test "#811 a standby names its missing store file, to its own handle and to a reader, and works once it is back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |beside| {
+        // Windows does not rename a file that a handle has open.
+        if (beside and builtin.os.tag == .windows) continue;
+        errdefer std.debug.print("#811 beside a reader: {}\n", .{beside});
+        var fixture: ZovaStandby = undefined;
+        try fixture.init(false);
+        defer fixture.deinit();
+        var buffers: [4][std.Io.Dir.max_path_bytes]u8 = undefined;
+        const file = try memberFile(&buffers[0], fixture.main, 1);
+        const away = try suffixed(&buffers[1], fixture.main, "-away");
+        const own = try suffixed(&buffers[2], file, "-cwal-own");
+        const mgate = try suffixed(&buffers[3], file, "-cwal-mgate");
+
+        var reader: ?Database = if (beside) try Database.openWithOptions(fixture.main, .{ .read_only = true }) else null;
+        defer if (reader) |*db| db.deinit();
+        const cwd = std.Io.Dir.cwd();
+        try cwd.rename(file, cwd, away, testing.io);
+        if (!beside) for ([_][:0]const u8{ own, mgate }) |lock| cwd.deleteFile(testing.io, lock) catch |err| if (err != error.FileNotFound) return err;
+        try expectMissingFile(replication.Standby.open(testing.allocator, fixture.main), file);
+        try expectMissingFile(Database.openWithOptions(fixture.main, .{ .read_only = true }), file);
+        try testing.expect(!pathExists(file));
+        // Nothing is made for a store that is not there.
+        if (!beside) for ([_][:0]const u8{ own, mgate }) |lock| try testing.expect(!pathExists(lock));
+
+        try cwd.rename(away, cwd, file, testing.io);
+        try sourcePut(&fixture, "one", "b");
+        try fixture.ship();
+        var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer db.deinit();
+        try testing.expect(try hasVector(&db, "one", "b"));
+    }
+}
+
+fn interruptStatement(_: ?*anyopaque) callconv(.c) c_int {
+    return 1;
+}
+
+test "#811 an error after a missing store file is not reported as that store's" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    // Another database: a SQLite error of its own at a begin.
+    var other = try Database.open(fixture.source.main);
+    defer other.deinit();
+    const handle = other.sqlite_db.handle;
+    c.sqlite3_progress_handler(@ptrCast(handle), 1, interruptStatement, null);
+    const alone = if (other.begin()) |_| return error.TestUnexpectedResult else |err| err;
+    c.sqlite3_progress_handler(@ptrCast(handle), 0, null, null);
+    try testing.expect(alone != error.CantOpen and alone != error.NotZovaDatabase and alone != error.Busy);
+
+    var buffers: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const file = try memberFile(&buffers[0], fixture.main, 1);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(file, cwd, try suffixed(&buffers[1], fixture.main, "-away"), testing.io);
+    try testing.expectError(error.NotZovaDatabase, replication.Standby.open(testing.allocator, fixture.main));
+    c.sqlite3_progress_handler(@ptrCast(handle), 1, interruptStatement, null);
+    const after = other.begin();
+    c.sqlite3_progress_handler(@ptrCast(handle), 0, null, null);
+    try testing.expectError(alone, after);
+    try testing.expect(std.mem.indexOf(u8, other.sqlite_db.errorMessage(), std.fs.path.basename(file)) == null);
+    try other.begin();
+    try other.rollback();
+
+    // One that nobody took: an open and a membership change forget it.
+    if (cwal.hooks) {
+        plantMissing();
+        cwal.fault.mutate = "old-missing-kept";
+        defer cwal.fault.mutate = "";
+        var kept = try Database.open(fixture.source.main);
+        defer kept.deinit();
+        try testing.expect(cwal.missing.take() != null);
+    }
+    plantMissing();
+    var second = try Database.open(fixture.source.main);
+    defer second.deinit();
+    try testing.expect(cwal.missing.take() == null);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const two = try fixture.source.storePath(&buffer, "two");
+    try zova.createVectorStore(two);
+    try second.bindNamedStore(.vector, "two", two);
+    plantMissing();
+    try other.begin();
+    try other.rollback();
+    try testing.expect(cwal.missing.take() == null);
+}
+
+/// Moves the store file that an apply just wrote away before SQLite opens it.
+const FileGone = struct {
+    var file: [:0]const u8 = "";
+    var away: [:0]const u8 = "";
+    var moved = false;
+
+    fn hit(name: []const u8) void {
+        if (moved or !std.mem.eql(u8, name, "attach-checked")) return;
+        moved = true;
+        const cwd = std.Io.Dir.cwd();
+        cwd.rename(file, cwd, away, testing.io) catch @panic("rename");
+    }
+};
+
+test "#811 a standby's store file that goes away during the apply of its bind is named, and the apply runs once it is back" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.source.bind("two");
+    const bytes = try fixture.source.cut();
+    defer testing.allocator.free(bytes);
+    var buffers: [2][std.Io.Dir.max_path_bytes]u8 = undefined;
+    FileGone.file = try memberFile(&buffers[0], fixture.main, 2);
+    FileGone.away = try suffixed(&buffers[1], fixture.main, "-away");
+    FileGone.moved = false;
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        defer handle.close();
+        try handle.receive(bytes);
+        cwal.test_delay.point_hook = FileGone.hit;
+        defer cwal.test_delay.point_hook = null;
+        try expectMissingFile(handle.apply(0), FileGone.file);
+        try testing.expect(FileGone.moved);
+    }
+    // The open's redo applies the envelope, whose store the map lists now.
+    try expectMissingFile(replication.Standby.open(testing.allocator, fixture.main), FileGone.file);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(FileGone.away, cwd, FileGone.file, testing.io);
+    {
+        var handle = try replication.Standby.open(testing.allocator, fixture.main);
+        defer handle.close();
+        try testing.expectEqual(@as(u64, 2), handle.positions().applied.k);
+    }
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    defer db.deinit();
+    try testing.expect(try hasCollection(&db, "two"));
+}
+
 // ---------------------------------------------------------------------------
 // Promotion (#365)
 // ---------------------------------------------------------------------------
@@ -1103,7 +1295,7 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
         try testing.expectError(error.Misuse, handle.apply(0));
         applied = handle.positions().applied;
     }
-    try testing.expectError(error.Busy, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
     try testing.expectError(error.ReplicationStandby, Database.open(fixture.main));
     var handle = try replication.Standby.open(a, fixture.main);
     try testing.expectEqual(applied, try handle.promote());
@@ -1114,41 +1306,33 @@ test "promotion: a fenced standby takes no envelope and opens no reader until pr
     try testing.expect(!try hasVector(&db, "one", "b"));
 }
 
-/// Another handle that gets in while `promote` has let the standby go.
+/// Another handle that comes while `promote` has closed the standby's files.
 const Second = struct {
     var main: [:0]const u8 = "";
-    /// Its own `promote` passes the same point.
-    var entered = false;
-    var promoted: ?replication.Position = null;
-    var failed: ?anyerror = null;
+    var result: ?anyerror = null;
 
-    fn promoteOnce(name: []const u8) void {
-        if (entered or !std.mem.eql(u8, name, "promote-released")) return;
-        entered = true;
-        if (run()) |p| promoted = p else |err| failed = err;
-    }
-
-    fn run() !replication.Position {
-        var handle = try replication.Standby.open(testing.allocator, main);
-        return handle.promote();
+    fn openOnce(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "promote-released")) return;
+        var handle = replication.Standby.open(testing.allocator, main) catch |err| {
+            result = err;
+            return;
+        };
+        handle.close();
     }
 };
 
-test "promotion: another handle finishes it while the first has closed the standby's files, and both return the same position (#304)" {
+test "promotion: another handle is Busy while the first has closed the standby's files, and has none of them open then (#304, #804)" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
     var fixture: ZovaStandby = undefined;
     try fixture.init(true);
     defer fixture.deinit();
     Second.main = fixture.main;
-    Second.entered = false;
-    Second.promoted = null;
-    Second.failed = null;
-    cwal.test_delay.point_hook = Second.promoteOnce;
+    Second.result = null;
+    cwal.test_delay.point_hook = Second.openOnce;
     defer cwal.test_delay.point_hook = null;
     var handle = try replication.Standby.open(testing.allocator, fixture.main);
-    const promoted = try handle.promote();
-    if (Second.failed) |err| return err;
-    try testing.expectEqual(promoted, Second.promoted orelse return error.HookNotReached);
+    _ = try handle.promote();
+    try testing.expectEqual(error.Busy, Second.result orelse return error.HookNotReached);
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" } });
     var db = try Database.open(fixture.main);
     defer db.deinit();

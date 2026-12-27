@@ -90,6 +90,17 @@ leave a member's header plain beside a `-zwal` file that still holds frames.
 Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
 copy out what the files hold with `zova salvage`.
 
+Removing a store whose file is lost
+([details](concurrency.md#removing-a-lost-store)) interrupts the history of a
+source: the set opens and accepts writes, but the producer and envelope reads fail
+with `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint.
+
+A standby whose store file is missing opens neither for its own handle nor
+read-only: both fail with `ZOVA_NOT_ZOVA_DATABASE`, or `ZOVA_CANTOPEN` if the
+file's directory is missing too, and name the file. An apply that meets one
+fails the same way. Put the file back, or, if it is lost, create the standby
+again from a new export.
+
 A deleted replicating database can leave its `-zwal` file behind. If one with
 commits is at the name of a file of the set, `enable` fails with
 `ZOVA_COMMIT_SET_NEEDS_REPAIR`, names the file and changes nothing: the set
@@ -330,9 +341,12 @@ Promotion returns `ZOVA_BUSY`, changing nothing, while a reader has the
 standby open. After a crash or another error (on Windows also `ZOVA_BUSY`
 because another program has one of the standby's files open), open the standby
 and promote again; if opening returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the
-set is already promoted. If a read-only open returns
-`ZOVA_COMMIT_SET_NEEDS_REPAIR`, open the set read-write once, with no other
-handle open, to finish the promotion.
+set is already promoted. While a promotion runs, another handle that opens the
+standby to apply or to promote it gets `ZOVA_BUSY`, and a read-only open returns
+`ZOVA_BUSY` or waits until the promotion is done. After an interrupted one it returns
+`ZOVA_COMMIT_SET_NEEDS_REPAIR`, and its message says how to finish the
+promotion: promote the standby again, or, if the set is already promoted, open
+it read-write once with no other handle open.
 
 A transaction prepared on the source and unresolved at the promoted position
 is prepared on the promoted set too, under the same id. It holds its members
@@ -378,8 +392,8 @@ enable and disable steps in detail.
   build with replication is refused by design. Do not remove the protection
   by hand.
 - **Writes from outside Zova while no handle is open.** Replacing or editing a
-  member file, or its WAL, while the set is closed is not supported. After a
-  clean close, an open refuses a store file that was changed or replaced
+  member file, or its WAL, while the set is closed is not supported. In most
+  cases an open refuses a store file that was changed or replaced
   ([details](concurrency.md#a-store-file-that-was-replaced)); accepting the
   file with `zova relocate-stores` records a discontinuity. Otherwise the next
   read-write open checks on a best-effort basis: when it finds a

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use zova::{
-    create_store, relocate_stores, restore_backup, restore_backup_to_memory, BackupOptions,
-    CompactOptions, Database, OpenOptions, RestoreOptions, SharedDatabase, SplitStoreCounts,
-    Status, Step, StoreEntry, StoreKind, StoreMove, StoreRole, VectorCollectionOptions,
-    VectorElementType, VectorMetric, VectorValues,
+    create_store, drop_lost_stores, relocate_stores, restore_backup, restore_backup_to_memory,
+    BackupOptions, CompactOptions, Database, DropLostStoresOptions, LostStore, OpenOptions,
+    PreparableScope, PreparedDecision, PreparedMember, PreparedOutcome, RestoreOptions,
+    SharedDatabase, SplitStoreCounts, Status, Step, StoreEntry, StoreKind, StoreMove, StoreRole,
+    VectorCollectionOptions, VectorElementType, VectorMetric, VectorValues, DEFAULT_STORE_NAME,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -131,6 +132,116 @@ fn relocate_stores_opens_a_set_whose_store_file_was_moved() {
         ..moved
     };
     assert_eq!(relocate_stores(&main, &[back], 0).unwrap(), [0]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn drop_lost_stores_opens_a_set_without_the_lost_store() {
+    let dir = temp_dir("drop-lost");
+    let main = dir.join("main.zova");
+    let images = dir.join("images.zova");
+    let vectors = dir.join("vectors.zova");
+    create_store(StoreRole::Object, &images).unwrap();
+    create_store(StoreRole::Vector, &vectors).unwrap();
+    let mut db = Database::create(&main).unwrap();
+    db.bind_named_store(StoreRole::Object, "images", &images)
+        .unwrap();
+    db.bind_store(StoreRole::Vector, &vectors).unwrap();
+    drop(db);
+
+    let lost = LostStore {
+        role: StoreRole::Object,
+        name: "images",
+    };
+    let confirmed = DropLostStoresOptions {
+        confirm_data_loss: true,
+        ..Default::default()
+    };
+    let err = drop_lost_stores(&main, &[lost], confirmed).unwrap_err();
+    assert_eq!(err.status(), Some(Status::BoundStoreExists));
+    std::fs::remove_file(&images).unwrap();
+    let err = Database::open(&main).err().unwrap();
+    assert_eq!(err.status(), Some(Status::NotZovaDatabase));
+
+    let err = drop_lost_stores(&main, &[lost], Default::default()).unwrap_err();
+    assert_eq!(err.status(), Some(Status::InvalidArgument));
+    let err = drop_lost_stores(&main, &[], confirmed).unwrap_err();
+    assert_eq!(err.status(), Some(Status::InvalidArgument));
+    let dropped = drop_lost_stores(&main, &[lost], confirmed).unwrap();
+    assert_eq!(dropped.unproven, []);
+    assert_eq!(dropped.stores.len(), 1);
+    assert_eq!(dropped.stores[0].role, StoreRole::Object);
+    assert_eq!(dropped.stores[0].name, "images");
+    assert_eq!(dropped.stores[0].path, images);
+    let err = drop_lost_stores(&main, &[lost], confirmed).unwrap_err();
+    assert_eq!(err.status(), Some(Status::BoundStoreNotFound));
+
+    let mut db = Database::open(&main).unwrap();
+    let left = db.list_stores().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, vectors);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn drop_lost_stores_resolves_a_prepared_transaction_and_moves_a_store() {
+    let dir = temp_dir("drop-lost-options");
+    let main = dir.join("main.zova");
+    let images = dir.join("images.zova");
+    let vectors = dir.join("vectors.zova");
+    let moved = dir.join("moved.zova");
+    create_store(StoreRole::Object, &images).unwrap();
+    create_store(StoreRole::Vector, &vectors).unwrap();
+    let mut db = Database::create(&main).unwrap();
+    db.exec("create table t(v)").unwrap();
+    db.bind_store(StoreRole::Object, &images).unwrap();
+    db.bind_store(StoreRole::Vector, &vectors).unwrap();
+    db.begin_preparable(&PreparableScope {
+        reads: vec![],
+        writes: vec![PreparedMember::Main],
+    })
+    .unwrap();
+    db.exec("insert into t values(1)").unwrap();
+    let xid = [7; 16];
+    db.prepare_transaction(&xid).unwrap();
+    drop(db);
+    std::fs::remove_file(&images).unwrap();
+    std::fs::rename(&vectors, &moved).unwrap();
+
+    let lost = LostStore {
+        role: StoreRole::Object,
+        name: DEFAULT_STORE_NAME,
+    };
+    let moves = [StoreMove {
+        role: StoreRole::Vector,
+        name: DEFAULT_STORE_NAME,
+        path: &moved,
+    }];
+    let mut options = DropLostStoresOptions {
+        confirm_data_loss: true,
+        moves: &moves,
+        ..Default::default()
+    };
+    let err = drop_lost_stores(&main, &[lost], options).unwrap_err();
+    assert_eq!(err.status(), Some(Status::Busy));
+    let decided = [(xid, PreparedDecision::Commit)];
+    options.prepared = &decided;
+    let dropped = drop_lost_stores(&main, &[lost], options).unwrap();
+    assert_eq!(dropped.stores.len(), 1);
+    assert_eq!(dropped.unproven, []);
+
+    let mut db = Database::open(&main).unwrap();
+    assert_eq!(db.list_stores().unwrap()[0].path, moved);
+    assert_eq!(
+        db.prepared_outcome(&xid).unwrap(),
+        PreparedOutcome::Committed
+    );
+    let mut rows = db.prepare("select count(*) from t").unwrap();
+    assert_eq!(rows.step().unwrap(), Step::Row);
+    assert_eq!(rows.column_i64(0).unwrap(), 1);
+    drop(rows);
+    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

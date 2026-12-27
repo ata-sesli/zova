@@ -438,7 +438,9 @@ impl PyStandby {
     /// changes) and `ZOVA_DESTINATION_EXISTS` if `<path>-stores` exists.
     /// After a crash or another error, open the standby and promote again;
     /// if `open` raises `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the set is
-    /// already promoted.
+    /// already promoted. While a promotion runs, `open` raises `ZOVA_BUSY`.
+    /// After an interrupted one a read-only open of the set raises
+    /// `ZOVA_COMMIT_SET_NEEDS_REPAIR`, whose message says how to finish it.
     fn promote(&self, py: Python<'_>) -> PyResult<PyReplicationPosition> {
         let standby = self.release(py).ok_or_else(|| closed_error("standby"))?;
         Ok(py.detach(|| standby.promote()).map_err(zova_error)?.into())
