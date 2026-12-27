@@ -754,16 +754,30 @@ const Unlocked = struct {
     routing: ?*store_routing.Routing,
     members: *const Members,
     look: *Look,
+    /// Why the set could not be read again. It ends the open.
+    failed: ?Error = null,
 
-    fn current(context: *anyopaque) bool {
-        const self: *const Unlocked = @ptrCast(@alignCast(context));
+    fn current(context: *anyopaque) cwal.Current.Answer {
+        const self: *Unlocked = @ptrCast(@alignCast(context));
         self.look.confirmed = true;
-        return self.unchanged() catch false;
+        const same = self.unchanged() catch |err| {
+            // The open that starts again meets an error of the set itself,
+            // and reports it. It does so once: the second reading has fewer
+            // free file descriptors than the first, and may fail where the
+            // first one never does.
+            if (mutated("open-error-restarts") or (Look.explained(err) and !self.look.failed_check)) {
+                self.look.failed_check = true;
+                return .changed;
+            }
+            self.failed = err;
+            return .failed;
+        };
+        self.look.failed_check = false;
+        return if (same) .same else .changed;
     }
 
-    /// An error means a change: the open that starts again meets it too, and
-    /// reports it.
     fn unchanged(self: *const Unlocked) Error!bool {
+        try failReading("open-check-");
         // A standby's members are its applier's (`standbyListMoved`), until
         // it is promoted.
         if (self.is_standby) return replication_sidecar.exists(self.path) and !standby.promoting(self.path);
@@ -785,6 +799,36 @@ pub const Look = struct {
     /// An error of the open now is one of the set: it was read under the
     /// gate, here or by `cwal.Conn.open`.
     confirmed: bool = false,
+    /// The last reading under the gate failed with an error that a change of
+    /// the set explains (`Unlocked.current`).
+    failed_check: bool = false,
+
+    /// Call before each reading of the set.
+    pub fn begin(_: *Look) void {
+        // What a plain read of a file answers once another handle switched
+        // replication on, after the open had looked which layout the file
+        // has (`openImmutable`).
+        sqlite.not_a_database = false;
+    }
+
+    /// Whether another handle that is changing the set, or changed it, can be
+    /// the cause of `err`. Any other error, for want of file descriptors or
+    /// memory for example or of a failed read, is the caller's at once.
+    fn explained(err: OpenError) bool {
+        return switch (err) {
+            error.CommitSetNeedsRepair,
+            error.CommitSetBroken,
+            error.BoundStoreNotFound,
+            error.BoundStoreInvalid,
+            error.MemberOwned,
+            error.Corrupt,
+            error.PreparedMemberChanged,
+            error.ReplicationNeedsBootstrap,
+            error.ReplicationStandby,
+            => true,
+            else => false,
+        };
+    }
 
     /// Wait until no handle holds the set of `path` alone, and keep the gate,
     /// without which none can begin to, until `release`. False if this
@@ -834,7 +878,7 @@ pub const Look = struct {
         // busy timeout.
         if (err == error.Busy) return false;
         if (err != error.OpenAgain) {
-            if (self.confirmed or !self.hold(path)) return false;
+            if (self.confirmed or !(explained(err) or (err == error.SqliteError and sqlite.not_a_database) or mutated("open-error-restarts")) or !self.hold(path)) return false;
             filesystem.clearDetail();
             return true;
         }
@@ -843,6 +887,15 @@ pub const Look = struct {
         return true;
     }
 };
+
+/// Test hook: the reading of the set by an open fails with the error that
+/// CWAL_FAIL_TAG names after `tag`.
+fn failReading(comptime tag: []const u8) Error!void {
+    if (!available) return;
+    inline for (.{ .{ "descriptors", error.CantOpen }, .{ "memory", error.NoMemory }, .{ "io", error.SqliteError }, .{ "repair", error.CommitSetNeedsRepair } }) |case| {
+        if (cwal.fault.shouldFail(tag ++ case[0])) return case[1];
+    }
+}
 
 /// Main's member list before the open.
 fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Error!Members {
@@ -921,6 +974,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     if (is_standby) cwal.test_delay.hit("standby-found");
     // A standby's reader may recover it, which takes the gate.
     if (is_standby) look.release();
+    try failReading("open-read-");
     // The set's routing, read once (G9) and kept with the connection.
     var routing: ?*store_routing.Routing = if (is_standby) null else try store_routing.load(path);
     defer if (routing) |r| r.deinit();
@@ -976,6 +1030,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         look.release();
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
             if (err == error.OpenAgain) return error.OpenAgain;
+            if (unlocked.failed) |failed| return failed;
             // An apply changed the standby's members after this handle read
             // its list, and may have removed a listed store's file since
             // (#594): list them again.

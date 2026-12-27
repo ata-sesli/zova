@@ -133,7 +133,9 @@ pub const fault = struct {
     /// that holds the set alone, #791), "open-unchecked" (an open uses what
     /// was read before it had the gate, though it changed since),
     /// "open-error-unconfirmed" (an open reports an error of that reading
-    /// without looking again), "standby-error-unconfirmed" (also when a
+    /// without looking again), "open-error-restarts" (an open starts again
+    /// after every error of either reading, also one that no change of the
+    /// set explains), "standby-error-unconfirmed" (also when a
     /// promotion moved the standby's files meanwhile),
     /// "alone-gate-times-out" (a handle that holds the set alone waits for
     /// the gate only up to its busy timeout), "no-late-alone"
@@ -338,7 +340,9 @@ pub const fault = struct {
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
     /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
-    /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
+    /// prep-sidecar-alloc (reading a sidecar, #416). open-read-<error> and
+    /// open-check-<error> are the readings of the set by an open, before it
+    /// has the gate and then under it (#791, `cwal_set.failReading`). A prepare's directory
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
     /// is the marker update of one member (#659).
     pub fn shouldFail(tag: []const u8) bool {
@@ -3898,7 +3902,12 @@ pub fn ioOrBusy(err: os.Error) error{ Io, Busy } {
 /// its members and everything else the open was given (`Options.current`).
 pub const Current = struct {
     context: *anyopaque,
-    check: *const fn (context: *anyopaque) bool,
+    check: *const fn (context: *anyopaque) Answer,
+
+    /// `failed`: the caller could not read the set again, for want of a file
+    /// descriptor for example. That says nothing about the set, and the caller
+    /// keeps the error, which ends the open.
+    pub const Answer = enum { same, changed, failed };
 };
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
@@ -6217,7 +6226,13 @@ pub const Conn = struct {
     /// already.
     fn requireCurrent(conn: *Conn) Error!void {
         const current = conn.current orelse return;
-        if (!current.check(current.context) and !fault.mutated("open-unchecked")) return error.OpenAgain;
+        const answer = current.check(current.context);
+        if (fault.mutated("open-unchecked")) return;
+        return switch (answer) {
+            .same => {},
+            .changed => error.OpenAgain,
+            .failed => error.Io,
+        };
     }
 
     /// Open and map `-cwal-snap`, if this handle has not done it yet.

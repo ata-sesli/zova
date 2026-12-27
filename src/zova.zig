@@ -1461,6 +1461,7 @@ pub const Database = struct {
     }
 
     fn openPathOnce(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
         try ensurePathExists(path);
         if (!requested.read_only) try refuseWritableStandby(path);
         // Where main lives decides how it opens (#296): never on a network
@@ -1916,6 +1917,7 @@ pub const Database = struct {
     }
 
     fn openRelocated(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions, relocation: *relocate.Relocation, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
         try relocate.precheck(path, moves);
         relocation.* = .init(moves);
         return openCwal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect, relocation, look);
