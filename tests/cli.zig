@@ -2152,10 +2152,10 @@ fn changeStoreFile(main_path: [:0]const u8, store_path: [:0]const u8, sql: [:0]c
     try main.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
 }
 
-/// Damage that `quick_check` does not see: the index entry of the object
-/// store's epoch now names a row that is not there, so SQLite reports a read
-/// of the epoch as Corrupt.
-fn damageObjectEpoch(main_path: [:0]const u8, store_path: [:0]const u8) !void {
+/// Damage that `quick_check` does not see: the index entry of the store's
+/// epoch now names a row that is not there, so SQLite reports a read of the
+/// epoch as Corrupt.
+fn damageEpoch(main_path: [:0]const u8, store_path: [:0]const u8, key: []const u8) !void {
     const offset, const page_size = place: {
         var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
         defer store.deinit();
@@ -2170,10 +2170,37 @@ fn damageObjectEpoch(main_path: [:0]const u8, store_path: [:0]const u8) !void {
         defer file.close(io);
         var page: [65536]u8 = undefined;
         try std.testing.expectEqual(page_size, try file.readPositionalAll(io, page[0..page_size], offset));
-        const key = std.mem.indexOf(u8, page[0..page_size], "object_epoch") orelse return error.NoIndexEntry;
-        try file.writePositionalAll(io, &.{0x7e}, offset + key + "object_epoch".len);
+        const entry = std.mem.indexOf(u8, page[0..page_size], key) orelse return error.NoIndexEntry;
+        try file.writePositionalAll(io, &.{0x7e}, offset + entry + key.len);
     }
     try changeStoreFile(main_path, store_path, "select 1");
+}
+
+/// Damage in the table itself: the value of `key` is long, and the chain of
+/// pages that holds it is broken.
+fn breakEpochValue(main_path: [:0]const u8, store_path: [:0]const u8, key: []const u8) !void {
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        var buffer: [128]u8 = undefined;
+        try store.exec(try std.fmt.bufPrintSentinel(&buffer, "update _zova_meta set value = replace(hex(zeroblob(50000)), '0', '7') where key = '{s}'", .{key}, 0));
+    }
+    const io = defaultIo();
+    const file = try std.Io.Dir.cwd().openFile(io, store_path, .{ .mode = .read_write });
+    defer file.close(io);
+    var header: [2]u8 = undefined;
+    _ = try file.readPositionalAll(io, &header, 16);
+    const stored = std.mem.readInt(u16, &header, .big);
+    const page_size: usize = if (stored == 1) 65536 else stored;
+    var page: [65536]u8 = undefined;
+    var offset: u64 = 0;
+    // The first bytes of such a page name the next one.
+    while (try file.readPositionalAll(io, page[0..page_size], offset) == page_size) : (offset += page_size) {
+        if (!std.mem.allEqual(u8, page[4..page_size], '7')) continue;
+        try file.writePositionalAll(io, &.{ 0x7f, 0xff, 0xff, 0xff }, offset);
+        return changeStoreFile(main_path, store_path, "select 1");
+    }
+    return error.NoOverflowPage;
 }
 
 /// Until file times move on: a clean close's stamp cannot see a same-size
@@ -2599,13 +2626,20 @@ fn folderDigest(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
 test "cli salvage and migrate copy every store of a set with one malformed epoch (#466)" {
     if (!try cwalBuild()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    const Damage = struct { name: []const u8, sql: [:0]const u8 };
+    const Damage = struct { name: []const u8, sql: ?[:0]const u8 };
+    const damaged_index = "index-damaged";
+    const damaged_value = "value-damaged";
     const unreadable = "unreadable";
     const damages = [_]Damage{
         .{ .name = "missing", .sql = "delete from _zova_meta where key like '%_epoch'" },
         .{ .name = "text", .sql = "update _zova_meta set value = 'not-an-integer' where key like '%_epoch'" },
         .{ .name = "negative", .sql = "update _zova_meta set value = '-1' where key like '%_epoch'" },
         .{ .name = "too-large", .sql = "update _zova_meta set value = '99999999999999999999' where key like '%_epoch'" },
+        .{ .name = "limit", .sql = "update _zova_meta set value = '9223372036854775807' where key like '%_epoch'" },
+        .{ .name = "over-limit", .sql = "update _zova_meta set value = '9223372036854775808' where key like '%_epoch'" },
+        .{ .name = "u64", .sql = "update _zova_meta set value = '18446744073709551615' where key like '%_epoch'" },
+        .{ .name = damaged_index, .sql = null },
+        .{ .name = damaged_value, .sql = null },
         .{ .name = unreadable, .sql = "alter table _zova_meta rename to saved_meta; create view _zova_meta as " ++
             "select key, case when key like '%_epoch' then abs(-9223372036854775807 - 1) else value end as value from saved_meta" },
     };
@@ -2646,7 +2680,14 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
                 // Migration names a format-16 copy's stores after their names.
                 const suffix = if (cwal) ".default" else "";
                 const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.{s}{s}.zova", .{ stem, damaged, suffix }, 0);
-                try changeStoreFile(source, store_path, damage.sql);
+                var key_buffer: [16]u8 = undefined;
+                const key = try std.fmt.bufPrint(&key_buffer, "{s}_epoch", .{damaged[0 .. damaged.len - 1]});
+                if (damage.sql) |sql|
+                    try changeStoreFile(source, store_path, sql)
+                else if (damage.name.ptr == damaged_index)
+                    try damageEpoch(source, store_path, key)
+                else
+                    try breakEpochValue(source, store_path, key);
                 const digest = try folderDigest(allocator, dir);
                 defer allocator.free(digest);
                 const files = [_][32]u8{ try fileSha256(source), try fileSha256(store_path) };
@@ -2660,10 +2701,10 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
                     var result = try runCli(&.{ "zova", command, source, out });
                     defer result.deinit();
                     errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
-                    // A store whose metadata raises an error is not copied
-                    // page by page into a set that then has it too.
-                    if (damage.name.ptr == unreadable and std.mem.eql(u8, command, "migrate")) {
-                        try expectCliCode(&result, 3);
+                    // Migration copies pages. It builds a damaged index
+                    // again in the copy, and refuses other damage.
+                    if ((damage.name.ptr == unreadable or damage.name.ptr == damaged_value) and std.mem.eql(u8, command, "migrate")) {
+                        try std.testing.expect(result.code != 0);
                         try expectContains(result.stderr, "zova salvage");
                         try expectContains(result.stderr, std.fs.path.basename(store_path));
                         try expectPathMissing(out);
@@ -2695,6 +2736,15 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
                         var sql_buffer: [128]u8 = undefined;
                         try std.testing.expectEqual(rows, try countRawRows(&db.sqlite_db, try std.fmt.bufPrintSentinel(&sql_buffer, "select count(*) from {s}." ++ table[0], .{schema}, 0)));
                     }
+                }
+                if (!cwal) {
+                    var doctor = try runCli(&.{ "zova", "doctor", "--json", source });
+                    defer doctor.deinit();
+                    errdefer std.debug.print("doctor {s}{s}\n", .{ doctor.stdout, doctor.stderr });
+                    try expectCliCode(&doctor, 4);
+                    // `quick_check` sees the broken chain of pages before
+                    // doctor reads the epoch.
+                    try expectContains(doctor.stderr, if (damage.name.ptr == damaged_value) std.fs.path.basename(store_path) else key);
                 }
                 const after = try folderDigest(allocator, dir);
                 defer allocator.free(after);
@@ -3236,7 +3286,7 @@ test "cli doctor and check name the malformed epoch of each store, on a CWAL set
         }
         if (plain) try makePlain(&paths);
         for (cases, paths[1..]) |case, store_path| {
-            if (case.sql) |sql| try changeStoreFile(main_path, store_path, sql) else try damageObjectEpoch(main_path, store_path);
+            if (case.sql) |sql| try changeStoreFile(main_path, store_path, sql) else try damageEpoch(main_path, store_path, "object_epoch");
         }
         var before: [paths.len][32]u8 = undefined;
         for (paths, &before) |path, *digest| digest.* = try fileSha256(path);

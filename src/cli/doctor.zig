@@ -90,7 +90,7 @@ pub fn checkCommand(
     const inspection_read = beginInspectionRead(&db) catch |err| return openErrorFormat(stderr, "check", format, err);
     defer endInspectionRead(&db, inspection_read);
 
-    quickCheck(&db) catch |err| return checkErrorFormat(stderr, "check", format, "sqlite quick_check failed", err);
+    quickCheck(allocator, &db) catch |err| return checkErrorFormat(stderr, "check", format, "sqlite quick_check failed", err);
 
     if (deep) {
         var report = runDiagnosticsWithOptions(allocator, &db, 10, .{ .check_constraints = true }) catch |err| return deepCheckErrorFormat(stderr, format, err);
@@ -163,7 +163,7 @@ pub fn doctorCommand(
     const inspection_read = beginInspectionRead(&db) catch |err| return openErrorFormat(stderr, "doctor", parsed.format, err);
     defer endInspectionRead(&db, inspection_read);
 
-    quickCheck(&db) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "sqlite quick_check failed", err);
+    quickCheck(allocator, &db) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "sqlite quick_check failed", err);
 
     var summary = loadDatabaseSummary(allocator, &db, path) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "summary failed", err);
     defer summary.deinit(allocator);

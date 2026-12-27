@@ -986,8 +986,8 @@ pub fn migrateDatabaseInternal(
             if (fault_hook) |hook| try hook(.after_store_copy);
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
+            try migration_impl.repairCopiedEpoch(&staged, .{ .key = binding.epoch_key, .value = binding.epoch, .store_path = binding.store_path, .exact = true, .salvageable = false });
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
-            try migration_impl.repairCopiedEpoch(&staged, binding.store_path, binding.epoch_key, binding.epoch);
             try migration_impl.setStagedWal(&staged);
             if (fault_hook) |hook| try hook(.after_store_migration);
         }
@@ -1053,11 +1053,12 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
     try source.copySetPages(&files, true, options.progress);
     var stores = try source.listStoresWithoutEpochs(std.heap.c_allocator);
     defer stores.deinit(std.heap.c_allocator);
+    const plain_wal = try isPlainWalSet(&source.sqlite_db, stores.items);
     for (files.stores[0..files.count]) |*file| for (stores.items) |*store| {
         if (store.kind != file.kind or !std.mem.eql(u8, store.name, file.name)) continue;
         var copy = try sqlite.Database.open(file.unfinished);
         defer copy.deinit();
-        try migration_impl.repairCopiedEpoch(&copy, store.path, store.kind.epochKey(), store.epoch);
+        try migration_impl.repairCopiedEpoch(&copy, .{ .key = store.kind.epochKey(), .value = store.epoch, .store_path = store.path, .exact = !plain_wal, .salvageable = true });
     };
     try source.finishCopy(&files, options.verify, options.progress);
 }

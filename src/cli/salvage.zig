@@ -41,6 +41,8 @@ const openErrorFormat = @import("render.zig").openErrorFormat;
 const parseHex32 = @import("parse.zig").parseHex32;
 const parseSalvageCommandArgs = @import("parse.zig").parseSalvageCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
+const salvageQuickCheck = @import("common.zig").salvageQuickCheck;
+const takeCheckDetail = @import("common.zig").takeCheckDetail;
 const quoteSqlIdentifierAlloc = @import("common.zig").quoteSqlIdentifierAlloc;
 const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
 const salvageCommandUsageMessage = @import("parse.zig").salvageCommandUsageMessage;
@@ -112,8 +114,11 @@ pub fn salvageCommand(
     };
     defer db.deinit();
 
-    if (quickCheck(&db)) |_| {} else |err| {
-        const report = try diagnosticErrorReport(allocator, parsed.limit, .sqlite, "sqlite_quick_check", @errorName(err));
+    if (salvageQuickCheck(allocator, &db)) |_| {} else |err| {
+        const file = takeCheckDetail(err) orelse "";
+        const detail = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ @errorName(err), if (file.len == 0) "" else ": ", file });
+        defer allocator.free(detail);
+        const report = try diagnosticErrorReport(allocator, parsed.limit, .sqlite, "sqlite_quick_check", detail);
         var summary = try emptyDatabaseSummary(allocator);
         defer summary.deinit(allocator);
         var plan = buildSalvagePlan(summary, report);
@@ -1886,7 +1891,7 @@ fn graphTargetReferenceAvailable(
 }
 
 fn verifySalvageDestination(allocator: std.mem.Allocator, destination: *zova.Database) !bool {
-    quickCheck(destination) catch return false;
+    quickCheck(allocator, destination) catch return false;
     var report = runDiagnostics(allocator, destination, 0) catch return false;
     defer report.deinit(allocator);
     return report.issue_count == 0;

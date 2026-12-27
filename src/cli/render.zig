@@ -9,6 +9,7 @@ const DiagnosticIssueCounts = @import("types.zig").DiagnosticIssueCounts;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DiagnosticSeverityCounts = @import("types.zig").DiagnosticSeverityCounts;
 const ExitCode = @import("common.zig").ExitCode;
+const takeCheckDetail = @import("common.zig").takeCheckDetail;
 const OutputFormat = @import("types.zig").OutputFormat;
 const cli_json_version = @import("common.zig").cli_json_version;
 const isExtensionHealthError = @import("common.zig").isExtensionHealthError;
@@ -174,6 +175,7 @@ pub fn writeErrorLine(stderr: *std.Io.Writer, comptime format: []const u8, args:
 }
 
 fn errorDetail(err: anyerror) ?[]const u8 {
+    if (takeCheckDetail(err)) |detail| return detail;
     const detail = zova.takeErrorDetail(err) orelse return null;
     return std.mem.cutPrefix(u8, detail, "zova: ") orelse detail;
 }
