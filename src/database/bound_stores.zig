@@ -492,7 +492,7 @@ const epoch_limit: u64 = std.math.maxInt(i64);
 pub fn readBoundEpoch(db: *sqlite.Database, kind: StoreKind, schema: *const Schema) Error!u64 {
     return attachedMetadataU64(db, schema.sqliteName(), kind.epochKey()) catch |err| switch (err) {
         error.BoundStoreInvalid => invalidEpoch(kind, schema),
-        error.SqliteError => {
+        error.SqliteError, error.Corrupt => {
             filesystem.setDetail(err, "the {s} of the {s} \"{s}\" cannot be read: {s}", .{ kind.epochKey(), kind.role(), schemaStoreName(kind, schema), db.errorMessage() });
             return err;
         },

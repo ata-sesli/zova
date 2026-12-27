@@ -5,6 +5,7 @@ const zova = @import("zova");
 
 const CommandContext = @import("types.zig").CommandContext;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const ExitCode = @import("common.zig").ExitCode;
 const OutputFormat = @import("types.zig").OutputFormat;
@@ -27,6 +28,7 @@ const quickCheck = @import("common.zig").quickCheck;
 const reportHasIssue = @import("render.zig").reportHasIssue;
 const migrationRequiredMessage = @import("render.zig").migrationRequiredMessage;
 const runDiagnosticsWithOptions = @import("diagnostics.zig").runDiagnosticsWithOptions;
+const runStoreEpochDiagnostics = @import("diagnostics.zig").runStoreEpochDiagnostics;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
 const writeDiagnosticIssuesJson = @import("render.zig").writeDiagnosticIssuesJson;
@@ -108,6 +110,16 @@ pub fn checkCommand(
             .json => try writeCheckJson(stdout, report),
         }
         return ExitCode.ok;
+    }
+
+    var epochs = runStoreEpochDiagnostics(allocator, &db) catch |err| return checkErrorFormat(stderr, "check", format, "store epoch check failed", err);
+    defer epochs.deinit(allocator);
+    if (epochs.issue_count != 0) {
+        switch (format) {
+            .text => try writeEpochCheckFailureText(stderr, epochs),
+            .json => try writeEpochCheckFailureJson(stderr, epochs),
+        }
+        return ExitCode.check_failed;
     }
 
     switch (format) {
@@ -351,6 +363,58 @@ fn writeCheckJson(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
     try stdout.writeAll("\n}\n");
 }
 
+/// `check` without `--deep`: SQLite's check passed, a store's epoch did not.
+fn writeEpochCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !void {
+    try stderr.print("quick_check: ok\nstore_epochs: failed\nissue_count: {d}\nissues:\n", .{report.issue_count});
+    try writeIssueLinesText(stderr, report.issues);
+}
+
+fn writeEpochCheckFailureJson(stderr: *std.Io.Writer, report: DiagnosticReport) !void {
+    try stderr.writeAll("{\n");
+    try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
+    try stderr.writeAll("  \"status\": \"error\",\n");
+    try stderr.writeAll("  \"command\": \"check\",\n");
+    try stderr.writeAll("  \"kind\": \"store_epoch\",\n");
+    try stderr.writeAll("  \"quick_check\": \"ok\",\n  \"error\": \"malformed store epoch\",\n");
+    try writeIssuesJson(stderr, report);
+    try stderr.writeAll("\n}\n");
+}
+
+/// The issue counts, the issues and the suggested actions, from
+/// `issue_count` on.
+fn writeIssuesJson(stderr: *std.Io.Writer, report: DiagnosticReport) !void {
+    try stderr.print("  \"issue_count\": {d},\n", .{report.issue_count});
+    try stderr.writeAll("  \"issue_counts\": ");
+    try writeDiagnosticIssueCountsJson(stderr, report.issue_counts);
+    try stderr.writeAll(",\n  \"severity_counts\": ");
+    try writeDiagnosticSeverityCountsJson(stderr, report.severity_counts);
+    try stderr.print(",\n  \"issues_truncated\": {},\n", .{report.issues_truncated});
+    try stderr.writeAll("  \"issues\": ");
+    try writeDiagnosticIssuesJson(stderr, report.issues);
+    try stderr.writeAll(",\n  \"suggested_actions\": ");
+    try writeSuggestedActionsJsonForIssues(stderr, "", true, report.issue_counts);
+}
+
+fn writeIssueLinesText(stderr: *std.Io.Writer, issues: []const DiagnosticIssue) !void {
+    for (issues) |issue| {
+        try stderr.print("  area={s} kind={s} severity={s} detail={s}", .{
+            diagnosticIssueAreaText(issue.area),
+            issue.kind,
+            issue.severity,
+            issue.detail,
+        });
+        if (issue.store) |value| try stderr.print(" store={s}", .{value});
+        if (issue.object_id_hex) |value| try stderr.print(" object_id={s}", .{value});
+        if (issue.chunk_hash_hex) |value| try stderr.print(" chunk_hash={s}", .{value});
+        if (issue.collection_name) |value| try stderr.print(" collection={s}", .{value});
+        if (issue.vector_id) |value| try stderr.print(" vector_id={s}", .{value});
+        if (issue.graph_name) |value| try stderr.print(" graph={s}", .{value});
+        if (issue.node_id) |value| try stderr.print(" node_id={s}", .{value});
+        if (issue.edge_type) |value| try stderr.print(" edge_type={s}", .{value});
+        try stderr.writeByte('\n');
+    }
+}
+
 fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !void {
     try stderr.print(
         \\deep_check: {s}
@@ -393,23 +457,7 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
     if (report.issue_counts.extension != 0) {
         try stderr.writeAll("extension issues: detected\n");
     }
-    for (report.issues) |issue| {
-        try stderr.print("  area={s} kind={s} severity={s} detail={s}", .{
-            diagnosticIssueAreaText(issue.area),
-            issue.kind,
-            issue.severity,
-            issue.detail,
-        });
-        if (issue.store) |value| try stderr.print(" store={s}", .{value});
-        if (issue.object_id_hex) |value| try stderr.print(" object_id={s}", .{value});
-        if (issue.chunk_hash_hex) |value| try stderr.print(" chunk_hash={s}", .{value});
-        if (issue.collection_name) |value| try stderr.print(" collection={s}", .{value});
-        if (issue.vector_id) |value| try stderr.print(" vector_id={s}", .{value});
-        if (issue.graph_name) |value| try stderr.print(" graph={s}", .{value});
-        if (issue.node_id) |value| try stderr.print(" node_id={s}", .{value});
-        if (issue.edge_type) |value| try stderr.print(" edge_type={s}", .{value});
-        try stderr.writeByte('\n');
-    }
+    try writeIssueLinesText(stderr, report.issues);
     if (report.issue_counts.extension != 0) {
         try stderr.writeAll("suggested_actions:\n");
         try writeExtensionSuggestedActionsText(stderr, "");
@@ -427,16 +475,7 @@ fn writeDeepCheckFailureJson(stderr: *std.Io.Writer, report: DiagnosticReport) !
     } else {
         try stderr.writeAll("  \"deep_check\": \"incomplete\",\n  \"error\": \"check constraints not verified\",\n");
     }
-    try stderr.print("  \"issue_count\": {d},\n", .{report.issue_count});
-    try stderr.writeAll("  \"issue_counts\": ");
-    try writeDiagnosticIssueCountsJson(stderr, report.issue_counts);
-    try stderr.writeAll(",\n  \"severity_counts\": ");
-    try writeDiagnosticSeverityCountsJson(stderr, report.severity_counts);
-    try stderr.print(",\n  \"issues_truncated\": {},\n", .{report.issues_truncated});
-    try stderr.writeAll("  \"issues\": ");
-    try writeDiagnosticIssuesJson(stderr, report.issues);
-    try stderr.writeAll(",\n  \"suggested_actions\": ");
-    try writeSuggestedActionsJsonForIssues(stderr, "", true, report.issue_counts);
+    try writeIssuesJson(stderr, report);
     try writeCheckConstraintCountsJson(stderr, report);
     try writeCheckConstraintWarningsJson(stderr, report);
     try stderr.writeAll("\n}\n");
