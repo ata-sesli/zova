@@ -1215,6 +1215,15 @@ pub const Tracker = struct {
         const held = monotonicNs();
         times.wait_ns = held - asked;
         errdefer self.db.rollback() catch {};
+        try self.ackWithin(id, name, upto, now_ms);
+        try self.db.commit();
+        times.work_ns = monotonicNs() - held;
+    }
+
+    /// `ack` in the caller's open write transaction on main, which commits
+    /// it. The transaction must not have written a tracked table: it spends
+    /// the reclamation allowance.
+    pub fn ackWithin(self: *Tracker, id: Id, name: []const u8, upto: i64, now_ms: i64) Error!void {
         const l = try self.live(id, name);
         if (upto > l.head and self.mutation != .ack_beyond_head) return error.InvalidArgument;
         {
@@ -1227,8 +1236,6 @@ pub const Tracker = struct {
             try stmt.expectDone();
         }
         _ = try self.cleanup(id, now_ms);
-        try self.db.commit();
-        times.work_ns = monotonicNs() - held;
     }
 
     pub const Progress = struct {

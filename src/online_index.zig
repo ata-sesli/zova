@@ -1353,28 +1353,9 @@ pub const Build = struct {
         self.adapt(elapsed);
         // The final transaction found a duplicate and rolled back.
         if (self.violation != null) return self.refuse();
-        // The batch's changes are in the index: release them for reclaim.
         // After a unique build's last batch the checks follow.
         const checks_next = last and self.unique and self.phase == .batches;
         if (!last or checks_next) {
-            const ack_t0 = monotonicNs();
-            var times: tracking.Tracker.AckTimes = .{};
-            const ack_ckpt0 = cwal_set.autoCheckpointNs(self.db);
-            self.tracker.ackTimed(self.id, self.consumer, self.consumed, tracking_time.nowMs(), &times) catch |err| switch (err) {
-                error.Expired, error.IncarnationChanged => {},
-                else => return err,
-            };
-            const end = monotonicNs();
-            const ack = end - ack_t0;
-            self.stats.ack_ns += ack;
-            self.stats.ack_work_ns += times.work_ns;
-            const ack_ckpt = @min(cwal_set.autoCheckpointNs(self.db) - ack_ckpt0, times.wait_ns);
-            self.stats.ack_ckpt_ns += ack_ckpt;
-            self.stats.ack_wait_ns += times.wait_ns - ack_ckpt;
-            self.last.ack_ns = ack;
-            self.last.ack_wait_ns = times.wait_ns - ack_ckpt;
-            self.last.ack_work_ns = times.work_ns;
-            self.last.ack_ckpt_ns = ack_ckpt;
             if (checks_next) {
                 // The scan holds no lock: no pause before it.
                 self.phase = .scan;
@@ -1383,7 +1364,7 @@ pub const Build = struct {
             // Writers are active: leave them the lock for a while.
             if (self.saw_writes or self.options.mutation == .pause_always) {
                 const d: u64 = self.options.max_duty_percent;
-                self.resume_ns = end + (elapsed + ack) * (100 - d) / d;
+                self.resume_ns = monotonicNs() + elapsed * (100 - d) / d;
             }
             return false;
         }
@@ -1809,6 +1790,9 @@ pub const Build = struct {
         // A unique build's last batch leaves the phase `building`: the
         // checks still need its consumer.
         const owns = try self.writeState(consumed, hi == null and !self.unique);
+        // The batch's changes are in the index once this commits: release
+        // them for reclaim with it, as `step` did in a transaction after it.
+        if (hi != null or self.unique) try self.tracker.ackWithin(self.id, self.consumer, consumed, tracking_time.nowMs());
         crashPoint("batch-commit");
         const t4 = monotonicNs();
         db.commit() catch |err| if (self.options.mutation != .commit_failure_ignored) return err;
