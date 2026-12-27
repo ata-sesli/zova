@@ -109,9 +109,10 @@ in this release even though the native C ABI serializes its own calls.
 Use `Database.open(path, read_only=True)` for read-only handles, and
 `Database.set_busy_timeout(milliseconds)` to choose how long a call waits for
 another handle. A file database opened without a busy timeout waits up to 10
-seconds. A transaction that conflicts with another handle's commit raises
-`ZovaError` with `status_name == "ZOVA_CONFLICT"`, and waiting does not help:
-roll back and run all of it again. `docs/concurrency.md` lists, per lock
+seconds. A transaction that conflicts with another handle's commit, one to a
+file it used or one that changed a table in any file, raises `ZovaError` with
+`status_name == "ZOVA_CONFLICT"`, and waiting does not help: roll back and run
+all of it again. `docs/concurrency.md` lists, per lock
 error, whether to wait or retry.
 
 A result may hold a code this package does not know, from a newer native

@@ -228,7 +228,8 @@ typedef enum zova_status {
      * local filesystem. FUSE and 9P mounts are not detected. */
     ZOVA_UNSUPPORTED_FILESYSTEM = 42,
     /* A multi-writer CWAL transaction was aborted because it conflicted with
-     * another writer. Later statements return ZOVA_CONFLICT until rollback,
+     * another writer: one that committed to a member it used, or changed a
+     * table in any member. Later statements return ZOVA_CONFLICT until rollback,
      * which succeeds. Retry the whole transaction: Zova never replays it.
      * Distinct from ZOVA_BUSY and ZOVA_BUSY_SNAPSHOT. */
     ZOVA_CONFLICT = 43,
@@ -2654,8 +2655,9 @@ typedef struct zova_subscription_try_receive_request {
  * handle and then returns BUSY; timeout_ms = 0 does not wait and
  * ZOVA_POOL_WAIT_FOREVER waits until one is free.
  * zova_database_begin on a writer is an ordinary optimistic begin, as on any
- * handle: writers on disjoint members commit at once, and a transaction that conflicts with another
- * writer fails with ZOVA_CONFLICT; roll it back and run it again.
+ * handle: writers on disjoint members commit at once. A transaction fails with
+ * ZOVA_CONFLICT if another writer has committed to a member that it used, or
+ * changed a table in any member, since the begin; roll it back and run it again.
  * zova_database_begin_immediate reserves every member, never returns
  * ZOVA_CONFLICT, and makes other writers wait (BUSY at their timeout).
  *

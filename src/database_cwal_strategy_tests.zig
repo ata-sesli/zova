@@ -108,11 +108,9 @@ test "a Zova call is declared on its footprint, so it does not wait for a writer
     try a.exec("insert into t values (1)");
     try b.putVector("v", "b", .{ .f32 = &.{ 1, 2 } });
     try std.testing.expectEqualStrings("none", strategy(&b));
-    // `a`'s snapshot read every member, so the vector commit it did not
-    // see is a conflict at its commit.
-    try std.testing.expectError(error.Conflict, a.commit());
-    try a.rollback();
-    try std.testing.expectEqual(@as(i64, 0), try rows(&a));
+    // `a` used main only, so the vector commit does not stop its commit.
+    try a.commit();
+    try std.testing.expectEqual(@as(i64, 1), try rows(&b));
 }
 
 test "an optimistic write after another writer's commit returns Conflict until the rollback" {
@@ -311,6 +309,7 @@ test "a commit whose snapshot another writer changed returns Conflict" {
 
     try b.begin();
     try b.exec("insert into t values (1)");
+    try std.testing.expect(!try b.hasVector("v", "a"));
     try a.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
     try std.testing.expectError(error.Conflict, b.commit());
     try std.testing.expectError(error.Conflict, b.exec("select 1"));

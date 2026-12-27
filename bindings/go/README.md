@@ -240,9 +240,9 @@ application transactions.
 Use `OpenWithOptions` with `OpenOptions{ReadOnly: true}` for read-only handles,
 and `SetBusyTimeout` to choose how long a call waits for another handle. A
 file database opened without a busy timeout waits up to 10 seconds. A
-transaction that conflicts with another handle's commit fails with
-`StatusConflict`, and waiting does not help: roll back and run all of it
-again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
+transaction that conflicts with another handle's commit, one to a file it used
+or one that changed a table in any file, fails with `StatusConflict`, and waiting
+does not help: roll back and run all of it again. `docs/concurrency.md` lists, per lock error, whether to wait or retry.
 
 A result may hold a code this module does not know, from a newer native
 library. Where the value cannot be used without knowing it, the call returns an

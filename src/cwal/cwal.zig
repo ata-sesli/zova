@@ -7608,7 +7608,7 @@ pub const Conn = struct {
         }
         if (closed and fault.mutated("absent-stamp-unread")) return null;
         const live = &page.live[i];
-        if (@atomicLoad(u32, &page.layout, .seq_cst) != snap_layout or !live.known()) return null;
+        if (!hasLive(@atomicLoad(u32, &page.layout, .seq_cst)) or !live.known()) return null;
         return live.shows(now);
     }
 
@@ -8148,7 +8148,7 @@ pub const Conn = struct {
             // (`changedStores`).
             const page = conn.snap.?;
             @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
-            if (@atomicLoad(u32, &page.layout, .seq_cst) == snap_layout and !fault.mutated("live-by-repair")) voidLive(page);
+            if (hasLive(@atomicLoad(u32, &page.layout, .seq_cst)) and !fault.mutated("live-by-repair")) voidLive(page);
             try conn.syncSnap();
         }
         for (0..max_members) |i| {

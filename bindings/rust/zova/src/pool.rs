@@ -51,9 +51,9 @@ impl PoolOptions {
 /// Writer handles and read-only reader handles on one database file.
 ///
 /// Every handle is opened from the same path, options, extensions and
-/// plugins. A writer's `begin` is optimistic: it
-/// waits for nothing, and when another writer committed a change the
-/// transaction read or wrote first, a statement or the commit fails with
+/// plugins. A writer's `begin` is optimistic: it waits for nothing. When
+/// another writer has since committed to a member that the transaction used,
+/// or changed a table in any member, a statement or the commit fails with
 /// [`Status::Conflict`](crate::Status::Conflict) until the transaction is
 /// rolled back; `begin_immediate` reserves every member instead. The pool
 /// closes when the last clone and the last checked-out handle are dropped.

@@ -283,9 +283,9 @@ try {
 ```
 
 The binding preserves Zova's status name, numeric status, and native message.
-A transaction that conflicts with another handle's commit throws with
-`code === "ZOVA_CONFLICT"`, and waiting does not help: roll back and run all of
-it again. `docs/concurrency.md` lists, per lock error, whether to wait or
+A transaction that conflicts with another handle's commit, one to a file it used
+or one that changed a table in any file, throws with `code === "ZOVA_CONFLICT"`,
+and waiting does not help: roll back and run all of it again. `docs/concurrency.md` lists, per lock error, whether to wait or
 retry.
 
 A result may hold a code this package does not know, from a newer native

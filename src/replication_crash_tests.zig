@@ -6608,7 +6608,8 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
     // The claim of the store forgets the stamps too, unless the other set's
     // main had this one's path. Without that (`changed-elsewhere`), the repair
     // alone has to.
-    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair", "changed-elsewhere,live-by-repair" }, 0..) |mutation, n| {
+    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair", "changed-elsewhere,live-by-repair" }, 0..) |mutation, n| for ([_]u32{ cwal.snap_layout, 11 }) |layout| {
+        errdefer std.debug.print("#631 {s}, layout {d}\n", .{ mutation, layout });
         // Dead at each step of recording the store as this set's again, and
         // just after it.
         var refused: usize = 0;
@@ -6616,6 +6617,8 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
             var t: ResetScenario = undefined;
             try t.init(&context);
             defer t.deinit();
+            // 2.0.0-alpha.3 may have used the set last (#546).
+            try setLayout(t.s.a, layout);
             var buffer: [24]u8 = undefined;
             const j = t.job();
             _ = runChild(&.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_CRASH_TAG", reset_tags }, try crashAtEnv(&buffer, at) }, &j);
@@ -6629,7 +6632,17 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
             }
         }
         try testing.expectEqual(n >= 2, refused != 0);
-    }
+    };
+}
+
+/// Make the shared page of a set that no process has open look as if a release
+/// with this layout wrote it.
+fn setLayout(main: [:0]const u8, layout: u32) !void {
+    var buffer: [1024]u8 = undefined;
+    const fd = try cwal.os.open(try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-snap", .{main}, 0), .{ .access = .read_write });
+    defer cwal.os.close(fd);
+    const bytes = std.mem.asBytes(&layout);
+    try testing.expectEqual(@as(isize, bytes.len), @as(isize, @intCast(cwal.os.pwrite(fd, bytes, bytes.len, @offsetOf(cwal.SnapPage, "layout")))));
 }
 
 test "#716 a store's marker of 0 without another database's record: the set stays refused" {
