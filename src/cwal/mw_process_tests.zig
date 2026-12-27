@@ -4203,7 +4203,7 @@ test "mw K9 a rebuild of a wal-index made anew is killed over a dead commit (#41
     try directed("K9 one header copy", 3, unfinishedRebuild(.one_copy, 1), &.{.declared}, recovery);
     try directed("K9 header only", 3, unfinishedRebuild(.header, 1), &.{.declared}, either);
     try directed("K9 read marks set", 3, unfinishedRebuild(.marked, 1), &.{.declared}, either);
-    try directed("K9 half a page, closed set", 3, halfPage(.unfinished), &.{.declared}, recovery);
+    try directedOutside("K9 half a page, closed set", 3, halfPage(.unfinished), &.{.declared}, recovery);
     try directed("K9 limited checkpoint", 3, unfinishedRebuild(.limited, 3), &.{.declared}, either);
     try directed("K9 header only, nothing copied", 3, unfinishedRebuild(.header, 0), &.{.declared}, &.{.{ .mode = .declared, .mutate = "rebuild-no-vouch" }});
     try directed("K9 limited checkpoint, nothing copied", 3, unfinishedRebuild(.limited, 0), &.{.declared}, &.{});
@@ -4215,7 +4215,7 @@ test "mw K3 an outside checkpoint of a dead commit cut the file (#416)" {
 
 test "mw K7 an outside checkpoint of a dead commit is killed within a page (#416)" {
     try directed("K7 half a page", 3, halfPage(.open), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
-    try directed("K7 half a page, closed set", 3, halfPage(.closed), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
+    try directedOutside("K7 half a page, closed set", 3, halfPage(.closed), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
 }
 
 test "mw K8 recovery cannot read the database file (#416)" {
