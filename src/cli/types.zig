@@ -605,6 +605,11 @@ pub const DiagnosticReport = struct {
     /// at most `issue_limit` of them. Each is counted in
     /// `severity_counts.warning`.
     check_constraint_warnings: []CheckConstraintWarning = &.{},
+    /// Warnings, not issues: the tables whose indexes `check --deep` could
+    /// not compare with their rows, because an index uses a function that
+    /// only the application has (#802). Each is counted in
+    /// `severity_counts.warning`.
+    index_warnings: []CheckConstraintWarning = &.{},
 
     pub const EpochMismatchWarnings = struct {
         object: bool = false,
@@ -644,6 +649,8 @@ pub const DiagnosticReport = struct {
         allocator.free(self.issues);
         for (self.check_constraint_warnings) |*warning| warning.deinit(allocator);
         allocator.free(self.check_constraint_warnings);
+        for (self.index_warnings) |*warning| warning.deinit(allocator);
+        allocator.free(self.index_warnings);
     }
 };
 

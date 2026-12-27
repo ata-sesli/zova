@@ -800,9 +800,10 @@ create table _zova_bound_stores (
   its epoch, such as `listStores`, unless the epoch is only too large. The error
   names the store. To repair a missing or invalid epoch, unbind the store and
   bind it again: that sets the epoch to 0 and keeps the store's data.
-  `zova check` runs SQLite's `quick_check` first. When that fails, the file has
-  more damage than its epoch, and `check` reports the failure without reading
-  the epochs or naming the store.
+  `zova check` runs SQLite's `quick_check` first, and `zova check --deep` its
+  `integrity_check`. When that fails, the file has more damage than its epoch,
+  and `check` reports the failure without reading the epochs. `check --deep`
+  names the damaged file.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind
