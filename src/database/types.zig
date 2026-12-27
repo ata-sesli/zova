@@ -67,7 +67,13 @@ pub const MigrationStep = struct {
     /// old one. A row that the old table lost, and only its indexes still
     /// show, would be gone without an error, so `checkStagedCopy` always
     /// checks a file with one of these tables first.
-    rebuilds: []const []const u8 = &.{},
+    rebuilds: []const Table = &.{},
+    /// Tables that keep their rows and indexes and get other columns.
+    alters: []const Table = &.{},
+
+    /// A table that the step changes, and the statement that creates it as
+    /// the step leaves it.
+    pub const Table = struct { table: []const u8, sql: [:0]const u8 };
 };
 
 pub const bound_object_store_role = "object_store";
@@ -431,6 +437,44 @@ pub const RelocateResult = struct {
     /// close left commits in the store's WAL.
     unproven: u32 = 0,
 };
+
+/// Options for `Database.dropLostStores`.
+pub const DropLostStoresOptions = struct {
+    /// As `OpenOptions.busy_timeout_ms`.
+    busy_timeout_ms: u32 = 0,
+    /// The caller gives up all data of the stores. False: the call fails with
+    /// `InvalidArgument` and changes nothing.
+    confirm_data_loss: bool = false,
+    /// What becomes of the prepared transactions that are in the way of the
+    /// removal, one entry per transaction. Others may be listed too.
+    prepared: []const PreparedChoice = &.{},
+    /// The present paths of stores that are not lost, but whose files were
+    /// moved, renamed or changed outside Zova, as for
+    /// `Database.relocateStores`.
+    moves: []const @import("bound_stores.zig").StoreMove = &.{},
+};
+
+/// Result of `Database.dropLostStores`.
+pub const DropLostStoresResult = struct {
+    /// The removed stores with their recorded paths; `epoch` is 0.
+    dropped: @import("bound_stores.zig").BoundStoreRows,
+    /// As `RelocateResult.unproven`, for `DropLostStoresOptions.moves`.
+    unproven: u32 = 0,
+
+    pub fn deinit(self: *DropLostStoresResult, allocator: std.mem.Allocator) void {
+        self.dropped.deinit(allocator);
+    }
+};
+
+/// One prepared transaction and its coordinator's decision, for
+/// `DropLostStoresOptions.prepared`.
+pub const PreparedChoice = struct {
+    xid: [16]u8,
+    decision: PreparedDecision,
+};
+
+/// A coordinator's decision for a prepared transaction (#410).
+pub const PreparedDecision = enum { commit, abort };
 
 pub const ExtensionOpenMode = enum {
     enforce,

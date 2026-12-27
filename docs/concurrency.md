@@ -161,6 +161,7 @@ These errors report a conflict with another handle:
 | Error | Where it occurs | Waits for the busy timeout | Transaction afterwards | What to do |
 | --- | --- | --- | --- | --- |
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
+| Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit | No | See the second table below | See the second table below |
 
@@ -202,8 +203,8 @@ What each of the errors of the commit protocol means:
 | --- | --- |
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. If a query of an ended transaction is still open, finish or close it first ([overlapping statements](#statements-that-overlap-on-one-handle)). |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
-| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion, and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it says that a store was changed or replaced outside Zova, see [a store file that was replaced](#a-store-file-that-was-replaced). If it says that another database's bind reset a store's commit marker, copy out what the files hold with `zova salvage`. If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
-| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back, or copy out what this database holds with `zova salvage`, which leaves that store out and names it. If the message says that one database is a file copy of the other, see [a file copy of the main database](#cross-file-commit-protocol). A bind returns it for a store that another database still lists: unbind it there first. |
+| `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion (if the message says so, promote the standby again instead), and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it says that a store was changed or replaced outside Zova, see [a store file that was replaced](#a-store-file-that-was-replaced). If it says that another database's bind reset a store's commit marker, copy out what the files hold with `zova salvage`. If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
+| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back (if the copy has another modification time, [accept it](#a-store-file-that-was-replaced) with `zova relocate-stores`), or copy out what this database holds with `zova salvage`, which leaves that store out and names it. If the message says that one database is a file copy of the other, see [a file copy of the main database](#cross-file-commit-protocol). A bind returns it for a store that another database still lists: unbind it there first. |
 
 ## Bound stores
 
@@ -266,6 +267,10 @@ A CWAL set whose store files were moved or renamed does not open until `zova
 relocate-stores` (`Database.relocateStores`, `zova_database_relocate_stores`)
 has saved their new paths; see
 [Optional Bound Stores](../README.md#optional-bound-object-vector-and-graph-stores).
+The open fails with `NotZovaDatabase`, also while another handle has the set
+open, and creates no file. If a process died after its last commit, the open
+fails with `CommitSetNeedsRepair` until the file is back. The message names the
+store and its recorded path in both cases.
 While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.
@@ -275,42 +280,192 @@ backup of the whole set from before the loss is the best way back. Without one,
 `zova salvage` copies what the other files hold into a new database, and names
 each store that has no file, with its path, under `missing_stores`. The files
 may disagree about the last commit that wrote more than one of them. A
-replication source is refused.
+replication source is refused; remove the lost store first.
+
+### Removing a lost store
+
+`zova drop-lost-stores <main.zova> <kind>-store:<name>... --confirm-data-loss
+[--relocate <kind>-store:<name>=<path>]... [--commit-prepared <id> |
+--abort-prepared <id>]...`
+(`Database.dropLostStores`, `zova_database_drop_lost_stores`) removes stores
+whose files are lost from a CWAL set, so that the set opens again. Without the
+confirmation the call fails with `InvalidArgument` and changes nothing. What you
+lose:
+
+- all data of the stores, also commits that were only in their WAL files;
+- the other half of past commits that wrote a lost store and another file: that
+  part stays, so these commits are no longer whole;
+- the target of every reference to an object, a vector or a graph node in a lost
+  store. The references stay in the other files, and Zova cannot find them.
+
+Name every store that has no file in one call: one that is left out makes it fail
+like an open. No other handle may have the set open (`Busy`). The call reads,
+changes and deletes nothing at the recorded path of a lost store. All stores go
+in one commit, together with the new paths and the decisions below. If the
+process ends before that commit, the set is as it was, and the call can be made
+again; after it the stores are gone, and a second call fails with
+`BoundStoreNotFound`, and the set opens; the exception is described below the
+table. What such a call left over, the files of prepared
+transactions that it resolved, the next open for writing cleans up.
+
+| State of the set | Result |
+| --- | --- |
+| A file is at the recorded path of the store | `BoundStoreExists`: the store is not lost |
+| A prepared transaction wrote the lost store, or holds main | `Busy`, which names it, unless the call has [the decision for it](#prepared-transactions-of-a-lost-store) |
+| A prepared transaction holds another store, and the newest commit over several files that wrote it wrote the lost store too | The same |
+| Another prepared transaction, also one that only read the lost store | Allowed. It stays prepared, unless the call has the decision for it, and does not keep a store out that is bound later |
+| A replication source | Allowed. The history is interrupted: [mint a new one](replication.md#unsupported-cases) and create the standbys again |
+| A standby | `ReplicationStandby`: create it again from a new export |
+| Another store was changed or replaced outside Zova | `CommitSetNeedsRepair`: put that store's own file back, or accept its file with `--relocate` and its present path |
+| Another store was moved | Name its new path with `--relocate` |
+
+`--relocate` follows the rules of `zova relocate-stores`, also about older copies
+([below](#a-store-file-that-was-replaced)). One case differs: a crash interrupted
+a commit that wrote several files, and the named file lacks that commit. If the
+file is as the last clean close left it, the commit is rolled back, as an open
+does it. Otherwise it could be an older copy of a store that had the commit, and
+the call fails with `CommitSetNeedsRepair`. If you know that it is the store's
+own file, put it at its recorded path, remove the lost store without
+`--relocate`, and then use `zova relocate-stores`.
+
+Two things are saved right before the commit that removes the stores: that a
+source's history is interrupted, and that a changed file which `--relocate`
+accepts is the store's file now. When the call fails or the process ends between
+the two, the set still has its stores, but the history is interrupted already,
+and an open may not refuse that file any more. A call that is refused, for one
+of the reasons in the table for example, changes neither. Make the same call
+again to finish: it does not interrupt the history a second time.
+
+A call that is refused can have rolled back a commit that a crash had
+interrupted, as an open does before it looks at the stores. Its message says so
+then, instead of "nothing was changed"; the stores are still in the set.
+
+If a promoted set still has the paths that the promotion gave its stores, and the
+process ends right after the commit, the next open can fail because a store that
+the call moved is looked for at its former path. Then name its new path with
+`zova relocate-stores`. The message of the second call, which fails with
+`BoundStoreNotFound`, says this too.
+
+Check first that the file is lost, and not on a disk that is not mounted: Zova
+cannot tell the difference. If the file comes back later, the set ignores it.
+Files that were left beside the lost one, such as a `-wal` file, stay there;
+remove them yourself, or move them away before you create a store at that path.
+
+#### Prepared transactions of a lost store
+
+A transaction that was prepared before the loss waits for its coordinator's
+decision, and it can be resolved no more while its set does not open. Give the
+decision to the call that removes the store: `--commit-prepared <id>` or
+`--abort-prepared <id>`, with the id as `zova info` prints it, 32 hexadecimal
+digits (`prepared` in the APIs). Without it, the call fails with `Busy`, changes
+nothing, and its message names every transaction that is in the way.
+
+- Ask the coordinator first. An abort of what it has committed elsewhere, or a
+  commit of what it has aborted, cannot be taken back.
+- A commit keeps only what the transaction wrote outside the lost stores. The
+  call saves that part, and the outcome, in the same commit that removes the
+  stores: after a crash either all of it is there or nothing.
+- The outcome is recorded in the main file. `resolvePrepared`, `preparedOutcome`
+  and `forgetPrepared` find it there. As always, a backup starts without the
+  outcomes of prepared transactions.
+- When the transaction was committed before the loss, but the record of that
+  was in the lost store, the other files that it wrote show it: an abort is
+  refused, and a commit does not save the data a second time. If the
+  transaction wrote only the lost store, nothing is left that shows it, and
+  the call records the decision that you give.
+
+A decision against the recorded outcome, or for an id that the set does not have,
+fails with `InvalidArgument`.
 
 ### A store file that was replaced
 
 An older copy of a store file, from a file backup for example, has the right
-identity, and nothing in the main file says which commits the store had. When
-the last handle of a set closes, Zova therefore records the size and the
-modification time of each file in `<main>-cwal-snap`. The next open fails with
-`CommitSetNeedsRepair`, names the store and changes nothing if the set was
-closed cleanly, the main file is as it was left, and the store's file has
+identity, and nothing in the main file says which commits the store had. Zova
+therefore records the size and the modification time of each file in
+`<main>-cwal-snap`, at each checkpoint of the file and when the last handle of
+the set closes. The first open after that, also after a process that had the
+set open was killed, fails with `CommitSetNeedsRepair`, names the store and
+changes nothing if the main file is as Zova left it, and the store's file has
 another size or modification time. That also happens when another program
 wrote to the store, and when the same contents were copied there again without
-their modification time. A renamed file, a file whose rights changed, and a
-whole set that was restored together are accepted.
+their modification time. A renamed file and a file whose rights changed are
+accepted. So is a whole set that was restored together, unless the copies kept
+their modification times, the main file did not change since the backup, and
+the files that Zova keeps beside the set (`-wal`, `-cwal-snap`) were left in
+place: delete those first, or restore the whole directory.
+
+After a kill, a store can be refused although it lost nothing: another SQLite
+program that opens it, even only to read, copies the commits of the store's WAL
+into the file when it closes.
+
+2.0.0-alpha.2 can record a wrong time: a handle was open while another one
+unbound a store and then bound or split another, ran nothing afterwards and
+closed last. The next open then refuses the new store, in this release too,
+although nothing replaced its file. Accept it as below.
 
 Put the store's own file back. If the file at the path is the one to use,
 accept it with `zova relocate-stores` and its present path. Name every store
 that was changed: a relocation that leaves one out fails too, names it and
-changes nothing. The commits that an accepted file lacks are gone; the command
-cannot tell and prints `proven=false`. On a replication source, a store
-accepted that way, at its present or at a new path, interrupts the history:
+changes nothing. If the relocation is killed, repeat it.
+
+The check stays until the store is back: an open or a command that fails
+because the file is missing or cannot be used, such as `zova doctor`, does not
+end it.
+
+If the changed file has a WAL with commits beside it (`<store>-wal`, or
+`<store>-zwal` with replication), at its recorded path or at a new one, the
+relocation fails with `CommitSetNeedsRepair`, names the WAL and changes nothing.
+The commits may belong to another copy of the store, and would then damage this
+one. Zova cannot tell:
+
+- Best, put the store's own file back **together with its own WAL and its
+  modification time** (`mv`, or `cp -p`). Such a file is not a changed one, and
+  is accepted at its recorded path and by a relocation to a new one.
+- To use this file **without those commits**, an older copy for example, move
+  the WAL away and relocate again. The commits are gone from the set then.
+- If this is the store's own file with its own WAL, and only its modification
+  time is lost, close every program that uses the set, delete
+  `<main>-cwal-snap`, and open the set, or relocate the store if it was also
+  moved. Zova creates the file again. Be sure of it: without the file no check
+  stops an older copy, which the WAL then damages.
+
+A relocation also fails, with `CommitSetNeedsRepair`, if the last commit
+that the file lacks wrote other files too: then only the store's own file, or a
+backup of the whole set, helps. The commits that an accepted file lacks are
+gone; the command cannot tell and prints `proven=false`. On a replication
+source, a store accepted that way, at its present or at a new path, interrupts
+the history:
 [mint a new one](replication.md#unsupported-cases) and create the standbys
 again. A standby cannot accept a file; create it again.
 
 An open does **not** detect:
 
-- a store file replaced after a power loss, or after a process that had the set
-  open was killed. If the store's last commit also wrote another file, recovery
-  can take it for an interrupted one and discard it in the other files too;
+- some store files replaced after a power loss. If the store's last commit also
+  wrote another file, recovery can take it for an interrupted one and discard it
+  in the other files too;
+- a store file replaced after a process was killed during a checkpoint of that
+  file, and any store file replaced after one was killed during a checkpoint of
+  the main file, or while it enabled or disabled replication, **if the set was
+  not opened in between**. The first open that finds no other process using the
+  set brings the check back when it has recovered the files, also a read-only
+  one. It does not if it is killed before that, or cannot write and sync the
+  files. While another process still has the set open, the check stays off until
+  the next complete checkpoint of the file;
+- a store file replaced after a kill or a power loss, if the store was bound or
+  relocated and neither a checkpoint of the store, a clean close nor such an
+  open followed;
+- a store file deleted or replaced while a program has the set open;
 - an older copy that was given the recorded size and modification time;
 - a replacement made while the main file had another name, or before the first
   open after a change of its path, except on a replication source: Zova may have
-  written the store under the other name;
+  written the store under the other name. A relative path, a symbolic link and
+  another letter case, where the file system ignores it, are the same path;
 - the main file replaced as well, by a copy of another age;
 - any replacement if `<main>-cwal-snap` was deleted, if the set was last closed by
-  2.0.0-alpha.1, or if that close left commits in a file's WAL.
+  2.0.0-alpha.1, or last used by a process of 2.0.0-alpha.2 or earlier that was
+  killed;
+- an older copy of a missing store, if 2.0.0-alpha.2 tried to open the set, or
+  ran a command on it, while the store was missing.
 
 Copy and restore a set only as a whole, with `zova backup`.
 
@@ -360,7 +515,11 @@ Commits cost the same as without the protocol, and opening a database costs more
 [What CWAL costs](#what-cwal-costs).
 
 - **Opening** needs no option: open detects a CWAL set. A handle opened
-  with busy timeout 0 waits up to 10 seconds for a lock.
+  with busy timeout 0 waits up to 10 seconds for a lock. While another handle
+  has the set to itself, for `zova relocate-stores` or `zova drop-lost-stores`,
+  to switch replication on or off, or to promote a standby, an open waits until
+  that call is done, however long it takes. An open of the standby itself,
+  read-only or to apply or promote it, returns `Busy` instead.
 - **Writers.** A CWAL set admits 64 read-write handles at once, in any
   number of processes; the next read-write open fails with a busy error that
   names the limit. Read-only handles are unlimited and run beside the
@@ -402,8 +561,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   `MemberOwned`.
 - **A store belongs to one database.** A bind of a store file that another
   database still lists fails with `MemberOwned`, names both files and changes
-  neither, whether that database is open, closed or crashed. Unbind the store
-  there first. If that database crashed during an unbind, it may not be
+  neither, whether that database is open, closed or crashed, and an open of
+  that database does not notice the attempt. Unbind the store there first. If that database crashed during an unbind, it may not be
   certain whether it still lists the store: open it once, close it, and bind
   the store again. The bind goes ahead only if nothing exists at that
   database's path any more. A file there that cannot be read, or that is not
@@ -415,6 +574,12 @@ Commits cost the same as without the protocol, and opening a database costs more
   it again, unbind the store from the other database and put a backup of the
   store at its path, or copy the rest with `zova salvage`, which names the
   store as left out.
+- **A store that is being bound.** From the moment a bind has found the store
+  free until it has recorded the new owner, nothing shows whose the store is.
+  An open, `zova relocate-stores`, another bind, or a handle that attaches the
+  store waits then, up to the busy timeout, and fails with `Busy` after that.
+  If the store's record names another existing database by then, it fails with
+  `MemberOwned` instead, as below.
 - **A store that another database bound since.** The first database leaves
   the store's files alone. It opens without the store if only an interrupted
   bind or a finished unbind still names it, and fails with `MemberOwned`

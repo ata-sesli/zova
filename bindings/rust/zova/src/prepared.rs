@@ -76,6 +76,15 @@ pub enum PreparedDecision {
     Abort,
 }
 
+impl PreparedDecision {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
+            Self::Abort => zova_sys::ZOVA_PREPARED_ABORT,
+        }
+    }
+}
+
 /// A prepared transaction's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -382,10 +391,7 @@ pub(crate) fn raw_resolve_prepared(
     check: impl FnOnce(i32) -> Result<()>,
 ) -> Result<PreparedResolution> {
     let raw = raw_xid(xid);
-    let code = match decision {
-        PreparedDecision::Commit => zova_sys::ZOVA_PREPARED_COMMIT,
-        PreparedDecision::Abort => zova_sys::ZOVA_PREPARED_ABORT,
-    };
+    let code = decision.code();
     let mut out = zova_sys::zova_prepared_resolution {
         struct_size: struct_size::<zova_sys::zova_prepared_resolution>(),
         outcome: zova_sys::ZOVA_PREPARED_OUTCOME_UNKNOWN,

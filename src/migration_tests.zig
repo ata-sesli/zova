@@ -1699,16 +1699,17 @@ test "migrateDatabase cleans every created file when migration fails mid-flight"
     try copyFixtureInto(source_path, "format-9.zova");
 
     // Inject a mid-step fault: the staged main's version update touches
-    // _zova_meta, where this trigger aborts the step after KV creation. The
-    // trigger lives only in this throwaway copy; installing it changes the
-    // copy's bytes, so the preservation baseline is taken after injection.
+    // _zova_meta, where this index fails the step after KV creation, because
+    // the version '10' counts as equal to the magic (a trigger does not fire
+    // there, #807). The index lives only in this throwaway copy; installing
+    // it changes the copy's bytes, so the preservation baseline is taken
+    // after injection.
     {
         var raw = try sqlite.Database.open(source_path);
         defer raw.deinit();
         try raw.exec(
-            \\create trigger migration_fault before update on _zova_meta
-            \\when new.value = '10' and old.key = 'format_version'
-            \\begin select raise(abort,'injected migration failure'); end
+            \\create unique index migration_fault
+            \\on _zova_meta (case when key = 'magic' or value = '10' then 1 end)
         );
     }
     const source_before = try fileSha256(source_path);

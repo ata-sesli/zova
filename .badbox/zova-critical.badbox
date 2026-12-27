@@ -308,13 +308,13 @@ rule zig/marker-reset-without-list-check for zig {
   find code(db, sql) `db.exec(sql)`
   where text(sql) matches "insert or replace into _zova_cwal_marker values \\(0, 0, 0\\)"
   where group lacks any {
-    code(conn, slot, path) `refuseListedStore(conn, slot, path)`
+    code(conn, slot, path) `claimStore(conn, slot, path)`
   }
   group by nearest callable
   when count > 0
   report {
     severity warning
-    message "Another database may still list the store; call `refuseListedStore` before resetting its marker"
+    message "Another database may still list the store; call `claimStore` before resetting its marker"
     evidence "markers reset without the check"
   }
 }
@@ -460,6 +460,23 @@ rule zig/migration-steps-unchecked for zig {
   }
 }
 
+# #807: a step renamed one of Zova's tables, and SQLite rewrote the application's
+# views, triggers and foreign keys to the old table, which the step dropped.
+rule zig/migration-step-rewrites-names for zig {
+  summary "A format step runs with SQLite's rewriting of names on"
+  find code(args...) `step.apply(args)`
+  where group lacks any {
+    code(db) `AppNames.keep(db)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A table rename in a step changes the application's schema and breaks it; call `AppNames.keep` before the transaction"
+    evidence "format steps that can rewrite the application's schema"
+  }
+}
+
 # #760: a store file got its schema under its final name. A process death left a
 # half-made file there, which no open accepted and no create replaced.
 rule zig/new-file-under-final-name for zig {
@@ -489,6 +506,25 @@ rule zig/existing-file-opened-unchecked for zig {
     severity warning
     message "SQLite deletes the WAL beside an empty file; use filesystem.openExisting or attachExisting"
     evidence "unchecked opens of an existing file"
+  }
+}
+
+# #805: a file that a caller named as a source was opened with plain SQLite,
+# which copied its WAL into it at close. In a set whose writer had died, main
+# kept its part of a commit that the stores do not have.
+rule zig/source-opened-checkpoints for zig {
+  summary "A source file is opened so that closing it copies its WAL into it"
+  find code(path) `sqlite.Database.open(path)`
+  where text(path) matches "^(source|store)_path$"
+  where group lacks any {
+    code(db) `filesystem.keepWal(db)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call filesystem.keepWal before the first read and filesystem.closeUnchanged at the end"
+    evidence "sources opened without keepWal"
   }
 }
 
@@ -704,6 +740,14 @@ test zig/migration-steps-unchecked "accepts steps after the check" {
   input "fixtures/good.zig"
   expect findings 0
 }
+test zig/migration-step-rewrites-names "reports a step without the setting" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-step-rewrites-names "accepts a step with the setting" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
 test zig/new-file-under-final-name "reports a schema written under the final name" {
   input "fixtures/bad.zig"
   expect findings 1
@@ -717,6 +761,14 @@ test zig/existing-file-opened-unchecked "reports an existing file opened through
   expect findings 1
 }
 test zig/existing-file-opened-unchecked "accepts openExisting and attachExisting" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/source-opened-checkpoints "reports a source that its close would change" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/source-opened-checkpoints "accepts a source that keeps its WAL" {
   input "fixtures/good.zig"
   expect findings 0
 }

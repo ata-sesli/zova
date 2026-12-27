@@ -977,8 +977,12 @@ const Scenario = struct {
     }
 
     /// A refused set: opening it is refused too, and every member still has
-    /// every transaction that was acknowledged.
+    /// every transaction that was acknowledged. As in `directedOutside`, the
+    /// open leaves out the check that comes before what the scenario is about.
     fn checkRefused(sc: *Scenario) !void {
+        const saved = cwal.fault.mutate;
+        cwal.fault.mutate = "live-unseen";
+        defer cwal.fault.mutate = saved;
         var paths: Paths = .{};
         paths.fill(sc.dir, sc.members);
         if (cwal.Conn.open(paths.slice(), .{ .mode = .cwal, .role = .reader })) |conn| {
@@ -3877,6 +3881,20 @@ const Run = struct { mode: Strategy, mutate: []const u8 = "" };
 /// Run `body` without a mutation in each of `modes` (no violation allowed)
 /// and once per entry of `defects` (a violation required).
 fn directed(comptime title: []const u8, members: usize, body: fn (*Scenario) anyerror!void, modes: []const Strategy, defects: []const Run) !void {
+    return directedWith("", title, members, body, modes, defects);
+}
+
+/// `directed` for a set of which only processes that died and a connection
+/// outside the protocol used a member. The set would not open: a store's file
+/// that something else wrote after a death is refused (#631, and the test
+/// "#631 limits" of `database_store_file_safety_tests.zig`). What these
+/// scenarios are about comes after that check, which they leave out.
+fn directedOutside(comptime title: []const u8, members: usize, body: fn (*Scenario) anyerror!void, modes: []const Strategy, defects: []const Run) !void {
+    return directedWith("live-unseen", title, members, body, modes, defects);
+}
+
+/// `directed` with the mutations `always` in every run.
+fn directedWith(comptime always: []const u8, comptime title: []const u8, members: usize, body: fn (*Scenario) anyerror!void, modes: []const Strategy, defects: []const Run) !void {
     if (!cwal.hooks) return error.SkipZigTest;
     // Debugging aids: MW_ONLY=<title substring> runs only matching
     // scenarios; MW_KEEP=1 keeps each run's directory; MW_VERBOSE=1 prints
@@ -3896,7 +3914,9 @@ fn directed(comptime title: []const u8, members: usize, body: fn (*Scenario) any
         n += 1;
     }
     for (runs[0..n]) |run| {
-        const s = try Scenario.create(members, run.mode, run.mutate);
+        var buf: [64]u8 = undefined;
+        const comma = if (always.len > 0 and run.mutate.len > 0) "," else "";
+        const s = try Scenario.create(members, run.mode, try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ always, comma, run.mutate }));
         defer s.destroy();
         try body(s);
         try s.finish();
@@ -4157,12 +4177,12 @@ test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
 }
 
 test "mw H6 an outside checkpoint of the torn commit keeps its value (#416)" {
-    try directed("H6 outside checkpoint", 3, healOutsideCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "attempted-unchecked" }});
+    try directedOutside("H6 outside checkpoint", 3, healOutsideCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "attempted-unchecked" }});
 }
 
 test "mw K1 an outside checkpoint of a dead commit is killed (#416)" {
     inline for (.{ Header.torn, .intact, .backfilled }) |h| inline for (.{ 0, 1, 2, 3 }) |n| {
-        try directed(std.fmt.comptimePrint("K1 {s} header, {d} pages", .{ @tagName(h), n }), 3, killedCheckpoint(h, n), &.{.declared}, if (n == 0)
+        try directedOutside(std.fmt.comptimePrint("K1 {s} header, {d} pages", .{ @tagName(h), n }), 3, killedCheckpoint(h, n), &.{.declared}, if (n == 0)
             &.{}
         else if (h == .backfilled and n < 3)
             &.{.{ .mode = .declared, .mutate = "fence-keep-backfill" }}
@@ -4173,8 +4193,8 @@ test "mw K1 an outside checkpoint of a dead commit is killed (#416)" {
 
 test "mw K2 fence recovery beside a live checkpoint from outside (#416)" {
     try directed("K2 live checkpoint", 3, liveCheckpoint, &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
-    try directed("K2 scanned checkpoint", 3, scannedCheckpoint(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
-    try directed("K2 scanned checkpoint, snapshot read", 3, scannedCheckpoint(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+    try directedOutside("K2 scanned checkpoint", 3, scannedCheckpoint(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
+    try directedOutside("K2 scanned checkpoint, snapshot read", 3, scannedCheckpoint(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "fence-no-ckpt-lock" }});
 }
 
 test "mw K6 a wal-index made anew over a copied dead commit (#416)" {
@@ -4187,7 +4207,7 @@ test "mw K9 a rebuild of a wal-index made anew is killed over a dead commit (#41
     try directed("K9 one header copy", 3, unfinishedRebuild(.one_copy, 1), &.{.declared}, recovery);
     try directed("K9 header only", 3, unfinishedRebuild(.header, 1), &.{.declared}, either);
     try directed("K9 read marks set", 3, unfinishedRebuild(.marked, 1), &.{.declared}, either);
-    try directed("K9 half a page, closed set", 3, halfPage(.unfinished), &.{.declared}, recovery);
+    try directedOutside("K9 half a page, closed set", 3, halfPage(.unfinished), &.{.declared}, recovery);
     try directed("K9 limited checkpoint", 3, unfinishedRebuild(.limited, 3), &.{.declared}, either);
     try directed("K9 header only, nothing copied", 3, unfinishedRebuild(.header, 0), &.{.declared}, &.{.{ .mode = .declared, .mutate = "rebuild-no-vouch" }});
     try directed("K9 limited checkpoint, nothing copied", 3, unfinishedRebuild(.limited, 0), &.{.declared}, &.{});
@@ -4199,7 +4219,7 @@ test "mw K3 an outside checkpoint of a dead commit cut the file (#416)" {
 
 test "mw K7 an outside checkpoint of a dead commit is killed within a page (#416)" {
     try directed("K7 half a page", 3, halfPage(.open), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
-    try directed("K7 half a page, closed set", 3, halfPage(.closed), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
+    try directedOutside("K7 half a page, closed set", 3, halfPage(.closed), &.{.declared}, &.{.{ .mode = .declared, .mutate = "whole-page-only" }});
 }
 
 test "mw K8 recovery cannot read the database file (#416)" {
@@ -4238,11 +4258,11 @@ test "mw S1 a read of a dead commit's window beside an outside checkpoint (#416)
 }
 
 test "mw S2 a read opens a finished commit's window beside an outside checkpoint (#416)" {
-    try directed("S2 finished window", 3, openFinished, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
+    try directedOutside("S2 finished window", 3, openFinished, &.{.declared}, &.{.{ .mode = .declared, .mutate = "ckpt-past-cut" }});
 }
 
 test "mw S3 a commit overtakes a read's open beside an outside checkpoint (#416)" {
-    try directed("S3 overtaken open", 3, openOvertaken, &.{.declared}, &.{
+    try directedOutside("S3 overtaken open", 3, openOvertaken, &.{.declared}, &.{
         .{ .mode = .declared, .mutate = "ckpt-past-cut-late" },
         .{ .mode = .declared, .mutate = "ckpt-race-skips" },
     });
@@ -4281,7 +4301,9 @@ test "mw P2 outside work on a store no live handle has mapped (#416)" {
 
 test "mw P3 outside work on a closed set with a torn commit (#416)" {
     try directed("P3 a write", 3, outsideAfterAll(.write), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,no-backfill-check" }});
-    try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok" }});
+    // Recovery looks again after it dropped a commit (#630), and would refuse
+    // what the VACUUM left at once.
+    try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,recovered-once" }});
 }
 
 test "mw R6 an outside checkpoint during recovery's truncation is kept out (#528)" {
@@ -4320,13 +4342,13 @@ test "mw P5 outside work after a dead commit on an unmapped store alone (#416)" 
     const unsettled: []const Run = &.{.{ .mode = .declared, .mutate = "solo-cut-unsettled,no-attempted-heal" }};
     inline for (.{ .read, .write, .truncate }) |work| {
         const name = "P5 a " ++ @tagName(@as(Work, work));
-        try directed(name, 3, soloUnmapped("phase2", work, false), &.{.declared}, &.{});
+        try directedOutside(name, 3, soloUnmapped("phase2", work, false), &.{.declared}, &.{});
         // After the truncation the live header shows t1 (`takeCut`).
-        try directed(name ++ ", the connection stays", 3, soloUnmapped("phase2", work, true), &.{.declared}, if (work == .truncate) &.{} else unsettled);
+        try directedOutside(name ++ ", the connection stays", 3, soloUnmapped("phase2", work, true), &.{.declared}, if (work == .truncate) &.{} else unsettled);
     }
-    try directed("P5 a close", 3, soloUnmapped("phase2", .close, false), &.{.declared}, &.{});
-    try directed("P5 a write in place of t1", 3, soloUnmapped("write-m1", .write, false), &.{.declared}, &.{});
-    try directed("P5 a write in place of t1, the connection stays", 3, soloUnmapped("write-m1", .write, true), &.{.declared}, &.{});
+    try directedOutside("P5 a close", 3, soloUnmapped("phase2", .close, false), &.{.declared}, &.{});
+    try directedOutside("P5 a write in place of t1", 3, soloUnmapped("write-m1", .write, false), &.{.declared}, &.{});
+    try directedOutside("P5 a write in place of t1, the connection stays", 3, soloUnmapped("write-m1", .write, true), &.{.declared}, &.{});
 }
 
 test "mw E1 recovery dies after it emptied a restarted WAL, and again (#416)" {
@@ -4375,15 +4397,15 @@ test "mw E2 a failed commit dies after it emptied a restarted WAL (#416)" {
 
 test "mw E3 a WAL emptied from outside is not taken for one the set emptied (#416)" {
     const trusted: []const Run = &.{.{ .mode = .declared, .mutate = "emptied-wal-trusted" }};
-    try directed("E3 a close, an unpublished part", 3, emptiedOutside(true, .close), &.{.declared}, trusted);
-    try directed("E3 a truncation, an unpublished part", 3, emptiedOutside(true, .truncate), &.{.declared}, trusted);
-    try directed("E3 a close, a failed commit on one member", 3, emptiedOutside(false, .close), &.{.declared}, trusted);
-    try directed("E3 a truncation, a failed commit on one member", 3, emptiedOutside(false, .truncate), &.{.declared}, trusted);
+    try directedOutside("E3 a close, an unpublished part", 3, emptiedOutside(true, .close), &.{.declared}, trusted);
+    try directedOutside("E3 a truncation, an unpublished part", 3, emptiedOutside(true, .truncate), &.{.declared}, trusted);
+    try directedOutside("E3 a close, a failed commit on one member", 3, emptiedOutside(false, .close), &.{.declared}, trusted);
+    try directedOutside("E3 a truncation, a failed commit on one member", 3, emptiedOutside(false, .truncate), &.{.declared}, trusted);
     const short: []const Run = &.{.{ .mode = .declared, .mutate = "short-wal-emptied" }};
     inline for (.{ 0, 1 }) |m| {
         const name = std.fmt.comptimePrint("E3 m{d} cut by hand to ", .{m});
-        try directed(name ++ "its header", 3, cutByHand(m, .header), &.{.declared}, short);
-        try directed(name ++ "one frame", 3, cutByHand(m, .one_frame), &.{.declared}, short);
+        try directedOutside(name ++ "its header", 3, cutByHand(m, .header), &.{.declared}, short);
+        try directedOutside(name ++ "one frame", 3, cutByHand(m, .one_frame), &.{.declared}, short);
     }
 }
 

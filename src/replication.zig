@@ -390,6 +390,7 @@ pub const Standby = struct {
 };
 
 fn mapError(err: anyerror) Error {
+    if (err == error.Sqlite) if (cwal_set.takeMissingStore()) |refused| return refused;
     return switch (err) {
         error.ReplicationNeedsBootstrap => error.ReplicationNeedsBootstrap,
         error.ReplicationHistoryMismatch => error.ReplicationHistoryMismatch,

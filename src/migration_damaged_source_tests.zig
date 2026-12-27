@@ -113,7 +113,7 @@ fn damage(path: [:0]const u8, loss: Loss) !void {
 }
 
 /// A source set in a folder of its own.
-const Source = struct {
+pub const Source = struct {
     tmp: std.testing.TmpDir,
     dir_buffer: [std.fs.max_path_bytes]u8 = undefined,
     dir_len: usize = 0,
@@ -122,7 +122,7 @@ const Source = struct {
 
     const suffixes = [_][]const u8{ "", ".objects", ".vectors", ".graphs" };
 
-    fn init(format: u8, bound: bool) !Source {
+    pub fn init(format: u8, bound: bool) !Source {
         var self: Source = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .bound = bound };
         errdefer self.tmp.cleanup();
         self.dir_len = (try std.fmt.bufPrint(&self.dir_buffer, ".zig-cache/tmp/{s}", .{self.tmp.sub_path[0..]})).len;
@@ -148,7 +148,7 @@ const Source = struct {
         return self;
     }
 
-    fn deinit(self: *Source) void {
+    pub fn deinit(self: *Source) void {
         self.tmp.cleanup();
     }
 
@@ -156,11 +156,11 @@ const Source = struct {
         return if (self.bound) &suffixes else suffixes[0..1];
     }
 
-    fn path(self: *const Source, buffer: []u8, suffix: []const u8) ![:0]u8 {
+    pub fn path(self: *const Source, buffer: []u8, suffix: []const u8) ![:0]u8 {
         return std.fmt.bufPrintSentinel(buffer, "{s}/old{s}.zova", .{ self.dir_buffer[0..self.dir_len], suffix }, 0);
     }
 
-    fn migrate(self: *const Source, verify: bool) !void {
+    pub fn migrate(self: *const Source, verify: bool) !void {
         var from_buffer: [std.fs.max_path_bytes]u8 = undefined;
         var to_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const to = try std.fmt.bufPrintSentinel(&to_buffer, "{s}/new.zova", .{self.dir_buffer[0..self.dir_len]}, 0);
@@ -168,7 +168,7 @@ const Source = struct {
     }
 
     /// The names of the folder and the bytes of every file in it.
-    fn state(self: *Source) ![32]u8 {
+    pub fn state(self: *Source) ![32]u8 {
         var sum: [32]u8 = @splat(0);
         var entries = self.tmp.dir.iterate();
         while (try entries.next(io())) |entry| {

@@ -11,6 +11,7 @@
 use crate::database::{cstring, empty_message, path_to_cstring, take_message};
 use crate::error::{Error, Result};
 use crate::extension::string_from_parts;
+use crate::prepared::{PreparedDecision, PreparedXid};
 use crate::store_view::StoreView;
 use crate::Database;
 use std::ffi::CString;
@@ -50,7 +51,7 @@ impl StoreRole {
     }
 }
 
-/// One bound store, from [`Database::list_stores`].
+/// One bound store, from [`Database::list_stores`] or [`drop_lost_stores`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreEntry {
     pub role: StoreRole,
@@ -125,6 +126,11 @@ pub struct StoreMove<'a> {
 /// or deleted; a store's `-wal` file, if it has one, must be beside its new
 /// file. A second call with the same moves changes nothing.
 ///
+/// The present path of a store accepts a file that was changed or replaced
+/// outside Zova. Every such store must be in `moves`, and none may have a WAL
+/// with commits beside it: otherwise [`crate::Status::CommitSetNeedsRepair`],
+/// whose message says what to do.
+///
 /// Returns the indexes of the `moves` whose file nothing shows to be the
 /// newest copy of its store. An older copy that only commits of that store
 /// alone followed is not refused, and those commits are then missing.
@@ -141,19 +147,8 @@ pub fn relocate_stores(
     busy_timeout_ms: u32,
 ) -> Result<Vec<usize>> {
     let path = path_to_cstring(path.as_ref())?;
-    let strings = moves
-        .iter()
-        .map(|item| Ok((store_name(item.name)?, path_to_cstring(item.path)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let raw: Vec<_> = moves
-        .iter()
-        .zip(&strings)
-        .map(|(item, (name, path))| zova_sys::zova_store_move {
-            member: item.role.code(),
-            name: name.as_ptr(),
-            path: path.as_ptr(),
-        })
-        .collect();
+    let strings = move_strings(moves)?;
+    let raw = raw_moves(moves, &strings);
     let mut unproven = 0u32;
     let mut message = empty_message();
     let request = zova_sys::zova_database_relocate_stores_request {
@@ -169,9 +164,157 @@ pub fn relocate_stores(
     if status != zova_sys::ZOVA_OK {
         return Err(Error::from_status(status, take_message(&mut message)));
     }
-    Ok((0..moves.len())
+    Ok(unproven_indexes(moves, unproven))
+}
+
+fn move_strings(moves: &[StoreMove<'_>]) -> Result<Vec<(CString, CString)>> {
+    moves
+        .iter()
+        .map(|item| Ok((store_name(item.name)?, path_to_cstring(item.path)?)))
+        .collect()
+}
+
+/// The result points into `strings`.
+fn raw_moves(
+    moves: &[StoreMove<'_>],
+    strings: &[(CString, CString)],
+) -> Vec<zova_sys::zova_store_move> {
+    moves
+        .iter()
+        .zip(strings)
+        .map(|(item, (name, path))| zova_sys::zova_store_move {
+            member: item.role.code(),
+            name: name.as_ptr(),
+            path: path.as_ptr(),
+        })
+        .collect()
+}
+
+fn unproven_indexes(moves: &[StoreMove<'_>], unproven: u32) -> Vec<usize> {
+    (0..moves.len())
         .filter(|i| unproven >> i & 1 != 0)
-        .collect())
+        .collect()
+}
+
+/// A bound store whose file is lost, for [`drop_lost_stores`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostStore<'a> {
+    pub role: StoreRole,
+    /// [`DEFAULT_STORE_NAME`] for the store that calls naming no store use.
+    pub name: &'a str,
+}
+
+/// Options of [`drop_lost_stores`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DropLostStoresOptions<'a> {
+    /// Must be `true`: all data of the stores is given up for good.
+    pub confirm_data_loss: bool,
+    /// How long to wait until no other handle has the set open.
+    pub busy_timeout_ms: u32,
+    /// The coordinator's decision for each prepared transaction that is in
+    /// the way.
+    pub prepared: &'a [(PreparedXid, PreparedDecision)],
+    /// The present files of stores that are not lost but were moved, renamed
+    /// or changed outside Zova, under the rules of [`relocate_stores`].
+    pub moves: &'a [StoreMove<'a>],
+}
+
+/// Result of [`drop_lost_stores`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedStores {
+    /// The removed stores with their recorded paths.
+    pub stores: Vec<StoreEntry>,
+    /// The indexes of the `moves` whose file nothing shows to be the newest
+    /// copy of its store, as from [`relocate_stores`].
+    pub unproven: Vec<usize>,
+}
+
+/// Remove bound stores whose files are lost from the CWAL set whose main file
+/// is `path`, so that the set opens again without them. **All data of the
+/// stores is given up for good**, so the call fails with
+/// [`crate::Status::InvalidArgument`] unless `confirm_data_loss` is set. A
+/// backup made before the loss is better; a file that was only moved needs
+/// [`relocate_stores`] instead.
+///
+/// `stores` must have every store that has no file, and no other handle may
+/// have the set open ([`crate::Status::Busy`]). A store that was only moved
+/// goes into `moves`, and its new path is saved in the same commit. The stores
+/// go in one commit: a call that ended before it can be
+/// made again, and after it fails with [`crate::Status::BoundStoreNotFound`].
+/// References to the stores elsewhere in the set stay, and past commits that
+/// also wrote them are no longer whole.
+///
+/// `prepared` must have a decision for each prepared transaction that wrote a
+/// lost store, holds main, or holds a store whose newest commit over several
+/// files wrote a lost store; otherwise the call fails with
+/// [`crate::Status::Busy`] and names them. The same commit carries the
+/// decisions out. Of a committed transaction it keeps only what that wrote
+/// outside the lost stores.
+///
+/// Fails with [`crate::Status::BoundStoreExists`] when a file is at a store's
+/// recorded path, [`crate::Status::InvalidArgument`] for a decision against
+/// the recorded outcome or for an unknown transaction,
+/// [`crate::Status::CommitSetNeedsRepair`] when a crash interrupted a commit
+/// that a store in `moves` lacks and its file could be an older copy,
+/// [`crate::Status::ReplicationStandby`] for a standby, and
+/// [`crate::Status::MigrationRequired`] for a set that does not use CWAL. The
+/// history of a replication source is interrupted and must be minted again,
+/// also when the call fails while it removes the stores, but not when it is
+/// refused.
+pub fn drop_lost_stores(
+    path: impl AsRef<Path>,
+    stores: &[LostStore<'_>],
+    options: DropLostStoresOptions<'_>,
+) -> Result<DroppedStores> {
+    let path = path_to_cstring(path.as_ref())?;
+    let names = stores
+        .iter()
+        .map(|store| store_name(store.name))
+        .collect::<Result<Vec<_>>>()?;
+    let raw: Vec<_> = stores
+        .iter()
+        .zip(&names)
+        .map(|(store, name)| zova_sys::zova_lost_store {
+            member: store.role.code(),
+            name: name.as_ptr(),
+        })
+        .collect();
+    let prepared: Vec<_> = options
+        .prepared
+        .iter()
+        .map(|(xid, decision)| zova_sys::zova_prepared_choice {
+            xid: zova_sys::zova_prepared_xid { bytes: *xid },
+            decision: decision.code(),
+        })
+        .collect();
+    let strings = move_strings(options.moves)?;
+    let moves = raw_moves(options.moves, &strings);
+    let mut list = empty_store_list();
+    let mut unproven = 0u32;
+    let mut message = empty_message();
+    let request = zova_sys::zova_database_drop_lost_stores_request {
+        path: path.as_ptr(),
+        stores: raw.as_ptr(),
+        stores_len: raw.len(),
+        busy_timeout_ms: options.busy_timeout_ms,
+        confirm_data_loss: options.confirm_data_loss.into(),
+        prepared: prepared.as_ptr(),
+        prepared_len: prepared.len(),
+        moves: moves.as_ptr(),
+        moves_len: moves.len(),
+        out_list: &mut list,
+        out_unproven: &mut unproven,
+        out_error_message: &mut message,
+    };
+    // SAFETY: the request, its arrays and their strings outlive the synchronous call.
+    let status = unsafe { zova_sys::zova_database_drop_lost_stores(&request) };
+    if status != zova_sys::ZOVA_OK {
+        return Err(Error::from_status(status, take_message(&mut message)));
+    }
+    Ok(DroppedStores {
+        stores: take_store_list(list)?,
+        unproven: unproven_indexes(options.moves, unproven),
+    })
 }
 
 impl Database {
@@ -439,16 +582,25 @@ pub(crate) fn list_stores_raw(
     db: *mut zova_sys::zova_database,
     status: impl FnOnce(i32) -> Result<()>,
 ) -> Result<Vec<StoreEntry>> {
-    let mut list = zova_sys::zova_store_list {
-        items: ptr::null_mut(),
-        len: 0,
-    };
+    let mut list = empty_store_list();
     let request = zova_sys::zova_database_list_stores_request {
         db,
         out_list: &mut list,
     };
     // SAFETY: the request and list outlive the synchronous call.
     status(unsafe { zova_sys::zova_database_list_stores(&request) })?;
+    take_store_list(list)
+}
+
+fn empty_store_list() -> zova_sys::zova_store_list {
+    zova_sys::zova_store_list {
+        items: ptr::null_mut(),
+        len: 0,
+    }
+}
+
+/// Copy a list that a call filled, and free it.
+fn take_store_list(mut list: zova_sys::zova_store_list) -> Result<Vec<StoreEntry>> {
     let out = (|| {
         let items: &[zova_sys::zova_store_info] = if list.items.is_null() {
             &[]
@@ -468,7 +620,7 @@ pub(crate) fn list_stores_raw(
             })
             .collect::<Result<Vec<_>>>()
     })();
-    // SAFETY: list was filled by the call above and is freed once.
+    // SAFETY: a call filled the list, and it is freed once.
     unsafe { zova_sys::zova_store_list_free(&mut list) };
     out
 }

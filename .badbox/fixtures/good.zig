@@ -95,7 +95,7 @@ fn undoReplication(conn: *Conn, db: *sqlite.Database) Error!void {
 
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
     try conn.claimMember(slot, path);
-    try refuseListedStore(conn, slot, path);
+    try claimStore(conn, slot, path);
     try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
 }
 
@@ -180,6 +180,15 @@ fn migrateMember(staging_path: [:0]const u8, source_path: []const u8, progress: 
     try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
 }
 
+fn runStep(db: *sqlite.Database, step: *const MigrationStep) Error!void {
+    const names = try AppNames.keep(db);
+    defer names.release();
+    try db.beginImmediate();
+    errdefer db.rollback() catch {};
+    try step.apply(db);
+    try db.commit();
+}
+
 fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
     try db.bindNamedStore(.object, "default", "objects.zova");
     const info = try db.namedStoreInfo(allocator, .object, "default") orelse return;
@@ -189,4 +198,11 @@ fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
 fn openStore(db: *sqlite.Database, path: [:0]const u8, schema: []const u8) Error!sqlite.Database {
     try filesystem.attachExisting(db, path, schema);
     return filesystem.openExisting(path, .read_only);
+}
+
+fn readSource(source_path: [:0]const u8) Error!void {
+    var source = try sqlite.Database.open(source_path);
+    filesystem.keepWal(&source);
+    defer filesystem.closeUnchanged(&source);
+    try source.exec("select 1");
 }

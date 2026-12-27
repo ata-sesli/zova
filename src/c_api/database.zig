@@ -34,7 +34,9 @@ const inCallerTransaction = @import("../database/bound_stores.zig").inCallerTran
 const deinitSqlFunctionRegistrations = @import("sql_functions.zig").deinitSqlFunctionRegistrations;
 const failDb = @import("errors.zig").failDb;
 const failDbStatusString = @import("errors.zig").failDbStatusString;
+const decision = @import("prepared.zig").decision;
 const zova_message = @import("types.zig").zova_message;
+const zova_store_move = @import("types.zig").zova_store_move;
 const failMessage = @import("errors.zig").failMessage;
 const failOpenMessage = @import("errors.zig").failOpenMessage;
 const failMessageStatusString = @import("errors.zig").failMessageStatusString;
@@ -55,6 +57,7 @@ const zova_database_bind_store_request = @import("types.zig").zova_database_bind
 const zova_database_split_store_request = @import("types.zig").zova_database_split_store_request;
 const zova_database_unbind_store_request = @import("types.zig").zova_database_unbind_store_request;
 const zova_database_relocate_stores_request = @import("types.zig").zova_database_relocate_stores_request;
+const zova_database_drop_lost_stores_request = @import("types.zig").zova_database_drop_lost_stores_request;
 const zova_database_bound_store_info_request = @import("types.zig").zova_database_bound_store_info_request;
 const fillBoundStoreInfo = @import("results.zig").fillBoundStoreInfo;
 const fillStoreList = @import("results.zig").fillStoreList;
@@ -484,20 +487,57 @@ pub fn zova_database_unbind_store(request: ?*const zova_database_unbind_store_re
     return okDb(handle);
 }
 
+fn storeMoves(buffer: *[zova.max_bound_store_slot]zova.StoreMove, moves: ?[*]const zova_store_move, len: usize) ?[]const zova.StoreMove {
+    const given = (moves orelse return null)[0..len];
+    if (len > buffer.len) return null;
+    for (given, buffer[0..len]) |from, *to| to.* = .{
+        .kind = storeRole(from.member) orelse return null,
+        .name = storeName(from.name),
+        .path = std.mem.span(from.path orelse return null),
+    };
+    return buffer[0..len];
+}
+
 pub fn zova_database_relocate_stores(request: ?*const zova_database_relocate_stores_request) callconv(.c) zova_status {
     const req = request orelse return .INVALID_ARGUMENT;
     clearMessage(req.out_error_message);
     if (req.out_unproven) |out| out.* = 0;
     const path = std.mem.span(req.path orelse return failMessage(req.out_error_message, error.InvalidArgument));
-    const given = (req.moves orelse return failMessage(req.out_error_message, error.InvalidArgument))[0..req.moves_len];
-    var moves: [zova.max_bound_store_slot]zova.StoreMove = undefined;
-    if (given.len > moves.len) return failMessage(req.out_error_message, error.InvalidArgument);
-    for (given, moves[0..given.len]) |from, *to| to.* = .{
+    var buffer: [zova.max_bound_store_slot]zova.StoreMove = undefined;
+    const moves = storeMoves(&buffer, req.moves, req.moves_len) orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    const result = zova.Database.relocateStores(path, moves, .{ .busy_timeout_ms = req.busy_timeout_ms }) catch |err| return failOpenMessage(req.out_error_message, err);
+    if (req.out_unproven) |out| out.* = result.unproven;
+    return .OK;
+}
+
+pub fn zova_database_drop_lost_stores(request: ?*const zova_database_drop_lost_stores_request) callconv(.c) zova_status {
+    const req = request orelse return .INVALID_ARGUMENT;
+    clearMessage(req.out_error_message);
+    if (req.out_list) |out| out.* = .{};
+    if (req.out_unproven) |out| out.* = 0;
+    const path = std.mem.span(req.path orelse return failMessage(req.out_error_message, error.InvalidArgument));
+    const given = (req.stores orelse return failMessage(req.out_error_message, error.InvalidArgument))[0..req.stores_len];
+    var stores: [zova.max_bound_store_slot]zova.LostStore = undefined;
+    if (given.len > stores.len or req.confirm_data_loss > 1) return failMessage(req.out_error_message, error.InvalidArgument);
+    for (given, stores[0..given.len]) |from, *to| to.* = .{
         .kind = storeRole(from.member) orelse return failMessage(req.out_error_message, error.InvalidArgument),
         .name = storeName(from.name),
-        .path = std.mem.span(from.path orelse return failMessage(req.out_error_message, error.InvalidArgument)),
     };
-    const result = zova.Database.relocateStores(path, moves[0..given.len], .{ .busy_timeout_ms = req.busy_timeout_ms }) catch |err| return failOpenMessage(req.out_error_message, err);
+    var buffer: [zova.max_bound_store_slot]zova.StoreMove = undefined;
+    const moves = if (req.moves_len == 0) &.{} else storeMoves(&buffer, req.moves, req.moves_len) orelse return failMessage(req.out_error_message, error.InvalidArgument);
+    const prepared = allocator.alloc(zova.PreparedChoice, req.prepared_len) catch |err| return failMessage(req.out_error_message, err);
+    defer allocator.free(prepared);
+    if (prepared.len != 0) for ((req.prepared orelse return failMessage(req.out_error_message, error.InvalidArgument))[0..prepared.len], prepared) |from, *to| {
+        to.* = .{ .xid = from.xid.bytes, .decision = decision(from.decision) orelse return failMessage(req.out_error_message, error.InvalidArgument) };
+    };
+    var result = zova.Database.dropLostStores(allocator, path, stores[0..given.len], .{
+        .busy_timeout_ms = req.busy_timeout_ms,
+        .confirm_data_loss = req.confirm_data_loss == 1,
+        .prepared = prepared,
+        .moves = moves,
+    }) catch |err| return failOpenMessage(req.out_error_message, err);
+    defer result.deinit(allocator);
+    if (req.out_list) |out| fillStoreList(out, result.dropped.items, storeMemberCode) catch |err| return failMessage(req.out_error_message, err);
     if (req.out_unproven) |out| out.* = result.unproven;
     return .OK;
 }

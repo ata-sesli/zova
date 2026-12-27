@@ -90,6 +90,7 @@ ABI function. In JavaScript the low-level surfaces are on the synchronous
 Bound-store management (`zova_database_create_store`,
 `zova_database_bind_store`, `zova_database_split_store`,
 `zova_database_unbind_store`, `zova_database_relocate_stores`,
+`zova_database_drop_lost_stores`,
 `zova_database_bound_store_info`, `zova_database_list_stores` and
 `zova_database_store_view`) is part of the stable contract for the object,
 vector and graph roles, and every native binding wraps it. The browser package

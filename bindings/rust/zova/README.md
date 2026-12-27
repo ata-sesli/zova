@@ -30,6 +30,10 @@ target; a caller-provided native library can be selected with `ZOVA_LIB_DIR`.
 - bound object, vector and graph stores: `create_store`, `bind_store`,
   `split_store`, `unbind_store` and `bound_store`; the object, vector and graph
   APIs use a bound store transparently after open
+  - `relocate_stores` saves the new paths of store files that were moved, and
+    `drop_lost_stores` removes stores whose files are lost, with all their data,
+    and can resolve prepared transactions that are in the way in the same commit;
+    either lets a CWAL set open again
 - `SharedDatabase` for a cloneable, serialized Rust handle
 - `Pool` for up to 64 writers and N read-only
   readers that run in parallel

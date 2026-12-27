@@ -495,6 +495,13 @@ writes left both times unchanged on Server 2022, and none did on Server
 2025. That is the limit `FileStamp` documents, "a same-size write within one
 tick goes unseen", with a coarser tick than Linux has.
 
+**Checkpoint stamps** (`LiveStamp`, #631) hold size and modification time, read
+right after the database file was flushed, while the writer still has it open.
+Microsoft only promises the last write time after all writing handles are
+closed, so a time that moved at the close, or at the death of the process, would
+make a later open refuse a healthy set. In the probe it did not move in either
+case (question 9), so the stamp is read once, after the flush.
+
 ### 5.3 Atomic replace and the missing directory sync
 
 On POSIX every state change is: write `new`, `fsync`, `rename`, `fsync` the
@@ -711,8 +718,8 @@ the design.
 
 `tests/windows_cwal_probe.c` asks these questions on Windows Server 2022
 (10.0.20348) and 2025 (10.0.26100), both on NTFS. The answers below are from
-its first two runs, on 2026-12-22, and are the same on both systems unless
-noted.
+its first two runs, on 2026-12-22, that of question 9 from run 51959559316 on
+2026-12-26. They are the same on both systems unless noted.
 
 | # | Question | Answer |
 | --- | --- | --- |
@@ -724,6 +731,7 @@ noted.
 | 6 | `FlushFileBuffers` on a directory handle succeeds | Yes, on a handle opened for writing; access denied (5) on a read-only one |
 | 7 | SQLite's first-opener truncate fails while a dying process has a view, and a retry succeeds | Yes: refused (1224) in all 800 kills right after the `-shm` lock went, and it succeeded once the process had ended |
 | 8 | The change time moves when another program writes a member | Yes, but not within one clock tick (5.2) |
+| 9 | Size and last write time, read right after `FlushFileBuffers`, stay the same when the writer closes the file or is terminated | Yes (5.2) |
 
 Also seen: renaming a directory with an open file inside is refused (access
 denied, 5), as 3.3 assumes. A 50 µs wait on a high-resolution timer takes

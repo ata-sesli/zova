@@ -360,10 +360,24 @@ pub const Applier = struct {
         errdefer allocator.free(owned);
         var sidecar = try Sidecar.open(allocator, main_path);
         errdefer sidecar.close();
-        var map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
-        errdefer map.close();
-        removeUnmapped(main_path, &map);
-        var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
+        return openLocked(allocator, owned, sidecar, options) catch |err| {
+            // A promotion gave up the lock that this handle has now, and has
+            // renamed the standby's directory since: nothing is missing.
+            if (sidecar_module.exists(main_path) or cwal.fault.mutated("standby-renamed-told")) return err;
+            cwal.missing.len = 0;
+            return error.Busy;
+        };
+    }
+
+    /// The rest of `open`, with the standby's lock.
+    fn openLocked(allocator: std.mem.Allocator, main_path: [:0]u8, sidecar: Sidecar, options: Options) Error!Applier {
+        sidecar_module.crashPoint("standby-locked");
+        const map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
+        var applier: Applier = .{ .allocator = allocator, .main_path = main_path, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
+        // Not `map`: redo adds records to the applier's copy, which can move
+        // its list to new memory and free the old.
+        errdefer applier.map.close();
+        removeUnmapped(main_path, &applier.map);
         errdefer if (applier.conn) |conn| conn.close();
         try applier.openConn();
         // Under the gate `openConn` kept: the envelope after the record,
@@ -454,8 +468,9 @@ pub const Applier = struct {
     /// 5. The page's marker counter passes the floor (`raiseMarkerCounter`);
     ///    the connection and the files in `<main>-standby` close, which
     ///    releases the standby's lock: Windows renames no directory with an
-    ///    open file in it (#304). Another handle that opens the standby now
-    ///    can only finish this promotion.
+    ///    open file in it (#304). The set stays held alone until step 8 is
+    ///    done (`cwal.Conn.closeAlone`), so that an open can tell this
+    ///    promotion from one that a crash stopped (#804).
     /// 6. `<main>-standby` is renamed `<main>-stores`, which ends the replica
     ///    role, and the parent directory is synced. The next open has the
     ///    set alone and rebuilds the prepares' holds from their files.
@@ -509,16 +524,19 @@ pub const Applier = struct {
         if (late) try self.writePrepares(&node);
         raiseMarkerCounter(conn, node.marker_floor);
         alone = false;
-        try conn.releaseAlone();
         const wait_ms = conn.wait_ms;
-        conn.close();
+        const early = cwal.fault.mutated("promotion-unlocked");
+        if (early) try conn.releaseAlone();
+        const alive = if (early) -1 else conn.closeAlone();
+        defer if (alive >= 0) os.close(alive);
+        if (early) conn.close();
         self.conn = null;
         self.releaseFiles();
         sidecar_module.crashPoint("promote-released");
 
         var dir_buffer: [max_path_bytes]u8 = undefined;
         const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, self.main_path);
-        try renameStandby(self.main_path, sidecar_dir, stores_dir, promoted, wait_ms);
+        try renameStandby(sidecar_dir, stores_dir, wait_ms);
         try sidecar_module.cellSyncDir("promote", sidecar_module.parentOf(sidecar_dir));
         sidecar_module.crashPoint("promote-retire");
         if (!cwal.fault.mutated("promote-skip-promoting")) try finishPromotion(self.main_path);
@@ -899,6 +917,12 @@ pub const Applier = struct {
             if (want[slot] != null) target |= bit;
             if (want[slot] != before[slot]) changed |= bit;
         }
+        // A slot may get another store, or the same one's next incarnation.
+        for (1..sidecar_module.max_members) |slot| {
+            if ((changed & target) >> @intCast(slot) & 1 == 0 or cwal.fault.mutated("live-incarnation-kept")) continue;
+            var buffer: [max_path_bytes]u8 = undefined;
+            try conn.liveForget(slot, try memberPath(&buffer, self.main_path, @intCast(slot), want[slot].?));
+        }
         const page = conn.pageMembers();
         const added = target & ~page.present;
         if (added != 0) conn.changeMembers(.{ .grow = added, .activate = added });
@@ -962,7 +986,8 @@ pub const Applier = struct {
             paths[i] = path;
             slots[i] = member.slot;
         }
-        const conn = try cwal.Conn.open(paths[0..cut.len], .{
+        sidecar_module.crashPoint("standby-opening");
+        const conn = while (true) break cwal.Conn.open(paths[0..cut.len], .{
             .mode = .cwal,
             .role = .writer,
             .slots = slots[0..cut.len],
@@ -971,7 +996,17 @@ pub const Applier = struct {
             .resolver = applierResolver,
             .replica = true,
             .hold_gate = true,
-        });
+        }) catch |err| {
+            if (err != error.OpenAgain) return err;
+            // A promotion gave up the lock that this applier has now, and
+            // renames the directory next, which Windows refuses while a file
+            // in it is open here (#804).
+            if ((promoting(self.main_path) or !sidecar_module.exists(self.main_path)) and !cwal.fault.mutated("standby-waits-for-promotion")) return error.Busy;
+            // Only this applier's lock lets anyone change what the record
+            // says, so nothing has to be read again.
+            os.sleepUs(1000);
+            continue;
+        };
         errdefer conn.close();
         conn.replica_k = self.applied.k;
         // Another handle kept the set open across a crash: take the
@@ -1076,10 +1111,8 @@ pub fn finishPromotion(main_path: []const u8) Error!void {
 }
 
 /// Step 6 of `promote`, with no file of the standby open here. `Busy` when
-/// another handle keeps a file in it open past `wait_ms` (Windows only). One
-/// that finished this promotion meanwhile has renamed the directory: then
-/// there is nothing left to do.
-fn renameStandby(main_path: []const u8, from: [:0]const u8, to: [:0]const u8, promoted: Position, wait_ms: u64) Error!void {
+/// another program keeps a file in it open past `wait_ms` (Windows only).
+fn renameStandby(from: [:0]const u8, to: [:0]const u8, wait_ms: u64) Error!void {
     const deadline = os.monotonicNs() + wait_ms * std.time.ns_per_ms;
     while (true) {
         (if (cwal.hooks) cwal.raw_file.Cell("promote").rename(from, to) else os.rename(from, to)) catch |err| switch (err) {
@@ -1087,12 +1120,6 @@ fn renameStandby(main_path: []const u8, from: [:0]const u8, to: [:0]const u8, pr
                 if (os.monotonicNs() >= deadline) return error.Busy;
                 os.sleepUs(1000);
                 continue;
-            },
-            error.NotFound => {
-                const node = (node_state.read(main_path) catch return error.Io) orelse return error.Io;
-                const ended = node.ended orelse return error.Io;
-                const same = std.mem.eql(u8, &ended.history_id, &promoted.history_id) and ended.k == promoted.k;
-                if ((node.role != .promoting and node.role != .promoted) or !same or !os.exists(to)) return error.Io;
             },
             else => return error.Io,
         };

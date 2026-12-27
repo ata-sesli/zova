@@ -29,3 +29,7 @@ test "format_16_state_fixture_tests suite" {
 test "migration_damaged_source_tests suite" {
     _ = @import("migration_damaged_source_tests.zig");
 }
+
+test "migration_app_schema_tests suite" {
+    _ = @import("migration_app_schema_tests.zig");
+}

@@ -122,7 +122,7 @@ pub fn checkCommand(
         return ExitCode.ok;
     }
 
-    quickCheck(&db) catch |err| return checkErrorFormat(stderr, "check", format, "sqlite quick_check failed", err);
+    quickCheck(allocator, &db) catch |err| return checkErrorFormat(stderr, "check", format, "sqlite quick_check failed", err);
 
     var epochs = runStoreEpochDiagnostics(allocator, &db) catch |err| return checkErrorFormat(stderr, "check", format, "store epoch check failed", err);
     defer epochs.deinit(allocator);
@@ -175,7 +175,7 @@ pub fn doctorCommand(
     const inspection_read = beginInspectionRead(&db) catch |err| return openErrorFormat(stderr, "doctor", parsed.format, err);
     defer endInspectionRead(&db, inspection_read);
 
-    quickCheck(&db) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "sqlite quick_check failed", err);
+    quickCheck(allocator, &db) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "sqlite quick_check failed", err);
 
     var summary = loadDatabaseSummary(allocator, &db, path) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "summary failed", err);
     defer summary.deinit(allocator);
@@ -442,7 +442,6 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
         \\graph_issues: {d}
         \\error_issues: {d}
         \\issues_truncated: {}
-        \\issues:
         \\
     , .{
         if (report.issue_count != 0) "failed" else "incomplete",
@@ -471,6 +470,7 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
     if (report.issue_counts.extension != 0) {
         try stderr.writeAll("extension issues: detected\n");
     }
+    try stderr.writeAll("issues:\n");
     try writeIssueLinesText(stderr, report.issues);
     if (report.issue_counts.extension != 0) {
         try stderr.writeAll("suggested_actions:\n");

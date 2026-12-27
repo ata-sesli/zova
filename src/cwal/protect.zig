@@ -106,6 +106,8 @@ const DbFile = struct {
             return error.Io;
         }
         const name: [*:0]const u8 = @ptrCast(mem[name_at..].ptr);
+        // A symlink's own name was there before its target's.
+        @memset(mem[name_at + std.mem.len(name) ..], 0);
         const flags = c.SQLITE_OPEN_MAIN_DB | if (writable) c.SQLITE_OPEN_READWRITE else c.SQLITE_OPEN_READONLY;
         var out_flags: c_int = 0;
         if (vfs.*.xOpen.?(vfs, name, self.file(), flags, &out_flags) != c.SQLITE_OK) {
@@ -289,6 +291,22 @@ fn syncFile(path: [:0]const u8) Error!void {
         cwal.raw_file.syncing(path);
     }
     os.sync(fd, .full) catch return error.Io;
+    if (cwal.hooks) cwal.raw_file.synced(path);
+}
+
+/// Sync the database file at `path`, through `DbFile`. `Io` if this process
+/// cannot write it: Windows syncs only a file opened for writing.
+pub fn syncDatabaseFile(path: [:0]const u8) Error!void {
+    const f = try DbFile.open(path, true) orelse return error.Io;
+    defer f.close();
+    if (cwal.hooks) {
+        if (cwal.raw_file.failStep("live-sync")) {
+            cwal.raw_file.syncFailed(path);
+            return error.Io;
+        }
+        cwal.raw_file.syncing(path);
+    }
+    try f.sync();
     if (cwal.hooks) cwal.raw_file.synced(path);
 }
 

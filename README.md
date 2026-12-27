@@ -534,17 +534,20 @@ database no longer opens until it has their new paths:
   [file copy of](docs/concurrency.md#cross-file-commit-protocol). The command cannot
   recognize an older copy when only commits of that one store followed; then
   it prints `proven=false` and a warning for that file, as it does for any file
-  whose size or modification time differs from the last clean close, or whose
-  WAL file still held commits after it. An older copy that has the size and the
+  whose size or modification time differs from what Zova left, or whose
+  WAL file still held commits after the last close. An older copy that has the size and the
   modification time of the newest file prints `proven=true`: one made within the
   same clock tick (15.6 ms on some Windows versions) as the last write, or one
   whose modification time was set to match.
 
   If the database refuses to open because a store file was changed or replaced
   outside Zova, and that file is the one to use, give the command the file's
-  present path, and name every store that was changed. On a replication source,
-  accepting a file that was changed since the last clean close interrupts the
-  replication history.
+  present path, and name every store that was changed. If the file has a WAL with
+  commits beside it, the command refuses it:
+  [A store file that was replaced](docs/concurrency.md#a-store-file-that-was-replaced)
+  says what to do. On a replication source,
+  accepting a file that was changed since the database was last used interrupts
+  the replication history.
 
   While a prepared transaction holds the main database, the command fails with
   `Busy` and changes nothing. Then put a symbolic link to each moved file at its
@@ -558,9 +561,20 @@ database no longer opens until it has their new paths:
   On Windows, creating a symbolic link needs developer mode or an administrator;
   moving the files back to their recorded paths works as well.
 
-If a store file is lost for good, the database cannot be opened any more. Restore
-it from a backup, or, without one, copy what the other files hold into a new
-database with [`zova salvage`](#diagnostics-and-salvage).
+If the file of a store is lost for good, restore a backup of the whole database
+from before the loss. Without one, [`zova salvage`](#diagnostics-and-salvage)
+copies what the other files hold into a new database. Or remove the store, so that
+this database opens again without it:
+
+```sh
+zova drop-lost-stores main.zova object-store:images --confirm-data-loss
+```
+
+This gives up all data of the store for good, also commits that were only in its
+WAL file. Name every store whose file is lost. `--relocate` saves the new path of
+a store that was moved, and `--commit-prepared` or `--abort-prepared` resolves a
+prepared transaction that is in the way, in the same step. See
+[Removing a lost store](docs/concurrency.md#removing-a-lost-store).
 
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. [Named
@@ -585,11 +599,11 @@ lists every store of the kind in slot order, `default` included, each with its
 (text: one `store: name=… slot=… path=… store_id=…` line each). With `--name`,
 `info` prints the same fields for that store, plus its `name`.
 
-The same create, bind, split, unbind, info and relocate operations are in the C
-ABI (`zova_database_create_store`, `zova_database_bind_store`,
+The same create, bind, split, unbind, info, relocate and drop operations are in
+the C ABI (`zova_database_create_store`, `zova_database_bind_store`,
 `zova_database_split_store`, `zova_database_unbind_store`,
-`zova_database_bound_store_info` and `zova_database_relocate_stores`) and in
-every native binding.
+`zova_database_bound_store_info`, `zova_database_relocate_stores` and
+`zova_database_drop_lost_stores`) and in every native binding.
 
 `bind` validates the store file before it updates the main database's binding
 metadata. It never replaces a binding: a kind and name that are already bound
@@ -642,8 +656,8 @@ across a crash, and a read transaction sees every file at one commit. See
 
 Replacing or restoring a single file of a set outside Zova's APIs is
 unsupported. An open refuses [some
-cases](docs/concurrency.md#a-store-file-that-was-replaced), but not one after a
-power loss or a killed process. Copy a set with `backup`.
+cases](docs/concurrency.md#a-store-file-that-was-replaced), but not all, for
+example not every one after a power loss. Copy a set with `backup`.
 
 This is local, manual storage placement. It is not distributed storage or cloud
 sync, and Zova does not look for a moved store file by itself.
