@@ -159,7 +159,7 @@ fn abi_version_and_status_names_are_available() {
             CStr::from_ptr(zova_sys::zova_abi_version_string())
                 .to_str()
                 .unwrap(),
-            "2.0.0-alpha.2"
+            "2.0.0-alpha.3"
         );
         assert_eq!(
             CStr::from_ptr(zova_sys::zova_status_name(zova_sys::ZOVA_OK))

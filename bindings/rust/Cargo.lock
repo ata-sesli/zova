@@ -26,14 +26,14 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "zova"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "zova-sys",
 ]
 
 [[package]]
 name = "zova-sys"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 dependencies = [
  "cc",
  "zova-sys-darwin-arm64",
@@ -44,16 +44,16 @@ dependencies = [
 
 [[package]]
 name = "zova-sys-darwin-arm64"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 
 [[package]]
 name = "zova-sys-linux-arm64"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 
 [[package]]
 name = "zova-sys-linux-x64"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 
 [[package]]
 name = "zova-sys-windows-x64"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
