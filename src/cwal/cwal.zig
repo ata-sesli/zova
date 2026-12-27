@@ -138,6 +138,8 @@ pub const fault = struct {
     /// after every error of either reading, also one that no change of the
     /// set explains), "standby-error-unconfirmed" (also when a
     /// promotion moved the standby's files meanwhile),
+    /// "relocation-shares-set" (a relocation lets an open in between its
+    /// recovery and its save),
     /// "alone-gate-times-out" (a handle that holds the set alone waits for
     /// the gate only up to its busy timeout), "no-late-alone"
     /// (no `-alive` check after SQLite has mapped the wal-indexes),
@@ -4546,6 +4548,10 @@ pub const Conn = struct {
     /// `holdAlone`: no other handle has the set open; the gates let this
     /// one write and checkpoint without reservations.
     alone_held: bool = false,
+    /// A relocation's handle: it has `-alive` exclusively from its recovery
+    /// until it closes. An open in between would use a changed store whose
+    /// acceptance is not saved, and the relocation would then be `Busy`.
+    keeps_alive: bool = false,
     /// A re-mint over prepares (#489) failed and so did its own
     /// translation back or on: some prepare file may not have the
     /// identities now. The next resolve or re-mint on this handle
@@ -4889,6 +4895,10 @@ pub const Conn = struct {
                 if (r.unstarted() catch return error.Io) try conn.replStart() else try conn.replCheckOpen();
             };
             if (options.role == .writer) conn.resetCheckpointers();
+            if (options.relocation != null and !fault.mutated("relocation-shares-set")) {
+                if (!lock(conn.alive_fd, .exclusive, .no_wait)) return error.Busy;
+                conn.keeps_alive = true;
+            }
             if (options.hold_gate) {
                 conn.gate_saved_alone = conn.opened_alone;
                 conn.opened_alone = false;
@@ -5216,7 +5226,7 @@ pub const Conn = struct {
         const acquired = conn.acquireDeclared(conn.present, conn.present);
         conn.hold_exempt = exempt_was;
         acquired catch |err| {
-            _ = lock(conn.alive_fd, .shared, .wait);
+            if (!conn.keeps_alive) _ = lock(conn.alive_fd, .shared, .wait);
             return err;
         };
         conn.releaseAll();
@@ -5224,9 +5234,11 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Share `-alive` again after `holdAlone`.
+    /// Share `-alive` again after `holdAlone`, unless this is a relocation's
+    /// handle.
     pub fn releaseAlone(conn: *Conn) Error!void {
         conn.alone_held = false;
+        if (conn.keeps_alive) return;
         if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
         defer os.unlockFile(conn.gate_fd);
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
@@ -9717,7 +9729,7 @@ pub const Conn = struct {
     pub fn lockGate(conn: *Conn) Error!void {
         if (conn.mode != .cwal or conn.gate_held) return error.ProtocolViolation;
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
-        const alone = conn.alone_held and !fault.mutated("alone-gate-times-out");
+        const alone = (conn.alone_held or conn.keeps_alive) and !fault.mutated("alone-gate-times-out");
         while (true) {
             os.lockFile(conn.gate_fd, .exclusive, .no_wait) catch |err| {
                 if (err != error.Busy) return error.Io;

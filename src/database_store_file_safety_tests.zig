@@ -3603,3 +3603,209 @@ test "#788 a standby's reader that saw no change of the stores and closes last" 
     // had no stamp for the slot before the fix either.
     try staleStandbyReader(true, "stale-list-stamped");
 }
+
+/// What another handle does while an open of the set waits for it (#791).
+const Other = enum {
+    /// The first open after a kill inside a checkpoint gives main, or the
+    /// store, its stamp again.
+    settle_main,
+    settle_store,
+    /// A relocation accepts an older object store at its path, after a kill or
+    /// a clean close, or at a new path.
+    accept_killed,
+    accept_closed,
+    accept_moved,
+    enable,
+    disable,
+
+    fn accepts(self: Other) bool {
+        return switch (self) {
+            .accept_killed, .accept_closed, .accept_moved => true,
+            else => false,
+        };
+    }
+
+    /// Where it pauses.
+    fn points(self: Other) []const []const u8 {
+        return switch (self) {
+            .settle_main => &.{ "open-gated", "live-settle-main", "live-known" },
+            .settle_store => &.{ "open-gated", "live-settle-store", "live-known" },
+            .accept_killed, .accept_closed, .accept_moved => &.{ "open-gated", "changed-accepted", "relocate-opened", "alone", "relocate-committed", "relocate-checkpointed" },
+            .enable => &.{ "alone", "live-unknown", "live-known", "repl_enable_state" },
+            .disable => &.{ "alone", "live-unknown", "live-known", "repl_disable_state" },
+        };
+    }
+
+    fn init(self: Other, set: *Set) !void {
+        switch (self) {
+            .settle_main => try endSet(set, .main_checkpoint, 0, &.{}),
+            .settle_store => try endSet(set, .store_checkpoint, 0, &.{}),
+            .accept_killed => try olderAfterKill(set, .{}),
+            .accept_closed, .accept_moved => {
+                try olderObjects(set, .store);
+                if (self == .accept_moved) try set.rename("objects.zova", "moved.zova");
+            },
+            .enable, .disable => {
+                try commitObject(set, "later");
+                if (self == .disable) try enableSource(set);
+            },
+        }
+    }
+
+    fn objects(self: Other, set: *Set) ![:0]const u8 {
+        return if (self == .accept_moved) set.path("moved.zova") else set.objects;
+    }
+};
+
+fn runOther(what: Other, main: [:0]const u8, objects: [:0]const u8) !void {
+    if (what.accepts()) return acceptAndDie(main, objects);
+    var db = try Database.open(main);
+    defer db.deinit();
+    switch (what) {
+        .enable => try db.enableReplication(.{}),
+        .disable => try db.disableReplication(),
+        else => {},
+    }
+}
+
+/// Child: an open that nothing may fail, and what it sees of the store.
+fn openBehind(main: [:0]const u8, read_only: bool, later: bool) !void {
+    var db = try Database.openWithOptions(main, .{ .read_only = read_only, .busy_timeout_ms = 100 });
+    defer db.deinit();
+    try testing.expect(try db.hasObject(zova.objectId("payload")));
+    try testing.expectEqual(later, try db.hasObject(zova.objectId("later")));
+    if (!read_only) _ = try db.putObject("beside");
+}
+
+fn pausedAt(set: *Set, label: []const u8, point: []const u8, go: bool) !void {
+    var buffer: [128]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buffer, "{s}.{s}.{s}", .{ label, point, if (go) "go" else "reached" });
+    if (go) return (try set.tmp.dir.createFile(testing.io, name, .{})).close(testing.io);
+    for (0..60_000) |_| {
+        if (set.tmp.dir.access(testing.io, name, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.Timeout;
+}
+
+fn endsSoon(child: anytype) !cwal_child.Outcome {
+    for (0..60_000) |_| {
+        if (!child.running()) return cwal_child.outcome(child);
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.WaitsForever;
+}
+
+/// Another file in the object store's place is refused, also after a further
+/// commit and a kill, and with its own file back the set opens.
+fn expectStampsRight(set: *Set, objects: []const u8, later: bool) !void {
+    for ([_]bool{ false, true }) |after_kill| {
+        errdefer std.debug.print("stamps after a kill: {}\n", .{after_kill});
+        if (after_kill) try killed(commitAndDie, .{ set.main, Kill{ .cross = true } }, &.{});
+        try set.rename(objects, "own.zova");
+        try copy(set, "own.zova", objects);
+        for ([_]bool{ false, true }) |read_only| {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = read_only }));
+            try expectDetail(error.CommitSetNeedsRepair, &.{ objects, "older copy" });
+        }
+        try delete(set, objects);
+        try set.rename("own.zova", objects);
+        for ([_]bool{ true, false }) |read_only| try openBehind(set.main, read_only, later);
+    }
+}
+
+/// An open begins while the other handle is at `point`, or (`first`) has read
+/// the set and waits for the gate while the other handle runs from its start
+/// to its end. `dies`: the other handle is killed at `point` instead of going
+/// on.
+fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { waits, first, dies }) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try what.init(&set);
+    const objects = try what.objects(&set);
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{set.tmp.sub_path[0..]});
+    const behind = .{ set.main, read_only, !what.accepts() };
+    if (how == .first) {
+        var opener = try cwal_child.spawn(openBehind, behind, .{ .env = &.{ .{ "CWAL_PAUSE", "open-gate" }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "o" } } });
+        var open = true;
+        defer if (open) opener.kill();
+        try pausedAt(&set, "o", "open-gate", false);
+        try runOther(what, set.main, objects);
+        try pausedAt(&set, "o", "open-gate", true);
+        const outcome = try endsSoon(&opener);
+        open = false;
+        try testing.expectEqual(.finished, outcome);
+    } else {
+        var other = try cwal_child.spawn(runOther, .{ what, set.main, objects }, .{ .env = &.{ .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "h" } } });
+        var other_open = true;
+        defer if (other_open) other.kill();
+        try pausedAt(&set, "h", point, false);
+        var opener = try cwal_child.spawn(openBehind, behind, .{});
+        var open = true;
+        defer if (open) opener.kill();
+        try testing.io.sleep(.fromMilliseconds(200), .awake);
+        if (how == .dies) {
+            other_open = false;
+            other.kill();
+        } else {
+            try pausedAt(&set, "h", point, true);
+            const outcome = try endsSoon(&other);
+            other_open = false;
+            try testing.expectEqual(.finished, outcome);
+        }
+        const outcome = try endsSoon(&opener);
+        open = false;
+        if (how == .dies and what.accepts() and !std.mem.startsWith(u8, point, "relocate-c")) {
+            // Its acceptance was not saved, so the same call is repeated.
+            try testing.expectEqual(.failed, outcome);
+            if (what != .accept_moved) try expectChanged(&set);
+            try runOther(what, set.main, objects);
+        } else try testing.expectEqual(.finished, outcome);
+    }
+    try expectStampsRight(&set, std.fs.path.basename(objects), !what.accepts());
+}
+
+test "#631 #791 an open that waits for a handle that settles or accepts a changed file ends as one after it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(Other)) |what| for ([_]bool{ true, false }) |read_only| {
+        for (what.points()) |point| {
+            errdefer std.debug.print("{t} at {s}, read_only={}\n", .{ what, point, read_only });
+            try openBehindOther(what, point, read_only, .waits);
+        }
+        // Main lists the store's old path, where no file is.
+        if (what == .accept_moved) continue;
+        errdefer std.debug.print("{t} beside an open that has read the set, read_only={}\n", .{ what, read_only });
+        try openBehindOther(what, "", read_only, .first);
+    };
+}
+
+test "#631 #791 an open that waits for a handle that dies ends as one after the death" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Other{ .settle_main, .settle_store, .accept_killed, .accept_closed, .accept_moved }) |what| for (what.points()) |point| for ([_]bool{ true, false }) |read_only| {
+        errdefer std.debug.print("{t} dies at {s}, read_only={}\n", .{ what, point, read_only });
+        try openBehindOther(what, point, read_only, .dies);
+    };
+}
+
+test "#631 #791 mutation relocation-shares-set: an open uses a changed store before its acceptance is saved, and stops that" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Other{ .accept_killed, .accept_closed }) |what| {
+        var set = try Set.init();
+        defer set.deinit();
+        try what.init(&set);
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{set.tmp.sub_path[0..]});
+        var other = try cwal_child.spawn(runOther, .{ what, set.main, set.objects }, .{ .env = &.{ .{ "CWAL_PAUSE", "relocate-opened" }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "h" }, .{ "CWAL_MUTATE", "relocation-shares-set" } } });
+        var other_open = true;
+        defer if (other_open) other.kill();
+        try pausedAt(&set, "h", "relocate-opened", false);
+        var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer db.deinit();
+        try testing.expect(!try db.hasObject(zova.objectId("later")));
+        try pausedAt(&set, "h", "relocate-opened", true);
+        const outcome = try endsSoon(&other);
+        other_open = false;
+        try testing.expectEqual(.failed, outcome);
+    }
+}
