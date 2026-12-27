@@ -82,7 +82,8 @@ const Fixture = struct {
         self.kept = null;
         if (self.open) |*st| st.deinit();
         self.open = null;
-        if (sqlite.c.sqlite3_get_autocommit(self.a.sqlite_db.handle) == 0) self.a.rollback() catch {};
+        // After a `Conflict` too, which waits for it.
+        self.a.rollback() catch {};
     }
 };
 

@@ -1697,9 +1697,9 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
                 return false;
             }
             const writes = sqlite.c.sqlite3_stmt_readonly(statement) == 0;
-            const settles = conn.stats.schema_settles;
+            const settles = conn.stats.schema_settles + conn.stats.schema_moves;
             conn.beginWriteStatement(writes) catch |err| return stepError(conn, err);
-            if (conn.stats.schema_settles != settles) prepareAgain(statement) catch |err| {
+            if (conn.stats.schema_settles + conn.stats.schema_moves != settles) prepareAgain(statement) catch |err| {
                 conn.endStatement();
                 return err;
             };
