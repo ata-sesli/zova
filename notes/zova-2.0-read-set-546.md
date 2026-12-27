@@ -308,7 +308,8 @@ too little, and tests 3 and 4 look for exactly this mistake.
 ## Crash cases
 
 The database, store and WAL files do not change: no storage format, C ABI,
-package or SQLite version change. Only the shared page's layout does (above). The commit's entry on the shared page (in memory, not on disk)
+package or SQLite version change. Only the shared page's layout does
+(above). The commit's entry on that page
 already has a mask of read members. It gets fewer bits.
 
 | Process dies | Result |

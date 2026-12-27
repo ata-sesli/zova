@@ -2,7 +2,7 @@
 
 Design only, for approval. Nothing is built or measured yet. Read on main
 ebcd5d8c (2.0.0-alpha.3). Statements marked "by reading" come from the code,
-not from a run. third version: corrected after two reviews by the verification
+not from a run. Third version: corrected after two reviews by the verification
 session (outside readers, file size, two refusals, more tests).
 
 ## Summary
