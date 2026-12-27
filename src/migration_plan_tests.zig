@@ -399,6 +399,49 @@ test "a store with a malformed epoch migrates with the epoch its database record
     }
 }
 
+test "the repair of a store's epoch fires no trigger of the application (#813)" {
+    // The repair updates a malformed epoch and inserts a missing one.
+    for ([_][:0]const u8{
+        "update _zova_meta set value = 'not-an-integer' where key = 'vector_epoch'",
+        "delete from _zova_meta where key = 'vector_epoch'",
+    }) |damage| {
+        for ([_][:0]const u8{ "insert into app_log values (new.key)", "select raise(abort, 'refused by the application')" }) |action| {
+            errdefer std.debug.print("{s}: {s}\n", .{ damage, action });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+            const source = try stageBoundSet(dir, "15");
+            defer std.testing.allocator.free(source);
+            var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const store_path = try std.fmt.bufPrintSentinel(&store_buffer, "{s}.vectors.zova", .{source[0 .. source.len - ".zova".len]}, 0);
+            {
+                var store = try sqlite.Database.open(store_path);
+                defer store.deinit();
+                try store.exec(damage);
+                try store.exec("create table app_log (key)");
+                for ([_][]const u8{ "insert", "update" }) |event| {
+                    var sql_buffer: [256]u8 = undefined;
+                    try store.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "create trigger app_{s} before {s} on _zova_meta when new.key = 'vector_epoch' begin {s}; end", .{ event, event, action }, 0));
+                }
+            }
+            var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const destination = try std.fmt.bufPrintSentinel(&dest_buffer, "{s}/migrated.zova", .{dir}, 0);
+            try zova.migrateDatabase(source, destination, .{});
+
+            var db = try zova.Database.open(destination);
+            defer db.deinit();
+            var rows = try db.sqlite_db.prepare("select (select count(*) from vector_store.app_log), (select count(*) from vector_store.sqlite_schema where name glob 'app_*'), (select value > 0 from vector_store._zova_meta where key = 'vector_epoch')");
+            defer rows.deinit();
+            try std.testing.expectEqual(.row, try rows.step());
+            try std.testing.expectEqual(@as(i64, 0), rows.columnInt64(0));
+            // The table and both triggers are still there.
+            try std.testing.expectEqual(@as(i64, 3), rows.columnInt64(1));
+            try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(2));
+        }
+    }
+}
+
 test "a store whose epoch differs from the recorded one still stops the migration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
