@@ -400,8 +400,10 @@ pub fn runMigrationsToCurrent(db: *sqlite.Database) Error!void {
 }
 
 /// Run every migration step, reporting `migrate` progress for `member` at
-/// `slot` before the first step and after each committed step.
+/// `slot` before the first step and after each committed step. The steps change
+/// only Zova's own tables, but SQLite needs the collation of every index.
 pub fn runMigrationsToCurrentReporting(db: *sqlite.Database, progress: ?ProgressCallback, member: ProgressMember, slot: u8) Error!void {
+    try acceptAnyCollation(db);
     const current = parseFormatVersion(format_version) orelse unreachable;
     const start = try readFormatClassification(db);
     const total: u64 = if (start.format_version < current) current - start.format_version else 0;
@@ -566,25 +568,35 @@ pub fn checkStagedCopy(staged_path: [:0]const u8, source_path: []const u8, verif
     // drops the CHECK constraints, which can call an application's functions.
     var staged = try openMigrationSource(staged_path, if (cwal_set.available) .immutable else .read_only);
     defer staged.deinit();
-    const start = (try readFormatClassification(&staged)).format_version;
+    return checkOpenCopy(&staged, source_path, verify);
+}
+
+/// `checkStagedCopy` of a copy that is already open.
+pub fn checkOpenCopy(staged: *sqlite.Database, source_path: []const u8, verify: bool) Error!void {
+    const start = (try readFormatClassification(staged)).format_version;
     var rebuilt: usize = 0;
     for (&migration_steps) |*step| {
         if (step.from_version < start) continue;
-        for (step.rebuilds) |table| rebuilt += @intFromBool(try tableExists(&staged, table));
+        for (step.rebuilds) |table| rebuilt += @intFromBool(try tableExists(staged, table));
     }
     if (!verify and rebuilt == 0) return;
 
-    // quick_check compares no keys, but SQLite prepares it only with every
-    // collation at hand.
-    if (sqlite.c.sqlite3_collation_needed(staged.handle, null, addAnyCollation) != sqlite.c.SQLITE_OK) return error.SqliteError;
-    try expectCheckOk(&staged, "pragma quick_check", source_path);
+    try acceptAnyCollation(staged);
+    expectCheckOk(staged, "pragma quick_check", source_path) catch |err| {
+        // SQLite cannot run the check of a file that needs a function or a
+        // tokenizer of the application. The verification refuses such a
+        // file; without it, the tables that a step rebuilds are checked. An
+        // I/O error is `SqliteError` too, but with a code of its own.
+        const refused = err == error.SqliteError and sqlite.c.sqlite3_errcode(staged.handle) & 0xff == sqlite.c.SQLITE_ERROR;
+        if (verify or !refused) return err;
+    };
     for (&migration_steps) |*step| {
         if (step.from_version < start) continue;
         for (step.rebuilds) |table| {
-            if (!try tableExists(&staged, table)) continue;
+            if (!try tableExists(staged, table)) continue;
             var buffer: [128]u8 = undefined;
             const sql = std.fmt.bufPrintSentinel(&buffer, "pragma integrity_check({s})", .{table}, 0) catch unreachable;
-            try expectCheckOk(&staged, sql, source_path);
+            try expectCheckOk(staged, sql, source_path);
         }
     }
 }
@@ -594,7 +606,27 @@ fn expectCheckOk(staged: *sqlite.Database, sql: [:0]const u8, source_path: []con
     defer check.deinit();
     const step = check.step() catch |err| return damagedSource(err, source_path, null);
     if (step == .row and std.mem.eql(u8, check.columnText(0), "ok")) return;
+    if (step == .row and unreadPage(check.columnText(0))) return error.SqliteError;
     return damagedSource(error.Corrupt, source_path, if (step == .row) check.columnText(0) else null);
+}
+
+/// SQLite's checks report a page that they could not read as a finding, an
+/// overflow page without the error code.
+fn unreadPage(finding: []const u8) bool {
+    if (std.mem.indexOf(u8, finding, "failed to get page ") != null) return true;
+    const marker = "unable to get the page. error code=";
+    const start = (std.mem.indexOf(u8, finding, marker) orelse return false) + marker.len;
+    const end = std.mem.indexOfNonePos(u8, finding, start, "0123456789") orelse finding.len;
+    const code = std.fmt.parseInt(c_int, finding[start..end], 10) catch return false;
+    return code & 0xff != sqlite.c.SQLITE_CORRUPT;
+}
+
+/// Stand in for every collation that the application registers on its own
+/// connections: SQLite prepares a `quick_check` only with all of them, but
+/// compares no keys in it. Never for a connection that writes or searches the
+/// application's tables, because the order is not theirs.
+pub fn acceptAnyCollation(db: *sqlite.Database) Error!void {
+    if (sqlite.c.sqlite3_collation_needed(db.handle, null, addAnyCollation) != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
 
 fn addAnyCollation(_: ?*anyopaque, db: ?*sqlite.c.sqlite3, encoding: c_int, name: [*c]const u8) callconv(.c) void {

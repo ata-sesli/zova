@@ -1445,7 +1445,10 @@ pub const Database = struct {
 
     /// Open an unfinished copy, which is not a CWAL set yet, to verify it.
     fn openUnfinishedCopy(path: [:0]const u8, registry: ExtensionRegistry) Error!Database {
-        return openPathAs(path, .{ .read_only = true }, registry, .enforce, .read);
+        var db = try openPathAs(path, .{ .read_only = true }, registry, .enforce, .read);
+        errdefer db.deinit();
+        try migration_impl.acceptAnyCollation(&db.sqlite_db);
+        return db;
     }
 
     /// Open a database file of any name. `without_cwal` says what to do with
@@ -6476,6 +6479,7 @@ fn verifyOperationalCopyReporting(path: [:0]const u8, registry: ExtensionRegistr
     var db = try Database.openWithOptionsAndExtensions(path, .{ .read_only = true }, registry);
     defer db.deinit();
 
+    try migration_impl.acceptAnyCollation(&db.sqlite_db);
     try verifyCurrentDatabase(&db, progress);
 }
 

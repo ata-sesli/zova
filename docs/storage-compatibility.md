@@ -251,15 +251,21 @@ only for a file in which no step builds a table again from its rows:
 | Format 11 to 15, a main that has bound stores | Yes | The list of its stores, by the step to format 16 |
 | Format 11 to 15, a store, or a main that never had one | No | None |
 
-Without the check, damage in such a file is copied as it is; `zova check` of the
-new database finds it.
+Without the check, damage in such a file is copied as it is. `zova check --deep`
+of the new database finds it; `zova check` without `--deep` finds a missing row,
+but not an older row in place of a newer one.
+
+SQLite cannot check a whole file without the application if a virtual table uses
+the application's own tokenizer, or a `NOT NULL` generated column its own function.
+The migration of such a file ends with `SqliteError`. Use `--no-verify` for it: the
+tables that a step builds again are still checked, the rest is copied as it is. The
+application's own collations need nothing.
 
 `quick_check` reads the whole file and counts the entries of each index, but it
 does not compare them with the rows. Migration therefore also runs
 `integrity_check` on each table that a step builds again, which does. Any other
 table in which an older row took the place of a newer one is copied as it is,
-with its indexes; SQLite's `integrity_check` still finds that in the new
-database.
+with its indexes; `zova check --deep` still finds that in the new database.
 
 No check can find damage that leaves the file consistent: an old table page
 together with its old index pages, or an old value in a column that no index

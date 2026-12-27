@@ -6,6 +6,7 @@
 const std = @import("std");
 const c_api = @import("c_api_internal.zig");
 const filesystem = @import("database/filesystem.zig");
+const migration = @import("database/migration.zig");
 const sqlite = @import("sqlite.zig");
 const zova = @import("zova.zig");
 
@@ -250,11 +251,167 @@ test "every retained format migrates, with an application's CHECK function and c
             try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(raw.handle, "app_ok", 1, flags, null, appOk, null, null, null));
             try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
             try raw.exec("create table checked (v check (app_ok(v))); insert into checked values (1)");
-            // The verification of the finished copy needs the collation too.
-            if (!verify) try raw.exec("create table sorted (v text collate app_order primary key); insert into sorted values ('b'), ('a')");
+            try raw.exec("create table sorted (v text collate app_order primary key); insert into sorted values ('b'), ('a')");
+            try raw.exec("create index sorted_v on sorted (v collate app_order)");
+            try raw.exec("create table keyed (v text collate app_order primary key) without rowid; insert into keyed values ('b'), ('a')");
         }
         try source.migrate(verify);
     };
+}
+
+test "a format-16 file without CWAL migrates and is backed up with an application's collation (#799)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    var paths: [3][:0]const u8 = undefined;
+    for (&buffers, &paths, [_][]const u8{ "old", "new", "copy" }) |*buffer, *path, name| {
+        path.* = try std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}.zova", .{ tmp.sub_path[0..], name }, 0);
+    }
+    try cwd().copyFile("tests/fixtures/alpha1-backup-format-16.zova", cwd(), paths[0], io(), .{});
+    {
+        var raw = try sqlite.Database.open(paths[0]);
+        defer raw.deinit();
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+        try raw.exec("create table sorted (v text); create index sorted_v on sorted (v collate app_order); insert into sorted values ('b'), ('a')");
+    }
+    try zova.migrateDatabase(paths[0], paths[1], .{});
+    var db = try zova.Database.open(paths[1]);
+    defer db.deinit();
+    try db.backupTo(paths[2], .{});
+}
+
+/// Healthy content that SQLite's quick_check cannot be prepared for without
+/// the application.
+const Unprepared = enum {
+    tokenizer,
+    not_null_function,
+
+    fn add(self: Unprepared, path: [:0]const u8) !void {
+        var raw = try sqlite.Database.open(path);
+        defer raw.deinit();
+        switch (self) {
+            .tokenizer => try raw.exec(
+                \\create virtual table notes_text using fts5(x);
+                \\insert into notes_text values ('hello');
+                \\pragma writable_schema = 1;
+                \\update sqlite_schema set sql = 'CREATE VIRTUAL TABLE notes_text USING fts5(x, tokenize=''app_tokens'')' where name = 'notes_text';
+            ),
+            .not_null_function => {
+                const flags = sqlite.c.SQLITE_UTF8 | sqlite.c.SQLITE_DETERMINISTIC;
+                try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(raw.handle, "app_ok", 1, flags, null, appOk, null, null, null));
+                try raw.exec("create table computed (x, y not null as (app_ok(x))); insert into computed values ('hello')");
+            },
+        }
+    }
+
+    fn query(self: Unprepared) [:0]const u8 {
+        return switch (self) {
+            .tokenizer => "select c0 from notes_text_content",
+            .not_null_function => "select x from computed",
+        };
+    }
+};
+
+test "without verification, a file that needs the application's tokenizer or function migrates (#799)" {
+    for ([_]u8{ 9, 10, 15 }) |format| for ([_]bool{ false, true }) |bound| for (std.enums.values(Unprepared)) |content| {
+        errdefer std.debug.print("format {d}, stores {}, {t}\n", .{ format, bound, content });
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        {
+            var source = try Source.init(format, bound);
+            defer source.deinit();
+            const main = try source.path(&buffer, "");
+            try content.add(main);
+            try std.testing.expectError(error.SqliteError, source.migrate(true));
+            try source.migrate(false);
+
+            var db = try zova.Database.open(try std.fmt.bufPrintSentinel(&buffer, "{s}/new.zova", .{source.dir_buffer[0..source.dir_len]}, 0));
+            defer db.deinit();
+            var rows = try db.prepare(content.query());
+            defer rows.deinit();
+            try std.testing.expectEqual(.row, try rows.step());
+            try std.testing.expectEqualStrings("hello", rows.columnText(0));
+            try std.testing.expectEqual(.done, try rows.step());
+            var ids = try db.prepare(if (bound) "select object_id from object_store._zova_objects" else "select object_id from main._zova_objects");
+            defer ids.deinit();
+            var objects: usize = 0;
+            while (try ids.step() == .row) : (objects += 1) {
+                var object = try db.getObject(allocator, ids.columnBlob(0)[0..32].*);
+                object.deinit(allocator);
+            }
+            try std.testing.expect(objects > 0);
+        }
+
+        // The same file with a lost row in a table that a step rebuilds. From
+        // format 11 on, only a main with stores has one: the list of them.
+        if (format > 10 and !bound) continue;
+        const losses: []const Loss = if (format > 10) &.{.store_row} else &.{ .empty_object, .newer_chunk };
+        for (losses) |loss| {
+            errdefer std.debug.print("damaged: {t}\n", .{loss});
+            var source = try Source.init(format, bound);
+            defer source.deinit();
+            const main = try source.path(&buffer, "");
+            try content.add(main);
+            try damage(main, loss);
+            try source.expectRefused("", loss, false);
+        }
+    };
+}
+
+/// Makes one read of an open SQLite file fail.
+const FailedRead = struct {
+    const c = sqlite.c;
+    var methods: c.sqlite3_io_methods = undefined;
+    var original: [*c]const c.sqlite3_io_methods = undefined;
+    var left: usize = 0;
+    var failed = false;
+
+    fn failOnce(target: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+        if (left == 0 and !failed) {
+            failed = true;
+            return c.SQLITE_IOERR_READ;
+        }
+        left -|= 1;
+        return original.*.xRead.?(target, buffer, amount, offset);
+    }
+
+    /// Returns the file, whose `pMethods` the caller puts back.
+    fn install(db: *sqlite.Database, allowed: usize) !*c.sqlite3_file {
+        var file: *c.sqlite3_file = undefined;
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_file_control(db.handle, "main", c.SQLITE_FCNTL_FILE_POINTER, @ptrCast(&file)));
+        original = file.pMethods;
+        methods = original.*;
+        methods.xRead = failOnce;
+        file.pMethods = &methods;
+        left = allowed;
+        failed = false;
+        return file;
+    }
+};
+
+test "a read error ends the check of the copy, and is not called damage (#799)" {
+    var source = try Source.init(10, false);
+    defer source.deinit();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try source.path(&buffer, "");
+    try Unprepared.add(.not_null_function, main);
+    for ([_]bool{ true, false }) |verify| {
+        var allowed: usize = 0;
+        while (allowed < 2000) : (allowed += 1) {
+            errdefer std.debug.print("verify {}, reads before the error: {d}\n", .{ verify, allowed });
+            var db = try sqlite.Database.openWithFlags(main, .read_only);
+            defer db.deinit();
+            try db.exec("pragma cache_size = 1; pragma mmap_size = 0");
+            const file = try FailedRead.install(&db, allowed);
+            defer file.pMethods = FailedRead.original;
+            const result = migration.checkOpenCopy(&db, main, verify);
+            if (!FailedRead.failed) {
+                try if (verify) std.testing.expectError(error.SqliteError, result) else result;
+                break;
+            }
+            try std.testing.expectError(error.SqliteError, result);
+        } else return error.NeverPassed;
+        try std.testing.expect(allowed > 10);
+    }
 }
 
 fn appOk(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
