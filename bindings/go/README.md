@@ -58,10 +58,10 @@ flowchart LR
 
 ## Install
 
-Add the binding with (`2.0.0-alpha.2` is a prerelease, so name the version):
+Add the binding with (`2.0.0-alpha.3` is a prerelease, so name the version):
 
 ```sh
-go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.2
+go get github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.3
 ```
 
 Import it as:
@@ -192,7 +192,7 @@ You need Zig `0.17.0` or newer, cgo enabled, and a working C compiler.
 
 Go modules are published by Git tags, not by uploading to a central registry.
 Because this module lives in the `bindings/go` subdirectory, the release tag
-must include that subdirectory prefix, such as `bindings/go/v2.0.0-alpha.2`. The module
+must include that subdirectory prefix, such as `bindings/go/v2.0.0-alpha.3`. The module
 path ends in `/v2` for major version 2, but the module stays in `bindings/go`,
 so the tag has no `/v2` component.
 
@@ -216,7 +216,7 @@ python3 scripts/prepare-go-module.py /tmp/zova-go-module \
 After pushing the tag, ask the public Go module proxy to resolve it:
 
 ```sh
-GOPROXY=proxy.golang.org go list -m github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.2
+GOPROXY=proxy.golang.org go list -m github.com/ata-sesli/zova/bindings/go/v2@v2.0.0-alpha.3
 ```
 
 The module path is:

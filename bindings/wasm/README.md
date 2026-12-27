@@ -4,7 +4,7 @@ Zova for browsers, in memory or named OPFS storage: SQL, binary KV,
 transactions, prepared statements, objects, exact vectors and graphs. The real Zova
 core and bundled SQLite run inside a dedicated worker as one WebAssembly module.
 
-This package follows the repository release (`2.0.0-alpha.2`, format 16) and the native
+This package follows the repository release (`2.0.0-alpha.3`, format 16) and the native
 `zova-js` API, except where a browser makes that impossible (see
 [Native API parity](#native-api-parity)). From 1.5.0 its API is a stable 1.x
 surface; [API_STABILITY.md](../../API_STABILITY.md#browser-package-zova-wasm)
@@ -14,7 +14,7 @@ data when closed or when their worker/page terminates.
 ## Try a local package
 
 Build and pack using the instructions below, then install the resulting tarball
-with `bun add /absolute/path/zova-wasm-2.0.0-alpha.2.tgz` in your browser application.
+with `bun add /absolute/path/zova-wasm-2.0.0-alpha.3.tgz` in your browser application.
 The package exports browser ESM and TypeScript declarations, with no native
 addon dependency. Serve over HTTP(S), allowing module workers and WebAssembly.
 Worker and WASM URLs resolve relative to the package; keep its files together
@@ -682,7 +682,7 @@ the pool's stored files; the build rejects an unexpected upstream cleanup shape.
 Validate the tarball from the repository root:
 
 ```sh
-bun bindings/wasm/tools/check-package.mjs /absolute/path/zova-wasm-2.0.0-alpha.2.tgz
+bun bindings/wasm/tools/check-package.mjs /absolute/path/zova-wasm-2.0.0-alpha.3.tgz
 bun test bindings/wasm/tests/api.test.ts bindings/wasm/tests/channel.test.mjs
 ```
 
