@@ -25,6 +25,7 @@ const cli_json_version = @import("common.zig").cli_json_version;
 const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
+const addDamagedStoresIssue = @import("diagnostics.zig").addDamagedStoresIssue;
 const addLeftOutStoresIssue = @import("diagnostics.zig").addLeftOutStoresIssue;
 const leftOutStores = @import("diagnostics.zig").leftOutStores;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
@@ -43,6 +44,7 @@ const parseHex32 = @import("parse.zig").parseHex32;
 const parseSalvageCommandArgs = @import("parse.zig").parseSalvageCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
 const salvageQuickCheck = @import("common.zig").salvageQuickCheck;
+const StoreSlots = @import("common.zig").StoreSlots;
 const takeCheckDetail = @import("common.zig").takeCheckDetail;
 const quoteSqlIdentifierAlloc = @import("common.zig").quoteSqlIdentifierAlloc;
 const runDiagnostics = @import("diagnostics.zig").runDiagnostics;
@@ -117,7 +119,8 @@ pub fn salvageCommand(
     };
     defer db.deinit();
 
-    if (salvageQuickCheck(allocator, &db)) |_| {} else |err| {
+    var damaged_stores: StoreSlots = .empty;
+    if (salvageQuickCheck(allocator, &db, &damaged_stores)) |_| {} else |err| {
         const file = takeCheckDetail(err) orelse "";
         const detail = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ @errorName(err), if (file.len == 0) "" else ": ", file });
         defer allocator.free(detail);
@@ -160,6 +163,10 @@ pub fn salvageCommand(
     for (summary.preparedListed()) |entry| foreign_prepares = foreign_prepares or !entry.installed;
     // Nor is one that a commit marker shows to lack a store (#630).
     if (refused_cwal_set and !foreign_prepares and !hasMissingStore(&db)) addRefusedCwalSetIssue(allocator, &db, &report) catch |err| {
+        report.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    addDamagedStoresIssue(allocator, &db, damaged_stores, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };

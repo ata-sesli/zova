@@ -16,6 +16,7 @@ const graphTargetTypeFromText = @import("common.zig").graphTargetTypeFromText;
 const lowerHexAlloc = @import("common.zig").lowerHexAlloc;
 const parseHex32 = @import("parse.zig").parseHex32;
 const sqliteMetaValueAlloc = @import("common.zig").sqliteMetaValueAlloc;
+const StoreSlots = @import("common.zig").StoreSlots;
 const startsWithZovaPrefix = @import("common.zig").startsWithZovaPrefix;
 const check_constraints = @import("check_constraints.zig");
 
@@ -479,6 +480,27 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
             std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
         defer allocator.free(detail);
         try addDiagnosticIssue(allocator, report, &issues, .bound_store, if (missing) "store_missing" else "store_of_another_database", detail, null, null, null, null, null);
+    }
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
+/// One `bound_store` issue per store in `slots`, which failed the check of its
+/// whole file though salvage copies it (`salvageQuickCheck`, #466).
+pub fn addDamagedStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, slots: StoreSlots, report: *DiagnosticReport) !void {
+    if (slots.count() == 0) return;
+    var stores = try db.listStoresWithoutEpochs(allocator);
+    defer stores.deinit(allocator);
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    for (stores.items) |store| {
+        if (!slots.isSet(@intCast(store.slot))) continue;
+        const detail = try std.fmt.allocPrint(allocator, "the check of the whole file {s} ({s} \"{s}\") failed: its table _zova_meta is damaged; no other damage was found, but old data that a disk error brought back can look sound, so what is copied from this store may be incomplete or old", .{ store.path, store.kind.role(), store.name });
+        defer allocator.free(detail);
+        try addDiagnosticIssue(allocator, report, &issues, .bound_store, "store_file_check_failed", detail, null, null, null, null, null);
     }
     report.issues = try issues.toOwnedSlice(allocator);
 }

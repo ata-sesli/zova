@@ -575,20 +575,29 @@ pub fn repairCopiedEpoch(copy: *sqlite.Database, recorded: RecordedEpoch) Error!
     if (storedEpoch(copy, recorded.key) catch |err| if (readMetDamage(copy, err)) null else return err) |_| return;
     rebuildEpoch(copy, recorded) catch |err| {
         if (err != error.Constraint and !readMetDamage(copy, err)) return err;
-        const advice = if (recorded.salvageable and onlyMetadataFails(copy)) "`zova salvage` copies its data" else "restore the store from a backup, then migrate again";
+        const advice = if (recorded.salvageable and salvageCopies(copy)) "`zova salvage` copies its data" else "restore the store from a backup, then migrate again";
         @import("filesystem.zig").setDetail(error.Corrupt, "the {s} in {s} cannot be read, and the damage around it cannot be repaired in a copy, so the set is not migrated and nothing was written; {s}", .{ recorded.key, recorded.store_path, advice });
         return error.Corrupt;
     };
 }
 
-/// Whether every table but `_zova_meta` is sound, as `zova salvage` asks.
-fn onlyMetadataFails(copy: *sqlite.Database) bool {
-    var stmt = copy.prepare(
+/// Whether `zova salvage` copies this store: its file is sound, or only its
+/// `_zova_meta` is damaged (`onlyMetadataFails` in cli/common.zig).
+fn salvageCopies(copy: *sqlite.Database) bool {
+    if (checkFinds(copy, "select 1 from pragma_quick_check where quick_check <> 'ok' limit 1") == false) return true;
+    // An error is SQLite's answer for some damage.
+    if (checkFinds(copy, "select 1 from pragma_quick_check('_zova_meta') where quick_check <> 'ok' limit 1") == false) return false;
+    return checkFinds(copy,
         \\select 1 from sqlite_schema s, pragma_quick_check(s.name) c
         \\where s.type = 'table' and s.rootpage > 0 and s.name <> '_zova_meta' and c.quick_check <> 'ok' limit 1
-    ) catch return false;
+    ) == false;
+}
+
+/// Whether `sql` returns a row; null if it fails.
+fn checkFinds(db: *sqlite.Database, sql: [:0]const u8) ?bool {
+    var stmt = db.prepare(sql) catch return null;
     defer stmt.deinit();
-    return (stmt.step() catch return false) == .done;
+    return (stmt.step() catch return null) == .row;
 }
 
 fn rebuildEpoch(copy: *sqlite.Database, recorded: RecordedEpoch) Error!void {

@@ -1,6 +1,7 @@
 //! Shared CLI database, SQLite, validation, and formatting primitives.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova");
 const sqlite = zova.sqlite;
 
@@ -196,16 +197,22 @@ pub fn fileSizeWithSuffix(allocator: std.mem.Allocator, path: [:0]const u8, suff
 /// SQLite `quick_check` of main and of every attached bound store. After a
 /// failure, `takeCheckDetail` names the file.
 pub fn quickCheck(allocator: std.mem.Allocator, db: *zova.Database) !void {
-    return quickCheckFiles(allocator, db, .every_table);
+    return quickCheckFiles(allocator, db, null);
 }
 
 /// `quickCheck` for salvage, which copies nothing out of a store's
-/// `_zova_meta`: a store passes if only that table is damaged (#466).
-pub fn salvageQuickCheck(allocator: std.mem.Allocator, db: *zova.Database) !void {
-    return quickCheckFiles(allocator, db, .copied_tables);
+/// `_zova_meta`: a store passes if that table is damaged and every other one
+/// is sound (#466). Its slot is then set in `failed`: SQLite reads a stale
+/// page of another table as a sound one, and only the check of the whole file
+/// can notice it, which that damage makes fail anyway.
+pub fn salvageQuickCheck(allocator: std.mem.Allocator, db: *zova.Database, failed: *StoreSlots) !void {
+    return quickCheckFiles(allocator, db, failed);
 }
 
-fn quickCheckFiles(allocator: std.mem.Allocator, db: *zova.Database, extent: enum { every_table, copied_tables }) !void {
+/// Bound stores by slot.
+pub const StoreSlots = std.StaticBitSet(zova.max_bound_store_slot + 1);
+
+fn quickCheckFiles(allocator: std.mem.Allocator, db: *zova.Database, passed_failing: ?*StoreSlots) !void {
     check_detail.err = null;
     quickCheckSchema(db, "main", null) catch |err| {
         check_detail.set(err, "the main database");
@@ -216,7 +223,10 @@ fn quickCheckFiles(allocator: std.mem.Allocator, db: *zova.Database, extent: enu
     for (stores.items) |*store| {
         const schema = store.schema();
         quickCheckSchema(db, schema.sqliteName(), null) catch |err| {
-            if (extent == .copied_tables and onlyMetadataFails(db, schema.sqliteName())) continue;
+            if (passed_failing) |slots| if (onlyMetadataFails(db, schema.sqliteName())) {
+                if (!(builtin.is_test and salvage_accepts_any_fault)) slots.set(@intCast(store.slot));
+                continue;
+            };
             var buffer: [std.fs.max_path_bytes + 100]u8 = undefined;
             check_detail.set(err, std.fmt.bufPrint(&buffer, "the {s} \"{s}\" ({s})", .{ store.kind.role(), store.name, store.path }) catch store.name);
             return err;
@@ -224,7 +234,16 @@ fn quickCheckFiles(allocator: std.mem.Allocator, db: *zova.Database, extent: enu
     }
 }
 
+/// Whether `_zova_meta` itself is damaged, and every other table of the store
+/// is sound. A failed check that no single table explains is damage of the
+/// file, such as a page that two tables use or none does.
 fn onlyMetadataFails(db: *zova.Database, schema: []const u8) bool {
+    if (!(builtin.is_test and salvage_accepts_any_fault)) {
+        if (quickCheckSchema(db, schema, "_zova_meta")) |_| return false else |err| switch (err) {
+            error.CheckFailed, error.Corrupt => {},
+            else => return false,
+        }
+    }
     var sql_buffer: [256]u8 = undefined;
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select name from \"{s}\".sqlite_schema where type = 'table' and rootpage > 0 and name <> '_zova_meta'", .{schema}, 0) catch return false;
     var tables = db.prepare(sql) catch return false;
@@ -232,6 +251,10 @@ fn onlyMetadataFails(db: *zova.Database, schema: []const u8) bool {
     while ((tables.step() catch return false) == .row) quickCheckSchema(db, schema, tables.columnText(0)) catch return false;
     return true;
 }
+
+/// Test mutation: salvage also accepts a store of which only the check of the
+/// whole file fails, and reports none that it accepts.
+pub var salvage_accepts_any_fault = false;
 
 /// Where the last `quickCheck` failed, for the message.
 threadlocal var check_detail: struct {

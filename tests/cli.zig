@@ -2712,6 +2712,9 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
                         continue;
                     }
                     try expectCliCode(&result, 0);
+                    // `quick_check` does not see the damaged index entry.
+                    const file_damaged = damage.name.ptr == damaged_value;
+                    if (std.mem.eql(u8, command, "salvage")) try std.testing.expectEqual(file_damaged, std.mem.indexOf(u8, result.stdout, "store_file_check_failed") != null);
                     var db = try zova.Database.open(out);
                     defer db.deinit();
                     var stores = try db.listStores(allocator);
@@ -2754,6 +2757,145 @@ test "cli salvage and migrate copy every store of a set with one malformed epoch
                 if (!cwal) try std.testing.expectEqualStrings(digest, after);
             }
         }
+    }
+}
+
+/// Put back an older version of one table page of a store, as a disk error
+/// can: every table passes SQLite's check, and only that of the file fails.
+fn makePageStale(main_path: [:0]const u8, store_path: [:0]const u8, comptime set: []const u8, table: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const io = defaultIo();
+    var versions: [2][]u8 = undefined;
+    var read: usize = 0;
+    defer for (versions[0..read]) |bytes| allocator.free(bytes);
+    var buffer: [512]u8 = undefined;
+    // The older row has no page of its own, the newer one has two.
+    for ([_]usize{ 10, 9000 }) |len| {
+        try changeStoreFile(main_path, store_path, try std.fmt.bufPrintSentinel(&buffer, "update {s} set " ++ set ++ " where rowid = (select min(rowid) from {s}); pragma wal_checkpoint(truncate)", .{ table, len, len, table }, 0));
+        versions[read] = try std.Io.Dir.cwd().readFileAlloc(io, store_path, allocator, .unlimited);
+        read += 1;
+    }
+    const page_size = 4096;
+    var offset: usize = page_size;
+    while (offset < versions[0].len) : (offset += page_size) {
+        const old = versions[0][offset..][0..page_size];
+        const new = versions[1][offset..][0..page_size];
+        // 13: a leaf page of a table.
+        if (old[0] != 13 or new[0] != 13 or std.mem.eql(u8, old, new)) continue;
+        const file = try std.Io.Dir.cwd().openFile(io, store_path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, old, offset);
+        return changeStoreFile(main_path, store_path, "select 1");
+    }
+    return error.NoChangedPage;
+}
+
+fn rawText(allocator: std.mem.Allocator, path: [:0]const u8, sql: [:0]const u8) ![:0]u8 {
+    var db = try zova.sqlite.Database.openWithFlags(path, .read_only);
+    defer db.deinit();
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return allocator.dupeSentinel(u8, stmt.columnText(0), 0);
+}
+
+/// Salvage a set of which one page of the `kind` store is stale: into a new
+/// file, or a dry run.
+fn salvageStalePage(comptime kind: usize, auto_vacuum: bool, damaged_metadata: bool, json: bool, dry_run: bool) !CliResult {
+    const allocator = std.testing.allocator;
+    const name = .{ "objects", "vectors", "graphs" }[kind];
+    const set = .{ "data = zeroblob({d}), size_bytes = {d}, encoding = 0", "vector_id = hex(zeroblob({d} + 0 * {d}))", "payload = zeroblob({d} + 0 * {d})" }[kind];
+    const table = .{ "_zova_chunks", "_zova_vectors", "_zova_graph_edges" }[kind];
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/set", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const plain = try copyStateSet(allocator, dir, "wal-state-format-16", &.{ ".zova", ".objects.zova", ".vectors.zova", ".graphs.zova" });
+    defer allocator.free(plain);
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (!auto_vacuum) {
+        var raw = try zova.sqlite.Database.open(try testingDbPath(&store_buffer, tmp.sub_path[0..], "set/wal-state-format-16." ++ name ++ ".zova"));
+        defer raw.deinit();
+        try raw.exec("pragma journal_mode = delete; pragma auto_vacuum = none; vacuum; pragma journal_mode = wal");
+    }
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source = try testingDbPath(&buffer, tmp.sub_path[0..], "set/source.zova");
+    try zova.migrateDatabase(plain, source, .{});
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "set/source." ++ name ++ ".default.zova");
+    {
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(i64, if (auto_vacuum) 2 else 0), try countRawRows(&store, "pragma auto_vacuum"));
+    }
+    // An epoch that takes pages of its own must exist before the stale page.
+    if (damaged_metadata) try breakEpochValue(source, store_path, name[0 .. name.len - 1] ++ "_epoch");
+    if (kind == 1) {
+        // The triggers of an update call functions that only Zova defines.
+        const triggers = "from sqlite_schema where type = 'trigger' and name in ('_zova_vector_change_update', '_zova_vector_change_move')";
+        const create = try rawText(allocator, store_path, "select group_concat(sql, ';') " ++ triggers);
+        defer allocator.free(create);
+        try changeStoreFile(source, store_path, "drop trigger _zova_vector_change_update; drop trigger _zova_vector_change_move");
+        try makePageStale(source, store_path, set, table);
+        try changeStoreFile(source, store_path, create);
+    } else try makePageStale(source, store_path, set, table);
+    {
+        // The stale page is one that no check of a single table finds.
+        var store = try zova.sqlite.Database.openWithFlags(store_path, .read_only);
+        defer store.deinit();
+        try std.testing.expectEqual(0, try countRawRows(&store, "select count(*) from sqlite_schema s, pragma_quick_check(s.name) c where s.type = 'table' and s.rootpage > 0 and s.name <> '_zova_meta' and c.quick_check <> 'ok'"));
+        try std.testing.expect(try countRawRows(&store, "select count(*) from pragma_quick_check where quick_check <> 'ok'") > 0);
+    }
+    var out_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const out = try testingDbPath(&out_buffer, tmp.sub_path[0..], "out.zova");
+    var args: [6][]const u8 = undefined;
+    var len: usize = 0;
+    for ([_]?[]const u8{ "zova", "salvage", if (json) "--json" else null, if (dry_run) "--dry-run" else null, source, if (dry_run) null else out }) |arg| {
+        args[len] = arg orelse continue;
+        len += 1;
+    }
+    var result = try runCli(args[0..len]);
+    errdefer result.deinit();
+    if (result.code != 0) try expectPathMissing(out);
+    return result;
+}
+
+test "cli salvage never reports a store with a stale page as sound (#466)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    const names = [_][]const u8{ "source.objects.default.zova", "source.vectors.default.zova", "source.graphs.default.zova" };
+    inline for (0..names.len) |kind| for ([_]bool{ true, false }) |auto_vacuum| for ([_]bool{ true, false }) |json| for ([_]bool{ true, false }) |dry_run| {
+        errdefer std.debug.print("{s} auto_vacuum={} json={} dry_run={}\n", .{ names[kind], auto_vacuum, json, dry_run });
+        {
+            // Nothing explains the failed check of the file.
+            var result = try salvageStalePage(kind, auto_vacuum, false, json, dry_run);
+            defer result.deinit();
+            errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+            try expectCliCode(&result, 4);
+            try expectContains(result.stderr, "sqlite_quick_check");
+            try expectContains(result.stderr, names[kind]);
+        }
+        // The damage of `_zova_meta` explains it, and hides the stale page.
+        var result = try salvageStalePage(kind, auto_vacuum, true, json, dry_run);
+        defer result.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+        try expectCliCode(&result, if (dry_run) 4 else 0);
+        const text = if (dry_run) result.stderr else result.stdout;
+        try expectContains(text, "store_file_check_failed");
+        try expectContains(text, names[kind]);
+        try expectContains(text, "may be incomplete or old");
+        try expectContains(text, if (json) "\"recoverability\": \"partially_recoverable\"" else "recoverability: partially_recoverable\n");
+    };
+}
+
+test "mutation: salvage that accepts every fault of a store's file reports a stale page as sound (#466)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    cli.common.salvage_accepts_any_fault = true;
+    defer cli.common.salvage_accepts_any_fault = false;
+    for ([_]bool{ true, false }) |auto_vacuum| {
+        var result = try salvageStalePage(2, auto_vacuum, false, false, false);
+        defer result.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+        try expectCliCode(&result, 0);
+        try expectContains(result.stdout, "recoverability: recoverable\n");
     }
 }
 
@@ -3982,7 +4124,7 @@ test "cli bind names the store whose epoch is on a damaged page, and binds nothi
         _ = try db.putObject("one");
         try db.unbindObjectStore();
     }
-    try damageObjectEpoch(main_path, store_path);
+    try damageEpoch(main_path, store_path, "object_epoch");
     for ([_]bool{ false, true }) |json| {
         var bind = try runCli(if (json) &.{ "zova", "object-store", "bind", "--json", main_path, store_path } else &.{ "zova", "object-store", "bind", main_path, store_path });
         defer bind.deinit();

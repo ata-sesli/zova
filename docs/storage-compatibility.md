@@ -766,6 +766,13 @@ create table _zova_bound_stores (
   `zova salvage` copies a store whose epoch is malformed or cannot be read, and
   gives every store a new one. It copies nothing out of `_zova_meta`, so it
   accepts any damage in that table that leaves the store's identity readable.
+  When SQLite's check of the store's whole file fails for that damage, the copy
+  may lack data or hold old data: a page that a disk error replaced by an older
+  version of itself looks sound, only that check can notice it, and it fails
+  already. Salvage then reports `store_file_check_failed` with the store's
+  file, also in a dry run, and calls the set partially recoverable. Every other
+  failed check of a store's file, and every one of main's, stops salvage. A
+  stale page that leaves the file's structure whole is not noticed by any check.
   A store whose identity cannot be read is not recognized as a store, and every
   command refuses the set.
 
