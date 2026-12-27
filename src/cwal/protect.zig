@@ -106,6 +106,8 @@ const DbFile = struct {
             return error.Io;
         }
         const name: [*:0]const u8 = @ptrCast(mem[name_at..].ptr);
+        // A symlink's own name was there before its target's.
+        @memset(mem[name_at + std.mem.len(name) ..], 0);
         const flags = c.SQLITE_OPEN_MAIN_DB | if (writable) c.SQLITE_OPEN_READWRITE else c.SQLITE_OPEN_READONLY;
         var out_flags: c_int = 0;
         if (vfs.*.xOpen.?(vfs, name, self.file(), flags, &out_flags) != c.SQLITE_OK) {
