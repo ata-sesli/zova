@@ -295,7 +295,7 @@ For rule 4:
   `Conflict` where the 2.0.0-alpha.3 engine returns the rows.
 
 The verification session searched every state of its model with these additions
-and found no error; without any one of the first three it finds one. The model
+and found no error; without any one of the first four it finds one. The model
 does not cover a schema that is outdated at the first statement (#824), prepared
 transactions with joins, savepoints inside a joined transaction, bind and unbind,
 and waiting.
