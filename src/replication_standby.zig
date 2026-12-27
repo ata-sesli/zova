@@ -522,7 +522,7 @@ pub const Applier = struct {
 
         var dir_buffer: [max_path_bytes]u8 = undefined;
         const sidecar_dir = try sidecar_module.dirPath(&dir_buffer, self.main_path);
-        try renameStandby(self.main_path, sidecar_dir, stores_dir, promoted, wait_ms);
+        try renameStandby(sidecar_dir, stores_dir, wait_ms);
         try sidecar_module.cellSyncDir("promote", sidecar_module.parentOf(sidecar_dir));
         sidecar_module.crashPoint("promote-retire");
         if (!cwal.fault.mutated("promote-skip-promoting")) try finishPromotion(self.main_path);
@@ -1096,10 +1096,8 @@ pub fn finishPromotion(main_path: []const u8) Error!void {
 }
 
 /// Step 6 of `promote`, with no file of the standby open here. `Busy` when
-/// another handle keeps a file in it open past `wait_ms` (Windows only). One
-/// that finished this promotion meanwhile has renamed the directory: then
-/// there is nothing left to do.
-fn renameStandby(main_path: []const u8, from: [:0]const u8, to: [:0]const u8, promoted: Position, wait_ms: u64) Error!void {
+/// another program keeps a file in it open past `wait_ms` (Windows only).
+fn renameStandby(from: [:0]const u8, to: [:0]const u8, wait_ms: u64) Error!void {
     const deadline = os.monotonicNs() + wait_ms * std.time.ns_per_ms;
     while (true) {
         (if (cwal.hooks) cwal.raw_file.Cell("promote").rename(from, to) else os.rename(from, to)) catch |err| switch (err) {
@@ -1107,12 +1105,6 @@ fn renameStandby(main_path: []const u8, from: [:0]const u8, to: [:0]const u8, pr
                 if (os.monotonicNs() >= deadline) return error.Busy;
                 os.sleepUs(1000);
                 continue;
-            },
-            error.NotFound => {
-                const node = (node_state.read(main_path) catch return error.Io) orelse return error.Io;
-                const ended = node.ended orelse return error.Io;
-                const same = std.mem.eql(u8, &ended.history_id, &promoted.history_id) and ended.k == promoted.k;
-                if ((node.role != .promoting and node.role != .promoted) or !same or !os.exists(to)) return error.Io;
             },
             else => return error.Io,
         };
