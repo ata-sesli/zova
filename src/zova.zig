@@ -3723,8 +3723,10 @@ pub const Database = struct {
         // A query left open by a transaction that has ended still reads its
         // files, and SQLite does not checkpoint a file that this connection
         // reads (#702).
+        // A listed store that another handle unbound can be detached already:
+        // its state is then -1.
         for (self.setMembers(&buffer)) |member| {
-            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) > sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
         }
         try self.refreshStores();
         var result: CheckpointResult = .{};
