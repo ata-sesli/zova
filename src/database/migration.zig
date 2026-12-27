@@ -534,21 +534,23 @@ const AppSchema = struct {
 
     const one_format_only = "it has a name in double quotes that is a column in only one of the two formats";
 
-    /// The step to format 13 creates an index, and nothing else may have its
-    /// name. The step to format 11 drops one with the same text. A source of
-    /// format 11 or 12 with this name is not valid.
+    /// The step to format 13 creates an index, and no other index, table or
+    /// view may have its name (a trigger may). The step to format 11 drops
+    /// one with the same text. A source of format 11 or 12 with an index of
+    /// this name is not valid.
     fn expectIndexNameFree(db: *sqlite.Database, from: u32, path: []const u8) Error!void {
-        if (from >= 11) return;
-        var stmt = try db.prepare("select type, name, tbl_name, sql from main.sqlite_schema where name = ?1 collate nocase");
+        if (from >= 13) return;
+        var stmt = try db.prepare(
+            \\select type, printf('%s "%s"', type, name) || iif(type = 'index', printf(' on the table "%.200s"', tbl_name), ''), sql
+            \\from main.sqlite_schema where name = ?1 collate nocase and type <> 'trigger'
+        );
         defer stmt.deinit();
         try stmt.bindTextBorrowed(1, object_impl.object_chunks_chunk_hash_index);
         if (try stmt.step() != .row) return;
-        if (schemaSqlEqual(stmt.columnText(3), object_impl.object_chunks_chunk_hash_index_sql)) return;
+        if (schemaSqlEqual(stmt.columnText(2), object_impl.object_chunks_chunk_hash_index_sql)) return;
         const err = error.SqliteError;
-        const kind = stmt.columnText(0);
-        const table = stmt.columnText(2);
-        @import("filesystem.zig").setDetail(err, "{s} has the {s} \"{s}\" on the table \"{s}\", but a migration creates an index of Zova's with this name. Nothing was migrated. Drop the {s}, migrate, then create it under another name", .{
-            path, kind, stmt.columnText(1), table[0..@min(table.len, 200)], kind,
+        @import("filesystem.zig").setDetail(err, "{s} has the {s}, but a migration creates an index of Zova's with this name. Nothing was migrated. Drop the {s}, migrate, then create it under another name", .{
+            path, stmt.columnText(1), stmt.columnText(0),
         });
         return err;
     }

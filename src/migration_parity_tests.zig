@@ -1179,16 +1179,17 @@ test "store-phase SQL faults roll back and clean every staging file" {
     const paths = try setupBoundSet(set_dir);
     defer for (paths) |path| std.testing.allocator.free(path);
 
-    // Inject a fault into one store file: the trigger is copied forward into
-    // that store's staging file and aborts its migration step after KV
-    // creation. The preservation baseline is taken after injection.
+    // Inject a fault into one store file: the index is copied forward into
+    // that store's staging file and fails its migration step after KV
+    // creation, because the version '10' counts as equal to the magic (a
+    // trigger does not fire there, #807). The preservation baseline is taken
+    // after injection.
     {
         var raw = try sqlite.Database.open(paths[1]);
         defer raw.deinit();
         try raw.exec(
-            \\create trigger migration_fault before update on _zova_meta
-            \\when new.value = '10' and old.key = 'format_version'
-            \\begin select raise(abort,'injected store fault'); end
+            \\create unique index migration_fault
+            \\on _zova_meta (case when key = 'magic' or value = '10' then 1 end)
         );
     }
 

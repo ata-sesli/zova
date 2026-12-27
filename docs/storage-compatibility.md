@@ -307,9 +307,11 @@ These cases need a change by the application:
   the index would hold something else. The same holds for `"encoding"` in an
   index on `_zova_chunks`, a column that format 14 added. Zova looks only for the
   name in double quotes, so it also refuses an index that has it in a comment.
-- An index named `_zova_object_chunks_chunk_hash_idx` in formats 9 and 10. Format
-  13 has an index of Zova's with this name. The migration is refused in the same
-  way: drop yours, migrate, then create it under another name.
+- An index, table or view named `_zova_object_chunks_chunk_hash_idx`. Format 13
+  has an index of Zova's with this name. The migration of formats 9 to 12 is
+  refused in the same way: drop yours, migrate, then create it under another
+  name. In formats 11 and 12, a file with such an index is no valid Zova
+  database, and the error is `NotZovaDatabase`.
 - A view or trigger that reads a column that format 16 does not have. It is
   copied as it is, and SQLite reports the missing column when it is used, unless
   the name is in double quotes: then SQLite reads it as text. For a trigger on

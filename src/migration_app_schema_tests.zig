@@ -334,29 +334,53 @@ test "a migration keeps an index on a table that a step only adds a column to (#
 
 test "a migration refuses the name of Zova's own index, and says so (#807)" {
     const name = "_zova_object_chunks_chunk_hash_idx";
-    const cases = [_][:0]const u8{
-        "create index " ++ name ++ " on _zova_object_chunks (offset)",
-        "create table app (x); create index " ++ name ++ " on app (x)",
+    const Case = struct { kind: []const u8, sql: [:0]const u8, has: []const u8 };
+    const cases = [_]Case{
+        .{ .kind = "index", .sql = "create index " ++ name ++ " on _zova_object_chunks (offset)", .has = " has the index \"" ++ name ++ "\" on the table \"_zova_object_chunks\", but" },
+        .{ .kind = "index", .sql = "create table app (x); create index " ++ name ++ " on app (x)", .has = " has the index \"" ++ name ++ "\" on the table \"app\", but" },
+        .{ .kind = "table", .sql = "create table " ++ name ++ " (x)", .has = " has the table \"" ++ name ++ "\", but" },
+        .{ .kind = "view", .sql = "create view " ++ name ++ " as select 1", .has = " has the view \"" ++ name ++ "\", but" },
     };
-    for ([_]u8{ 9, 10 }) |format| for (cases) |sql| {
-        errdefer std.debug.print("format {d}: {s}\n", .{ format, sql });
+    for ([_]u8{ 9, 10, 11, 12 }) |format| for (cases) |case| {
+        errdefer std.debug.print("format {d}: {s}\n", .{ format, case.sql });
+        // Such an index makes the file no valid Zova database there.
+        if (format >= 11 and std.mem.eql(u8, case.kind, "index")) continue;
         var source = try Source.init(format, false);
         defer source.deinit();
         var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
         const from = try source.path(&buffers[0], "");
         var raw = try sqlite.Database.open(from);
         defer raw.deinit();
-        try raw.exec(sql);
-        const parts = [_][]const u8{ from, name, "Nothing was migrated", "under another name" };
+        try raw.exec(case.sql);
+        const parts = [_][]const u8{ from, case.has, "Nothing was migrated", "under another name" };
         try std.testing.expectError(error.SqliteError, source.migrate(true));
         try expectParts(&parts, filesystem.takeDetail(error.SqliteError) orelse return error.TestExpectedDetail);
         var plan = try zova.planMigration(allocator, from, try newPath(&source, &buffers[1], "new"), .{}, zova.bundledExtensionRegistry());
         defer plan.deinit(allocator);
         try std.testing.expectEqual(@as(?zova.Error, error.SqliteError), plan.failure);
         try expectParts(&parts, zova.takeErrorDetail(error.SqliteError) orelse return error.TestExpectedDetail);
-        try raw.exec("drop index " ++ name);
+        var drop: [64]u8 = undefined;
+        try raw.exec(try std.fmt.bufPrintSentinel(&drop, "drop {s} " ++ name, .{case.kind}, 0));
         try source.migrate(true);
     };
+    // A trigger can share its name with an index, and stays.
+    for ([_]u8{ 9, 10, 11, 12 }) |format| {
+        errdefer std.debug.print("format {d}: trigger\n", .{format});
+        var source = try Source.init(format, false);
+        defer source.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        {
+            var raw = try sqlite.Database.open(try source.path(&buffer, ""));
+            defer raw.deinit();
+            try raw.exec("create table app (x); create trigger " ++ name ++ " after insert on app begin select 1; end");
+        }
+        try source.migrate(true);
+        var new = try sqlite.Database.open(try newPath(&source, &buffer, "new"));
+        defer new.deinit();
+        const kinds = try rows(&new, "select type from sqlite_schema where name = '" ++ name ++ "' order by 1");
+        defer allocator.free(kinds);
+        try std.testing.expectEqualStrings("index|\ntrigger|\n", kinds);
+    }
     // With Zova's own text it is what a later step creates.
     var source = try Source.init(10, false);
     defer source.deinit();
