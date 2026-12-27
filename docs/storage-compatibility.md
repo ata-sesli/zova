@@ -227,6 +227,44 @@ migratable format, the compatibility class, and the recommended action. Add
 `--no-verify`, `--dry-run` and `--progress`; verification is on by default and reopens the migrated destination set through the full open path.
 The result reports the destination's `commit_protocol`.
 
+#### Damaged sources
+
+Before the first format step, migration runs SQLite's `quick_check` on the copy
+of main and of every store. A damaged file ends the migration with `Corrupt`
+(`ZOVA_CORRUPT`, exit code `4`). The message names the source file and the first
+finding. The source is unchanged and no destination is left. Restore the file
+from a backup and migrate again: `zova salvage` does not read formats 9 to 15.
+
+The check comes first because a step can hide the damage. The step from format
+10 to 11 copies the rows of the object tables into new tables and drops the old
+ones with their indexes. When a table lacks a row that its index still has,
+because a page write never reached the disk, those indexes are the only sign of
+the loss. Up to 2.0.0-alpha.2, such a migration succeeded without the row.
+
+`--no-verify` (`ZOVA_MIGRATE_NO_VERIFY`, and the same option in every binding)
+skips the verification of the finished copy. It skips the check before the steps
+only for a file in which no step builds a table again from its rows:
+
+| File | Checked with `--no-verify` | Table that is built again |
+| --- | --- | --- |
+| Format 9 or 10, main or store | Yes | The object tables, by the step to format 11 |
+| Format 11 to 15, a main that has bound stores | Yes | The list of its stores, by the step to format 16 |
+| Format 11 to 15, a store, or a main that never had one | No | None |
+
+Without the check, damage in such a file is copied as it is; `zova check` of the
+new database finds it.
+
+`quick_check` reads the whole file and counts the entries of each index, but it
+does not compare them with the rows. Migration therefore also runs
+`integrity_check` on each table that a step builds again, which does. Any other
+table in which an older row took the place of a newer one is copied as it is,
+with its indexes; SQLite's `integrity_check` still finds that in the new
+database.
+
+No check can find damage that leaves the file consistent: an old table page
+together with its old index pages, or an old value in a column that no index
+holds.
+
 #### Progress
 
 On a terminal, `zova migrate`, `zova backup` and `zova compact` show one
@@ -324,9 +362,9 @@ Migration copies every page, free pages included, so free pages are carried
 into the destination as is. When the report shows a large `free_bytes`,
 `zova compact` before migrating produces a smaller copy. Format steps can add a
 little more on top of `copy_bytes`, so treat it as a lower bound. The dry run
-does not lock the source, copy data, or run post-migration verification; a
-migration can still fail on a write error or on verification of the migrated
-data.
+does not lock the source, copy data, check it for damage, or run post-migration
+verification; a migration can still fail on a write error, on a damaged source
+or on verification of the migrated data.
 
 In Zig, `zova.planMigration(allocator, source, destination, options, registry)`
 returns the same plan as a `MigrationPlan`, with `failure` set to the error

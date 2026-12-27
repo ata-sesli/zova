@@ -134,3 +134,9 @@ fn copySet(source: *sqlite.Database, bindings: []const Binding) Error!void {
     try copyForwardMember(source, "main");
     for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
 }
+
+fn migrateMember(staging_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
+    var staged = try sqlite.Database.open(staging_path);
+    defer staged.deinit();
+    try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
+}

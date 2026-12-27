@@ -172,3 +172,10 @@ fn copySet(locks: *SourceLocks, source: *sqlite.Database, bindings: []const Bind
     try copyForwardMember(source, "main");
     for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
 }
+
+fn migrateMember(staging_path: [:0]const u8, source_path: []const u8, progress: ?ProgressCallback) Error!void {
+    try migration_impl.checkStagedCopy(staging_path, source_path, true);
+    var staged = try sqlite.Database.open(staging_path);
+    defer staged.deinit();
+    try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
+}

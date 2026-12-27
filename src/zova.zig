@@ -914,7 +914,7 @@ pub fn migrateDatabaseInternal(
         }
 
         // Plan from the locked stable state.
-        try collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count);
+        collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count) catch |err| return migration_impl.damagedSource(err, source_path, null);
         if (access == .immutable) {
             for (bindings[0..binding_count]) |binding| try migration_impl.requireEmptyWal(binding.store_path);
         }
@@ -964,6 +964,7 @@ pub fn migrateDatabaseInternal(
             try copyForwardMember(&main_copy_source, main_staging.?, options.progress, .main, 0);
             if (fault_hook) |hook| try hook(.after_main_copy);
         }
+        try migration_impl.checkStagedCopy(main_staging.?, source_path, options.verify);
         {
             var staged = try sqlite.Database.open(main_staging.?);
             defer staged.deinit();
@@ -984,6 +985,7 @@ pub fn migrateDatabaseInternal(
             defer store_source.deinit();
             try copyForwardMember(&store_source, binding.staging_path, options.progress, member, slot);
             if (fault_hook) |hook| try hook(.after_store_copy);
+            try migration_impl.checkStagedCopy(binding.staging_path, binding.store_path, options.verify);
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
@@ -1084,6 +1086,7 @@ fn migrateOpfsStaging(
         defer copy_source.deinit();
         try copyForwardMember(&copy_source, destination_path, options.progress, .main, 0);
     }
+    try migration_impl.checkStagedCopy(destination_path, source_path, options.verify);
     {
         var staged = try sqlite.Database.open(destination_path);
         defer staged.deinit();
