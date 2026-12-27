@@ -641,3 +641,77 @@ test "the seed of a power loss picks its outcome" {
         try testing.expect(differ > 0);
     }
 }
+
+test "a store that only main's WAL lists is named too when its file is missing" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const later = try set.path("stores/later.zova");
+    const own = try set.path("stores/later.zova-cwal-own");
+    try zova.createGraphStore(later);
+    // Its read keeps the bind in main's WAL, and so does its handle later.
+    var other = try Database.openWithOptions(set.main, .{ .read_only = true });
+    defer other.deinit();
+    try startRead(&other);
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.bindNamedStore(.graph, "later", later);
+    }
+    try other.rollback();
+    try set.rename("stores/later.zova", "stores/moved.zova");
+    try set.tmp.dir.deleteFile(testing.io, "stores/later.zova-cwal-own");
+    {
+        cwal.fault.mutate = "missing-store-attached";
+        defer cwal.fault.mutate = "";
+        try testing.expectError(error.SqliteError, Database.open(set.main));
+        try testing.expect(cwal.os.exists(own));
+        try set.tmp.dir.deleteFile(testing.io, "stores/later.zova-cwal-own");
+    }
+    try set.expectMissing(error.NotZovaDatabase, "graph_store \"later\"", later);
+    // So does a handle that was open before the bind.
+    try testing.expectError(error.CantOpen, other.begin());
+    try testing.expect(std.mem.indexOf(u8, other.sqlite_db.errorMessage(), "the graph_store \"later\" is not at its recorded path") != null);
+    // Nothing is made for a store that is not there.
+    try testing.expect(!cwal.os.exists(own));
+
+    try set.rename("stores/moved.zova", "stores/later.zova");
+    try other.begin();
+    try other.rollback();
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    _ = try db.storeView(.graph, "later");
+}
+
+fn startRead(db: *Database) !void {
+    try db.begin();
+    var stmt = try db.prepare("select count(*) from t");
+    defer stmt.deinit();
+    _ = try stmt.step();
+}
+
+test "a dead bind whose store file is gone does not keep the set from opening beside another handle" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    const later = try set.path("stores/later.zova");
+    try zova.createGraphStore(later);
+    var other = try Database.openWithOptions(set.main, .{ .read_only = true });
+    defer other.deinit();
+    var child = try cwal_child.spawn(bindLater, .{ set.main, later }, .{ .env = &.{.{ "CWAL_KILL", "bind-attached" }} });
+    try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+    try set.tmp.dir.deleteFile(testing.io, "stores/later.zova");
+    {
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+    }
+    try set.expectOpens();
+    try other.begin();
+    try other.rollback();
+}
+
+fn bindLater(main: [:0]const u8, later: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.bindNamedStore(.graph, "later", later);
+}

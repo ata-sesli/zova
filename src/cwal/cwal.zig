@@ -9487,6 +9487,12 @@ pub const Conn = struct {
                 const key = listing.pending & slotBit(s) != 0;
                 var refused: Refused = .busy;
                 conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?, if (key) .key else .{ .row = .{ .binding = listing.bindings[s] } }, &refused) catch |err| {
+                    // Nothing to undo in a dead bind's store that is gone.
+                    if (key and err == error.Sqlite and missing.take() != null) {
+                        conn.log("slot {d}: a dead bind's store is gone", .{s});
+                        conn.left_alone |= slotBit(s);
+                        continue;
+                    }
                     if (key and err == error.MemberOwned) {
                         // Nothing shows whether it belongs to another set.
                         if (refused == .busy) return error.Busy;
@@ -9522,6 +9528,13 @@ pub const Conn = struct {
         const b = slotBit(s);
         if (s == 0 or conn.present & b != 0) return error.ProtocolViolation;
         const id = fileId(path.ptr);
+        // SQLite would only say that it cannot open it, and the claim would
+        // leave its lock files where the store was.
+        if (id == null and !os.exists(path) and !fault.mutated("missing-store-attached")) {
+            missing.set(path);
+            missing_schema.set(if (conn.replica) "" else schema);
+            return error.Sqlite;
+        }
         for (0..max_members) |j| {
             if (!conn.has(j)) continue;
             if (std.mem.eql(u8, conn.paths[j], path)) return error.ProtocolViolation;
@@ -13686,6 +13699,12 @@ pub threadlocal var unclaimed: StorePath = .{};
 /// The file that the VFS last refused to open on this thread: it is empty
 /// beside a WAL, which SQLite would delete (#792).
 pub threadlocal var emptied: StorePath = .{};
+
+/// The store without a file that made this thread's last attach fail with
+/// `Sqlite`, and its schema name, empty on a standby, whose rows name the
+/// source's files.
+pub threadlocal var missing: StorePath = .{};
+pub threadlocal var missing_schema: StorePath = .{};
 
 /// The store of another set that made this thread's last recovery fail with
 /// `MemberOwned`: a commit that recovery keeps needs it.

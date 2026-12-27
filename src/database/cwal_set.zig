@@ -490,6 +490,21 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     out.pending |= @as(u32, 1) << @intCast(pending.slot);
 }
 
+/// A store that main's list names has no file at `path`: the error, and its
+/// detail, that an open gives when main's database file lists it.
+fn missingStore(path: []const u8, schema: ?[]const u8) Error {
+    const found = blk: {
+        const named = schema orelse break :blk paths.ensurePathExists(path);
+        for (std.enums.values(bound_stores.StoreKind)) |kind| {
+            const rest = std.mem.cutPrefix(u8, named, kind.role()) orelse continue;
+            break :blk bound_stores.ensureStoreExists(kind.role(), if (rest.len == 0) "default" else rest[1..], path);
+        }
+        break :blk paths.ensurePathExists(path);
+    };
+    // It is back since.
+    return if (found) |_| error.Busy else |err| err;
+}
+
 /// A store's attached schema name (#309): its role (`object_store`,
 /// `vector_store`, `graph_store`) for the `default` store, `<role>_<name>`
 /// otherwise. Null if it does not fit `buffer`.
@@ -613,6 +628,7 @@ pub fn mapError(err: anyerror) Error {
     };
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
+    if (available and err == error.Sqlite) if (cwal.missing.take()) |path| return missingStore(path, cwal.missing_schema.take());
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
     return switch (err) {
@@ -1397,6 +1413,14 @@ pub fn autoCheckpointNs(db: *const sqlite.Database) u64 {
 
 /// A failed CWAL step: the SQLite error it stopped on, when there is one.
 fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
+    if (err == error.Sqlite) if (cwal.missing.take()) |path| {
+        const refused = missingStore(path, cwal.missing_schema.take());
+        if (refused == error.Busy) return error.Busy;
+        var buffer: [2048]u8 = undefined;
+        const text = std.fmt.bufPrintSentinel(&buffer, "{s}", .{filesystem.takeDetail(refused) orelse "a store's file is missing"}, 0) catch "a store's file is missing";
+        _ = sqlite.c.sqlite3_set_errmsg(conn.db, sqlite.c.SQLITE_CANTOPEN, text.ptr);
+        return error.CantOpen;
+    };
     return switch (err) {
         error.Sqlite => @errorCast(mapSqliteResultCode(sqlite.c.sqlite3_extended_errcode(conn.db))),
         error.Broken, error.Fenced => error.CommitSetBroken,
