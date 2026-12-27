@@ -28,6 +28,13 @@ pub fn beforeReport() void {
     if (@import("builtin").is_test) if (report_hook) |hook| hook();
 }
 
+/// Whether nothing is at `path`, or its directory is not there either: a
+/// store that a salvage leaves out for that reason (#630).
+pub fn isMissingFile(path: []const u8) bool {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
 pub fn defaultIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
