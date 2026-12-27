@@ -1772,6 +1772,27 @@ pub const raw_file = struct {
                 return .held;
             }
 
+            /// Read `bytes` at `offset` as the page cache shows them, with
+            /// the writes that the power-loss model holds: false past the
+            /// end. Null without the model, or when a read fails: read the
+            /// file as usual.
+            pub fn read(fd: c_int, bytes: []u8, offset: u64) ?bool {
+                if (!fault.powerLoss()) return null;
+                var buf: PathBuf = undefined;
+                const p = os.fdPath(fd, &buf) orelse return null;
+                if (offset + bytes.len > seenSize(p, @intCast(fileSize(fd) orelse return null))) return false;
+                @memset(bytes, 0);
+                var done: usize = 0;
+                while (done < bytes.len) {
+                    const n = os.pread(fd, bytes[done..].ptr, bytes.len - done, offset + done);
+                    if (n < 0) return null;
+                    if (n == 0) break;
+                    done += @intCast(n);
+                }
+                view(p, offset, bytes);
+                return true;
+            }
+
             /// Before the sync: false when it fails (some held writes reach
             /// the disk, the rest never do).
             pub fn syncing(fd: c_int) bool {
