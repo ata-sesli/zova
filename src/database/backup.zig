@@ -510,6 +510,7 @@ pub fn backupSchemaReporting(
     }
     defer if (hold_snapshot) source.rollback() catch {};
 
+    source.readsSchema(source_schema);
     const backup = sqlite.c.sqlite3_backup_init(dest.handle, "main", source.handle, source_schema.ptr) orelse {
         return mapSqliteResultCode(sqlite.c.sqlite3_errcode(dest.handle));
     };

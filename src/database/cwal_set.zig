@@ -1191,6 +1191,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .commit_refused = commitRefused,
         .footprint_violation = footprintViolation,
         .denied_reason = deniedReason,
+        .reads_schema = readsSchema,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
@@ -2092,7 +2093,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
         .conflict => error.Conflict,
-        .busy, .held => error.Busy,
+        .busy, .held, .peer_fence => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
@@ -2153,8 +2154,14 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
 /// once more: the peer's death is no `Busy` of its own.
 fn recoverStatement(context: *anyopaque) bool {
     const conn = connFrom(context);
-    if (conn.role != .writer or conn.refused != .fenced) return false;
+    if (conn.role != .writer or (conn.refused != .fenced and conn.refused != .peer_fence)) return false;
     if (mutated("no-statement-fence-recovery")) return false;
+    // A schema change that met the fence of a commit elsewhere (#546).
+    if (conn.refused == .peer_fence) {
+        if (!conn.recoverPeerNow()) return false;
+        conn.refused = .none;
+        return true;
+    }
     conn.recoverFence(conn.fenced_member) catch return false;
     conn.refused = .none;
     return true;
@@ -2169,6 +2176,10 @@ fn footprintViolation(context: *anyopaque, buffer: []u8) ?[]const u8 {
 
 fn deniedReason(context: *anyopaque) ?[:0]const u8 {
     return connFrom(context).takeDeniedReason();
+}
+
+fn readsSchema(context: *anyopaque, schema: []const u8) void {
+    connFrom(context).readsSchema(schema);
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {

@@ -326,6 +326,9 @@ pub const Coordinator = struct {
     /// After SQLITE_AUTH: why the protocol refused the statement, or null
     /// when it did not or has nothing to add to SQLite's message.
     denied_reason: *const fn (context: *anyopaque) ?[:0]const u8,
+    /// SQLite is about to read `schema` without starting a statement: a blob
+    /// handle or a backup.
+    reads_schema: *const fn (context: *anyopaque, schema: []const u8) void,
     /// Set the authorizer the protocol consults after its own checks.
     set_authorizer: *const fn (context: *anyopaque, callback: ?Authorizer, user: ?*anyopaque) void,
     /// Run a `savepoint` statement, `sql`, which starts a transaction when
@@ -831,6 +834,11 @@ pub const Database = struct {
         try self.exec("rollback");
     }
 
+    /// Before SQLite reads `schema` in a way that starts no statement.
+    pub fn readsSchema(self: *const Database, schema: []const u8) void {
+        if (self.coordinator()) |co| co.reads_schema(co.context, schema);
+    }
+
     /// Whether a `Conflict` on a CWAL set awaits `rollback`: until then,
     /// every statement fails with `Conflict`.
     pub fn conflicted(self: *const Database) bool {
@@ -1051,6 +1059,7 @@ pub const Blob = struct {
     ) Error!Blob {
         if (rowid <= 0) return error.InvalidArgument;
 
+        db.readsSchema(schema_name);
         var raw_blob: ?*c.sqlite3_blob = null;
         const rc = c.sqlite3_blob_open(
             db.handle,
@@ -1378,7 +1387,10 @@ pub const Statement = struct {
             if (co) |coord| coord.depth += 1;
             const step_rc = c.sqlite3_step(self.handle);
             if (co) |coord| coord.depth -= 1;
-            if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED)) break step_rc;
+            // So does one whose commit the protocol refused, which SQLite has
+            // rolled back whole.
+            const refused = step_rc & 0xff == c.SQLITE_CONSTRAINT and c.sqlite3_extended_errcode(connection_handle) == c.SQLITE_CONSTRAINT_COMMITHOOK;
+            if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED and !refused)) break step_rc;
             may_retry = false;
             const coord = co orelse break step_rc;
             if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;

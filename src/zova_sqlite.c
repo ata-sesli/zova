@@ -19,6 +19,15 @@
 ** The browser package (bindings/wasm) keeps compiling the stock sqlite3.c
 ** (decision O2).
 */
+
+/* Whenever a statement starts, SQLite sends SQLITE_FCNTL_TRACE to the file of
+** each database the statement uses. The CWAL VFS learns from it which members
+** a transaction reads (#546, src/cwal/cwal.zig `txn_read`). A documented
+** build option, set here because every native build compiles this file. */
+#ifndef SQLITE_USE_FCNTL_TRACE
+#define SQLITE_USE_FCNTL_TRACE 1
+#endif
+
 #include "sqlite3.c"
 
 /* Q1: the hard version pin. The S1-S4 inventory was taken from 3.53.4. */
@@ -687,4 +696,19 @@ void zova_set_changes(sqlite3 *db, sqlite3_int64 nChange, sqlite3_int64 nTotalCh
   db->nChange = nChange;
   db->nTotalChange = nTotalChange;
   sqlite3_mutex_leave(db->mutex);
+}
+
+/* The schema cookie in page 1 of the attached database zDb as the connection
+** has it now, with the open transaction's changes, or -1 if page 1 is not in
+** memory (#546, S4 item 22). It takes no lock and reads no file, so the VFS
+** may call it inside a request of the pager. */
+sqlite3_int64 zova_schema_cookie(sqlite3 *db, const char *zDb){
+  Btree *p = sqlite3DbNameToBtree(db, zDb);
+  if( p==0 || p->pBt->pPage1==0 ) return -1;
+  return (sqlite3_int64)get4byte(&p->pBt->pPage1->aData[36 + BTREE_SCHEMA_VERSION*4]);
+}
+
+/* Whether SQLite is loading a schema (#546, S4 item 23): a test check. */
+int zova_loading_schema(sqlite3 *db){
+  return db->init.busy;
 }
