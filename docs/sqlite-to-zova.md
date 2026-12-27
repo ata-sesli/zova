@@ -69,7 +69,11 @@ rolls that transaction back in the source, as it does whenever the file is opene
 
 A source that is already a Zova database or a Zova store is refused with
 `ZovaNameConflict`, also in an older format, and none of its files change. Use
-`zova migrate` for an older format, or a backup to copy a database.
+`zova migrate` for an older format, or a backup to copy a database. The
+exception above holds here too: if the unfinished transaction in a rollback
+journal had changed the file's tables, the file may not be readable as Zova's
+until SQLite has rolled that transaction back. It is refused after that, and all
+its committed data is still there. Files of Zova 1.x can have such a journal.
 
 ## Schema Strategy
 
