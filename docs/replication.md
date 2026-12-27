@@ -90,6 +90,12 @@ leave a member's header plain beside a `-zwal` file that still holds frames.
 Every open refuses it with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, naming the file;
 copy out what the files hold with `zova salvage`.
 
+Removing a store whose file is lost
+([details](concurrency.md#removing-a-lost-store)) interrupts the history of a
+source: the set opens and accepts writes, but the producer and envelope reads fail
+with `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint. A standby that
+lost a store file must be created again from a new export.
+
 A deleted replicating database can leave its `-zwal` file behind. If one with
 commits is at the name of a file of the set, `enable` fails with
 `ZOVA_COMMIT_SET_NEEDS_REPAIR`, names the file and changes nothing: the set

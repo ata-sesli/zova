@@ -1,5 +1,6 @@
 import type { LinkedPlugin } from "./extension.js";
 import type { UnknownName } from "./errors.js";
+import type { PreparedDecision } from "./prepared.js";
 import type { ProgressMember } from "./progress.js";
 
 export enum Step {
@@ -119,7 +120,7 @@ export type StoreRole = "object" | "vector" | "graph";
 /** Kind of a bound store for `Database.store`; the singular names work too. */
 export type StoreKind = "objects" | "vectors" | "graphs" | StoreRole;
 
-/** One bound store, from `listStores`. */
+/** One bound store, from `listStores` or `dropLostStores`. */
 export interface StoreEntry {
   readonly role: StoreRole;
   readonly name: string;
@@ -136,6 +137,45 @@ export interface StoreMove {
   readonly name?: string;
   /** Recorded as given. */
   readonly path: string;
+}
+
+/** A bound store whose file is lost, for `dropLostStores`. */
+export interface LostStore {
+  readonly role: StoreRole;
+  /** Default: `default`. */
+  readonly name?: string;
+}
+
+/** Options of `dropLostStores`. */
+export interface DropLostStoresOptions {
+  /** Must be `true`: all data of the stores is given up for good. */
+  readonly confirmDataLoss: boolean;
+  /** How long to wait until no other handle has the set open. Default: 0. */
+  readonly busyTimeoutMs?: number;
+  /** The coordinator's decision for each prepared transaction that is in the way. */
+  readonly prepared?: readonly PreparedChoice[];
+  /**
+   * The present files of stores that are not lost but were moved, renamed or
+   * changed outside Zova, under the rules of `relocateStores`.
+   */
+  readonly moves?: readonly StoreMove[];
+}
+
+/** The coordinator's decision for one prepared transaction. */
+export interface PreparedChoice {
+  readonly xid: Uint8Array;
+  readonly decision: PreparedDecision;
+}
+
+/** Result of `dropLostStores`. */
+export interface DroppedStores {
+  /** The removed stores with their recorded paths. */
+  readonly stores: readonly StoreEntry[];
+  /**
+   * The indexes of the `moves` whose file nothing shows to be the newest copy
+   * of its store, as from `relocateStores`.
+   */
+  readonly unproven: readonly number[];
 }
 
 /** The store bound for one role, from `boundStore`. */

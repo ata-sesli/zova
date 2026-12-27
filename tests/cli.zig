@@ -1605,7 +1605,7 @@ test "cli relocate-stores opens a set again whose store files were moved" {
     try std.testing.expectEqual(@as(u8, 3), check.code);
     try expectContains(check.stderr, "check open failed: NotZovaDatabase: the ");
     try expectContains(check.stderr, "is not at its recorded path ");
-    try expectContains(check.stderr, "`zova relocate-stores`; if it is lost, restore a backup, or copy what the other files hold with `zova salvage`\n");
+    try expectContains(check.stderr, "`zova relocate-stores`; if it is lost, restore a backup, copy what the other files hold with `zova salvage`, or give up the store and all its data with `zova drop-lost-stores`\n");
     // An error that recorded no detail prints its name alone, not the detail
     // that a call on this thread left unread before.
     try std.testing.expectError(error.NotZovaDatabase, zova.Database.open(main_path));
@@ -1657,6 +1657,203 @@ test "cli relocate-stores opens a set again whose store files were moved" {
     try std.testing.expectEqual(@as(u8, 0), again.code);
     try expectContains(again.stdout, "relocate-stores: ok");
     try expectContains(again.stdout, "store: kind=object name=default path=");
+}
+
+test "cli drop-lost-stores removes lost stores only with a confirmation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+    const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+    {
+        try zova.createObjectStore(objects);
+        try zova.createVectorStore(images);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(objects);
+        try db.bindNamedStore(.vector, "images", images);
+    }
+    try tmp.dir.deleteFile(std.testing.io, "images.zova");
+
+    const store = "vector-store:images";
+    for ([_][]const []const u8{
+        &.{ "zova", "drop-lost-stores" },
+        &.{ "zova", "drop-lost-stores", main_path, "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", "--wat", main_path, store, "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, images, "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, "file-store:images", "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, "vector-store:Bad-Name", "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--confirm-data-loss" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--relocate" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--relocate", "object-store:default" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--commit-prepared" },
+        &.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss", "--abort-prepared", "0707" },
+    }) |case| {
+        var result = try runCli(case);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u8, 2), result.code);
+    }
+    var unconfirmed = try runCli(&.{ "zova", "drop-lost-stores", main_path, store });
+    defer unconfirmed.deinit();
+    try std.testing.expectEqual(@as(u8, 2), unconfirmed.code);
+    try expectContains(unconfirmed.stderr, "--confirm-data-loss");
+    try expectContains(unconfirmed.stderr, "backup");
+
+    var there = try runCli(&.{ "zova", "drop-lost-stores", main_path, store, "object-store:default", "--confirm-data-loss" });
+    defer there.deinit();
+    try expectCliCode(&there, 3);
+    try expectContains(there.stderr, "drop-lost-stores: failed: BoundStoreExists");
+    try expectContains(there.stderr, objects);
+
+    var dropped = try runCli(&.{ "zova", "drop-lost-stores", "--json", main_path, "--confirm-data-loss", store });
+    defer dropped.deinit();
+    try expectCliCode(&dropped, 0);
+    var json = try parseJson(dropped.stdout);
+    defer json.deinit();
+    try expectJsonString(json.value.object, "command", "drop-lost-stores");
+    const items = json.value.object.get("dropped").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try expectJsonString(items[0].object, "kind", "vector");
+    try expectJsonString(items[0].object, "name", "images");
+    try expectJsonString(items[0].object, "path", images);
+
+    var check = try runCli(&.{ "zova", "check", "--deep", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    var again = try runCli(&.{ "zova", "drop-lost-stores", main_path, store, "--confirm-data-loss" });
+    defer again.deinit();
+    try expectCliCode(&again, 3);
+    try expectContains(again.stderr, "BoundStoreNotFound");
+
+    try tmp.dir.deleteFile(std.testing.io, "objects.zova");
+    var text = try runCli(&.{ "zova", "drop-lost-stores", main_path, "object-store:default", "--confirm-data-loss" });
+    defer text.deinit();
+    try expectCliCode(&text, 0);
+    try expectContains(text.stdout, "dropped: kind=object name=default path=");
+    try expectContains(text.stdout, "warning: all data of these stores is given up");
+}
+
+test "cli drop-lost-stores refused after it rolled a commit back says so" {
+    for ([_]bool{ false, true }) |json| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+        const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+        // The files as a crash leaves them that interrupted a commit of main
+        // and `objects`: only main has it. Those of `images` are lost.
+        {
+            try zova.createObjectStore(objects);
+            try zova.createVectorStore(images);
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.exec("create table t(v)");
+            try db.bindObjectStore(objects);
+            try db.bindNamedStore(.vector, "images", images);
+            _ = try db.putObject("before");
+            for ([_][2][]const u8{ .{ "objects.zova", "torn-objects" }, .{ "objects.zova-wal", "torn-objects-wal" } }) |copy| try tmp.dir.copyFile(copy[0], tmp.dir, copy[1], io, .{});
+            try db.begin();
+            try db.exec("insert into t values(1)");
+            _ = try db.putObject("torn");
+            try db.commit();
+            for ([_][2][]const u8{ .{ "main.zova", "torn-main" }, .{ "main.zova-wal", "torn-main-wal" } }) |copy| try tmp.dir.copyFile(copy[0], tmp.dir, copy[1], io, .{});
+        }
+        while (true) {
+            var it = tmp.dir.iterate();
+            const name = while (try it.next(io)) |entry| {
+                if (entry.kind == .file and !std.mem.startsWith(u8, entry.name, "torn-")) break entry.name;
+            } else break;
+            try tmp.dir.deleteFile(io, name);
+        }
+        for ([_][2][]const u8{ .{ "torn-main", "main.zova" }, .{ "torn-main-wal", "main.zova-wal" }, .{ "torn-objects", "objects.zova" }, .{ "torn-objects-wal", "objects.zova-wal" } }) |copy| try tmp.dir.rename(copy[0], tmp.dir, copy[1], io);
+
+        const args = [_][]const u8{ "zova", "drop-lost-stores", main_path, "vector-store:images", "--confirm-data-loss", "--abort-prepared", "11111111111111111111111111111111", "--json" };
+        const rolled_back = "a commit that a crash had interrupted was rolled back, and nothing else was changed";
+        for ([_]bool{ true, false }) |first| {
+            var refused = try runCli(args[0 .. args.len - @intFromBool(!json)]);
+            defer refused.deinit();
+            errdefer std.debug.print("first={}: {s}{s}\n", .{ first, refused.stdout, refused.stderr });
+            try std.testing.expect(refused.code != 0);
+            const told = std.mem.indexOf(u8, refused.stdout, rolled_back) != null or std.mem.indexOf(u8, refused.stderr, rolled_back) != null;
+            const claims = std.mem.indexOf(u8, refused.stdout, "nothing was changed") != null or std.mem.indexOf(u8, refused.stderr, "nothing was changed") != null;
+            try std.testing.expectEqual(first, told);
+            try std.testing.expectEqual(!first, claims);
+        }
+        var dropped = try runCli(args[0..5]);
+        defer dropped.deinit();
+        try expectCliCode(&dropped, 0);
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try std.testing.expect(try db.hasObject(zova.objectId("before")));
+        try std.testing.expect(!try db.hasObject(zova.objectId("torn")));
+    }
+}
+
+test "cli drop-lost-stores resolves prepared transactions and saves the new paths of moved stores" {
+    const committed = "07070707070707070707070707070707";
+    for ([_]bool{ false, true }) |json| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+        const images = try testingDbPath(&buffers[2], tmp.sub_path[0..], "images.zova");
+        const moved = try testingDbPath(&buffers[3], tmp.sub_path[0..], "moved.zova");
+        {
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.exec("create table t(v)");
+            try zova.createObjectStore(objects);
+            try zova.createVectorStore(images);
+            try db.bindNamedStore(.object, "default", objects);
+            try db.bindNamedStore(.vector, "images", images);
+            try db.beginPreparable(.{ .writes = &.{.main} });
+            try db.exec("insert into t values(1)");
+            _ = try db.prepareTransaction(@splat(7));
+        }
+        try tmp.dir.deleteFile(std.testing.io, "images.zova");
+        try tmp.dir.rename("objects.zova", tmp.dir, "moved.zova", std.testing.io);
+        const relocation = try std.fmt.allocPrint(std.testing.allocator, "object-store:default={s}", .{moved});
+        defer std.testing.allocator.free(relocation);
+        const args = [_][]const u8{ "zova", "drop-lost-stores", main_path, "vector-store:images", "--confirm-data-loss", "--relocate", relocation, "--commit-prepared", committed, "--json" };
+
+        var undecided = try runCli(args[0..7]);
+        defer undecided.deinit();
+        try expectCliCode(&undecided, 3);
+        errdefer std.debug.print("{s}\n", .{undecided.stderr});
+        try expectContains(undecided.stderr, "is busy: prepared transactions are in the way");
+        try expectContains(undecided.stderr, committed);
+
+        var dropped = try runCli(args[0 .. args.len - @intFromBool(!json)]);
+        defer dropped.deinit();
+        try expectCliCode(&dropped, 0);
+        if (json) {
+            var value = try parseJson(dropped.stdout);
+            defer value.deinit();
+            const root = value.value.object;
+            try std.testing.expectEqual(1, root.get("dropped").?.array.items.len);
+            const store = root.get("stores").?.array.items[0].object;
+            try expectJsonString(store, "path", moved);
+            try std.testing.expect(store.get("proven").?.bool);
+            const prepared = root.get("prepared").?.array.items[0].object;
+            try expectJsonString(prepared, "id", committed);
+            try expectJsonString(prepared, "decision", "commit");
+        } else {
+            try expectContains(dropped.stdout, "store: kind=object name=default path=");
+            try expectContains(dropped.stdout, "proven=true");
+            try expectContains(dropped.stdout, "prepared: " ++ committed ++ " decision=commit");
+        }
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try std.testing.expectEqual(.committed, try db.preparedOutcome(@splat(7)));
+        var count = try db.sqlite_db.prepare("select count(*) from t");
+        defer count.deinit();
+        _ = try count.step();
+        try std.testing.expectEqual(1, count.columnInt64(0));
+    }
 }
 
 test "cli graph-store commands create bind inspect repair and unbind" {
@@ -2952,6 +3149,7 @@ test "cli reads a database without CWAL with info, format, doctor and salvage, a
         &.{ "zova", "index", "build", path, "create index t_x on t(x)" },
         &.{ "zova", "extension", "install", path, "trgm" },
         &.{ "zova", "relocate-stores", path, "object-store:default=moved.zova" },
+        &.{ "zova", "drop-lost-stores", path, "object-store:default", "--confirm-data-loss" },
     }) |args| {
         errdefer std.debug.print("{s} {s}\n", .{ args[1], args[2] });
         var result = try runCli(args);
@@ -3343,7 +3541,7 @@ test "cli salvage of a set with a lost store reports its prepares, and refuses i
     try expectContains(salvage.stdout, "store_missing");
     try expectContains(salvage.stdout, "prepared_transactions_outstanding");
     try expectContains(salvage.stdout, &xid_hex);
-    try expectContains(salvage.stdout, "cannot be resolved while a store file is missing");
+    try expectContains(salvage.stdout, "name them to `zova drop-lost-stores`");
     try std.testing.expectEqual(main_before, try fileSha256(main_path));
 
     try createCwalSet(source_main, source_store);

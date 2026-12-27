@@ -21,10 +21,10 @@ const a = testing.allocator;
 
 /// Every file of the set's directory with its bytes, without the
 /// coordination files and wal-indexes, which an open may write.
-const Snapshot = struct {
+pub const Snapshot = struct {
     files: std.StringHashMapUnmanaged([]u8) = .empty,
 
-    fn take(set: *Set) !Snapshot {
+    pub fn take(set: *Set) !Snapshot {
         var self: Snapshot = .{};
         errdefer self.deinit();
         var dir = try set.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
@@ -45,7 +45,7 @@ const Snapshot = struct {
         return self;
     }
 
-    fn deinit(self: *Snapshot) void {
+    pub fn deinit(self: *Snapshot) void {
         var it = self.files.iterator();
         while (it.next()) |entry| {
             a.free(entry.key_ptr.*);
@@ -54,7 +54,7 @@ const Snapshot = struct {
         self.files.deinit(a);
     }
 
-    fn expectSame(self: *const Snapshot, set: *Set) !void {
+    pub fn expectSame(self: *const Snapshot, set: *Set) !void {
         var now = try take(set);
         defer now.deinit();
         try testing.expectEqual(self.files.count(), now.files.count());

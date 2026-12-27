@@ -73,7 +73,7 @@ import {
 } from "./types.js";
 import type {
   BoundStoreInfo, CheckpointedMember, CheckpointModeName, SplitStoreCounts,
-  StoreEntry, StoreKind, StoreMove, StoreRole,
+  DropLostStoresOptions, DroppedStores, LostStore, StoreEntry, StoreKind, StoreMove, StoreRole,
   CreateOptions, ExtensionInfo, ExtensionOptions, FormatInfo, KvEntry, KvScanOptions, KvScanPage, OpenOptions, ReclaimedMember,
   ReclaimOptions,
 } from "./types.js";
@@ -1410,10 +1410,59 @@ export function relocateStores(
   return callNative(() =>
     native.relocateStores(
       path,
-      moves.map(({ role, name = "default", path }) => ({ role, name, path })),
+      nativeMoves(moves),
       options.busyTimeoutMs ?? 0,
     ),
   ) as number[];
+}
+
+function nativeMoves(moves: readonly StoreMove[]) {
+  return moves.map(({ role, name = "default", path }) => ({ role, name, path }));
+}
+
+/**
+ * Remove bound stores whose files are lost from the CWAL set whose main file is
+ * `path`, so that the set opens again without them. **All data of the stores is
+ * given up for good**, so the call fails with `ZOVA_INVALID_ARGUMENT` unless
+ * `confirmDataLoss` is `true`. A backup made before the loss is better; a file
+ * that was only moved needs `relocateStores` instead.
+ *
+ * `stores` must have every store that has no file, and no other handle may have
+ * the set open (`ZOVA_BUSY`). A store that was only moved goes into
+ * `options.moves`, and its new path is saved in the same commit. The stores go
+ * in one commit: a call that ended before it can be made again, and after it
+ * fails with `ZOVA_BOUND_STORE_NOT_FOUND`. References to the stores elsewhere in
+ * the set stay, and past commits that also wrote them are no longer whole. The
+ * history of a replication source is interrupted and must be minted again, also
+ * when the call fails while it removes the stores, but not when it is refused.
+ *
+ * `options.prepared` must have a decision for each prepared transaction that
+ * wrote a lost store, holds main, or holds a store whose newest commit over
+ * several files wrote a lost store; otherwise the call fails with `ZOVA_BUSY`
+ * and names them. The same commit carries the decisions out. Of a committed
+ * transaction it keeps only what that wrote outside the lost stores.
+ *
+ * Fails with `ZOVA_BOUND_STORE_EXISTS` when a file is at a store's recorded path,
+ * with `ZOVA_INVALID_ARGUMENT` for a decision against the recorded outcome or for
+ * an unknown transaction, and with `ZOVA_COMMIT_SET_NEEDS_REPAIR` when a crash
+ * interrupted a commit that a store in `moves` lacks and its file could be an
+ * older copy.
+ */
+export function dropLostStores(
+  path: string,
+  stores: readonly LostStore[],
+  options: DropLostStoresOptions,
+): DroppedStores {
+  return callNative(() =>
+    native.dropLostStores(
+      path,
+      stores.map(({ role, name = "default" }) => ({ role, name })),
+      options.confirmDataLoss,
+      options.busyTimeoutMs ?? 0,
+      (options.prepared ?? []).map(({ xid, decision }) => ({ xid, decision })),
+      nativeMoves(options.moves ?? []),
+    ),
+  ) as DroppedStores;
 }
 
 /** `storeFiles` works as in `Database.backupTo`. */

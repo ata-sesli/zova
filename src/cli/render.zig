@@ -77,6 +77,8 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  zova graph-store info [--json] [--name <name>] <main.zova>
         \\  zova graph-store unbind [--json] [--name <name>] <main.zova>
         \\  zova relocate-stores [--json] <main.zova> <kind>-store:<name>=<path>...
+        \\  zova drop-lost-stores [--json] <main.zova> <kind>-store:<name>... --confirm-data-loss
+        \\    [--relocate <kind>-store:<name>=<path>]... [--commit-prepared <id> | --abort-prepared <id>]...
         \\  zova format [--json] <database.zova>
         \\  zova migrate [--json] [--no-verify] [--dry-run] [--progress] <source.zova> <destination.zova>
         \\  zova extension list [--json] <file.zova>
@@ -123,6 +125,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  vector-store manage bound vector stores
         \\  graph-store manage bound graph stores
         \\  relocate-stores save the new paths of store files that were moved, so that the set opens again
+        \\  drop-lost-stores remove stores whose files are lost, with all their data, so that the set opens again
         \\
         \\bound stores:
         \\  a database binds at most 30 stores, each named 1 to 32 characters of a-z, 0-9 and _
@@ -171,7 +174,11 @@ pub fn writeErrorLine(stderr: *std.Io.Writer, comptime format: []const u8, args:
 
 fn writeErrorDetail(stderr: *std.Io.Writer, detail: []const u8) !void {
     try stderr.writeAll(": ");
-    // A path in the detail may hold a newline.
+    try writeDetail(stderr, detail);
+}
+
+/// A path in the detail may hold a newline.
+fn writeDetail(stderr: *std.Io.Writer, detail: []const u8) !void {
     for (detail) |byte| {
         if (std.ascii.isControl(byte)) try stderr.print("\\x{x:0>2}", .{byte}) else try stderr.writeByte(byte);
     }
@@ -217,9 +224,13 @@ pub fn operationalErrorFormat(stderr: *std.Io.Writer, command: []const u8, forma
 /// commit protocol a running writer alone does not block one: another handle
 /// writes to what the command needs, or holds every writer slot.
 pub fn writerBusyFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, path: []const u8) !u8 {
-    const message = "is busy: another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command";
+    const reason = errorDetail(error.Busy) orelse "another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command";
     switch (format) {
-        .text => try stderr.print("zova: {s} " ++ message ++ "\n", .{path}),
+        .text => {
+            try stderr.print("zova: {s} is busy: ", .{path});
+            try writeDetail(stderr, reason);
+            try stderr.writeByte('\n');
+        },
         .json => {
             try stderr.writeAll("{\n");
             try stderr.print("  \"cli_json_version\": {d},\n", .{cli_json_version});
@@ -227,7 +238,7 @@ pub fn writerBusyFormat(stderr: *std.Io.Writer, command: []const u8, format: Out
             try stderr.writeAll("  \"command\": ");
             try writeJsonString(stderr, command);
             try stderr.writeAll(",\n  \"kind\": \"busy\",\n  \"error\": \"busy\",\n  \"message\": ");
-            try writeJsonStringFormat(stderr, "zova: {s} " ++ message, .{path});
+            try writeJsonStringFormat(stderr, "zova: {s} is busy: {s}", .{ path, reason });
             try stderr.writeAll("\n}\n");
         },
     }

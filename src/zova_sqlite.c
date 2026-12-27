@@ -60,7 +60,14 @@
 ** After COMMIT the caller must reset the connection's cache
 ** (sqlite3_db_release_memory) before it reads a written schema through the
 ** b-tree, and must not read a target schema through the b-tree inside the
-** apply transaction (S4 item 7).
+** apply transaction (S4 item 7), unless it says that the images of the
+** schema are complete:
+**
+** INSERT INTO temp.zova_page_apply(schema) VALUES (...) applies the
+** truncation of `schema` at once and gives the b-tree layer the new page
+** count, so that SQL on `schema` may follow in the same transaction (#630,
+** S4 item 21). No image of `schema` may come after it, and no savepoint may
+** be older than it.
 */
 
 typedef struct ZovaPageApplyTable {
@@ -175,6 +182,31 @@ static int zovaPageApplyFail(ZovaPageApplyTable *pTab, const char *zErr){
   return SQLITE_ERROR;
 }
 
+/* The images of database `iDb` are complete. The rows before decoded the pages
+** again (zovaPageApplyUpdate), so what is left is the size: a page that the
+** b-tree layer allocates from here on must not be cut in xSync. */
+static int zovaPageApplyComplete(ZovaPageApplyTable *pTab, int iDb){
+  Btree *pBt = pTab->db->aDb[iDb].pBt;
+  Pager *pPager = sqlite3BtreePager(pBt);
+  int nPage = 0;
+  int rc = SQLITE_OK;
+  if( sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_WRITE ) return zovaPageApplyFail(pTab, "no images");
+  sqlite3BtreeEnter(pBt);
+  sqlite3PagerPagecount(pPager, &nPage);
+  if( pTab->aHasTrunc[iDb] ){
+    pTab->aHasTrunc[iDb] = 0;
+    if( pTab->aTrunc[iDb]<(Pgno)nPage ){
+      sqlite3PagerTruncateImage(pPager, pTab->aTrunc[iDb]);
+      nPage = (int)pTab->aTrunc[iDb];
+    }
+  }
+  /* S2: BtShared.pPage1, nPage. The header of page 1 has the count. */
+  btreeSetNPage(pBt->pBt, pBt->pBt->pPage1);
+  if( pBt->pBt->nPage!=(Pgno)nPage ) rc = SQLITE_CORRUPT;
+  sqlite3BtreeLeave(pBt);
+  return rc;
+}
+
 /* INSERT INTO temp.zova_page_apply(schema, pgno, data). argv[0] is the old
 ** rowid (NULL for an INSERT), argv[1] the new rowid, argv[2..4] the columns. */
 static int zovaPageApplyUpdate(
@@ -204,6 +236,9 @@ static int zovaPageApplyUpdate(
   if( iDb>=SQLITE_MAX_ATTACHED+2 ) return zovaPageApplyFail(pTab, "no such schema");
   pBt = db->aDb[iDb].pBt;
   if( pBt==0 ) return zovaPageApplyFail(pTab, "no b-tree");
+  if( sqlite3_value_type(argv[3])==SQLITE_NULL && sqlite3_value_type(argv[4])==SQLITE_NULL ){
+    return zovaPageApplyComplete(pTab, iDb);
+  }
   if( sqlite3_value_type(argv[3])!=SQLITE_INTEGER ){
     return zovaPageApplyFail(pTab, "bad page number");
   }
@@ -242,6 +277,10 @@ static int zovaPageApplyUpdate(
     rc = sqlite3PagerWrite(pDbPage);
     if( rc==SQLITE_OK ){
       memcpy(sqlite3PagerGetData(pDbPage), sqlite3_value_blob(argv[4]), szPage);
+      /* S1: decode it again if the b-tree layer had. */
+      sqlite3BtreeEnter(pBt);
+      pageReinit(pDbPage);
+      sqlite3BtreeLeave(pBt);
     }
   }
   sqlite3PagerUnref(pDbPage);

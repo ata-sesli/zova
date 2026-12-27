@@ -561,9 +561,20 @@ database no longer opens until it has their new paths:
   On Windows, creating a symbolic link needs developer mode or an administrator;
   moving the files back to their recorded paths works as well.
 
-If a store file is lost for good, the database cannot be opened any more. Restore
-it from a backup, or, without one, copy what the other files hold into a new
-database with [`zova salvage`](#diagnostics-and-salvage).
+If the file of a store is lost for good, restore a backup of the whole database
+from before the loss. Without one, [`zova salvage`](#diagnostics-and-salvage)
+copies what the other files hold into a new database. Or remove the store, so that
+this database opens again without it:
+
+```sh
+zova drop-lost-stores main.zova object-store:images --confirm-data-loss
+```
+
+This gives up all data of the store for good, also commits that were only in its
+WAL file. Name every store whose file is lost. `--relocate` saves the new path of
+a store that was moved, and `--commit-prepared` or `--abort-prepared` resolves a
+prepared transaction that is in the way, in the same step. See
+[Removing a lost store](docs/concurrency.md#removing-a-lost-store).
 
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. [Named
@@ -588,11 +599,11 @@ lists every store of the kind in slot order, `default` included, each with its
 (text: one `store: name=… slot=… path=… store_id=…` line each). With `--name`,
 `info` prints the same fields for that store, plus its `name`.
 
-The same create, bind, split, unbind, info and relocate operations are in the C
-ABI (`zova_database_create_store`, `zova_database_bind_store`,
+The same create, bind, split, unbind, info, relocate and drop operations are in
+the C ABI (`zova_database_create_store`, `zova_database_bind_store`,
 `zova_database_split_store`, `zova_database_unbind_store`,
-`zova_database_bound_store_info` and `zova_database_relocate_stores`) and in
-every native binding.
+`zova_database_bound_store_info`, `zova_database_relocate_stores` and
+`zova_database_drop_lost_stores`) and in every native binding.
 
 `bind` validates the store file before it updates the main database's binding
 metadata. It never replaces a binding: a kind and name that are already bound

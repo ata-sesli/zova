@@ -279,7 +279,102 @@ backup of the whole set from before the loss is the best way back. Without one,
 `zova salvage` copies what the other files hold into a new database, and names
 each store that has no file, with its path, under `missing_stores`. The files
 may disagree about the last commit that wrote more than one of them. A
-replication source is refused.
+replication source is refused; remove the lost store first.
+
+### Removing a lost store
+
+`zova drop-lost-stores <main.zova> <kind>-store:<name>... --confirm-data-loss
+[--relocate <kind>-store:<name>=<path>]... [--commit-prepared <id> |
+--abort-prepared <id>]...`
+(`Database.dropLostStores`, `zova_database_drop_lost_stores`) removes stores
+whose files are lost from a CWAL set, so that the set opens again. Without the
+confirmation the call fails with `InvalidArgument` and changes nothing. What you
+lose:
+
+- all data of the stores, also commits that were only in their WAL files;
+- the other half of past commits that wrote a lost store and another file: that
+  part stays, so these commits are no longer whole;
+- the target of every reference to an object, a vector or a graph node in a lost
+  store. The references stay in the other files, and Zova cannot find them.
+
+Name every store that has no file in one call: one that is left out makes it fail
+like an open. No other handle may have the set open (`Busy`). The call reads,
+changes and deletes nothing at the recorded path of a lost store. All stores go
+in one commit, together with the new paths and the decisions below. If the
+process ends before that commit, the set is as it was, and the call can be made
+again; after it the stores are gone, and a second call fails with
+`BoundStoreNotFound`, and the set opens; the exception is described below the
+table. What such a call left over, the files of prepared
+transactions that it resolved, the next open for writing cleans up.
+
+| State of the set | Result |
+| --- | --- |
+| A file is at the recorded path of the store | `BoundStoreExists`: the store is not lost |
+| A prepared transaction wrote the lost store, or holds main | `Busy`, which names it, unless the call has [the decision for it](#prepared-transactions-of-a-lost-store) |
+| A prepared transaction holds another store, and the newest commit over several files that wrote it wrote the lost store too | The same |
+| Another prepared transaction, also one that only read the lost store | Allowed. It stays prepared, unless the call has the decision for it, and does not keep a store out that is bound later |
+| A replication source | Allowed. The history is interrupted: [mint a new one](replication.md#unsupported-cases) and create the standbys again |
+| A standby | `ReplicationStandby`: create it again from a new export |
+| Another store was changed or replaced outside Zova | `CommitSetNeedsRepair`: put that store's own file back, or accept its file with `--relocate` and its present path |
+| Another store was moved | Name its new path with `--relocate` |
+
+`--relocate` follows the rules of `zova relocate-stores`, also about older copies
+([below](#a-store-file-that-was-replaced)). One case differs: a crash interrupted
+a commit that wrote several files, and the named file lacks that commit. If the
+file is as the last clean close left it, the commit is rolled back, as an open
+does it. Otherwise it could be an older copy of a store that had the commit, and
+the call fails with `CommitSetNeedsRepair`. If you know that it is the store's
+own file, put it at its recorded path, remove the lost store without
+`--relocate`, and then use `zova relocate-stores`.
+
+Two things are saved right before the commit that removes the stores: that a
+source's history is interrupted, and that a changed file which `--relocate`
+accepts is the store's file now. When the call fails or the process ends between
+the two, the set still has its stores, but the history is interrupted already,
+and an open may not refuse that file any more. A call that is refused, for one
+of the reasons in the table for example, changes neither. Make the same call
+again to finish: it does not interrupt the history a second time.
+
+A call that is refused can have rolled back a commit that a crash had
+interrupted, as an open does before it looks at the stores. Its message says so
+then, instead of "nothing was changed"; the stores are still in the set.
+
+If a promoted set still has the paths that the promotion gave its stores, and the
+process ends right after the commit, the next open can fail because a store that
+the call moved is looked for at its former path. Then name its new path with
+`zova relocate-stores`. The message of the second call, which fails with
+`BoundStoreNotFound`, says this too.
+
+Check first that the file is lost, and not on a disk that is not mounted: Zova
+cannot tell the difference. If the file comes back later, the set ignores it.
+Files that were left beside the lost one, such as a `-wal` file, stay there;
+remove them yourself, or move them away before you create a store at that path.
+
+#### Prepared transactions of a lost store
+
+A transaction that was prepared before the loss waits for its coordinator's
+decision, and it can be resolved no more while its set does not open. Give the
+decision to the call that removes the store: `--commit-prepared <id>` or
+`--abort-prepared <id>`, with the id as `zova info` prints it, 32 hexadecimal
+digits (`prepared` in the APIs). Without it, the call fails with `Busy`, changes
+nothing, and its message names every transaction that is in the way.
+
+- Ask the coordinator first. An abort of what it has committed elsewhere, or a
+  commit of what it has aborted, cannot be taken back.
+- A commit keeps only what the transaction wrote outside the lost stores. The
+  call saves that part, and the outcome, in the same commit that removes the
+  stores: after a crash either all of it is there or nothing.
+- The outcome is recorded in the main file. `resolvePrepared`, `preparedOutcome`
+  and `forgetPrepared` find it there. As always, a backup starts without the
+  outcomes of prepared transactions.
+- When the transaction was committed before the loss, but the record of that
+  was in the lost store, the other files that it wrote show it: an abort is
+  refused, and a commit does not save the data a second time. If the
+  transaction wrote only the lost store, nothing is left that shows it, and
+  the call records the decision that you give.
+
+A decision against the recorded outcome, or for an id that the set does not have,
+fails with `InvalidArgument`.
 
 ### A store file that was replaced
 

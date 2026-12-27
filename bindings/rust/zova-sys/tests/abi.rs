@@ -67,6 +67,10 @@ fn extension_upgrade_entrypoints_reject_null_requests() {
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
         assert_eq!(
+            zova_sys::zova_database_drop_lost_stores(ptr::null()),
+            zova_sys::ZOVA_INVALID_ARGUMENT
+        );
+        assert_eq!(
             zova_sys::zova_database_bound_store_info(ptr::null()),
             zova_sys::ZOVA_INVALID_ARGUMENT
         );
@@ -219,6 +223,12 @@ fn abi_version_and_status_names_are_available() {
             (
                 std::mem::size_of::<zova_sys::zova_database_relocate_stores_request>(),
                 48,
+            ),
+            (std::mem::size_of::<zova_sys::zova_lost_store>(), 16),
+            (std::mem::size_of::<zova_sys::zova_prepared_choice>(), 20),
+            (
+                std::mem::size_of::<zova_sys::zova_database_drop_lost_stores_request>(),
+                88,
             ),
             (std::mem::size_of::<zova_sys::zova_bound_store_info>(), 56),
             (

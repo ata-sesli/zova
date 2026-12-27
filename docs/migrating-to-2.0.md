@@ -56,7 +56,7 @@ shows each one, with progress and cancellation.
 | Written by 0.26.1 up to 1.6.1 (formats 9 to 15) | Migrate it in one step; no release in between is needed |
 | Older than format 9 | Not supported by any 1.x or 2.0 release |
 | Experimental CWAL set of 1.6.0 (built with `-Dexperimental-cwal`) | Open it once with that 1.6.0 build and close it cleanly, then migrate. Otherwise a set with unfinished work fails with `ZOVA_NO_MIGRATION_PATH` |
-| A bound store's file is lost, and there is no backup | Unbind it with the 1.6.1 CLI, for example `zova object-store unbind app.zova`, then migrate. What the store held is gone, and `zova check --deep` still reports graph nodes that point to it. 2.0 has no such way out: there a set with a lost store does not open |
+| A bound store's file is lost, and there is no backup | Unbind it with the 1.6.1 CLI, for example `zova object-store unbind app.zova`, then migrate. What the store held is gone, and `zova check --deep` still reports graph nodes that point to it. `zova drop-lost-stores` of 2.0 works only on a database that is migrated already |
 | Browser (OPFS) database | Migrate it in the browser with `Database.migratePersistent`; see the [browser package](../bindings/wasm/README.md) |
 
 On Windows the new database must be on NTFS; see
@@ -109,7 +109,8 @@ handle commits in between and an ordinary transaction does not meet a `Conflict`
   `name` field. A request that was set to zero, or calls without a name, mean the
   store `default`. See [Named bound stores](named-stores.md).
 - **Moving store files.** Unbind a store before you move its file. If it was
-  moved already, `zova relocate-stores` saves the new path.
+  moved already, `zova relocate-stores` saves the new path. If it is lost, see
+  [Removing a lost store](concurrency.md#removing-a-lost-store).
 - **Replacing one file of a database.** Restoring or replacing only the main file
   or only one store file, outside Zova, is not supported. An open refuses [some
   cases](concurrency.md#a-store-file-that-was-replaced). In the others it can

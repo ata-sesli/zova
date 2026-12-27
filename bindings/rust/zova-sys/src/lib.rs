@@ -1095,6 +1095,36 @@ pub struct zova_database_relocate_stores_request {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct zova_lost_store {
+    pub member: u32,
+    pub name: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct zova_prepared_choice {
+    pub xid: zova_prepared_xid,
+    pub decision: u32,
+}
+
+#[repr(C)]
+pub struct zova_database_drop_lost_stores_request {
+    pub path: *const c_char,
+    pub stores: *const zova_lost_store,
+    pub stores_len: usize,
+    pub busy_timeout_ms: u32,
+    pub confirm_data_loss: u8,
+    pub prepared: *const zova_prepared_choice,
+    pub prepared_len: usize,
+    pub moves: *const zova_store_move,
+    pub moves_len: usize,
+    pub out_list: *mut zova_store_list,
+    pub out_unproven: *mut u32,
+    pub out_error_message: *mut zova_message,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct zova_bound_store_info {
     pub path: *mut c_char,
     pub path_len: usize,
@@ -2976,6 +3006,9 @@ extern "C" {
     ) -> zova_status;
     pub fn zova_database_relocate_stores(
         request: *const zova_database_relocate_stores_request,
+    ) -> zova_status;
+    pub fn zova_database_drop_lost_stores(
+        request: *const zova_database_drop_lost_stores_request,
     ) -> zova_status;
     pub fn zova_database_list_stores(
         request: *const zova_database_list_stores_request,

@@ -1300,6 +1300,31 @@ pub const zova_database_relocate_stores_request = extern struct {
     out_error_message: ?*zova_message = null,
 };
 
+pub const zova_lost_store = extern struct {
+    member: u32 = 0,
+    name: ?[*:0]const u8 = null,
+};
+
+pub const zova_prepared_choice = extern struct {
+    xid: zova_prepared_xid = .{},
+    decision: u32 = 0,
+};
+
+pub const zova_database_drop_lost_stores_request = extern struct {
+    path: ?[*:0]const u8 = null,
+    stores: ?[*]const zova_lost_store = null,
+    stores_len: usize = 0,
+    busy_timeout_ms: u32 = 0,
+    confirm_data_loss: u8 = 0,
+    prepared: ?[*]const zova_prepared_choice = null,
+    prepared_len: usize = 0,
+    moves: ?[*]const zova_store_move = null,
+    moves_len: usize = 0,
+    out_list: ?*zova_store_list = null,
+    out_unproven: ?*u32 = null,
+    out_error_message: ?*zova_message = null,
+};
+
 pub const zova_bound_store_info = extern struct {
     path: ?[*]u8 = null,
     path_len: usize = 0,

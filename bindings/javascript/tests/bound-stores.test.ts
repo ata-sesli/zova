@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  AsyncDatabase, createStore, Database, GraphStoreView, ObjectStoreView, relocateStores,
+  AsyncDatabase, createStore, Database, dropLostStores, GraphStoreView, ObjectStoreView, relocateStores,
   restoreBackup,
   VectorStoreView, ZovaError,
 } from "../js/index.js";
@@ -62,6 +62,72 @@ describe("bound stores", () => {
     utimesSync(to, 1, 1);
     renameSync(to, from);
     expect(relocateStores(main, [{ role: "object", name: "images", path: from }], { busyTimeoutMs: 10 })).toEqual([0]);
+  });
+
+  test("dropLostStores opens a set without the lost store", () => {
+    const main = path("main.zova");
+    const images = join(main, "..", "images.zova");
+    const vectors = join(main, "..", "vectors.zova");
+    createStore("object", images);
+    createStore("vector", vectors);
+    const created = Database.create(main);
+    created.bindStore("object", images, "images");
+    created.bindStore("vector", vectors);
+    created.close();
+
+    const lost = [{ role: "object", name: "images" }] as const;
+    const confirmed = { confirmDataLoss: true };
+    expectCode(() => dropLostStores(main, lost, confirmed), "ZOVA_BOUND_STORE_EXISTS");
+    rmSync(images);
+    expectCode(() => Database.open(main), "ZOVA_NOT_ZOVA_DATABASE");
+    expectCode(() => dropLostStores(main, lost, { confirmDataLoss: false }), "ZOVA_INVALID_ARGUMENT");
+    expectCode(() => dropLostStores(main, [], confirmed), "ZOVA_INVALID_ARGUMENT");
+    expectCode(() => dropLostStores(main, [...lost, { role: "object" }], confirmed), "ZOVA_BOUND_STORE_NOT_FOUND");
+    const dropped = dropLostStores(main, lost, { confirmDataLoss: true, busyTimeoutMs: 10 });
+    expect(dropped.unproven).toEqual([]);
+    expect(dropped.stores.map(({ role, name, path }) => ({ role, name, path })))
+      .toEqual([{ role: "object", name: "images", path: images }]);
+    expectCode(() => dropLostStores(main, lost, confirmed), "ZOVA_BOUND_STORE_NOT_FOUND");
+    const db = Database.open(main);
+    try {
+      expect(db.listStores().map((store) => store.path)).toEqual([vectors]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("dropLostStores resolves a prepared transaction and moves a store", () => {
+    const main = path("main.zova");
+    const images = join(main, "..", "images.zova");
+    const vectors = join(main, "..", "vectors.zova");
+    const moved = join(main, "..", "moved.zova");
+    createStore("object", images);
+    createStore("vector", vectors);
+    const xid = new Uint8Array(16).fill(7);
+    const created = Database.create(main);
+    created.bindStore("object", images);
+    created.bindStore("vector", vectors);
+    created.beginPreparable({ writes: ["main"] });
+    created.exec("create table prepared(v)");
+    created.prepareTransaction(xid);
+    created.close();
+    rmSync(images);
+    renameSync(vectors, moved);
+
+    const lost = [{ role: "object" }] as const;
+    const options = { confirmDataLoss: true, moves: [{ role: "vector", path: moved }] } as const;
+    expectCode(() => dropLostStores(main, lost, options), "ZOVA_BUSY");
+    const dropped = dropLostStores(main, lost, { ...options, prepared: [{ xid, decision: "commit" }] });
+    expect(dropped.stores.map((store) => store.path)).toEqual([images]);
+    expect(dropped.unproven).toEqual([]);
+    const db = Database.open(main);
+    try {
+      expect(db.listStores().map((store) => store.path)).toEqual([moved]);
+      expect(db.preparedOutcome(xid)).toBe("committed");
+      db.exec("insert into prepared values(1)");
+    } finally {
+      db.close();
+    }
   });
 
   test("create, bind, unbind and report an object store", () => {

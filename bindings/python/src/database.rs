@@ -2413,7 +2413,11 @@ pub(crate) fn relocate_stores(
     moves: Vec<(String, String, String)>,
     busy_timeout_ms: u32,
 ) -> PyResult<Vec<usize>> {
-    let moves = moves
+    zova_rust::relocate_stores(path, &parse_moves(&moves)?, busy_timeout_ms).map_err(zova_error)
+}
+
+fn parse_moves(moves: &[(String, String, String)]) -> PyResult<Vec<zova_rust::StoreMove<'_>>> {
+    moves
         .iter()
         .map(|(role, name, path)| {
             Ok(zova_rust::StoreMove {
@@ -2422,8 +2426,79 @@ pub(crate) fn relocate_stores(
                 path: path.as_ref(),
             })
         })
+        .collect()
+}
+
+/// Remove bound stores whose files are lost from the CWAL set whose main file
+/// is `path`, so that the set opens again without them. ALL DATA OF THE STORES
+/// IS GIVEN UP FOR GOOD: the call raises `ZOVA_INVALID_ARGUMENT` unless
+/// `confirm_data_loss` is true. A backup made before the loss is better; a
+/// file that was only moved needs `relocate_stores` instead.
+///
+/// `stores` has a `(role, name)` tuple for every store that has no file, and no
+/// other handle may have the set open (`ZOVA_BUSY`). A store that is not lost
+/// but was moved, renamed or changed outside Zova goes into `moves`, under the
+/// rules of `relocate_stores`, and its new path is saved in the same commit. The
+/// stores go in one commit: a call that ended before it can be made again, and
+/// after it raises `ZOVA_BOUND_STORE_NOT_FOUND`. References to the stores
+/// elsewhere in the set stay, and past commits that also wrote them are no
+/// longer whole. The history of a replication source is interrupted and must be
+/// minted again, also when the call fails while it removes the stores, but not
+/// when it is refused.
+///
+/// `prepared` must have an `(xid, decision)` tuple, the decision "commit" or
+/// "abort", for each prepared transaction that wrote a lost store, holds main,
+/// or holds a store whose newest commit over several files wrote a lost store;
+/// otherwise the call raises `ZOVA_BUSY` and names them. The same commit carries
+/// the decisions out. Of a committed transaction it keeps only what that wrote
+/// outside the lost stores.
+///
+/// Returns `(stores, unproven)`: the removed stores as `StoreEntry` values with
+/// their recorded paths, and the indexes of the `moves` whose file nothing shows
+/// to be the newest copy of its store, as from `relocate_stores`.
+///
+/// Raises `ZOVA_BOUND_STORE_EXISTS` when a file is at a store's recorded path,
+/// `ZOVA_INVALID_ARGUMENT` for a decision against the recorded outcome or for an
+/// unknown transaction, and `ZOVA_COMMIT_SET_NEEDS_REPAIR` when a crash
+/// interrupted a commit that a store in `moves` lacks and its file could be an
+/// older copy.
+#[pyfunction]
+#[pyo3(signature = (path, stores, *, confirm_data_loss = false, busy_timeout_ms = 0, prepared = Vec::new(), moves = Vec::new()))]
+pub(crate) fn drop_lost_stores(
+    path: &str,
+    stores: Vec<(String, String)>,
+    confirm_data_loss: bool,
+    busy_timeout_ms: u32,
+    prepared: Vec<(Vec<u8>, String)>,
+    moves: Vec<(String, String, String)>,
+) -> PyResult<(Vec<PyStoreEntry>, Vec<usize>)> {
+    let stores = stores
+        .iter()
+        .map(|(role, name)| {
+            Ok(zova_rust::LostStore {
+                role: parse_store_role(role)?,
+                name,
+            })
+        })
         .collect::<PyResult<Vec<_>>>()?;
-    zova_rust::relocate_stores(path, &moves, busy_timeout_ms).map_err(zova_error)
+    let prepared = prepared
+        .iter()
+        .map(|(xid, decision)| {
+            Ok((
+                crate::prepared::xid(xid)?,
+                crate::prepared::decision(decision)?,
+            ))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let options = zova_rust::DropLostStoresOptions {
+        confirm_data_loss,
+        busy_timeout_ms,
+        prepared: &prepared,
+        moves: &parse_moves(&moves)?,
+    };
+    let dropped = zova_rust::drop_lost_stores(path, &stores, options).map_err(zova_error)?;
+    let stores = dropped.stores.into_iter().map(PyStoreEntry::from).collect();
+    Ok((stores, dropped.unproven))
 }
 
 pub(crate) fn parse_store_role(role: &str) -> PyResult<zova_rust::StoreRole> {

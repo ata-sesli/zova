@@ -255,3 +255,65 @@ def test_relocate_stores_opens_a_set_whose_store_file_was_moved(tmp_path):
     os.utime(new, (1, 1))
     os.rename(new, old)
     assert zova.relocate_stores(main, [("object", "images", old)], busy_timeout_ms=10) == [0]
+
+
+def test_drop_lost_stores_opens_a_set_without_the_lost_store(tmp_path):
+    main = str(tmp_path / "main.zova")
+    images = str(tmp_path / "images.zova")
+    vectors = str(tmp_path / "vectors.zova")
+    zova.create_store("object", images)
+    zova.create_store("vector", vectors)
+    with zova.Database.create(main) as db:
+        db.bind_store("object", images, name="images")
+        db.bind_store("vector", vectors)
+
+    def drop(stores=(("object", "images"),), **options):
+        return zova.drop_lost_stores(main, list(stores), **options)
+
+    assert _status(lambda: drop(confirm_data_loss=True)) == "ZOVA_BOUND_STORE_EXISTS"
+    os.remove(images)
+    assert _status(lambda: zova.Database.open(main)) == "ZOVA_NOT_ZOVA_DATABASE"
+    assert _status(drop) == "ZOVA_INVALID_ARGUMENT"
+    assert _status(lambda: drop([], confirm_data_loss=True)) == "ZOVA_INVALID_ARGUMENT"
+    with pytest.raises(ValueError):
+        drop([("table", "images")], confirm_data_loss=True)
+    dropped, unproven = drop(confirm_data_loss=True, busy_timeout_ms=10)
+    assert unproven == []
+    assert [(store.role, store.name, store.path) for store in dropped] == [("object", "images", images)]
+    assert _status(lambda: drop(confirm_data_loss=True)) == "ZOVA_BOUND_STORE_NOT_FOUND"
+    with zova.Database.open(main) as db:
+        assert [store.path for store in db.list_stores()] == [vectors]
+
+
+def test_drop_lost_stores_resolves_a_prepared_transaction_and_moves_a_store(tmp_path):
+    main = str(tmp_path / "main.zova")
+    images = str(tmp_path / "images.zova")
+    vectors = str(tmp_path / "vectors.zova")
+    moved = str(tmp_path / "moved.zova")
+    zova.create_store("object", images)
+    zova.create_store("vector", vectors)
+    xid = b"\x07" * 16
+    with zova.Database.create(main) as db:
+        db.bind_store("object", images)
+        db.bind_store("vector", vectors)
+        db.begin_preparable(writes=["main"])
+        db.exec("create table prepared(v)")
+        db.prepare_transaction(xid)
+    os.remove(images)
+    os.rename(vectors, moved)
+
+    def drop(**options):
+        lost = [("object", "default")]
+        moves = [("vector", "default", moved)]
+        return zova.drop_lost_stores(main, lost, confirm_data_loss=True, moves=moves, **options)
+
+    assert _status(drop) == "ZOVA_BUSY"
+    with pytest.raises(ValueError):
+        drop(prepared=[(xid, "maybe")])
+    dropped, unproven = drop(prepared=[(xid, "commit")])
+    assert [store.path for store in dropped] == [images]
+    assert unproven == []
+    with zova.Database.open(main) as db:
+        assert [store.path for store in db.list_stores()] == [moved]
+        assert db.prepared_outcome(xid) == "committed"
+        db.exec("insert into prepared values(1)")

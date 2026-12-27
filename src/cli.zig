@@ -45,6 +45,7 @@ const parseGlobalArgs = @import("cli/parse.zig").parseGlobalArgs;
 const restoreCommand = @import("cli/maintenance.zig").restoreCommand;
 const salvageCommand = @import("cli/salvage.zig").salvageCommand;
 const relocateStoresCommand = @import("cli/stores.zig").relocateStoresCommand;
+const dropLostStoresCommand = @import("cli/stores.zig").dropLostStoresCommand;
 const splitCommand = @import("cli/stores.zig").splitCommand;
 const statsCommand = @import("cli/inspect.zig").statsCommand;
 const tablesCommand = @import("cli/inspect.zig").tablesCommand;
@@ -133,6 +134,8 @@ pub fn runWithOptions(
     //     bind and unbind
     //   relocate-stores                                  the whole set alone; a missing store
     //                                                      is opened at its new path
+    //   drop-lost-stores                                 the whole set alone, without the
+    //                                                      lost stores
     //   object-store, vector-store, graph-store info     read-only
     //   object-store, vector-store, graph-store create   a new store file
     //   extension list, info, check                      read-only
@@ -225,6 +228,9 @@ pub fn runWithOptions(
     }
     if (std.mem.eql(u8, command, "relocate-stores")) {
         return relocateStoresCommand(allocator, parsed_args[2..], stdout, stderr);
+    }
+    if (std.mem.eql(u8, command, "drop-lost-stores")) {
+        return dropLostStoresCommand(allocator, parsed_args[2..], stdout, stderr);
     }
     if (std.mem.eql(u8, command, "object-store")) {
         return objectStoreCommand(ctx, allocator, parsed_args[2..], stdout, stderr);

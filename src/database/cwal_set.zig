@@ -517,6 +517,7 @@ const filesystem = @import("filesystem.zig");
 const replication_identity = @import("replication_identity.zig");
 const replication = @import("../replication.zig");
 const store_routing = @import("store_routing.zig");
+const drop_lost = @import("drop_lost.zig");
 const relocate = @import("relocate.zig");
 const node_state = store_routing.node_state;
 const repl_state = if (available) @import("../cwal/repl_state.zig") else struct {};
@@ -826,6 +827,8 @@ pub const Look = struct {
     /// The last reading under the gate failed with an error that a change of
     /// the set explains (`Unlocked.current`).
     failed_check: bool = false,
+    /// An attempt rolled back a commit that a crash had interrupted.
+    rolled_back: bool = false,
 
     /// Call before each reading of the set.
     pub fn begin(_: *Look) void {
@@ -852,6 +855,13 @@ pub const Look = struct {
             => true,
             else => false,
         };
+    }
+
+    /// The error of a call that gives up. Its detail must not say that
+    /// nothing was changed after a rollback.
+    pub fn gaveUp(self: *const Look, err: OpenError) Error {
+        if (self.rolled_back and !mutated("rollback-untold")) filesystem.correctDetail("nothing was changed", "a commit that a crash had interrupted was rolled back, and nothing else was changed");
+        return @errorCast(err);
     }
 
     /// Wait until no handle holds the set of `path` alone, and keep the gate,
@@ -974,15 +984,16 @@ fn markerFloor(routing: ?*store_routing.Routing) u64 {
 pub const OpenError = Error || error{OpenAgain};
 
 /// With `relocation`, its moves' files take the place of the recorded ones,
-/// for as long as the handle is open (relocate.zig).
-pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, look: *Look) OpenError!*Conn {
+/// for as long as the handle is open (relocate.zig). With `drop`, the set is
+/// opened without the lost stores it names (drop_lost.zig).
+pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *Look) OpenError!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
     // A replication standby (#363): read-only handles follow its applier
     // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
     const is_standby = options.read_only and replication_sidecar.exists(path);
     // A standby being promoted (#365) opens no reader until it is a set.
     if (is_standby and standby.promoting(path)) return unfinishedPromotion(path, look);
-    return openSet(path, options, relocation, look, is_standby) catch |err| {
+    return openSet(path, options, relocation, drop, look, is_standby) catch |err| {
         // A promotion moves the files whose names this open has read. The
         // one that starts again is `Busy` until they are, then opens the
         // new set.
@@ -1012,7 +1023,7 @@ fn unfinishedPromotion(path: [:0]const u8, look: *Look) OpenError {
     return error.CommitSetNeedsRepair;
 }
 
-fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, look: *Look, is_standby: bool) OpenError!*Conn {
+fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *Look, is_standby: bool) OpenError!*Conn {
     open_detail = null;
     ensureRegistered();
     // Test point: a reader found a standby and has read nothing of it yet.
@@ -1066,6 +1077,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
             .ctr_floor = markerFloor(routing),
             .missing = members.missing,
             .relocation = if (relocation) |r| &r.engine else null,
+            .lost = if (drop) |d| &d.engine else null,
             .current = .{ .context = &unlocked, .check = Unlocked.current },
             .peek = if (is_standby) null else peekStore,
             .shares = if (is_standby) null else sharesStore,
@@ -1073,7 +1085,9 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         look.release();
-        const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+        const attempt = cwal.Conn.open(member_paths[0..members.len], cwal_options);
+        look.rolled_back = look.rolled_back or cwal.recovery_dropped;
+        const opened = attempt catch |err| {
             if (err == error.OpenAgain) return error.OpenAgain;
             if (unlocked.failed) |failed| return failed;
             // An apply changed the standby's members after this handle read
@@ -1081,7 +1095,12 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
             // (#594): list them again.
             if (is_standby and attempts < max_standby_open_attempts and standbyListMoved(path, members.cut_generation)) continue;
             if (err == error.WriterBusy) open_detail = .{ .err = error.Busy, .text = writer_limit_message };
-            if (relocation) |r| if (r.refusedError(path)) |refused| return refused;
+            if (relocation) |r| if (r.refusedError(path, drop != null)) |refused| return refused;
+            if (drop) |d| if (d.refusedError()) |refused| return refused;
+            if (drop != null and err == error.ProtocolViolation) if (cwal.store_changed.take()) |changed| {
+                filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or, if this file is the one to use, name it with its present path in the same call", .{changed});
+                return error.CommitSetNeedsRepair;
+            };
             if (cwal.recovery_unopened) |slot| {
                 const index = std.mem.indexOfScalar(u8, members.slots[0..members.len], slot);
                 if (index) |n| if (unwritableSideFilesDetail(mapError(err), members.paths[n])) return mapError(err);
@@ -2283,6 +2302,11 @@ pub fn mutated(name: []const u8) bool {
 pub fn freeSlot(conn: *Conn, db: *sqlite.Database, file_slots: u32) Error!u8 {
     if (!available) unreachable;
     var taken = conn.pageMembers().present | file_slots;
+    // A prepared transaction that read a store which was lost and dropped
+    // since still holds its slot (#630); it would hold a new store there.
+    if (!mutated("bind-held-slot")) for (conn.holdsNow()) |hold| if (hold.state != 0) {
+        taken |= hold.wmask | hold.rmask;
+    };
     {
         var stmt = try db.prepare("select slot from main._zova_bound_stores");
         defer stmt.deinit();
@@ -2995,6 +3019,30 @@ pub fn markersNaming(conn: *Conn, db: *sqlite.Database, slot: u8) Error!u32 {
 pub fn setMarkerExtra(conn: *Conn, mask: u32) void {
     if (!available) unreachable;
     conn.setMarkerExtra(mask);
+}
+
+/// Mark the set's source history, if it has one, as interrupted by the loss
+/// of the store in `slot` (#630): the standbys may have commits of the store
+/// that the set now gives up.
+pub fn interruptHistory(conn: *Conn, slot: usize) Error!void {
+    if (!available) unreachable;
+    if (mutated("drop-history-goes-on")) return;
+    conn.replInterrupt(slot) catch |err| return mapError(err);
+}
+
+/// After the commit that removed the lost stores in `slots`: drop the
+/// overrides that routed to them, and the stamps the set kept for them.
+pub fn forgetLost(conn: *Conn, slots: u32) void {
+    if (!available) unreachable;
+    conn.missing &= ~slots;
+    var list: [max_bound_store_slot]u8 = undefined;
+    var n: usize = 0;
+    for (1..max_bound_store_slot + 1) |slot| if (slots & (@as(u32, 1) << @intCast(slot)) != 0) {
+        list[n] = @intCast(slot);
+        n += 1;
+    };
+    // An override of a slot whose row is gone routes nothing.
+    dropMovedOverrides(conn, list[0..n]) catch filesystem.clearDetail();
 }
 
 /// Unbind steps 4 and 5 (section 4.5), best effort once the removal

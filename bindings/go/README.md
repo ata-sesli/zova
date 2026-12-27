@@ -684,7 +684,11 @@ graph methods.
 bound. To move a store file, unbind it first. After store files were moved,
 `RelocateStores(path, moves, busyTimeoutMS)` saves their new paths, so that a CWAL
 set opens again; it returns the indexes of the files that it could not show to be
-the newest copy of their store. See
+the newest copy of their store.
+`DropLostStores(path, stores, DropLostStoresOptions{ConfirmDataLoss: true})` removes
+stores whose files are lost, with all their data, so that a CWAL set opens again.
+The options `Prepared` and `Moves` resolve prepared transactions that are in the
+way and save the new paths of moved stores in the same commit. See
 [Optional Bound Stores](../../README.md#optional-bound-object-vector-and-graph-stores).
 
 Zova also registers SQL-native exact vector search on `.zova` connections. Use

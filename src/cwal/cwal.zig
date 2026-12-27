@@ -319,6 +319,19 @@ pub const fault = struct {
     /// "stale-close-clean" (and marks the close as clean).
     /// "main-stamp-unread" (main's file cannot be asked) and
     /// "live-main-unread" (and counts as unchanged).
+    /// "recovered-once" (recovery does not look
+    /// at the commits under those that it dropped, #630),
+    /// "recovered-under-main-only" (only if it dropped one of main). Before a removal of
+    /// a lost store is durable: "lost-checkpointed" (a checkpoint or the
+    /// close copies the torn commit), "lost-shared" (another open gets in),
+    /// "lost-clean-lost" (a refused open takes away the proof of which files
+    /// are unchanged), "moved-always" (a store that is where main has it counts
+    /// as moved),
+    /// "lost-swept-early" (the open takes away the file of a prepare whose
+    /// outcome recovery can still take back),
+    /// "lost-accepted-early" (a refused one has ended the history for a store
+    /// that it accepts as changed),
+    /// "lost-released-early" (one gets in between a refusal and the close).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -387,7 +400,9 @@ pub const fault = struct {
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
     /// is the marker update of one member (#659), sync-snap the write of
     /// `-cwal-snap` to the disk (#631), live-sync the sync of a member's
-    /// database file before it gets a stamp (`Conn.liveSynced`).
+    /// database file before it gets a stamp (`Conn.liveSynced`),
+    /// accept-changed the step of `acceptChanged` after a source's history is
+    /// interrupted (#630).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -2692,6 +2707,7 @@ fn ioLock(file: [*c]c.sqlite3_file, level: c_int) callconv(.c) c_int {
     // it skips the shared-memory checkpoint lock. Gate it the same way.
     if (level == c.SQLITE_LOCK_EXCLUSIVE and f.kind == .main_db) {
         if (connFor(f)) |conn| {
+            if (conn.lost_pending and !fault.mutated("lost-checkpointed")) return c.SQLITE_BUSY;
             // Allowed only while no other handle has the set open: an alone
             // opener switching a member to WAL mode, a last close, a
             // `holdAlone` holder.
@@ -2769,6 +2785,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         // A checkpoint runs only under R[m] EX (`checkpointMember`), or
         // while no other handle has the set open.
         if (offset == wal_ckpt_lock and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
+            if (cn.lost_pending and !fault.mutated("lost-checkpointed")) return c.SQLITE_BUSY;
             const own = cn.ckpt_member != null and cn.ckpt_member.? == f.member;
             if (!fault.mutated("no-ckpt-gate") and !cn.alone_held and !own) {
                 cn.stats.checkpoint_denied += 1;
@@ -4148,6 +4165,8 @@ pub const Options = struct {
     missing: u32 = 0,
     /// The open repairs the paths of moved stores: see `Relocation`.
     relocation: ?*Relocation = null,
+    /// The open goes on without stores whose files are lost: see `Lost`.
+    lost: ?*Lost = null,
     /// Asked under the gate, before the open uses what the caller read
     /// without it (`OpenAgain`).
     current: ?Current = null,
@@ -4166,21 +4185,47 @@ pub const Options = struct {
 /// src/database/relocate.zig). It needs the set alone (`Busy` otherwise),
 /// always reads the markers, and refuses to roll back a commit: a store
 /// file that is an older copy looks like a commit the crash interrupted.
+/// Together with `Lost`, where no other open can repair the set, it rolls one
+/// back if each moved store that lacks it is in `unchanged`.
 pub const Relocation = struct {
     /// Checks the moved files with every member owned through `owners`,
     /// before recovery changes a file. An error stops the open.
     verify: *const fn (self: *Relocation, conn: *Conn, owners: []const ?*c.sqlite3) Error!void,
-    /// Slots whose file still has the size and modification time that the
-    /// last close recorded, with no crash since.
+    /// Slots whose file, before any rollback, still has the size and
+    /// modification time that the last close recorded, with no crash since.
     unchanged: u32 = 0,
+    /// The slots of the stores whose file is not the one that main records,
+    /// or that was changed, as the last `verify` found them.
+    moved: u32 = 0,
     /// `verify` found a store that main lists but that is not bound itself.
     /// An interrupted bind looks like that too, so recovery reads the
     /// markers before it refuses.
     unbound: bool = false,
-    /// Recovery stopped before it changed a file: `verify` failed, or a
-    /// commit would have been rolled back (`torn`).
+    /// Recovery stopped: `verify` failed, or a commit would have been rolled
+    /// back (`torn`). It has changed no file unless
+    /// `Conn.recovery_cut`.
     refused: bool = false,
     torn: bool = false,
+};
+
+/// An open that goes on without stores whose files are lost (#630,
+/// src/database/drop_lost.zig). It needs the set alone (`Busy` otherwise)
+/// and always reads the markers. A commit that wrote a lost store counts as
+/// complete if every other member of it has the commit, and is rolled back
+/// like any other torn commit if one of those lacks it.
+pub const Lost = struct {
+    /// Checks main's list with every member owned through `owners`, before
+    /// recovery changes a file, and sets `slots`. An error stops the open.
+    /// Runs again if recovery lists the members again (`recoverOnce`).
+    verify: *const fn (self: *Lost, conn: *Conn, owners: []const ?*c.sqlite3) Error!void,
+    /// The slots of the lost stores, as the last `verify` found them.
+    slots: u32 = 0,
+    /// Main does not list one of the stores. Its row can be gone by a torn
+    /// unbind only: recovery then takes that back and lists the members
+    /// again, and otherwise stops the open with nothing changed.
+    unlisted: bool = false,
+    /// `verify` stopped the open.
+    refused: bool = false,
 };
 
 /// The members a set lists (#295): per slot, the member's resolved path
@@ -4719,6 +4764,14 @@ pub const Conn = struct {
     /// `Options.missing`, and `Options.relocation` while `open` runs.
     missing: u32 = 0,
     relocation: ?*Relocation = null,
+    /// `Options.lost`, while `open` runs.
+    lost: ?*Lost = null,
+    /// This handle opened the set without its lost stores, and the commit that
+    /// removes them (`lostRemoved`) is not done. A commit that wrote one of
+    /// them counts as complete here, but an open with the store's file back
+    /// may have to roll it back. So nothing copies it into a database file,
+    /// and the close is that of a handle that died.
+    lost_pending: bool = false,
     /// `Options.current`.
     current: ?Current = null,
     /// The set was closed cleanly before this handle recovered it alone.
@@ -4738,6 +4791,8 @@ pub const Conn = struct {
     /// `changed` has them, or none, so that the next relocation finds them
     /// unproven too.
     unsaved: u32 = 0,
+    /// The recovery of this open has rolled a commit back.
+    recovery_cut: bool = false,
     /// `Options.store_id`, and the store identities `prepare` captured for
     /// its write members (`captureMember` writes them).
     store_id: ?StoreIdFn = null,
@@ -4775,6 +4830,7 @@ pub const Conn = struct {
     pub fn open(paths: []const []const u8, options: Options) Error!*Conn {
         recovery_absent = 0;
         recovery_unopened = null;
+        recovery_dropped = false;
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
         if (paths.len == 0 or paths.len > max_members) return error.ProtocolViolation;
@@ -4806,6 +4862,7 @@ pub const Conn = struct {
             .ctr_floor = options.ctr_floor,
             .missing = options.missing,
             .relocation = options.relocation,
+            .lost = options.lost,
             .current = options.current,
             .peek = options.peek,
             .shares = options.shares,
@@ -4853,6 +4910,7 @@ pub const Conn = struct {
             }
         }
 
+        conn.lost_pending = options.lost != null;
         if (options.mode == .cwal) {
             // A member publishes only after its WAL sync, which SQLite runs
             // at commit only with synchronous=FULL or EXTRA.
@@ -4860,7 +4918,9 @@ pub const Conn = struct {
             try conn.acquireMembers();
             try conn.openCoordination();
             if (options.replication) conn.repl = repl_source.Source.open(conn.paths[0], &conn.snap.?.repl) catch return error.Io;
-            if (conn.changed != 0) try conn.acceptChanged();
+            // A removal of lost stores can still be refused, so it does this
+            // itself, right before its commit.
+            if (!conn.lost_pending or fault.mutated("lost-accepted-early")) try conn.acceptChanged();
         }
         try conn.openSqlite(options);
         if (options.mode == .cwal and try conn.aloneAfterMapping()) {
@@ -4905,17 +4965,25 @@ pub const Conn = struct {
                 if (!lock(conn.alive_fd, .exclusive, .no_wait)) return error.Busy;
                 conn.keeps_alive = true;
             }
+            // From recovery until the lost stores are removed no other handle
+            // gets in: it would take the torn commit for a whole one, and its
+            // close would checkpoint it.
+            if (conn.lost_pending and !fault.mutated("lost-shared") and !try conn.takeAlone(true)) return error.Busy;
             if (options.hold_gate) {
                 conn.gate_saved_alone = conn.opened_alone;
                 conn.opened_alone = false;
             } else conn.releaseGate();
             _ = c.sqlite3_set_authorizer(conn.db, &authorize, conn);
-            if (options.role == .writer and !conn.replica) {
+            // Not before a lost store is removed (#630): if it comes back
+            // instead, recovery takes back the commit that recorded an
+            // outcome and that the store lacks. The file is then the vote.
+            if (options.role == .writer and !conn.replica and (!conn.lost_pending or fault.mutated("lost-swept-early"))) {
                 conn.sweepResolved();
                 conn.sweepRetired();
             }
         }
         conn.relocation = null;
+        conn.lost = null;
         return conn;
     }
 
@@ -5221,8 +5289,9 @@ pub const Conn = struct {
 
     fn takeAlone(conn: *Conn, over_prepares: bool) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
-        if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
-        defer os.unlockFile(conn.gate_fd);
+        // An open that still has the gate keeps it.
+        if (!conn.gate_held and !lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
+        defer if (!conn.gate_held) os.unlockFile(conn.gate_fd);
         if (!lock(conn.alive_fd, .exclusive, .no_wait)) {
             if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
             return false;
@@ -5248,6 +5317,12 @@ pub const Conn = struct {
         if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
         defer os.unlockFile(conn.gate_fd);
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+    }
+
+    /// The commit that removes the lost stores is durable: checkpoints and
+    /// the close are those of any other handle again.
+    pub fn lostRemoved(conn: *Conn) void {
+        conn.lost_pending = false;
     }
 
     /// Run `sql` with the authorizer's marker-table checks suspended, for a
@@ -5283,7 +5358,9 @@ pub const Conn = struct {
         // The last handle to close checkpoints on close (SQLite's EXCLUSIVE
         // lock, see ioLock) if no commit is unfinished. A failed conversion
         // drops the shared `-alive` lock, which a closer under the gate may.
-        if (conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, .exclusive, .no_wait)) {
+        const pending = conn.lost_pending and !fault.mutated("lost-checkpointed");
+        if (pending) conn.alone_held = false;
+        if (!pending and conn.mode == .cwal and conn.gate_held and conn.snap != null and conn.db != null and lock(conn.alive_fd, .exclusive, .no_wait)) {
             const masks = conn.pageMasks();
             if (masks.win | masks.fence == 0) conn.alone_held = true;
         }
@@ -5299,6 +5376,11 @@ pub const Conn = struct {
         conn.db = null;
         if (conn.repl) |r| r.close();
         conn.repl = null;
+        // Lost stores were not removed: this handle has the set alone, and
+        // committed nothing.
+        if (pending and conn.began_clean and !conn.recovery_cut and !fault.mutated("lost-clean-lost")) if (conn.snap) |page| {
+            if (conn.asRecorded(&page.stamps)) @atomicStore(u32, &page.clean, closed_cleanly, .seq_cst);
+        };
         // The last handle closed with every commit finished: the next
         // opener that is alone may skip reading the markers if no member
         // file changed since (`recover`).
@@ -5495,6 +5577,15 @@ pub const Conn = struct {
         _ = try r.lock(true);
         defer r.unlock();
         try r.invalidate(.discontinuity, 0);
+    }
+
+    /// Record a discontinuity at the slot of a store that the set loses
+    /// (#630), unless the history is invalidated already.
+    pub fn replInterrupt(conn: *Conn, slot: usize) Error!void {
+        const r = conn.repl orelse return;
+        _ = r.lock(true) catch return error.Io;
+        defer r.unlock();
+        r.invalidate(.discontinuity, slot) catch return error.Io;
     }
 
     /// Give up the source history unless it is invalidated already
@@ -6378,7 +6469,7 @@ pub const Conn = struct {
             if (fault.mutated("heads-before-ownership")) conn.readShmHeads();
             try conn.recoverAlone();
         } else {
-            if (conn.relocation != null) return error.Busy;
+            if (conn.relocation != null or conn.lost != null) return error.Busy;
             // Never wait here for a handle that holds the set alone: it needs
             // the gate to give that up (`releaseAlone`), and both would wait
             // forever (#791).
@@ -7277,10 +7368,11 @@ pub const Conn = struct {
             test_delay.hit("snap-synced");
         }
         const max_txn = conn.recover(clean) catch |err| {
-            // A relocation's recovery drops no commit and writes no database
-            // file, so after one that failed the stamps still show which
-            // files are as the last close left them.
-            if (conn.relocation != null and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, closed_cleanly, .seq_cst);
+            // The recovery for a relocation or a removal of lost stores
+            // writes no database file, so after one that failed and dropped
+            // no commit the stamps still show which files are as the last
+            // close left them.
+            if ((conn.relocation != null or conn.lost != null and !fault.mutated("lost-clean-lost")) and !conn.recovery_cut and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, closed_cleanly, .seq_cst);
             return err;
         };
         try conn.settleLive(clean);
@@ -7572,13 +7664,15 @@ pub const Conn = struct {
     /// checked them. A source history cannot go on from them: the standbys
     /// may have commits that such a file lacks (F10). The interruption is
     /// recorded before the evidence, the clean-close flag, goes.
-    fn acceptChanged(conn: *Conn) Error!void {
+    pub fn acceptChanged(conn: *Conn) Error!void {
+        if (conn.changed == 0) return;
         if (conn.repl) |r| if (!fault.mutated("changed-history-goes-on")) {
             _ = r.lock(true) catch return error.Io;
             defer r.unlock();
             r.invalidate(.discontinuity, @ctz(conn.changed)) catch return error.Io;
         };
         test_delay.hit("changed-accepted");
+        if (fault.shouldFail("accept-changed")) return error.Io;
         const p = conn.snap.?;
         // `live` refuses the file until the relocation is saved
         // (`acceptedSaved`), also after a death or a failure.
@@ -7613,24 +7707,31 @@ pub const Conn = struct {
     /// dropped from the members whose newest commit it is. A dead or failed
     /// commit's members were fenced, so nothing committed on them after it.
     /// Checks every member before truncating any, so that a refusal leaves
-    /// the set as the crash left it, but for a torn unbind (`recoverOnce`).
-    /// Idempotent, so a crash during recovery leaves it to be run again.
-    /// Returns the newest marker number found.
+    /// the set as the crash left it, without what an earlier pass dropped.
+    /// Repeated until nothing is torn. The commit under a dropped one is as a
+    /// rule whole: its members were not fenced when the newer one began. But
+    /// the removal of a lost store (`Lost`) can follow a commit that the store
+    /// lacks (#630), and a dead bind can hide that the store has another set
+    /// (#710). Once such a commit of main is dropped, main's list has the
+    /// store again. A pass takes back only what a member lacks: dropping a
+    /// member's newest commit never puts its marker under a commit it has.
+    /// So a crash between two passes changes nothing: each one is what the
+    /// next open would do. Idempotent, so a crash during recovery leaves it to
+    /// be run again. Returns the newest marker number found.
     fn recover(conn: *Conn, clean: bool) Error!u64 {
         var max_txn: u64 = 0;
-        var ended = clean;
-        while (!try conn.recoverOnce(ended, &max_txn)) ended = false;
+        var began_clean = clean;
+        while (try conn.recoverOnce(began_clean, &max_txn)) {
+            test_delay.pause("recover-again");
+            test_delay.hit("recover-again");
+            began_clean = false;
+        }
         try conn.recordRecovered();
         return max_txn;
     }
 
-    /// False if the members must be listed and checked again: an older
-    /// commit names a store that this open lacks, and main's newest commit
-    /// is torn, so the list may be that commit's. A torn unbind takes the
-    /// store from main's list, and another set may have bound it since
-    /// (#710). The torn commits found so far are dropped then, so the next
-    /// list comes from commits that recovery keeps. It has the store, or the
-    /// open is refused with its name.
+    /// Whether it dropped a commit, so that the members must be listed and
+    /// checked again. `clean`: the set was closed cleanly (`began_clean`).
     fn recoverOnce(conn: *Conn, clean: bool, max_txn: *u64) Error!bool {
         conn.taken = 0;
         fault.event("recover-begin");
@@ -7663,8 +7764,10 @@ pub const Conn = struct {
         // checkpointed changes the member's stamp. The page's counter, of the
         // current layout, is past every marker number, so `recoverAlone`
         // needs no maximum from the members.
-        if (conn.relocation) |r| r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
-        last_recovery_read_markers = conn.relocation != null or conn.owned_elsewhere != 0 or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
+        if (conn.relocation) |r| if (!conn.recovery_cut) {
+            r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
+        };
+        last_recovery_read_markers = conn.relocation != null or conn.lost != null or conn.owned_elsewhere != 0 or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
         if (!last_recovery_read_markers) {
             // A standby reader's member list is the apply record's cut,
             // read before this open held `-alive`: an applier may have
@@ -7673,7 +7776,7 @@ pub const Conn = struct {
             // applier's list is its own record, under the standby's lock.)
             if (conn.replica and conn.role == .reader) try conn.addWalListed(&owners);
             try conn.resetShms(if (owning) &owners else null);
-            return true;
+            return false;
         }
         // The late-alone path read them before SQLite mapped the -shm files.
         if (conn.opened_alone and !fault.mutated("heads-before-ownership")) {
@@ -7682,12 +7785,17 @@ pub const Conn = struct {
             }
         }
         try conn.addWalListed(&owners);
+        if (conn.lost) |l| l.verify(l, conn, &owners) catch |err| {
+            l.refused = true;
+            return err;
+        };
         // The list has the stores that a process bound before it died.
         if (!fault.mutated("live-file-listed")) try conn.checkChanged();
         if (conn.relocation) |r| r.verify(r, conn, &owners) catch |err| {
             r.refused = true;
             return err;
         };
+        const lost = if (conn.lost) |l| l.slots else 0;
         var markers: [max_members]Marker = @splat(.{});
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
@@ -7707,7 +7815,6 @@ pub const Conn = struct {
         };
         var keep: [max_members]i64 = @splat(0);
         var done: u32 = 0;
-        var again = false;
         var newest_only = fault.mutated("single-newest-recovery");
         while (true) {
             // The newest number not yet handled.
@@ -7730,29 +7837,33 @@ pub const Conn = struct {
             // Main alone still has the dead activation of a store that
             // another set took (#710).
             const taken = if (holders == 1) mask & conn.taken else 0;
-            if (mask & ~conn.present & ~taken != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
+            // The members whose files can tell whether they have the commit.
+            const needed = mask & ~taken & ~lost;
+            if (needed & ~conn.present != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
                 conn.log("marker {d} names a store that a torn commit of main may have unlisted", .{n});
-                again = true;
                 break;
             }
-            if (mask & conn.owned_elsewhere & ~taken != 0) {
+            if (needed & conn.owned_elsewhere != 0) {
                 // The commit needs a store another set has claimed (#295
                 // section 9.3): main still lists it.
                 conn.log("marker {d} names a store another set owns", .{n});
-                elsewhere.set(conn.elsewhere[@ctz(mask & conn.owned_elsewhere & ~taken)].?);
+                elsewhere.set(conn.elsewhere[@ctz(needed & conn.owned_elsewhere)].?);
                 return error.MemberOwned;
             }
-            if (mask & holders != holders or mask & ~conn.present & ~taken != 0) {
-                recovery_absent = mask & ~conn.present & ~taken;
+            if (mask & holders != holders or needed & ~conn.present != 0) {
+                recovery_absent = needed & ~conn.present;
                 return conn.refuseRecovery("marker outside its member set", n);
             }
             var torn = taken != 0;
+            var lacking: u32 = 0;
             for (0..max_members) |i| {
-                if (mask & ~taken & slotBit(i) == 0) continue;
+                if (needed & slotBit(i) == 0) continue;
                 const lacks = if (fault.mutated("ne-rule")) markers[i].txn != n else markers[i].txn < n;
-                if (lacks) torn = true;
+                if (lacks) lacking |= slotBit(i);
             }
-            if (torn) if (conn.relocation) |r| if (!fault.mutated("relocate-rolls-back")) {
+            if (lacking != 0) torn = true;
+            // An older copy of a moved store lacks a commit too.
+            if (torn) if (conn.relocation) |r| if ((conn.lost == null or lacking & r.moved & ~r.unchanged != 0) and !fault.mutated("relocate-rolls-back")) {
                 r.refused = true;
                 r.torn = true;
                 return conn.refuseRecovery("a relocation rolls nothing back", n);
@@ -7807,15 +7918,19 @@ pub const Conn = struct {
             // It may be the unbind of a store whose file was changed. The next
             // pass sees main's list without it, before it drops anything that
             // only an older copy of that store lacks.
-            if (torn and conn.leaving != 0 and holders & 1 != 0 and !fault.mutated("live-leaving-passed")) {
-                again = true;
-                break;
-            }
+            if (torn and conn.leaving != 0 and holders & 1 != 0 and !fault.mutated("live-leaving-passed")) break;
         }
-        if (conn.relocation) |r| if (r.unbound) {
+        var again = false;
+        for (fds) |fd| again = again or fd >= 0;
+        if (conn.relocation) |r| if (r.unbound and !again) {
             r.refused = true;
             return conn.refuseRecovery("a moved store is not bound", max_txn.*);
         };
+        if (conn.lost) |l| if (l.unlisted and !again) {
+            l.refused = true;
+            return conn.refuseRecovery("a lost store is not bound", max_txn.*);
+        };
+        if (again) conn.recovery_cut = true;
         test_delay.pause("recover-truncate");
         test_delay.hit("recover-truncate");
         for (0..max_members) |i| {
@@ -7824,10 +7939,12 @@ pub const Conn = struct {
             const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
             try truncateDurably(fds[i], wal, keep[i], "recover");
         }
+        if (again) recovery_dropped = true;
         // A wal-index built before the truncation (by a dead handle, or by
         // this one on the late-alone path) may list frames past it.
         try conn.resetShms(if (owning) &owners else null);
-        return !again;
+        if (fds[0] < 0 and fault.mutated("recovered-under-main-only")) return false;
+        return again and !fault.mutated("recovered-once") and !fault.mutated("single-newest-recovery");
     }
 
     /// Whether a bind of another set put the marker of member `i` back to 0
@@ -8024,6 +8141,14 @@ pub const Conn = struct {
             if (now.sameContent(stamps[i])) same |= slotBit(i);
         }
         return same;
+    }
+
+    /// Whether each member file has the content of its stamp, but for those
+    /// that a relocation found unproven, and no WAL has a frame.
+    fn asRecorded(conn: *Conn, stamps: *const [max_members]FileStamp) bool {
+        const same = conn.sameContent(stamps) | conn.unsaved;
+        for (0..max_members) |i| if (conn.has(i) and same & slotBit(i) == 0) return false;
+        return !conn.anyWalFrames();
     }
 
     /// Whether every member file has the stamp the last closer recorded.
@@ -11023,11 +11148,12 @@ pub const Conn = struct {
         if (conn.mode != .cwal or conn.replica or fault.mutated("no-markers")) return;
         // A membership commit's markers also go to `marker_extra`, and it
         // writes them on main alone too: under #295's fix B they replace
-        // every marker of a present member that named a removed store.
+        // every marker of a present member that named a removed store. So do
+        // those of a commit that drops a lost store (#630).
         const mask = (conn.write_locked | conn.marker_extra) & ~conn.temp_r & conn.present;
         // A prepare's markers go to one member too (#401): resolution
         // commits its images under its own marker number.
-        if (@popCount(mask) < 2 and (conn.member_op == 0 or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
+        if (@popCount(mask) < 2 and ((conn.member_op == 0 and conn.marker_extra == 0) or mask == 0) and (conn.prep_xid == null or mask == 0)) return;
         if (fault.mutated("commit-unmarked")) return;
         const n = if (fault.mutated("marker-number-race")) conn.racedNumber() else @atomicRmw(u64, &conn.snap.?.ctr, .Add, 1, .seq_cst) + 1;
         {
@@ -11104,6 +11230,7 @@ pub const Conn = struct {
     /// Inside a declared transaction that holds R[s] EX on each member in
     /// `mask`: the next commit's markers also go to those members (#295,
     /// fix B), which the marker write makes write members of the commit.
+    /// With main in `mask`, main gets one also if it is the only member.
     pub fn setMarkerExtra(conn: *Conn, mask: u32) void {
         conn.marker_extra = mask & conn.present;
     }
@@ -11706,6 +11833,21 @@ pub const Conn = struct {
 
         pub fn deinit(sc: *Sidecar) void {
             std.heap.c_allocator.free(sc.bytes);
+        }
+
+        /// The part of the prepare outside the members in `lost` (#630), as
+        /// a view of the same bytes, which `sc` still owns.
+        pub fn without(sc: *const Sidecar, lost: u32) Sidecar {
+            var rest = sc.*;
+            rest.wmask &= ~lost;
+            rest.rmask &= ~lost;
+            rest.nmembers = 0;
+            for (sc.members[0..sc.nmembers]) |m| {
+                if (lost & slotBit(m.slot) != 0) continue;
+                rest.members[rest.nmembers] = m;
+                rest.nmembers += 1;
+            }
+            return rest;
         }
     };
     pub const SidecarMember = struct { slot: u32, page_size: u32, ntrunc: u32, npages: u32, offset: usize, store: [16]u8 = @splat(0), base: BaseIdentity = .{} };
@@ -12904,11 +13046,14 @@ pub const Conn = struct {
         const lowest: usize = @ctz(sc.wmask);
         conn.resolve_xid = xid;
         defer conn.resolve_xid = null;
-        // An abort writes only its record, on the lowest write member.
-        try conn.beginDeclared(0, if (commit_it) sc.wmask else slotBit(lowest));
         var recorded = false;
-        var outcome: Outcome = undefined;
-        {
+        // A removal of lost stores records in main what it resolves (#630),
+        // with the set alone: before this handle opened. It can have died
+        // before it took away the file and the hold.
+        var outcome: Outcome = if (lowest == 0 or fault.mutated("resolve-main-unread")) .unknown else try conn.outcomeOn(0, &xid);
+        if (outcome == .unknown) {
+            // An abort writes only its record, on the lowest write member.
+            try conn.beginDeclared(0, if (commit_it) sc.wmask else slotBit(lowest));
             errdefer {
                 conn.rollbackOpen();
                 conn.endCommit();
@@ -13073,6 +13218,46 @@ pub const Conn = struct {
     pub fn checkTranslatable(conn: *Conn, sc: *const Sidecar) Error!void {
         if (try conn.sidecarStores(sc) == .other) return error.MemberChanged;
         try conn.checkBase(sc);
+    }
+
+    /// In a declared transaction of a caller that has the set alone and
+    /// writes every member of `sc`: the images of the prepare, after which
+    /// SQL can change the same members before the commit (#630). The images
+    /// have the prepare's markers, which the commit's own replace.
+    pub fn applyPrepared(conn: *Conn, sc: *const Sidecar) Error!void {
+        try conn.applyImages(sc);
+        conn.internal = true;
+        defer conn.internal = false;
+        for (sc.members[0..sc.nmembers]) |m| {
+            const schema = conn.schemas[m.slot];
+            var stmt: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(conn.db, "insert into temp.zova_page_apply(schema) values (?1)", -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+            defer _ = c.sqlite3_finalize(stmt);
+            _ = c.sqlite3_bind_text(stmt, 1, schema.ptr, @intCast(schema.len), c.SQLITE_STATIC);
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.Sqlite;
+        }
+    }
+
+    /// In the open transaction: record `xid`'s outcome in main and nowhere
+    /// else (#630). The images of a prepare carry its row on the lowest
+    /// member that it wrote, which may be lost.
+    pub fn recordInMain(conn: *Conn, xid: *const Xid, committed: bool, written: u32) Error!void {
+        var buf: [200]u8 = undefined;
+        for (1..max_members) |m| {
+            if (written & slotBit(m) == 0) continue;
+            const sql = bufPrintZ(&buf, "delete from \"{s}\"." ++ outcome_table ++ " where xid = ?1", .{conn.schemas[m]}) catch return error.Io;
+            _ = conn.outcomeStep(sql, xid) catch |err| switch (err) {
+                error.NoTable => {},
+                error.Constraint => return error.Sqlite,
+                else => |e| return e,
+            };
+        }
+        const sql = if (committed) "insert or replace into main." ++ outcome_table ++ "(xid, outcome) values (?1, 1)" else "insert or replace into main." ++ outcome_table ++ "(xid, outcome) values (?1, 2)";
+        _ = conn.outcomeStep(sql, xid) catch |err| return switch (err) {
+            error.NoTable => error.ProtocolViolation,
+            error.Constraint => error.Sqlite,
+            else => |e| e,
+        };
     }
 
     /// Each member of `sc` in `mask` still has its recorded store identity.
@@ -13687,6 +13872,10 @@ pub threadlocal var recovery_absent: u32 = 0;
 /// The slot of the member whose -shm or -wal this thread's last recovery
 /// could not open for writing, when that made it fail; else null.
 pub threadlocal var recovery_unopened: ?u8 = null;
+
+/// Whether this thread's last `Conn.open` rolled back an interrupted commit,
+/// also if it failed after that.
+pub threadlocal var recovery_dropped: bool = false;
 
 /// The path of the store that made an open fail, for the error's detail.
 pub const StorePath = struct {

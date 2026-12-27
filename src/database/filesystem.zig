@@ -186,6 +186,21 @@ pub fn setDetail(err: anyerror, comptime format: []const u8, args: anytype) void
     detail = err;
 }
 
+/// Put `now` in place of `was` in the last refusal's detail, if it has that.
+pub fn correctDetail(was: []const u8, now: []const u8) void {
+    if (detail == null) return;
+    const at = std.mem.indexOf(u8, detail_buffer[0..detail_len], was) orelse return;
+    const len = detail_len - was.len + now.len;
+    if (len > detail_buffer.len) {
+        detail = null;
+        return;
+    }
+    const rest = detail_buffer[at + was.len .. detail_len];
+    @memmove(detail_buffer[at + now.len ..][0..rest.len], rest);
+    @memcpy(detail_buffer[at..][0..now.len], now);
+    detail_len = len;
+}
+
 /// Forget this thread's last refusal.
 pub fn clearDetail() void {
     detail = null;

@@ -11,6 +11,8 @@
 **   wset     write-set exactness: an apply to one attached schema starts a
 **            write transaction and takes the WAL write lock on it only (H4)
 **   cache    the applier's cache after commit, with the mandatory reset (H5)
+**   follow   SQL after the images in their transaction (S4 item 21): the files
+**            are the ones that the same SQL leaves after an ordinary commit
 **   errors   refused inputs leave the database unchanged; the module is not
 **            eponymous, lives only in temp and is DIRECTONLY
 **   faults   WAL write, fsync and SQLITE_FULL errors injected through a VFS:
@@ -252,10 +254,21 @@ static int applyEnvelope(sqlite3 *db, const char *schema, const Envelope *e) {
   return rc;
 }
 
+/* Whether byte `at` of b-tree page `x` is in the gap between the cell pointers
+** and the cells, which SQLite never reads: `y` has the same page header. */
+static int inGap(const unsigned char *x, const unsigned char *y, int first, long at) {
+  int head = first ? 100 : 0, type = x[head];
+  int cells = x[head + 3] << 8 | x[head + 4], start = x[head + 5] << 8 | x[head + 6];
+  if (type != 2 && type != 5 && type != 10 && type != 13) return 0;
+  if (memcmp(x + head, y + head, 8)) return 0;
+  return at >= head + (type < 8 ? 12 : 8) + 2 * cells && at < (start ? start : 65536);
+}
+
 /* Compare two database files page by page after a TRUNCATE checkpoint of
-** each, excluding page 1 bytes 24-27 and 92-99 (P-R7). Returns the number of
-** differing pages, or -1 if the page counts differ. */
-static int comparePages(sqlite3 *a_db, const char *a, sqlite3 *b_db, const char *b, int page_size, int *excluded) {
+** each, excluding page 1 bytes 24-27 and 92-99 (P-R7), and with `gaps` the
+** unused gap of a b-tree page. Returns the number of differing pages, or -1
+** if the page counts differ. */
+static int compareLive(sqlite3 *a_db, const char *a, sqlite3 *b_db, const char *b, int page_size, int *excluded, int gaps) {
   long na, nb, i;
   int diff = 0;
   unsigned char *x, *y;
@@ -276,6 +289,7 @@ static int comparePages(sqlite3 *a_db, const char *a, sqlite3 *b_db, const char 
       (*excluded)++;
       continue;
     }
+    if (gaps && inGap(x + (pg - 1) * page_size, y + (pg - 1) * page_size, pg == 1, at)) continue;
     diff++;
     if (diff <= 3) printf("    page %ld differs at byte %ld\n", pg, at);
     i = pg * page_size - 1; /* next page */
@@ -283,6 +297,10 @@ static int comparePages(sqlite3 *a_db, const char *a, sqlite3 *b_db, const char 
   free(x);
   free(y);
   return diff;
+}
+
+static int comparePages(sqlite3 *a_db, const char *a, sqlite3 *b_db, const char *b, int page_size, int *excluded) {
+  return compareLive(a_db, a, b_db, b, page_size, excluded, 0);
 }
 
 /* ---- Q1 ---- */
@@ -501,6 +519,170 @@ static void cache(int reset) {
   sqlite3_close(s);
   rmdb(src);
   rmdb(stb);
+}
+
+/* ---- S4 item 21: SQL after the images, in their transaction ---- */
+
+#define ROWS(t, a, b, n)                                                                              \
+  "with recursive c(i) as (select " #a " union all select i+1 from c where i<" #b ") insert into " t \
+  "(id, v, b) select i, 'n'||i, zeroblob(" #n ")||i from c;"
+
+static const char *follow_setup =
+    "create table stores(kind text, name text, path text, extra blob, primary key(kind, name));"
+    "insert into stores values ('object','a','/a',zeroblob(900)), ('vector','b','/b',zeroblob(900)), ('graph','c','/c',zeroblob(900));"
+    "create table outcomes(xid blob primary key, outcome int) without rowid;"
+    "create table mark(k integer primary key, n int); insert into mark values (0, 1);"
+    "create table f1(id integer primary key, v text, b blob); create index f1_v on f1(v);"
+    "create table f2(id integer primary key, v text, b blob); create index f2_v on f2(v);" ROWS("f1", 1, 900, 200) ROWS("f2", 1, 700, 300);
+
+/* What the images change, and SQL that only fits what they brought. */
+static const struct {
+  const char *what, *images, *sql;
+} follows[] = {
+    {"rows", "insert into f1 values (100000, 'p', x'01'); update mark set n = 2;", ""},
+    {"growth", ROWS("f1", 5000, 7000, 300) "update mark set n = 2;", ""},
+    {"shrink", "drop table f2; delete from f1 where id > 50; create table f2(id integer primary key, v text, b blob);", ""},
+    {"free pages", "delete from f2 where id % 3 <> 0;", ""},
+    {"stores", "update stores set path = '/moved'; insert into stores values ('object','d','/d',zeroblob(3000)); insert into outcomes values (x'01', 1);", ""},
+    {"new table", "create table n1(id integer primary key, v text, b blob); create index n1_v on n1(v);" ROWS("n1", 1, 900, 100), ROWS("n1", 2000, 2400, 80) "delete from n1 where id % 2 = 0;"},
+    {"alter", "alter table f1 add column w int default 5; alter table f2 rename to f3; create view vv as select * from f1;", "update f1 set w = id where id < 40; insert into f3 select id + 5000, v, b from f3 where id < 9; select count(*) from vv;"},
+    {"drop", "drop index f1_v; create index f1_w on f1(b, v); drop table f2; create table f2(z text, y int); insert into f2 values ('new', 1);", "delete from f1 where v = 'n30'; insert into f2 values ('more', 2);"},
+};
+#define FOLLOWS ((int)(sizeof follows / sizeof follows[0]))
+
+/* A row less, a few more, and enough to allocate and free pages. `%s` is the
+** schema. */
+static const char *follow_sql =
+    "delete from stores where name = 'c'; insert or replace into outcomes values (x'aa01', 1), (x'aa02', 2); update mark set n = n + 5;"
+    "create table %s.h(id integer primary key, v text, b blob);" ROWS("h", 1, 900, 500)
+    "delete from h where id % 5 = 0; insert into outcomes select cast(id as blob), 1 from h; drop table h;"
+    ROWS("f1", 20000, 20400, 700) "delete from f1 where id between 20 and 45;";
+
+enum { FOLLOW_COMMIT, FOLLOW_ROLLBACK, FOLLOW_SAVEPOINT };
+
+/* The images of a commit on the source, then SQL on them. The source runs the
+** same SQL after its commit. `complete` 0 leaves the row that must come
+** between them out. Returns 0 if both files are the same. */
+static int follow(int which, int page_size, const char *auto_vacuum, int attached, int mode, int complete) {
+  char src[600], stb[600], other[600], sql[1000], more[2000];
+  const char *schema = attached ? "a1" : "main";
+  sqlite3 *s, *d;
+  sqlite3_stmt *held;
+  WalCursor cur;
+  Envelope e = {0};
+  int round, excluded = 0, rc = SQLITE_OK, bad = 0;
+  path(src, "follow-src.db");
+  path(stb, "follow-stb.db");
+  path(other, "follow-main.db");
+  rmdb(src);
+  rmdb(stb);
+  rmdb(other);
+  snprintf(more, sizeof more, follow_sql, schema);
+  s = openDb(src, 0);
+  snprintf(sql, sizeof sql, "pragma page_size=%d; pragma auto_vacuum=%s; pragma journal_mode=wal; pragma wal_autocheckpoint=0;", page_size, auto_vacuum);
+  ex(s, sql);
+  ex(s, follow_setup);
+  ex(s, "pragma wal_checkpoint(truncate);");
+  copyFile(src, stb);
+  memset(&cur, 0, sizeof cur);
+  snprintf(cur.wal, sizeof cur.wal, "%s-wal", src);
+  ex(s, "begin");
+  ex(s, follows[which].images);
+  ex(s, "commit");
+  if (!strcmp(auto_vacuum, "none") && !strcmp(follows[which].what, "shrink")) ex(s, "vacuum");
+  walRead(&cur, &e);
+  d = openDb(attached ? other : stb, 0);
+  if (attached) {
+    snprintf(sql, sizeof sql, "pragma journal_mode=wal; create table unrelated(x); attach '%s' as a1; pragma a1.journal_mode=wal;", stb);
+    ex(d, sql);
+  }
+  ex(d, "pragma wal_autocheckpoint=0;");
+  if (zova_page_apply_register(d) != SQLITE_OK) die(d, "register");
+  /* Decode pages and parse the schema first, and keep a statement. */
+  q1(d, "select sum(length(b)) + (select count(*) from stores) + (select count(*) from f2 where v > 'n3') from f1");
+  if (sqlite3_prepare_v2(d, "update mark set n = n + 1", -1, &held, 0) != SQLITE_OK) die(d, "prepare held");
+  for (round = mode == FOLLOW_ROLLBACK ? 0 : 1; round < 2; round++) {
+    ex(d, "begin");
+    rc = insertEnvelope(d, schema, &e);
+    if (rc == SQLITE_OK && complete) {
+      snprintf(sql, sizeof sql, "insert into temp.zova_page_apply(schema) values ('%s')", schema);
+      rc = exrc(d, sql);
+    }
+    if (rc == SQLITE_OK && mode == FOLLOW_SAVEPOINT) {
+      rc = exrc(d, "savepoint x");
+      if (rc == SQLITE_OK) rc = exrc(d, more);
+      if (rc == SQLITE_OK) rc = exrc(d, "rollback to x; release x");
+    }
+    if (rc == SQLITE_OK) {
+      sqlite3_step(held);
+      rc = sqlite3_reset(held);
+    }
+    if (rc == SQLITE_OK) rc = exrc(d, more);
+    if (rc == SQLITE_OK) rc = exrc(d, follows[which].sql);
+    if (rc == SQLITE_OK) rc = exrc(d, round ? "commit" : "rollback");
+    if (rc != SQLITE_OK) break;
+    if (!round && q1(d, "select (select count(*) from f1) * 10000 + (select count(*) from f2) * 10 + (select count(*) from stores)") != 9007003) bad++;
+  }
+  if (rc != SQLITE_OK) {
+    bad++;
+    if (complete) printf("    follow: %s\n", sqlite3_errmsg(d));
+    if (!sqlite3_get_autocommit(d)) exrc(d, "rollback");
+  } else {
+    snprintf(sql, sizeof sql, "pragma %s.integrity_check", schema);
+    if (!textIs(d, sql, "ok")) bad++;
+    snprintf(more, sizeof more, follow_sql, "main");
+    ex(s, "begin; update mark set n = n + 1;");
+    if (mode == FOLLOW_SAVEPOINT) {
+      ex(s, "savepoint x");
+      ex(s, more);
+      ex(s, "rollback to x; release x");
+    }
+    ex(s, more);
+    ex(s, follows[which].sql);
+    ex(s, "commit");
+  }
+  sqlite3_finalize(held);
+  sqlite3_close(d);
+  if (!bad) {
+    d = openDb(stb, 0);
+    if (!textIs(d, "pragma integrity_check", "ok") || compareLive(s, src, d, stb, page_size, &excluded, 1) != 0) bad++;
+    sqlite3_close(d);
+  }
+  sqlite3_close(s);
+  envFree(&e);
+  rmdb(src);
+  rmdb(stb);
+  rmdb(other);
+  return bad;
+}
+
+static void followAll(void) {
+  static const char *vacuums[] = {"none", "incremental", "full"};
+  static const int others[] = {512, 65536};
+  int i, k, runs = 0, bad = 0;
+#ifndef ZOVA_SQLITE_INVARIANTS
+  int wrong = 0;
+#endif
+  for (i = 0; i < FOLLOWS; i++) {
+    for (k = 0; k < 6; k++) {
+      /* 4096 with each auto_vacuum, the other sizes, and attached. */
+      int size = k < 3 || k == 5 ? 4096 : others[k - 3], one;
+      const char *vacuum = vacuums[(k < 3 ? k : i + k) % 3];
+      if (k == 5 && strstr(follows[i].images, "f3")) continue; /* a view in a1 */
+      one = follow(i, size, vacuum, k == 5, (i + k) % 3, 1);
+      CHECK(one == 0, "follow: %s, page_size=%d auto_vacuum=%s attached=%d mode=%d", follows[i].what, size, vacuum, k == 5, (i + k) % 3);
+      runs++;
+      bad += one != 0;
+    }
+#ifndef ZOVA_SQLITE_INVARIANTS
+    wrong += follow(i, 4096, "none", 0, FOLLOW_COMMIT, 0) != 0; /* SQLite's assertions would stop it */
+#endif
+  }
+  printf("  follow %d runs, %d wrong\n", runs, bad);
+#ifndef ZOVA_SQLITE_INVARIANTS
+  printf("  follow without the row between images and SQL: %d of %d wrong\n", wrong, FOLLOWS);
+  CHECK(wrong > 0, "follow: the check does not see SQL on images that are not complete");
+#endif
 }
 
 /* ---- refusals ---- */
@@ -853,6 +1035,7 @@ int main(int argc, char **argv) {
   writeSet();
   cache(0);
   cache(1);
+  followAll();
   errors();
   faults();
   printf("page module qualification %s (%d failures)\n", g_fail ? "FAILED" : "passed", g_fail);

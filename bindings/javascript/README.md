@@ -100,7 +100,11 @@ The synchronous `Database` facade exposes:
   `boundStore` (a `BoundStoreInfo`, or `null` when unbound) run on `Database`
   only, not `AsyncDatabase`; `relocateStores(path, moves)` saves the new paths of
   stores whose files were moved, so that a CWAL set opens again, and returns the
-  indexes of the files that it could not show to be the newest copy
+  indexes of the files that it could not show to be the newest copy;
+  `dropLostStores(path, stores, { confirmDataLoss: true })` removes stores whose
+  files are lost, with all their data, so that a CWAL set opens again; its
+  options `prepared` and `moves` resolve prepared transactions that are in the
+  way and save the new paths of moved stores in the same commit
 - every database on files uses the cross-file commit protocol (CWAL; see
   `docs/concurrency.md`). Opening a database from Zova 1.x, or one that
   2.0.0-alpha.1 created without CWAL, fails with `ZOVA_MIGRATION_REQUIRED`,

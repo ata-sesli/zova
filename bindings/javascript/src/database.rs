@@ -254,6 +254,22 @@ pub struct NativeStoreEntry {
     pub path: String,
 }
 
+impl From<zova::StoreEntry> for NativeStoreEntry {
+    fn from(store: zova::StoreEntry) -> Self {
+        Self {
+            role: match store.role {
+                zova::StoreRole::Object => "object",
+                zova::StoreRole::Vector => "vector",
+                zova::StoreRole::Graph => "graph",
+            }
+            .to_owned(),
+            name: store.name,
+            slot: store.slot,
+            path: store.path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
 /// Rows `splitStore` moved into the new store.
 #[napi(object)]
 pub struct NativeSplitStoreCounts {
@@ -429,7 +445,13 @@ pub fn relocate_stores(
     moves: Vec<NativeStoreMove>,
     busy_timeout_ms: u32,
 ) -> Result<Vec<u32>> {
-    let moves = moves
+    let moves = parse_moves(&moves)?;
+    let unproven = zova::relocate_stores(path, &moves, busy_timeout_ms).map_err(zova_error)?;
+    Ok(unproven.into_iter().map(|index| index as u32).collect())
+}
+
+fn parse_moves(moves: &[NativeStoreMove]) -> Result<Vec<zova::StoreMove<'_>>> {
+    moves
         .iter()
         .map(|item| {
             Ok(zova::StoreMove {
@@ -438,9 +460,73 @@ pub fn relocate_stores(
                 path: Path::new(&item.path),
             })
         })
+        .collect()
+}
+
+/// A bound store whose file is lost, for `dropLostStores`.
+#[napi(object)]
+pub struct NativeLostStore {
+    pub role: String,
+    pub name: String,
+}
+
+/// A coordinator's decision, for `dropLostStores`.
+#[napi(object)]
+pub struct NativePreparedChoice {
+    pub xid: Uint8Array,
+    pub decision: String,
+}
+
+/// Result of `dropLostStores`.
+#[napi(object)]
+pub struct NativeDroppedStores {
+    pub stores: Vec<NativeStoreEntry>,
+    pub unproven: Vec<u32>,
+}
+
+#[napi]
+#[cfg_attr(test, allow(dead_code))]
+pub fn drop_lost_stores(
+    path: String,
+    stores: Vec<NativeLostStore>,
+    confirm_data_loss: bool,
+    busy_timeout_ms: u32,
+    prepared: Vec<NativePreparedChoice>,
+    moves: Vec<NativeStoreMove>,
+) -> Result<NativeDroppedStores> {
+    let stores = stores
+        .iter()
+        .map(|store| {
+            Ok(zova::LostStore {
+                role: parse_store_role(&store.role)?,
+                name: &store.name,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
-    let unproven = zova::relocate_stores(path, &moves, busy_timeout_ms).map_err(zova_error)?;
-    Ok(unproven.into_iter().map(|index| index as u32).collect())
+    let prepared = prepared
+        .iter()
+        .map(|choice| {
+            Ok((
+                crate::prepared::xid(&choice.xid)?,
+                crate::prepared::decision(&choice.decision)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let options = zova::DropLostStoresOptions {
+        confirm_data_loss,
+        busy_timeout_ms,
+        prepared: &prepared,
+        moves: &parse_moves(&moves)?,
+    };
+    let dropped = zova::drop_lost_stores(path, &stores, options).map_err(zova_error)?;
+    Ok(NativeDroppedStores {
+        stores: dropped
+            .stores
+            .into_iter()
+            .map(NativeStoreEntry::from)
+            .collect(),
+        unproven: dropped.unproven.into_iter().map(|i| i as u32).collect(),
+    })
 }
 
 #[napi]
@@ -1034,20 +1120,7 @@ impl NativeDatabase {
     #[napi]
     pub fn list_stores(&self) -> Result<Vec<NativeStoreEntry>> {
         let stores = self.state.database()?.list_stores().map_err(zova_error)?;
-        Ok(stores
-            .into_iter()
-            .map(|store| NativeStoreEntry {
-                role: match store.role {
-                    zova::StoreRole::Object => "object",
-                    zova::StoreRole::Vector => "vector",
-                    zova::StoreRole::Graph => "graph",
-                }
-                .to_owned(),
-                name: store.name,
-                slot: store.slot,
-                path: store.path.to_string_lossy().into_owned(),
-            })
-            .collect())
+        Ok(stores.into_iter().map(NativeStoreEntry::from).collect())
     }
 
     #[napi]

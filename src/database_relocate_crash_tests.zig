@@ -96,22 +96,25 @@ fn savedPaths(set: *Set, moves: *const [2]StoreMove) !usize {
 /// Ends children at their CWAL events: with a kill, or with `seed` by a power
 /// loss, which keeps, drops or tears each write that is not synced yet. The
 /// sweeps with a seed run once per `cwal.PowerLossRounds` round.
-const Crash = struct {
+pub const Crash = struct {
     seed: ?u64 = null,
     mutation: []const u8 = "",
-    /// How many power losses came while a write was not synced.
+    /// What the power losses must have undone at least once: a call that only
+    /// rolls a commit back writes nothing before it has cut the WALs.
+    loss: enum { unsynced_writes, undone_truncates } = .unsynced_writes,
+    /// How many power losses came while a write (`loss`) was not synced.
     unsynced: usize = 0,
 
     /// The events of a power-loss sweep: all but the locks and barriers of
     /// the shared memory, two thirds of the events, which leave the files as
     /// they are.
-    const tags = "open-alive,open-create,lock,recover-begin,recover-reset-shm,reset-held,ckpt-reset,ckpt-pre-inc,ckpt-locked,ckpt-pre-dec,ckpt-post-dec,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+    const tags = "open-alive,open-create,lock,recover-begin,recover-truncate,recover-fsync,recover-reset-shm,rollback-truncate,rollback-fsync,discard-truncate,discard-fsync,fence-begin,fence-truncate,fence-fsync,prep-sidecar-fsync,prep-sidecar-durable,reset-held,ckpt-reset,ckpt-pre-inc,ckpt-locked,ckpt-pre-dec,ckpt-post-dec,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
     /// What the last power loss did, in the set's directory.
     const log_name = "power-loss.log";
 
     /// Run `body` in a child until its event `event`. Whether it finished
     /// before.
-    fn finishesBefore(self: *Crash, set: *Set, event: usize, comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body))) !bool {
+    pub fn finishesBefore(self: *Crash, set: *Set, event: usize, comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body))) !bool {
         var buffers: [2][24]u8 = undefined;
         var env: [6][2][]const u8 = undefined;
         env[0] = .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffers[0], "{d}", .{event}) };
@@ -131,7 +134,8 @@ const Crash = struct {
         if (self.seed != null) {
             const line = try readLog(set);
             defer a.free(line);
-            if (std.mem.indexOf(u8, line, "unsynced_writes=0 ") == null) self.unsynced += 1;
+            var none: [32]u8 = undefined;
+            if (std.mem.indexOf(u8, line, try std.fmt.bufPrint(&none, "{t}=0 ", .{self.loss})) == null) self.unsynced += 1;
         }
         return false;
     }
@@ -141,9 +145,9 @@ const Crash = struct {
     }
 
     /// Print a sweep's result. A power-loss sweep must have lost writes.
-    fn report(self: *const Crash, comptime format: []const u8, args: anytype) !void {
+    pub fn report(self: *const Crash, comptime format: []const u8, args: anytype) !void {
         if (self.seed) |seed| {
-            std.debug.print("power loss, seed {d}, round {d}, {d} with unsynced writes: ", .{ seed, cwal.PowerLossRounds.round, self.unsynced });
+            std.debug.print("power loss, seed {d}, round {d}, {d} with {t}: ", .{ seed, cwal.PowerLossRounds.round, self.unsynced, self.loss });
         } else std.debug.print("kill: ", .{});
         std.debug.print(format ++ "\n", args);
         if (self.seed != null) try testing.expect(self.unsynced > 0);

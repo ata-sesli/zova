@@ -513,9 +513,10 @@ pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []co
     var detail: std.Io.Writer.Allocating = .init(allocator);
     defer detail.deinit();
     const writer = &detail.writer;
-    // Without a store's file the set does not open, so nothing resolves them.
+    // Without a store's file the set does not open, so only the call that
+    // removes the store can resolve them.
     const advice = if (store_missing)
-        "they cannot be resolved while a store file is missing, so put the file back first if their changes are needed"
+        "if their changes are needed, put the missing store file back and resolve them, or, if it is lost, name them to `zova drop-lost-stores`, which removes the store and keeps what they wrote elsewhere"
     else
         "resolve them on the installation they were prepared on";
     try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; {s}:", .{ count, advice });

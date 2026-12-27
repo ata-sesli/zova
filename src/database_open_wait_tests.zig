@@ -17,6 +17,8 @@ const testing = std.testing;
 /// list that do not.
 const Operation = enum {
     relocate,
+    /// The removal of the store, whose file is lost (#630).
+    drop,
     enable,
     disable,
     remint,
@@ -36,6 +38,12 @@ const Operation = enum {
             else => true,
         };
     }
+
+    /// Where it holds the set alone, and no longer the gate. The removal of
+    /// lost stores does so from its open on.
+    fn alonePoint(self: Operation) []const u8 {
+        return if (self == .drop) "drop-opened" else "alone";
+    }
 };
 
 fn run(operation: Operation, main: []const u8, moved: []const u8) !void {
@@ -45,6 +53,10 @@ fn run(operation: Operation, main: []const u8, moved: []const u8) !void {
     defer testing.allocator.free(moved_z);
     switch (operation) {
         .relocate => _ = try Database.relocateStores(main_z, &.{.{ .kind = .object, .path = moved_z }}, .{}),
+        .drop => {
+            var dropped = try Database.dropLostStores(testing.allocator, main_z, &.{.{ .kind = .object }}, .{ .confirm_data_loss = true });
+            dropped.deinit(testing.allocator);
+        },
         .promote => {
             var handle = try replication.Standby.open(testing.allocator, main_z);
             _ = try handle.promote();
@@ -96,6 +108,7 @@ const Fixture = struct {
                         try self.set.?.rename("objects.zova", "moved.zova");
                         self.moved = try self.set.?.path("moved.zova");
                     },
+                    .drop => try self.set.?.tmp.dir.deleteFile(testing.io, "objects.zova"),
                     .bind, .rebind => {
                         self.moved = try self.set.?.path("other.zova");
                         try if (operation == .bind) zova.createGraphStore(self.moved) else zova.createObjectStore(self.moved);
@@ -147,7 +160,7 @@ fn openIt(operation: Operation, main: []const u8, read_only: bool) !void {
     defer db.deinit();
     if (operation == .promote or operation == .finish_promotion) return;
     if (operation == .bind) _ = try db.hasGraphNode("g", "n");
-    try testing.expectEqual(operation != .unbind and operation != .rebind, try db.hasObject(zova.objectId("payload")));
+    try testing.expectEqual(operation != .unbind and operation != .rebind and operation != .drop, try db.hasObject(zova.objectId("payload")));
     if (!read_only) _ = try db.putObject("beside");
 }
 
@@ -186,7 +199,7 @@ fn beside(operation: Operation, read_only: bool, one_process: bool, mutation: []
     try fixture.init(operation);
     defer fixture.deinit();
     const env: []const [2][]const u8 = &.{
-        .{ "CWAL_PAUSE", "alone" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" }, .{ "CWAL_MUTATE", mutation },
+        .{ "CWAL_PAUSE", operation.alonePoint() }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" }, .{ "CWAL_MUTATE", mutation },
     };
     var holder = if (one_process)
         try cwal_child.spawn(bothInOne, .{ operation, fixture.main, fixture.moved, read_only }, .{ .env = env })
@@ -194,14 +207,16 @@ fn beside(operation: Operation, read_only: bool, one_process: bool, mutation: []
         try cwal_child.spawn(run, .{ operation, fixture.main, fixture.moved }, .{ .env = env });
     var holder_open = true;
     defer if (holder_open) holder.kill();
-    try fixture.reached("o.alone");
+    var name: [32]u8 = undefined;
+    const paused = try std.fmt.bufPrint(&name, "o.{s}", .{operation.alonePoint()});
+    try fixture.reached(paused);
     var opener: ?test_child.Child = if (one_process) null else try cwal_child.spawn(openIt, .{ operation, fixture.main, read_only }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
     var opener_open = !one_process;
     defer if (opener_open) opener.?.kill();
     try testing.io.sleep(.fromMilliseconds(if (one_process) 800 else 300), .awake);
     try testing.expect(holder.running());
     if (opener) |*child| try testing.expect(child.running());
-    try fixture.go("o.alone");
+    try fixture.go(paused);
     const limit: usize = if (mutation.len == 0) 60_000 else 3_000;
     if (!try endsWithin(&holder, limit)) return false;
     holder_open = false;
@@ -279,7 +294,9 @@ test "#791 an open uses nothing that it read before it had the gate" {
 
 test "#791 mutation open-unchecked: an open that uses what it read before the gate fails" {
     if (!cwal_set.available) return error.SkipZigTest;
-    // Not `promote`: a reader that fails beside one starts again anyway.
+    // Not `promote`: a reader that fails beside one starts again anyway. Not
+    // `remint`, `unbind` and `drop`: an open works with what it read before
+    // one of them, or reads it again itself.
     for ([_]Operation{ .relocate, .enable, .disable, .finish_enable, .finish_promotion, .bind, .rebind }) |operation| {
         errdefer std.debug.print("case {t}\n", .{operation});
         try testing.expectEqual(.failed, try after(operation, "open-gate", true, false, "open-unchecked"));
@@ -293,18 +310,20 @@ fn gateTaken(operation: Operation, mutation: []const u8) !cwal_child.Outcome {
     try fixture.init(operation);
     defer fixture.deinit();
     var holder = try cwal_child.spawn(run, .{ operation, fixture.main, fixture.moved }, .{ .env = &.{
-        .{ "CWAL_PAUSE", "alone" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "h" }, .{ "CWAL_MUTATE", mutation },
+        .{ "CWAL_PAUSE", operation.alonePoint() }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "h" }, .{ "CWAL_MUTATE", mutation },
     } });
     var holder_open = true;
     defer if (holder_open) holder.kill();
-    try fixture.reached("h.alone");
+    var name: [32]u8 = undefined;
+    const paused = try std.fmt.bufPrint(&name, "h.{s}", .{operation.alonePoint()});
+    try fixture.reached(paused);
     var opener = try cwal_child.spawn(openIt, .{ operation, fixture.main, true }, .{ .env = &.{
         .{ "CWAL_PAUSE", "open-gated" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" },
     } });
     var opener_open = true;
     defer if (opener_open) opener.kill();
     try fixture.reached("o.open-gated");
-    try fixture.go("h.alone");
+    try fixture.go(paused);
     try testing.io.sleep(.fromMilliseconds(500), .awake);
     try fixture.go("o.open-gated");
     if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
@@ -318,7 +337,7 @@ fn gateTaken(operation: Operation, mutation: []const u8) !cwal_child.Outcome {
 
 test "#791 an operation that holds the set alone does not give up because an open has the gate" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]Operation{ .relocate, .enable, .disable, .remint }) |operation| {
+    for ([_]Operation{ .relocate, .drop, .enable, .disable, .remint }) |operation| {
         errdefer std.debug.print("case {t}\n", .{operation});
         try testing.expectEqual(.finished, try gateTaken(operation, ""));
     }
@@ -329,6 +348,7 @@ test "#791 an operation that holds the set alone does not give up because an ope
 fn steps(operation: Operation) []const []const u8 {
     return switch (operation) {
         .relocate => &.{ "relocate-committed", "relocate-checkpointed" },
+        .drop => &.{ "drop-interrupted", "drop-durable", "drop-committed", "drop-checkpointed" },
         .enable => &.{ "repl_enable_switch", "repl_enable_checkpoints", "repl_enable_protect_store", "repl_enable_protect_main", "repl_enable_state" },
         .disable => &.{ "repl_disable_role", "repl_disable_state", "repl_disable_checkpoints", "repl_disable_unprotect_store", "repl_disable_unprotect_main" },
         .remint => &.{ "repl_remint_invalidate", "repl_remint_mint", "repl_remint_restart", "repl_remint_start" },
@@ -378,7 +398,7 @@ fn everyStep(operation: Operation, read_only: bool, mutation: []const u8) !void 
 
 test "#791 an open at any step of an operation that holds the set alone reports nothing of it" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]Operation{ .relocate, .enable, .disable, .remint, .promote }) |operation| for ([_]bool{ true, false }) |read_only| {
+    for ([_]Operation{ .relocate, .drop, .enable, .disable, .remint, .promote }) |operation| for ([_]bool{ true, false }) |read_only| {
         errdefer std.debug.print("case {t} read_only={}\n", .{ operation, read_only });
         try everyStep(operation, read_only, "");
     };

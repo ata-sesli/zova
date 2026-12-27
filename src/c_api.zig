@@ -231,6 +231,9 @@ pub const zova_database_split_store_request = internal.zova_database_split_store
 pub const zova_database_unbind_store_request = internal.zova_database_unbind_store_request;
 pub const zova_store_move = internal.zova_store_move;
 pub const zova_database_relocate_stores_request = internal.zova_database_relocate_stores_request;
+pub const zova_lost_store = internal.zova_lost_store;
+pub const zova_prepared_choice = internal.zova_prepared_choice;
+pub const zova_database_drop_lost_stores_request = internal.zova_database_drop_lost_stores_request;
 pub const zova_bound_store_info = internal.zova_bound_store_info;
 pub const zova_database_bound_store_info_request = internal.zova_database_bound_store_info_request;
 pub const zova_store_info = internal.zova_store_info;
@@ -901,6 +904,10 @@ pub fn zova_database_unbind_store(request: ?*const zova_database_unbind_store_re
 
 pub fn zova_database_relocate_stores(request: ?*const zova_database_relocate_stores_request) callconv(.c) zova_status {
     return internal.zova_database_relocate_stores(request);
+}
+
+pub fn zova_database_drop_lost_stores(request: ?*const zova_database_drop_lost_stores_request) callconv(.c) zova_status {
+    return internal.zova_database_drop_lost_stores(request);
 }
 
 pub fn zova_database_bound_store_info(request: ?*const zova_database_bound_store_info_request) callconv(.c) zova_status {
@@ -1721,6 +1728,7 @@ comptime {
             "zova_database_split_store",
             "zova_database_unbind_store",
             "zova_database_relocate_stores",
+            "zova_database_drop_lost_stores",
             "zova_database_bound_store_info",
             "zova_bound_store_info_free",
             "zova_database_list_stores",

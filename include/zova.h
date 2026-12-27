@@ -2431,6 +2431,74 @@ typedef struct zova_store_list {
     size_t len;
 } zova_store_list;
 
+/* A bound store by its kind and name, as in zova_store_move. */
+typedef struct zova_lost_store {
+    uint32_t member;
+    const char *name;
+} zova_lost_store;
+
+/* The coordinator's decision for one prepared transaction:
+ * ZOVA_PREPARED_COMMIT or ZOVA_PREPARED_ABORT. */
+typedef struct zova_prepared_choice {
+    zova_prepared_xid xid;
+    uint32_t decision;
+} zova_prepared_choice;
+
+/*
+ * Remove bound stores whose files are lost from the CWAL set whose main file
+ * is path, so that the set opens again without them. ALL DATA OF THE STORES
+ * IS GIVEN UP FOR GOOD: the call fails with ZOVA_INVALID_ARGUMENT unless
+ * confirm_data_loss is 1. A backup made before the loss is better; a file
+ * that was only moved needs zova_database_relocate_stores instead.
+ *
+ * Every store that has no file must be in stores, and no other handle may
+ * have the set open (ZOVA_BUSY). A store that is not lost but was moved,
+ * renamed or changed outside Zova goes into moves (NULL with moves_len 0 for
+ * none), under the rules of zova_database_relocate_stores; its path is saved
+ * in the same commit, and out_unproven (may be NULL) is as in that call. No
+ * lost store's path is read, changed or deleted. The stores go in one commit:
+ * a call that ended before it can be made again, and after it fails with
+ * ZOVA_BOUND_STORE_NOT_FOUND. References to the stores elsewhere in the set
+ * stay, and past commits that also wrote them are no longer whole.
+ *
+ * ZOVA_BOUND_STORE_EXISTS: a file is at a store's recorded path, so it is not
+ * lost. ZOVA_NOT_ZOVA_DATABASE or ZOVA_CANTOPEN: another store has no file
+ * either. ZOVA_COMMIT_SET_NEEDS_REPAIR: a crash interrupted a commit that a
+ * store in moves lacks, and its file could be an older copy.
+ * ZOVA_REPLICATION_STANDBY for a standby, which must be bootstrapped again;
+ * ZOVA_MIGRATION_REQUIRED for a database without CWAL. The history of a
+ * replication source is interrupted and must be minted again, also when the
+ * call fails while it removes the stores, but not when it is refused. The
+ * message says what to do. A refused call removes no store.
+ *
+ * prepared (NULL with prepared_len 0 for none) must have the coordinator's
+ * decision (ZOVA_PREPARED_COMMIT or ZOVA_PREPARED_ABORT) for each prepared
+ * transaction that wrote a lost store, holds main, or holds a store whose
+ * newest commit over several files wrote a lost store; otherwise ZOVA_BUSY,
+ * with a message that names them. The commit that removes the stores carries
+ * the decisions out and records the outcomes in main. A commit keeps only
+ * what the transaction wrote outside the lost stores.
+ * ZOVA_INVALID_ARGUMENT: a decision against the recorded outcome, or a
+ * transaction that the set does not have.
+ *
+ * out_list (may be NULL) receives the removed stores with their recorded
+ * paths; free it with zova_store_list_free.
+ */
+typedef struct zova_database_drop_lost_stores_request {
+    const char *path;
+    const zova_lost_store *stores;
+    size_t stores_len;
+    uint32_t busy_timeout_ms;
+    uint8_t confirm_data_loss;
+    const zova_prepared_choice *prepared;
+    size_t prepared_len;
+    const zova_store_move *moves;
+    size_t moves_len;
+    zova_store_list *out_list;
+    uint32_t *out_unproven;
+    zova_message *out_error_message;
+} zova_database_drop_lost_stores_request;
+
 typedef struct zova_database_list_stores_request {
     zova_database *db;
     zova_store_list *out_list;
@@ -3784,6 +3852,7 @@ zova_status zova_database_bind_store(const zova_database_bind_store_request *req
 zova_status zova_database_split_store(const zova_database_split_store_request *request);
 zova_status zova_database_unbind_store(const zova_database_unbind_store_request *request);
 zova_status zova_database_relocate_stores(const zova_database_relocate_stores_request *request);
+zova_status zova_database_drop_lost_stores(const zova_database_drop_lost_stores_request *request);
 zova_status zova_database_bound_store_info(const zova_database_bound_store_info_request *request);
 zova_status zova_database_list_stores(const zova_database_list_stores_request *request);
 zova_status zova_database_store_view(zova_database *db, uint32_t member, const char *name, zova_database **out_view);
