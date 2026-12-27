@@ -128,6 +128,22 @@ commit                                 -- must be Conflict, as today
 All these answers depend on a member's schema only, not on its rows. So one
 rule covers them, without a list of cases that could be incomplete.
 
+**Open point, by reading, not yet run.** Rule 4 covers changes committed *after*
+`begin`. It assumes that the handle answers from the schema of its own view, and
+that is not always so on main today:
+
+- A `begin` that meets another commit in progress opens its view with
+  `sqlite3_snapshot_open`. That checks no schema cookie, while the statements
+  that pin the members otherwise do. A schema change committed *before* `begin`
+  can then be missing from an empty `PRAGMA` answer, or lead a name lookup to
+  the wrong member.
+- A `PRAGMA` prepared before `begin` and run inside keeps its empty answer in
+  both cases, because SQLite does not expire it.
+
+The commit then succeeds on an outdated answer, today and with rule 4. #546 does
+not make this worse, but rule 4 is complete only once it is fixed. A test is
+written.
+
 A schema change is rare, and today it causes the same `Conflict`. A `Conflict`
 too many is possible: a transaction on main fails when another handle creates a
 table in an unrelated store.
