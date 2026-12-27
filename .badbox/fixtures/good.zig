@@ -215,3 +215,9 @@ fn removeUnfinished(self: *const File) void {
         cwd.deleteFile(io, path) catch {};
     }
 }
+
+fn applyImages(conn: *Conn, images: []const Image) Error!void {
+    for (images) |image| conn.forgetSchema(image.slot);
+    if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
+    for (images) |image| try conn.applyImage(image);
+}
