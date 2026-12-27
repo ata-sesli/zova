@@ -263,7 +263,7 @@ pub fn ensureStoreExists(role: []const u8, name: []const u8, path: []const u8) E
 /// The detail of `err`, an open refused because the store `name` of `role`
 /// has no file at `path`.
 pub fn missingStoreDetail(err: Error, role: []const u8, name: []const u8, path: []const u8) void {
-    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, together with its -wal file if it has one, or, on a CWAL set, save its new path with `zova relocate-stores`", .{ role, name, path });
+    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, together with its -wal file if it has one, or, on a CWAL set, save its new path with `zova relocate-stores`; if it is lost, restore a backup, or copy what the other files hold with `zova salvage`", .{ role, name, path });
 }
 
 /// Attach every bound store of main without validating any, and return their
@@ -279,12 +279,14 @@ pub fn attachConfiguredBoundStores(allocator: std.mem.Allocator, db: *sqlite.Dat
 }
 
 /// `attachConfiguredBoundStores` of `rows`, which the caller loaded.
+// badbox-ignore zig/existing-file-opened-unchecked: every path is checked first, and the URI has the same path
 pub fn attachRows(allocator: std.mem.Allocator, db: *sqlite.Database, rows: *const BoundStoreRows, options: OpenOptions, immutable_check: ?*const fn ([]const u8) Error!void) Error!void {
     var attached: usize = 0;
     errdefer for (rows.items[0..attached]) |*row| {
         const schema = row.schema();
         db.detachDatabase(schema.sqliteName()) catch {};
     };
+    for (rows.items) |*row| try filesystem.refuseEmptied(row.path, error.NotZovaDatabase);
     for (rows.items) |*row| {
         const schema = row.schema();
         // Only the main file of an unfinished copy lists an unfinished store.
@@ -396,7 +398,7 @@ pub fn attachStore(db: *sqlite.Database, schema_name: []const u8, path: []const 
 /// `attachStore` for a path whose name was checked.
 fn attachCheckedStore(db: *sqlite.Database, schema_name: []const u8, path: []const u8, read_only: bool) Error!void {
     try ensurePathExists(path);
-    try db.attachDatabase(path, schema_name);
+    try filesystem.attachExisting(db, path, schema_name);
     errdefer db.detachDatabase(schema_name) catch {};
     if (read_only) try db.setQueryOnly(true);
 }

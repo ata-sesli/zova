@@ -43,3 +43,7 @@ test "database_cwal_failed_call_tests suite" {
 test "database_store_file_safety_tests suite" {
     _ = @import("database_store_file_safety_tests.zig");
 }
+
+test "database_emptied_file_tests suite" {
+    _ = @import("database_emptied_file_tests.zig");
+}
