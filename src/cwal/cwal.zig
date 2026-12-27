@@ -6683,9 +6683,9 @@ pub const Conn = struct {
         /// Main, or a set without `peek`.
         any,
         /// A bind, which may take a store nobody holds, unless its record
-        /// names another database that exists: only the one given here, if
-        /// not empty. The record stays as it was until `recordClaim`.
-        bind: []const u8,
+        /// names another database that exists. The record stays as it was
+        /// until `recordClaim`.
+        bind,
         /// The pending key of a bind that died.
         key,
         /// A row of main's database file, which can lag main's WAL. As with
@@ -6896,7 +6896,7 @@ pub const Conn = struct {
         };
         while (true) {
             refused.* = .busy;
-            return conn.acquireMemberOnce(path, id, as, refused) catch |err| {
+            return conn.acquireMemberOnce(path, id, as, null, refused) catch |err| {
                 if (err != error.MemberOwned) return err;
                 if (refused.* == .claiming and !fault.mutated("bind-owns-at-once")) {
                     if (conn.claim_deadline == 0) conn.claim_deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
@@ -6978,7 +6978,7 @@ pub const Conn = struct {
         }
     }
 
-    fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
+    fn acquireMemberOnce(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, not_listed: ?[]const u8, refused: *Refused) Error!c_int {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
         defer os.close(gate);
@@ -6994,7 +6994,7 @@ pub const Conn = struct {
                 var buf: [1300]u8 = undefined;
                 if (try conn.recordedSet(fd, id) != .other) return fd;
                 const record = OwnerRecord.parse((try readRecord(fd, &buf)) orelse return fd) orelse return fd;
-                if (claim.bind.len > 0 and std.mem.eql(u8, record.path, claim.bind)) return fd;
+                if (not_listed) |other| if (std.mem.eql(u8, record.path, other)) return fd;
                 refused.* = .recorded;
                 return error.MemberOwned;
             }
@@ -9924,8 +9924,7 @@ pub const Conn = struct {
         const identity_text = try conn.identity();
         defer allocator.free(identity_text);
         var refused: Refused = .busy;
-        const claim: Claim = .{ .bind = not_listed orelse "" };
-        conn.claimed_fd[s] = (if (not_listed == null) conn.acquireMember(full, identity_text, claim, &refused) else conn.acquireMemberOnce(full, identity_text, claim, &refused)) catch |err| {
+        conn.claimed_fd[s] = (if (not_listed == null) conn.acquireMember(full, identity_text, .bind, &refused) else conn.acquireMemberOnce(full, identity_text, .bind, not_listed, &refused)) catch |err| {
             if (err != error.MemberOwned) return err;
             if (refused == .recorded) return .others;
             return if (not_listed != null and refused == .claiming) .busy else err;
