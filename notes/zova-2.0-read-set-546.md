@@ -65,7 +65,8 @@ transaction if one of these holds:
    a statement that returned no row, one that failed after it started, and one
    that a savepoint rolled back, since the application may have acted on it.
    Schema reads (`sqlite_schema`, content `PRAGMA`s) are statements too.
-2. **A blob handle was opened on it** in the transaction.
+2. **A blob handle was opened on it, or a backup copied it,** in the
+   transaction. SQLite does both without a statement of ours.
 3. **SQLite already held it when the transaction began**, because an older
    query, `PRAGMA` or blob handle of the same handle is still open. That one
    can go on reading in the transaction without starting anything. An open
@@ -109,7 +110,10 @@ member's bit in a new field `txn_read`, and returns.
   start without Zova's statement wrapper.
 - `sqlite3_blob_open` runs a program without SQL text, for which SQLite sends
   nothing. `Blob.open` (`src/sqlite.zig:1046`) is the only place in the engine
-  that calls it, and tells the coordinator the member (rule 2).
+  that calls it. SQLite's backup reads pages directly, and only
+  `backupSchemaReporting` (`src/database/backup.zig:491`) uses it. Both tell the
+  coordinator the member (rule 2). I have not checked whether a caller's
+  transaction can reach the backup at all; if not, its rule costs nothing.
 - `begin` runs one small statement per member to open the view. `txn_read` is
   therefore set after that, to the members held before it (rule 3).
 - **It fails safe.** At open, the handle asks SQLite whether the option is
@@ -169,7 +173,7 @@ runs the death check first, as today.
 1. The example above, with main and a store in both roles, with SQL and with
    each kind of Zova call: both commit. Red today.
 2. The same with a read of the store in the transaction, one case per rule and
-   way of reading: a query with no row, a failed statement, a read in a
+   way of reading: a query with no row, a failed statement, a backup, a read in a
    savepoint that is rolled back, `PRAGMA`, `sqlite_schema`, a view, a `TEMP`
    trigger, FTS5, R*Tree, `dbstat`, a SQL function that runs a statement, an
    object reader, a Zova call, a plugin query, and a query, `PRAGMA` and blob
