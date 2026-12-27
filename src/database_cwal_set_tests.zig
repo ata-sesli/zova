@@ -2209,7 +2209,7 @@ test "a bound-store write under CWAL advances the store's own epoch and neither 
     try std.testing.expect(try db.hasVector("v", "c"));
 }
 
-test "create and convert beside the WAL or journal of a deleted database take nothing from it (#687)" {
+test "create and convert beside the WAL or journal of a deleted database are refused, and work once it is gone (#687, #821)" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "delete", "wal" }) |mode| for ([_]enum { create, convert }{ .create, .convert }) |how| {
         errdefer std.debug.print("{s} {t}\n", .{ mode, how });
@@ -2241,6 +2241,18 @@ test "create and convert beside the WAL or journal of a deleted database take no
         const left = try std.fmt.bufPrint(&name, "new.zova{s}", .{suffix});
         try tmp.dir.rename("kept", tmp.dir, left, std.testing.io);
         try std.testing.expect((try tmp.dir.statFile(std.testing.io, left, .{})).size > 1024);
+
+        const before = try tmp.dir.readFileAlloc(std.testing.io, left, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(before);
+        try std.testing.expectError(error.DestinationExists, if (how == .convert) zova.convertSqliteToZova(app, path) else if (Database.create(path)) |created| {
+            var db = created;
+            db.deinit();
+        } else |err| err);
+        const after = try tmp.dir.readFileAlloc(std.testing.io, left, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(after);
+        try std.testing.expect(std.mem.eql(u8, before, after));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "new.zova", .{}));
+        try tmp.dir.deleteFile(std.testing.io, left);
 
         if (how == .convert) try zova.convertSqliteToZova(app, path);
         var db = if (how == .convert) try Database.open(path) else try Database.create(path);

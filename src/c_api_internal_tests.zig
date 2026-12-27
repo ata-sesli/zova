@@ -3969,7 +3969,7 @@ test "create, create_store and convert name the WAL or journal that a deleted da
     const path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/left.zova", .{tmp.sub_path[0..]}, 0);
     const plain = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/plain.db", .{tmp.sub_path[0..]}, 0);
     {
-        var db = try @import("sqlite.zig").Database.open(plain);
+        var db = try sqlite.Database.open(plain);
         defer db.deinit();
         try db.exec("create table t(x)");
     }
