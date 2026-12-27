@@ -4532,6 +4532,8 @@ pub const Conn = struct {
     listed: [max_members]?BindingId = @splat(null),
     /// The stores that main lists as recovery reads it, through its WAL.
     wal_listed: ?u32 = null,
+    /// Per slot, `LiveStamp.who` from before `liveLeaving`, for `liveStays`.
+    leaving_who: [max_members]u64 = @splat(LiveStamp.leaving),
     /// Stores that main lists, claimed for recovery while their record names
     /// another set. The claim stays exclusive and the record as it is until
     /// recovery succeeded (#716).
@@ -7565,6 +7567,7 @@ pub const Conn = struct {
         if (fault.mutated("live-departed-kept") or fault.mutated("live-slot-kept")) return;
         const stamp = &p.live[s];
         const then = stamp.*;
+        conn.leaving_who[s] = then.who;
         if (!then.known() or fault.mutated("live-departed-early")) {
             try conn.liveUnknown(stamp);
             stamp.who = LiveStamp.leaving;
@@ -7579,14 +7582,15 @@ pub const Conn = struct {
         test_delay.hit("live-leaving");
     }
 
-    /// That commit failed: the store at `path` keeps slot `s`.
-    pub fn liveStays(conn: *Conn, s: usize, path: []const u8) void {
+    /// That commit failed: the store keeps slot `s`. This handle can lack it,
+    /// and its path, if its file is lost (#630).
+    pub fn liveStays(conn: *Conn, s: usize) void {
         const p = conn.snap orelse return;
         const stamp = &p.live[s];
         if (stamp.who != LiveStamp.leaving or fault.mutated("live-leaving-kept")) return;
         const known = stamp.known();
         @atomicStore(u64, &stamp.sum, if (known) LiveStamp.unsynced else stamp.sum, .seq_cst);
-        stamp.who = LiveStamp.whoOf(path);
+        stamp.who = if (conn.has(s)) LiveStamp.whoOf(conn.paths[s]) else conn.leaving_who[s];
         if (known) @atomicStore(u64, &stamp.sum, stamp.sumOf(), .seq_cst);
         if (hooks) snap_model.written(conn.snap_fd, p);
     }

@@ -3025,7 +3025,7 @@ pub fn storeLeaving(conn: *Conn, slot: u8) Error!void {
 
 pub fn storeStays(conn: *Conn, slot: u8) void {
     if (!available) unreachable;
-    conn.liveStays(slot, conn.paths[slot]);
+    conn.liveStays(slot);
 }
 
 /// Inside an unbind's removal transaction, which holds R[m] EX on every
