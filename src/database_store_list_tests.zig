@@ -251,6 +251,46 @@ test "a checkpoint works after this handle's own SQL noticed that another one ch
     }
 }
 
+test "a checkpoint and change detection work while another handle changes the stores between their steps (#818)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Call = enum { passive, truncate, has_changed };
+    for (std.enums.values(Change)) |change| for (std.enums.values(Call)) |call| {
+        const members: usize = if (change == .unbind) 1 else 2;
+        var changed_within: usize = 0;
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            errdefer std.debug.print("{t} at step {d} of {t}\n", .{ change, at, call });
+            var set: Set = undefined;
+            try set.init(change);
+            defer set.deinit();
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            var other = try Database.open(set.main);
+            defer other.deinit();
+            try other.setBusyTimeout(1);
+            _ = try db.hasChanged();
+            var interloper: Interloper = .{ .change = change, .other = &other, .store = set.store, .at = at };
+            interloper.watch(&db);
+            defer Interloper.unwatch(&db);
+            var noticed = false;
+            switch (call) {
+                .passive => try std.testing.expect((try db.checkpoint(.passive)).count <= 2),
+                .truncate => try std.testing.expect((try db.checkpoint(.truncate)).count <= 2),
+                .has_changed => noticed = try db.hasChanged(),
+            }
+            Interloper.unwatch(&db);
+            if (interloper.result) |err| return err;
+            if (interloper.done) {
+                changed_within += 1;
+                try std.testing.expect(noticed or try db.hasChanged());
+                try std.testing.expectEqual(members, (try db.checkpoint(.passive)).count);
+            }
+            if (interloper.seen <= at) break;
+        }
+        try std.testing.expect(changed_within != 0);
+    };
+}
+
 /// `len` random bytes, so no two chunks are equal.
 fn testBytes(len: usize) ![]u8 {
     const bytes = try std.testing.allocator.alloc(u8, len);
