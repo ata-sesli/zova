@@ -490,11 +490,26 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     out.pending |= @as(u32, 1) << @intCast(pending.slot);
 }
 
+/// After an `error.Sqlite` of CWAL: the error, and its detail, of the store
+/// whose missing file made it. Null if another cause did.
+pub fn takeMissingStore() ?Error {
+    if (!available) return null;
+    const path = cwal.missing.take() orelse return null;
+    return missingStore(path, cwal.missing_schema.take());
+}
+
 /// A store that main's list names has no file at `path`: the error, and its
-/// detail, that an open gives when main's database file lists it.
+/// detail, that an open gives when main's database file lists it. A standby
+/// has no `schema`: its rows name the source's files.
 fn missingStore(path: []const u8, schema: ?[]const u8) Error {
     const found = blk: {
-        const named = schema orelse break :blk paths.ensurePathExists(path);
+        const named = schema orelse {
+            paths.ensurePathExists(path) catch |err| {
+                filesystem.setDetail(err, "the standby's store file {s} is missing; put it back there, together with its -wal file if it has one, or create this standby again from a new export", .{path});
+                return err;
+            };
+            break :blk {};
+        };
         for (std.enums.values(bound_stores.StoreKind)) |kind| {
             const rest = std.mem.cutPrefix(u8, named, kind.role()) orelse continue;
             break :blk bound_stores.ensureStoreExists(kind.role(), if (rest.len == 0) "default" else rest[1..], path);
@@ -629,7 +644,7 @@ pub fn mapError(err: anyerror) Error {
     };
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
-    if (available and err == error.Sqlite) if (cwal.missing.take()) |path| return missingStore(path, cwal.missing_schema.take());
+    if (err == error.Sqlite) if (takeMissingStore()) |refused| return refused;
     if (available and err == error.MemberOwned) if (cwal.elsewhere.take()) |path| ownedElsewhereDetail(path);
     if (available and err == error.MemberOwned) if (cwal.shared.take()) |path| sharedStoreDetail(path);
     return switch (err) {
@@ -1088,6 +1103,8 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         const attempt = cwal.Conn.open(member_paths[0..members.len], cwal_options);
         look.rolled_back = look.rolled_back or cwal.recovery_dropped;
         const opened = attempt catch |err| {
+            // Not every return below reports it.
+            defer cwal.missing.len = 0;
             if (err == error.OpenAgain) return error.OpenAgain;
             if (unlocked.failed) |failed| return failed;
             // An apply changed the standby's members after this handle read
@@ -1453,8 +1470,7 @@ pub fn autoCheckpointNs(db: *const sqlite.Database) u64 {
 
 /// A failed CWAL step: the SQLite error it stopped on, when there is one.
 fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
-    if (err == error.Sqlite) if (cwal.missing.take()) |path| {
-        const refused = missingStore(path, cwal.missing_schema.take());
+    if (err == error.Sqlite) if (takeMissingStore()) |refused| {
         if (refused == error.Busy) return error.Busy;
         var buffer: [2048]u8 = undefined;
         const text = std.fmt.bufPrintSentinel(&buffer, "{s}", .{filesystem.takeDetail(refused) orelse "a store's file is missing"}, 0) catch "a store's file is missing";

@@ -1152,9 +1152,11 @@ pub fn build(b: *std.Build) void {
                 "replicated_prepare_reenable_tests",
                 "replicated_prepare_process_tests",
                 "replicated_prepare_remint_tests",
-                // One standby test and one source test that need the hooks.
+                // The standby tests and one source test that need the hooks.
                 "replication_standby_tests promotion suite",
                 "promotion: another handle is Busy",
+                "#811 a standby's store file",
+                "#811 an error after a missing store file",
                 "replication_prepare_source_tests kills suite",
                 "kills: between release and cut",
             },

@@ -93,8 +93,13 @@ copy out what the files hold with `zova salvage`.
 Removing a store whose file is lost
 ([details](concurrency.md#removing-a-lost-store)) interrupts the history of a
 source: the set opens and accepts writes, but the producer and envelope reads fail
-with `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint. A standby that
-lost a store file must be created again from a new export.
+with `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint.
+
+A standby whose store file is missing opens neither for its own handle nor
+read-only: both fail with `ZOVA_NOT_ZOVA_DATABASE`, or `ZOVA_CANTOPEN` if the
+file's directory is missing too, and name the file. An apply that meets one
+fails the same way. Put the file back, or, if it is lost, create the standby
+again from a new export.
 
 A deleted replicating database can leave its `-zwal` file behind. If one with
 commits is at the name of a file of the set, `enable` fails with
