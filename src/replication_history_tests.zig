@@ -165,6 +165,7 @@ test "every cut replays: envelopes applied in order give each member's file at t
     const start = try db.historyPosition();
     try testing.expectEqual(@as(u64, 0), start.k);
     const store_slot: usize = 1;
+    var lens = [_]u64{ 65, 65 };
 
     var round: usize = 0;
     while (round < 14) : (round += 1) {
@@ -200,6 +201,10 @@ test "every cut replays: envelopes applied in order give each member's file at t
             },
             else => unreachable,
         }
+        // Kept archives, then archives that a cut replaces past a size
+        // (#601).
+        const archive_bytes: u64 = if (round < 7) repl_source.default_archive_bytes else 100_000;
+        db.cwal_conn.?.repl.?.archive_bytes = archive_bytes;
         const k = try cut(&db);
         try testing.expectEqual(@as(u64, round + 1), k);
         const position = try db.historyPosition();
@@ -211,10 +216,14 @@ test "every cut replays: envelopes applied in order give each member's file at t
         const bootstraps = try images.apply(bytes, k);
         try testing.expectEqual(@as(usize, if (k == 1) 2 else 0), bootstraps);
 
-        // Every copied record is in a durable envelope: the archives are
-        // empty again.
-        try testing.expectEqual(@as(u64, 64), try archiveLen(set.main, 0));
-        try testing.expectEqual(@as(u64, 64), try archiveLen(set.main, store_slot));
+        // Every copied record is in a durable envelope, whether or not the
+        // archive still holds it.
+        try testing.expectEqual(@as(u64, 0), (try db.replicationStatus(testing.allocator)).retained_bytes);
+        for ([_]usize{ 0, store_slot }) |slot| {
+            const len = try archiveLen(set.main, slot);
+            if (round < 7) try testing.expect(len >= lens[slot]) else try testing.expect(len <= 64 + archive_bytes);
+            lens[slot] = len;
+        }
 
         // Nothing is written between the cut and this checkpoint, so the
         // files hold the cut.
@@ -232,6 +241,138 @@ test "every cut replays: envelopes applied in order give each member's file at t
     other[0] ^= 0xff;
     try testing.expectError(error.ReplicationHistoryMismatch, db.readEnvelope(testing.allocator, other, 1));
     try testing.expectError(error.InvalidArgument, db.readEnvelope(testing.allocator, position.history_id, 0));
+}
+
+const repl_source = if (cwal_set.available) @import("cwal/repl_source.zig") else struct {};
+const repl_state = if (cwal_set.available) @import("cwal/repl_state.zig") else struct {};
+
+var store_events: [16]repl_state.File.Event = undefined;
+var store_event_count: usize = 0;
+
+fn recordStoreEvent(event: repl_state.File.Event) void {
+    store_events[store_event_count] = event;
+    store_event_count += 1;
+}
+
+/// Cut, and check the archive syncs and state stores it made, in order.
+fn expectCutStores(db: *Database, expected: []const repl_state.File.Event) !void {
+    const file = &db.cwal_conn.?.repl.?.file;
+    store_event_count = 0;
+    file.trace = recordStoreEvent;
+    defer file.trace = null;
+    _ = try cut(db);
+    try testing.expectEqualSlices(repl_state.File.Event, expected, store_events[0..store_event_count]);
+}
+
+test "a cut stores the state once, after a sync of each archive it appended to; a store between two copies syncs the first archive (#601)" {
+    if (!cwal_set.available or extra_stores != 0) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, true);
+    var db = try open(set.main);
+    defer db.deinit();
+
+    try a3Txn(&db, 0, 0);
+    try expectCutStores(&db, &.{ .archive_synced, .archive_synced, .state_written, .state_synced });
+    try db.exec("insert into t values (1, 'main only')");
+    try expectCutStores(&db, &.{ .archive_synced, .state_written, .state_synced });
+    // Nothing new: an empty envelope.
+    try expectCutStores(&db, &.{ .state_written, .state_synced });
+
+    // Both WALs start a generation that the cut adopts, each in a store of
+    // its own. The second store counts the first member's copy.
+    var other = try open(set.main);
+    defer other.deinit();
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try a3TxnUnadopted(&db, &other, 0, 1);
+    try expectCutStores(&db, &.{
+        .state_written,  .state_synced,
+        .archive_synced, .state_written,
+        .state_synced,   .archive_synced,
+        .state_written,  .state_synced,
+    });
+}
+
+test "a cut that fails after its copies counts them, so that the WAL can restart, and the next cut takes them (#601)" {
+    if (!cwal_set.available or extra_stores != 0) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, true);
+    var images: Images = .{};
+    defer images.deinit();
+    var db = try open(set.main);
+    defer db.deinit();
+    try a3Txn(&db, 0, 0);
+    try testing.expectEqual(@as(u64, 1), try cut(&db));
+
+    const id = (try db.historyPosition()).history_id;
+    {
+        // The next segment expires this one: no standby needs it.
+        const bytes = try db.readEnvelope(testing.allocator, id, 1);
+        defer testing.allocator.free(bytes);
+        _ = try images.apply(bytes, 1);
+    }
+
+    // Nothing can create the next segment.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const blocked = try segmentPath(&buf, set.main, 2);
+    try std.Io.Dir.cwd().createDir(io(), blocked, .default_dir);
+    db.cwal_conn.?.repl.?.rotate_bytes = 1;
+    try a3Txn(&db, 0, 1);
+    if (cut(&db)) |_| return error.TestExpectedError else |_| {}
+    var status = try db.replicationStatus(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), status.last_k);
+    try testing.expectEqual(@as(u64, 0), status.copy_lag_bytes);
+    try testing.expect(status.retained_bytes > 0);
+    try testing.expectEqual(@as(u64, 2), (try db.commitToken()).k);
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+
+    try std.Io.Dir.cwd().deleteDir(io(), blocked);
+    try testing.expectEqual(@as(u64, 2), try cut(&db));
+    status = try db.replicationStatus(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), status.retained_bytes);
+    const bytes = try db.readEnvelope(testing.allocator, id, 2);
+    defer testing.allocator.free(bytes);
+    _ = try images.apply(bytes, 2);
+    for ((try db.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try images.expectMatches(0, set.main);
+    try images.expectMatches(1, set.store);
+}
+
+test "two handles cut in turn from archives that one of them replaces (#601)" {
+    if (!cwal_set.available or extra_stores != 0) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, true);
+    var images: Images = .{};
+    defer images.deinit();
+    var one = try open(set.main);
+    defer one.deinit();
+    var two = try open(set.main);
+    defer two.deinit();
+    two.cwal_conn.?.repl.?.archive_bytes = 0;
+    const id = (try one.historyPosition()).history_id;
+    for (0..8) |n| {
+        // Kept, kept, replaced, kept, ...
+        const db = if (n % 3 == 2) &two else &one;
+        try a3Txn(&one, 0, n);
+        const k = try cut(db);
+        try testing.expectEqual(@as(u64, n + 1), k);
+        try testing.expectEqual(n % 3 == 2, try archiveLen(set.main, 0) == 64);
+        for ([_]*Database{ &one, &two }) |each| {
+            try testing.expectEqual(@as(u64, 0), (try each.replicationStatus(testing.allocator)).retained_bytes);
+            try testing.expectEqual(k, (try each.commitToken()).k);
+        }
+        const bytes = try one.readEnvelope(testing.allocator, id, k);
+        defer testing.allocator.free(bytes);
+        _ = try images.apply(bytes, k);
+    }
+    for ((try one.checkpoint(.truncate)).members()) |m| try testing.expect(!m.busy);
+    try images.expectMatches(0, set.main);
+    try images.expectMatches(1, set.store);
 }
 
 fn segmentCount(main: []const u8) !usize {
@@ -893,6 +1034,17 @@ pub fn a3Txn(db: *Database, w: usize, n: usize) !void {
         _ = try (try (try db.storeView(.object, extraName(&name_buf, i))).objects()).putObject(&bytes);
     }
     try db.commit();
+}
+
+/// `a3Txn` while `other` holds the history's lock, so that the commit
+/// cannot adopt a WAL generation it starts: the next copy does. `other` is
+/// open since before the checkpoint that ended the last generation: an open
+/// adopts too.
+pub fn a3TxnUnadopted(db: *Database, other: *Database, w: usize, n: usize) !void {
+    const history = other.cwal_conn.?.repl.?;
+    try testing.expect(try history.lock(true));
+    defer history.unlock();
+    try a3Txn(db, w, n);
 }
 
 fn extraName(buf: *[16]u8, i: usize) []const u8 {

@@ -249,12 +249,23 @@ pub const Job = struct {
             },
             .source_cut => {
                 // Cross-member transactions, each followed by a TRUNCATE
-                // checkpoint (the copy and seal) and a cut.
+                // checkpoint (the copy and seal) and a cut. The cut of round
+                // 2 copies the frames itself and adopts both generations
+                // between its copies (#601); the cut of round 3 replaces the
+                // archives, which the others keep.
                 var db = try history_fx.open(job.main);
                 defer db.deinit();
+                // Open before the first checkpoint (`a3TxnUnadopted`).
+                var other = try history_fx.open(job.main);
+                defer other.deinit();
                 for (1..source_rounds + 1) |n| {
-                    try history_fx.a3Txn(&db, 0, n);
-                    _ = try db.checkpoint(.truncate);
+                    if (n == 2) {
+                        try history_fx.a3TxnUnadopted(&db, &other, 0, n);
+                    } else {
+                        try history_fx.a3Txn(&db, 0, n);
+                        _ = try db.checkpoint(.truncate);
+                    }
+                    if (n == 3) db.cwal_conn.?.repl.?.archive_bytes = 0;
                     job.note('C', try history_fx.cut(&db));
                 }
             },
@@ -325,6 +336,7 @@ pub const Job = struct {
         var db = try history_fx.open(job.main);
         defer db.deinit();
         db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        db.cwal_conn.?.repl.?.archive_bytes = 0;
         const id = (try db.historyPosition()).history_id;
         for (0..retain_rounds) |i| {
             try history_fx.a3Txn(&db, 0, 1 + i);
@@ -425,6 +437,7 @@ pub const Job = struct {
         var other = if (state.who == .second) try history_fx.open(job.main) else null;
         defer if (other) |*o| o.deinit();
         db.cwal_conn.?.repl.?.rotate_bytes = 1;
+        db.cwal_conn.?.repl.?.archive_bytes = 0;
         // The first process of a `reopened` run only dies (CWAL_KILL): its
         // writes stay in the page cache. The power is lost in the second,
         // which marks the slot this one left unsynced (`Unsynced.mark`).
@@ -3732,6 +3745,7 @@ test "A2 envelope store: power loss, ENOSPC or EIO at each store operation of a 
 test "A2 mutations: an unsynced archive, cut, apply record or received envelope is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     try expectCellMutationCaught(CutScenario, "archive", "archive-unsynced-store");
+    try expectCellMutationCaught(CutScenario, "archive", "cut-archive-unsynced");
     try expectCellMutationCaught(CutScenario, "segment", "segment-unsynced-cut");
     try expectCellMutationCaught(ApplyScenario, "record", "record-unsynced");
     try expectCellMutationCaught(ApplyScenario, "store", "store-unsynced-receive");

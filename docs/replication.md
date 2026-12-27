@@ -405,7 +405,10 @@ The costs that follow from the design are:
 
 - **Disk:** the history keeps envelopes up to the retention limit (4 GiB by
   default, plus about one 64 MiB segment), and the WAL can hold up to the
-  copy-lag limit (1 GiB by default) not yet copied.
+  copy-lag limit (1 GiB by default) not yet copied. Each database file of the
+  set also has an archive of its copied pages in `<main>-repl/`. A cut empties
+  an archive only once it holds more than 64 MiB, so an archive takes up to
+  about 64 MiB after a cut, and more while no cut runs.
 - **Latency to standbys:** a commit reaches an envelope after up to the
   minimum cut interval, plus the producer's copy, plus your transport.
 - **Source restrictions:** enable, disable and remint need the set alone;
