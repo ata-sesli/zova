@@ -226,3 +226,19 @@ a cut as one step, so this is a state it already covers.
 **The power-loss model** holds unsynced writes back from the file, and a cut
 now reads records that it has appended but not synced. `readArchive` shows them
 to the process that wrote them, as the page cache does.
+
+**Syncs measured after the change** (2026-12-27, commit `418191ac`, the same
+benchmark, disk and real fsync, 300 operations, medians over 3 passes):
+
+| operation, set with one file | before | after |
+|---|---|---|
+| cut after one commit | 6.00 | 3.00 |
+| cut with nothing new | 2.00 | 2.00 |
+| commit, with the producer at 50 ms | 1.41–1.44 | 1.23 |
+
+The three syncs are the archive, the segment and the state. For n files with
+new pages the test of the order of archive syncs and state stores gives n
+archive syncs and one store, so n + 2 with the segment, instead of 4n + 2. A
+new segment adds a directory sync, and an archive past 64 MiB the two syncs of
+its replacement. The PC ran other tests at the same time, so this run gives no
+latencies: S5 measures them.
