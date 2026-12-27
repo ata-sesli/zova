@@ -259,8 +259,10 @@ SQLite cannot check a whole file without the application if a virtual table uses
 the application's own tokenizer, or a `NOT NULL` generated column its own function.
 The migration of such a file ends with `SqliteError`. Use `--no-verify` for it: the
 tables that a step builds again are still checked, the rest is copied as it is. The
-application's own collations need nothing, and neither do rows without a parent in
-the application's own foreign keys, which are copied as they are.
+application's own collations need nothing, except in an index on a table that a
+step builds again (see [below](#your-own-schema-on-zovas-tables)). Rows without
+a parent in the application's own foreign keys need nothing either. They are
+copied as they are.
 
 `quick_check` reads the whole file and counts the entries of each index, but it
 does not compare them with the rows. Migration therefore also runs
@@ -271,6 +273,54 @@ with its indexes; `zova check --deep` still finds that in the new database.
 No check can find damage that leaves the file consistent: an old table page
 together with its old index pages, or an old value in a column that no index
 holds.
+
+#### Your own schema on Zova's tables
+
+A migration changes no view, trigger, index or foreign key of the application.
+This also holds for those that name one of Zova's tables that a step builds
+again: the object tables of formats 9 and 10 (`_zova_objects`, `_zova_chunks`,
+`_zova_object_chunks`) and the list of stores of formats 9 to 15
+(`_zova_bound_stores`). Triggers and indexes on those tables are created again
+from their own text, after the rows are written. No trigger of the application
+fires during the migration, on any of Zova's tables.
+
+Up to 2.0.0-alpha.2, a migration dropped every trigger and index of the
+application on those tables. A view, trigger or foreign key that named one of
+them could make the migration fail, or name a missing table afterwards.
+Triggers on `_zova_meta` fired for Zova's own writes. A later migration does not
+repair a file that such a release has migrated: drop those objects there and
+create them again.
+
+These cases need a change by the application:
+
+- An index, on a table that a step builds again, that sorts by the application's
+  own collation or calls its own function. Zova cannot build it. The migration
+  is refused with `SqliteError` (`ZOVA_SQLITE_ERROR`) before anything is copied,
+  also with `--no-verify`, and the dry run reports it. The message names the
+  file, the index and the table. Drop the index, migrate, then create it in the
+  new database.
+- An index on the `object_epoch`, `vector_epoch` or `graph_epoch` column of
+  `_zova_bound_stores`. Format 16 does not have these columns, so the migration
+  is refused in the same way. So is an index with a name in double quotes that
+  is a column in only one of the two formats, such as `"object_epoch"` or
+  `"slot"`: SQLite reads the double-quoted name of a missing column as text, so
+  the index would hold something else. The same holds for `"encoding"` in an
+  index on `_zova_chunks`, a column that format 14 added. Zova looks only for the
+  name in double quotes, so it also refuses an index that has it in a comment.
+- An index, table or view named `_zova_object_chunks_chunk_hash_idx`. Format 13
+  has an index of Zova's with this name. The migration of formats 9 to 12 is
+  refused in the same way: drop yours, migrate, then create it under another
+  name. In formats 11 and 12, a file with such an index is no valid Zova
+  database, and the error is `NotZovaDatabase`.
+- A view or trigger that reads a column that format 16 does not have. It is
+  copied as it is, and SQLite reports the missing column when it is used, unless
+  the name is in double quotes: then SQLite reads it as text. For a trigger on
+  `_zova_bound_stores` that is the next write to the list, such as a bind, which
+  then fails: drop the trigger first. The other way round, `"slot"` or
+  `"encoding"` in double quotes was a text and is the column afterwards.
+
+Zova's tables are private, and a later format can change them again. Prefer
+Zova's calls over SQL that names them.
 
 #### Progress
 
@@ -362,8 +412,11 @@ exits with the code the migration would return for the same failure (`3` for
 format, destination, bound-store and extension failures), naming the first failing
 check as `failure` (an error name such as `DestinationExists`,
 `BoundStoreInvalid` or `ExtensionUnavailable`, or `InsufficientSpace` when the
-copied pages exceed the free space). With `--json` the report is one object on
-stdout with `"dry_run": true` and `"status"` set to `"ok"` or `"would_fail"`.
+copied pages exceed the free space). If Zova can say more, such as which index
+stands in the way, it follows as `reason:`, and with `--json` as
+`failure_message`, which is otherwise `null`. With `--json` the report is one
+object on stdout with `"dry_run": true` and `"status"` set to `"ok"` or
+`"would_fail"`.
 
 Migration copies every page, free pages included, so free pages are carried
 into the destination as is. When the report shows a large `free_bytes`,
@@ -375,7 +428,8 @@ or on verification of the migrated data.
 
 In Zig, `zova.planMigration(allocator, source, destination, options, registry)`
 returns the same plan as a `MigrationPlan`, with `failure` set to the error
-`migrateDatabaseWithExtensions` would return from those checks.
+`migrateDatabaseWithExtensions` would return from those checks. Right after the
+call, `zova.takeErrorDetail(failure)` returns the text, if there is one.
 
 ### Commit protocol of the migrated set
 
@@ -1204,6 +1258,13 @@ does not own (a name that starts with neither `_zova_` nor `sqlite_`), such as
 a table an application created there: it fails with `Misuse` (`ZOVA_MISUSE`,
 `16`) and a message that names the store and the object, before it writes any
 file. Earlier releases dropped such a table from the copy without a report.
+
+No trigger of the application fires while a copy is made, also not for a
+restore into memory. The copy keeps the triggers, and they fire for its later
+writes. Up to 2.0.0-alpha.2, the application's triggers on Zova's tables in the
+main file fired while a single-file copy wrote the stores into it: one that
+logs added rows to the copy, and one that aborts made the copy fail with
+`Constraint`.
 
 The store-files option copies an all-`default` set as a set, so each store
 file keeps every table in it. It is off by default; a set without bound stores

@@ -180,6 +180,15 @@ fn migrateMember(staging_path: [:0]const u8, source_path: []const u8, progress: 
     try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
 }
 
+fn runStep(db: *sqlite.Database, step: *const MigrationStep) Error!void {
+    const names = try AppNames.keep(db);
+    defer names.release();
+    try db.beginImmediate();
+    errdefer db.rollback() catch {};
+    try step.apply(db);
+    try db.commit();
+}
+
 fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
     try db.bindNamedStore(.object, "default", "objects.zova");
     const info = try db.namedStoreInfo(allocator, .object, "default") orelse return;

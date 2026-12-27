@@ -4,6 +4,7 @@
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const vector_maintenance = @import("vector_maintenance.zig");
 const sqlite = @import("sqlite.zig");
 const test_support = @import("zova_test_support.zig");
 
@@ -583,4 +584,246 @@ test "a compact copy keeps the row numbers a consumer reads by (#667)" {
         var it = opened.iterate();
         while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") == null);
     };
+}
+
+/// The rows of `app_log` in `schema`.
+fn logRows(db: *sqlite.Database, schema: []const u8) !i64 {
+    var buffer: [128]u8 = undefined;
+    var stmt = try db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select count(*) from \"{s}\".app_log", .{schema}, 0));
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return stmt.columnInt64(0);
+}
+
+/// Give every file of the set triggers of the application for each write to
+/// one of Zova's tables. `app_log` gets a row when one fires.
+fn addTriggers(db: *sqlite.Database, schema: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(allocator);
+    try sql.print(allocator, "create table \"{s}\".app_log (what);", .{schema});
+    {
+        var buffer: [256]u8 = undefined;
+        var tables = try db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select name from \"{s}\".sqlite_schema where type = 'table' and name glob '_zova_*' and name not glob '_zova_cwal_*' and sql not like 'create virtual%'", .{schema}, 0));
+        defer tables.deinit();
+        while (try tables.step() == .row) for ([_][]const u8{ "insert", "update", "delete" }) |event| {
+            const table = tables.columnText(0);
+            try sql.print(allocator, "create trigger \"{s}\".\"{s} {s}\" after {s} on {s} begin insert into app_log values ('{s} {s}'); end;", .{ schema, event, table, event, table, event, table });
+        };
+    }
+    try sql.append(allocator, 0);
+    errdefer std.debug.print("{s}\n", .{db.errorMessage()});
+    try db.exec(sql.items[0 .. sql.items.len - 1 :0]);
+}
+
+test "no trigger of the application fires in a copy (#807)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |stores| for ([_]Interloper.Copy{ .backup, .compact }) |copy| {
+        errdefer std.debug.print("stores {}, {t}\n", .{ stores, copy });
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        const main = if (stores) try createSet(&dir) else blk: {
+            var db = try Database.create(try dir.path(0, "main.zova"));
+            db.deinit();
+            break :blk try dir.path(0, "main.zova");
+        };
+        var db = try Database.open(main);
+        defer db.deinit();
+        const schemas: []const []const u8 = if (stores) &.{ "main", "object_store", "vector_store", "graph_store" } else &.{"main"};
+        for (schemas) |schema| try addTriggers(&db.sqlite_db, schema);
+        // The rows that a write on the open set gave the log stay in the copy.
+        _ = try db.putObject("an object");
+        var before: [4]i64 = undefined;
+        for (schemas, before[0..schemas.len]) |schema, *n| n.* = try logRows(&db.sqlite_db, schema);
+        try std.testing.expect(before[if (stores) 1 else 0] != 0);
+        try copyWith(&db, &dir, copy, stores);
+        const names = [_][]const u8{ "copy.zova", "copy.objects.default.zova", "copy.vectors.default.zova", "copy.graphs.default.zova" };
+        for (names[0..schemas.len], before[0..schemas.len]) |name, n| {
+            errdefer std.debug.print("file {s}\n", .{name});
+            var file = try sqlite.Database.open(try dir.path(6, name));
+            defer file.deinit();
+            try std.testing.expectEqual(n, try logRows(&file, "main"));
+        }
+        var opened = try Database.open(try dir.path(5, "copy.zova"));
+        defer opened.deinit();
+        try std.testing.expect(try opened.hasObject(zova.objectId("an object")));
+    };
+}
+
+/// How a one-file copy of a set is made.
+const Fold = enum { backup, compact, memory };
+
+/// Main with a default store of each kind and all that Zova keeps in tables:
+/// a vector history that a retirement has cut, tracked rows, a trigram index,
+/// an online index build that is not finished, and keys. Open.
+fn createFullSet(dir: *Dir) !Database {
+    var db = try Database.open(try createSet(dir));
+    errdefer db.deinit();
+    for (1..4) |i| try commitAll(&db, @intCast(i));
+    try db.createVectorCollection("empty", .{ .dimensions = 2, .metric = .cosine });
+    try db.createVectorCollection("long", .{ .dimensions = 1, .metric = .l2 });
+    try db.begin();
+    for (0..vector_maintenance.retained_changes + vector_maintenance.retirement_block + 9) |i| {
+        try db.putVector("long", if (i % 3 == 0) "a" else "b", .{ .f32 = &.{@floatFromInt(i)} });
+    }
+    try db.deleteVector("long", "a");
+    try db.commit();
+    try db.installExtension("trgm");
+    for ([_][:0]const u8{ "select zova_trgm_create_index('docs')", "select zova_trgm_put('docs', 'one', 'record', 'm', '1', 'a trigram index')" }) |sql| {
+        var stmt = try db.sqlite_db.prepare(sql);
+        defer stmt.deinit();
+        while (try stmt.step() == .row) {}
+    }
+    try createRows(&db);
+    try trackRows(&db);
+    _ = try db.registerTrackingConsumer("rows", "c", .{});
+    try db.exec("update rows set v = 'C' where v = 'c'");
+    try db.exec("create table built(v)");
+    try db.exec("insert into built values (1), (2)");
+    var build = (try db.startIndexBuild(std.testing.allocator, "create index built_v on built(v)", .{}, null)).?;
+    build.deinit();
+    try db.exec("insert into built values (3)");
+    try db.kvPut("space", "key", "value");
+    return db;
+}
+
+/// Triggers of the application in main for each write to a table of Zova's.
+/// Each logs to `app_log`, or aborts.
+fn addMainTriggers(db: *Database, aborts: bool) !void {
+    try addTriggers(&db.sqlite_db, "main");
+    if (!aborts) return;
+    const allocator = std.testing.allocator;
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(allocator);
+    {
+        var names = try db.sqlite_db.prepare("select name, tbl_name from main.sqlite_schema where type = 'trigger' and sql like '%into app_log%'");
+        defer names.deinit();
+        while (try names.step() == .row) {
+            const name = names.columnText(0);
+            const event = name[0..std.mem.indexOfScalar(u8, name, ' ').?];
+            try sql.print(allocator, "drop trigger \"{s}\"; create trigger \"{s}\" before {s} on {s} begin select raise(abort, 'refused by the application'); end;", .{ name, name, event, names.columnText(1) });
+        }
+    }
+    try sql.append(allocator, 0);
+    try db.sqlite_db.exec(sql.items[0 .. sql.items.len - 1 :0]);
+}
+
+/// A hash over the rows of `sql`, and their number.
+fn digest(db: *sqlite.Database, sql: [:0]const u8) !struct { u64, usize } {
+    errdefer std.debug.print("{s}: {s}\n", .{ sql, db.errorMessage() });
+    var hash: std.hash.Wyhash = .init(0);
+    var count: usize = 0;
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    while (try stmt.step() == .row) : (count += 1) {
+        hash.update(stmt.columnText(0));
+        hash.update("\n");
+    }
+    return .{ hash.final(), count };
+}
+
+/// `sql` gives the same rows in `copy` as in the source, where `{s}` is
+/// `schema`. Returns their number.
+fn expectSameRows(source: *Database, copy: *Database, schema: []const u8, comptime sql: []const u8) !usize {
+    var buffers: [2][1024]u8 = undefined;
+    const want = try digest(&source.sqlite_db, try std.fmt.bufPrintSentinel(&buffers[0], sql, .{ .s = schema }, 0));
+    const got = try digest(&copy.sqlite_db, try std.fmt.bufPrintSentinel(&buffers[1], sql, .{ .s = "main" }, 0));
+    errdefer std.debug.print("{s}\n", .{buffers[0][0..std.mem.indexOfScalar(u8, &buffers[0], 0).?]});
+    try std.testing.expectEqual(want, got);
+    return want[1];
+}
+
+/// Every table of Zova's that matches `glob` in `schema` holds the same rows
+/// in main of `copy`.
+fn expectSameTables(source: *Database, copy: *Database, schema: []const u8, glob: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var buffer: [1024]u8 = undefined;
+    var tables = try source.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer,
+        \\select t.name, (select group_concat('quote("' || name || '")', ' || ''|'' || ') from pragma_table_info(t.name, '{s}'))
+        \\from "{s}".sqlite_schema t where t.type = 'table' and t.name glob '{s}'
+        \\and t.name not in ('_zova_meta', '_zova_bound_stores') and t.name not glob '_zova_cwal_*' and t.sql not like 'create virtual%'
+    , .{ schema, schema, glob }, 0));
+    defer tables.deinit();
+    var checked: usize = 0;
+    while (try tables.step() == .row) : (checked += 1) {
+        const name = tables.columnText(0);
+        const want_sql = try std.fmt.allocPrintSentinel(allocator, "select {s} from \"{s}\".\"{s}\" order by 1", .{ tables.columnText(1), schema, name }, 0);
+        defer allocator.free(want_sql);
+        const got_sql = try std.fmt.allocPrintSentinel(allocator, "select {s} from main.\"{s}\" order by 1", .{ tables.columnText(1), name }, 0);
+        defer allocator.free(got_sql);
+        errdefer std.debug.print("table {s}.{s}\n", .{ schema, name });
+        try std.testing.expectEqual(try digest(&source.sqlite_db, want_sql), try digest(&copy.sqlite_db, got_sql));
+    }
+    try std.testing.expect(checked != 0);
+}
+
+fn vectorRevision(db: *Database, name: []const u8) !i64 {
+    var buffer: [256]u8 = undefined;
+    return readInt(db, try std.fmt.bufPrintSentinel(&buffer, "select revision from _zova_vector_sources join _zova_vector_collections using (collection_key) where name = '{s}'", .{name}, 0));
+}
+
+test "folding the stores into main fires no trigger, and the copy holds all that Zova's own would write (#813)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Fold{ .backup, .compact, .memory }) |fold| for ([_]bool{ false, true }) |aborts| {
+        errdefer std.debug.print("{t}, aborting triggers {}\n", .{ fold, aborts });
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        var db = try createFullSet(&dir);
+        defer db.deinit();
+        try addMainTriggers(&db, aborts);
+        const target = try dir.path(5, "copy.zova");
+        switch (fold) {
+            .backup => try db.backupTo(target, .{}),
+            .compact => try db.compactTo(target, .{}),
+            .memory => {},
+        }
+        var copy = if (fold == .memory) try zova.restoreBackupToMemory(try dir.path(0, "main.zova"), .{}) else try Database.open(target);
+        defer copy.deinit();
+
+        try std.testing.expectEqual(@as(i64, 0), try readInt(&copy, "select count(*) from app_log"));
+        try expectSameTables(&db, &copy, "main", "_zova_kv*");
+        try expectSameTables(&db, &copy, "main", "_zova_ct_*");
+        try expectSameTables(&db, &copy, "main", "_zova_ext*");
+        try expectSameTables(&db, &copy, "main", "_zova_index*");
+        try expectSameTables(&db, &copy, "object_store", "_zova_*object*");
+        try expectSameTables(&db, &copy, "object_store", "_zova_chunks");
+        try expectSameTables(&db, &copy, "graph_store", "_zova_graph*");
+        // A copy gives vector collections keys of its own.
+        const by_name = " from {[s]s}._zova_vector_collections c join {[s]s}.";
+        try std.testing.expectEqual(@as(usize, 3), try expectSameRows(&db, &copy, "vector_store", "select name || dimensions || metric || element_type from {[s]s}._zova_vector_collections order by 1"));
+        try std.testing.expectEqual(@as(usize, 4), try expectSameRows(&db, &copy, "vector_store", "select name || '|' || vector_id || '|' || hex(\"values\")" ++ by_name ++ "_zova_vectors using (collection_key) order by 1"));
+        try std.testing.expectEqual(@as(usize, 3), try expectSameRows(&db, &copy, "vector_store", "select name || '|' || hex(incarnation) || revision || '|' || hex(token) || floor || '|' || hex(floor_token)" ++ by_name ++ "_zova_vector_sources using (collection_key) order by 1"));
+        try std.testing.expect(try expectSameRows(&db, &copy, "vector_store", "select name || '|' || revision || '|' || hex(token) || vector_id" ++ by_name ++ "_zova_vector_changes using (collection_key) order by 1") > vector_maintenance.retained_changes);
+        try expectSameRowsOf(&db, &copy, "select type || name || tbl_name || sql from main.sqlite_schema where type = 'trigger' order by 1");
+
+        // The triggers fire again for the caller, the application's and Zova's.
+        if (aborts) {
+            try std.testing.expectError(error.Constraint, copy.putObject("later"));
+            continue;
+        }
+        _ = try copy.putObject("later");
+        try std.testing.expect(try readInt(&copy, "select count(*) from app_log where what like '%_zova_objects'") != 0);
+        const revision = try vectorRevision(&copy, "v");
+        try copy.putVector("v", "later", .{ .f32 = &.{ 1, 2 } });
+        try std.testing.expectEqual(revision + 1, try vectorRevision(&copy, "v"));
+    };
+}
+
+fn expectSameRowsOf(source: *Database, copy: *Database, sql: [:0]const u8) !void {
+    try std.testing.expectEqual(try digest(&source.sqlite_db, sql), try digest(&copy.sqlite_db, sql));
+}
+
+test "only the vector history has triggers of Zova's on a table that folding writes (#813)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+    defer dir.tmp.cleanup();
+    var db = try createFullSet(&dir);
+    defer db.deinit();
+    // `rows` and `built` show that tracking and an index build have triggers.
+    try std.testing.expectEqual(@as(i64, 2), try readInt(&db, "select count(distinct tbl_name) from main.sqlite_schema where type = 'trigger' and tbl_name in ('rows', 'built')"));
+    const folded = " from main.sqlite_schema where type = 'trigger' and tbl_name glob '_zova_*' and tbl_name not glob '_zova_ct_*'";
+    try std.testing.expectEqual(@as(i64, vector_maintenance.triggers.len), try readInt(&db, "select count(*)" ++ folded));
+    inline for (vector_maintenance.triggers) |trigger| {
+        try std.testing.expectEqual(@as(i64, 1), try readInt(&db, "select count(*)" ++ folded ++ " and name = '" ++ trigger.name ++ "'"));
+    }
 }
