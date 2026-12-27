@@ -4852,8 +4852,9 @@ pub const Database = struct {
                 cwal_set.createdOutside(path);
             } else |err| {
                 if (err != error.DestinationExists) return err;
-                // What a deleted store left refuses the name, not a file.
-                if (isMissingPath(path)) return err;
+                // What a deleted store left refused the name, and the message
+                // says so; no file has it.
+                if (isUnusedName(path)) return err;
                 if (try cwal_set.isProtected(path)) return splitDestinationInUse(path);
             }
         }
@@ -6484,6 +6485,7 @@ const deleteDestinationFile = @import("database/paths.zig").deleteDestinationFil
 
 const ensurePathExists = @import("database/paths.zig").ensurePathExists;
 const isMissingPath = @import("database/paths.zig").isMissingPath;
+const isUnusedName = @import("database/paths.zig").isUnusedName;
 
 const missingPathError = @import("database/paths.zig").missingPathError;
 

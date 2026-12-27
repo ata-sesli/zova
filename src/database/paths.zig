@@ -142,6 +142,13 @@ pub fn isMissingPath(path: []const u8) bool {
     return false;
 }
 
+/// Whether `path` names nothing at all. A link whose target is missing, which
+/// `isMissingPath` calls missing, is something.
+pub fn isUnusedName(path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(defaultIo(), path, .{ .follow_symlinks = false }) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
 fn missingPathError(io: std.Io, path: []const u8) Error {
     const parent = std.fs.path.dirname(path) orelse return error.NotZovaDatabase;
     if (parent.len == 0) return error.NotZovaDatabase;
