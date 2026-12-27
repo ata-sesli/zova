@@ -1,0 +1,10 @@
+23:45:04 pass 34.9s test-cwal-membership-1 database_relocate_crash_tests.test.a file reported as proven lacks no commit, after a kill or a power loss at any event
+23:46:05 pass 60.6s test-cwal-membership-1 database_drop_lost_crash_tests.test.a commit under a dead removal: whole or absent when the removal is killed again at any event that changes a file
+23:46:06 pass 96.9s test-cwal-membership-1 replication_crash_tests.test.#575 bind on an enabled set: a kill or power loss at each step of the bind, its protection and its first cut, and ENOSPC or EIO at each write, keep every returned step; the standby follows the store
+23:46:52 pass 47.1s test-cwal-membership-1 database_drop_lost_crash_tests.test.a commit under a dead removal: whole or absent when the next open is killed at any event that changes a file
+23:47:14 pass 164.7s test-cwal-membership-1 replication_crash_tests.test.#594 unbind on an enabled set: a kill or power loss at each step of the unbind, the stream's end and the bind after it, and ENOSPC or EIO at each write, keep every returned step; the standby follows
+23:47:44 pass 29.9s test-cwal-membership-1 replication_crash_tests.test.S1 retention: power loss, ENOSPC or EIO at each step of acknowledgements, forgets and expiries keeps every reported record, and no segment a standby needs is lost
+23:48:27 CRASH rc -15 42.9s test-cwal-membership-1 replication_crash_tests.test.A2: power loss at every event of an invalidation leaves it durable before the WAL is released, or nothing given up
+23:48:27 CRASH rc -15 140.5s test-cwal-membership-1 replication_crash_tests.test.A2: power loss at every event of an enable and a disable leaves the set wholly enabled or wholly disabled
+23:48:27 CRASH rc -15 237.4s test-cwal-membership-1 replication_crash_tests.test.a recovery killed at every event, once and twice in a row, converges
+23:48:27 CRASH rc -15 94.9s test-cwal-membership-1 replication_crash_tests.test.#590 A2: power loss at every event of a source whose writer escalates to TRUNCATE checkpoints keeps every counted envelope and continues
