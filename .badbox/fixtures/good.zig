@@ -179,3 +179,14 @@ fn migrateMember(staging_path: [:0]const u8, source_path: []const u8, progress: 
     defer staged.deinit();
     try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
 }
+
+fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
+    try db.bindNamedStore(.object, "default", "objects.zova");
+    const info = try db.namedStoreInfo(allocator, .object, "default") orelse return;
+    try out.print("{s}", .{info.store_id});
+}
+
+fn openStore(db: *sqlite.Database, path: [:0]const u8, schema: []const u8) Error!sqlite.Database {
+    try filesystem.attachExisting(db, path, schema);
+    return filesystem.openExisting(path, .read_only);
+}

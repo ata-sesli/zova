@@ -61,6 +61,10 @@ pub const Error = sidecar_module.Error || cwal.Error || error{
     /// `receive` or `apply` on a standby whose promotion started: call
     /// `promote` again to finish it.
     Promoting,
+    /// Main, or a member file, is empty beside its WAL
+    /// (database/emptied_file.zig).
+    NotZovaDatabase,
+    CommitSetNeedsRepair,
 };
 
 pub const members_name = map_module.members_name;
@@ -950,7 +954,12 @@ pub const Applier = struct {
         var paths: [sidecar_module.max_members][]const u8 = undefined;
         var slots: [sidecar_module.max_members]u8 = undefined;
         for (cut.slice(), 0..) |member, i| {
-            paths[i] = try memberPath(&path_buffers[i], self.main_path, member.slot, member.incarnation);
+            const path = try memberPath(&path_buffers[i], self.main_path, member.slot, member.incarnation);
+            // Before recovery changes any member.
+            if (member.slot == 0) {
+                filesystem.refuseEmptied(path, error.NotZovaDatabase) catch return error.NotZovaDatabase;
+            } else filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch return error.CommitSetNeedsRepair;
+            paths[i] = path;
             slots[i] = member.slot;
         }
         const conn = try cwal.Conn.open(paths[0..cut.len], .{

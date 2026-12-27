@@ -642,6 +642,7 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
 
     try ensureSourcePathExists(source_path);
 
+    try filesystem.refuseEmptied(source_path, error.NotZovaDatabase);
     var source = try sqlite.Database.open(source_path);
     defer source.deinit();
 
@@ -690,7 +691,7 @@ pub fn openForLogicalInspection(path: [:0]const u8) Error!Database {
     try ensureSourcePathExists(path);
     try commit_protocol.refuseRawFlag(path);
 
-    var raw = try sqlite.Database.openWithFlags(path, .read_only);
+    var raw = try filesystem.openExisting(path, .read_only);
     errdefer raw.deinit();
     try commit_protocol.refuseSqliteFlag(&raw);
     try enableForeignKeys(&raw);
@@ -1082,7 +1083,7 @@ fn migrateOpfsStaging(
         if (binding_count != 0) return error.BoundStoreInvalid;
         try preflightMigrationSet(source_path, .read_only, source_format_version, bindings[0..0]);
 
-        var copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
+        var copy_source = try filesystem.openExisting(source_path, .read_only);
         defer copy_source.deinit();
         try copyForwardMember(&copy_source, destination_path, options.progress, .main, 0);
     }
@@ -1683,7 +1684,7 @@ pub const Database = struct {
         else if (without_cwal == .salvage)
             try cwal_set.openForSalvage(path)
         else
-            try sqlite.Database.openWithFlags(path, flags);
+            try filesystem.openExisting(path, flags);
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -4719,8 +4720,13 @@ pub const Database = struct {
         try self.rejectBoundStoreId(store_id_alloc);
         var bound_set_id: [64]u8 = undefined;
         randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
+        inline for (.{ "bound_set_id", comptime kind.epochKey() }, .{ @as([]const u8, &bound_set_id), "0" }) |key, value| {
+            setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), key, value) catch |err| {
+                // SQLite's message does not say which file is damaged (#466).
+                if (err == error.Corrupt) filesystem.setDetail(err, "the {s} of the store {s} cannot be written: {s}; nothing was bound", .{ key, path, self.sqlite_db.errorMessage() });
+                return err;
+            };
+        }
         try insertBoundStoreRowAt(&self.sqlite_db, kind, name, slot, stored_path, store_id_alloc, &bound_set_id);
         try self.sqlite_db.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
         if (mode == .split) {

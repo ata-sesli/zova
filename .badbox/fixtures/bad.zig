@@ -140,3 +140,17 @@ fn migrateMember(staging_path: [:0]const u8, progress: ?ProgressCallback) Error!
     defer staged.deinit();
     try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
 }
+
+fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
+    try db.bindNamedStore(.object, "default", "objects.zova");
+    const info = (try db.namedStoreInfo(allocator, .object, "default")).?;
+    try out.print("{s}", .{info.store_id});
+}
+
+fn openStore(path: [:0]const u8) Error!sqlite.Database {
+    var db = try sqlite.Database.openWithFlags(path, .read_only);
+    try db.attachDatabase(path, "store");
+    errdefer db.deinit();
+    try db.exec("pragma query_only=on");
+    return db;
+}

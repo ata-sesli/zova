@@ -140,7 +140,7 @@ pub fn removeLeftovers(db: *sqlite.Database, schemas: []const [:0]const u8) Erro
 /// A file of a replicating database, or one whose bind or unbind did not
 /// finish, is not a finished copy: `UnsupportedZovaVersion`.
 pub fn importCopy(path: [:0]const u8) Error!void {
-    var db = try sqlite.Database.openWithFlags(path, .read_write);
+    var db = try @import("filesystem.zig").openExisting(path, .read_write);
     defer db.deinit();
     // The browser has no shared memory. SQLite reads a file whose header
     // says WAL without it only under this mode, set before the first read.
