@@ -750,29 +750,29 @@ test "a commit, a removal and the call after it, each killed: whole or absent" {
     }
 }
 
-test "mutation recovered-under-main-only: a recovery that dies between two of its cuts is caught" {
+test "mutation recovered-under-main-only: recoveries that die between two of their cuts are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var crash: Crash = .{ .files = true, .mutation = "recovered-under-main-only" };
-    try testing.expectError(error.TestUnexpectedResult, untilCaught(&crash));
-}
-
-/// The third call dies as in `Three.sweep`, but the one after it runs with the
-/// mutation. An error once a set is left with half of a commit.
-fn untilCaught(crash: *Crash) !void {
-    var at: usize = 1;
-    while (at < 2000) : (at += 1) {
+    for ([_][]const u8{ "", "recovered-under-main-only" }) |mutation| {
         var set = try Set.init();
         defer set.deinit();
         try (Three{}).makeFirst(&set);
         try killedAt(&set, "sync-m1", "", dropImages);
         try moveImages(&set, false);
-        const finished = try crash.finishesBefore(&set, at, openOnly, .{set.main});
-        if (finished) return;
-        var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", crash.mutation }} });
-        // It leaves the half commit, or refuses the set for it.
-        if (!std.meta.eql(try child.wait(), .{ .exited = 0 })) return error.TestUnexpectedResult;
-        try moveImages(&set, true);
-        _ = Three.check(&set) catch return error.TestUnexpectedResult;
+        // Each cuts main and dies before it cuts `objects`: the first takes
+        // the removal from main, the second the commit under it. `objects`
+        // then has both, and main neither.
+        for (0..2) |_| {
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", "recover-truncate" }, .{ "CWAL_CRASH_AT", "2" } } });
+            try testing.expectEqual(test_child.Result.killed, try child.wait());
+        }
+        const caught = caught: {
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+            // It leaves half of the commit, or refuses the set for it.
+            if (!std.meta.eql(try child.wait(), .{ .exited = 0 })) break :caught true;
+            try moveImages(&set, true);
+            break :caught if (Three.check(&set)) |done| done else |_| true;
+        };
+        try testing.expectEqual(mutation.len != 0, caught);
     }
 }
 
