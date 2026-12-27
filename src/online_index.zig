@@ -736,6 +736,9 @@ pub const Build = struct {
     batch: u32,
     /// The last batch's write-lock hold.
     hold_ns: u64 = 0,
+    /// The time of the merge batch's checks that only a test build makes. It
+    /// is in no cost, so `adapt` sizes the batches as in production.
+    check_ns: if (builtin.is_test) u64 else u0 = 0,
     /// The last batch read writers' changes from the log.
     saw_writes: bool = false,
     /// The next batch starts no earlier (monotonic ns): the pause owed to
@@ -1658,6 +1661,7 @@ pub const Build = struct {
         self.run_pos = 1;
         self.stats.snapshots += 1;
         self.stats.snapshot_ns += monotonicNs() - t0;
+        if (builtin.is_test and self.options.mutation == .none) try self.checkRun();
     }
 
     fn dropTemp(self: *Build) Error!void {
@@ -1751,7 +1755,14 @@ pub const Build = struct {
             run_count = selection.run_count;
             pop_count = selection.pop_count;
         }
-        if (builtin.is_test and self.options.mutation == .none) try self.checkSelection(n, .{ .hi = hi, .run_count = run_count, .pop_count = pop_count });
+        if (builtin.is_test) {
+            const check_t0 = monotonicNs();
+            if (self.options.mutation == .none) {
+                try self.checkSelection(n, .{ .hi = hi, .run_count = run_count, .pop_count = pop_count });
+                if (hi == null) try self.checkRun();
+            }
+            self.check_ns = monotonicNs() - check_t0;
+        }
 
         const tb = monotonicNs();
         try setImposter(db, self, root, &imposter);
@@ -1784,7 +1795,7 @@ pub const Build = struct {
         const t3 = monotonicNs();
         self.last.cache_miss = dbStatus(db, c.SQLITE_DBSTATUS_CACHE_MISS, false);
         self.last.cache_hit = dbStatus(db, c.SQLITE_DBSTATUS_CACHE_HIT, false);
-        self.last.bound_ns = tb - t2;
+        self.last.bound_ns = tb - t2 - self.check_ns;
         self.last.append_ns = ta - tb;
         self.last.pop_ns = t3 - ta;
         self.last.merged = pop_count != 0;
@@ -1804,9 +1815,9 @@ pub const Build = struct {
         const t5 = monotonicNs();
         crashPoint("batch");
         if (hi == null) crashPoint("last-batch");
-        self.hold_ns = t5 - held;
+        self.hold_ns = t5 - held - self.check_ns;
         self.last.reconcile_ns = t2 - t1;
-        self.last.construct_ns = t3 - t2;
+        self.last.construct_ns = t3 - t2 - self.check_ns;
         self.last.state_ns = (t1 - held) + (t4 - t3);
         self.last.commit_ns = t5 - t4;
         self.last.hold_ns = self.hold_ns;
@@ -2214,18 +2225,21 @@ pub const Build = struct {
         return stmt.columnInt64(0) == 1;
     }
 
+    /// Test builds only, at each snapshot, which a resume takes too, and at
+    /// the last batch: the run's rows are 1 to `run_last` without a gap. It
+    /// reads the whole run, so not on every batch.
+    fn checkRun(self: *Build) Error!void {
+        const sql = try self.render(writeRunRows, .{});
+        defer self.allocator.free(sql);
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return error.SqliteError;
+        if (stmt.columnInt64(0) != self.run_last or stmt.columnInt64(1) != @min(1, self.run_last) or stmt.columnInt64(2) != self.run_last) return error.Corrupt;
+    }
+
     /// Test builds only, on every batch: `selection` is the one a sort of
-    /// both sources gives, and the run's rows are 1 to `run_last` without a
-    /// gap.
+    /// both sources gives.
     fn checkSelection(self: *Build, n: i64, selection: Selection) Error!void {
-        {
-            const sql = try self.render(writeRunRows, .{});
-            defer self.allocator.free(sql);
-            var stmt = try self.db.prepare(sql);
-            defer stmt.deinit();
-            if (try stmt.step() != .row) return error.SqliteError;
-            if (stmt.columnInt64(0) != self.run_last or stmt.columnInt64(1) != @min(1, self.run_last) or stmt.columnInt64(2) != self.run_last) return error.Corrupt;
-        }
         const expected = try self.mergedSelection(n);
         defer if (expected.hi) |h| freeLiterals(self.allocator, h);
         const same_hi = if (expected.hi) |h| selection.hi != null and for (h, selection.hi.?) |x, y| {

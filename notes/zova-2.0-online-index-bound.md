@@ -103,8 +103,10 @@ the number of batches should fall and holds stay near 20 ms.
 
 1. The existing equality tests (each shape against an offline `CREATE INDEX` under writes, batch
    sizes from 1 to the whole table, resume, unique, CWAL, crash).
-2. New: in test builds every batch compares its selection with the three passes and checks that the run's rowids
-   are 1 to its last without a gap (`checkSelection`), so all of those builds check both, after a resume too.
+2. New: in test builds every batch compares its selection with the three passes (`checkSelection`), and each
+   snapshot, which a resume takes too, and the last batch check that the run's rowids are 1 to its last without a
+   gap (`checkRun`), so all of those builds check both. Their time is in no cost of a batch, so `adapt` sizes the
+   batches as in production.
    Shapes: NOCASE, `DESC`, NULLs, embedded NUL text, blobs, partial and unique; backlogs of
    0, 1, n and more than n entries, ties, and an exhausted run.
 3. A mutation for the tie rule and one for the step back, both of which must be detected.
