@@ -632,7 +632,8 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// `-wal` are copied and stay there (#805). The one exception is a rollback
 /// journal that a crash left: SQLite first rolls the unfinished transaction
 /// back, as at any open. A Zova database or store fails with
-/// `ZovaNameConflict` before SQLite opens it for writing.
+/// `ZovaNameConflict` before SQLite opens it for writing, or after that
+/// rollback, when its schema can't be read without it.
 ///
 /// The destination must use the `.zova` extension and must not already exist.
 /// On native builds it is a CWAL set, and its `application_id` is the
@@ -693,7 +694,8 @@ fn isZovaFile(path: [:0]const u8) Error!bool {
     if (!filesystem.opens_immutable) return false;
     var db = filesystem.openImmutable(path) catch return false;
     defer db.deinit();
-    // The file can be torn while another connection writes it.
+    // The file can be torn while another connection writes it, or while a
+    // rollback journal is due. `rejectReservedZovaNames` refuses it then.
     return tableExists(&db, "_zova_meta") catch false;
 }
 
