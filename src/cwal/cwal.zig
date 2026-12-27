@@ -10743,10 +10743,12 @@ pub const Conn = struct {
     /// `checkSchemas` in a read of its own. `Conflict`: a statement of an
     /// earlier transaction is still open, and SQLite goes on reading what
     /// that one reads, with the schemas of then; whether that is too old is
-    /// up to the caller's own check (`keepViews`).
+    /// up to the caller's own check (`keepViews`). While a statement writes,
+    /// SQLite could not end that read; the schemas were checked when it
+    /// started.
     fn settleMoved(conn: *Conn) Error!void {
         const moved = conn.schemasMoved();
-        if (moved == 0) return;
+        if (moved == 0 or conn.openWriter() != null) return;
         const all = conn.cut_mask;
         conn.cut_mask = moved;
         defer conn.cut_mask = all;
@@ -10756,6 +10758,7 @@ pub const Conn = struct {
     /// Before a transaction that declares only some members and then runs
     /// the caller's SQL: a name without a schema can mean a table of one it
     /// did not declare.
+    // badbox-ignore zig/autocommit-is-not-idle: `settleMoved` does nothing while a write runs
     pub fn checkEverySchema(conn: *Conn) Error!void {
         if (conn.mode != .cwal or fault.mutated("schema-unchecked")) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;

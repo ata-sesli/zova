@@ -163,6 +163,12 @@ fn openQuery(self: *Fixture) !void {
     try testing.expect(try self.open.?.step() == .row);
 }
 
+fn openTempWrite(self: *Fixture) !void {
+    try self.run(&self.a, "create temp table if not exists scratch(x)");
+    self.open = try self.a.sqlite_db.prepare("insert into temp.scratch values (0), (0) returning x");
+    try testing.expect(try self.open.?.step() == .row);
+}
+
 fn beginPreparable(self: *Fixture) !void {
     try self.a.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "default" } }} });
 }
@@ -216,6 +222,7 @@ const cases = [_]Case{
     .{ .name = "a write beside an open write", .start = openWrite, .act = write, .waits = true },
     .{ .name = "a question beside an open write", .start = openWrite, .act = ask(question), .waits = true },
     .{ .name = "a write beside an open query", .start = openQuery, .act = write, .waits = true },
+    .{ .name = "a write beside an open TEMP write", .start = openTempWrite, .act = write, .waits = true },
     .{ .name = "a question beside an open query", .start = openQuery, .act = ask(question), .reads = true },
     .{ .name = "preparable, writes the store, question", .start = beginPreparableBoth, .act = ask(question), .waits = true },
     .{ .name = "begin, write", .start = begin, .act = write },
