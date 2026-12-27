@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Error = @import("types.zig").Error;
 const wasm_opfs = @import("paths.zig").wasm_opfs;
+const emptied_file = @import("emptied_file.zig");
 const sqlite = @import("../sqlite.zig");
 const mapSqliteResultCode = @import("metadata.zig").mapSqliteResultCode;
 
@@ -210,6 +211,30 @@ pub fn canAccess(path: []const u8, options: std.Io.Dir.AccessOptions) bool {
     return true;
 }
 
+/// Fails with `err` when SQLite would delete the WAL or journal beside
+/// `path`, because the file there is empty (emptied_file.zig).
+pub fn refuseEmptied(path: []const u8, err: Error) Error!void {
+    var buffer: [emptied_file.max_len]u8 = undefined;
+    const side = emptied_file.sideFile(path, &buffer) orelse return;
+    setDetail(err, "{s} is empty, but {s} belongs to the database that was there and can hold its last commits; nothing was changed; put the database's own file back at {s} and leave {s} where it is", .{ path, side, path, side });
+    return err;
+}
+
+/// Open the database at `path`, which must exist already. A file without
+/// pages beside a WAL is `NotZovaDatabase` (`refuseEmptied`).
+// badbox-ignore zig/existing-file-opened-unchecked: this is the check
+pub fn openExisting(path: [:0]const u8, flags: sqlite.OpenFlags) Error!sqlite.Database {
+    try refuseEmptied(path, error.NotZovaDatabase);
+    return sqlite.Database.openWithFlags(path, flags);
+}
+
+/// Attach the store at `path`, which must exist already, as `openExisting`.
+// badbox-ignore zig/existing-file-opened-unchecked: this is the check
+pub fn attachExisting(db: *sqlite.Database, path: []const u8, schema_name: []const u8) Error!void {
+    try refuseEmptied(path, error.NotZovaDatabase);
+    try db.attachDatabase(path, schema_name);
+}
+
 /// The `file:` URI that opens `path` with `immutable=1`: no lock, no
 /// `-wal` or `-shm` read or created. Free it with `allocator`.
 pub fn immutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]u8 {
@@ -246,6 +271,7 @@ fn nativeImmutableUri(allocator: std.mem.Allocator, path: []const u8) Error![:0]
 
 /// Open `path` read-only with `immutable=1` (`immutableUri`).
 pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
+    try refuseEmptied(path, error.NotZovaDatabase);
     const uri = try immutableUri(std.heap.c_allocator, path);
     defer std.heap.c_allocator.free(uri);
     var raw: ?*sqlite.c.sqlite3 = null;

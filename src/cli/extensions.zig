@@ -14,6 +14,7 @@ const ExitCode = @import("common.zig").ExitCode;
 const ExtensionCommandArgs = @import("types.zig").ExtensionCommandArgs;
 const OutputFormat = @import("types.zig").OutputFormat;
 const argsContain = @import("parse.zig").argsContain;
+const beforeReport = @import("common.zig").beforeReport;
 const cli_json_version = @import("common.zig").cli_json_version;
 const defaultIo = @import("common.zig").defaultIo;
 const extensionUsageMessage = @import("parse.zig").extensionUsageMessage;
@@ -158,7 +159,13 @@ pub fn extensionCommand(
         .install => {
             const name = parsed.name.?;
             db.installExtension(name) catch |err| return readWriteErrorFormat(stderr, "extension-install", parsed.format, parsed.path.?, err, extensionErrorFormat);
-            var info = db.extensionInfo(allocator, name) catch |err| return extensionErrorFormat(stderr, "extension-install", parsed.format, err);
+            beforeReport();
+            // The extension is installed, whatever this read finds: another
+            // process can have dropped it (#796).
+            var info = db.extensionInfo(allocator, name) catch {
+                try writeExtensionMutationSuccess(stdout, parsed.format, "extension-install", parsed.path.?, name);
+                return ExitCode.ok;
+            };
             defer info.deinit(allocator);
             try writeExtensionInfo(stdout, parsed.format, "extension-install", parsed.path.?, info);
             return ExitCode.ok;

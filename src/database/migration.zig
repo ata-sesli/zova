@@ -657,7 +657,7 @@ pub const SourceLocks = struct {
     }
 
     fn lock(self: *SourceLocks, path: [:0]const u8) Error!void {
-        var db = try sqlite.Database.openWithFlags(path, .read_write);
+        var db = try @import("filesystem.zig").openExisting(path, .read_write);
         // The source keeps its bytes: closing copies no WAL into it.
         _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         errdefer db.deinit();
@@ -675,7 +675,7 @@ pub const SourceLocks = struct {
     /// waits for that one. In WAL mode no commit does, so it is refused.
     pub fn lockLegacy(self: *SourceLocks, path: [:0]const u8) Error!void {
         if (isReadOnlyWal(path)) return refuseReadOnly(path);
-        var db = try sqlite.Database.openWithFlags(path, .read_write);
+        var db = try @import("filesystem.zig").openExisting(path, .read_write);
         errdefer db.deinit();
         try setCheckpointOnClose(&db, false);
         try db.beginImmediate();

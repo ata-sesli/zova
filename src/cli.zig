@@ -13,6 +13,8 @@ pub const zova_exe_path = cli_options.zova_exe_path;
 pub const check_constraints = @import("cli/check_constraints.zig");
 /// The `integrity_check` of `check --deep`, exported for tests/cli.zig.
 pub const integrity = @import("cli/integrity.zig");
+/// Exported for the hook that tests/cli.zig sets.
+pub const common = @import("cli/common.zig");
 
 const CommandContext = @import("cli/types.zig").CommandContext;
 const ExitCode = @import("cli/common.zig").ExitCode;

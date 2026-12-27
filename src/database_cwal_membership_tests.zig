@@ -2554,3 +2554,97 @@ test "a bind or split whose store list cannot be read after the commit reports s
         try expectHealthy(&a);
     }
 }
+
+/// What another process, or another handle, does once a bind or split has
+/// found no store table and before it creates one (#798).
+const AtTable = struct {
+    var main: [:0]const u8 = undefined;
+    var other: [:0]const u8 = undefined;
+    var holder: ?*Database = null;
+    var outcome: ?anyerror!Outcome = null;
+
+    fn bindOther(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "bind-table") or outcome != null) return;
+        outcome = run();
+    }
+
+    fn run() anyerror!Outcome {
+        var child = try cwal_child.spawn(bindInChild, .{ main, other }, .{});
+        return cwal_child.outcome(&child);
+    }
+
+    fn bindInChild(main_path: [:0]const u8, other_path: [:0]const u8) !void {
+        var db = try Database.open(main_path);
+        defer db.deinit();
+        try db.bindNamedStore(.graph, "other", other_path);
+    }
+
+    fn holdWriteLock(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "bind-table")) return;
+        outcome = if (holder.?.exec("begin immediate; insert into t values (1)")) |_| Outcome.finished else |err| err;
+    }
+};
+
+test "the first bind and split of a database succeed when another process creates the store table first (#798)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.test_delay.point_hook = null;
+    for ([_]bool{ false, true }) |split| {
+        errdefer std.debug.print("split: {}\n", .{split});
+        var d = Dir.init();
+        defer d.deinit();
+        AtTable.main = try d.path("main.zova");
+        AtTable.other = try d.path("graphs.zova");
+        AtTable.outcome = null;
+        const objects = try d.path("objects.zova");
+        try zova.createGraphStore(AtTable.other);
+        var a = try Database.create(AtTable.main);
+        defer a.deinit();
+        if (split) _ = try a.putObject("old") else try zova.createObjectStore(objects);
+
+        cwal.test_delay.point_hook = AtTable.bindOther;
+        if (split) _ = try a.splitObjectStore(objects) else try a.bindObjectStore(objects);
+        cwal.test_delay.point_hook = null;
+        const other = AtTable.outcome orelse return error.PointNotReached;
+        try std.testing.expectEqual(Outcome.finished, try other);
+
+        try std.testing.expectEqual(@as(usize, 2), try storeCount(&a));
+        try std.testing.expectEqual(split, try a.hasObject(zova.objectId("old")));
+        try (try (try a.storeView(.graph, "other")).graphs()).createGraph("g");
+        try expectHealthy(&a);
+        var fresh = try Database.open(AtTable.main);
+        defer fresh.deinit();
+        try std.testing.expectEqual(@as(usize, 2), try storeCount(&fresh));
+        try expectHealthy(&fresh);
+    }
+}
+
+test "the first bind of a database is Busy while another handle keeps writing main, and can be repeated (#798)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.test_delay.point_hook = null;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const objects = try d.path("objects.zova");
+    try zova.createObjectStore(objects);
+    var a = try Database.create(main);
+    defer a.deinit();
+    try a.exec("create table t(x)");
+    try a.setBusyTimeout(20);
+    var w = try Database.open(main);
+    defer w.deinit();
+    AtTable.holder = &w;
+    AtTable.outcome = null;
+
+    cwal.test_delay.point_hook = AtTable.holdWriteLock;
+    const bound = a.bindObjectStore(objects);
+    cwal.test_delay.point_hook = null;
+    const held = AtTable.outcome orelse return error.PointNotReached;
+    try std.testing.expectEqual(Outcome.finished, try held);
+    try std.testing.expectError(error.Busy, bound);
+    try std.testing.expectEqual(@as(usize, 0), try storeCount(&a));
+
+    try w.exec("commit");
+    try a.bindObjectStore(objects);
+    try std.testing.expectEqual(@as(usize, 1), try storeCount(&a));
+    try expectHealthy(&a);
+}
