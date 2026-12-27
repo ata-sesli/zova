@@ -3666,6 +3666,200 @@ test "cli check and doctor change nothing in a replicated database whose -repl f
     }
 }
 
+/// The files in `dir`, less the ones a reader writes for its locks, to put
+/// back as an open database had them.
+const SavedFiles = struct {
+    arena: std.heap.ArenaAllocator,
+    files: std.ArrayList(struct { name: []const u8, data: []const u8 }) = .empty,
+
+    fn read(dir: std.Io.Dir) !SavedFiles {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var saved: SavedFiles = .{ .arena = .init(std.testing.allocator) };
+        errdefer saved.arena.deinit();
+        const allocator = saved.arena.allocator();
+        var walker = try dir.walk(allocator);
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or std.mem.endsWith(u8, entry.path, "-shm") or std.mem.indexOf(u8, entry.path, "-cwal-") != null) continue;
+            const name = try allocator.dupe(u8, entry.path);
+            try saved.files.append(allocator, .{ .name = name, .data = try dir.readFileAlloc(io, name, allocator, .unlimited) });
+        }
+        return saved;
+    }
+
+    fn restore(saved: *const SavedFiles, dir: std.Io.Dir) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| if (entry.kind == .file) try dir.deleteFile(io, entry.name);
+        for (saved.files.items) |file| try dir.writeFile(io, .{ .sub_path = file.name, .data = file.data });
+    }
+};
+
+test "cli commands refuse an empty file at the path of a database or store and keep its WAL (#792)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Windows does not let another reader copy every file of an open
+    // replicating database.
+    const replicated = [_]bool{ false, true };
+    for (replicated[0..if (@import("builtin").os.tag == .windows) 1 else 2]) |replicating| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buffers: [7][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const objects_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "objects.zova");
+        const vectors_path = try testingDbPath(&buffers[2], tmp.sub_path[0..], "vectors.zova");
+        const out_path = try testingDbPath(&buffers[3], tmp.sub_path[0..], "out.zova");
+        const other_path = try testingDbPath(&buffers[4], tmp.sub_path[0..], "other.zova");
+        const bootstrap_path = try testingDbPath(&buffers[5], tmp.sub_path[0..], "bootstrap");
+        {
+            var other = try zova.Database.create(other_path);
+            other.deinit();
+            try zova.createObjectStore(objects_path);
+            try zova.createVectorStore(vectors_path);
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.bindObjectStore(objects_path);
+            try db.bindVectorStore(vectors_path);
+            if (replicating) try db.enableReplication(.{});
+        }
+        var saved = saved: {
+            var db = try zova.Database.open(main_path);
+            defer db.deinit();
+            try db.begin();
+            try db.exec("create table t(x); insert into t values (1)");
+            _ = try db.putObject("in the WAL");
+            try db.createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+            try db.commit();
+            break :saved try SavedFiles.read(tmp.dir);
+        };
+        defer saved.arena.deinit();
+        var relocate_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+        const relocate = try std.fmt.bufPrint(&relocate_buffer, "object-store:default={s}", .{objects_path});
+        const objects_wal = try testingDbPath(&buffers[6], tmp.sub_path[0..], if (replicating) "objects.zova-zwal" else "objects.zova-wal");
+        const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const main_commands = [_][]const []const u8{
+            &.{ "zova", "info", main_path },
+            &.{ "zova", "info", "--json", main_path },
+            &.{ "zova", "stats", main_path },
+            &.{ "zova", "objects", main_path },
+            &.{ "zova", "object", main_path, id },
+            &.{ "zova", "chunks", main_path },
+            &.{ "zova", "chunk", main_path, id },
+            &.{ "zova", "vectors", main_path },
+            &.{ "zova", "vector-collection", main_path, "w" },
+            &.{ "zova", "graphs", main_path },
+            &.{ "zova", "graph", main_path, "g" },
+            &.{ "zova", "graph-node", main_path, "g", "n" },
+            &.{ "zova", "graph-neighbors", main_path, "g", "n" },
+            &.{ "zova", "graph-walk", main_path, "g", "n" },
+            &.{ "zova", "tables", main_path },
+            &.{ "zova", "check", main_path },
+            &.{ "zova", "check", "--deep", "--json", main_path },
+            &.{ "zova", "doctor", main_path },
+            &.{ "zova", "doctor", "--json", main_path },
+            &.{ "zova", "salvage", "--dry-run", main_path },
+            &.{ "zova", "salvage", "--dry-run", "--json", main_path },
+            &.{ "zova", "salvage", main_path, out_path },
+            &.{ "zova", "backup", main_path, out_path },
+            &.{ "zova", "backup", "--store-files", main_path, out_path },
+            &.{ "zova", "compact", main_path, out_path },
+            &.{ "zova", "compact", "--store-files", main_path, out_path },
+            &.{ "zova", "restore", main_path, out_path },
+            &.{ "zova", "restore", "--store-files", main_path, out_path },
+            &.{ "zova", "reclaim", main_path },
+            &.{ "zova", "replication", "enable", main_path },
+            &.{ "zova", "replication", "set", "--policy", "retain", main_path },
+            &.{ "zova", "replication", "disable", main_path },
+            &.{ "zova", "replication", "status", main_path },
+            &.{ "zova", "replication", "remint", main_path },
+            &.{ "zova", "replication", "token", main_path },
+            &.{ "zova", "replication", "produce", main_path },
+            &.{ "zova", "replication", "export", main_path, bootstrap_path },
+            &.{ "zova", "replication", "ack", main_path, "s", id[0..32], "1", "1" },
+            &.{ "zova", "replication", "forget", main_path, "s" },
+            &.{ "zova", "replication", "standby", "status", main_path },
+            &.{ "zova", "replication", "standby", "promote", main_path },
+            &.{ "zova", "tracking", "status", main_path },
+            &.{ "zova", "index", "build", main_path, "create index i on t(x)" },
+            &.{ "zova", "index", "resume", main_path, "i" },
+            &.{ "zova", "index", "cancel", main_path, "i" },
+            &.{ "zova", "index", "status", main_path },
+            &.{ "zova", "split", "--graphs", main_path, out_path },
+            &.{ "zova", "object-store", "bind", "--name", "more", main_path, other_path },
+            &.{ "zova", "object-store", "info", main_path },
+            &.{ "zova", "object-store", "unbind", main_path },
+            &.{ "zova", "vector-store", "info", main_path },
+            &.{ "zova", "vector-store", "unbind", main_path },
+            &.{ "zova", "graph-store", "info", main_path },
+            &.{ "zova", "graph-store", "unbind", main_path },
+            &.{ "zova", "relocate-stores", main_path, relocate },
+            &.{ "zova", "format", main_path },
+            &.{ "zova", "migrate", main_path, out_path },
+            &.{ "zova", "migrate", "--dry-run", main_path, out_path },
+            &.{ "zova", "extension", "list", main_path },
+            &.{ "zova", "extension", "info", main_path, "trgm" },
+            &.{ "zova", "extension", "check", main_path },
+            &.{ "zova", "extension", "drop", main_path, "trgm" },
+            &.{ "zova", "extension", "install", main_path, "trgm" },
+            &.{ "zova", "extension", "upgrade", main_path, "trgm" },
+            &.{ "zova", "extension", "rebuild", main_path, "trgm" },
+        };
+        const store_commands = [_][]const []const u8{
+            &.{ "zova", "info", objects_path },
+            &.{ "zova", "check", objects_path },
+            &.{ "zova", "doctor", objects_path },
+            &.{ "zova", "salvage", objects_path, out_path },
+            &.{ "zova", "backup", objects_path, out_path },
+            &.{ "zova", "format", objects_path },
+            &.{ "zova", "migrate", objects_path, out_path },
+            &.{ "zova", "object-store", "bind", other_path, objects_path },
+        };
+        for ([_][]const u8{ "main.zova", "objects.zova" }) |victim| {
+            const is_main = std.mem.eql(u8, victim, "main.zova");
+            for ([_][]const []const []const u8{ &main_commands, if (is_main) &.{} else &store_commands }) |commands| for (commands, 0..) |args, index| {
+                // The library's tests run both through every open.
+                const bytes: []const u8 = if (index % 2 == 0) "" else "\x00";
+                try saved.restore(tmp.dir);
+                try tmp.dir.writeFile(io, .{ .sub_path = victim, .data = bytes });
+                const before = try databaseFilesSha256(tmp.dir);
+                const store_before = try fileSha256(objects_path);
+                const wal_before = try fileSha256(objects_wal);
+                var result = try runCli(args);
+                defer result.deinit();
+                errdefer std.debug.print("{s} has {d} bytes, replicating: {}: {s} {s}\n{s}{s}\n", .{ victim, bytes.len, replicating, args[1], args[2], result.stdout, result.stderr });
+                if (std.mem.eql(u8, args[2], "bind") and std.mem.eql(u8, args[args.len - 1], objects_path)) {
+                    // The healthy database was open.
+                    try std.testing.expectEqual(store_before, try fileSha256(objects_path));
+                    try std.testing.expectEqual(wal_before, try fileSha256(objects_wal));
+                } else try std.testing.expectEqual(before, try databaseFilesSha256(tmp.dir));
+                if (std.mem.eql(u8, args[1], "format")) {
+                    // It reads the header without SQLite, and reports what it is.
+                    try expectCliCode(&result, 0);
+                    continue;
+                }
+                try expectCliCode(&result, 3);
+                // These end before they come to the empty file.
+                const elsewhere = std.mem.eql(u8, args[2], "standby") or
+                    (!is_main and std.mem.eql(u8, args[1], "migrate") and commands.ptr == &main_commands) or
+                    (!is_main and replicating and std.mem.eql(u8, args[1], "salvage") and commands.ptr == &main_commands);
+                if (elsewhere) continue;
+                const text = if (std.mem.indexOf(u8, result.stderr, "is empty, but") != null) result.stderr else result.stdout;
+                try expectContains(text, victim);
+                try expectContains(text, "is empty, but");
+                try expectContains(text, if (replicating) "-zwal belongs to the database" else "-wal belongs to the database");
+            };
+        }
+        try saved.restore(tmp.dir);
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        var rows = try db.prepare("select x from t");
+        defer rows.deinit();
+        try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
+        var object = try db.getObject(std.testing.allocator, zova.objectId("in the WAL"));
+        object.deinit(std.testing.allocator);
+        try std.testing.expect(try db.hasVectorCollection("w"));
+    }
+}
+
 /// One hash over the names and contents of the files in `dir`, less the
 /// ones a reader writes for its locks.
 fn databaseFilesSha256(dir: std.Io.Dir) ![32]u8 {

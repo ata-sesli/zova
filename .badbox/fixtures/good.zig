@@ -172,3 +172,8 @@ fn copySet(locks: *SourceLocks, source: *sqlite.Database, bindings: []const Bind
     try copyForwardMember(source, "main");
     for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
 }
+
+fn openStore(db: *sqlite.Database, path: [:0]const u8, schema: []const u8) Error!sqlite.Database {
+    try filesystem.attachExisting(db, path, schema);
+    return filesystem.openExisting(path, .read_only);
+}

@@ -134,3 +134,11 @@ fn copySet(source: *sqlite.Database, bindings: []const Binding) Error!void {
     try copyForwardMember(source, "main");
     for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
 }
+
+fn openStore(path: [:0]const u8) Error!sqlite.Database {
+    var db = try sqlite.Database.openWithFlags(path, .read_only);
+    try db.attachDatabase(path, "store");
+    errdefer db.deinit();
+    try db.exec("pragma query_only=on");
+    return db;
+}

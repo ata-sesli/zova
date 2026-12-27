@@ -460,6 +460,21 @@ rule zig/new-file-under-final-name for zig {
   }
 }
 
+# #792: an empty file stood at the path of a database or store. SQLite took it
+# for a new database and deleted the WAL beside it, with the commits in it.
+rule zig/existing-file-opened-unchecked for zig {
+  summary "An existing database file is opened without the check for an empty one"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(sqlite\\.Database\\.openWithFlags|(db|raw|source|destination)\\.attachDatabase)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "SQLite deletes the WAL beside an empty file; use filesystem.openExisting or attachExisting"
+    evidence "unchecked opens of an existing file"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -654,6 +669,14 @@ test zig/new-file-under-final-name "reports a schema written under the final nam
   expect findings 1
 }
 test zig/new-file-under-final-name "accepts an unfinished file that is published" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/existing-file-opened-unchecked "reports an existing file opened through SQLite" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/existing-file-opened-unchecked "accepts openExisting and attachExisting" {
   input "fixtures/good.zig"
   expect findings 0
 }
