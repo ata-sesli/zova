@@ -360,10 +360,22 @@ pub const Applier = struct {
         errdefer allocator.free(owned);
         var sidecar = try Sidecar.open(allocator, main_path);
         errdefer sidecar.close();
+        return openLocked(allocator, owned, sidecar, options) catch |err| {
+            // A promotion gave up the lock that this handle has now, and has
+            // renamed the standby's directory since: nothing is missing.
+            if (sidecar_module.exists(main_path) or cwal.fault.mutated("standby-renamed-told")) return err;
+            cwal.missing.len = 0;
+            return error.Busy;
+        };
+    }
+
+    /// The rest of `open`, with the standby's lock.
+    fn openLocked(allocator: std.mem.Allocator, main_path: [:0]u8, sidecar: Sidecar, options: Options) Error!Applier {
+        sidecar_module.crashPoint("standby-locked");
         var map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
         errdefer map.close();
         removeUnmapped(main_path, &map);
-        var applier: Applier = .{ .allocator = allocator, .main_path = owned, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
+        var applier: Applier = .{ .allocator = allocator, .main_path = main_path, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
         errdefer if (applier.conn) |conn| conn.close();
         try applier.openConn();
         // Under the gate `openConn` kept: the envelope after the record,
@@ -972,6 +984,7 @@ pub const Applier = struct {
             paths[i] = path;
             slots[i] = member.slot;
         }
+        sidecar_module.crashPoint("standby-opening");
         const conn = while (true) break cwal.Conn.open(paths[0..cut.len], .{
             .mode = .cwal,
             .role = .writer,
