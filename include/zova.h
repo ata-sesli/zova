@@ -2373,8 +2373,8 @@ typedef struct zova_store_move {
  * that the CWAL set whose main file is path opens again. Every store that is
  * missing must be in moves, and no other handle may have the set open
  * (ZOVA_BUSY). The call does not move, copy or delete a file; a store's
- * "-wal" file, if it has one, must be beside its new file. Calling it again
- * with the same moves changes nothing.
+ * "-wal" file, or "-zwal" with replication enabled, must be beside its new
+ * file if it has one. Calling it again with the same moves changes nothing.
  *
  * The present path of a store may be given too: that accepts a file which
  * was changed or replaced outside Zova, for which an open fails with

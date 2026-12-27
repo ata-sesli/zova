@@ -267,10 +267,14 @@ pub fn ensureStoreExists(role: []const u8, name: []const u8, path: []const u8) E
     };
 }
 
+/// How a message tells to move a store's file: its WAL can hold commits. A
+/// set with replication enabled, and a standby, name it `-zwal` (#820).
+pub const with_its_wal = "together with its -wal or -zwal file if it has one";
+
 /// The detail of `err`, an open refused because the store `name` of `role`
 /// has no file at `path`.
 pub fn missingStoreDetail(err: Error, role: []const u8, name: []const u8, path: []const u8) void {
-    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, together with its -wal file if it has one, or, on a CWAL set, save its new path with `zova relocate-stores`; if it is lost, restore a backup, copy what the other files hold with `zova salvage`, or give up the store and all its data with `zova drop-lost-stores`", .{ role, name, path });
+    filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s}; if the file was moved or renamed, put it back there, " ++ with_its_wal ++ ", or, on a CWAL set, save its new path with `zova relocate-stores`; if it is lost, restore a backup, copy what the other files hold with `zova salvage`, or give up the store and all its data with `zova drop-lost-stores`", .{ role, name, path });
 }
 
 /// Attach every bound store of main without validating any, and return their

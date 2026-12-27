@@ -217,9 +217,13 @@ fn commitAndDie(main: [:0]const u8) !void {
     test_child.exit(7);
 }
 
+/// The store's WAL, under the name it has with replication enabled or not.
 fn moveWal(set: *Set, names: [2][]const u8) !void {
     var buffers: [2][64]u8 = undefined;
-    try set.rename(try std.fmt.bufPrint(&buffers[0], "{s}-wal", .{names[0]}), try std.fmt.bufPrint(&buffers[1], "{s}-wal", .{names[1]}));
+    for ([_][]const u8{ "-wal", cwal_set.hidden_wal_suffix }) |suffix| {
+        if (set.rename(try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ names[0], suffix }), try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ names[1], suffix }))) |_| return else |err| if (err != error.FileNotFound) return err;
+    }
+    return error.FileNotFound;
 }
 
 test "a relocation killed at every CWAL event saves all paths or none, and the same call repairs the set" {
@@ -454,6 +458,60 @@ test "#820 a relocation killed before its checkpoint, with the stores put back: 
     }
 }
 
+test "#820 the stores of a replicating set, moved as the messages say, keep a commit that only their WALs have" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]enum { missing, relocate, move }{ .missing, .relocate, .move }) |way| {
+        var set = try Set.init();
+        defer set.deinit();
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try db.enableReplication(.{});
+        }
+        var writer = try test_child.spawn(commitStoreAndDie, .{set.main}, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try writer.wait());
+        // Moved without its WAL, the store would lose the commit.
+        try set.tmp.dir.access(testing.io, "stores/images.zova" ++ cwal_set.hidden_wal_suffix, .{});
+        for (moved_names) |names| try putBack(&set, names);
+        const moves = try movesOf(&set);
+        // Main's WAL still has a commit that needs the store.
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+        try expectBothWals(filesystem.takeDetail(error.CommitSetNeedsRepair));
+        if (way == .missing) {
+            for (moved_names) |names| try putBack(&set, .{ names[1], names[0] });
+            try expectAlone(&set, 0, &moves);
+            continue;
+        }
+
+        var child = try test_child.spawn(relocateBoth, .{ set.main, moves[0].path, moves[1].path }, .{ .env = &.{.{ "CWAL_KILL", "relocate-committed" }} });
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+        for (moved_names) |names| try putBack(&set, .{ names[1], names[0] });
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+        try expectRelisted("object_store \"default\"", set.objects, moves[0].path, true);
+        switch (way) {
+            .missing => unreachable,
+            .relocate => _ = try Database.relocateStores(set.main, &.{ .{ .kind = .object, .path = set.objects }, .{ .kind = .vector, .name = "images", .path = set.images } }, .{}),
+            .move => for (moved_names) |names| try putBack(&set, names),
+        }
+        try expectAlone(&set, if (way == .relocate) 0 else 2, &moves);
+    }
+}
+
+/// The commit of `commitStoreAndDie` is there.
+fn expectAlone(set: *Set, new: usize, moves: *const [2]StoreMove) !void {
+    try testing.expectEqual(State{ .new = new, .committed = false }, try stateOf(set, moves));
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try testing.expect(try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("alone"));
+}
+
+/// A message that tells to move a file names its WAL as every set names it.
+fn expectBothWals(detail: ?[]const u8) !void {
+    const text = detail orelse return error.TestUnexpectedResult;
+    errdefer std.debug.print("detail: {s}\n", .{text});
+    try testing.expect(std.mem.indexOf(u8, text, "together with its -wal or -zwal file") != null);
+}
+
 fn putBack(set: *Set, names: [2][]const u8) !void {
     try set.rename(names[0], names[1]);
     moveWal(set, names) catch |err| if (err != error.FileNotFound) return err;
@@ -467,7 +525,8 @@ fn expectRelisted(store: []const u8, old: []const u8, new: []const u8, free: boo
     for ([_][]const u8{ store, std.fs.path.basename(old), std.fs.path.basename(new), "zova relocate-stores", "nothing was changed" }) |part| {
         try testing.expect(std.mem.indexOf(u8, detail, part) != null);
     }
-    try testing.expectEqual(free, std.mem.indexOf(u8, detail, "or move the store to the saved path") != null);
+    try testing.expectEqual(free, std.mem.indexOf(u8, detail, "is the store's newest one and not an older copy, move it to the saved path") != null);
+    if (free) try expectBothWals(detail);
 }
 
 /// Child: have the set open until told to end.

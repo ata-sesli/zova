@@ -505,7 +505,7 @@ fn missingStore(path: []const u8, schema: ?[]const u8) Error {
     const found = blk: {
         const named = schema orelse {
             paths.ensurePathExists(path) catch |err| {
-                filesystem.setDetail(err, "the standby's store file {s} is missing; put it back there, together with its -wal file if it has one, or create this standby again from a new export", .{path});
+                filesystem.setDetail(err, "the standby's store file {s} is missing; put it back there, " ++ bound_stores.with_its_wal ++ ", or create this standby again from a new export", .{path});
                 return err;
             };
             break :blk {};
@@ -688,7 +688,7 @@ fn relistedDetail(schema: []const u8) void {
     const args = .{ new, store.role, store.name, old };
     if (filesystem.canAccess(new, .{})) {
         filesystem.setDetail(error.CommitSetNeedsRepair, format, args);
-    } else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ ", or move the store to the saved path, together with its -wal file if it has one", args);
+    } else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ ", or, if the file at its path before that is the store's newest one and not an older copy, move it to the saved path, " ++ bound_stores.with_its_wal, args);
 }
 
 /// The message for a read-write open refused because every writer slot is

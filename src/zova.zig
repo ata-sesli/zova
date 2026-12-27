@@ -1949,7 +1949,8 @@ pub const Database = struct {
     /// so that the CWAL set whose main file is `path` opens again. Every
     /// store that is missing must be in `moves`, and no other handle may have
     /// the set open (`Busy`). The files are not moved, copied or deleted;
-    /// each store's `-wal`, if it has one, must be beside its new file.
+    /// each store's `-wal`, or `-zwal` with replication enabled, must be
+    /// beside its new file if it has one.
     /// Calling it again with the same moves changes nothing.
     ///
     /// The present path of a store accepts a file that was changed or replaced

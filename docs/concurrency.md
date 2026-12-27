@@ -352,7 +352,7 @@ the call moved is looked for at its former path. Then name its new path with
 
 Check first that the file is lost, and not on a disk that is not mounted: Zova
 cannot tell the difference. If the file comes back later, the set ignores it.
-Files that were left beside the lost one, such as a `-wal` file, stay there;
+Files that were left beside the lost one, such as a `-wal` or `-zwal` file, stay there;
 remove them yourself, or move them away before you create a store at that path.
 
 #### Prepared transactions of a lost store
