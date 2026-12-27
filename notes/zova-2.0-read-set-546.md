@@ -141,13 +141,21 @@ view, and that is not always so on main today:
   that pin the members otherwise do. A schema change committed *before* `begin`
   can then be missing from an empty `PRAGMA` answer, or lead a name lookup to
   the wrong member.
-- A *declared* transaction does the same for the members of its footprint, also
-  with no other commit in progress.
+- A *declared* transaction that writes does the same for the members of its
+  footprint, also with no other commit in progress. So do `beginImmediate`, a
+  `begin` beside an open write, and a single write statement.
+- A name can then lead to the wrong table. Handle 1 knows only `v` in the store.
+  Handle 2 creates `main.v`. Handle 1 runs `insert into v …`: the row goes into
+  the store's `v`, although `main.v` now comes first. After an ordinary `begin`
+  it goes into `main.v`.
 - A `PRAGMA` prepared before `begin` and run inside keeps its empty answer in
   all these cases, because SQLite does not expire it (by reading).
 
 The commit then succeeds on an outdated answer, today and with rule 4. #546 does
-not make this worse, but rule 4 is complete only once it is fixed.
+not make this worse, but rule 4 is complete only once it is fixed. The fix has to
+cover the snapshot open, declared begins and single writes. A joined
+transaction's counter starts at the write statement, so the schema must be right
+at that moment too.
 
 A schema change is rare, and today it causes the same `Conflict`. A `Conflict`
 too many is possible: a transaction on main fails when another handle creates a
@@ -254,11 +262,22 @@ A prepare itself is none, since it never becomes visible.
      `Conflict`, never `CommitSetBroken`, also if its own death check made the
      fence. The next `begin` recovers it.
 
-**A `begin` while a write statement is still open** (`insert … returning`
-outside a transaction, `joinWrite`) goes on as that statement's transaction, and
-counts only the members it touched, today as well. It becomes a partial
-transaction from then on. Its counter is the one from the start of the
-statement.
+**What joins an open write statement** (`insert … returning` outside a
+transaction) goes on as that statement's transaction, and counts only the
+members it touched, today as well. SQLite cannot read a member without the lock
+that marks it as touched, and the verification session confirmed this with runs.
+For rule 4:
+
+- Every such commit is partial: also when a query or another write joins, and
+  not only after a `begin` (`joinWrite`). Its counter is the one from the start
+  of the first statement.
+- `beginImmediate` beside an open write must not end in `Conflict` at its
+  commit. So it compares the counter when it takes its reservations
+  (`reserveAll`), and returns `Conflict` there.
+- After a rollback with the write still open (`keepOpenWrite`), the counter of
+  the rolled-back transaction stays. A new one would hide a change.
+- If it changed a schema itself, it counts every member, like a transaction from
+  `begin`.
 
 **Which commits changed a schema:** the hook compares each written member's
 schema cookie (`sqlite3BtreeGetMeta`, through a small function in
@@ -373,7 +392,9 @@ runs the death check first, as today.
    bind as T2, which must wait or fail with `Busy` at its begin. T1 killed after
    all its members published, then T2, a reader, and the recovery of T1: once
    completed, once rolled back; the same with a commit that fails instead of a
-   kill. `begin` beside an open `insert … returning`, then an empty `PRAGMA`.
+   kill. Beside an open `insert … returning`: an empty `PRAGMA` with nothing else,
+   after `begin`, after `beginImmediate`, and with a rollback in between. The
+   wrong-table steps above for a single write, `beginImmediate` and `begin`.
    What must still work: `create temp table` in a transaction gives no other
    transaction a `Conflict`; a single `create table` succeeds beside continuous
    writers of another store, and beside an open transaction that wrote there; a
