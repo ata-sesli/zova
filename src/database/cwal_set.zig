@@ -93,6 +93,14 @@ const Members = struct {
         }
     }
 
+    fn same(self: *const Members, other: *const Members) bool {
+        if (self.len != other.len or self.pending != other.pending or self.replication != other.replication or self.missing != other.missing or self.rows_unread != other.rows_unread) return false;
+        for (0..self.len) |i| {
+            if (self.slots[i] != other.slots[i] or !std.mem.eql(u8, self.paths[i], other.paths[i]) or !std.mem.eql(u8, self.schemas[i], other.schemas[i])) return false;
+        }
+        return true;
+    }
+
     fn add(self: *Members, path: []const u8, schema: []const u8, slot: u8) Error!void {
         if (self.len == max_set_members) return error.BoundStoreInvalid;
         const owned_path = try allocator.dupeSentinel(u8, path, 0);
@@ -544,7 +552,9 @@ pub fn walPath(buffer: []u8, path: []const u8) Error![:0]u8 {
 /// file is read through the CWAL VFS, which undoes its page-1 transform;
 /// SQLite's unix VFS would refuse it as not a database.
 pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
-    if (!try isProtected(path)) return filesystem.openImmutable(path);
+    const protected = try isProtected(path);
+    hit("read-file");
+    if (!protected) return filesystem.openImmutable(path);
     const uri = try filesystem.immutableUri(allocator, path);
     defer allocator.free(uri);
     return openThroughVfs(uri, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI);
@@ -735,6 +745,118 @@ fn prepareFileDetail(path: []const u8, xid: *const cwal.Xid, comptime problem: [
     filesystem.setDetail(error.CommitSetNeedsRepair, "the prepare file {s} " ++ problem ++ "; its transaction is still prepared: restore the file instead of retrying, and do not salvage the database to get past this, since a salvage drops every prepared transaction", .{file});
 }
 
+/// What an open read of the set before it had the gate (#791). Another
+/// handle can bind or relocate a store, switch replication or promote the
+/// standby in between, and close. `cwal.Conn.open` asks again under the gate.
+const Unlocked = struct {
+    path: [:0]const u8,
+    is_standby: bool,
+    routing: ?*store_routing.Routing,
+    members: *const Members,
+    look: *Look,
+
+    fn current(context: *anyopaque) bool {
+        const self: *const Unlocked = @ptrCast(@alignCast(context));
+        self.look.confirmed = true;
+        return self.unchanged() catch false;
+    }
+
+    /// An error means a change: the open that starts again meets it too, and
+    /// reports it.
+    fn unchanged(self: *const Unlocked) Error!bool {
+        // A standby's members are its applier's (`standbyListMoved`), until
+        // it is promoted.
+        if (self.is_standby) return replication_sidecar.exists(self.path) and !standby.promoting(self.path);
+        const routing = self.routing.?;
+        const node = try store_routing.readNodeState(self.path);
+        if (!node_state.same(if (node) |*n| n else null, routing.node)) return false;
+        var members = try listedMembers(self.path, routing);
+        defer members.deinit();
+        return members.same(self.members);
+    }
+};
+
+/// What an open reads before it has the gate can be half of a change that
+/// another handle is making, and fail for that reason alone. So the caller of
+/// `open` reads again after such an error, this time while nobody can change
+/// the set (`hold`), and believes only that second error.
+pub const Look = struct {
+    gate: c_int = -1,
+    /// An error of the open now is one of the set: it was read under the
+    /// gate, here or by `cwal.Conn.open`.
+    confirmed: bool = false,
+
+    /// Wait until no handle holds the set of `path` alone, and keep the gate,
+    /// without which none can begin to, until `release`. False if this
+    /// process cannot: the set has no such files, or they are not writable.
+    pub fn hold(self: *Look, path: []const u8) bool {
+        if (!available or mutated("open-error-unconfirmed")) return false;
+        self.confirmed = true;
+        const os = cwal.os;
+        const gate = openLockFile(path, "gate") orelse return false;
+        const alive = openLockFile(path, "alive") orelse {
+            os.close(gate);
+            return false;
+        };
+        defer os.close(alive);
+        while (true) {
+            os.lockFile(gate, .exclusive, .wait) catch break;
+            os.lockFile(alive, .shared, .no_wait) catch |err| {
+                if (err != error.Busy) break;
+                // That handle needs the gate to finish.
+                os.unlockFile(gate);
+                os.sleepUs(1000);
+                continue;
+            };
+            self.gate = gate;
+            return true;
+        }
+        os.close(gate);
+        return false;
+    }
+
+    /// `open` takes the gate itself.
+    pub fn release(self: *Look) void {
+        if (available and self.gate >= 0) cwal.os.close(self.gate);
+        self.gate = -1;
+    }
+
+    fn openLockFile(path: []const u8, name: []const u8) ?c_int {
+        var buffer: [std.c.PATH_MAX]u8 = undefined;
+        const file = std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-{s}", .{ path, name }, 0) catch return null;
+        return cwal.os.open(file, .{ .access = .read_write }) catch null;
+    }
+
+    /// Whether the open that failed with `err` starts again.
+    pub fn again(self: *Look, path: []const u8, err: OpenError) bool {
+        self.release();
+        // `Busy` says nothing about the set, and may have taken the whole
+        // busy timeout.
+        if (err == error.Busy) return false;
+        if (err != error.OpenAgain) {
+            if (self.confirmed or !self.hold(path)) return false;
+            filesystem.clearDetail();
+            return true;
+        }
+        self.confirmed = false;
+        if (available) cwal.os.sleepUs(1000);
+        return true;
+    }
+};
+
+/// Main's member list before the open.
+fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Error!Members {
+    return readMembers(path, routing) catch |err| switch (err) {
+        // A crash during a checkpoint of main leaves its database file torn
+        // until the next checkpoint. Open with main alone: an opener that
+        // finds no other handle adds the stores main lists through its WAL
+        // before recovery (`cwal.Conn.addWalListed`); another opener attaches
+        // the page's members after the open (`reconcileOpen`).
+        error.Corrupt => try mainOnly(path),
+        else => return err,
+    };
+}
+
 /// How often a standby reader recovers again after finding itself alone
 /// (`open`) before it gives up with `Busy`.
 const max_standby_open_attempts = 100;
@@ -770,17 +892,35 @@ fn markerFloor(routing: ?*store_routing.Routing) u64 {
     return node.marker_floor;
 }
 
+/// `OpenAgain`: another handle holds the set alone, or changed what this open
+/// had read. `zova.Database` starts its open again (`Look.again`).
+pub const OpenError = Error || error{OpenAgain};
+
 /// With `relocation`, its moves' files take the place of the recorded ones,
 /// for as long as the handle is open (relocate.zig).
-pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation) Error!*Conn {
+pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, look: *Look) OpenError!*Conn {
     if (!available) return error.UnsupportedZovaVersion;
-    open_detail = null;
-    ensureRegistered();
     // A replication standby (#363): read-only handles follow its applier
     // (R4, R5). A read-write open was refused before (`ReplicationStandby`).
     const is_standby = options.read_only and replication_sidecar.exists(path);
+    return openSet(path, options, relocation, look, is_standby) catch |err| {
+        // A promotion moves the files whose names this open has read. The
+        // one that starts again is `Busy` until they are, then opens the
+        // new set.
+        if (is_standby and err != error.Busy and !mutated("standby-error-unconfirmed") and (standby.promoting(path) or !replication_sidecar.exists(path))) return error.OpenAgain;
+        return err;
+    };
+}
+
+fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relocation, look: *Look, is_standby: bool) OpenError!*Conn {
+    open_detail = null;
+    ensureRegistered();
     // A standby being promoted (#365) opens no reader until it is a set.
     if (is_standby and standby.promoting(path)) return error.Busy;
+    // Test point: a reader found a standby and has read nothing of it yet.
+    if (is_standby) cwal.test_delay.hit("standby-found");
+    // A standby's reader may recover it, which takes the gate.
+    if (is_standby) look.release();
     // The set's routing, read once (G9) and kept with the connection.
     var routing: ?*store_routing.Routing = if (is_standby) null else try store_routing.load(path);
     defer if (routing) |r| r.deinit();
@@ -795,16 +935,9 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
         // until its own handle has the set open (`recoverForReader`).
         var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
         defer if (recovery) |*applier| applier.close();
-        var members = if (is_standby) try standbyMembers(path) else readMembers(path, routing.?) catch |err| switch (err) {
-            // A crash during a checkpoint of main leaves its database file torn
-            // until the next checkpoint. Open with main alone: an opener that
-            // finds no other handle adds the stores main lists through its WAL
-            // before recovery (`cwal.Conn.addWalListed`); another opener attaches
-            // the page's members after the open (`reconcileOpen`).
-            error.Corrupt => try mainOnly(path),
-            else => return err,
-        };
+        var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?);
         defer members.deinit();
+        var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
         // record, and has not opened yet.
         if (is_standby) cwal.test_delay.hit("standby-members");
@@ -834,12 +967,15 @@ pub fn open(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Rel
             .ctr_floor = markerFloor(routing),
             .missing = members.missing,
             .relocation = if (relocation) |r| &r.engine else null,
+            .current = .{ .context = &unlocked, .check = Unlocked.current },
             .peek = if (is_standby) null else peekStore,
             .shares = if (is_standby) null else sharesStore,
             .rows_unread = members.rows_unread,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
+        look.release();
         const opened = cwal.Conn.open(member_paths[0..members.len], cwal_options) catch |err| {
+            if (err == error.OpenAgain) return error.OpenAgain;
             // An apply changed the standby's members after this handle read
             // its list, and may have removed a listed store's file since
             // (#594): list them again.

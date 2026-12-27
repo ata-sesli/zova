@@ -221,6 +221,17 @@ pub fn encodedLen(state: *const State) usize {
     return n;
 }
 
+/// Whether `a` and `b` are the same state, or both none.
+pub fn same(a: ?*const State, b: ?*const State) bool {
+    if (a == null or b == null) return a == null and b == null;
+    const len = encodedLen(a.?);
+    if (len != encodedLen(b.?)) return false;
+    var buffers: [2][max_file_len]u8 = undefined;
+    encode(a.?, buffers[0][0..len]);
+    encode(b.?, buffers[1][0..len]);
+    return std.mem.eql(u8, buffers[0][0..len], buffers[1][0..len]);
+}
+
 /// Encode `state` into `out`, which holds `encodedLen(state)` bytes.
 pub fn encode(state: *const State, out: []u8) void {
     std.debug.assert(out.len == encodedLen(state));
