@@ -642,6 +642,7 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
 
     try ensureSourcePathExists(source_path);
 
+    try filesystem.refuseEmptied(source_path, error.NotZovaDatabase);
     var source = try sqlite.Database.open(source_path);
     defer source.deinit();
 
@@ -690,7 +691,7 @@ pub fn openForLogicalInspection(path: [:0]const u8) Error!Database {
     try ensureSourcePathExists(path);
     try commit_protocol.refuseRawFlag(path);
 
-    var raw = try sqlite.Database.openWithFlags(path, .read_only);
+    var raw = try filesystem.openExisting(path, .read_only);
     errdefer raw.deinit();
     try commit_protocol.refuseSqliteFlag(&raw);
     try enableForeignKeys(&raw);
@@ -914,7 +915,7 @@ pub fn migrateDatabaseInternal(
         }
 
         // Plan from the locked stable state.
-        try collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count);
+        collectMigrationBindings(allocator, source_path, access, &bindings, &binding_count) catch |err| return migration_impl.damagedSource(err, source_path, null);
         if (access == .immutable) {
             for (bindings[0..binding_count]) |binding| try migration_impl.requireEmptyWal(binding.store_path);
         }
@@ -964,6 +965,7 @@ pub fn migrateDatabaseInternal(
             try copyForwardMember(&main_copy_source, main_staging.?, options.progress, .main, 0);
             if (fault_hook) |hook| try hook(.after_main_copy);
         }
+        try migration_impl.checkStagedCopy(main_staging.?, source_path, options.verify);
         {
             var staged = try sqlite.Database.open(main_staging.?);
             defer staged.deinit();
@@ -984,6 +986,7 @@ pub fn migrateDatabaseInternal(
             defer store_source.deinit();
             try copyForwardMember(&store_source, binding.staging_path, options.progress, member, slot);
             if (fault_hook) |hook| try hook(.after_store_copy);
+            try migration_impl.checkStagedCopy(binding.staging_path, binding.store_path, options.verify);
             var staged = try sqlite.Database.open(binding.staging_path);
             defer staged.deinit();
             try runMigrationsToCurrentReporting(&staged, options.progress, member, slot);
@@ -1080,10 +1083,11 @@ fn migrateOpfsStaging(
         if (binding_count != 0) return error.BoundStoreInvalid;
         try preflightMigrationSet(source_path, .read_only, source_format_version, bindings[0..0]);
 
-        var copy_source = try sqlite.Database.openWithFlags(source_path, .read_only);
+        var copy_source = try filesystem.openExisting(source_path, .read_only);
         defer copy_source.deinit();
         try copyForwardMember(&copy_source, destination_path, options.progress, .main, 0);
     }
+    try migration_impl.checkStagedCopy(destination_path, source_path, options.verify);
     {
         var staged = try sqlite.Database.open(destination_path);
         defer staged.deinit();
@@ -1442,7 +1446,10 @@ pub const Database = struct {
 
     /// Open an unfinished copy, which is not a CWAL set yet, to verify it.
     fn openUnfinishedCopy(path: [:0]const u8, registry: ExtensionRegistry) Error!Database {
-        return openPathAs(path, .{ .read_only = true }, registry, .enforce, .read);
+        var db = try openPathAs(path, .{ .read_only = true }, registry, .enforce, .read);
+        errdefer db.deinit();
+        try migration_impl.acceptAnyCollation(&db.sqlite_db);
+        return db;
     }
 
     /// Open a database file of any name. `without_cwal` says what to do with
@@ -1677,7 +1684,7 @@ pub const Database = struct {
         else if (without_cwal == .salvage)
             try cwal_set.openForSalvage(path)
         else
-            try sqlite.Database.openWithFlags(path, flags);
+            try filesystem.openExisting(path, flags);
         var raw_open = true;
         // A refused open, such as a 1.x database that needs migration, must
         // leave the files as they were: no checkpoint at close.
@@ -4713,8 +4720,13 @@ pub const Database = struct {
         try self.rejectBoundStoreId(store_id_alloc);
         var bound_set_id: [64]u8 = undefined;
         randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
+        inline for (.{ "bound_set_id", comptime kind.epochKey() }, .{ @as([]const u8, &bound_set_id), "0" }) |key, value| {
+            setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), key, value) catch |err| {
+                // SQLite's message does not say which file is damaged (#466).
+                if (err == error.Corrupt) filesystem.setDetail(err, "the {s} of the store {s} cannot be written: {s}; nothing was bound", .{ key, path, self.sqlite_db.errorMessage() });
+                return err;
+            };
+        }
         try insertBoundStoreRowAt(&self.sqlite_db, kind, name, slot, stored_path, store_id_alloc, &bound_set_id);
         try self.sqlite_db.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
         if (mode == .split) {
@@ -6473,6 +6485,7 @@ fn verifyOperationalCopyReporting(path: [:0]const u8, registry: ExtensionRegistr
     var db = try Database.openWithOptionsAndExtensions(path, .{ .read_only = true }, registry);
     defer db.deinit();
 
+    try migration_impl.acceptAnyCollation(&db.sqlite_db);
     try verifyCurrentDatabase(&db, progress);
 }
 

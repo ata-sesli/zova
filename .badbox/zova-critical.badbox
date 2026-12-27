@@ -443,6 +443,23 @@ rule zig/migration-store-unlocked for zig {
   }
 }
 
+# #799: the step to format 11 copied the rows of a damaged table into a new one
+# and dropped the indexes that showed the loss, before anything checked the copy.
+rule zig/migration-steps-unchecked for zig {
+  summary "Format steps run on a copy that was not checked for damage"
+  find code(args...) `runMigrationsToCurrentReporting(args)`
+  where group lacks any {
+    code(checked...) `migration_impl.checkStagedCopy(checked)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A step that rebuilds a table loses the rows of a damaged one without an error; call `checkStagedCopy` before the first step"
+    evidence "format steps on an unchecked copy"
+  }
+}
+
 # #760: a store file got its schema under its final name. A process death left a
 # half-made file there, which no open accepted and no create replaced.
 rule zig/new-file-under-final-name for zig {
@@ -457,6 +474,36 @@ rule zig/new-file-under-final-name for zig {
     severity warning
     message "A killed process leaves a half-made file at the final name; write to `CopyFiles.main.unfinished` and publish it"
     evidence "schemas written without an unfinished file"
+  }
+}
+
+# #792: an empty file stood at the path of a database or store. SQLite took it
+# for a new database and deleted the WAL beside it, with the commits in it.
+rule zig/existing-file-opened-unchecked for zig {
+  summary "An existing database file is opened without the check for an empty one"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(sqlite\\.Database\\.openWithFlags|(db|raw|source|destination)\\.attachDatabase)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "SQLite deletes the WAL beside an empty file; use filesystem.openExisting or attachExisting"
+    evidence "unchecked opens of an existing file"
+  }
+}
+
+# #796: after a bind the CLI read the store's information and unwrapped it.
+# Another process had unbound the store, so a finished bind ended in a panic.
+rule zig/bound-store-assumed for zig {
+  summary "A store is assumed to be bound still"
+  find code(callee, args...) `(try callee(args)).?`
+  where text(callee) matches "(namedStoreInfo|bound(Object|Vector|Graph)Store)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Another process can unbind the store at any time; handle null"
+    evidence "store information unwrapped without a check"
   }
 }
 
@@ -649,11 +696,35 @@ test zig/savepoint-on-copy-source "accepts a copy inside the caller's transactio
   input "fixtures/good.zig"
   expect findings 0
 }
+test zig/migration-steps-unchecked "reports steps on an unchecked copy" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-steps-unchecked "accepts steps after the check" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
 test zig/new-file-under-final-name "reports a schema written under the final name" {
   input "fixtures/bad.zig"
   expect findings 1
 }
 test zig/new-file-under-final-name "accepts an unfinished file that is published" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/existing-file-opened-unchecked "reports an existing file opened through SQLite" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/existing-file-opened-unchecked "accepts openExisting and attachExisting" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/bound-store-assumed "reports store information unwrapped after a bind" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/bound-store-assumed "accepts a check for null" {
   input "fixtures/good.zig"
   expect findings 0
 }

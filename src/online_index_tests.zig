@@ -453,6 +453,59 @@ test "online index: batch sizes from one entry to the whole table" {
     }
 }
 
+test "online index: a batch ends right for every size of backlog, ties and an exhausted run (#459)" {
+    // Test builds compare each batch's selection with a sort of both
+    // sources (`checkSelection`); here every way to choose it is taken.
+    const n = 4;
+    for ([_]i64{ 0, 1, n - 1, n, n + 1, 3 * n }) |k| {
+        for ([_]bool{ false, true }) |resumed| {
+            errdefer std.debug.print("{d} pending entries, resumed {}\n", .{ k, resumed });
+            var m = try Conn.memory();
+            defer m.deinit();
+            try m.db.exec(ddl(.ipk));
+            try m.db.exec("with recursive s(i) as (select 1 union all select i + 1 from s where i < 20) insert into t select i, i, printf('m%02d', i), 0 from s");
+            const options: online.Options = .{ .initial_batch = n, .min_batch = n, .max_batch = n };
+            var build = (try online.Build.start(testing.allocator, m.db, m.tracker, "CREATE INDEX ix ON t(b)", options)).?;
+            defer build.deinit();
+            // The first batch ends at m05.
+            try testing.expect(!try build.step());
+            // k entries between m05 and m06, then rows whose entry stays
+            // what it is in the run, at and beside the next bounds.
+            try m.execf("with recursive s(i) as (select 1 union all select i + 1 from s where i < {d}) insert into t select 100 + i, i, printf('m05x%02d', i), 0 from s where i <= {d}", .{ k, k });
+            try m.db.exec("update t set a = -a, b = b where id in (6, 8, 9, 10, 12, 13)");
+            if (resumed) {
+                const stopped = build;
+                build = try online.Build.resumeBuild(testing.allocator, m.db, m.tracker, "ix", options);
+                stopped.deinit();
+            }
+            var steps: usize = 0;
+            var pending_only = false;
+            while (steps < 2) : (steps += 1) {
+                try testing.expect(!try build.step());
+                pending_only = pending_only or build.last.popped == n;
+                try testing.expect(try integrityOk(m.db));
+            }
+            // After a resume the k entries are in the new run instead.
+            if (!resumed) try testing.expectEqual(k > 2 * n, pending_only);
+            // Entries after the run's last, so that the run ends first.
+            try m.db.exec("with recursive s(i) as (select 1 union all select i + 1 from s where i < 10) insert into t select 200 + i, i, printf('z%02d', i), 0 from s");
+            while (!try build.step()) try testing.expect(try integrityOk(m.db));
+            try testing.expect(build.last.popped > 0 and build.last.popped == build.last.entries);
+            try testing.expect(try integrityOk(m.db));
+            try testing.expect(try equalsOffline(&m, .{ .name = "backlog", .shape = .ipk, .cols = "b" }));
+        }
+    }
+    // Small batches of every shape, whose entries often stay the same.
+    for (specs) |spec| {
+        for ([_]u32{ 1, 2, 3, 5 }) |batch| {
+            testing.expect(try runScenario(spec, .{ .batch = batch, .rows = 150, .writes = 8, .seed = 20 + batch, .resume_every = if (batch == 3) 4 else 0 })) catch |err| {
+                std.debug.print("spec {s} batch {d} failed\n", .{ spec.name, batch });
+                return err;
+            };
+        }
+    }
+}
+
 test "online index: empty table and IF NOT EXISTS" {
     var m = try Conn.memory();
     defer m.deinit();
@@ -1268,6 +1321,9 @@ test "online index: other connections parse every coverage and maintain it" {
 
 test "online index: mutations are detected" {
     const cases = [_]struct { mutation: online.Mutation, spec: Spec }{
+        .{ .mutation = .merge_one_step, .spec = specs[2] },
+        // A batch must end at a changed row whose entry is what it was.
+        .{ .mutation = .merge_tie_below, .spec = specs[2] },
         .{ .mutation = .desc_predicate, .spec = specs[0] },
         .{ .mutation = .desc_predicate, .spec = specs[8] },
         .{ .mutation = .skip_consume, .spec = specs[1] },

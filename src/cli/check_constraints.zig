@@ -2,7 +2,7 @@
 //! (#526).
 //!
 //! SQLite drops a table's CHECK constraints when it loads the schema of a
-//! read-only database (`sqlite3AddCheckConstraint`), so the `quick_check` of
+//! read-only database (`sqlite3AddCheckConstraint`), so SQLite's own check in
 //! `check --deep` and `doctor`, which open read-only, cannot report them.
 //! This module reads each constraint back from the table's CREATE TABLE text
 //! and evaluates it on the same connection. A row breaks a constraint when its

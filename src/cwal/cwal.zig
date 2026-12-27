@@ -28,6 +28,7 @@ pub const os = if (builtin.os.tag == .windows) @import("os_windows.zig") else @i
 /// The source history of a replication-enabled set (#360).
 pub const repl_source = @import("repl_source.zig");
 pub const repl_history = @import("repl_history.zig");
+const emptied_file = @import("../database/emptied_file.zig");
 const repl_state = @import("repl_state.zig");
 
 /// Fault injection, mutations, delay and pause points, and the debug log.
@@ -2371,6 +2372,13 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
         if (c.sqlite3_uri_parameter(name, "cwm")) |m| f.member = std.fmt.parseInt(u8, std.mem.span(m), 10) catch 0;
     }
     if (f.kind != .other and fault.shouldFail(if (f.kind == .wal) "open-wal" else "open-db")) return c.SQLITE_CANTOPEN;
+    if (f.kind == .main_db and name != null) {
+        var side: [emptied_file.max_len]u8 = undefined;
+        if (emptied_file.sideFile(std.mem.span(name), &side) != null) {
+            emptied.set(std.mem.span(name));
+            return c.SQLITE_CANTOPEN;
+        }
+    }
     // A protected file's WAL has the hidden name (P3).
     var open_name = name;
     if (f.kind == .wal) {
@@ -13033,6 +13041,10 @@ pub const StorePath = struct {
 /// `ProtocolViolation`: a dead bind lists it, the database that claimed it
 /// last is gone, and its contents do not show whose it is (#710).
 pub threadlocal var unclaimed: StorePath = .{};
+
+/// The file that the VFS last refused to open on this thread: it is empty
+/// beside a WAL, which SQLite would delete (#792).
+pub threadlocal var emptied: StorePath = .{};
 
 /// The store of another set that made this thread's last recovery fail with
 /// `MemberOwned`: a commit that recovery keeps needs it.

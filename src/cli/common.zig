@@ -20,6 +20,14 @@ pub const default_list_limit = 10;
 
 pub const max_list_limit = 100;
 
+/// Tests set this to run once a command has made its change (or has failed to
+/// make it), before the command reads the database again for its report.
+pub var report_hook: ?*const fn () void = null;
+
+pub fn beforeReport() void {
+    if (@import("builtin").is_test) if (report_hook) |hook| hook();
+}
+
 /// Whether nothing is at `path`, or its directory is not there either: a
 /// store that a salvage leaves out for that reason (#630).
 pub fn isMissingFile(path: []const u8) bool {

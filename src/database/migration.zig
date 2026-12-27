@@ -153,12 +153,12 @@ pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
 
 pub const migration_steps = [_]MigrationStep{
     .{ .from_version = 9, .to_version = 10, .apply = migrateFormat9To10 },
-    .{ .from_version = 10, .to_version = 11, .apply = migrateFormat10To11 },
+    .{ .from_version = 10, .to_version = 11, .apply = migrateFormat10To11, .rebuilds = &.{ object_impl.objects_table, object_impl.chunks_table, object_impl.object_chunks_table } },
     .{ .from_version = 11, .to_version = 12, .apply = migrateFormat11To12 },
     .{ .from_version = 12, .to_version = 13, .apply = migrateFormat12To13 },
     .{ .from_version = 13, .to_version = 14, .apply = migrateFormat13To14 },
     .{ .from_version = 14, .to_version = 15, .apply = migrateFormat14To15 },
-    .{ .from_version = 15, .to_version = 16, .apply = migrateFormat15To16 },
+    .{ .from_version = 15, .to_version = 16, .apply = migrateFormat15To16, .rebuilds = &.{bound_stores_table} },
 };
 
 fn migrateFormat15To16(db: *sqlite.Database) Error!void {
@@ -394,13 +394,16 @@ pub fn runMigrationStep(db: *sqlite.Database) Error!u32 {
     return target;
 }
 
+// badbox-ignore zig/migration-steps-unchecked: only tests of the steps call it
 pub fn runMigrationsToCurrent(db: *sqlite.Database) Error!void {
     return runMigrationsToCurrentReporting(db, null, .main, 0);
 }
 
 /// Run every migration step, reporting `migrate` progress for `member` at
-/// `slot` before the first step and after each committed step.
+/// `slot` before the first step and after each committed step. The steps change
+/// only Zova's own tables, but SQLite needs the collation of every index.
 pub fn runMigrationsToCurrentReporting(db: *sqlite.Database, progress: ?ProgressCallback, member: ProgressMember, slot: u8) Error!void {
+    try acceptAnyCollation(db);
     const current = parseFormatVersion(format_version) orelse unreachable;
     const start = try readFormatClassification(db);
     const total: u64 = if (start.format_version < current) current - start.format_version else 0;
@@ -416,10 +419,22 @@ pub fn runMigrationsToCurrentReporting(db: *sqlite.Database, progress: ?Progress
     }
 }
 
+/// Every row that refers to one of Zova's tables, which a step can have built
+/// again, has its parent. The application's other foreign keys are its own: a
+/// step changes neither side. SQLite allows a row without its parent while
+/// they are off, and finds no parent by a key in the order of a collation
+/// that only the application has (`acceptAnyCollation`).
 fn validateForeignKeys(db: *sqlite.Database) Error!void {
-    var stmt = try db.prepare("pragma foreign_key_check");
-    defer stmt.deinit();
-    if ((try stmt.step()) != .done) return error.NotZovaDatabase;
+    // Only these tables: the check ends with an error at a foreign key that
+    // SQLite cannot use.
+    var orphans = try db.prepare(
+        \\with referring(name) as materialized (
+        \\  select t.name from main.sqlite_schema t where t.type = 'table' and (t.name like '\_zova\_%' escape '\' or exists (
+        \\    select 1 from pragma_foreign_key_list(t.name, 'main') f where f."table" like '\_zova\_%' escape '\')))
+        \\select 1 from referring r join pragma_foreign_key_check(r.name, 'main') c where c.parent like '\_zova\_%' escape '\' limit 1
+    );
+    defer orphans.deinit();
+    if (try orphans.step() != .done) return error.NotZovaDatabase;
 }
 
 /// One planned bound-store member of a migration set.
@@ -554,6 +569,103 @@ pub fn copyForwardMember(
     try backupMainDatabaseReporting(source, &staged, progress, member, slot);
 }
 
+/// Refuse a damaged source before the first format step: SQLite's quick_check
+/// of the staged copy `staged_path`, and integrity_check of each table that a
+/// step rebuilds from its rows (`MigrationStep.rebuilds`), because quick_check
+/// only counts the entries of an index. An error names the file the copy came
+/// from, `source_path`. Without `verify`, only a copy with such a table is
+/// checked (#799).
+pub fn checkStagedCopy(staged_path: [:0]const u8, source_path: []const u8, verify: bool) Error!void {
+    // Read-only, as the verification after the steps reads it: SQLite then
+    // drops the CHECK constraints, which can call an application's functions.
+    var staged = try openMigrationSource(staged_path, if (cwal_set.available) .immutable else .read_only);
+    defer staged.deinit();
+    return checkOpenCopy(&staged, source_path, verify);
+}
+
+/// `checkStagedCopy` of a copy that is already open.
+pub fn checkOpenCopy(staged: *sqlite.Database, source_path: []const u8, verify: bool) Error!void {
+    const start = (try readFormatClassification(staged)).format_version;
+    var rebuilt: usize = 0;
+    for (&migration_steps) |*step| {
+        if (step.from_version < start) continue;
+        for (step.rebuilds) |table| rebuilt += @intFromBool(try tableExists(staged, table));
+    }
+    if (!verify and rebuilt == 0) return;
+
+    try acceptAnyCollation(staged);
+    expectCheckOk(staged, "pragma quick_check", source_path) catch |err| {
+        // SQLite cannot run the check of a file that needs a function or a
+        // tokenizer of the application. The verification refuses such a
+        // file; without it, the tables that a step rebuilds are checked. An
+        // I/O error is `SqliteError` too, but with a code of its own.
+        const refused = err == error.SqliteError and sqlite.c.sqlite3_errcode(staged.handle) & 0xff == sqlite.c.SQLITE_ERROR;
+        if (verify or !refused) return err;
+    };
+    for (&migration_steps) |*step| {
+        if (step.from_version < start) continue;
+        for (step.rebuilds) |table| {
+            if (!try tableExists(staged, table)) continue;
+            var buffer: [128]u8 = undefined;
+            const sql = std.fmt.bufPrintSentinel(&buffer, "pragma integrity_check({s})", .{table}, 0) catch unreachable;
+            try expectCheckOk(staged, sql, source_path);
+        }
+    }
+}
+
+fn expectCheckOk(staged: *sqlite.Database, sql: [:0]const u8, source_path: []const u8) Error!void {
+    var check = staged.prepare(sql) catch |err| return damagedSource(err, source_path, null);
+    defer check.deinit();
+    const step = check.step() catch |err| return damagedSource(err, source_path, null);
+    if (step == .row and std.mem.eql(u8, check.columnText(0), "ok")) return;
+    if (step == .row and unreadPage(check.columnText(0))) return error.SqliteError;
+    return damagedSource(error.Corrupt, source_path, if (step == .row) check.columnText(0) else null);
+}
+
+/// SQLite's checks report a page that they could not read as a finding, an
+/// overflow page without the error code.
+fn unreadPage(finding: []const u8) bool {
+    if (std.mem.indexOf(u8, finding, "failed to get page ") != null) return true;
+    const marker = "unable to get the page. error code=";
+    const start = (std.mem.indexOf(u8, finding, marker) orelse return false) + marker.len;
+    const end = std.mem.indexOfNonePos(u8, finding, start, "0123456789") orelse finding.len;
+    const code = std.fmt.parseInt(c_int, finding[start..end], 10) catch return false;
+    return code & 0xff != sqlite.c.SQLITE_CORRUPT;
+}
+
+/// Stand in for every collation that the application registers on its own
+/// connections: SQLite prepares a `quick_check` only with all of them, but
+/// compares no keys in it. Never for a connection that writes or searches the
+/// application's tables, because the order is not theirs.
+pub fn acceptAnyCollation(db: *sqlite.Database) Error!void {
+    if (sqlite.c.sqlite3_collation_needed(db.handle, null, addAnyCollation) != sqlite.c.SQLITE_OK) return error.SqliteError;
+}
+
+fn addAnyCollation(_: ?*anyopaque, db: ?*sqlite.c.sqlite3, encoding: c_int, name: [*c]const u8) callconv(.c) void {
+    _ = sqlite.c.sqlite3_create_collation_v2(db, name, encoding, null, compareBytes, null);
+}
+
+fn compareBytes(_: ?*anyopaque, a_len: c_int, a: ?*const anyopaque, b_len: c_int, b: ?*const anyopaque) callconv(.c) c_int {
+    const left: []const u8 = if (a) |bytes| @as([*]const u8, @ptrCast(bytes))[0..@intCast(a_len)] else "";
+    const right: []const u8 = if (b) |bytes| @as([*]const u8, @ptrCast(bytes))[0..@intCast(b_len)] else "";
+    return switch (std.mem.order(u8, left, right)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
+/// Record that `source_path` is damaged, if `err` says so, and what to do.
+/// `zova salvage` does not read these formats.
+pub fn damagedSource(err: Error, source_path: []const u8, finding: ?[]const u8) Error {
+    if (err != error.Corrupt) return err;
+    var text = finding orelse "SQLite cannot read all of it";
+    text = std.mem.cutPrefix(u8, text, "*** in database main ***\n") orelse text;
+    text = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+    @import("filesystem.zig").setDetail(error.Corrupt, "{s} is damaged ({s}); nothing was migrated. Restore the file from a backup, then migrate", .{ source_path, text[0..@min(text.len, 200)] });
+    return error.Corrupt;
+}
+
 /// Put a staged member in WAL mode, the journal mode of every 2.0 output.
 pub fn setStagedWal(staged: *sqlite.Database) Error!void {
     var stmt = try staged.prepare("pragma journal_mode=wal");
@@ -657,7 +769,7 @@ pub const SourceLocks = struct {
     }
 
     fn lock(self: *SourceLocks, path: [:0]const u8) Error!void {
-        var db = try sqlite.Database.openWithFlags(path, .read_write);
+        var db = try @import("filesystem.zig").openExisting(path, .read_write);
         // The source keeps its bytes: closing copies no WAL into it.
         _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
         errdefer db.deinit();
@@ -675,7 +787,7 @@ pub const SourceLocks = struct {
     /// waits for that one. In WAL mode no commit does, so it is refused.
     pub fn lockLegacy(self: *SourceLocks, path: [:0]const u8) Error!void {
         if (isReadOnlyWal(path)) return refuseReadOnly(path);
-        var db = try sqlite.Database.openWithFlags(path, .read_write);
+        var db = try @import("filesystem.zig").openExisting(path, .read_write);
         errdefer db.deinit();
         try setCheckpointOnClose(&db, false);
         try db.beginImmediate();
@@ -908,8 +1020,10 @@ pub fn preflightMigrationSet(
     defer snapshot.deinit();
     var source_format_buffer: [16]u8 = undefined;
     const source_format_text = std.fmt.bufPrint(&source_format_buffer, "{d}", .{source_format_version}) catch unreachable;
-    try validateMigrationSourceSchema(&snapshot, source_format_text);
-    for (bindings) |*binding| try validateMigrationStoreBinding(binding, access, source_format_text);
+    validateMigrationSourceSchema(&snapshot, source_format_text) catch |err| return damagedSource(err, source_path, null);
+    for (bindings) |*binding| {
+        validateMigrationStoreBinding(binding, access, source_format_text) catch |err| return damagedSource(err, binding.store_path, null);
+    }
 }
 
 /// Result of the source-schema and bound-store preflight in a migration plan.

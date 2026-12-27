@@ -134,3 +134,23 @@ fn copySet(source: *sqlite.Database, bindings: []const Binding) Error!void {
     try copyForwardMember(source, "main");
     for (bindings) |binding| try copyForwardMember(binding.source, binding.staging_path);
 }
+
+fn migrateMember(staging_path: [:0]const u8, progress: ?ProgressCallback) Error!void {
+    var staged = try sqlite.Database.open(staging_path);
+    defer staged.deinit();
+    try runMigrationsToCurrentReporting(&staged, progress, .main, 0);
+}
+
+fn reportBind(db: *Database, allocator: Allocator, out: *Writer) !void {
+    try db.bindNamedStore(.object, "default", "objects.zova");
+    const info = (try db.namedStoreInfo(allocator, .object, "default")).?;
+    try out.print("{s}", .{info.store_id});
+}
+
+fn openStore(path: [:0]const u8) Error!sqlite.Database {
+    var db = try sqlite.Database.openWithFlags(path, .read_only);
+    try db.attachDatabase(path, "store");
+    errdefer db.deinit();
+    try db.exec("pragma query_only=on");
+    return db;
+}
