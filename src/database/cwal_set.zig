@@ -2444,10 +2444,24 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     errdefer conn.releaseClaim(slot, .release);
     try claimStore(conn, slot, path);
     hit("bind-claimed");
-    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity);
+    if (try isProtected(path)) {
+        try repairOrphan(conn, slot, path, identity);
+    } else {
+        // Another set's main, which plain SQLite must not open: closing it
+        // would copy main's part of a commit that died into the file (#805).
+        if (!mutated("bind-opens-main") and try commit_protocol.rawFlagSet(path)) return otherFile(path);
+    }
     var store = try sqlite.Database.open(path);
+    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) {
+        // A file that is not the store keeps its commits in its WAL.
+        if (!mutated("bind-checkpoints-other-file")) filesystem.keepWal(&store);
+        checkIdentity(&store, path, identity) catch |err| {
+            filesystem.closeUnchanged(&store);
+            return err;
+        };
+        filesystem.mayCheckpoint(&store);
+    }
     defer store.deinit();
-    if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try checkIdentity(&store, path, identity);
     conn.recordClaim(slot, path) catch |err| return mapError(err);
     try syncFully(&store);
     if (mutated("no-prepare-truncate")) return;

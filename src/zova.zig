@@ -628,12 +628,18 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 
 /// Convert an existing SQLite database file into a new `.zova` database.
 ///
-/// The source is opened as plain SQLite and is never mutated. The destination
-/// must use the `.zova` extension and must not already exist. On native builds
-/// it is a CWAL set, and its `application_id` is the protocol's, not the
-/// source's. Source schema objects with `_zova_` names are rejected because
-/// that namespace is reserved for Zova-owned metadata inside `.zova` files.
-/// The destination gets its name once it is complete, as `backupTo` describes.
+/// The source is read as plain SQLite and is never mutated: commits in its
+/// `-wal` are copied and stay there (#805). The one exception is a rollback
+/// journal that a crash left: SQLite first rolls the unfinished transaction
+/// back, as at any open. A Zova database or store fails with
+/// `ZovaNameConflict` before SQLite opens it for writing.
+///
+/// The destination must use the `.zova` extension and must not already exist.
+/// On native builds it is a CWAL set, and its `application_id` is the
+/// protocol's, not the source's. Source schema objects with `_zova_` names are
+/// rejected because that namespace is reserved for Zova-owned metadata inside
+/// `.zova` files. The destination gets its name once it is complete, as
+/// `backupTo` describes.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
 /// database left a `-prep` directory with an unresolved prepared transaction,
@@ -647,8 +653,10 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
     try ensureSourcePathExists(source_path);
 
     try filesystem.refuseEmptied(source_path, error.NotZovaDatabase);
+    if (try isZovaFile(source_path)) return refuseZovaSource(source_path);
     var source = try sqlite.Database.open(source_path);
-    defer source.deinit();
+    if (!cwal_set.mutated("convert-checkpoints-source")) filesystem.keepWal(&source);
+    defer filesystem.closeUnchanged(&source);
 
     try rejectReservedZovaNames(&source);
 
@@ -672,6 +680,26 @@ pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) E
     try files.enableCwal();
     cwal_set.hit("copy-finished");
     try files.publish();
+}
+
+/// Whether the database file at `path` is Zova's, as its header or its own
+/// pages show without a lock and without its WAL (#805). Changes no file, so
+/// not a Zova set either whose recovery is due: plain SQLite knows no commit
+/// across files, and would keep main's part of one that died.
+fn isZovaFile(path: [:0]const u8) Error!bool {
+    if (cwal_set.mutated("convert-opens-zova-file")) return false;
+    if (try commit_protocol.rawFlagSet(path) or try cwal_set.isProtected(path)) return true;
+    // Stores and older formats have no mark in the header.
+    if (!filesystem.opens_immutable) return false;
+    var db = filesystem.openImmutable(path) catch return false;
+    defer db.deinit();
+    // The file can be torn while another connection writes it.
+    return tableExists(&db, "_zova_meta") catch false;
+}
+
+fn refuseZovaSource(path: []const u8) Error {
+    filesystem.setDetail(error.ZovaNameConflict, "{s} is a Zova database or store already, not a plain SQLite database; nothing was converted and nothing was changed", .{path});
+    return error.ZovaNameConflict;
 }
 
 /// Restore a backup `.zova` file into a new destination `.zova` file.
@@ -1080,7 +1108,7 @@ fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8,
 /// single-file source into `destination_path` in the same pool and emit no
 /// publish events; the browser runtime publishes the verified copy over the
 /// source in one journaled SQLite transaction. Bound-store sets are rejected.
-// badbox-ignore zig/migration-store-unlocked: a source with stores is refused, and main is locked
+// badbox-ignore zig/migration-store-unlocked, zig/source-opened-checkpoints: a source with stores is refused, and main is locked; the browser has no WAL
 fn migrateOpfsStaging(
     allocator: std.mem.Allocator,
     source_path: [:0]const u8,

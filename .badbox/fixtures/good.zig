@@ -190,3 +190,10 @@ fn openStore(db: *sqlite.Database, path: [:0]const u8, schema: []const u8) Error
     try filesystem.attachExisting(db, path, schema);
     return filesystem.openExisting(path, .read_only);
 }
+
+fn readSource(source_path: [:0]const u8) Error!void {
+    var source = try sqlite.Database.open(source_path);
+    filesystem.keepWal(&source);
+    defer filesystem.closeUnchanged(&source);
+    try source.exec("select 1");
+}

@@ -62,6 +62,15 @@ Python:
 zova.convert_sqlite_to_zova("app.sqlite", "app.zova")
 ```
 
+Conversion does not change the source. Commits that are still in its `-wal` are
+copied, and they stay in the `-wal`. There is one exception: if a crash left a
+rollback journal (`<name>-journal`) with an unfinished transaction, SQLite first
+rolls that transaction back in the source, as it does whenever the file is opened.
+
+A source that is already a Zova database or a Zova store is refused with
+`ZovaNameConflict`, also in an older format, and none of its files change. Use
+`zova migrate` for an older format, or a backup to copy a database.
+
 ## Schema Strategy
 
 Store Zova references in your own tables:

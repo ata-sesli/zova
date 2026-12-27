@@ -51,3 +51,7 @@ test "database_store_file_safety_tests suite" {
 test "database_emptied_file_tests suite" {
     _ = @import("database_emptied_file_tests.zig");
 }
+
+test "database_convert_source_tests suite" {
+    _ = @import("database_convert_source_tests.zig");
+}

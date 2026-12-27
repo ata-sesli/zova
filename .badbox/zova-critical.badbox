@@ -492,6 +492,25 @@ rule zig/existing-file-opened-unchecked for zig {
   }
 }
 
+# #805: a file that a caller named as a source was opened with plain SQLite,
+# which copied its WAL into it at close. In a set whose writer had died, main
+# kept its part of a commit that the stores do not have.
+rule zig/source-opened-checkpoints for zig {
+  summary "A source file is opened so that closing it copies its WAL into it"
+  find code(path) `sqlite.Database.open(path)`
+  where text(path) matches "^(source|store)_path$"
+  where group lacks any {
+    code(db) `filesystem.keepWal(db)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Call filesystem.keepWal before the first read and filesystem.closeUnchanged at the end"
+    evidence "sources opened without keepWal"
+  }
+}
+
 # #796: after a bind the CLI read the store's information and unwrapped it.
 # Another process had unbound the store, so a finished bind ended in a panic.
 rule zig/bound-store-assumed for zig {
@@ -717,6 +736,14 @@ test zig/existing-file-opened-unchecked "reports an existing file opened through
   expect findings 1
 }
 test zig/existing-file-opened-unchecked "accepts openExisting and attachExisting" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/source-opened-checkpoints "reports a source that its close would change" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/source-opened-checkpoints "accepts a source that keeps its WAL" {
   input "fixtures/good.zig"
   expect findings 0
 }
