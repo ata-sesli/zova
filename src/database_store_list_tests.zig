@@ -220,6 +220,77 @@ test "change detection, checkpoint and reclaimSpace follow another handle's stor
     }
 }
 
+test "a checkpoint works after this handle's own SQL noticed that another one changed the stores (#817)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(Change)) |change| {
+        errdefer std.debug.print("after {t}\n", .{change});
+        var set: Set = undefined;
+        try set.init(change);
+        defer set.deinit();
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        var other = try Database.open(set.main);
+        defer other.deinit();
+        try change.apply(&other, set.store);
+        // The statement brings the attached stores up to date, but not the
+        // list that the calls of this handle use.
+        try db.exec("insert into t values (1)");
+        const members: usize = if (change == .unbind) 1 else 2;
+        for (std.enums.values(zova.CheckpointMode)) |mode| {
+            const result = try db.checkpoint(mode);
+            try std.testing.expectEqual(members, result.count);
+            for (result.entries[0..result.count]) |entry| try std.testing.expect(!entry.busy);
+        }
+        // A query that still reads main is refused as before (#702).
+        try db.exec("begin");
+        var query = try db.prepare("select x from t");
+        defer query.deinit();
+        try std.testing.expectEqual(.row, try query.step());
+        try db.exec("commit");
+        try std.testing.expectError(error.ObjectTransactionActive, db.checkpoint(.passive));
+    }
+}
+
+test "a checkpoint and change detection work while another handle changes the stores between their steps (#818)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Call = enum { passive, truncate, has_changed };
+    for (std.enums.values(Change)) |change| for (std.enums.values(Call)) |call| {
+        const members: usize = if (change == .unbind) 1 else 2;
+        var changed_within: usize = 0;
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            errdefer std.debug.print("{t} at step {d} of {t}\n", .{ change, at, call });
+            var set: Set = undefined;
+            try set.init(change);
+            defer set.deinit();
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            var other = try Database.open(set.main);
+            defer other.deinit();
+            try other.setBusyTimeout(1);
+            _ = try db.hasChanged();
+            var interloper: Interloper = .{ .change = change, .other = &other, .store = set.store, .at = at };
+            interloper.watch(&db);
+            defer Interloper.unwatch(&db);
+            var noticed = false;
+            switch (call) {
+                .passive => try std.testing.expect((try db.checkpoint(.passive)).count <= 2),
+                .truncate => try std.testing.expect((try db.checkpoint(.truncate)).count <= 2),
+                .has_changed => noticed = try db.hasChanged(),
+            }
+            Interloper.unwatch(&db);
+            if (interloper.result) |err| return err;
+            if (interloper.done) {
+                changed_within += 1;
+                try std.testing.expect(noticed or try db.hasChanged());
+                try std.testing.expectEqual(members, (try db.checkpoint(.passive)).count);
+            }
+            if (interloper.seen <= at) break;
+        }
+        try std.testing.expect(changed_within != 0);
+    };
+}
+
 /// `len` random bytes, so no two chunks are equal.
 fn testBytes(len: usize) ![]u8 {
     const bytes = try std.testing.allocator.alloc(u8, len);

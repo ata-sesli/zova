@@ -1395,8 +1395,7 @@ test "a copy or conversion to a name with outstanding commits of a deleted datab
             .restore_files => zova.restoreBackup(main_path, out, .{ .store_files = true }),
             .convert => zova.convertSqliteToZova(sqlite_path, out),
         };
-        // A conversion deletes SQLite's own WAL and journal.
-        if (left.refused(at.ptr == out.ptr) and !((left == .wal or left == .journal) and entry == .convert)) {
+        if (left.refused(at.ptr == out.ptr)) {
             try std.testing.expectError(error.DestinationExists, result);
             const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
             errdefer std.debug.print("detail: {s}\n", .{detail});
@@ -1492,7 +1491,10 @@ test "a create refused beside what a deleted database left leaves no file, and w
         defer dir.close(std.testing.io);
         const before = try directoryState(dir);
         // Beside the others a new database opens.
-        const refused = left == .prepared or left == .repl or left == .replicating_closed or left == .standby;
+        const refused = switch (left) {
+            .wal, .journal, .prepared, .repl, .replicating_closed, .standby => true,
+            else => false,
+        };
         if (refused) {
             _ = zova.takeErrorDetail(error.DestinationExists);
             try std.testing.expectError(error.DestinationExists, Database.create(out));
@@ -1512,7 +1514,7 @@ test "a create refused beside what a deleted database left leaves no file, and w
     }
 }
 
-test "a store file is created beside whatever a deleted database left, and takes nothing from it (#760)" {
+test "a store file is created beside what a deleted database left, but not beside its WAL or journal (#760, #821)" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1523,11 +1525,21 @@ test "a store file is created beside whatever a deleted database left, and takes
         try tmp.dir.deleteTree(std.testing.io, "out");
         try tmp.dir.createDir(std.testing.io, "out", .default_dir);
         try left.leave(out);
-        switch (kind) {
-            .object => try zova.createObjectStore(out),
-            .vector => try zova.createVectorStore(out),
-            .graph => try zova.createGraphStore(out),
+        if (left == .wal or left == .journal) {
+            var dir = try tmp.dir.openDir(std.testing.io, "out", .{ .iterate = true });
+            defer dir.close(std.testing.io);
+            const before = try directoryState(dir);
+            _ = zova.takeErrorDetail(error.DestinationExists);
+            try std.testing.expectError(error.DestinationExists, createStoreFile(kind, out));
+            const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+            var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buffer, "{s}{s}", .{ out, left.suffix() });
+            try std.testing.expect(testingDetailHas(detail, name));
+            try std.testing.expectEqual(before, try directoryState(dir));
+            // An empty one has nothing to lose.
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
         }
+        try createStoreFile(kind, out);
         var raw = try sqlite.Database.open(out);
         defer raw.deinit();
         var stmt = try raw.prepare("select (select value from _zova_meta where key = 'store_role'), (select count(*) from sqlite_schema where name in ('t', 'left_behind')), (select integrity_check from pragma_integrity_check)");
@@ -1536,6 +1548,112 @@ test "a store file is created beside whatever a deleted database left, and takes
         try std.testing.expectEqualStrings(kind.role(), stmt.columnText(0));
         try std.testing.expectEqual(@as(i64, 0), stmt.columnInt64(1));
         try std.testing.expectEqualStrings("ok", stmt.columnText(2));
+    };
+}
+
+fn createStoreFile(kind: zova.StoreKind, path: [:0]const u8) !void {
+    return switch (kind) {
+        .object => zova.createObjectStore(path),
+        .vector => zova.createVectorStore(path),
+        .graph => zova.createGraphStore(path),
+    };
+}
+
+test "a create, conversion or split deletes no commit of a database that was only moved (#821)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+    const plain_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "plain.db");
+    const out = try testingDbPath(&buffers[2], tmp.sub_path[0..], "out/app.zova");
+    const moved = try testingDbPath(&buffers[3], tmp.sub_path[0..], "out/moved.zova");
+    var db = try Database.create(main_path);
+    defer db.deinit();
+    try db.createGraph("g");
+    {
+        var plain = try sqlite.Database.open(plain_path);
+        defer plain.deinit();
+        try plain.exec("create table t(x)");
+    }
+    for ([_][]const u8{ "-wal", "-journal" }) |suffix| for (std.enums.values(enum { create, convert, create_store, split })) |call| {
+        errdefer std.debug.print("{s}, {t}\n", .{ suffix, call });
+        const wal = suffix.len == "-wal".len;
+        try tmp.dir.deleteTree(io, "out");
+        try tmp.dir.createDir(io, "out", .default_dir);
+        const side = try std.fmt.bufPrint(&buffers[4], "{s}{s}", .{ out, suffix });
+        {
+            // What a kill leaves is what is there while the handle is open:
+            // the last commit only in the WAL, or a transaction half in the
+            // file and its undo in the journal.
+            var old = try sqlite.Database.open(moved);
+            defer old.deinit();
+            if (wal) {
+                try old.exec("pragma journal_mode = wal; create table t(x); insert into t values (1)");
+            } else {
+                try old.exec("create table t(x); insert into t values (zeroblob(400000)); pragma cache_size = 1; pragma cache_spill = 1; begin; update t set x = randomblob(400000)");
+            }
+            var from_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const from = try std.fmt.bufPrint(&from_buffer, "{s}{s}", .{ moved, suffix });
+            try std.Io.Dir.cwd().copyFile(moved, std.Io.Dir.cwd(), out, io, .{});
+            try std.Io.Dir.cwd().copyFile(from, std.Io.Dir.cwd(), side, io, .{});
+        }
+        for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |name| {
+            var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            std.Io.Dir.cwd().deleteFile(io, try std.fmt.bufPrint(&name_buffer, "{s}{s}", .{ moved, name })) catch {};
+        }
+        // The database moves, and its side file stays.
+        try std.Io.Dir.cwd().rename(out, std.Io.Dir.cwd(), moved, io);
+
+        _ = zova.takeErrorDetail(error.DestinationExists);
+        try std.testing.expectError(error.DestinationExists, switch (call) {
+            .create => if (Database.create(out)) |made| blk: {
+                var opened = made;
+                opened.deinit();
+                break :blk {};
+            } else |err| err,
+            .convert => zova.convertSqliteToZova(plain_path, out),
+            .create_store => zova.createGraphStore(out),
+            .split => if (db.splitNamedStore(.graph, "default", out)) |_| {} else |err| err,
+        });
+        const detail = zova.takeErrorDetail(error.DestinationExists) orelse return error.NoDetail;
+        errdefer std.debug.print("detail: {s}\n", .{detail});
+        try std.testing.expect(testingDetailHas(detail, side));
+        try std.testing.expect(std.mem.indexOf(u8, detail, "delete it, or use another name") != null);
+        if (call == .split) try std.testing.expect(try db.hasGraph("g"));
+
+        // Put beside its database again, it still gives everything back.
+        var back_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try std.Io.Dir.cwd().rename(side, std.Io.Dir.cwd(), try std.fmt.bufPrint(&back_buffer, "{s}{s}", .{ moved, suffix }), io);
+        {
+            var old = try sqlite.Database.open(moved);
+            defer old.deinit();
+            var stmt = try old.prepare(if (wal) "select count(*) from t" else "select count(*) from t where x = zeroblob(400000)");
+            defer stmt.deinit();
+            try std.testing.expectEqual(sqlite.Step.row, try stmt.step());
+            try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(0));
+        }
+        // Nothing else was left at the name, and an empty side file is none.
+        var dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| try std.testing.expect(std.mem.startsWith(u8, entry.name, "moved.zova"));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = side, .data = "" });
+        switch (call) {
+            .create => {
+                var made = try Database.create(out);
+                made.deinit();
+            },
+            .convert => try zova.convertSqliteToZova(plain_path, out),
+            .create_store => try zova.createGraphStore(out),
+            .split => {
+                _ = try db.splitNamedStore(.graph, "default", out);
+                try std.testing.expect(try db.hasGraph("g"));
+                try db.unbindNamedStore(.graph, "default");
+                try db.createGraph("g");
+            },
+        }
     };
 }
 
@@ -2091,7 +2209,7 @@ test "a bound-store write under CWAL advances the store's own epoch and neither 
     try std.testing.expect(try db.hasVector("v", "c"));
 }
 
-test "create and convert beside the WAL or journal of a deleted database take nothing from it (#687)" {
+test "create and convert beside the WAL or journal of a deleted database are refused, and work once it is gone (#687, #821)" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][]const u8{ "delete", "wal" }) |mode| for ([_]enum { create, convert }{ .create, .convert }) |how| {
         errdefer std.debug.print("{s} {t}\n", .{ mode, how });
@@ -2123,6 +2241,18 @@ test "create and convert beside the WAL or journal of a deleted database take no
         const left = try std.fmt.bufPrint(&name, "new.zova{s}", .{suffix});
         try tmp.dir.rename("kept", tmp.dir, left, std.testing.io);
         try std.testing.expect((try tmp.dir.statFile(std.testing.io, left, .{})).size > 1024);
+
+        const before = try tmp.dir.readFileAlloc(std.testing.io, left, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(before);
+        try std.testing.expectError(error.DestinationExists, if (how == .convert) zova.convertSqliteToZova(app, path) else if (Database.create(path)) |created| {
+            var db = created;
+            db.deinit();
+        } else |err| err);
+        const after = try tmp.dir.readFileAlloc(std.testing.io, left, std.testing.allocator, .unlimited);
+        defer std.testing.allocator.free(after);
+        try std.testing.expect(std.mem.eql(u8, before, after));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "new.zova", .{}));
+        try tmp.dir.deleteFile(std.testing.io, left);
 
         if (how == .convert) try zova.convertSqliteToZova(app, path);
         var db = if (how == .convert) try Database.open(path) else try Database.create(path);

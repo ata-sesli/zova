@@ -206,3 +206,12 @@ fn readSource(source_path: [:0]const u8) Error!void {
     defer filesystem.closeUnchanged(&source);
     try source.exec("select 1");
 }
+
+fn removeUnfinished(self: *const File) void {
+    var buffer: [max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    for ([_][]const u8{ "-wal", "-journal", "" }) |suffix| {
+        const path = std.fmt.bufPrint(&buffer, "{s}{s}", .{ self.unfinished, suffix }) catch continue;
+        cwd.deleteFile(io, path) catch {};
+    }
+}
