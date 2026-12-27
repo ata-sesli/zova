@@ -9112,6 +9112,7 @@ test "cli migrate --dry-run plans a bound set and creates nothing" {
     try expectJsonBool(root, "verify", true);
     try expectJsonString(root, "preflight", "passed");
     try std.testing.expectEqual(std.json.Value.null, std.meta.activeTag(root.get("failure") orelse return error.MissingJsonField));
+    try std.testing.expectEqual(std.json.Value.null, std.meta.activeTag(root.get("failure_message") orelse return error.MissingJsonField));
     try expectJsonArrayLen(root, "members", 4);
     const members = root.get("members").?.array.items;
     try expectJsonString(members[0].object, "role", "main");
@@ -9168,6 +9169,51 @@ test "cli migrate --dry-run plans a bound set and creates nothing" {
     defer existing_text.deinit();
     try std.testing.expectEqual(@as(u8, 3), existing_text.code);
     try expectContains(existing_text.stdout, "migrate --dry-run: would fail: DestinationExists");
+}
+
+test "cli migrate and its dry run name an index that Zova cannot create again (#807)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var source_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const source = try testingDbPath(&source_buffer, tmp.sub_path[0..], "old.zova");
+    var dest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dest = try testingDbPath(&dest_buffer, tmp.sub_path[0..], "new.zova");
+    try copyFixtureFile("tests/fixtures/format-10.zova", source);
+    {
+        var raw = try zova.sqlite.Database.open(source);
+        defer raw.deinit();
+        try std.testing.expectEqual(zova.sqlite.c.SQLITE_OK, zova.sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", zova.sqlite.c.SQLITE_UTF8, null, sameOrder, null));
+        try raw.exec("create index app_ix on _zova_objects (chunker collate app_order)");
+    }
+    const hash = try fileSha256(source);
+    const parts = [_][]const u8{ source, "app_ix", "_zova_objects", "app_order", "Drop the index, migrate, then create it" };
+    for ([_][]const []const u8{ &.{}, &.{"--no-verify"} }) |options| for ([_]bool{ true, false }) |dry_run| for ([_]bool{ true, false }) |json| {
+        errdefer std.debug.print("options {d}, dry run {}, json {}\n", .{ options.len, dry_run, json });
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(std.testing.allocator);
+        try args.appendSlice(std.testing.allocator, &.{ "zova", "migrate" });
+        try args.appendSlice(std.testing.allocator, options);
+        if (dry_run) try args.append(std.testing.allocator, "--dry-run");
+        if (json) try args.append(std.testing.allocator, "--json");
+        try args.appendSlice(std.testing.allocator, &.{ source, dest });
+        var result = try runCli(args.items);
+        defer result.deinit();
+        try expectCliCode(&result, 3);
+        const output = if (dry_run) result.stdout else result.stderr;
+        for (parts) |part| try expectContains(output, part);
+        if (json) {
+            var parsed = try parseJson(output);
+            defer parsed.deinit();
+            try expectJsonString(parsed.value.object, if (dry_run) "failure" else "error", "SqliteError");
+            try std.testing.expect(parsed.value.object.get(if (dry_run) "failure_message" else "message").? == .string);
+        }
+        try expectPathMissing(dest);
+        try std.testing.expectEqualSlices(u8, &hash, &try fileSha256(source));
+    };
+}
+
+fn sameOrder(_: ?*anyopaque, _: c_int, _: ?*const anyopaque, _: c_int, _: ?*const anyopaque) callconv(.c) c_int {
+    return 0;
 }
 
 test "cli migrate --dry-run reports unsupported sources and extension needs" {

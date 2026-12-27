@@ -347,6 +347,10 @@ fn migrateDryRun(
         return openErrorFormat(stderr, "migrate", parsed.format, err);
     };
     defer plan.deinit(allocator);
+    // Zova keeps the text only until the next call.
+    const detail = if (plan.failure) |err| zova.takeErrorDetail(err) else null;
+    const failure_message = if (detail) |text| allocator.dupe(u8, text) catch return ExitCode.unexpected else null;
+    defer if (failure_message) |text| allocator.free(text);
 
     const parent = std.fs.path.dirname(parsed.destination_path) orelse ".";
     const parent_z = allocator.dupeSentinel(u8, parent, 0) catch return ExitCode.unexpected;
@@ -365,7 +369,7 @@ fn migrateDryRun(
             exit_code = ExitCode.open;
         }
     }
-    try writeMigrateDryRun(stdout, parsed, &plan, copy_bytes, free_bytes, failure);
+    try writeMigrateDryRun(stdout, parsed, &plan, copy_bytes, free_bytes, failure, failure_message);
     return exit_code;
 }
 
@@ -384,6 +388,7 @@ fn writeMigrateDryRun(
     copy_bytes: u64,
     free_bytes: ?u64,
     failure: ?[]const u8,
+    failure_message: ?[]const u8,
 ) !void {
     var reclaimable: u64 = 0;
     for (plan.members) |member| {
@@ -393,6 +398,7 @@ fn writeMigrateDryRun(
         .text => {
             if (failure) |name| {
                 try writer.print("migrate --dry-run: would fail: {s}\n", .{name});
+                if (failure_message) |text| try writer.print("reason: {s}\n", .{text});
             } else {
                 try writer.writeAll("migrate --dry-run: ok\n");
             }
@@ -446,6 +452,8 @@ fn writeMigrateDryRun(
             try writer.print("  \"preflight\": \"{s}\",\n", .{migrationPreflightString(plan.preflight)});
             try writer.writeAll("  \"failure\": ");
             if (failure) |name| try writeJsonString(writer, name) else try writer.writeAll("null");
+            try writer.writeAll(",\n  \"failure_message\": ");
+            if (failure_message) |text| try writeJsonString(writer, text) else try writer.writeAll("null");
             try writer.writeAll(",\n  \"members\": [");
             for (plan.members, 0..) |member, index| {
                 try writer.writeAll(if (index == 0) "\n    {" else ",\n    {");

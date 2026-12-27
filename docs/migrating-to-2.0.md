@@ -37,7 +37,9 @@ zova migrate app.zova app-2.zova
    permission for its files, because the migration locks them; otherwise it
    fails with `ZOVA_READ_ONLY`.
 2. **Look at the dry run.** It lists the files that will be written, the space
-   they need, and extensions whose code you must pass with `--extension`.
+   they need, and extensions whose code you must pass with `--extension`. It also
+   names an index of yours on one of Zova's own tables that Zova cannot build
+   again: drop that index, migrate, then create it again.
 3. **Migrate.** Bound stores are copied too, each to a new file beside the
    destination: `app-2.objects.zova`, `app-2.vectors.zova`, `app-2.graphs.zova`.
    They keep working without a name in your code, because they become the stores

@@ -1,4 +1,5 @@
 """Terminate real migration processes; never substitute returned-error cleanup."""
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -16,6 +17,31 @@ recover = pathlib.Path("scripts/recover-migration.py").resolve()
 def digest(path):
     return hashlib.sha256(path.read_bytes()).digest()
 
+# The application's own schema on a table that a step builds again (#807), in
+# main and in the object store.
+app_schema = """
+create table app_log(what);
+create table app_child(o references _zova_objects(object_id) on delete cascade);
+insert into app_child select object_id from _zova_objects;
+create view app_view as select count(*) as n from _zova_objects;
+create index app_ix on _zova_objects(size_bytes desc) where chunk_count > 0;
+create trigger app_tr after update of size_bytes on _zova_objects begin insert into app_log select n from app_view; end;
+"""
+
+def add_app_schema(path):
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.executescript(app_schema)
+
+def app_state(path):
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        schema = db.execute("select type, name, tbl_name, sql from sqlite_schema where name like 'app!_%' escape '!' order by name").fetchall()
+        rows = [db.execute(f"select * from {name}").fetchall() for name in ("app_log", "app_child", "app_view")]
+        assert db.execute("pragma integrity_check").fetchall() == [("ok",)] and not db.execute("pragma foreign_key_check").fetchall()
+        db.execute("update _zova_objects set size_bytes = size_bytes")
+        fired = db.execute("select what from app_log").fetchall()
+        db.rollback()
+    return schema, rows, fired
+
 def run_case(point):
     with tempfile.TemporaryDirectory(prefix="zova-migration-crash-") as tmp:
         root = pathlib.Path(tmp)
@@ -29,6 +55,15 @@ def run_case(point):
             for role, suffix in (("object_store", "objects"), ("vector_store", "vectors"), ("graph_store", "graphs")):
                 db.execute("update _zova_bound_stores set path=? where role=?", (str(root / f"bound-main-format-9.{suffix}.zova"), role))
         db.close()
+        for name in names[:2]:
+            add_app_schema(root / name)
+        app_states = []
+        for name in names[:2]:
+            copy = root / "copy"
+            shutil.copyfile(root / name, copy)
+            app_states.append(app_state(copy))
+            copy.unlink()
+        assert app_states[1][2], "the trigger of the object store never fires"
         hashes = {name: digest(root / name) for name in names}
         dest = root / "result.zova"
         marker = root / "ready"
@@ -69,11 +104,12 @@ def run_case(point):
             assert not list(root.glob("result.*.zova"))
             subprocess.run([str(driver), str(source), str(dest), "none", str(marker)], check=True)
         assert dest.exists(), "retry did not publish"
+        assert [app_state(p) for p in (dest, root / "result.objects.zova")] == app_states, "application schema changed"
         assert not recovery_dir.exists(), "successful migration left witnesses"
         assert all(digest(root / name) == value for name, value in hashes.items()), "retry changed source"
         print(f"migration termination/recovery: {point}: ok", flush=True)
 
-for boundary in ("after_destination_reservation", "after_main_copy", "after_store_publication", "before_main_publication", "after_main_publication"):
+for boundary in ("after_destination_reservation", "after_main_copy", "after_main_migration", "after_store_migration", "after_store_publication", "before_main_publication", "after_main_publication"):
     run_case(boundary)
 
 # Stop recovery itself after each unlink. Retained commit proof must protect

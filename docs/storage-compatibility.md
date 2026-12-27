@@ -259,8 +259,10 @@ SQLite cannot check a whole file without the application if a virtual table uses
 the application's own tokenizer, or a `NOT NULL` generated column its own function.
 The migration of such a file ends with `SqliteError`. Use `--no-verify` for it: the
 tables that a step builds again are still checked, the rest is copied as it is. The
-application's own collations need nothing, and neither do rows without a parent in
-the application's own foreign keys, which are copied as they are.
+application's own collations need nothing, except in an index on a table that a
+step builds again (see [below](#your-own-schema-on-zovas-tables)). Rows without
+a parent in the application's own foreign keys need nothing either. They are
+copied as they are.
 
 `quick_check` reads the whole file and counts the entries of each index, but it
 does not compare them with the rows. Migration therefore also runs
@@ -271,6 +273,45 @@ with its indexes; `zova check --deep` still finds that in the new database.
 No check can find damage that leaves the file consistent: an old table page
 together with its old index pages, or an old value in a column that no index
 holds.
+
+#### Your own schema on Zova's tables
+
+A migration changes no view, trigger, index or foreign key of the application.
+This also holds for those that name one of Zova's tables that a step builds
+again: the object tables of formats 9 and 10 (`_zova_objects`, `_zova_chunks`,
+`_zova_object_chunks`) and the list of stores of formats 9 to 15
+(`_zova_bound_stores`). Triggers and indexes on those tables are created again
+from their own text, after the rows are written. No trigger of the application
+on those tables fires during the migration.
+
+Up to 2.0.0-alpha.2, a migration dropped every trigger and index of the
+application on those tables. A view, trigger or foreign key that named one of
+them could make the migration fail, or name a missing table afterwards. A later
+migration does not repair a file that such a release has migrated: drop those
+objects there and create them again.
+
+These cases need a change by the application:
+
+- An index on one of those tables that sorts by the application's own collation
+  or calls its own function. Zova cannot build it. The migration is refused with
+  `SqliteError` (`ZOVA_SQLITE_ERROR`) before anything is copied, also with
+  `--no-verify`, and the dry run reports it. The message names the file, the
+  index and the table. Drop the index, migrate, then create it in the new
+  database.
+- An index on the `object_epoch`, `vector_epoch` or `graph_epoch` column of
+  `_zova_bound_stores`. Format 16 does not have these columns, so the migration
+  is refused in the same way. So is an index with a name in double quotes that
+  is a column in only one of the two formats, such as `"object_epoch"` or
+  `"slot"`: SQLite reads the double-quoted name of a missing column as text, so
+  the index would hold something else.
+- A view or trigger that reads one of these columns. It is copied as it is, and
+  SQLite reports the missing column when it is used, unless the name is in
+  double quotes: then SQLite reads it as text. For a trigger on
+  `_zova_bound_stores` that is the next write to the list, such as a bind, which
+  then fails: drop the trigger first.
+
+Zova's tables are private, and a later format can change them again. Prefer
+Zova's calls over SQL that names them.
 
 #### Progress
 
@@ -362,8 +403,11 @@ exits with the code the migration would return for the same failure (`3` for
 format, destination, bound-store and extension failures), naming the first failing
 check as `failure` (an error name such as `DestinationExists`,
 `BoundStoreInvalid` or `ExtensionUnavailable`, or `InsufficientSpace` when the
-copied pages exceed the free space). With `--json` the report is one object on
-stdout with `"dry_run": true` and `"status"` set to `"ok"` or `"would_fail"`.
+copied pages exceed the free space). If Zova can say more, such as which index
+stands in the way, it follows as `reason:`, and with `--json` as
+`failure_message`, which is otherwise `null`. With `--json` the report is one
+object on stdout with `"dry_run": true` and `"status"` set to `"ok"` or
+`"would_fail"`.
 
 Migration copies every page, free pages included, so free pages are carried
 into the destination as is. When the report shows a large `free_bytes`,
@@ -375,7 +419,8 @@ or on verification of the migrated data.
 
 In Zig, `zova.planMigration(allocator, source, destination, options, registry)`
 returns the same plan as a `MigrationPlan`, with `failure` set to the error
-`migrateDatabaseWithExtensions` would return from those checks.
+`migrateDatabaseWithExtensions` would return from those checks. Right after the
+call, `zova.takeErrorDetail(failure)` returns the text, if there is one.
 
 ### Commit protocol of the migrated set
 

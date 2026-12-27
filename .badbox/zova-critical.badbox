@@ -460,6 +460,23 @@ rule zig/migration-steps-unchecked for zig {
   }
 }
 
+# #807: a step renamed one of Zova's tables, and SQLite rewrote the application's
+# views, triggers and foreign keys to the old table, which the step dropped.
+rule zig/migration-step-rewrites-names for zig {
+  summary "A format step runs with SQLite's rewriting of names on"
+  find code(args...) `step.apply(args)`
+  where group lacks any {
+    code(db) `AppNames.keep(db)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A table rename in a step changes the application's schema and breaks it; call `AppNames.keep` before the transaction"
+    evidence "format steps that can rewrite the application's schema"
+  }
+}
+
 # #760: a store file got its schema under its final name. A process death left a
 # half-made file there, which no open accepted and no create replaced.
 rule zig/new-file-under-final-name for zig {
@@ -701,6 +718,14 @@ test zig/migration-steps-unchecked "reports steps on an unchecked copy" {
   expect findings 1
 }
 test zig/migration-steps-unchecked "accepts steps after the check" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/migration-step-rewrites-names "reports a step without the setting" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/migration-step-rewrites-names "accepts a step with the setting" {
   input "fixtures/good.zig"
   expect findings 0
 }

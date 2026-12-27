@@ -36,6 +36,7 @@ const metadataValueAlloc = @import("metadata.zig").metadataValueAlloc;
 const parseFormatVersion = @import("format.zig").parseFormatVersion;
 const classifyFormatVersion = @import("format.zig").classifyFormatVersion;
 const readFormatClassification = @import("format.zig").readFormatClassification;
+const schemaSqlEqual = @import("metadata.zig").schemaSqlEqual;
 const tableExists = @import("metadata.zig").tableExists;
 const validateExtensionSchema = @import("validation.zig").validateExtensionSchema;
 const validateGraphSchema = @import("validation.zig").validateGraphSchema;
@@ -153,12 +154,16 @@ pub fn classifyCommitProtocol(path: [:0]const u8) Error!CommitProtocolProbe {
 
 pub const migration_steps = [_]MigrationStep{
     .{ .from_version = 9, .to_version = 10, .apply = migrateFormat9To10 },
-    .{ .from_version = 10, .to_version = 11, .apply = migrateFormat10To11, .rebuilds = &.{ object_impl.objects_table, object_impl.chunks_table, object_impl.object_chunks_table } },
+    .{ .from_version = 10, .to_version = 11, .apply = migrateFormat10To11, .rebuilds = &.{
+        .{ .table = object_impl.objects_table, .sql = object_impl.objects_schema_sql },
+        .{ .table = object_impl.chunks_table, .sql = object_impl.format13_chunks_schema_sql },
+        .{ .table = object_impl.object_chunks_table, .sql = object_impl.object_chunks_schema_sql },
+    } },
     .{ .from_version = 11, .to_version = 12, .apply = migrateFormat11To12 },
     .{ .from_version = 12, .to_version = 13, .apply = migrateFormat12To13 },
     .{ .from_version = 13, .to_version = 14, .apply = migrateFormat13To14 },
     .{ .from_version = 14, .to_version = 15, .apply = migrateFormat14To15 },
-    .{ .from_version = 15, .to_version = 16, .apply = migrateFormat15To16, .rebuilds = &.{bound_stores_table} },
+    .{ .from_version = 15, .to_version = 16, .apply = migrateFormat15To16, .rebuilds = &.{.{ .table = bound_stores_table, .sql = bound_stores_schema_sql }} },
 };
 
 fn migrateFormat15To16(db: *sqlite.Database) Error!void {
@@ -366,17 +371,22 @@ pub fn runMigrationStep(db: *sqlite.Database) Error!u32 {
     const step = findMigrationStep(info.format_version, target) orelse return error.NoMigrationPath;
 
     var format_buffer: [16]u8 = undefined;
-    const expected_format = std.fmt.bufPrint(&format_buffer, "{d}", .{info.format_version}) catch unreachable;
+    const expected_format = versionText(&format_buffer, info.format_version);
 
+    const names = try AppNames.keep(db);
+    defer names.release();
     try db.beginImmediate();
     errdefer db.rollback() catch {};
 
     try validateMigrationSourceSchema(db, expected_format);
 
+    var on_tables = try AppSchema.read(db, step.rebuilds);
+    defer on_tables.deinit();
     try step.apply(db);
+    try on_tables.create(db);
 
     var version_buffer: [16]u8 = undefined;
-    const version_text = std.fmt.bufPrint(&version_buffer, "{d}", .{target}) catch unreachable;
+    const version_text = versionText(&version_buffer, target);
     {
         var update = try db.prepare("update _zova_meta set value = ?1 where key = 'format_version'");
         defer update.deinit();
@@ -393,6 +403,149 @@ pub fn runMigrationStep(db: *sqlite.Database) Error!u32 {
     try db.commit();
     return target;
 }
+
+fn versionText(buffer: *[16]u8, version: u32) []const u8 {
+    return std.fmt.bufPrint(buffer, "{d}", .{version}) catch unreachable;
+}
+
+/// Without this, SQLite rewrites the views, triggers and foreign keys of the
+/// application when a step renames one of Zova's tables: they then name the
+/// old table, which the step drops (#807). Foreign keys keep their text only
+/// if they are off, which SQLite allows only outside a transaction. Off, the
+/// drop also deletes no row of the application by a cascade.
+const AppNames = struct {
+    const c = sqlite.c;
+    const settings = [_]struct { op: c_int, value: c_int }{
+        .{ .op = c.SQLITE_DBCONFIG_ENABLE_FKEY, .value = 0 },
+        .{ .op = c.SQLITE_DBCONFIG_LEGACY_ALTER_TABLE, .value = 1 },
+    };
+
+    db: *sqlite.Database,
+    before: [settings.len]c_int,
+
+    fn keep(db: *sqlite.Database) Error!AppNames {
+        var self: AppNames = .{ .db = db, .before = undefined };
+        // -1 only reads the setting. No setting is changed if a read fails.
+        for (settings, &self.before) |setting, *before| {
+            if (c.sqlite3_db_config(db.handle, setting.op, @as(c_int, -1), before) != c.SQLITE_OK) return error.SqliteError;
+        }
+        self.set(.{ settings[0].value, settings[1].value });
+        return self;
+    }
+
+    fn release(self: AppNames) void {
+        self.set(self.before);
+    }
+
+    fn set(self: AppNames, values: [settings.len]c_int) void {
+        for (settings, values) |setting, value| _ = c.sqlite3_db_config(self.db.handle, setting.op, value, @as(?*c_int, null));
+    }
+};
+
+/// The application's triggers and indexes on the tables that a step builds
+/// again. They go away with the old table, so the step creates them again,
+/// once its rows are written.
+const AppSchema = struct {
+    const Item = struct { kind: []const u8, name: []const u8, table: []const u8, sql: [:0]const u8 };
+
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Item) = .empty,
+
+    fn read(db: *sqlite.Database, rebuilds: []const MigrationStep.Rebuilt) Error!AppSchema {
+        var self: AppSchema = .{ .arena = .init(std.heap.c_allocator) };
+        errdefer self.deinit();
+        if (rebuilds.len == 0) return self;
+        const allocator = self.arena.allocator();
+        // In the order they were created: SQLite fires triggers by it. An
+        // index of a constraint has no text and comes with the table.
+        var stmt = try db.prepare(
+            \\select type, name, sql from main.sqlite_schema
+            \\where type in ('trigger', 'index') and sql is not null and tbl_name = ?1 collate nocase order by rowid
+        );
+        defer stmt.deinit();
+        for (rebuilds) |rebuild| {
+            try stmt.bindTextBorrowed(1, rebuild.table);
+            while (try stmt.step() == .row) {
+                const sql = stmt.columnText(2);
+                // Zova's own, which the step to format 13 creates.
+                if (schemaSqlEqual(sql, object_impl.object_chunks_chunk_hash_index_sql)) continue;
+                try self.items.append(allocator, .{
+                    .kind = try allocator.dupe(u8, stmt.columnText(0)),
+                    .name = try allocator.dupe(u8, stmt.columnText(1)),
+                    .table = rebuild.table,
+                    .sql = try allocator.dupeSentinel(u8, sql, 0),
+                });
+            }
+            try stmt.reset();
+        }
+        return self;
+    }
+
+    fn deinit(self: *AppSchema) void {
+        self.arena.deinit();
+    }
+
+    fn create(self: *const AppSchema, db: *sqlite.Database) Error!void {
+        for (self.items.items) |item| try db.exec(item.sql);
+    }
+
+    /// Refuse the source `path` of format `from`, open in `db`, if a step
+    /// cannot create one of them again: an index that needs a collation or
+    /// function of the application, or a column that the new table lacks.
+    /// Each is tried on an empty table, on a connection without the
+    /// application's functions, as the step has it.
+    fn expectCreatable(db: *sqlite.Database, from: u32, path: []const u8) Error!void {
+        for (&migration_steps) |*step| {
+            if (step.from_version < from) continue;
+            var on_tables = try read(db, step.rebuilds);
+            defer on_tables.deinit();
+            if (on_tables.items.items.len == 0) continue;
+            var trial = try sqlite.Database.open(":memory:");
+            defer trial.deinit();
+            for (step.rebuilds) |rebuild| try trial.exec(rebuild.sql);
+            for (on_tables.items.items) |item| {
+                trial.exec(item.sql) catch |err| {
+                    if (err != error.SqliteError) return err;
+                    const reason = trial.errorMessage();
+                    return refuse(path, item, reason[0..@min(reason.len, 200)]);
+                };
+                if (try readsOtherwise(item, db, &trial) or try readsOtherwise(item, &trial, db))
+                    return refuse(path, item, "it has a name in double quotes that is a column in only one of the two formats");
+            }
+        }
+    }
+
+    fn refuse(path: []const u8, item: Item, reason: []const u8) Error {
+        const err = error.SqliteError;
+        @import("filesystem.zig").setDetail(err, "{s} has the {s} \"{s}\" on Zova's table {s}, which a migration builds again, but Zova cannot create the {s} again: {s}. Nothing was migrated. Drop the {s}, migrate, then create it in the new database", .{
+            path, item.kind, item.name[0..@min(item.name.len, 200)], item.table, item.kind, reason, item.kind,
+        });
+        return err;
+    }
+
+    /// Whether an index has a column in double quotes that its table has in
+    /// `with` and not in `without`. There SQLite reads the name as a text
+    /// and reports no error, so the index would hold something else.
+    fn readsOtherwise(item: Item, with: *sqlite.Database, without: *sqlite.Database) Error!bool {
+        if (!std.mem.eql(u8, item.kind, "index")) return false;
+        const columns = item.sql[std.mem.indexOfScalar(u8, item.sql, '(') orelse return false ..];
+        var names = try with.prepare("select name from pragma_table_info(?1)");
+        defer names.deinit();
+        try names.bindTextBorrowed(1, item.table);
+        var other = try without.prepare("select 1 from pragma_table_info(?1) where name = ?2 collate nocase");
+        defer other.deinit();
+        while (try names.step() == .row) {
+            var buffer: [64]u8 = undefined;
+            const quoted = std.fmt.bufPrint(&buffer, "\"{s}\"", .{names.columnText(0)}) catch continue;
+            if (std.ascii.findIgnoreCase(columns, quoted) == null) continue;
+            try other.reset();
+            try other.bindTextBorrowed(1, item.table);
+            try other.bindTextBorrowed(2, names.columnText(0));
+            if (try other.step() == .done) return true;
+        }
+        return false;
+    }
+};
 
 // badbox-ignore zig/migration-steps-unchecked: only tests of the steps call it
 pub fn runMigrationsToCurrent(db: *sqlite.Database) Error!void {
@@ -553,6 +706,7 @@ pub fn validateMigrationStoreBinding(
     defer std.heap.c_allocator.free(epoch_text);
     const stored_epoch = std.fmt.parseInt(u64, epoch_text, 10) catch return error.BoundStoreInvalid;
     if (stored_epoch != binding.epoch) return error.BoundStoreInvalid;
+    try AppSchema.expectCreatable(&store, parseFormatVersion(expected_format) orelse unreachable, binding.store_path);
 }
 
 /// Copy one source member forward into a fresh staging file. Migration of the
@@ -589,10 +743,9 @@ pub fn checkOpenCopy(staged: *sqlite.Database, source_path: []const u8, verify: 
     var rebuilt: usize = 0;
     for (&migration_steps) |*step| {
         if (step.from_version < start) continue;
-        for (step.rebuilds) |table| rebuilt += @intFromBool(try tableExists(staged, table));
+        for (step.rebuilds) |rebuild| rebuilt += @intFromBool(try tableExists(staged, rebuild.table));
     }
     if (!verify and rebuilt == 0) return;
-
     try acceptAnyCollation(staged);
     expectCheckOk(staged, "pragma quick_check", source_path) catch |err| {
         // SQLite cannot run the check of a file that needs a function or a
@@ -604,10 +757,10 @@ pub fn checkOpenCopy(staged: *sqlite.Database, source_path: []const u8, verify: 
     };
     for (&migration_steps) |*step| {
         if (step.from_version < start) continue;
-        for (step.rebuilds) |table| {
-            if (!try tableExists(staged, table)) continue;
+        for (step.rebuilds) |rebuild| {
+            if (!try tableExists(staged, rebuild.table)) continue;
             var buffer: [128]u8 = undefined;
-            const sql = std.fmt.bufPrintSentinel(&buffer, "pragma integrity_check({s})", .{table}, 0) catch unreachable;
+            const sql = std.fmt.bufPrintSentinel(&buffer, "pragma integrity_check({s})", .{rebuild.table}, 0) catch unreachable;
             try expectCheckOk(staged, sql, source_path);
         }
     }
@@ -697,14 +850,17 @@ pub fn rebindMigrationSet(
 ) Error!void {
     var staged = try sqlite.Database.open(staged_main_path);
     defer staged.deinit();
+    // Not the application's change, so none of its triggers fires (#807).
+    if (sqlite.c.sqlite3_db_config(staged.handle, sqlite.c.SQLITE_DBCONFIG_ENABLE_TRIGGER, @as(c_int, 0), @as(?*c_int, null)) != sqlite.c.SQLITE_OK) return error.SqliteError;
 
+    var update = try staged.prepare("update _zova_bound_stores set path = ?1 where role = ?2 and name = 'default'");
+    defer update.deinit();
     for (bindings) |*binding| {
         const destination = switch (target) {
             .staging => binding.staging_path,
             .final => binding.final_path,
         };
-        var update = try staged.prepare("update _zova_bound_stores set path = ?1 where role = ?2 and name = 'default'");
-        defer update.deinit();
+        try update.reset();
         try update.bindText(1, destination);
         try update.bindText(2, binding.role);
         _ = try update.step();
@@ -1021,6 +1177,7 @@ pub fn preflightMigrationSet(
     var source_format_buffer: [16]u8 = undefined;
     const source_format_text = std.fmt.bufPrint(&source_format_buffer, "{d}", .{source_format_version}) catch unreachable;
     validateMigrationSourceSchema(&snapshot, source_format_text) catch |err| return damagedSource(err, source_path, null);
+    AppSchema.expectCreatable(&snapshot, source_format_version, source_path) catch |err| return damagedSource(err, source_path, null);
     for (bindings) |*binding| {
         validateMigrationStoreBinding(binding, access, source_format_text) catch |err| return damagedSource(err, binding.store_path, null);
     }
