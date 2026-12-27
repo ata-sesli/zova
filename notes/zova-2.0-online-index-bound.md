@@ -1,7 +1,7 @@
 # Online index: choosing a merge batch's end without a merge (#459, #484)
 
 Status: built and tested on ff0fc642 (2.0.0-alpha.2), 2026-12-26. Measured on
-2026-12-27 with one pass; the maintainer has not yet decided whether that is enough to keep the change.
+2026-12-27 with one pass, and kept by the maintainer's decision (see Result).
 
 ## Problem
 
@@ -177,7 +177,8 @@ G4 values, the limits unchanged:
 | e writer p99, ms | cancel, 50% | 100 | 36.64 | 41.85 | 38.79 | 39.38 |
 
 Bold: over the limit. 14 of the 42 values are higher with the change. Two are over the limit only with it: d and e of
-composite at 25%. Three are over it only without the change, all of them d.
+composite at 25%. Three are over it only without the change, all of them d: unique at 50% and 75%, and composite at 75%.
+The longest hold of composite at 25% is over the limit in both builds, with 114 ms before and 967 ms after.
 
 **The outlier.** Composite at 25% with the change, batch 16:
 
@@ -188,6 +189,10 @@ acknowledgement after it took 3,213.9 ms, 3,192.0 ms of that waiting. The time w
 syncs of #484, and not into the choice of the batch's end. The 114 ms hold without the change is of the same kind but
 smaller: 57.6 ms commit, 27.9 ms bound. Whether d and e of that load would be under the limit without this one batch
 was not calculated.
+
+The build of that load took 12.9 s, against 7.7 s before. The stall took about 4.1 s of it, and the build then paused
+for 4.2 s, because it pauses after each batch for as long as the batch and its acknowledgement took. Without both, about
+4.6 s remain. That agrees with unique at 25%, which had no stall: 4.7 s, against 7.7 s before.
 
 **Values without writers.** `cancel0` merges nothing, and in `online0` one batch per run merges, with 5 to 16 ms of
 bound in the whole build. Their differences, a's 3.29 to 3.88 included, therefore hardly come from the changed code. In
@@ -201,7 +206,10 @@ the noise of one pass, but one pass cannot prove it.
   value worse beyond the spread" can be neither confirmed nor denied.
 - 1M rows, the size of the G4 qualification.
 
-No conclusion yet: the maintainer decides whether this is enough or two more rounds follow.
+**Decision.** The first two conditions are met: the results are equal, and the bound's share fell by far more than half.
+The third, no G4 value worse beyond the spread of its passes, could not be shown with one pass. The maintainer accepted
+the result on 2026-12-27, knowing that and the outlier, and the change is kept. No limit changed. G4 is still to be
+qualified with 1M rows in Gate S (#370).
 
 ## #484
 
