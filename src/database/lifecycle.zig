@@ -34,7 +34,9 @@ const validateBoundStoreTable = @import("validation.zig").validateBoundStoreTabl
 /// databases.
 ///
 /// As with `Database.create`, a native file is written as
-/// `<its name>.<random>.unfinished` and renamed once it is complete.
+/// `<its name>.<random>.unfinished` and renamed once it is complete. Fails
+/// with `DestinationExists`, and writes nothing, when `path` exists or a
+/// deleted database left a non-empty `-wal` or `-journal` there.
 pub fn createObjectStore(path: [:0]const u8) Error!void {
     return createStore(path, markAsObjectStore);
 }

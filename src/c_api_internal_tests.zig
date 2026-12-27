@@ -3960,6 +3960,43 @@ fn expectCwalStatuses() !void {
     try expectOpenStatus(db_path, .COMMIT_SET_NEEDS_REPAIR, "zova salvage");
 }
 
+test "create, create_store and convert name the WAL or journal that a deleted database left (#821)" {
+    const ci = @import("c_api_internal.zig");
+    const types = @import("c_api/types.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffers[0], ".zig-cache/tmp/{s}/left.zova", .{tmp.sub_path[0..]}, 0);
+    const plain = try std.fmt.bufPrintSentinel(&buffers[1], ".zig-cache/tmp/{s}/plain.db", .{tmp.sub_path[0..]}, 0);
+    {
+        var db = try @import("sqlite.zig").Database.open(plain);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+    }
+    for ([_][]const u8{ "left.zova-wal", "left.zova-journal" }) |side| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = side, .data = "x" });
+        defer tmp.dir.deleteFile(std.testing.io, side) catch {};
+        for (0..5) |call| {
+            errdefer std.debug.print("{s}, call {d}\n", .{ side, call });
+            var message: ci.zova_message = .{ .data = null, .len = 0 };
+            defer ci.zova_message_free(&message);
+            var db: ?*zova_database = null;
+            const status = switch (call) {
+                0 => zova_database_create(&.{ .path = path, .out_db = &db, .out_error_message = &message }),
+                1 => ci.zova_convert_sqlite_to_zova(&.{ .source_path = plain, .dest_path = path, .out_error_message = &message }),
+                2 => ci.zova_database_create_store(&.{ .member = types.ZOVA_PROGRESS_MEMBER_OBJECT_STORE, .path = path, .out_error_message = &message }),
+                3 => ci.zova_database_create_store(&.{ .member = types.ZOVA_PROGRESS_MEMBER_VECTOR_STORE, .path = path, .out_error_message = &message }),
+                else => ci.zova_database_create_store(&.{ .member = types.ZOVA_PROGRESS_MEMBER_GRAPH_STORE, .path = path, .out_error_message = &message }),
+            };
+            defer _ = if (db != null) zova_database_close(db);
+            try std.testing.expectEqual(zova_status.DESTINATION_EXISTS, status);
+            try std.testing.expect(std.mem.indexOf(u8, message.data.?[0..message.len], side) != null);
+            try tmp.dir.access(std.testing.io, side, .{});
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "left.zova", .{}));
+        }
+    }
+}
+
 test "c api store views accept only the calls of their store's kind" {
     const ci = c_api_internal;
     const types = @import("c_api/types.zig");
