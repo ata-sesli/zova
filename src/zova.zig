@@ -1949,7 +1949,8 @@ pub const Database = struct {
     /// so that the CWAL set whose main file is `path` opens again. Every
     /// store that is missing must be in `moves`, and no other handle may have
     /// the set open (`Busy`). The files are not moved, copied or deleted;
-    /// each store's `-wal`, if it has one, must be beside its new file.
+    /// each store's `-wal`, or `-zwal` with replication enabled, must be
+    /// beside its new file if it has one.
     /// Calling it again with the same moves changes nothing.
     ///
     /// The present path of a store accepts a file that was changed or replaced
@@ -3723,8 +3724,10 @@ pub const Database = struct {
         // A query left open by a transaction that has ended still reads its
         // files, and SQLite does not checkpoint a file that this connection
         // reads (#702).
+        // A listed store that another handle unbound can be detached already:
+        // its state is then -1.
         for (self.setMembers(&buffer)) |member| {
-            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) != sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
+            if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, member.schema.ptr) > sqlite.c.SQLITE_TXN_NONE) return transactionActive(&self.sqlite_db);
         }
         try self.refreshStores();
         var result: CheckpointResult = .{};
@@ -3732,7 +3735,11 @@ pub const Database = struct {
         // direct checkpoint is refused by the VFS and reports busy.
         const cwal_writer: ?*cwal_set.Conn = if (self.cwal_conn) |conn| (if (cwal_set.isWriter(conn)) conn else null) else null;
         for (self.setMembers(&buffer)) |member| {
-            result.entries[result.count] = try wal_mode.checkpoint(&self.sqlite_db, member, mode, cwal_writer);
+            if (!self.listsMember(member)) continue;
+            result.entries[result.count] = wal_mode.checkpoint(&self.sqlite_db, member, mode, cwal_writer) catch |err| {
+                if (self.unboundSince(member)) continue;
+                return err;
+            };
             result.count += 1;
         }
         return result;
@@ -3748,13 +3755,20 @@ pub const Database = struct {
     pub fn hasChanged(self: *Database) Error!bool {
         try self.refreshStores();
         var buffer: [max_set_members]wal_mode.Member = undefined;
-        const members = self.setMembers(&buffer);
         var versions: [max_set_members]u32 = undefined;
-        for (members, 0..) |member, index| versions[index] = try self.dataVersion(member.schema);
-        const changed = self.change_member_count != members.len or
-            !std.mem.eql(u32, self.change_versions[0..members.len], versions[0..members.len]);
-        @memcpy(self.change_versions[0..members.len], versions[0..members.len]);
-        self.change_member_count = @intCast(members.len);
+        var count: usize = 0;
+        for (self.setMembers(&buffer)) |member| {
+            if (!self.listsMember(member)) continue;
+            versions[count] = self.dataVersion(member.schema) catch |err| {
+                if (self.unboundSince(member)) continue;
+                return err;
+            };
+            count += 1;
+        }
+        const changed = self.change_member_count != count or
+            !std.mem.eql(u32, self.change_versions[0..count], versions[0..count]);
+        @memcpy(self.change_versions[0..count], versions[0..count]);
+        self.change_member_count = @intCast(count);
         return changed;
     }
 
@@ -3789,6 +3803,23 @@ pub const Database = struct {
             }
         }
         return buffer[0..count];
+    }
+
+    /// Whether `member`, of an earlier `setMembers`, is still in the list. A
+    /// retired store keeps its memory until the handle closes, so no later
+    /// store has the same name pointer.
+    fn listsMember(self: *const Database, member: wal_mode.Member) bool {
+        if (member.slot == 0) return true;
+        const store = self.stores[member.slot - 1] orelse return false;
+        return store.schema.sqliteName().ptr == member.schema.ptr;
+    }
+
+    /// Whether a call on `member` failed because another handle unbound that
+    /// store since the call listed its members (#818): the call's own
+    /// statements bring the attached stores up to date.
+    fn unboundSince(self: *Database, member: wal_mode.Member) bool {
+        self.refreshStores() catch return false;
+        return !self.listsMember(member);
     }
 
     /// Set SQLite's busy timeout in milliseconds for this connection.
