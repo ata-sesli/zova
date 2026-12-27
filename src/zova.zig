@@ -3797,6 +3797,19 @@ pub const Database = struct {
     pub fn listStores(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
         const read_scope = try self.beginRead(null);
         defer self.endRead(read_scope);
+        var stores = try self.listStoresWithoutEpochs(allocator);
+        errdefer stores.deinit(allocator);
+        for (stores.items) |*info| try self.readStoreEpoch(info);
+        return stores;
+    }
+
+    /// `listStores` for a caller that needs no epochs. It reads only main's
+    /// binding rows, so a store with a malformed epoch, which `listStores`
+    /// fails on, does not stop it (#466). `epoch` is the one in main's binding row, which
+    /// only a set without CWAL keeps.
+    pub fn listStoresWithoutEpochs(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
+        const read_scope = try self.beginRead(null);
+        defer self.endRead(read_scope);
         var stores = try loadBoundStoreRows(allocator, &self.sqlite_db);
         errdefer stores.deinit(allocator);
         if (self.salvage) {
@@ -3804,7 +3817,6 @@ pub const Database = struct {
             for (stores.items, 0..) |*info, index| keep[index] = self.stores[info.slot - 1] != null;
             try stores.retain(allocator, keep[0..stores.items.len]);
         }
-        for (stores.items) |*info| try self.readStoreEpoch(info);
         return stores;
     }
 
@@ -3816,7 +3828,7 @@ pub const Database = struct {
     fn readStoreEpoch(self: *Database, info: *StoreInfo) Error!void {
         if (self.findBoundStore(info.kind, info.name) == null) return;
         const schema = info.schema();
-        info.epoch = try attachedMetadataU64(&self.sqlite_db, schema.sqliteName(), info.kind.epochKey());
+        info.epoch = try readBoundEpoch(&self.sqlite_db, info.kind, &schema);
     }
 
     /// A view that routes the calls of `kind` to the bound store `name`.
@@ -6429,8 +6441,6 @@ const expectAttachedMetadataValue = @import("database/metadata.zig").expectAttac
 
 const attachedMetadataValueAlloc = @import("database/metadata.zig").attachedMetadataValueAlloc;
 
-const attachedMetadataU64 = @import("database/metadata.zig").attachedMetadataU64;
-
 const setMetadataValue = @import("database/metadata.zig").setMetadataValue;
 
 const setAttachedMetadataValue = @import("database/metadata.zig").setAttachedMetadataValue;
@@ -6440,6 +6450,7 @@ const hasBoundStoreRow = @import("database/bound_stores.zig").hasBoundStoreRow;
 const insertBoundStoreRowAt = @import("database/bound_stores.zig").insertBoundStoreRowAt;
 
 const incrementBoundEpoch = @import("database/bound_stores.zig").incrementBoundEpoch;
+const readBoundEpoch = @import("database/bound_stores.zig").readBoundEpoch;
 
 const objectStoreIdAlloc = @import("database/metadata.zig").objectStoreIdAlloc;
 

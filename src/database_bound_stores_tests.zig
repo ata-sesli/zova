@@ -197,6 +197,101 @@ test "binding rows take the lowest free slot, and the epoch is the store's own" 
     try expectBindingRows(&db, "graph_store|default|3|0,object_store|default|2|0,vector_store|default|1|0");
 }
 
+test "a store with a malformed epoch is read, and each write to it fails, names it and saves nothing (#466)" {
+    const zova = @import("zova.zig");
+    const a = std.testing.allocator;
+    const S = struct {
+        fn write(db: *Database, kind: zova.StoreKind) !void {
+            switch (kind) {
+                .object => _ = try db.putObject("two"),
+                .vector => try db.putVector("v", "two", .{ .f32 = &.{ 3, 4 } }),
+                .graph => try db.putGraphNode(.{ .graph_name = "g", .node_id = "two", .kind = "k" }),
+            }
+        }
+        fn has(db: *Database, kind: zova.StoreKind, first: bool) !bool {
+            return switch (kind) {
+                .object => db.hasObject(zova.objectId(if (first) "one" else "two")),
+                .vector => db.hasVector("v", if (first) "one" else "two"),
+                .graph => db.hasGraphNode("g", if (first) "one" else "two"),
+            };
+        }
+    };
+    inline for (.{ zova.StoreKind.object, zova.StoreKind.vector, zova.StoreKind.graph }) |kind| {
+        const key = @tagName(kind) ++ "_epoch";
+        const meta = @tagName(kind) ++ "_store._zova_meta";
+        const epoch = "update " ++ meta ++ " set value = '{s}' where key = '" ++ key ++ "'";
+        inline for (.{
+            "delete from " ++ meta ++ " where key = '" ++ key ++ "'",
+            std.fmt.comptimePrint(epoch, .{"x"}),
+            std.fmt.comptimePrint(epoch, .{"-1"}),
+            std.fmt.comptimePrint(epoch, .{"9223372036854775807"}),
+            "alter table " ++ meta ++ " rename to saved_meta",
+        }) |sql| {
+            const unreadable = comptime std.mem.startsWith(u8, sql, "alter");
+            const failure = if (unreadable) error.SqliteError else error.BoundStoreInvalid;
+            errdefer std.debug.print("{s}: {s}\n", .{ @tagName(kind), sql });
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+            const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "epoch-main.zova");
+            const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "epoch-store.zova");
+            switch (kind) {
+                .object => try createObjectStore(store_path),
+                .vector => try createVectorStore(store_path),
+                .graph => try createGraphStore(store_path),
+            }
+            var db = try Database.create(main_path);
+            defer db.deinit();
+            try db.bindNamedStore(kind, "default", store_path);
+            switch (kind) {
+                .object => _ = try db.putObject("one"),
+                .vector => {
+                    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+                    try db.putVector("v", "one", .{ .f32 = &.{ 1, 2 } });
+                },
+                .graph => {
+                    try db.createGraph("g");
+                    try db.putGraphNode(.{ .graph_name = "g", .node_id = "one", .kind = "k" });
+                },
+            }
+            try db.sqlite_db.exec(sql);
+
+            const named = @tagName(kind) ++ "_store \"default\"";
+            try std.testing.expect(try S.has(&db, kind, true));
+            for ([_]bool{ false, true }) |in_transaction| {
+                if (in_transaction) try db.begin();
+                try std.testing.expectError(failure, S.write(&db, kind));
+                const detail = zova.takeErrorDetail(failure) orelse return error.NoDetail;
+                try std.testing.expect(std.mem.indexOf(u8, detail, named) != null);
+                if (in_transaction) try db.commit();
+                try std.testing.expect(!try S.has(&db, kind, false));
+            }
+
+            // What returns the epoch fails too, unless it is only too large to
+            // count on from; a list without epochs does not read it.
+            if (std.mem.indexOf(u8, sql, "9223372036854775807") == null) {
+                try std.testing.expectError(failure, db.listStores(a));
+                const detail = zova.takeErrorDetail(failure) orelse return error.NoDetail;
+                try std.testing.expect(std.mem.indexOf(u8, detail, named) != null);
+            }
+            var stores = try db.listStoresWithoutEpochs(a);
+            defer stores.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), stores.items.len);
+
+            // A store without its metadata table is no epoch problem to repair.
+            if (unreadable) continue;
+            // Binding it again resets the epoch and keeps the data.
+            try db.unbindNamedStore(kind, "default");
+            try db.bindNamedStore(kind, "default", store_path);
+            try S.write(&db, kind);
+            try std.testing.expect(try S.has(&db, kind, true) and try S.has(&db, kind, false));
+            var info = (try db.namedStoreInfo(a, kind, "default")).?;
+            defer info.deinit(a);
+            try std.testing.expectEqual(@as(u64, 1), info.epoch);
+        }
+    }
+}
+
 test "the format-16 binding table rejects bad slots, names and epochs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -118,7 +118,7 @@ pub fn infoCommand(
     var summary = try loadDatabaseSummary(allocator, &db, path);
     defer summary.deinit(allocator);
     summary.protocol = protocol;
-    summary.stores = try db.listStores(allocator);
+    summary.stores = try db.listStoresWithoutEpochs(allocator);
 
     switch (format) {
         .text => try writeInfoText(stdout, raw_path, summary),
