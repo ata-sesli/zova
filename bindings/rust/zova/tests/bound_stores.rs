@@ -225,7 +225,8 @@ fn drop_lost_stores_resolves_a_prepared_transaction_and_moves_a_store() {
     };
     let err = drop_lost_stores(&main, &[lost], options).unwrap_err();
     assert_eq!(err.status(), Some(Status::Busy));
-    options.prepared = &[(xid, PreparedDecision::Commit)];
+    let decided = [(xid, PreparedDecision::Commit)];
+    options.prepared = &decided;
     let dropped = drop_lost_stores(&main, &[lost], options).unwrap();
     assert_eq!(dropped.stores.len(), 1);
     assert_eq!(dropped.unproven, []);

@@ -6683,9 +6683,9 @@ pub const Conn = struct {
         /// Main, or a set without `peek`.
         any,
         /// A bind, which may take a store nobody holds, unless its record
-        /// names another database that exists: only the one given here. The
-        /// record stays as it was until `recordClaim`.
-        bind: ?[]const u8,
+        /// names another database that exists: only the one given here, if
+        /// not empty. The record stays as it was until `recordClaim`.
+        bind: []const u8,
         /// The pending key of a bind that died.
         key,
         /// A row of main's database file, which can lag main's WAL. As with
@@ -6994,7 +6994,7 @@ pub const Conn = struct {
                 var buf: [1300]u8 = undefined;
                 if (try conn.recordedSet(fd, id) != .other) return fd;
                 const record = OwnerRecord.parse((try readRecord(fd, &buf)) orelse return fd) orelse return fd;
-                if (claim.bind) |not_listed| if (std.mem.eql(u8, record.path, not_listed)) return fd;
+                if (claim.bind.len > 0 and std.mem.eql(u8, record.path, claim.bind)) return fd;
                 refused.* = .recorded;
                 return error.MemberOwned;
             }
@@ -9924,7 +9924,7 @@ pub const Conn = struct {
         const identity_text = try conn.identity();
         defer allocator.free(identity_text);
         var refused: Refused = .busy;
-        const claim: Claim = .{ .bind = not_listed };
+        const claim: Claim = .{ .bind = not_listed orelse "" };
         conn.claimed_fd[s] = (if (not_listed == null) conn.acquireMember(full, identity_text, claim, &refused) else conn.acquireMemberOnce(full, identity_text, claim, &refused)) catch |err| {
             if (err != error.MemberOwned) return err;
             if (refused == .recorded) return .others;
