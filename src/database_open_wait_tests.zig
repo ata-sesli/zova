@@ -461,6 +461,50 @@ test "#804 another handle of a standby does not wait for its promotion" {
     try testing.expectError(error.TestExpectedEqual, standbyBeside("promotion-unlocked", ""));
 }
 
+/// Another handle has the standby's lock, which the promotion gave up, and
+/// is at `point` when the promotion renames the standby's directory.
+fn standbyRenamed(point: []const u8, mutation: []const u8) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(.promote);
+    defer fixture.deinit();
+    var holder = try cwal_child.spawn(run, .{ .promote, fixture.main, fixture.moved }, .{ .env = &.{
+        .{ "CWAL_PAUSE", "promote-released,promote-retire" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "h" },
+    } });
+    var holder_open = true;
+    defer if (holder_open) holder.kill();
+    try fixture.reached("h.promote-released");
+    var other = try cwal_child.spawn(openStandby, .{ fixture.main, false }, .{ .env = &.{
+        .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" }, .{ "CWAL_MUTATE", mutation },
+    } });
+    var other_open = true;
+    defer if (other_open) other.kill();
+    var name: [64]u8 = undefined;
+    const label = try std.fmt.bufPrint(&name, "o.{s}", .{point});
+    try fixture.reached(label);
+    try fixture.go("h.promote-released");
+    try fixture.reached("h.promote-retire");
+    try fixture.go(label);
+    if (!try endsWithin(&other, 60_000)) return error.WaitsForever;
+    other_open = false;
+    const outcome = try cwal_child.outcome(&other);
+    try fixture.go("h.promote-retire");
+    if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
+    holder_open = false;
+    try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
+    try testing.expectEqual(.finished, outcome);
+}
+
+test "#804 another handle that a promotion's rename overtakes is Busy, and misses no store file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows renames no directory in which the other handle has a file open.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_][]const u8{ "standby-locked", "standby-opening" }) |point| {
+        errdefer std.debug.print("at {s}\n", .{point});
+        try standbyRenamed(point, "");
+        try testing.expectError(error.TestExpectedEqual, standbyRenamed(point, "standby-renamed-told"));
+    }
+}
+
 test "#804 a promotion that was killed at any step: what an open says, and that its advice works" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (steps(.promote), 0..) |point, step| {
