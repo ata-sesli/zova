@@ -848,6 +848,8 @@ pub fn rebindMigrationSet(
     bindings: []MigrateBindingPlan,
     target: MigrateRebindTarget,
 ) Error!void {
+    // Such a main may have no list of stores at all.
+    if (bindings.len == 0) return;
     var staged = try sqlite.Database.open(staged_main_path);
     defer staged.deinit();
     // Not the application's change, so none of its triggers fires (#807).
