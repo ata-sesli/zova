@@ -4301,7 +4301,9 @@ test "mw P2 outside work on a store no live handle has mapped (#416)" {
 
 test "mw P3 outside work on a closed set with a torn commit (#416)" {
     try directed("P3 a write", 3, outsideAfterAll(.write), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,no-backfill-check" }});
-    try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok" }});
+    // Recovery looks again after it dropped a commit (#630), and would refuse
+    // what the VACUUM left at once.
+    try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,recovered-once" }});
 }
 
 test "mw R6 an outside checkpoint during recovery's truncation is kept out (#528)" {
