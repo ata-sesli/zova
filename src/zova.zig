@@ -3376,6 +3376,8 @@ pub const Database = struct {
     fn restoreIntoMemory(self: *Database, registry: ExtensionRegistry) Error!Database {
         var raw = try sqlite.Database.open(":memory:");
         errdefer raw.deinit();
+        // The caller gets this connection, with triggers on (#813).
+        try cwal_set.stopTriggers(&raw);
         {
             // See `backupTo`.
             const read_scope = if (self.cwal_conn != null) try self.beginRead(null) else false;
@@ -3387,6 +3389,7 @@ pub const Database = struct {
         }
         // badbox-ignore zig/protocol-state-kept-without-connection: always cleared; only the read above asks for the connection
         try clearCommitProtocol(&raw);
+        try cwal_set.startTriggers(&raw);
         try enableForeignKeys(&raw);
         try vector_sql.register(&raw);
         try graph_sql.register(&raw);
@@ -4368,6 +4371,7 @@ pub const Database = struct {
 
         var destination = try sqlite.Database.open(destination_path);
         defer destination.deinit();
+        try cwal_set.stopTriggers(&destination);
         try self.inlineBoundStoresIntoDatabase(&destination, progress);
     }
 
@@ -4388,6 +4392,10 @@ pub const Database = struct {
     /// reports only the start and end, in the store's pages. The statements
     /// share one transaction, so another handle's commit cannot leave the
     /// copy of one store with rows of two commits (#655).
+    ///
+    /// Triggers are off in `destination`, so none of the application's fires
+    /// (#813). Of Zova's own, only those of the vector history are on the
+    /// tables written here, and `copyVectorStorage` copies that history.
     // badbox-ignore zig/autocommit-is-not-idle, zig/stale-store-list: a running write was refused first (refuseRunningWrite), and an in-memory restore copies from a handle of its own that runs nothing else; every caller has updated the store list
     fn inlineBoundStoresIntoDatabase(self: *Database, destination: *sqlite.Database, progress: ?ProgressCallback) Error!void {
         if (!self.hasBoundStores()) return;

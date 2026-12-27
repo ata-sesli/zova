@@ -200,6 +200,11 @@ fn copyVectorHistory(source: *sqlite.Database, source_schema: vector_impl.Storag
     defer state.deinit();
     try state.bindTextBorrowed(1, name);
     if (try state.step() != .row) return error.VectorCorrupt;
+    // The collection's trigger wrote this row, unless triggers are off (#813).
+    var row = try prepareSchemaSql(destination, "insert into {s}_zova_vector_sources(collection_key) select collection_key from {s}_zova_vector_collections where name=?1 and collection_key not in (select collection_key from {s}_zova_vector_sources)", .{ destination_schema.prefix(), destination_schema.prefix(), destination_schema.prefix() });
+    defer row.deinit();
+    try row.bindTextBorrowed(1, name);
+    try row.expectDone();
     var update = try prepareSchemaSql(destination, "update {s}_zova_vector_sources set incarnation=?1,revision=?2,token=?3,floor=?4,floor_token=?5 where collection_key=(select collection_key from {s}_zova_vector_collections where name=?6)", .{ destination_schema.prefix(), destination_schema.prefix() });
     defer update.deinit();
     try update.bindBlobBorrowed(1, state.columnBlob(0));

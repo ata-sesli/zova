@@ -1228,6 +1228,13 @@ a table an application created there: it fails with `Misuse` (`ZOVA_MISUSE`,
 `16`) and a message that names the store and the object, before it writes any
 file. Earlier releases dropped such a table from the copy without a report.
 
+No trigger of the application fires while a copy is made, also not for a
+restore into memory. The copy keeps the triggers, and they fire for its later
+writes. Up to 2.0.0-alpha.2, the application's triggers on Zova's tables in the
+main file fired while a single-file copy wrote the stores into it: one that
+logs added rows to the copy, and one that aborts made the copy fail with
+`Constraint`.
+
 The store-files option copies an all-`default` set as a set, so each store
 file keeps every table in it. It is off by default; a set without bound stores
 copies the same either way. `restoreBackupToMemory` holds every store inline

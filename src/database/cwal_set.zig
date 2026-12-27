@@ -3139,7 +3139,16 @@ pub fn enableStaged(main_path: [:0]const u8, stores: []const StagedStore) Error!
 
 /// From now on, no trigger fires on this connection.
 pub fn stopTriggers(db: *sqlite.Database) Error!void {
-    if (sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_ENABLE_TRIGGER, @as(c_int, 0), @as(?*c_int, null)) != sqlite.c.SQLITE_OK) return error.SqliteError;
+    return setTriggers(db, false);
+}
+
+/// Triggers fire on this connection again.
+pub fn startTriggers(db: *sqlite.Database) Error!void {
+    return setTriggers(db, true);
+}
+
+fn setTriggers(db: *sqlite.Database, on: bool) Error!void {
+    if (sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_ENABLE_TRIGGER, @as(c_int, @intFromBool(on)), @as(?*c_int, null)) != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
 
 /// Finish an enable that committed `application_id` but crashed before
