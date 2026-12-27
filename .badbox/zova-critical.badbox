@@ -543,6 +543,24 @@ rule zig/bound-store-assumed for zig {
   }
 }
 
+# #821: a create deleted the WAL and journal that it found at its name. The
+# database had only been moved, and its last commits were in no other file.
+rule zig/left-side-file-deleted for zig {
+  summary "The WAL or journal at a new file's final name is deleted"
+  find code(buffer, path, suffix) `std.fmt.bufPrint(buffer, "{s}{s}", .{ path, suffix })`
+  where text(path) matches "^(to|final|path|dest_path|self\\.final)$"
+  where group has any {
+    code(dir, io, name) `dir.deleteFile(io, name)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The commits in it may be in no other file; refuse the name with copy_files.refuseLeftWal"
+    evidence "side files deleted at a final name"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -785,6 +803,14 @@ test zig/migration-store-unlocked "reports copies under main's lock alone" {
   expect findings 1
 }
 test zig/migration-store-unlocked "accepts copies with every store locked" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/left-side-file-deleted "reports a WAL deleted at the final name" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/left-side-file-deleted "accepts the side files of an unfinished file" {
   input "fixtures/good.zig"
   expect findings 0
 }

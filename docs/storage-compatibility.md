@@ -1319,9 +1319,14 @@ they write anything when one of these is there:
   not open, or not read-only.
 
 `convertSqliteToZova` writes no store file. It fails in the same way for a
-`-zwal`, a `-prep/` directory and the files of the last item. The message names
-the file or directory, and Zova never changes or deletes it. Delete it if you no
-longer need what it holds, or use another name.
+`-wal`, a `-journal`, a `-zwal`, a `-prep/` directory and the files of the last
+item. The message names the file or directory, and Zova never changes or deletes
+it. Delete it if you no longer need what it holds, or use another name.
+
+A `-wal` or `-journal` is worth a look first. If the database was only moved or
+renamed, its last commits may be in no other file than that `-wal`, and a
+`-journal` undoes a transaction that a crash left half written. Move the file
+back beside its database, under the database's name, and open that.
 
 `zova migrate` of formats 9 through 15 fails in the same way, and its dry run
 reports the failure. Earlier releases did not look: the first open could then
@@ -1336,6 +1341,7 @@ cannot read fails with `CantOpen`.
 
 `Database.create` fails with `DestinationExists`, too, but only beside:
 
+- a non-empty `-wal` or `-journal`,
 - unresolved prepared transactions,
 - a `-standby/` directory,
 - a `-repl/` directory, with or without its `-node` file, or
@@ -1352,6 +1358,15 @@ behind.) Beside a `-zwal` with commits but no
 away or deleted. So does a bind of a store at such a name into a
 replication-enabled set. In 2.0.0-alpha.1 the failed call leaves a database that no
 open accepts; it opens again once the leftover file is moved away.
+
+Creating a store file (`createObjectStore`, `createVectorStore`,
+`createGraphStore` and a split) fails with `DestinationExists` beside a
+non-empty `-wal` or `-journal` only, before anything is written.
+
+Through 2.0.0-alpha.3, `create`, creating a store file and
+`convertSqliteToZova` deleted a left `-wal` or `-journal` without a word. A
+program that deletes only the `.zova` file after a crash and then creates it
+again now has to delete the `-wal` and `-journal`, too.
 
 ## What a migration preserves
 

@@ -1087,9 +1087,10 @@ typedef struct zova_extension_bundle_untrust_request {
 /*
  * Conversion never mutates the source and never overwrites the destination. It
  * returns ZOVA_DESTINATION_EXISTS before it writes anything when a deleted
- * database left a "-prep" directory with an unresolved prepared transaction, a
- * "-zwal" file with commits, or the "-node", "-repl" or "-standby" of a
- * replicating database or standby at the destination's name.
+ * database left a non-empty "-wal" or "-journal" file, a "-prep" directory with
+ * an unresolved prepared transaction, a "-zwal" file with commits, or the
+ * "-node", "-repl" or "-standby" of a replicating database or standby at the
+ * destination's name. The message names it, and Zova never deletes it.
  */
 typedef struct zova_convert_sqlite_to_zova_request {
     const char *source_path;
@@ -2269,8 +2270,10 @@ typedef struct zova_database_list_index_builds_request {
  * through a store view (zova_database_store_view).
  *
  * zova_database_create_store creates an empty store file of member's kind at
- * a path that must not exist (ZOVA_DESTINATION_EXISTS). It takes no handle
- * and reports failures in out_error_message, which is optional.
+ * a path that must not exist (ZOVA_DESTINATION_EXISTS), nor may a non-empty
+ * "-wal" or "-journal" file of a deleted database be beside it; the message
+ * names that file then. It takes no handle and reports failures in
+ * out_error_message, which is optional.
  *
  * zova_database_bind_store binds the store file at path as the store name of
  * member's kind. It fails with ZOVA_BOUND_STORE_EXISTS when a store of that
@@ -3767,6 +3770,12 @@ zova_status zova_fresh_build_abort(zova_fresh_build *build);
 void zova_fresh_build_destroy(zova_fresh_build *build);
 
 /* Database lifecycle, SQL passthrough, prepared statements, and conversion. */
+/*
+ * Create a database at a path that must not exist. It also returns
+ * ZOVA_DESTINATION_EXISTS, before it writes anything, beside a non-empty
+ * "-wal" or "-journal" or other state that a deleted database left at that
+ * name. The message names it, and Zova never deletes it.
+ */
 zova_status zova_database_create(const zova_database_open_request *request);
 zova_status zova_database_create_memory(const zova_database_create_memory_request *request);
 zova_status zova_database_create_with_options(const zova_database_create_options_request *request);

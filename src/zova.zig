@@ -643,10 +643,10 @@ pub const createGraphStore = @import("database/lifecycle.zig").createGraphStore;
 /// `backupTo` describes.
 ///
 /// Fails with `DestinationExists`, before it writes anything, when a deleted
-/// database left a `-prep` directory with an unresolved prepared transaction,
-/// a `-zwal` with commits, or the `-node`, `-repl` or `-standby` of a
-/// replicating database or standby at `dest_path`, as `Database.backupTo`
-/// does.
+/// database left a non-empty `-wal` or `-journal`, a `-prep` directory with an
+/// unresolved prepared transaction, a `-zwal` with commits, or the `-node`,
+/// `-repl` or `-standby` of a replicating database or standby at `dest_path`,
+/// as `Database.backupTo` does.
 pub fn convertSqliteToZova(source_path: [:0]const u8, dest_path: [:0]const u8) Error!void {
     var files: CopyFiles = try .init(dest_path, .convert);
     defer files.deinit();
@@ -1318,9 +1318,10 @@ pub const Database = struct {
     /// Prefer the idiomatic `createMemory` family for that mode.
     ///
     /// Fails with `DestinationExists`, and writes nothing, when a deleted
-    /// database left one of these at `path`: a `-prep` directory with an
-    /// unresolved prepared transaction, a `-standby`, a `-repl`, or a `-node`
-    /// together with a `-zwal` that holds commits. The message names it.
+    /// database left one of these at `path`: a non-empty `-wal` or `-journal`,
+    /// a `-prep` directory with an unresolved prepared transaction, a
+    /// `-standby`, a `-repl`, or a `-node` together with a `-zwal` that holds
+    /// commits. The message names it.
     // badbox-ignore zig/new-file-under-final-name: only in memory or in the browser, which cannot rename a file
     pub fn createWithOptionsAndExtensions(path: [:0]const u8, options: CreateOptions, registry: ExtensionRegistry) Error!Database {
         try registry.validate();
@@ -3954,7 +3955,8 @@ pub const Database = struct {
 
     /// Move main's own data of `kind` into a new store file at `path`, bound
     /// as `name`. No store of `kind` may be bound yet (`BoundStoreExists`), and
-    /// `path` must not exist (`DestinationExists`). A split of a CWAL set also
+    /// `path` must not exist (`DestinationExists`), nor may a non-empty `-wal`
+    /// or `-journal` of a deleted store be beside it. A split of a CWAL set also
     /// takes an existing file that is an empty store of `kind` and was never
     /// bound, such as the one an interrupted split leaves, so the same split
     /// can be repeated.
@@ -4881,6 +4883,9 @@ pub const Database = struct {
                 cwal_set.createdOutside(path);
             } else |err| {
                 if (err != error.DestinationExists) return err;
+                // What a deleted store left refused the name, and the message
+                // says so; no file has it.
+                if (isUnusedName(path)) return err;
                 if (try cwal_set.isProtected(path)) return splitDestinationInUse(path);
             }
         }
@@ -6511,6 +6516,7 @@ const deleteDestinationFile = @import("database/paths.zig").deleteDestinationFil
 
 const ensurePathExists = @import("database/paths.zig").ensurePathExists;
 const isMissingPath = @import("database/paths.zig").isMissingPath;
+const isUnusedName = @import("database/paths.zig").isUnusedName;
 
 const missingPathError = @import("database/paths.zig").missingPathError;
 

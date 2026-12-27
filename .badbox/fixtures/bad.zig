@@ -167,3 +167,13 @@ fn readSource(source_path: [:0]const u8) Error!void {
     defer source.deinit();
     try source.exec("select 1");
 }
+
+fn takeName(from: []const u8, to: []const u8) Error!void {
+    var buffer: [max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
+        const left = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ to, suffix });
+        cwd.deleteFile(io, left) catch {};
+    }
+    try cwd.rename(from, cwd, to, io);
+}

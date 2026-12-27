@@ -4093,6 +4093,48 @@ test "cli bind prints the store path as given, with its store_id (#796)" {
     }
 }
 
+test "cli store creation and split name the WAL or journal that a deleted database left, and keep it (#821)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "left-main.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "left-store.zova");
+    {
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        _ = try db.putObject("in main");
+    }
+    for ([_][]const u8{ "left-store.zova-wal", "left-store.zova-journal" }) |side| {
+        errdefer std.debug.print("{s}\n", .{side});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = side, .data = "commits of another database" });
+        for ([_][]const []const u8{
+            &.{ "zova", "object-store", "create", store_path },
+            &.{ "zova", "object-store", "create", "--json", store_path },
+            &.{ "zova", "vector-store", "create", store_path },
+            &.{ "zova", "graph-store", "create", store_path },
+            &.{ "zova", "split", "--objects", main_path, store_path },
+            &.{ "zova", "split", "--objects", "--json", main_path, store_path },
+        }) |args| {
+            errdefer std.debug.print("{s} {s}\n", .{ args[1], args[2] });
+            var refused = try runCli(args);
+            defer refused.deinit();
+            errdefer std.debug.print("{s}", .{refused.stderr});
+            try std.testing.expect(refused.code != 0);
+            try expectContains(refused.stderr, "DestinationExists");
+            try expectContains(refused.stderr, side);
+            try expectContains(refused.stderr, "delete it, or use another name");
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "left-store.zova", .{}));
+        }
+        const kept = try tmp.dir.readFileAlloc(std.testing.io, side, std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(kept);
+        try std.testing.expectEqualStrings("commits of another database", kept);
+        try tmp.dir.deleteFile(std.testing.io, side);
+    }
+    var split = try runCli(&.{ "zova", "split", "--objects", main_path, store_path });
+    defer split.deinit();
+    try std.testing.expectEqual(@as(u8, 0), split.code);
+}
+
 test "cli bind suggests a split only when main holds data of the store's kind (#796)" {
     defer cli.common.report_hook = null;
     for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| {
