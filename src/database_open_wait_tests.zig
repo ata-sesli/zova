@@ -416,7 +416,7 @@ fn openStandby(main: []const u8, renamed: bool) !void {
 
 /// Another handle opens the standby at every step of its promotion: it must
 /// not wait with files of the standby open, which the promotion renames.
-fn standbyBeside(mutation: []const u8) !void {
+fn standbyBeside(promoter: []const u8, mutation: []const u8) !void {
     var fixture: Fixture = undefined;
     try fixture.init(.promote);
     defer fixture.deinit();
@@ -429,6 +429,7 @@ fn standbyBeside(mutation: []const u8) !void {
         } },
         .{ "CWAL_PAUSE_DIR", fixture.dir },
         .{ "CWAL_LABEL", "h" },
+        .{ "CWAL_MUTATE", promoter },
     } });
     var holder_open = true;
     defer if (holder_open) holder.kill();
@@ -454,8 +455,10 @@ fn standbyBeside(mutation: []const u8) !void {
 
 test "#804 another handle of a standby does not wait for its promotion" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try standbyBeside("");
-    try testing.expectError(error.WaitsForever, standbyBeside("standby-waits-for-promotion"));
+    try standbyBeside("", "");
+    try testing.expectError(error.WaitsForever, standbyBeside("", "standby-waits-for-promotion"));
+    // Without its lock to the end, the other handle opens the standby.
+    try testing.expectError(error.TestExpectedEqual, standbyBeside("promotion-unlocked", ""));
 }
 
 test "#804 a promotion that was killed at any step: what an open says, and that its advice works" {

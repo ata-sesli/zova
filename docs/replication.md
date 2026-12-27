@@ -336,8 +336,9 @@ Promotion returns `ZOVA_BUSY`, changing nothing, while a reader has the
 standby open. After a crash or another error (on Windows also `ZOVA_BUSY`
 because another program has one of the standby's files open), open the standby
 and promote again; if opening returns `ZOVA_REPLICATION_NEEDS_BOOTSTRAP`, the
-set is already promoted. While a promotion runs, a read-only open returns
-`ZOVA_BUSY` or waits until it is done. After an interrupted one it returns
+set is already promoted. While a promotion runs, another handle that opens the
+standby to apply or to promote it gets `ZOVA_BUSY`, and a read-only open returns
+`ZOVA_BUSY` or waits until the promotion is done. After an interrupted one it returns
 `ZOVA_COMMIT_SET_NEEDS_REPAIR`, and its message says how to finish the
 promotion: promote the standby again, or, if the set is already promoted, open
 it read-write once with no other handle open.

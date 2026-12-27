@@ -776,8 +776,9 @@ impl Standby {
     }
 
     /// Open the standby at `path`, running replica recovery and the redo of
-    /// received envelopes. A missing or invalid sidecar fails with
-    /// [`crate::Status::ReplicationNeedsBootstrap`].
+    /// received envelopes. Fails with [`crate::Status::Busy`] while another
+    /// handle has the standby open or promotes it. A missing or invalid
+    /// sidecar fails with [`crate::Status::ReplicationNeedsBootstrap`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path_to_cstring(path.as_ref())?;
         let mut message = empty_message();
@@ -952,7 +953,9 @@ impl Standby {
     /// exists. After a crash or another error, [`Standby::open`] and promote
     /// again; if open fails with
     /// [`crate::Status::ReplicationNeedsBootstrap`], the set is already
-    /// promoted.
+    /// promoted. After an interrupted promotion a read-only open of the set
+    /// fails with [`crate::Status::CommitSetNeedsRepair`], whose message says
+    /// how to finish it.
     pub fn promote(self) -> Result<ReplicationPosition> {
         let raw = self.raw.as_ptr();
         // The native call closes and frees the handle.

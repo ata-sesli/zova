@@ -267,6 +267,10 @@ A CWAL set whose store files were moved or renamed does not open until `zova
 relocate-stores` (`Database.relocateStores`, `zova_database_relocate_stores`)
 has saved their new paths; see
 [Optional Bound Stores](../README.md#optional-bound-object-vector-and-graph-stores).
+The open fails with `NotZovaDatabase`, also while another handle has the set
+open, and creates no file. If a process died after its last commit, the open
+fails with `CommitSetNeedsRepair` until the file is back. The message names the
+store and its recorded path in both cases.
 While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.
@@ -514,7 +518,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   with busy timeout 0 waits up to 10 seconds for a lock. While another handle
   has the set to itself, for `zova relocate-stores` or `zova drop-lost-stores`,
   to switch replication on or off, or to promote a standby, an open waits until
-  that call is done, however long it takes. A read-only open of the standby itself returns `Busy` instead.
+  that call is done, however long it takes. An open of the standby itself,
+  read-only or to apply or promote it, returns `Busy` instead.
 - **Writers.** A CWAL set admits 64 read-write handles at once, in any
   number of processes; the next read-write open fails with a busy error that
   names the limit. Read-only handles are unlimited and run beside the

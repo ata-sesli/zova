@@ -73,7 +73,9 @@ pub enum Status {
     /// - A read-only open failed: open the set read-write once, with no
     ///   other handle open. That finishes an interrupted promotion, and
     ///   finishes or rolls back an interrupted enable or disable of CWAL or
-    ///   replication.
+    ///   replication. If the message says that the promotion of a standby was
+    ///   interrupted and to promote it again, call `Standby::open` and
+    ///   `Standby::promote` instead.
     /// - The message names prepared transactions made on another
     ///   installation (this set is a copy, a restore or a move across file
     ///   systems): resolve them on the original installation.

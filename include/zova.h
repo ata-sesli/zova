@@ -204,6 +204,9 @@ typedef enum zova_status {
      * - A read-only open failed: open the set read-write once, with no other
      *   handle open. That finishes an interrupted promotion, and finishes or
      *   rolls back an interrupted enable or disable of CWAL or replication.
+     *   If the message says that the promotion of a standby was interrupted
+     *   and to promote it again, call zova_standby_open and
+     *   zova_standby_promote instead.
      * - The message names prepared transactions made on another installation:
      *   this set is a file-level copy, a restore or a move across file
      *   systems. Resolve them on the original installation.
@@ -1453,8 +1456,9 @@ typedef struct zova_database_checkpoint_request {
  *
  * zova_standby_open recovers the standby (replica recovery, then the redo of
  * received envelopes) and returns its handle in *out_standby; close it with
- * zova_standby_close. One handle per standby (ZOVA_BUSY). A missing or
- * invalid sidecar returns ZOVA_REPLICATION_NEEDS_BOOTSTRAP.
+ * zova_standby_close. One handle per standby: ZOVA_BUSY while another one has
+ * it open or promotes it. A missing or invalid sidecar returns
+ * ZOVA_REPLICATION_NEEDS_BOOTSTRAP.
  *
  * zova_standby_receive makes one envelope durable and advances the received
  * position. Envelopes must arrive in order: a gap returns
@@ -1522,8 +1526,12 @@ typedef struct zova_database_checkpoint_request {
  * Windows while another program keeps one of its files open (go on as after
  * a crash);
  * ZOVA_DESTINATION_EXISTS if <path>-stores exists. After a crash or another
- * error, open the standby and promote again; if open returns
- * ZOVA_REPLICATION_NEEDS_BOOTSTRAP, the set is already promoted.
+ * error, open the standby and promote again, with any handle; if open returns
+ * ZOVA_REPLICATION_NEEDS_BOOTSTRAP, the set is already promoted. While a
+ * promotion runs, zova_standby_open returns ZOVA_BUSY, and a read-only
+ * zova_database_open returns ZOVA_BUSY or waits. After an interrupted one a
+ * read-only open returns ZOVA_COMMIT_SET_NEEDS_REPAIR, whose message says how
+ * to finish it.
  *
  * Ordinary handles open a standby's main path read-only. A read-write open
  * returns ZOVA_REPLICATION_STANDBY. Every error sets *out_error_message when
