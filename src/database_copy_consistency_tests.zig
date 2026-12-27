@@ -584,3 +584,66 @@ test "a compact copy keeps the row numbers a consumer reads by (#667)" {
         while (try it.next(std.testing.io)) |entry| try std.testing.expect(std.mem.indexOf(u8, entry.name, ".unfinished") == null);
     };
 }
+
+/// The rows of `app_log` in `schema`.
+fn logRows(db: *sqlite.Database, schema: []const u8) !i64 {
+    var buffer: [128]u8 = undefined;
+    var stmt = try db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select count(*) from \"{s}\".app_log", .{schema}, 0));
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return stmt.columnInt64(0);
+}
+
+/// Give every file of the set triggers of the application for each write to
+/// one of Zova's tables. `app_log` gets a row when one fires.
+fn addTriggers(db: *sqlite.Database, schema: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(allocator);
+    try sql.print(allocator, "create table \"{s}\".app_log (what);", .{schema});
+    {
+        var buffer: [256]u8 = undefined;
+        var tables = try db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select name from \"{s}\".sqlite_schema where type = 'table' and name glob '_zova_*' and name not glob '_zova_cwal_*'", .{schema}, 0));
+        defer tables.deinit();
+        while (try tables.step() == .row) for ([_][]const u8{ "insert", "update", "delete" }) |event| {
+            const table = tables.columnText(0);
+            try sql.print(allocator, "create trigger \"{s}\".\"{s} {s}\" after {s} on {s} begin insert into app_log values ('{s} {s}'); end;", .{ schema, event, table, event, table, event, table });
+        };
+    }
+    try sql.append(allocator, 0);
+    try db.exec(sql.items[0 .. sql.items.len - 1 :0]);
+}
+
+test "no trigger of the application fires in a copy (#807)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |stores| for ([_]Interloper.Copy{ .backup, .compact }) |copy| {
+        errdefer std.debug.print("stores {}, {t}\n", .{ stores, copy });
+        var dir: Dir = .{ .tmp = std.testing.tmpDir(.{}) };
+        defer dir.tmp.cleanup();
+        const main = if (stores) try createSet(&dir) else blk: {
+            var db = try Database.create(try dir.path(0, "main.zova"));
+            db.deinit();
+            break :blk try dir.path(0, "main.zova");
+        };
+        var db = try Database.open(main);
+        defer db.deinit();
+        const schemas: []const []const u8 = if (stores) &.{ "main", "object_store", "vector_store", "graph_store" } else &.{"main"};
+        for (schemas) |schema| try addTriggers(&db.sqlite_db, schema);
+        // The rows that a write on the open set gave the log stay in the copy.
+        _ = try db.putObject("an object");
+        var before: [4]i64 = undefined;
+        for (schemas, before[0..schemas.len]) |schema, *n| n.* = try logRows(&db.sqlite_db, schema);
+        try std.testing.expect(before[if (stores) 1 else 0] != 0);
+        try copyWith(&db, &dir, copy, stores);
+        const names = [_][]const u8{ "copy.zova", "copy.objects.default.zova", "copy.vectors.default.zova", "copy.graphs.default.zova" };
+        for (names[0..schemas.len], before[0..schemas.len]) |name, n| {
+            errdefer std.debug.print("file {s}\n", .{name});
+            var file = try sqlite.Database.open(try dir.path(6, name));
+            defer file.deinit();
+            try std.testing.expectEqual(n, try logRows(&file, "main"));
+        }
+        var opened = try Database.open(try dir.path(5, "copy.zova"));
+        defer opened.deinit();
+        try std.testing.expect(try opened.hasObject(zova.objectId("an object")));
+    };
+}

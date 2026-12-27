@@ -4475,6 +4475,7 @@ pub const Database = struct {
             }
             var dest = try sqlite.Database.open(files.main.unfinished);
             defer dest.deinit();
+            try cwal_set.stopTriggers(&dest);
             try clearCommitProtocol(&dest);
         }
         // Every member of a native copy uses WAL, as its source's do
