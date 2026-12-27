@@ -284,7 +284,12 @@ pub const fault = struct {
     /// slot's store ("live-slot-kept"), a relocation ("live-accepted-kept"), a
     /// store's unbind ("live-departed-kept"), a
     /// protection change ("live-protection-kept") and a standby's new
-    /// incarnation ("live-incarnation-kept"). What shows that a store which was
+    /// incarnation ("live-incarnation-kept"). The first open after a death
+    /// gives no stamp to main ("live-main-unsettled") or a store
+    /// ("live-store-unsettled"), gives it to a file it did not sync
+    /// ("live-settled-unsynced"), or goes through the members once, main first
+    /// ("live-settled-in-order"); a protection change gives none
+    /// ("live-protection-unstamped"). What shows that a store which was
     /// away, or whose relocation failed, came back as an older copy:
     /// "absent-stamp-unread" (after a clean close `live` is not asked),
     /// "stamps-not-carried" (an open that dies loses a clean close's stamps),
@@ -366,7 +371,8 @@ pub const fault = struct {
     /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
     /// is the marker update of one member (#659), sync-snap the write of
-    /// `-cwal-snap` to the disk (#631).
+    /// `-cwal-snap` to the disk (#631), live-sync the sync of a member's
+    /// database file before it gets a stamp (`Conn.liveSynced`).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -3168,10 +3174,12 @@ pub const FileStamp = extern struct {
 };
 
 /// What a member's database file must be while its set is open, or after its
-/// last process died (#631). Only a checkpoint changes the file. Before its
-/// first write the stamp becomes unknown, on the disk too, and once the file
-/// is synced it shows the new size and time, while the checkpoint lock still
-/// keeps other checkpoints out. So a stamp that counts is never older than
+/// last process died (#631). Only a checkpoint, and a change of its protection,
+/// writes the file. Before the first write the stamp becomes unknown, on the
+/// disk too, and once the file is synced it shows the new size and time, while
+/// the checkpoint lock, or having the set alone, still keeps others out. After
+/// a death in between, the next open that has the set alone syncs the file and
+/// gives it its stamp (`Conn.settleLive`). So a stamp that counts is never older than
 /// the file, whatever a power loss keeps of the page.
 pub const LiveStamp = extern struct {
     size: u64 = 0,
@@ -7291,7 +7299,8 @@ pub const Conn = struct {
 
     /// Slot `s` has, or is about to get, the store at `path`, whose file
     /// something other than a checkpoint changes: a bind, a relocation or a
-    /// change of its protection. It has no stamp until its next checkpoint.
+    /// change of its protection. It has no stamp until `liveSynced` or its next
+    /// checkpoint.
     pub fn liveForget(conn: *Conn, s: usize, path: []const u8) Error!void {
         const p = conn.snap orelse return;
         const who = LiveStamp.whoOf(path);
@@ -7353,30 +7362,68 @@ pub const Conn = struct {
         conn.log("member {d}: sync after a partial checkpoint failed, nBackfill 0", .{f.member});
     }
 
+    /// Nothing changes member `i`'s database file now, but a process that died
+    /// or a write past SQLite may have left it unsynced: sync it, or a power
+    /// loss could keep its stamp and an older file. If that fails, the file
+    /// stays without a stamp, and a change of it unseen.
+    pub fn liveSynced(conn: *Conn, i: usize) void {
+        if (!fault.mutated("live-settled-unsynced")) protect.syncDatabaseFile(conn.paths[i]) catch |err| {
+            conn.log("member {d}: no stamp, its sync failed: {s}", .{ i, @errorName(err) });
+            return;
+        };
+        conn.liveKnown(i);
+    }
+
+    /// The file of member `i` as it is now, if `settleLive` gives it a stamp.
+    fn settles(conn: *Conn, i: usize) ?FileStamp {
+        // `acceptChanged` drops the stamp of a store that was changed.
+        if (!conn.has(i) or conn.changed & slotBit(i) != 0) return null;
+        // Main's file lists it still, but its unbind is done.
+        if (conn.snap.?.live[i].who == LiveStamp.leaving) if (conn.wal_listed) |listed| if (listed & slotBit(i) == 0) return null;
+        return os.fileStamp(conn.paths[i].ptr);
+    }
+
     /// Recovery is done, and this handle still has the set alone: `live` gets
-    /// this handle's paths. A stamp that its file does not match goes, or a
-    /// later death would show a change that this open has accepted, as with a
-    /// set restored as a whole. After a clean close, a file as that close left
-    /// it gets the stamp it lacks, if its checkpoint was complete, and so
-    /// synced.
+    /// this handle's paths, and every file a stamp. One that its file does not
+    /// match goes, or a later death would show a change that this open has
+    /// accepted, as with a set restored as a whole. After a clean close, a
+    /// file as that close left it needs no sync if its checkpoint was complete.
+    /// Any other file without a stamp does (`liveSynced`): a process died in
+    /// its checkpoint, for example.
+    ///
+    /// All stamps that do not match go first, and main gets its new one last.
+    /// A death in between must not leave main as its stamp shows it beside a
+    /// store that still has the stamp of a file from before the restore.
     fn settleLive(conn: *Conn, clean: bool) Error!void {
         const p = conn.snap.?;
         const proven = clean and p.stamps_sum == stampsSum(&p.stamps);
-        for (&p.live, 0..) |*stamp, i| {
-            // `acceptChanged` drops the stamp of a store that was changed.
-            if (!conn.has(i) or conn.changed & slotBit(i) != 0) continue;
-            // Main's file lists it still, but its unbind is done.
-            if (stamp.who == LiveStamp.leaving) if (conn.wal_listed) |listed| if (listed & slotBit(i) == 0) continue;
-            const now = os.fileStamp(conn.paths[i].ptr) orelse continue;
-            const right = stamp.known() and stamp.shows(now);
-            if (!right) {
-                if (stamp.known() and fault.mutated("live-restored-kept")) continue;
+        // The mutation goes through the members once, main first.
+        const in_order = fault.mutated("live-settled-in-order");
+        if (!in_order) for (&p.live, 0..) |*stamp, i| {
+            const now = conn.settles(i) orelse continue;
+            if (stamp.known() and (stamp.shows(now) or fault.mutated("live-restored-kept"))) continue;
+            try conn.liveUnknown(stamp);
+        };
+        for (0..max_members) |n| {
+            const i = if (in_order) n else (n + 1) % max_members;
+            const stamp = &p.live[i];
+            const now = conn.settles(i) orelse continue;
+            const who = LiveStamp.whoOf(conn.paths[i]);
+            if (stamp.known()) {
+                if (stamp.shows(now)) {
+                    if (stamp.who != who) stamp.* = .of(now, who);
+                    continue;
+                }
+                if (!in_order) continue;
                 try conn.liveUnknown(stamp);
             }
-            const who = LiveStamp.whoOf(conn.paths[i]);
-            const complete = proven and now.sameContent(p.stamps[i]) and !conn.keepsWalFrames(i);
-            if (stamp.who == who and right) continue;
-            stamp.* = if (right or complete) .of(now, who) else .{ .who = who };
+            test_delay.hit(if (i == 0) "live-settle-main" else "live-settle-store");
+            if (proven and now.sameContent(p.stamps[i]) and !conn.keepsWalFrames(i)) {
+                stamp.* = .of(now, who);
+                continue;
+            }
+            stamp.* = .{ .who = who };
+            if (!fault.mutated(if (i == 0) "live-main-unsettled" else "live-store-unsettled")) conn.liveSynced(i);
         }
     }
 

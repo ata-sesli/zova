@@ -3237,13 +3237,15 @@ fn mapProtectError(err: anyerror) Error {
 fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error!void {
     const path = conn.paths[slot];
     const wal = cwal.OpenWal.of(conn, slot);
-    // Both write the file's header (#631).
+    // Both write the file's header, which gets a new stamp below (#631).
     if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch |err| return mapError(err);
     if (on) protect.protect(path, wal) catch |err| return mapProtectError(err) else protect.unprotect(path, wal) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);
         return mapProtectError(err);
     };
     cwal.setFileProtection(conn, slot, on);
+    // Also of a header that a transition before this one wrote and then died.
+    if (!mutated("live-protection-unstamped")) conn.liveSynced(slot);
     _ = db;
 }
 

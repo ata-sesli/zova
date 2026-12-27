@@ -1611,13 +1611,14 @@ fn killed(comptime body: anytype, args: anytype, env: []const [2][]const u8) !vo
     try testing.expectEqual(.killed, try cwal_child.outcome(&child));
 }
 
-const wal_files = [_][]const u8{ "objects.zova-wal", "objects.zova-shm" };
+const wal_files = [_][]const u8{ "objects.zova-wal", "objects.zova-zwal", "objects.zova-shm" };
+const newest_wal_files = [_][]const u8{ "newest.zova-wal", "newest.zova-zwal", "newest.zova-shm" };
 
 /// Put `older.zova` in the object store's place, whose own file, and its WAL
 /// if `take_wal`, get the name `newest.zova`.
 fn putOlder(set: *Set, take_wal: bool) !void {
     try set.rename("objects.zova", "newest.zova");
-    if (take_wal) for (wal_files, [_][]const u8{ "newest.zova-wal", "newest.zova-shm" }) |name, away| {
+    if (take_wal) for (wal_files, newest_wal_files) |name, away| {
         set.rename(name, away) catch |err| if (err != error.FileNotFound) return err;
     };
     try set.rename("older.zova", "objects.zova");
@@ -1625,7 +1626,7 @@ fn putOlder(set: *Set, take_wal: bool) !void {
 
 fn putNewest(set: *Set, take_wal: bool) !void {
     try set.rename("newest.zova", "objects.zova");
-    if (take_wal) for (wal_files, [_][]const u8{ "newest.zova-wal", "newest.zova-shm" }) |name, away| {
+    if (take_wal) for (wal_files, newest_wal_files) |name, away| {
         set.rename(away, name) catch |err| if (err != error.FileNotFound) return err;
     };
 }
@@ -2031,7 +2032,7 @@ test "#631 limits: after a kill another program's checkpoint is refused, and acc
     };
 }
 
-const live_tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete";
+const live_tags = "open-alive,open-create,recover-begin,recover-reset-shm,reset-held,ckpt-reset,commit-hook,phase-two,write-wal,write-db,write-other,sync,sync-done,truncate,delete,raw-file-sync,live-sync";
 
 /// Child: two sessions with complete and incomplete checkpoints.
 fn checkpointSessions(main: [:0]const u8, images: [:0]const u8) !void {
@@ -2189,6 +2190,239 @@ test "#631 a kill between a stamp's end, the file's change and the next stamp re
             try expectRows(set.main, 2);
         }
     }
+}
+
+/// How a set ends whose files have no stamp, or one that a change of their
+/// headers made wrong.
+const End = enum { main_checkpoint, store_checkpoint, enable, enable_disable };
+
+/// Child: the set becomes a replication source, and stops being one if
+/// `disable`. Then a copy of the object store is made, "later" committed, and
+/// the process dies.
+fn transitionAndDie(main: [:0]const u8, objects: [:0]const u8, older: [:0]const u8, disable: bool) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.enableReplication(.{});
+    if (disable) try db.disableReplication();
+    // Closing the copied file drops SQLite's locks on it, which nothing else
+    // asks for here.
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try std.Io.Dir.cwd().copyFile(objects, std.Io.Dir.cwd(), older, testing.io, .{});
+    _ = try db.putObject("later");
+    return die();
+}
+
+/// Child: a commit to main alone, and no checkpoint.
+fn mainAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.exec("insert into t values (100)");
+    return die();
+}
+
+/// The set ends as `end`, with "later" in the object store and a copy from
+/// before in `older.zova`. After a checkpoint that died, `opens` processes
+/// open the set and die, with `env`.
+fn endSet(set: *Set, end: End, opens: usize, env: []const [2][]const u8) !void {
+    const mutation: [2][]const u8 = .{ "CWAL_MUTATE", cwal.fault.mutate };
+    const at_write = [_][2][]const u8{ .{ "CWAL_CRASH_TAG", "write-db" }, .{ "CWAL_CRASH_AT", "1" } };
+    switch (end) {
+        .main_checkpoint => {
+            try copy(set, "objects.zova", "older.zova");
+            try commitObject(set, "later");
+            try killed(mainAloneAndDie, .{set.main}, &at_write);
+        },
+        .store_checkpoint => {
+            try copy(set, "objects.zova", "older.zova");
+            try killed(checkpointOnce, .{set.main}, &at_write);
+        },
+        .enable, .enable_disable => return killed(transitionAndDie, .{ set.main, set.objects, try set.path("older.zova"), end == .enable_disable }, &.{mutation}),
+    }
+    for (0..opens) |_| {
+        var all: [4][2][]const u8 = undefined;
+        all[0] = mutation;
+        @memcpy(all[1..][0..env.len], env);
+        try killed(mainAndDie, .{set.main}, all[0 .. env.len + 1]);
+    }
+}
+
+/// An older copy of the object store is refused after `end`, and its own file
+/// accepted.
+fn olderAfterEnd(end: End, mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    {
+        setMutation(mutation);
+        defer setMutation("");
+        try endSet(&set, end, 1, &.{});
+    }
+    try putOlder(&set, true);
+    try expectChanged(&set);
+    try putNewest(&set, true);
+    try commitAll(set.main);
+    try testing.expect(try hasObject(&set, "later"));
+}
+
+test "#631 the first open after a kill inside a checkpoint, and a change of replication, bring the check back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(End)) |end| {
+        errdefer std.debug.print("#631 ended by {t}\n", .{end});
+        try olderAfterEnd(end, "");
+    }
+}
+
+test "#631 mutations live-main-unsettled, live-store-unsettled, live-protection-unstamped: an older copy opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]struct { End, []const u8 }{
+        .{ .main_checkpoint, "live-main-unsettled" },
+        .{ .store_checkpoint, "live-store-unsettled" },
+        .{ .enable, "live-protection-unstamped" },
+        .{ .enable_disable, "live-protection-unstamped" },
+    }) |case| {
+        errdefer std.debug.print("#631 ended by {t}, {s}\n", .{ case[0], case[1] });
+        try testing.expectError(error.ChangedStoreOpened, olderAfterEnd(case[0], case[1]));
+    }
+}
+
+// Documented limit: without one open after the kill, or after one that could
+// not sync main, nothing shows the older copy. Neither fails an open.
+test "#631 limits: an older copy put in place before an open has given main its stamp is not refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const fails = [_][2][]const u8{ .{ "CWAL_FAIL_TAG", "live-sync" }, .{ "CWAL_FAIL_AT", "1" }, .{ "CWAL_FAIL_STICKY", "1" } };
+    for ([_]struct { opens: usize, env: []const [2][]const u8 = &.{} }{
+        .{ .opens = 0 },
+        .{ .opens = 1, .env = &fails },
+        .{ .opens = 1, .env = &.{.{ "CWAL_KILL", "live-settle-main" }} },
+    }) |case| for ([_]bool{ false, true }) |again| {
+        errdefer std.debug.print("#631 {d} opens, {d} settings, again {}\n", .{ case.opens, case.env.len, again });
+        var set = try Set.init();
+        defer set.deinit();
+        try endSet(&set, .main_checkpoint, case.opens, case.env);
+        if (again) try killed(mainAndDie, .{set.main}, &.{});
+        try putOlder(&set, true);
+        if (again) try expectChanged(&set) else try testing.expectError(error.ChangedStoreOpened, expectChanged(&set));
+    };
+}
+
+/// The set was restored as a whole after `end`, and the first open dies at
+/// `kill`. Every open after it must succeed.
+fn restoredAfterEnd(end: End, opens: usize, kill: ?[]const u8, mutation: []const u8) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    const backups = [_][]const u8{ "b-main.zova", "b-objects.zova", "b-images.zova" };
+    for (member_files, backups) |name, backup| try copy(&set, name, backup);
+    try endSet(&set, end, opens, &.{});
+    for (member_files, backups) |name, backup| {
+        for ([_][]const u8{ "", "-wal", "-zwal", "-shm" }) |suffix| {
+            var buffer: [64]u8 = undefined;
+            try delete(&set, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ name, suffix }));
+        }
+        try copy(&set, backup, name);
+    }
+    if (kill) |at| try killed(openAndDie, .{set.main}, &.{ .{ "CWAL_KILL", at }, .{ "CWAL_MUTATE", mutation } });
+    // The directory of the enable is still beside main, which had not begun
+    // one. A read-only open refuses that until a writer rolled it back.
+    if (end == .enable) {
+        var db = try Database.open(set.main);
+        db.deinit();
+    }
+    try expectRowsOf(&set, 1);
+    try commitAll(set.main);
+    try expectRowsOf(&set, 2);
+}
+
+fn openAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    return die();
+}
+
+test "#631 a set restored whole after each of these ends opens, also if its first open is killed at any step" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(End)) |end| {
+        for (0..2) |opens| {
+            errdefer std.debug.print("#631 restored after {t}, {d} opens\n", .{ end, opens });
+            try restoredAfterEnd(end, opens, null, "");
+        }
+        for ([_][]const u8{ "live-unsynced", "live-unknown", "live-settle-store", "live-settle-main", "live-known" }) |point| for (1..4) |nth| {
+            var buffer: [48]u8 = undefined;
+            const kill = try std.fmt.bufPrint(&buffer, "{s}:{d}", .{ point, nth });
+            errdefer std.debug.print("#631 restored after {t}, killed at {s}\n", .{ end, kill });
+            try restoredAfterEnd(end, 1, kill, "");
+        };
+    }
+}
+
+test "#631 mutation live-settled-in-order: a restored set whose first open was killed is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.CommitSetNeedsRepair, restoredAfterEnd(.main_checkpoint, 1, "live-settle-store:1", "live-settled-in-order"));
+}
+
+/// Child: the process before left the object store unsynced. This one opens
+/// the set, and the power goes.
+fn openUnsyncedAndDie(main: [:0]const u8, objects: [:0]const u8) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, objects, std.heap.c_allocator, .limited(64 << 20));
+    cwal.raw_file.leftUnsynced(objects, 0, bytes[0..100], bytes.len, false);
+    return openAndDie(main);
+}
+
+fn unsyncedStores(mutation: []const u8) !void {
+    for (0..20) |seed| {
+        var buffer: [24]u8 = undefined;
+        errdefer if (mutation.len == 0) std.debug.print("#631 unsynced store, seed {d}\n", .{seed});
+        var set = try Set.init();
+        defer set.deinit();
+        try endSet(&set, .store_checkpoint, 0, &.{});
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        try killed(openUnsyncedAndDie, .{ set.main, set.objects }, &.{
+            .{ "CWAL_MUTATE", mutation },
+            .{ "CWAL_POWERLOSS", "1" },
+            .{ "CWAL_SEED", try std.fmt.bufPrint(&buffer, "{d}", .{seed * 977 + 3}) },
+        });
+        try testing.expect(try hasObject(&set, "later"));
+    }
+}
+
+test "#631 a store gets its stamp back only once it is synced: a power loss refuses nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try unsyncedStores("");
+    try testing.expectError(error.CommitSetNeedsRepair, unsyncedStores("live-settled-unsynced"));
+}
+
+/// End `sessions` by a kill at each event. After one open that dies too, an
+/// older copy of the object store is refused.
+fn checkIsBack(comptime sessions: anytype, name: []const u8) !void {
+    var at: usize = 1;
+    while (at < 3000) : (at += 1) {
+        var buffer: [24]u8 = undefined;
+        errdefer std.debug.print("#631 {s} ended at event {d}\n", .{ name, at });
+        var set = try Set.init();
+        defer set.deinit();
+        var child = try cwal_child.spawn(sessions, .{ set.main, set.images }, .{ .env = &.{
+            .{ "CWAL_CRASH_TAG", live_tags },
+            .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffer, "{d}", .{at}) },
+        } });
+        const outcome = try cwal_child.outcome(&child);
+        try testing.expect(outcome != .failed);
+        try killed(mainAndDie, .{set.main}, &.{});
+        try copy(&set, "objects.zova", "older.zova");
+        try killed(commitAndDie, .{ set.main, Kill{} }, &.{});
+        try putOlder(&set, true);
+        try expectChanged(&set);
+        if (outcome == .finished) break;
+    } else return error.SweepTooLong;
+    std.debug.print("#631 {s}: the check was back after {d} ends\n", .{ name, at - 1 });
+    try testing.expect(at > 20);
+}
+
+test "#631 after a kill at every event of sessions with checkpoints, the next open brings the check back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkIsBack(checkpointSessions, "checkpoints");
+}
+
+test "#631 after a kill at every event of enabling and disabling replication, the next open brings the check back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkIsBack(protectionSessions, "protection");
 }
 
 /// Child: the write of a stamp's end to the disk fails, and with it the
