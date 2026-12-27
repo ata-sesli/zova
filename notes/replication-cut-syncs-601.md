@@ -195,4 +195,50 @@ enough. The concurrent sync is a separate, later choice. The default cut
 interval stays at 50 ms until S5, which should measure it after the chosen
 option.
 
-Decision needed: which option, if any, to implement.
+Decision (2026-12-27): A + B, with the threshold at 64 MiB and no change to
+the stored format.
+
+## Implementation of A + B
+
+- `Source.append` copies frames into the archive and moves the member's
+  position in memory only. `Source.uncounted` marks its archive, and every
+  state store first syncs all marked archives. So no store, whoever makes it,
+  counts records that are not durable. `Source.copy` (the gate, the close, the
+  producer's copy) is `append` and a store, as before.
+- `cut` appends for every member, writes and syncs the envelope, and stores the
+  state once: positions, `durable_k`, the open set and retention together.
+- A cut that fails after an append still stores the positions. The frames are
+  archived, so the WALs can restart, and the next cut takes them.
+- A cut that adopts a new WAL generation stores that adoption at once, as
+  before. That store also syncs the archives appended to earlier in the cut.
+- An archive is replaced only when its records take more than
+  `Source.archive_bytes` (64 MiB). The next cut starts at the last envelope's
+  position in it.
+- `commitToken` and the status count the records past the last envelope, not
+  past the archive's base.
+
+**A crash inside a cut** before its store loses the copies: the stored position
+is the one before the cut, and the records past it are a torn tail that the
+next append cuts off. No WAL has restarted meanwhile, because the cut holds the
+state lock that the gate needs. `tests/models/replication/m1_source.py` treats
+a cut as one step, so this is a state it already covers.
+
+**The power-loss model** holds unsynced writes back from the file, and a cut
+now reads records that it has appended but not synced. `readArchive` shows them
+to the process that wrote them, as the page cache does.
+
+**Syncs measured after the change** (2026-12-27, commit `418191ac`, the same
+benchmark, disk and real fsync, 300 operations, medians over 3 passes):
+
+| operation, set with one file | before | after |
+|---|---|---|
+| cut after one commit | 6.00 | 3.00 |
+| cut with nothing new | 2.00 | 2.00 |
+| commit, with the producer at 50 ms | 1.41–1.44 | 1.23 |
+
+The three syncs are the archive, the segment and the state. For n files with
+new pages the test of the order of archive syncs and state stores gives n
+archive syncs and one store, so n + 2 with the segment, instead of 4n + 2. A
+new segment adds a directory sync, and an archive past 64 MiB the two syncs of
+its replacement. The PC ran other tests at the same time, so this run gives no
+latencies: S5 measures them.

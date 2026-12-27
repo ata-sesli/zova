@@ -266,6 +266,8 @@ pub const archive_magic = "ZOVAHARC";
 pub const archive_version: u32 = 1;
 pub const archive_header_len = 64;
 pub const record_header_len = 24;
+/// A cut replaces an archive once its records take more than this (#601).
+pub const default_archive_bytes: u64 = 64 << 20;
 const wal_header_len = 32;
 const wal_frame_header_len = 24;
 
@@ -293,6 +295,9 @@ pub const Source = struct {
     ended: [max_members]u64 = @splat(0),
     shared: *Shared,
     archives: [max_members]c_int = @splat(-1),
+    /// Slots whose archive has records that `state` counts and no store has
+    /// (`append`). The next store syncs those archives first. Locked.
+    uncounted: [max_members]bool = @splat(false),
     /// Test fault injection: the next copy fails with `Io` before it
     /// stores its state.
     fail_copy: bool = false,
@@ -307,8 +312,12 @@ pub const Source = struct {
     /// A segment takes no further envelope once it reaches this size
     /// (tests lower it).
     rotate_bytes: u64 = repl_history.default_rotate_bytes,
-    /// `durable_k` when the archive descriptors were opened: a cut replaces
-    /// the archives, so a handle that sees `durable_k` change drops them.
+    /// A cut replaces an archive whose records take more than this (tests
+    /// lower it; 0 replaces it at every cut).
+    archive_bytes: u64 = default_archive_bytes,
+    /// `durable_k` when the archive descriptors were opened: a cut can
+    /// replace the archives, so a handle that sees `durable_k` change drops
+    /// them.
     archives_k: u64 = 0,
 
     /// Open the history of the set whose main database is `main_path`.
@@ -381,6 +390,8 @@ pub const Source = struct {
             src.file.unlock();
             return err;
         };
+        // An archive's records past the loaded state are a torn tail.
+        src.uncounted = @splat(false);
         src.depth = 1;
         if (src.state.durable_k != src.archives_k) {
             src.closeArchives();
@@ -430,11 +441,24 @@ pub const Source = struct {
         return src.storeArchives(if (archive) |fd| &.{fd} else &.{});
     }
 
-    /// Sync the archives `fds`, then store the state.
+    /// Sync the archives `fds` and every archive with records that no store
+    /// has counted yet, then store the state.
     fn storeArchives(src: *Source, fds: []const c_int) Error!void {
+        var all: [2 * max_members]c_int = undefined;
+        @memcpy(all[0..fds.len], fds);
+        var n = fds.len;
+        // Test mutation (#601): a cut's store counts records of an archive
+        // that it does not sync.
+        if (!(cwal.hooks and cwal.fault.mutated("cut-archive-unsynced"))) {
+            for (src.uncounted, 0..) |uncounted, s| if (uncounted) {
+                all[n] = try src.archiveFd(s);
+                n += 1;
+            };
+        }
         // Test mutation: the slot counts as durable before its sync.
         if (cwal.hooks and cwal.fault.mutated("repl-synced-early")) @atomicStore(u32, &src.shared.synced_seq, @truncate(src.file.seq + 1), .seq_cst);
-        try src.file.store(&src.state, fds);
+        try src.file.store(&src.state, all[0..n]);
+        src.uncounted = @splat(false);
         @atomicStore(u32, &src.shared.synced_seq, @truncate(src.file.seq), .seq_cst);
         src.publish();
     }
@@ -490,7 +514,7 @@ pub const Source = struct {
         last_k: u64,
         /// Every member's committed frames not yet copied, in archive bytes.
         copy_lag_bytes: u64,
-        /// The archives' record bytes.
+        /// The archives' record bytes past the last cut.
         retained_bytes: u64,
         /// Prepared transactions open at `last_k` (#418).
         open_count: u32,
@@ -513,11 +537,14 @@ pub const Source = struct {
             .invalidation = src.state.invalidation,
             .min_cut_interval_ms = src.state.min_cut_interval_ms,
         };
+        // Without the last envelope, every record of the archives: a status
+        // of a damaged history is still one.
+        const uncut: ?[max_members]u64 = repl_history.uncutRecords(src) catch null;
         for (src.state.members, 0..) |m, s| {
             if (m.status != .streaming) continue;
             if (lives[s]) |live| out.copy_lag_bytes += src.copyLag(s, live);
-            const page_size = try src.archivePageSize(s);
-            out.retained_bytes += (m.cumulative - try src.archiveBase(s)) * (record_header_len + @as(u64, page_size));
+            const records = if (uncut) |each| each[s] else m.cumulative - try src.archiveBase(s);
+            out.retained_bytes += records * (record_header_len + @as(u64, try src.archivePageSize(s)));
         }
         return out;
     }
@@ -863,6 +890,19 @@ pub const Source = struct {
     /// store the new position. Locked by the caller. Nothing to do for a
     /// member that is not streaming or an invalidated history.
     pub fn copy(src: *Source, s: usize, live: Live, wal: WalReader) Error!void {
+        try src.append(s, live, wal);
+        try src.countAppended();
+    }
+
+    /// Store the positions of every `append` that no store has counted.
+    pub fn countAppended(src: *Source) Error!void {
+        if (std.mem.indexOfScalar(bool, &src.uncounted, true) != null) try src.store(null);
+    }
+
+    /// `copy` without the store: the new position is in `state` only, until
+    /// the next store, which syncs the archive first (#601). A cut copies
+    /// all its members this way and stores once.
+    pub fn append(src: *Source, s: usize, live: Live, wal: WalReader) Error!void {
         std.debug.assert(src.depth > 0);
         try src.reconcile(s, live, wal);
         const m = &src.state.members[s];
@@ -910,7 +950,7 @@ pub const Source = struct {
         m.cumulative += copied;
         m.frame = live.mx;
         m.checksum = checksum;
-        try src.store(fd);
+        src.uncounted[s] = true;
         _ = src.raiseSeen(s, live.salts, live.mx);
         _ = @atomicRmw(u64, &src.shared.copied_frames, .Add, copied, .seq_cst);
         _ = @atomicRmw(u64, &src.shared.copied_bytes, .Add, copied * rec_len, .seq_cst);
@@ -1165,6 +1205,15 @@ pub fn writeAll(fd: c_int, bytes: []const u8, offset: u64) Error!void {
         if (n == 0) return error.Io;
         done += @intCast(n);
     }
+}
+
+/// `readAll` of an archive: a cut reads the records it has just appended,
+/// which no sync has made durable yet (#601).
+pub fn readArchive(fd: c_int, bytes: []u8, offset: u64) Error!void {
+    if (cwal.hooks) if (cwal.raw_file.Cell("archive").read(fd, bytes, offset)) |whole| {
+        return if (whole) {} else error.ReplicationStateCorrupt;
+    };
+    return readAll(fd, bytes, offset);
 }
 
 pub fn readAll(fd: c_int, bytes: []u8, offset: u64) Error!void {

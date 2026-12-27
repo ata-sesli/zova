@@ -121,9 +121,13 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
         if (members[s] != null and st.status != .streaming) return error.ReplicationStateCorrupt;
         if (members[s] == null and st.status == .streaming) departed |= @as(u32, 1) << @intCast(s);
     }
+    // The store that makes the envelope count also counts the copies
+    // (#601). A cut that fails before it still counts them, so that the
+    // WALs can restart: they are archived, and the next cut takes them.
+    errdefer src.countAppended() catch {};
     for (members, 0..) |maybe, s| {
         const m = maybe orelse continue;
-        try src.copy(s, m.live, m.wal);
+        try src.append(s, m.live, m.wal);
         try refuseInvalidated(src);
         const st = &src.state.members[s];
         if (!std.mem.eql(u8, &st.salts, &m.live.salts) or st.frame != m.live.mx) return error.Io;
@@ -226,12 +230,13 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
         if (end & (@as(u32, 1) << @intCast(s)) != 0) src.endArchive(s);
     }
 
-    // Every archive record is in a durable envelope now: start each
-    // archive again at the cut. A failure keeps the old archive, which
-    // the next cut reads past.
+    // Every archive record is in a durable envelope now. Start an archive
+    // again at the cut once it is large; the next cut reads past the
+    // records of a smaller one (#601), and of one whose replacement fails.
     for (members, &plans, 0..) |maybe, p, s| {
         if (maybe == null) continue;
-        if ((src.archiveBase(s) catch continue) == p.?.cumulative) continue;
+        const archived = p.?.cumulative - (src.archiveBase(s) catch continue);
+        if (archived * (repl_source.record_header_len + @as(u64, p.?.page_size)) <= src.archive_bytes) continue;
         _ = src.createArchive(s, p.?.incarnation, p.?.page_size, p.?.cumulative) catch {};
     }
     return k;
@@ -309,7 +314,7 @@ fn deltaSources(src: *Source, s: usize, prev: Prev, c: u64, db_pages: u32, page_
     const stop = c - base;
     while (j < stop) {
         const n = @min(batch, stop - j);
-        try repl_source.readAll(fd, buf[0..@intCast(n * rec_len)], repl_source.archive_header_len + j * rec_len);
+        try repl_source.readArchive(fd, buf[0..@intCast(n * rec_len)], repl_source.archive_header_len + j * rec_len);
         for (0..@intCast(n)) |i| {
             const rec = buf[@intCast(i * rec_len)..][0..repl_source.record_header_len];
             const pgno = std.mem.readInt(u32, rec[12..16], .little);
@@ -426,7 +431,7 @@ fn writeEntry(src: *Source, out: *Out, s: usize, m: Member, p: *const Plan) Erro
                 if (source == Plan.zero) {
                     @memset(image, 0);
                 } else {
-                    try repl_source.readAll(fd, buf, repl_source.archive_header_len + source * rec_len);
+                    try repl_source.readArchive(fd, buf, repl_source.archive_header_len + source * rec_len);
                     var crc = crc32c.init();
                     crc.update(buf[0..20]);
                     crc.update(image);
@@ -918,16 +923,27 @@ pub fn tokenPosition(src: *Source, lives: *const [max_members]?repl_source.Live,
         if (m.status != .streaming) continue;
         if (lives[s]) |live| if (src.copyLag(s, live) != 0) return .{ .history_id = src.state.history_id, .k = k + 1 };
     }
+    for (try uncutRecords(src)) |records| {
+        if (records != 0) return .{ .history_id = src.state.history_id, .k = k + 1 };
+    }
+    return .{ .history_id = src.state.history_id, .k = k };
+}
+
+/// Per slot, the archive records that envelope `durable_k` does not cover:
+/// copied but not cut. Locked.
+pub fn uncutRecords(src: *Source) Error![max_members]u64 {
     var last: [max_members]?Prev = undefined;
     try lastCut(src, &last);
-    for (src.state.members, last, 0..) |m, prev, s| {
+    var out: [max_members]u64 = @splat(0);
+    for (src.state.members, last, &out, 0..) |m, prev, *records, s| {
         if (m.status != .streaming) continue;
         // A stream no envelope has yet counts from its archive's start,
         // which no cut has moved.
         const cut_at = if (prev != null and prev.?.incarnation == m.incarnation) prev.?.cumulative else try src.archiveBase(s);
-        if (m.cumulative != cut_at) return .{ .history_id = src.state.history_id, .k = k + 1 };
+        if (cut_at > m.cumulative) return error.ReplicationStateCorrupt;
+        records.* = m.cumulative - cut_at;
     }
-    return .{ .history_id = src.state.history_id, .k = k };
+    return out;
 }
 
 fn get32(bytes: []const u8, off: usize) u32 {
