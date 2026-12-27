@@ -497,3 +497,300 @@ test "#791 mutation open-error-restarts: an open that runs out of file descripto
     if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.WaitsForever, fewDescriptors(.unbind, true, 32, "open-error-restarts"));
 }
+
+// A bind of another database that claims a store at the same time (#795).
+
+/// `main` binds the store at `path`, as another database than the one under
+/// test.
+fn bindInto(main: []const u8, kind: zova.StoreKind, path: []const u8) !void {
+    const main_z = try testing.allocator.dupeSentinel(u8, main, 0);
+    defer testing.allocator.free(main_z);
+    const path_z = try testing.allocator.dupeSentinel(u8, path, 0);
+    defer testing.allocator.free(path_z);
+    var db = try Database.openWithOptions(main_z, .{ .busy_timeout_ms = 10_000 });
+    defer db.deinit();
+    try db.bindNamedStore(kind, "extra", path_z);
+}
+
+/// What meets the claim. Not the open that finishes a killed unbind on a set
+/// with replication: a bind refuses that store before it claims it.
+const User = enum {
+    open,
+    read,
+    relocate,
+    /// A handle that follows a bind of another handle of this process.
+    attach,
+    /// A bind of the store that the other one claims.
+    bind,
+};
+
+const Claim = struct {
+    set: Set,
+    dir_buffer: [128]u8 = undefined,
+    dir: []const u8 = undefined,
+    other: [:0]const u8 = undefined,
+    path: [:0]const u8 = undefined,
+    kind: zova.StoreKind = .object,
+    follower: ?Database = null,
+    binder: ?test_child.Child = null,
+
+    fn init(self: *Claim, user: User) !void {
+        self.* = .{ .set = try Set.init() };
+        errdefer self.set.deinit();
+        self.dir = try std.fmt.bufPrint(&self.dir_buffer, ".zig-cache/tmp/{s}", .{self.set.tmp.sub_path[0..]});
+        self.other = try self.set.path("other-main.zova");
+        self.path = self.set.objects;
+        {
+            var db = try Database.create(self.other);
+            db.deinit();
+        }
+        switch (user) {
+            .open, .read, .relocate => {},
+            .attach, .bind => {
+                self.path = try self.set.path("graphs.zova");
+                self.kind = .graph;
+                try zova.createGraphStore(self.path);
+            },
+        }
+    }
+
+    fn deinit(self: *Claim) void {
+        if (self.binder) |*child| child.kill();
+        if (self.follower) |*db| db.deinit();
+        self.set.deinit();
+    }
+
+    /// The other database claims the store and stops there.
+    fn claim(self: *Claim, mutation: []const u8, point: []const u8) !void {
+        self.binder = try cwal_child.spawn(bindInto, .{ self.other, self.kind, self.path }, .{ .env = &.{
+            .{ "CWAL_MUTATE", mutation }, .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", self.dir }, .{ "CWAL_LABEL", "b" },
+        } });
+        var buffer: [64]u8 = undefined;
+        try self.reached(try std.fmt.bufPrint(&buffer, "b.{s}", .{point}));
+    }
+
+    fn reached(self: *Claim, point: []const u8) !void {
+        var fixture: Fixture = .{ .dir = self.dir };
+        return fixture.reached(point);
+    }
+
+    fn go(self: *Claim, point: []const u8) !void {
+        var fixture: Fixture = .{ .dir = self.dir };
+        return fixture.go(point);
+    }
+
+    fn use(self: *Claim, user: User, timeout_ms: u32) !void {
+        switch (user) {
+            .open, .read => {
+                var db = try Database.openWithOptions(self.set.main, .{ .read_only = user == .read, .busy_timeout_ms = timeout_ms });
+                defer db.deinit();
+                try testing.expect(try db.hasObject(zova.objectId("payload")));
+            },
+            .relocate => _ = try Database.relocateStores(self.set.main, &.{.{ .kind = .object, .path = self.path }}, .{ .busy_timeout_ms = timeout_ms }),
+            .attach => {
+                const db = &self.follower.?;
+                try db.setBusyTimeout(timeout_ms);
+                try testing.expect(!try db.hasGraphNode("g", "n"));
+            },
+            .bind => {
+                var db = try Database.openWithOptions(self.set.main, .{ .busy_timeout_ms = timeout_ms });
+                defer db.deinit();
+                try db.bindGraphStore(self.path);
+            },
+        }
+    }
+};
+
+const End = enum { refused, killed };
+
+fn endLater(claim: *Claim, end: End, point: []const u8) void {
+    testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+    switch (end) {
+        .refused => claim.go(point) catch {},
+        .killed => {
+            claim.binder.?.kill();
+            claim.binder = null;
+        },
+    }
+}
+
+/// `user` meets the claim: at first without waiting long enough, then until
+/// the bind is refused, or dies.
+fn meetClaim(user: User, end: End) !void {
+    var claim: Claim = undefined;
+    try claim.init(user);
+    defer claim.deinit();
+    if (user == .attach) {
+        claim.follower = try Database.open(claim.set.main);
+        var db = try Database.open(claim.set.main);
+        defer db.deinit();
+        try db.bindGraphStore(claim.path);
+        _ = try db.checkpoint(.full);
+    }
+    // Refused, but it claims the store first, as every bind did before #795.
+    // A store that no database lists is claimed anyway.
+    const point = if (user == .bind) "bind-claimed" else "bind-claimed-listed";
+    try claim.claim(if (user == .bind) "" else "bind-claims-listed", point);
+    // 0 in the options of an open means the default, and none on a handle.
+    for ([_]u32{ if (user == .attach) 0 else 1, 100 }) |timeout_ms| {
+        const start = std.Io.Clock.awake.now(testing.io);
+        try testing.expectError(error.Busy, claim.use(user, timeout_ms));
+        const took = start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds();
+        errdefer std.debug.print("waited {d} ms of {d}\n", .{ took, timeout_ms });
+        try testing.expect(took >= timeout_ms and took < 5_000);
+    }
+    var buffer: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buffer, "b.{s}", .{point});
+    const start = std.Io.Clock.awake.now(testing.io);
+    const ender = try std.Thread.spawn(.{}, endLater, .{ &claim, end, name });
+    const met = claim.use(user, 60_000);
+    ender.join();
+    // The other bind was not refused: the store is that database's now.
+    if (user == .bind and end == .refused) {
+        try testing.expectError(error.MemberOwned, met);
+    } else try met;
+    try testing.expect(start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() >= 200);
+    if (claim.binder) |*child| {
+        const want: cwal_child.Outcome = if (user == .bind) .finished else .failed;
+        try testing.expectEqual(want, try cwal_child.outcome(child));
+        claim.binder = null;
+    }
+}
+
+test "#795 whoever needs a store that another database's bind claims waits for the bind to be refused or to die" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(User)) |user| for (std.enums.values(End)) |end| {
+        errdefer std.debug.print("case {t}, bind {t}\n", .{ user, end });
+        try meetClaim(user, end);
+    };
+}
+
+/// An open of a database whose store another one bound since, while a third
+/// one claims it, is refused with `MemberOwned`.
+fn openTaken(mutation: [:0]const u8) !void {
+    var claim: Claim = undefined;
+    try claim.init(.open);
+    defer claim.deinit();
+    const owner = try claim.set.path("owner.zova");
+    {
+        var db = try Database.create(owner);
+        db.deinit();
+    }
+    var child = try cwal_child.spawn(bindInto, .{ owner, .object, claim.path }, .{ .env = &.{.{ "CWAL_MUTATE", "bind-over-listed" }} });
+    try testing.expectEqual(.finished, try cwal_child.outcome(&child));
+    try claim.claim("bind-claims-listed", "bind-claimed-listed");
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", mutation }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    for ([_]u32{ 1, 100 }) |timeout_ms| for ([_]bool{ true, false }) |read_only| {
+        _ = zova.takeErrorDetail(error.MemberOwned);
+        if (Database.openWithOptions(claim.set.main, .{ .read_only = read_only, .busy_timeout_ms = timeout_ms })) |opened| {
+            var db = opened;
+            db.deinit();
+            return error.NotRefused;
+        } else |err| if (err != error.MemberOwned) return err;
+        const detail = zova.takeErrorDetail(error.MemberOwned) orelse return error.NoDetail;
+        try testing.expect(std.mem.indexOf(u8, detail, "objects.zova") != null);
+        try testing.expect(std.mem.indexOf(u8, detail, "bound to another database") != null);
+    };
+}
+
+test "#795 a store that another database bound is refused as before while a third one claims it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try openTaken("");
+    try testing.expectError(error.Busy, openTaken("claimed-store-busy"));
+}
+
+test "#795 mutation bind-owns-at-once: a healthy database is refused while another one claims its store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var claim: Claim = undefined;
+    try claim.init(.open);
+    defer claim.deinit();
+    try claim.claim("bind-claims-listed", "bind-claimed-listed");
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "bind-owns-at-once" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    try testing.expectError(error.MemberOwned, claim.use(.open, 100));
+    try testing.expectError(error.MemberOwned, claim.use(.relocate, 100));
+}
+
+/// An open that recovers its database needs the store with that database's
+/// gate held, and the bind waits for that gate.
+fn openBesideVisit(mutation: []const u8) !cwal_child.Outcome {
+    var claim: Claim = undefined;
+    try claim.init(.bind);
+    defer claim.deinit();
+    // Only main's WAL lists the store.
+    var dead = try cwal_child.spawn(run, .{ .bind, claim.set.main, claim.path }, .{ .env = &.{.{ "CWAL_KILL", "bind-committed" }} });
+    try testing.expectEqual(.killed, try cwal_child.outcome(&dead));
+    try claim.claim(mutation, "bind-visits");
+    var opener = try cwal_child.spawn(openWaiting, .{claim.set.main}, .{ .env = &.{
+        .{ "CWAL_PAUSE", "claim-waits" }, .{ "CWAL_PAUSE_DIR", claim.dir }, .{ "CWAL_LABEL", "o" },
+    } });
+    var opener_open = true;
+    defer if (opener_open) opener.kill();
+    if (mutation.len != 0) {
+        try claim.reached("o.claim-waits");
+        try claim.go("o.claim-waits");
+    }
+    try claim.go("b.bind-visits");
+    if (!try endsWithin(&opener, 60_000)) return error.WaitsForever;
+    opener_open = false;
+    const outcome = try cwal_child.outcome(&opener);
+    try testing.expectEqual(.failed, try cwal_child.outcome(&claim.binder.?));
+    claim.binder = null;
+    return outcome;
+}
+
+fn openWaiting(main: []const u8) !void {
+    const main_z = try testing.allocator.dupeSentinel(u8, main, 0);
+    defer testing.allocator.free(main_z);
+    var db = try Database.openWithOptions(main_z, .{ .busy_timeout_ms = 2_000 });
+    defer db.deinit();
+    try testing.expect(!try db.hasGraphNode("g", "n"));
+}
+
+test "#795 an open and a bind that need each other's locks do not wait for each other" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(.finished, try openBesideVisit(""));
+    // A bind that keeps its claim while it waits for the gate.
+    try testing.expectEqual(.failed, try openBesideVisit("bind-claims-listed"));
+}
+
+/// Binds of the store at `path`, each refused, until the test ends this
+/// process.
+fn bindAgain(main: []const u8, kind: zova.StoreKind, path: []const u8) !void {
+    while (true) {
+        if (bindInto(main, kind, path)) |_| return error.NotRefused else |err| if (err != error.MemberOwned) return err;
+    }
+}
+
+test "#795 no open of a database fails while another one tries to bind its store again and again" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var claim: Claim = undefined;
+    try claim.init(.open);
+    defer claim.deinit();
+    claim.binder = try cwal_child.spawn(bindAgain, .{ claim.other, claim.kind, claim.path }, .{});
+    // No busy timeout: a refused bind keeps nobody out, not even for a moment.
+    for (0..100) |i| {
+        errdefer std.debug.print("round {d}\n", .{i});
+        try claim.use(.open, 0);
+        try claim.use(.read, 0);
+        try claim.use(.relocate, 0);
+    }
+    try testing.expect(claim.binder.?.running());
+}
+
+test "#795 a bind by a symbolic link of a store that another database lists is refused at once" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    var claim: Claim = undefined;
+    try claim.init(.open);
+    defer claim.deinit();
+    const link = try claim.set.path("link.zova");
+    try claim.set.tmp.dir.symLink(testing.io, "objects.zova", "link.zova", .{});
+    var db = try Database.openWithOptions(claim.other, .{ .busy_timeout_ms = 60_000 });
+    defer db.deinit();
+    const start = std.Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.MemberOwned, db.bindObjectStore(link));
+    const detail = zova.takeErrorDetail(error.MemberOwned) orelse return error.NoDetail;
+    try testing.expect(std.mem.indexOf(u8, detail, "which still lists it") != null);
+    try testing.expect(start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 30_000);
+}

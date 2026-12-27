@@ -53,6 +53,9 @@ The busy timeout is available at open and on an open handle:
 | Python | `busy_timeout_ms` | |
 | JavaScript | `busyTimeoutMs` | `setBusyTimeout` |
 
+In the open options, 0 means the default: 10 seconds on a native database. On
+an open handle, 0 means not to wait.
+
 ## Pool: writers and readers
 
 A pool opens the recommended setup for you: up to 64 read-write writer
@@ -161,6 +164,7 @@ These errors report a conflict with another handle:
 | Error | Where it occurs | Waits for the busy timeout | Transaction afterwards | What to do |
 | --- | --- | --- | --- | --- |
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
+| Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit | No | See the second table below | See the second table below |
 
@@ -460,8 +464,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   `MemberOwned`.
 - **A store belongs to one database.** A bind of a store file that another
   database still lists fails with `MemberOwned`, names both files and changes
-  neither, whether that database is open, closed or crashed. Unbind the store
-  there first. If that database crashed during an unbind, it may not be
+  neither, whether that database is open, closed or crashed, and an open of
+  that database does not notice the attempt. Unbind the store there first. If that database crashed during an unbind, it may not be
   certain whether it still lists the store: open it once, close it, and bind
   the store again. The bind goes ahead only if nothing exists at that
   database's path any more. A file there that cannot be read, or that is not
@@ -473,6 +477,12 @@ Commits cost the same as without the protocol, and opening a database costs more
   it again, unbind the store from the other database and put a backup of the
   store at its path, or copy the rest with `zova salvage`, which names the
   store as left out.
+- **A store that is being bound.** From the moment a bind has found the store
+  free until it has recorded the new owner, nothing shows whose the store is.
+  An open, `zova relocate-stores`, another bind, or a handle that attaches the
+  store waits then, up to the busy timeout, and fails with `Busy` after that.
+  If the store's record names another existing database by then, it fails with
+  `MemberOwned` instead, as below.
 - **A store that another database bound since.** The first database leaves
   the store's files alone. It opens without the store if only an interrupted
   bind or a finished unbind still names it, and fails with `MemberOwned`

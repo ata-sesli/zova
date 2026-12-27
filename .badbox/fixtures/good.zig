@@ -95,7 +95,7 @@ fn undoReplication(conn: *Conn, db: *sqlite.Database) Error!void {
 
 fn resetMarker(conn: *Conn, slot: u8, path: [:0]const u8, store: *sqlite.Database) Error!void {
     try conn.claimMember(slot, path);
-    try refuseListedStore(conn, slot, path);
+    try claimStore(conn, slot, path);
     try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
 }
 

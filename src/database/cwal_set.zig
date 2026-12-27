@@ -2372,12 +2372,10 @@ fn otherFile(path: []const u8) Error {
 pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Error!void {
     if (!available) unreachable;
     try filesystem.refuseEmptied(path, error.NotZovaDatabase);
-    conn.claimMember(slot, path) catch |err| return switch (err) {
-        error.ProtocolViolation => error.BoundStoreExists,
-        else => mapError(err),
-    };
     errdefer conn.releaseClaim(slot, .release);
-    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity) else try refuseListedStore(conn, slot, path);
+    try claimStore(conn, slot, path);
+    hit("bind-claimed");
+    if (try isProtected(path)) try repairOrphan(conn, slot, path, identity);
     var store = try sqlite.Database.open(path);
     defer store.deinit();
     if (!wal_mode.mutated(.cwal_bind_prepares_before_identity)) try checkIdentity(&store, path, identity);
@@ -2401,25 +2399,72 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     try checkpointTruncate(&store, "main");
 }
 
-/// `MemberOwned` if the database that claimed the store last still lists it,
-/// or if its list cannot be read for certain (#716). A bind there would make
-/// the store unusable for that database, and one that died or failed would
-/// leave it without the marker by which the other database's recovery tells
-/// a whole commit from a torn one. The caller has claimed the store and
-/// changed nothing yet; this changes no file either.
-fn refuseListedStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
-    if (mutated("bind-over-listed")) return;
-    var buffer: [1300]u8 = undefined;
-    // Without one, nothing shows whose the store was. A database that was
-    // moved keeps its store: this bind changes the store's binding, so that
-    // database's open fails.
-    const other = (conn.claimedBefore(slot, &buffer) catch |err| return mapError(err)) orelse return;
-    switch (listsStore(conn, other, path, null) catch .unclear) {
-        .no => return,
-        .yes, .absent => filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other }),
-        .unclear => filesystem.setDetail(error.MemberOwned, "{s} was last a store of {s}, and it is not certain that this database no longer lists it; the store was not bound; open {s} once, close it, and bind the store again, or move the file away if it is not that database", .{ path, other, other }),
+/// Claim the store at `path`: `MemberOwned` if the database that claimed it
+/// last still lists it, or if its list cannot be read for certain (#716). A
+/// bind there would make the store unusable for that database, and one that
+/// died or failed would leave it without the marker by which the other
+/// database's recovery tells a whole commit from a torn one. Changes no file.
+///
+/// The store is claimed only once that database is found not to list it: an
+/// open of that database that met the claim would have to wait, or fail
+/// (#795). It can hold that database's gate then, so nothing here waits for
+/// that gate with the claim taken.
+fn claimStore(conn: *Conn, slot: u8, path: [:0]const u8) Error!void {
+    conn.startClaims();
+    while (true) {
+        if (try claimOnce(conn, slot, path, null) == .yes) return;
+        var buffer: [1300]u8 = undefined;
+        // Without one, nothing shows whose the store was. A database that was
+        // moved keeps its store: this bind changes the store's binding, so
+        // that database's open fails.
+        const recorded = (cwal.Conn.recordedOwner(path, &buffer) catch |err| return mapError(err)) orelse {
+            // Given up since the claim was refused.
+            if (conn.claimsOver()) return error.Busy;
+            cwal.os.sleepUs(1000);
+            continue;
+        };
+        var other_buffer: [1300]u8 = undefined;
+        const other = std.fmt.bufPrintSentinel(&other_buffer, "{s}", .{recorded}, 0) catch return error.CantOpen;
+        const late = mutated("bind-claims-listed");
+        if (late or mutated("bind-over-listed")) {
+            if (try claimOnce(conn, slot, path, other) != .yes) return error.Busy;
+            hit("bind-claimed-listed");
+            if (!late) return;
+        }
+        if (try isProtected(path)) return protectedElsewhere(path);
+        hit("bind-visits");
+        // Null if that database's gate stays taken.
+        const visit: ?cwal.Visit = cwal.Visit.begin(other, conn.wait_ms) catch null;
+        defer if (visit) |v| v.end();
+        switch (if (visit) |v| listsStoreIn(v, other, path, null) catch .unclear else .unclear) {
+            .no => {},
+            .yes, .absent => {
+                filesystem.setDetail(error.MemberOwned, "{s} is a store of {s}, which still lists it; the store was not bound; open that database and unbind the store there first", .{ path, other });
+                return error.MemberOwned;
+            },
+            .unclear => {
+                filesystem.setDetail(error.MemberOwned, "{s} was last a store of {s}, and it is not certain that this database no longer lists it; the store was not bound; open {s} once, close it, and bind the store again, or move the file away if it is not that database", .{ path, other, other });
+                return error.MemberOwned;
+            },
+        }
+        // The visit keeps that database from listing the store again.
+        if (late or try claimOnce(conn, slot, path, other) == .yes) return;
+        // The store changed hands meanwhile.
+        if (conn.claimsOver()) return error.Busy;
+        cwal.os.sleepUs(1000);
     }
-    return error.MemberOwned;
+}
+
+fn claimOnce(conn: *Conn, slot: u8, path: [:0]const u8, not_listed: ?[]const u8) Error!cwal.Conn.Claimed {
+    return conn.claimMember(slot, path, not_listed) catch |err| return switch (err) {
+        error.ProtocolViolation => error.BoundStoreExists,
+        else => mapError(err),
+    };
+}
+
+fn protectedElsewhere(path: []const u8) Error {
+    filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
+    return error.BoundStoreInvalid;
 }
 
 /// `absent`: by a path where no file is.
@@ -2447,6 +2492,13 @@ pub fn othersStore(conn: *Conn, old: [:0]const u8) Error!bool {
 /// as its next open would find it, and by the binding `expected`, if given.
 /// An error means unclear.
 fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8, expected: ?*const cwal.BindingId) !Listed {
+    const visit = try cwal.Visit.begin(main, conn.wait_ms);
+    defer visit.end();
+    return listsStoreIn(visit, main, path, expected);
+}
+
+/// As `listsStore`, during a visit of that database.
+fn listsStoreIn(visit: cwal.Visit, main: [:0]const u8, path: [:0]const u8, expected: ?*const cwal.BindingId) !Listed {
     const binding = blk: {
         var store = try openQuietly(path);
         defer store.deinit();
@@ -2457,8 +2509,6 @@ fn listsStore(conn: *Conn, main: [:0]const u8, path: [:0]const u8, expected: ?*c
         break :blk if (isValidStoreId(value)) value[0..64].* else return .no;
     };
     if (expected) |id| if (!std.mem.eql(u8, id, &binding)) return .no;
-    const visit = try cwal.Visit.begin(main, conn.wait_ms);
-    defer visit.end();
     var db = try openQuietly(main);
     defer db.deinit();
     if (!try tableExists(&db, "_zova_bound_stores")) {
@@ -2552,7 +2602,8 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     // still has that binding's id, so only the record can tell.
     const unbound = !found.frames and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
     if (!unbound) {
-        if (found.ours and found.frames) filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) }) else filesystem.setDetail(error.BoundStoreInvalid, "{s} is protected as a store of another replicating database; nothing was changed; open that database, and unbind the store there if it lists it, then bind it here again", .{path});
+        if (!(found.ours and found.frames)) return protectedElsewhere(path);
+        filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) });
         return error.BoundStoreInvalid;
     }
     {

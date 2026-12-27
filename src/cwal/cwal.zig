@@ -4753,6 +4753,10 @@ pub const Conn = struct {
     /// Per slot, ownership claimed for a store that is not attached yet (a
     /// bind's prepared store, `claimMember`).
     claimed_fd: [max_members]c_int = @splat(-1),
+    /// When the wait for the binds that hold this handle's stores ends
+    /// (`acquireMember`, #795), 0 until one is met. One open, refresh or bind
+    /// waits `wait_ms` in all, for however many stores.
+    claim_deadline: u64 = 0,
     /// The ownership of members this handle detached, each kept until
     /// main's database file no longer lists its store (`Retain`). Per file,
     /// not per slot: a slot can be bound again meanwhile.
@@ -6562,9 +6566,10 @@ pub const Conn = struct {
     const Claim = union(enum) {
         /// Main, or a set without `peek`.
         any,
-        /// A bind, which may take a store nobody holds. The record stays as
-        /// it was until `recordClaim`.
-        bind,
+        /// A bind, which may take a store nobody holds, unless its record
+        /// names another database that exists: only the one given here. The
+        /// record stays as it was until `recordClaim`.
+        bind: ?[]const u8,
         /// The pending key of a bind that died.
         key,
         /// A row of main's database file, which can lag main's WAL. As with
@@ -6587,8 +6592,12 @@ pub const Conn = struct {
 
     /// Why `acquireMember` failed with MemberOwned.
     const Refused = enum {
-        /// A bind of another set is claiming the store at the moment.
+        /// This process cannot tell: it cannot write the store, so it cannot
+        /// read it alone.
         busy,
+        /// A handle that has not recorded itself, or not decided yet, holds
+        /// the store alone at the moment: a bind, or an open of a dead set.
+        claiming,
         /// Another set has the store open.
         held,
         /// Nobody has it open, and it is another set's by its record.
@@ -6674,7 +6683,9 @@ pub const Conn = struct {
     fn mayTake(conn: *Conn, path: [:0]const u8, claim: Claim, recorded: Recorded, fd: c_int) Error!Taking {
         if (recorded == .none and claim != .key) return .yes;
         switch (claim) {
-            .any, .bind => return .yes,
+            .any => return .yes,
+            // `acquireMemberOnce` decides it.
+            .bind => unreachable,
             // The list may be old: `addWalListed`, or a refresh, decides by
             // main's list as it is now.
             .file => return .no,
@@ -6753,6 +6764,12 @@ pub const Conn = struct {
 
     /// `acquireMemberOnce`, repeated for `os.remnant_ms` while another set owns
     /// the member: that set's last process may be a dead one.
+    ///
+    /// While a bind claims the store, nothing shows yet whose it is: wait for
+    /// it (#795), then Busy, or MemberOwned if the record names another
+    /// database by then. A bind waits for nothing that this handle can hold
+    /// while it has the claim (`cwal_set.claimStore`), so the two waits form no
+    /// circle.
     fn acquireMember(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
         const as: Claim = switch (claim) {
@@ -6764,11 +6781,28 @@ pub const Conn = struct {
         while (true) {
             refused.* = .busy;
             return conn.acquireMemberOnce(path, id, as, refused) catch |err| {
-                if (err != error.MemberOwned or refused.* == .recorded or refused.* == .shared or monotonicNs() >= deadline) return err;
+                if (err != error.MemberOwned) return err;
+                if (refused.* == .claiming and !fault.mutated("bind-owns-at-once")) {
+                    if (conn.claim_deadline == 0) conn.claim_deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+                    if (monotonicNs() >= conn.claim_deadline) {
+                        if (try conn.recordNamesOther(path, id)) return err;
+                        return error.Busy;
+                    }
+                    test_delay.hit("claim-waits");
+                } else if (refused.* == .recorded or refused.* == .shared or monotonicNs() >= deadline) return err;
                 os.sleepUs(1000);
                 continue;
             };
         }
+    }
+
+    /// Whether the record beside the store at `path` names another database
+    /// that exists. Locks nothing.
+    fn recordNamesOther(conn: *const Conn, path: [:0]const u8, id: []const u8) Error!bool {
+        if (fault.mutated("claimed-store-busy")) return false;
+        const fd = try openSideFile(path, "own");
+        defer os.close(fd);
+        return try conn.recordedSet(fd, id) == .other;
     }
 
     /// Whether the record in `fd` names a database at another path, which so
@@ -6837,8 +6871,17 @@ pub const Conn = struct {
         errdefer os.close(fd);
         const unowned = if (os.lockFile(fd, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
         if (unowned) {
-            // The binder keeps the lock exclusive until `recordClaim`.
-            if (claim == .bind) return fd;
+            // The binder keeps the lock exclusive until `recordClaim`. While
+            // the store may be another database's, its opens must not see that
+            // lock (#795): it goes with the gate here.
+            if (claim == .bind) {
+                var buf: [1300]u8 = undefined;
+                if (try conn.recordedSet(fd, id) != .other) return fd;
+                const record = OwnerRecord.parse((try readRecord(fd, &buf)) orelse return fd) orelse return fd;
+                if (claim.bind) |not_listed| if (std.mem.eql(u8, record.path, not_listed)) return fd;
+                refused.* = .recorded;
+                return error.MemberOwned;
+            }
             // Test mutation: claim first, as before #710.
             if (claim != .any and !fault.mutated("claim-before-record")) switch (try conn.recordedSet(fd, id)) {
                 .ours => {},
@@ -6870,7 +6913,10 @@ pub const Conn = struct {
         }
         // Owned: by holders of shared locks, whose set the record names, or
         // by a bind that has not recorded itself yet and holds it exclusively.
-        if (!lock(fd, .shared, .no_wait)) return error.MemberOwned;
+        if (!lock(fd, .shared, .no_wait)) {
+            refused.* = .claiming;
+            return error.MemberOwned;
+        }
         var buf: [1300]u8 = undefined;
         const recorded = try readRecord(fd, &buf);
         if (recorded != null and std.mem.eql(u8, recorded.?, id)) return fd;
@@ -6930,21 +6976,6 @@ pub const Conn = struct {
         if (!lock(fd, .shared, .wait)) return error.Io;
     }
 
-    /// The main file of the set that claimed the store of slot `s` last, if
-    /// it is another one's and still at its path: between `claimMember` and
-    /// `recordClaim` (#716).
-    pub fn claimedBefore(conn: *Conn, s: usize, buf: *[1300]u8) Error!?[:0]const u8 {
-        const fd = conn.claimed_fd[s];
-        if (fd < 0) return error.ProtocolViolation;
-        const id = try conn.identity();
-        defer allocator.free(id);
-        if (try conn.recordedSet(fd, id) != .other) return null;
-        var text_buf: [1300]u8 = undefined;
-        const text = (try readRecord(fd, &text_buf)) orelse return null;
-        const recorded = OwnerRecord.parse(text) orelse return null;
-        return bufPrintZ(buf, "{s}", .{recorded.path}) catch error.Io;
-    }
-
     /// Recovery kept every commit that names the stores it claimed from
     /// another set's record: they are this set's again.
     fn recordRecovered(conn: *Conn) Error!void {
@@ -6986,19 +7017,26 @@ pub const Conn = struct {
         defer allocator.free(full);
         const id = try conn.identity();
         defer allocator.free(id);
-        const gate = try openSideFile(full, "mgate");
-        errdefer os.close(gate);
-        if (!lock(gate, .exclusive, .wait)) return error.Io;
-        const own = try openSideFile(full, "own");
-        errdefer os.close(own);
-        const free = if (os.lockFile(own, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
-        // A bind's exclusive lock comes before its record: `held` for now.
-        const readable = free or lock(own, .shared, .no_wait);
-        const other = readable and !fault.mutated("claim-before-record") and try conn.recordedSet(own, id) == .other;
-        if (free and !other) return .{ .unowned = .{ .gate = gate, .own = own } };
-        os.close(own);
-        os.close(gate);
-        return if (other) .other else .held;
+        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        while (true) {
+            const gate = try openSideFile(full, "mgate");
+            errdefer os.close(gate);
+            if (!lock(gate, .exclusive, .wait)) return error.Io;
+            const own = try openSideFile(full, "own");
+            errdefer os.close(own);
+            const free = if (os.lockFile(own, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
+            // A bind's exclusive lock comes before its record: wait for it
+            // (#795), then `held`.
+            const readable = free or lock(own, .shared, .no_wait);
+            const other = readable and !fault.mutated("claim-before-record") and try conn.recordedSet(own, id) == .other;
+            if (free and !other) return .{ .unowned = .{ .gate = gate, .own = own } };
+            os.close(own);
+            os.close(gate);
+            if (other) return .other;
+            if (readable or monotonicNs() >= deadline or fault.mutated("bind-owns-at-once")) return .held;
+            test_delay.hit("claim-waits");
+            os.sleepUs(1000);
+        }
     }
 
     /// Whom the record of the store at `path` names, and the store's own
@@ -7054,8 +7092,10 @@ pub const Conn = struct {
     /// The main database that the record beside `path` names (`buf` holds it),
     /// null without a record. Creates and locks nothing.
     pub fn recordedOwner(path: []const u8, buf: *[1300]u8) Error!?[]const u8 {
+        const full = try fullPath(path);
+        defer allocator.free(full);
         var name_buf: [1100]u8 = undefined;
-        const own = bufPrintZ(&name_buf, "{s}-cwal-own", .{path}) catch return error.Io;
+        const own = bufPrintZ(&name_buf, "{s}-cwal-own", .{full}) catch return error.Io;
         const fd = os.open(own, .{ .access = .read }) catch |err| return if (err == error.NotFound) null else error.Io;
         defer os.close(fd);
         const text = (try readRecord(fd, buf)) orelse return null;
@@ -7071,6 +7111,7 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         var refused: Refused = .busy;
+        conn.claim_deadline = 0;
         return conn.acquireMember(full, id, .key, &refused) catch |err| {
             if (err != error.MemberOwned) return err;
             return if (refused == .busy) error.Busy else null;
@@ -7148,7 +7189,7 @@ pub const Conn = struct {
                 // reached it, or the store has no part of it left: like a
                 // commit one of its members lacks, recovery drops it.
                 const file_row = conn.rows_unread or conn.file_rows & slotBit(s) != 0;
-                if (row and !file_row and !conn.archives and conn.relocation == null and refused != .busy and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
+                if (row and !file_row and !conn.archives and conn.relocation == null and refused != .busy and refused != .claiming and !fault.mutated("taken-activation-kept")) conn.taken |= slotBit(s);
                 continue;
             };
             conn.owned_elsewhere &= ~slotBit(s);
@@ -9406,6 +9447,7 @@ pub const Conn = struct {
         if (conn.mode != .cwal) return;
         if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         conn.releaseRetained();
+        conn.claim_deadline = 0;
         var tries: u32 = 0;
         refresh: while (true) : (tries += 1) {
             const page = conn.pageMembers();
@@ -9446,7 +9488,7 @@ pub const Conn = struct {
                 var refused: Refused = .busy;
                 conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?, if (key) .key else .{ .row = .{ .binding = listing.bindings[s] } }, &refused) catch |err| {
                     if (key and err == error.MemberOwned) {
-                        // Another set's bind has not recorded itself yet.
+                        // Nothing shows whether it belongs to another set.
                         if (refused == .busy) return error.Busy;
                         conn.log("slot {d}: a dead bind's store belongs to another set now", .{s});
                         conn.left_alone |= slotBit(s);
@@ -9664,12 +9706,35 @@ pub const Conn = struct {
         return mask;
     }
 
+    /// Before the first claim of a bind: its busy timeout starts.
+    pub fn startClaims(conn: *Conn) void {
+        conn.claim_deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+    }
+
+    /// Whether the busy timeout of the bind's claims is over.
+    pub fn claimsOver(conn: *const Conn) bool {
+        return monotonicNs() >= conn.claim_deadline;
+    }
+
+    pub const Claimed = enum {
+        yes,
+        /// Not claimed, and no other handle saw a claim: the record names
+        /// another database that exists, and that may still list the store.
+        others,
+        /// Not claimed: another handle claims the store at the moment.
+        busy,
+    };
+
     /// Claim the store file at `path` for slot `s` before it is a member
-    /// (bind step 5): `MemberOwned` if another set owns it,
+    /// (bind step 5): `MemberOwned` if another set owns it, `Busy` if another
+    /// bind holds it until the busy timeout ends (`startClaims`),
     /// `ProtocolViolation` if it is already a member of this set. Its record
     /// stays as it was until `recordClaim`, so a refused bind changes
-    /// nothing. Attaching slot `s` keeps the claim.
-    pub fn claimMember(conn: *Conn, s: usize, path: []const u8) Error!void {
+    /// nothing. Attaching slot `s` keeps the claim. `not_listed` is the
+    /// database that the record names if the caller found that it does not
+    /// list the store, and keeps it so: then this does not wait, but answers
+    /// `busy`.
+    pub fn claimMember(conn: *Conn, s: usize, path: []const u8, not_listed: ?[]const u8) Error!Claimed {
         if (s == 0 or s >= max_members or conn.has(s) or conn.claimed_fd[s] >= 0) return error.ProtocolViolation;
         const full = try fullPath(path);
         defer allocator.free(full);
@@ -9683,7 +9748,13 @@ pub const Conn = struct {
         const identity_text = try conn.identity();
         defer allocator.free(identity_text);
         var refused: Refused = .busy;
-        conn.claimed_fd[s] = try conn.acquireMember(full, identity_text, .bind, &refused);
+        const claim: Claim = .{ .bind = not_listed };
+        conn.claimed_fd[s] = (if (not_listed == null) conn.acquireMember(full, identity_text, claim, &refused) else conn.acquireMemberOnce(full, identity_text, claim, &refused)) catch |err| {
+            if (err != error.MemberOwned) return err;
+            if (refused == .recorded) return .others;
+            return if (not_listed != null and refused == .claiming) .busy else err;
+        };
+        return .yes;
     }
 
     /// Give up a claim of slot `s` that was never attached, as `retain`

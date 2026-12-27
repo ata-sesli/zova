@@ -308,13 +308,13 @@ rule zig/marker-reset-without-list-check for zig {
   find code(db, sql) `db.exec(sql)`
   where text(sql) matches "insert or replace into _zova_cwal_marker values \\(0, 0, 0\\)"
   where group lacks any {
-    code(conn, slot, path) `refuseListedStore(conn, slot, path)`
+    code(conn, slot, path) `claimStore(conn, slot, path)`
   }
   group by nearest callable
   when count > 0
   report {
     severity warning
-    message "Another database may still list the store; call `refuseListedStore` before resetting its marker"
+    message "Another database may still list the store; call `claimStore` before resetting its marker"
     evidence "markers reset without the check"
   }
 }
