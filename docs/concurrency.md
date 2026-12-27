@@ -755,6 +755,13 @@ begins and keeps it until the transaction ends:
   release can be tried again. After any other refusal the writes are gone and
   the transaction is still open: every commit and release fails, until you roll
   back the transaction, or roll back to the savepoint that started it.
+- **Tables another handle changed.** A transaction, and a statement outside one,
+  uses the tables as they are when it starts, in every member. So a name without
+  a schema means the table in main as soon as another handle has created one
+  there, even if the same name was a store's table before. (Plain SQLite with
+  attached files can go on using the store's table.) A statement that was
+  prepared before the change is prepared again when it next starts, and fails if
+  its SQL no longer fits the tables.
 - **`PRAGMA` outside a transaction.** These read every member at one commit,
   like a query, so they never return what a writer that died left behind:
   `user_version`, `application_id`, `schema_version`, `page_count`,
