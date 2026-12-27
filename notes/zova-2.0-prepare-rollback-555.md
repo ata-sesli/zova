@@ -2,8 +2,9 @@
 
 Design only, for approval. Nothing is built or measured yet. Read on main
 ebcd5d8c (2.0.0-alpha.3). Statements marked "by reading" come from the code,
-not from a run. Third version: corrected after two reviews by the verification
-session (outside readers, file size, two refusals, more tests).
+not from a run. Fourth version: corrected after three reviews by the
+verification session (outside readers, file size, two refusals, more tests, and
+now the recovery of a dead prepare, which keeps its cut).
 
 ## Summary
 
@@ -18,8 +19,9 @@ session (outside readers, file size, two refusals, more tests).
   frame reaches the disk with a deliberately wrong salt (#401). Kills between
   the sidecar and the rollback already leave exactly such a WAL, and recovery
   already handles it.
-- Every other rollback (a commit that failed or died) keeps its durable cut.
-  Those commits have valid commit frames, so the cut is what removes them.
+- Every other rollback keeps its durable cut. A commit that failed or died has a
+  valid commit frame, so the cut is what removes it. A prepare that died is cut
+  too, because its commit frame may be missing (see below).
 - No file format, ABI, version or error code changes.
 
 ## What happens today
@@ -88,6 +90,22 @@ frames follow it. They cannot be taken for a continuation:
 - After a power loss, a mix of new and old blocks validates only where the
   bytes are the same as the new ones.
 
+**This needs the prepare's own commit frame.** A prepare that died before it
+wrote that frame is the exception, found by the verification session:
+
+1. A commit T1 is cut off by a power loss. The header of its first frame is
+   lost, its later frames and its commit frame survive. After the restart T1 is
+   absent.
+2. The same change is retried as a prepare, from another handle. It writes
+   byte-identical first frames, and dies before its commit frame.
+3. If the recovery leaves those frames and `-shm` is then lost, SQLite joins
+   them to T1's old frames. T1 appears after everyone saw it as absent.
+
+T1 was never acknowledged, so no acknowledged commit is lost, and the case is
+very rare. It was reproduced on the engine with a constructed WAL. With a cut in
+`recoverFence` it does not happen, so that cut stays. It costs nothing in normal
+operation.
+
 SQLite relies on the same rule. A transaction that spilled pages into the WAL
 and then rolled back leaves its frames there, with the current salts, and the
 next writer overwrites them (`sqlite3WalUndo`). Zova does not cut in that case
@@ -95,16 +113,13 @@ either. So a WAL file that is longer than its published end is already normal.
 
 ## The change
 
-`rollBackMember` gets one more argument: whether the commit is a prepare. If
-so, it skips `cutRolledBack`, unless the leftover frames exceed the size at
+`rollBackMember` gets one more argument: whether the frames may stay. If so, it
+skips `cutRolledBack`, unless the leftover frames exceed the size at
 which an automatic checkpoint empties a WAL (`auto_truncate_factor` times the
 autocheckpoint size: 4000 frames, 16 MiB at the defaults). Both states are
-valid for a later recovery, so it need not know which one was chosen. Two
-callers pass it:
-
-- `preparePhaseTwo`: always a prepare.
-- `recoverFence`: `rec.op & prep_flag != 0`, for a prepare that died or failed
-  in phase two.
+valid for a later recovery, so it need not know which one was chosen. Only
+`preparePhaseTwo` passes it, after the prepare has written its commit frames.
+`recoverFence` always cuts, also for a prepare that died or failed in phase two.
 
 All else stays: the order of the steps, the wait for readers, the check that
 nothing was checkpointed, the lowered `nBackfillAttempted`, and the refusals.
@@ -179,12 +194,13 @@ sidecar and its rollback leaves the same one.
 
 | Death or power loss | State left | Result |
 |---|---|---|
-| before the sidecar is durable | frames in the WAL, header published or not | gone, as today; now also without a cut by the recovery |
+| before the sidecar is durable | frames in the WAL, header published or not | gone, with a cut by the recovery, as today |
 | after the sidecar, before the rollback | all frames in the WAL | held; the same as today |
 | between the two copies of the header | copies differ | the recovery writes the header again, as today |
-| after the header, before the windows close | old end published, frames behind it | the recovery repeats the rollback: nothing left to do, then held |
+| after the header, before the windows close | old end published, frames behind it | the recovery repeats the rollback and cuts, then held |
 | after the windows closed | the same | held, the normal state |
 | during that recovery, any number of times | the same | repeatable: the header is written only if it differs |
+| after a power loss that tore a commit T1, then a prepare with the same first frames that dies before its commit frame | T1's old frames behind the prepare's | the recovery cuts them; T1 stays absent |
 | after the hold, all handles gone, `-shm` lost | frames in the WAL | SQLite counts no frame of the prepare; the hold comes back from the sidecar |
 | during the resolution's commit | a mix of the resolution's and the prepare's frames | valid only if every byte is the resolution's; else torn, and rolled back with a cut as today |
 | during a later ordinary commit, before its commit frame | new frames, then old ones | no commit there; as an interrupted commit today |
@@ -225,7 +241,10 @@ cut must fail then.
    an abort, or a plain write to another store. The restarted WAL is new here:
    by reading, the existing cases never checkpoint before.
 3. **Death in the recovery.** The recovering handle dies at each of its points,
-   and once more in the second recovery.
+   and once more in the second recovery. A dead prepare's recovery cuts the WAL.
+   The case of T1 above: a WAL with the first frame's header zeroed, then the
+   same change as a prepare from another handle, killed before each of its WAL
+   writes, then `-shm` lost: T1 stays absent.
 4. **Power loss at every write and sync** (`CWAL_POWERLOSS`) of: prepare,
    resolution, and one shorter ordinary commit after an abort, with a restarted
    WAL. After each: right rows, `integrity_check`, right outcome.
@@ -262,7 +281,7 @@ One for each rule the change relies on; each must be caught by a named test.
 | `prep-large-uncut` | the size limit is ignored (test 9) |
 | `leftovers-as-commits` | the two checks judge by the size again (test 6) |
 | `dead-commit-uncut` | an ordinary dead commit is not cut either (existing recovery sweeps) |
-| `fence-prep-as-commit` | the recovery of a dead prepare ignores that it is one and cuts (test 3) |
+| `fence-prep-uncut` | the recovery of a dead prepare leaves its frames (test 3) |
 | `emptied-wal-trusted` (exists) | an emptied WAL beside a dead prepare is accepted (test 7) |
 | `no-attempted-rollback` (exists) | the number of frames a checkpoint tried is not lowered; its existing test, repeated with leftover frames |
 
