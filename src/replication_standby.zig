@@ -372,10 +372,12 @@ pub const Applier = struct {
     /// The rest of `open`, with the standby's lock.
     fn openLocked(allocator: std.mem.Allocator, main_path: [:0]u8, sidecar: Sidecar, options: Options) Error!Applier {
         sidecar_module.crashPoint("standby-locked");
-        var map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
-        errdefer map.close();
-        removeUnmapped(main_path, &map);
+        const map = try map_module.Writer.open(allocator, main_path, &sidecar.record);
         var applier: Applier = .{ .allocator = allocator, .main_path = main_path, .sidecar = sidecar, .map = map, .applied = sidecar.record, .fail_at = options.fail_at, .promoting = promoting(main_path) };
+        // Not `map`: redo adds records to the applier's copy, which can move
+        // its list to new memory and free the old.
+        errdefer applier.map.close();
+        removeUnmapped(main_path, &applier.map);
         errdefer if (applier.conn) |conn| conn.close();
         try applier.openConn();
         // Under the gate `openConn` kept: the envelope after the record,
