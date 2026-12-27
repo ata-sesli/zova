@@ -259,6 +259,48 @@ test "every retained format migrates, with an application's CHECK function and c
     };
 }
 
+/// Whether a file with the application's tables `sql` migrates, in every
+/// retained format, with and without stores and verification.
+fn expectMigrates(sql: [:0]const u8, want: ?anyerror) !void {
+    for (9..16) |format| for ([_]bool{ false, true }) |bound| for ([_]bool{ true, false }) |verify| {
+        errdefer std.debug.print("format {d}, stores {}, verify {}: {s}\n", .{ format, bound, verify, sql });
+        var source = try Source.init(@intCast(format), bound);
+        defer source.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        {
+            var raw = try sqlite.Database.open(try source.path(&buffer, ""));
+            defer raw.deinit();
+            try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+            try raw.exec("pragma foreign_keys = off");
+            try raw.exec(sql);
+        }
+        const before = try source.state();
+        if (want) |err| {
+            try std.testing.expectError(err, source.migrate(verify));
+            try std.testing.expectEqual(before, try source.state());
+        } else try source.migrate(verify);
+    };
+}
+
+test "a migration leaves the application's foreign keys to the application (#799)" {
+    for ([_][:0]const u8{
+        // Without the collation, SQLite does not find these parents.
+        \\create table parent (k text collate app_order primary key); insert into parent values ('a'), ('b'), ('c'), ('d'), ('e');
+        \\create table child (k text references parent (k)); insert into child select k from parent;
+        ,
+        // A row without its parent, which SQLite allows with the keys off.
+        \\create table parent (k integer primary key); create table "a ""child""" (k references parent (k)); insert into "a ""child""" values (7);
+        ,
+        // A foreign key that SQLite cannot use.
+        "create table parent (k); create table child (k references parent (k)); insert into child values (7);",
+    }) |sql| try expectMigrates(sql, null);
+}
+
+test "a migration refuses an application's row whose parent in a Zova table is not there (#799)" {
+    // The parent's table is one that the step to format 11 builds again.
+    try expectMigrates("create table child (k references _zova_objects (object_id)); insert into child values (x'00');", error.NotZovaDatabase);
+}
+
 test "a format-16 file without CWAL migrates and is backed up with an application's collation (#799)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

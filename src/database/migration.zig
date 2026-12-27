@@ -419,10 +419,22 @@ pub fn runMigrationsToCurrentReporting(db: *sqlite.Database, progress: ?Progress
     }
 }
 
+/// Every row that refers to one of Zova's tables, which a step can have built
+/// again, has its parent. The application's other foreign keys are its own: a
+/// step changes neither side. SQLite allows a row without its parent while
+/// they are off, and finds no parent by a key in the order of a collation
+/// that only the application has (`acceptAnyCollation`).
 fn validateForeignKeys(db: *sqlite.Database) Error!void {
-    var stmt = try db.prepare("pragma foreign_key_check");
-    defer stmt.deinit();
-    if ((try stmt.step()) != .done) return error.NotZovaDatabase;
+    // Only these tables: the check ends with an error at a foreign key that
+    // SQLite cannot use.
+    var orphans = try db.prepare(
+        \\with referring(name) as materialized (
+        \\  select t.name from main.sqlite_schema t where t.type = 'table' and (t.name like '\_zova\_%' escape '\' or exists (
+        \\    select 1 from pragma_foreign_key_list(t.name, 'main') f where f."table" like '\_zova\_%' escape '\')))
+        \\select 1 from referring r join pragma_foreign_key_check(r.name, 'main') c where c.parent like '\_zova\_%' escape '\' limit 1
+    );
+    defer orphans.deinit();
+    if (try orphans.step() != .done) return error.NotZovaDatabase;
 }
 
 /// One planned bound-store member of a migration set.

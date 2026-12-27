@@ -259,7 +259,8 @@ SQLite cannot check a whole file without the application if a virtual table uses
 the application's own tokenizer, or a `NOT NULL` generated column its own function.
 The migration of such a file ends with `SqliteError`. Use `--no-verify` for it: the
 tables that a step builds again are still checked, the rest is copied as it is. The
-application's own collations need nothing.
+application's own collations need nothing, and neither do rows without a parent in
+the application's own foreign keys, which are copied as they are.
 
 `quick_check` reads the whole file and counts the entries of each index, but it
 does not compare them with the rows. Migration therefore also runs
