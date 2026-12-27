@@ -802,9 +802,10 @@ create table _zova_bound_stores (
   bind it again: that sets the epoch to 0 and keeps the store's data. Do not do
   so for an epoch that cannot be read: the bind can fail with `Corrupt`, and
   then the store stays out of the set. Use `zova salvage`.
-  `zova check` runs SQLite's `quick_check` first. When that fails, the file has
-  damage that SQLite notices without reading the epoch, and `check` and
-  `doctor` name the file and stop there.
+  `zova check` and `zova doctor` run SQLite's `quick_check` first, and
+  `zova check --deep` its `integrity_check`. When that fails, the file has
+  damage that SQLite notices without reading the epoch, and the command names
+  the file and stops there.
   A backup or compact into one file has no store epoch; with `--store-files`
   the copy keeps a malformed one, and one that cannot be read either stays so in
   the copy or makes the command fail.

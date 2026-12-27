@@ -10,6 +10,7 @@ const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DiagnosticSeverityCounts = @import("types.zig").DiagnosticSeverityCounts;
 const ExitCode = @import("common.zig").ExitCode;
 const takeCheckDetail = @import("common.zig").takeCheckDetail;
+const IntegrityFailure = @import("integrity.zig").Failure;
 const OutputFormat = @import("types.zig").OutputFormat;
 const cli_json_version = @import("common.zig").cli_json_version;
 const isExtensionHealthError = @import("common.zig").isExtensionHealthError;
@@ -110,7 +111,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  graph-neighbors list bounded incoming or outgoing neighbors
         \\  graph-walk walk directed graph edges with depth and result bounds
         \\  tables  list bounded user/private table names without schema or rows
-        \\  check  validate Zova identity/schema, store epochs and SQLite quick_check
+        \\  check  validate Zova identity/schema, store epochs and SQLite quick_check (--deep: integrity_check)
         \\  doctor explain database health and suggested recovery actions
         \\  salvage plan or copy best-effort recovery without mutating the source
         \\  backup create a verified snapshot copy without overwriting destination
@@ -164,14 +165,16 @@ pub fn usageErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Out
 /// detail of `err` if it recorded one.
 pub fn writeErrorLine(stderr: *std.Io.Writer, comptime format: []const u8, args: anytype, err: anyerror) !void {
     try stderr.print(format ++ ": {s}", args ++ .{@errorName(err)});
-    if (errorDetail(err)) |detail| {
-        try stderr.writeAll(": ");
-        // A path in the detail may hold a newline.
-        for (detail) |byte| {
-            if (std.ascii.isControl(byte)) try stderr.print("\\x{x:0>2}", .{byte}) else try stderr.writeByte(byte);
-        }
-    }
+    if (errorDetail(err)) |detail| try writeErrorDetail(stderr, detail);
     try stderr.writeByte('\n');
+}
+
+fn writeErrorDetail(stderr: *std.Io.Writer, detail: []const u8) !void {
+    try stderr.writeAll(": ");
+    // A path in the detail may hold a newline.
+    for (detail) |byte| {
+        if (std.ascii.isControl(byte)) try stderr.print("\\x{x:0>2}", .{byte}) else try stderr.writeByte(byte);
+    }
 }
 
 fn errorDetail(err: anyerror) ?[]const u8 {
@@ -273,6 +276,27 @@ pub fn checkErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Out
         .json => try writeJsonErrorWithKind(stderr, command, message, err),
     }
     return ExitCode.check_failed;
+}
+
+/// The file whose `integrity_check` did not end with `ok`, and why. A check
+/// that stopped before its end found no damage, so it is an operation that
+/// failed.
+pub fn integrityFailureFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, failure: IntegrityFailure) !u8 {
+    const label = if (failure.damage) "sqlite integrity_check failed" else "sqlite integrity_check did not finish";
+    switch (format) {
+        .text => {
+            try stderr.print("{s}: {s}", .{ label, @errorName(failure.err) });
+            try writeErrorDetail(stderr, failure.message);
+            try stderr.writeByte('\n');
+        },
+        .json => {
+            try writeJsonErrorHead(stderr, command, label, @errorName(failure.err));
+            try stderr.writeAll(",\n  \"message\": ");
+            try writeJsonStringFormat(stderr, "{f}", .{std.unicode.fmtUtf8(failure.message)});
+            try stderr.writeAll("\n}\n");
+        },
+    }
+    return if (failure.damage) ExitCode.check_failed else ExitCode.open;
 }
 
 pub fn doctorCheckErrorFormat(stderr: *std.Io.Writer, format: OutputFormat, source_path: []const u8, message: []const u8, err: anyerror) !u8 {

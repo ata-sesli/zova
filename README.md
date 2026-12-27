@@ -1189,17 +1189,64 @@ they report its error and exit with code 3. What each command verifies:
 - `check` runs SQLite's `quick_check` on main and on every bound store. It also
   reads each store's epoch, its commit counter, and names a store whose epoch is
   malformed: every write to such a store fails.
-- `check --deep` also runs Zova's own diagnostics (bound stores, extensions,
+- `check --deep` runs SQLite's `integrity_check` on every file in place of
+  `quick_check`. It also runs Zova's own diagnostics (bound stores, extensions,
   objects and chunks, vectors, graphs, and a CWAL set's commit state) and
   verifies the CHECK constraints of every ordinary table in main and in every
   bound store, Zova's own tables included.
-- `doctor` runs the same checks as `check --deep` and adds a summary of the
-  database and suggested actions.
+- `doctor` runs the same checks as `check --deep`, but with `quick_check`, and
+  adds a summary of the database and suggested actions.
 
-`quick_check` evaluates the CHECK constraints too. It fails on a row that breaks
-one, and on a constraint it cannot evaluate, such as one that calls an
-application-defined function the CLI does not have. `check`, `check --deep` and
-`doctor` then exit with code 4 and do not name the constraint.
+What they find in a file that a disk or a copy damaged:
+
+| Damage | `check` | `doctor` | `check --deep` |
+| --- | --- | --- | --- |
+| A page that is not a valid SQLite page, or belongs to nothing | yes | yes | yes |
+| A table with more or fewer rows than its index has entries | yes | yes | yes |
+| An object whose bytes do not match its hash, or a vector or graph record that breaks Zova's rules | no | yes | yes |
+| An old row in the place of a newer one, when an index has another value for it | no | in some of Zova's own tables | yes |
+| An entry too many in an index with a `WHERE` clause | no | no | no |
+| An old value in a column that no index has | no | no | no |
+| An old table page together with its old index pages | no | no | no |
+
+`integrity_check` does not count the entries of an index with a `WHERE` clause;
+`REINDEX` builds such an index again. The last two look like a healthy, older
+database, so no check of the file can find them. Only a comparison with a backup
+can.
+
+`integrity_check` looks up every row in every index, so it takes longer than
+`quick_check` on a large file. When it finds damage, `check --deep` exits with
+code 4 and prints the file and SQLite's first finding, such as
+`in the object_store "default" (objects.zova): row 3 missing from index
+sqlite_autoindex__zova_chunks_1`; JSON has it in `"message"`. A check that stops
+because another connection holds a lock, or for lack of memory or an I/O error,
+says `did not finish` and exits with code 3: it says nothing about the file.
+
+An index can use a function that only the application has, in an expression, a
+`WHERE` clause or a generated column. The CLI cannot compare such an index with
+its table. `check --deep` then runs `quick_check` on that file and
+`integrity_check` on its other tables, and names the table in an
+`index_not_verified` warning. The result stays ok. If the function comes from an
+extension, pass `--extension` to have the index checked.
+
+An application can also replace a collation or function that SQLite has, such as
+`NOCASE` or `lower()`. An index that uses it then looks damaged to the CLI:
+
+- **A collation:** `check --deep` compares the column values in the index with those
+  in the table. If they are equal, only the order of the index is in doubt. The
+  result stays ok, with an `index_not_verified` warning that names the index: it
+  could not be verified without the application. If queries miss rows, run
+  `REINDEX` in the application. If the values differ, the file is damaged.
+- **A function** in an expression, a `WHERE` clause or a generated column, and a
+  collation in the primary key of a `WITHOUT ROWID` table: nothing in the file can
+  tell, so `check --deep` fails with code 4. Its message says that the replacement
+  can be the reason. Run `PRAGMA integrity_check` in the application to find out.
+
+`quick_check` and `integrity_check` evaluate the CHECK constraints too. They
+fail on a row that breaks one, and on a constraint they cannot evaluate, such as
+one that calls an application-defined function the CLI does not have. `check`,
+`check --deep` and `doctor` then exit with code 4 and do not name the
+constraint.
 
 After it, `check --deep` and `doctor` read each constraint from its table's
 `CREATE TABLE` text and evaluate it, which costs one extra scan of each table
@@ -1212,7 +1259,7 @@ with code 4, as for an issue. Constraints of Zova's own tables are named by
 their position in the table (`#1`, `#2`, ...), not by their expression.
 
 `doctor` reads a database without CWAL through a read-only SQLite connection,
-which does not load CHECK constraints. There `quick_check` passes, and the
+which does not load CHECK constraints. There SQLite's check passes, and the
 constraint pass reports each broken one as a `check_constraint` issue, with the
 table, the constraint and up to three rowids.
 
