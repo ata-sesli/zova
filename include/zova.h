@@ -3770,6 +3770,12 @@ zova_status zova_fresh_build_abort(zova_fresh_build *build);
 void zova_fresh_build_destroy(zova_fresh_build *build);
 
 /* Database lifecycle, SQL passthrough, prepared statements, and conversion. */
+/*
+ * Create a database at a path that must not exist. It also returns
+ * ZOVA_DESTINATION_EXISTS, before it writes anything, beside a non-empty
+ * "-wal" or "-journal" or other state that a deleted database left at that
+ * name. The message names it, and Zova never deletes it.
+ */
 zova_status zova_database_create(const zova_database_open_request *request);
 zova_status zova_database_create_memory(const zova_database_create_memory_request *request);
 zova_status zova_database_create_with_options(const zova_database_create_options_request *request);
