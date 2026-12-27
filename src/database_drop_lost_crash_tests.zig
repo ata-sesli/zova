@@ -316,6 +316,64 @@ fn expectBusy(main: [:0]const u8) !void {
     try testing.expectError(error.Busy, dropImages(main));
 }
 
+/// Child: a removal of `images` that is refused.
+fn expectRefused(main: [:0]const u8) !void {
+    if (dropImages(main)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+/// Child: an open of the set, which rolls the torn commit back.
+fn openOnce(main: [:0]const u8, read_only: bool) !void {
+    var db = try Database.openWithOptions(main, .{ .read_only = read_only });
+    db.deinit();
+}
+
+/// The files of `images` come back while a removal is stopped at `point`, and
+/// another handle opens the set. It would take the torn commit for a whole
+/// one, so it must wait for the removal's end.
+fn openBesideRemoval(point: [:0]const u8, read_only: bool, mutation: [:0]const u8) !void {
+    errdefer std.debug.print("case {s} read_only={}\n", .{ point, read_only });
+    var set = try Set.init();
+    defer set.deinit();
+    try tornAndLost(&set, .{ .held = true });
+    var dir_buffer: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&dir_buffer, ".zig-cache/tmp/{s}", .{set.tmp.sub_path[0..]}, 0);
+    var removal = try test_child.spawn(expectRefused, .{set.main}, .{ .env = &.{ .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "r" }, .{ "CWAL_MUTATE", mutation } } });
+    defer removal.kill();
+    var name_buffer: [64]u8 = undefined;
+    const reached = try std.fmt.bufPrint(&name_buffer, "r.{s}.reached", .{point});
+    for (0..60_000) |_| {
+        if (set.tmp.dir.access(testing.io, reached, .{})) |_| break else |err| if (err != error.FileNotFound) return err;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try moveImages(&set, false);
+    var other = try test_child.spawn(openOnce, .{ set.main, read_only }, .{});
+    defer other.kill();
+    // The mutations' runs need it to end in this time.
+    for (0..if (mutation.len == 0) 1_000 else 60_000) |_| {
+        if (!other.running()) return error.OpenedBesideRemoval;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const go = try std.fmt.bufPrint(&name_buffer, "r.{s}.go", .{point});
+    (try set.tmp.dir.createFile(testing.io, go, .{})).close(testing.io);
+    try testing.expectEqual(test_child.Result{ .exited = 0 }, try removal.wait());
+    try testing.expectEqual(test_child.Result{ .exited = 0 }, try other.wait());
+    try moveImages(&set, true);
+    try testing.expect(!try doneWithStoreBack(&set));
+}
+
+test "no other handle opens the set while a removal has it, nor before a refused one has closed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "drop-opened", "lost-closing" }) |point| for ([_]bool{ true, false }) |read_only| try openBesideRemoval(point, read_only, "");
+}
+
+test "mutations lost-shared and lost-released-early: another handle that opens the set too early is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |read_only| {
+        try testing.expectError(error.OpenedBesideRemoval, openBesideRemoval("drop-opened", read_only, "lost-shared"));
+        try testing.expectError(error.OpenedBesideRemoval, openBesideRemoval("lost-closing", read_only, "lost-released-early"));
+    }
+}
+
 const Relocated = enum { torn_store, other_store, wrong_file, no_file };
 
 /// Child: a call that a torn commit, or the missing store, refuses: a

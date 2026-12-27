@@ -2266,7 +2266,8 @@ pub const test_delay = struct {
     /// and has read nothing of it), open-gate (an open has read the set's
     /// files, but does not hold the gate yet), open-gated (it holds the gate,
     /// and has not looked for other handles), alone (a handle holds the set
-    /// alone, and no longer the gate).
+    /// alone, and no longer the gate), lost-closing (a removal of lost stores
+    /// that did not commit closes).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -5346,6 +5347,7 @@ pub const Conn = struct {
     }
 
     pub fn close(conn: *Conn) void {
+        if (conn.lost_pending) test_delay.hit("lost-closing");
         // `opened_alone` lets ioLock grant SQLite's EXCLUSIVE lock under the
         // gate while the open runs. A close retakes the gate: its checkpoint
         // is allowed only through `alone_held` below, which refuses it while
