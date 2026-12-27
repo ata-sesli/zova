@@ -228,6 +228,27 @@ pub fn openExisting(path: [:0]const u8, flags: sqlite.OpenFlags) Error!sqlite.Da
     return sqlite.Database.openWithFlags(path, flags);
 }
 
+/// Until `closeUnchanged`, or `keepWal` is taken back with `mayCheckpoint`,
+/// closing `db` copies nothing from its WAL into the database file.
+pub fn keepWal(db: *sqlite.Database) void {
+    _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+}
+
+pub fn mayCheckpoint(db: *sqlite.Database) void {
+    _ = sqlite.c.sqlite3_db_config(db.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 0), @as(?*c_int, null));
+}
+
+/// Close a connection that `keepWal` holds and that wrote nothing. With no
+/// commit in the WAL, the close changes nothing in the database file and
+/// removes the `-wal` and `-shm` that reading it made.
+pub fn closeUnchanged(db: *sqlite.Database) void {
+    const wal = std.mem.span(sqlite.c.sqlite3_filename_wal(sqlite.c.sqlite3_db_filename(db.handle, "main")));
+    const io = @import("paths.zig").defaultIo();
+    const empty = if (std.Io.Dir.cwd().statFile(io, wal, .{})) |stat| stat.size == 0 else |err| err == error.FileNotFound;
+    if (empty) mayCheckpoint(db);
+    db.deinit();
+}
+
 /// Attach the store at `path`, which must exist already, as `openExisting`.
 // badbox-ignore zig/existing-file-opened-unchecked: this is the check
 pub fn attachExisting(db: *sqlite.Database, path: []const u8, schema_name: []const u8) Error!void {

@@ -148,3 +148,9 @@ fn openStore(path: [:0]const u8) Error!sqlite.Database {
     try db.exec("pragma query_only=on");
     return db;
 }
+
+fn readSource(source_path: [:0]const u8) Error!void {
+    var source = try sqlite.Database.open(source_path);
+    defer source.deinit();
+    try source.exec("select 1");
+}

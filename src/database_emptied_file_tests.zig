@@ -18,11 +18,11 @@ const testing = std.testing;
 const a = testing.allocator;
 
 /// Every file and directory below a test's directory, by name.
-const Files = struct {
+pub const Files = struct {
     arena: std.heap.ArenaAllocator,
     names: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
 
-    fn read(dir: std.Io.Dir) !Files {
+    pub fn read(dir: std.Io.Dir) !Files {
         var files: Files = .{ .arena = .init(a) };
         errdefer files.deinit();
         const gpa = files.arena.allocator();
@@ -37,14 +37,14 @@ const Files = struct {
         return files;
     }
 
-    fn deinit(files: *Files) void {
+    pub fn deinit(files: *Files) void {
         files.arena.deinit();
     }
 
     /// `now` has the same files with the same bytes. The contents of a
     /// `-shm` do not count: every reader writes there, and it holds nothing
     /// that the WAL does not have.
-    fn expectSame(files: *const Files, now: *const Files) !void {
+    pub fn expectSame(files: *const Files, now: *const Files) !void {
         var same = true;
         for (files.names.keys(), files.names.values()) |name, bytes| {
             const other = now.names.get(name) orelse {
@@ -64,7 +64,7 @@ const Files = struct {
     }
 
     /// Put every file back and delete the others.
-    fn restore(files: *const Files, dir: std.Io.Dir) !void {
+    pub fn restore(files: *const Files, dir: std.Io.Dir) !void {
         var now = try read(dir);
         defer now.deinit();
         for (now.names.keys()) |name| if (!files.names.contains(name)) try dir.deleteFile(testing.io, name);
