@@ -6065,8 +6065,12 @@ fn beginBlockingWrite(path: [:0]const u8) !zova.Database {
 /// `text` and `json` (the same command with `--json`) both report the busy
 /// message for `path` (#299).
 fn expectWriterBusy(text: []const []const u8, json: []const []const u8, path: []const u8) !void {
+    return expectBusyFor(text, json, path, "another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command");
+}
+
+fn expectBusyFor(text: []const []const u8, json: []const []const u8, path: []const u8, reason: []const u8) !void {
     var expected_buffer: [std.fs.max_path_bytes + 160]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "zova: {s} is busy: another handle is writing to it or holds every writer slot; retry, close it, or use a read-only command", .{path});
+    const expected = try std.fmt.bufPrint(&expected_buffer, "zova: {s} is busy: {s}", .{ path, reason });
     var text_result = try runCli(text);
     defer text_result.deinit();
     try expectCliCode(&text_result, 3);
@@ -6266,20 +6270,24 @@ test "cli read-write command reports Busy when every writer slot of a CWAL set i
     while (open < writers.len) : (open += 1) writers[open] = try zova.Database.open(db_path);
     try std.testing.expectError(error.Busy, zova.Database.open(db_path));
 
-    try expectWriterBusy(
+    const reason = "every CWAL writer slot is taken: a set admits at most 64 read-write handles at once; close one, or open read-only";
+    try expectBusyFor(
         &.{ "zova", "reclaim", db_path },
         &.{ "zova", "reclaim", "--json", db_path },
         db_path,
+        reason,
     );
-    try expectWriterBusy(
+    try expectBusyFor(
         &.{ "zova", "extension", "install", db_path, "trgm" },
         &.{ "zova", "extension", "install", "--json", db_path, "trgm" },
         db_path,
+        reason,
     );
-    try expectWriterBusy(
+    try expectBusyFor(
         &.{ "zova", "vector-store", "unbind", db_path },
         &.{ "zova", "vector-store", "unbind", "--json", db_path },
         db_path,
+        reason,
     );
     // Read-only commands need no slot.
     var info = try runCli(&.{ "zova", "info", db_path });
