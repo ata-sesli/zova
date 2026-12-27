@@ -435,6 +435,39 @@ test "redo: a failure at each apply point, also during redo, converges to the so
     }
 }
 
+test "redo: an open that fails after a bind's map record frees the map once, with any number of stores" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    {
+        var applier = try standby.Applier.open(a, fixture.main, .{});
+        defer applier.close();
+        try fixture.receiveAll(&applier);
+    }
+    // The map starts empty, and redo of the earlier envelopes adds to it.
+    var k: u64 = steps.len;
+    try testing.expectError(error.Io, standby.Applier.open(a, fixture.main, .{ .fail_at = .{ .point = .before_commit, .k = k } }));
+    // One more store each time, so that one record finds the list full.
+    for (8..18) |slot| {
+        try fixture.source.add(@intCast(slot), 100 + slot);
+        const envelope = try fixture.source.cut();
+        defer a.free(envelope);
+        {
+            var applier = try standby.Applier.open(a, fixture.main, .{});
+            defer applier.close();
+            try testing.expectEqual(k, applier.appliedPosition().k);
+            try testing.expect(try applier.receive(envelope));
+        }
+        k += 1;
+        try testing.expectError(error.Io, standby.Applier.open(a, fixture.main, .{ .fail_at = .{ .point = .before_commit, .k = k } }));
+    }
+    var applier = try standby.Applier.open(a, fixture.main, .{});
+    defer applier.close();
+    try testing.expectEqual(k, applier.appliedPosition().k);
+}
+
 test "apply refuses a bootstrap of main, and the standby stays at its cut" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fixture: Fixture = undefined;
