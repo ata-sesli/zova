@@ -4713,8 +4713,13 @@ pub const Database = struct {
         try self.rejectBoundStoreId(store_id_alloc);
         var bound_set_id: [64]u8 = undefined;
         randomHex64(&bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), "bound_set_id", &bound_set_id);
-        try setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), comptime kind.epochKey(), "0");
+        inline for (.{ "bound_set_id", comptime kind.epochKey() }, .{ @as([]const u8, &bound_set_id), "0" }) |key, value| {
+            setAttachedMetadataValue(&self.sqlite_db, schema.sqliteName(), key, value) catch |err| {
+                // SQLite's message does not say which file is damaged (#466).
+                if (err == error.Corrupt) filesystem.setDetail(err, "the {s} of the store {s} cannot be written: {s}; nothing was bound", .{ key, path, self.sqlite_db.errorMessage() });
+                return err;
+            };
+        }
         try insertBoundStoreRowAt(&self.sqlite_db, kind, name, slot, stored_path, store_id_alloc, &bound_set_id);
         try self.sqlite_db.exec("delete from main._zova_meta where key = '" ++ cwal_set.pending_bind_key ++ "'");
         if (mode == .split) {

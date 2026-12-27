@@ -261,5 +261,8 @@ pub fn ensureBoundStoreTable(db: *sqlite.Database) Error!void {
         try validateBoundStoreTable(db);
         return;
     }
-    try db.exec(bound_stores_schema_sql ++ ";");
+    cwal_set.hit("bind-table");
+    // Another process can create the table at this point (#798).
+    try db.exec("create table if not exists main." ++ bound_stores_schema_sql["create table ".len..] ++ ";");
+    try validateBoundStoreTable(db);
 }

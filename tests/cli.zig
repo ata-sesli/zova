@@ -3808,6 +3808,39 @@ fn expectUnreadPosition(result: *const CliResult, path: []const u8, action: []co
     try std.testing.expect(report.value.object.get("history") == null);
 }
 
+test "cli bind names the store whose epoch is on a damaged page, and binds nothing (#466)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "damaged-main.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "damaged-store.zova");
+    {
+        try zova.createObjectStore(store_path);
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(store_path);
+        _ = try db.putObject("one");
+        try db.unbindObjectStore();
+    }
+    try damageObjectEpoch(main_path, store_path);
+    for ([_]bool{ false, true }) |json| {
+        var bind = try runCli(if (json) &.{ "zova", "object-store", "bind", "--json", main_path, store_path } else &.{ "zova", "object-store", "bind", main_path, store_path });
+        defer bind.deinit();
+        errdefer std.debug.print("{s}\n", .{bind.stderr});
+        try expectCliCode(&bind, 3);
+        for ([_][]const u8{ "Corrupt", "damaged-store.zova", "object_epoch", "nothing was bound" }) |part| try expectContains(bind.stderr, part);
+    }
+    // The database works on, without the store.
+    var check = try runCli(&.{ "zova", "check", "--deep", main_path });
+    defer check.deinit();
+    try expectCliCode(&check, 0);
+    var db = try zova.Database.open(main_path);
+    defer db.deinit();
+    var stores = try db.listStores(std.testing.allocator);
+    defer stores.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), stores.items.len);
+}
+
 test "cli check without --deep names every store with a malformed epoch, and checks nothing else of Zova's (#466)" {
     if (!try cwalBuild()) return;
     var tmp = std.testing.tmpDir(.{});
