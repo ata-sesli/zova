@@ -561,8 +561,9 @@ database no longer opens until it has their new paths:
   On Windows, creating a symbolic link needs developer mode or an administrator;
   moving the files back to their recorded paths works as well.
 
-If a store file is lost for good, the database cannot be opened any more, and no
-command removes the lost store from it: restore the database from a backup.
+If a store file is lost for good, the database cannot be opened any more. Restore
+it from a backup, or, without one, copy what the other files hold into a new
+database with [`zova salvage`](#diagnostics-and-salvage).
 
 A database can bind up to 30 stores, several of one kind, each under a name of
 1 to 32 characters of `a-z`, `0-9` and `_` that starts with a letter. [Named
@@ -1185,7 +1186,9 @@ zova salvage --dry-run app.zova
 application's writers and never change the database. When that open is refused,
 they report its error and exit with code 3. What each command verifies:
 
-- `check` runs SQLite's `quick_check` on main and on every bound store.
+- `check` runs SQLite's `quick_check` on main and on every bound store. It also
+  reads each store's epoch, its commit counter, and names a store whose epoch is
+  malformed: every write to such a store fails.
 - `check --deep` also runs Zova's own diagnostics (bound stores, extensions,
   objects and chunks, vectors, graphs, and a CWAL set's commit state) and
   verifies the CHECK constraints of every ordinary table in main and in every
@@ -1234,6 +1237,13 @@ files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
 copy as skipped. A listed store that is bound to another database now is not
 copied, and the report names it (`store_of_another_database`).
+
+A store whose file is missing is left out too. The report lists its kind, name
+and path under `missing_stores` and calls the salvage incomplete
+(`store_missing`). Everything that the store held is lost to the copy, and so are
+graph nodes, with their edges, that refer to an object or a vector in it. The
+other files may disagree about the last commit that wrote more than one file. If
+the file was only moved, use `zova relocate-stores` instead.
 
 An application's rows keep their rowids, graph nodes and edges keep their keys,
 and FTS5 and R-Tree tables are copied with their index; the internal tables of
@@ -1613,10 +1623,11 @@ Published Zova `2.0.0-alpha.2` does not include:
 - Swift bindings
 - background worker threads hidden inside Zova
 - cross-process notifications or durable notification replay
-- in-place repair
+- in-place repair, except `zova extension rebuild` for a damaged trigram index
 - overwrite mode for backup/compact/restore/salvage
 - bundle backup or multi-file restore packages
-- automatic bound-store path repair
+- automatic bound-store path repair: `zova relocate-stores` saves the new path of a
+  store file that was moved
 - a transport, orchestration or automatic failover for replication
 - remote sync, S3 compatibility, NATS integration, or Redis-like behavior
 - Python wheels outside the current Linux x86_64/arm64, macOS arm64 and Windows x86_64 CPython

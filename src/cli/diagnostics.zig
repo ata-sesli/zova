@@ -8,6 +8,7 @@ const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const isMissingFile = @import("common.zig").isMissingFile;
 const usesCwal = @import("common.zig").usesCwal;
 const StorePlace = @import("common.zig").StorePlace;
 const storePlaces = @import("common.zig").storePlaces;
@@ -369,8 +370,29 @@ fn validateCommitProtocol(allocator: std.mem.Allocator, db: *zova.Database, repo
 /// and that was opened outside the protocol: one issue naming the members
 /// that hold the newest commit marker, the members behind it, and members
 /// without a marker. It is a `bound_store` issue, a disagreement between
-/// the set's members, so salvage still copies what each member holds.
+/// the set's members, so salvage still copies what each member holds. Not
+/// for a set that has a store without a file: that is why it was refused,
+/// and `addLeftOutStoresIssue` says so.
 pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
+    var detail: std.Io.Writer.Allocating = .init(allocator);
+    defer detail.deinit();
+    const writer = &detail.writer;
+    try writer.writeAll("the CWAL set refused to open because a torn cross-file commit cannot be rolled back safely; each member was read as its file holds it, outside the protocol");
+    try writeMemberMarkers(allocator, db, writer);
+
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null, null);
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
+/// `; newest commit marker N: main; behind: vector_store (M); no marker: ...`,
+/// and nothing for a set without markers.
+fn writeMemberMarkers(allocator: std.mem.Allocator, db: *zova.Database, writer: *std.Io.Writer) !void {
     // Every attached member of the set, in attach order: main, then each
     // bound store.
     var schema_names: std.ArrayList([]u8) = .empty;
@@ -399,23 +421,18 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         if (marker.*) |txn| newest = @max(newest orelse txn, txn);
     }
 
-    var detail: std.Io.Writer.Allocating = .init(allocator);
-    defer detail.deinit();
-    const writer = &detail.writer;
-    try writer.writeAll("the CWAL set refused to open because a torn cross-file commit cannot be rolled back safely; each member was read as its file holds it, outside the protocol");
-    if (newest) |txn| {
-        try writer.print("; newest commit marker {d}:", .{txn});
-        for (schemas, markers) |schema, marker| {
-            if (marker == txn) try writer.print(" {s}", .{schema});
-        }
-        var behind = false;
-        for (schemas, markers) |schema, marker| {
-            const member_txn = marker orelse continue;
-            if (member_txn == txn) continue;
-            try writer.writeAll(if (behind) ", " else "; behind:");
-            try writer.print(" {s} ({d})", .{ schema, member_txn });
-            behind = true;
-        }
+    const txn = newest orelse return;
+    try writer.print("; newest commit marker {d}:", .{txn});
+    for (schemas, markers) |schema, marker| {
+        if (marker == txn) try writer.print(" {s}", .{schema});
+    }
+    var behind = false;
+    for (schemas, markers) |schema, marker| {
+        const member_txn = marker orelse continue;
+        if (member_txn == txn) continue;
+        try writer.writeAll(if (behind) ", " else "; behind:");
+        try writer.print(" {s} ({d})", .{ schema, member_txn });
+        behind = true;
     }
     var unmarked = false;
     for (schemas, markers) |schema, marker| {
@@ -424,21 +441,12 @@ pub fn addRefusedCwalSetIssue(allocator: std.mem.Allocator, db: *zova.Database, 
         try writer.print(" {s}", .{schema});
         unmarked = true;
     }
-
-    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
-    report.issues = &.{};
-    errdefer {
-        for (issues.items) |*issue| issue.deinit(allocator);
-        issues.deinit(allocator);
-    }
-    try addDiagnosticIssue(allocator, report, &issues, .bound_store, "cwal_set_needs_repair", detail.written(), null, null, null, null, null);
-    report.issues = try issues.toOwnedSlice(allocator);
 }
 
 /// The stores that main lists and `db`, opened for salvage, left out because
-/// another database's bind took them (#716).
+/// another database's bind took them (#716) or they have no file (#630).
 pub fn leftOutStores(db: *zova.Database) !usize {
-    var stores = try db.listStores(std.heap.c_allocator);
+    var stores = try db.listStoresWithoutEpochs(std.heap.c_allocator);
     defer stores.deinit(std.heap.c_allocator);
     var stmt = db.prepare("select count(*) from main._zova_bound_stores") catch return 0;
     defer stmt.deinit();
@@ -449,7 +457,7 @@ pub fn leftOutStores(db: *zova.Database) !usize {
 /// One `bound_store` issue per such store: salvage copies nothing of it.
 pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
     if (try leftOutStores(db) == 0) return;
-    var stores = try db.listStores(allocator);
+    var stores = try db.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
     report.issues = &.{};
@@ -461,9 +469,16 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
     defer stmt.deinit();
     rows: while (try stmt.step() == .row) {
         for (stores.items) |store| if (store.slot == stmt.columnInt64(0)) continue :rows;
-        const detail = try std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
+        const missing = isMissingFile(stmt.columnText(3));
+        var markers: std.Io.Writer.Allocating = .init(allocator);
+        defer markers.deinit();
+        if (missing) try writeMemberMarkers(allocator, db, &markers.writer);
+        const detail = try if (missing)
+            std.fmt.allocPrint(allocator, "the {s} \"{s}\" has no file at its recorded path {s}; it was left out, and nothing it held was copied; the other files may disagree about the last commit that wrote more than one file{s}", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3), markers.written() })
+        else
+            std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
         defer allocator.free(detail);
-        try addDiagnosticIssue(allocator, report, &issues, .bound_store, "store_of_another_database", detail, null, null, null, null, null);
+        try addDiagnosticIssue(allocator, report, &issues, .bound_store, if (missing) "store_missing" else "store_of_another_database", detail, null, null, null, null, null);
     }
     report.issues = try issues.toOwnedSlice(allocator);
 }
@@ -471,12 +486,17 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
 /// Salvage of a set with prepared transactions outstanding (#407): the
 /// salvage output carries none of them, and only the installation they were
 /// prepared on can resolve them.
-pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []const DatabaseSummary.PreparedEntry, count: usize, report: *DiagnosticReport) !void {
+pub fn addPreparedTransactionsIssue(allocator: std.mem.Allocator, prepared: []const DatabaseSummary.PreparedEntry, count: usize, store_missing: bool, report: *DiagnosticReport) !void {
     if (count == 0) return;
     var detail: std.Io.Writer.Allocating = .init(allocator);
     defer detail.deinit();
     const writer = &detail.writer;
-    try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; resolve them on the installation they were prepared on:", .{count});
+    // Without a store's file the set does not open, so nothing resolves them.
+    const advice = if (store_missing)
+        "they cannot be resolved while a store file is missing, so put the file back first if their changes are needed"
+    else
+        "resolve them on the installation they were prepared on";
+    try writer.print("{d} prepared transaction(s) are outstanding and are not carried into the salvage output; {s}:", .{ count, advice });
     for (prepared) |entry| {
         const id = std.fmt.bytesToHex(entry.xid, .lower);
         try writer.print(" {s} ({s})", .{ &id, if (entry.installed) "this installation" else "another installation" });
@@ -628,13 +648,56 @@ fn extensionDiagnosticIssueKind(name: []const u8, err: anyerror) []const u8 {
     return "extension_check_failed";
 }
 
+/// One issue per bound store whose own epoch is malformed: `check` without
+/// `--deep` (#466). It reads that value of each store and nothing else, so
+/// it names every such store.
+pub fn runStoreEpochDiagnostics(allocator: std.mem.Allocator, db: *zova.Database) !DiagnosticReport {
+    var issues: std.ArrayList(DiagnosticIssue) = .empty;
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    var report = DiagnosticReport{ .issue_limit = zova.max_bound_store_slot };
+    var stores = try db.listStoresWithoutEpochs(allocator);
+    defer stores.deinit(allocator);
+    for (stores.items) |*store| {
+        const schema = store.schema();
+        switch (store.kind) {
+            inline else => |kind| _ = try validateStoreEpoch(allocator, &db.sqlite_db, schema.sqliteName(), store.name, &report, &issues, @tagName(kind)),
+        }
+    }
+    report.issues = try issues.toOwnedSlice(allocator);
+    return report;
+}
+
+/// The epoch of the store attached to `db` as `schema`, or null after adding
+/// the issue that says what is wrong with it.
+fn validateStoreEpoch(
+    allocator: std.mem.Allocator,
+    db: *sqlite.Database,
+    schema: []const u8,
+    store_name: []const u8,
+    report: *DiagnosticReport,
+    issues: *std.ArrayList(DiagnosticIssue),
+    comptime kind: []const u8,
+) !?u64 {
+    const text = (try requiredBoundStoreMetaValueAlloc(allocator, db, schema, store_name, report, issues, kind ++ "_epoch", "missing_" ++ kind ++ "_epoch", "BoundStoreInvalid", kind ++ "_epoch_unreadable")) orelse return null;
+    defer allocator.free(text);
+    // Zova reads a store whose epoch is at the limit or above, but refuses
+    // every write to it.
+    const epoch = std.fmt.parseInt(u64, text, 10) catch std.math.maxInt(u64);
+    if (epoch < std.math.maxInt(i64)) return epoch;
+    try addDiagnosticIssue(allocator, report, issues, .bound_store, kind ++ "_epoch_invalid", "BoundStoreInvalid", store_name, null, null, null, null);
+    return null;
+}
+
 fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport, issues: *std.ArrayList(DiagnosticIssue)) !void {
     // Under CWAL a store's own counter is its epoch and main keeps no copy
     // (#310), so only a plain set compares the two. Open accepts an epoch
     // mismatch on a plain WAL set, so check reports it as a warning there.
     const cwal = usesCwal(db);
     const plain_wal = try isPlainWalSet(db);
-    var stores = try db.listStores(allocator);
+    var stores = try db.listStoresWithoutEpochs(allocator);
     defer stores.deinit(allocator);
     for (stores.items) |*store| {
         const warning: *bool = switch (store.kind) {
@@ -649,28 +712,14 @@ fn validateBoundStores(allocator: std.mem.Allocator, db: *zova.Database, report:
                 issues,
                 store.path,
                 store.name,
-                @tagName(kind) ++ "_store",
+                @tagName(kind),
                 store.store_id,
                 store.bound_set_id,
-                @tagName(kind) ++ "_epoch",
-                "missing_" ++ @tagName(kind) ++ "_epoch",
-                @tagName(kind) ++ "_epoch_unreadable",
-                @tagName(kind) ++ "_epoch_invalid",
-                @tagName(kind) ++ "_epoch_mismatch",
-                if (cwal) null else try mainEpoch(db, store.slot),
+                if (cwal) null else store.epoch,
                 if (plain_wal) warning else null,
             ),
         }
     }
-}
-
-/// The epoch main's binding row records for the store in `slot`.
-fn mainEpoch(db: *zova.Database, slot: u8) !u64 {
-    var stmt = try db.prepare("select epoch from main._zova_bound_stores where slot = ?1");
-    defer stmt.deinit();
-    try stmt.bindInt64(1, slot);
-    if (try stmt.step() != .row) return error.BoundStoreInvalid;
-    return std.math.cast(u64, stmt.columnInt64(0)) orelse error.BoundStoreInvalid;
 }
 
 fn validateOneBoundStore(
@@ -679,14 +728,9 @@ fn validateOneBoundStore(
     issues: *std.ArrayList(DiagnosticIssue),
     path: []const u8,
     store_name: []const u8,
-    expected_role: []const u8,
+    comptime kind: []const u8,
     expected_store_id: []const u8,
     expected_bound_set_id: []const u8,
-    epoch_key: []const u8,
-    missing_epoch_kind: []const u8,
-    unreadable_epoch_kind: []const u8,
-    invalid_epoch_kind: []const u8,
-    mismatch_epoch_kind: []const u8,
     /// Main's binding-row epoch; null on a CWAL set, which does not compare.
     expected_epoch: ?u64,
     /// Set instead of adding an issue when the epochs differ, on a plain WAL set.
@@ -697,68 +741,62 @@ fn validateOneBoundStore(
 
     // A store of a replication-enabled set reads through the CWAL VFS (#359).
     var store = zova.openSqliteReadOnly(path_z) catch |err| {
-        if (std.mem.eql(u8, expected_role, "object_store")) report.missing_object_store = true;
-        if (std.mem.eql(u8, expected_role, "vector_store")) report.missing_vector_store = true;
-        if (std.mem.eql(u8, expected_role, "graph_store")) report.missing_graph_store = true;
+        @field(report, "missing_" ++ kind ++ "_store") = true;
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "missing_or_unreadable_store", @errorName(err), store_name, null, null, null, null);
         return;
     };
     defer store.deinit();
 
-    const magic = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "magic", "missing_store_magic", "NotZovaDatabase", "store_magic_unreadable")) orelse return;
+    const magic = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "magic", "missing_store_magic", "NotZovaDatabase", "store_magic_unreadable")) orelse return;
     defer allocator.free(magic);
     if (!std.mem.eql(u8, magic, "zova")) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_magic_mismatch", "NotZovaDatabase", store_name, null, null, null, null);
         return;
     }
 
-    const format_version = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "format_version", "missing_store_format_version", "UnsupportedZovaVersion", "store_format_version_unreadable")) orelse return;
+    const format_version = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "format_version", "missing_store_format_version", "UnsupportedZovaVersion", "store_format_version_unreadable")) orelse return;
     defer allocator.free(format_version);
     if (!std.mem.eql(u8, format_version, zova.version.format_version)) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_format_version_mismatch", "UnsupportedZovaVersion", store_name, null, null, null, null);
         return;
     }
 
-    const role = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "store_role", "missing_store_role", "BoundStoreInvalid", "store_role_unreadable")) orelse return;
+    const role = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "store_role", "missing_store_role", "BoundStoreInvalid", "store_role_unreadable")) orelse return;
     defer allocator.free(role);
-    if (!std.mem.eql(u8, role, expected_role)) {
+    if (!std.mem.eql(u8, role, kind ++ "_store")) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_role_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const store_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "store_id", "missing_store_id", "BoundStoreInvalid", "store_id_unreadable")) orelse return;
+    const store_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "store_id", "missing_store_id", "BoundStoreInvalid", "store_id_unreadable")) orelse return;
     defer allocator.free(store_id);
     if (!std.mem.eql(u8, store_id, expected_store_id)) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "store_id_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const bound_set_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, "bound_set_id", "missing_bound_set_id", "BoundStoreInvalid", "bound_set_id_unreadable")) orelse return;
+    const bound_set_id = (try requiredBoundStoreMetaValueAlloc(allocator, &store, "main", store_name, report, issues, "bound_set_id", "missing_bound_set_id", "BoundStoreInvalid", "bound_set_id_unreadable")) orelse return;
     defer allocator.free(bound_set_id);
     if (!std.mem.eql(u8, bound_set_id, expected_bound_set_id)) {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, "bound_set_id_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
         return;
     }
 
-    const epoch_text = (try requiredBoundStoreMetaValueAlloc(allocator, &store, store_name, report, issues, epoch_key, missing_epoch_kind, "BoundStoreInvalid", unreadable_epoch_kind)) orelse return;
-    defer allocator.free(epoch_text);
-    const epoch = std.fmt.parseInt(u64, epoch_text, 10) catch {
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, invalid_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
-        return;
-    };
+    const epoch = (try validateStoreEpoch(allocator, &store, "main", store_name, report, issues, kind)) orelse return;
     if (epoch != expected_epoch orelse return) {
         if (epoch_mismatch_warning) |warning| {
             warning.* = true;
             report.severity_counts.warning += 1;
             return;
         }
-        try addDiagnosticIssue(allocator, report, issues, .bound_store, mismatch_epoch_kind, "BoundStoreInvalid", store_name, null, null, null, null);
+        try addDiagnosticIssue(allocator, report, issues, .bound_store, kind ++ "_epoch_mismatch", "BoundStoreInvalid", store_name, null, null, null, null);
     }
 }
 
 fn requiredBoundStoreMetaValueAlloc(
     allocator: std.mem.Allocator,
     store: *sqlite.Database,
+    schema: []const u8,
     store_name: []const u8,
     report: *DiagnosticReport,
     issues: *std.ArrayList(DiagnosticIssue),
@@ -767,7 +805,7 @@ fn requiredBoundStoreMetaValueAlloc(
     missing_detail: []const u8,
     unreadable_kind: []const u8,
 ) !?[]u8 {
-    const value = sqliteMetaValueAlloc(allocator, store, key) catch |err| {
+    const value = sqliteMetaValueAlloc(allocator, store, schema, key) catch |err| {
         try addDiagnosticIssue(allocator, report, issues, .bound_store, unreadable_kind, @errorName(err), store_name, null, null, null, null);
         return null;
     };

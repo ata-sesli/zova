@@ -109,7 +109,7 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
         \\  graph-neighbors list bounded incoming or outgoing neighbors
         \\  graph-walk walk directed graph edges with depth and result bounds
         \\  tables  list bounded user/private table names without schema or rows
-        \\  check  validate Zova identity/schema and SQLite quick_check
+        \\  check  validate Zova identity/schema, store epochs and SQLite quick_check
         \\  doctor explain database health and suggested recovery actions
         \\  salvage plan or copy best-effort recovery without mutating the source
         \\  backup create a verified snapshot copy without overwriting destination

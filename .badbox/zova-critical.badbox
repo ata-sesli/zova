@@ -460,6 +460,21 @@ rule zig/new-file-under-final-name for zig {
   }
 }
 
+# #796: after a bind the CLI read the store's information and unwrapped it.
+# Another process had unbound the store, so a finished bind ended in a panic.
+rule zig/bound-store-assumed for zig {
+  summary "A store is assumed to be bound still"
+  find code(callee, args...) `(try callee(args)).?`
+  where text(callee) matches "(namedStoreInfo|bound(Object|Vector|Graph)Store)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Another process can unbind the store at any time; handle null"
+    evidence "store information unwrapped without a check"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -654,6 +669,14 @@ test zig/new-file-under-final-name "reports a schema written under the final nam
   expect findings 1
 }
 test zig/new-file-under-final-name "accepts an unfinished file that is published" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/bound-store-assumed "reports store information unwrapped after a bind" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/bound-store-assumed "accepts a check for null" {
   input "fixtures/good.zig"
   expect findings 0
 }

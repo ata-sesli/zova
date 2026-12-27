@@ -746,6 +746,18 @@ create table _zova_bound_stores (
   epoch (#310). Only a set without CWAL, as 2.0.0-alpha.1 could write, mirrors
   the store's value there. So `zova doctor` reports `<kind>_epoch_mismatch`
   only for such a set.
+- A store's own epoch must be a whole number from 0 to 9223372036854775806.
+  `zova check`, with or without `--deep`, and `zova doctor` name the store whose
+  epoch is missing (`missing_<kind>_epoch`), cannot be read
+  (`<kind>_epoch_unreadable`) or is something else (`<kind>_epoch_invalid`), and
+  exit with code 4. An open accepts such a store, and it can still be read, but
+  every write to it fails. So does a call that returns
+  its epoch, such as `listStores`, unless the epoch is only too large. The error
+  names the store. To repair a missing or invalid epoch, unbind the store and
+  bind it again: that sets the epoch to 0 and keeps the store's data.
+  `zova check` runs SQLite's `quick_check` first. When that fails, the file has
+  more damage than its epoch, and `check` reports the failure without reading
+  the epochs or naming the store.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind

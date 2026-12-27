@@ -20,6 +20,21 @@ pub const default_list_limit = 10;
 
 pub const max_list_limit = 100;
 
+/// Tests set this to run once a command has made its change (or has failed to
+/// make it), before the command reads the database again for its report.
+pub var report_hook: ?*const fn () void = null;
+
+pub fn beforeReport() void {
+    if (@import("builtin").is_test) if (report_hook) |hook| hook();
+}
+
+/// Whether nothing is at `path`, or its directory is not there either: a
+/// store that a salvage leaves out for that reason (#630).
+pub fn isMissingFile(path: []const u8) bool {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
 pub fn defaultIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -309,8 +324,11 @@ pub fn scalarU64(db: *zova.Database, sql: [:0]const u8) !u64 {
     };
 }
 
-pub fn sqliteMetaValueAlloc(allocator: std.mem.Allocator, db: *sqlite.Database, key: []const u8) !?[]u8 {
-    var stmt = try db.prepare("select value from _zova_meta where key = ?");
+/// `schema`: the store's schema name in `db`, a plain identifier.
+pub fn sqliteMetaValueAlloc(allocator: std.mem.Allocator, db: *sqlite.Database, schema: []const u8, key: []const u8) !?[]u8 {
+    var sql_buffer: [128]u8 = undefined;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = ?", .{schema}, 0) catch unreachable;
+    var stmt = try db.prepare(sql);
     defer stmt.deinit();
 
     try stmt.bindText(1, key);
