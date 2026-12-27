@@ -1576,8 +1576,13 @@ pub const Statement = struct {
     }
 };
 
+/// Set when a call of this thread fails because SQLite finds no database in a
+/// file, which `SqliteError` does not say. Only its readers clear it.
+pub threadlocal var not_a_database = false;
+
 /// Convert a SQLite result code into Zova's small v0 error set.
 fn mapResultCode(rc: c_int) Error {
+    if (rc & 0xff == c.SQLITE_NOTADB) not_a_database = true;
     return switch (rc) {
         c.SQLITE_BUSY => error.Busy,
         c.SQLITE_LOCKED => error.Locked,

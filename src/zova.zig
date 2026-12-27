@@ -1455,6 +1455,20 @@ pub const Database = struct {
     /// Open a database file of any name. `without_cwal` says what to do with
     /// one that is not a CWAL set.
     fn openPathAs(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal) Error!Database {
+        var look: cwal_set.Look = .{};
+        defer look.release();
+        while (true) return openPathOnce(path, requested, registry, extension_mode, without_cwal, &look) catch |err| {
+            // Another handle has the set alone, to relocate a store for
+            // example, and can change anything read so far, or did. This one
+            // holds nothing of the set now, so that the other can finish
+            // (#791).
+            if (look.again(path, err)) continue;
+            return @errorCast(err);
+        };
+    }
+
+    fn openPathOnce(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
         try ensurePathExists(path);
         if (!requested.read_only) try refuseWritableStandby(path);
         // Where main lives decides how it opens (#296): never on a network
@@ -1471,7 +1485,7 @@ pub const Database = struct {
                     filesystem.setDetail(error.ReadOnly, "{s} is a replication-enabled set on a read-only filesystem, which Zova does not open; disable replication on writable media first", .{path});
                     return error.ReadOnly;
                 }
-                return openPlain(path, options, registry, extension_mode, without_cwal, true);
+                return openPlain(path, options, registry, extension_mode, without_cwal, true, look);
             },
             // Without a WAL there are no files a reader must find.
             .read_only_directory => if (without_cwal != .read or try cwal_set.isProtected(path) or try wal_mode.fileIsWal(path)) try requireReaderFiles(path),
@@ -1482,10 +1496,10 @@ pub const Database = struct {
         if (try commit_protocol.rawFlagSet(path)) {
             if (!cwal_set.available) return error.UnsupportedZovaVersion;
             if (without_cwal != .read or !try migration_impl.leftCwal(path)) {
-                return openCwal(path, options, registry, extension_mode, null);
+                return openCwal(path, options, registry, extension_mode, null, look);
             }
         }
-        return openPlain(path, options, registry, extension_mode, without_cwal, false);
+        return openPlain(path, options, registry, extension_mode, without_cwal, false, look);
     }
 
     /// A replication standby (#363) has a sidecar directory,
@@ -1626,7 +1640,9 @@ pub const Database = struct {
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
         try refuseProtectedSalvage(path);
-        return openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false);
+        // Nothing changes a set that no open accepts.
+        var look: cwal_set.Look = .{ .confirmed = true };
+        return @errorCast(openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look));
     }
 
     /// Salvage does not read the main file of a replication-enabled set
@@ -1675,7 +1691,7 @@ pub const Database = struct {
     /// Open a set through plain SQLite. With `immutable`, on read-only
     /// media, every member opens with `immutable=1`, a CWAL set's too:
     /// nothing can change the files (#296).
-    fn openPlain(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, immutable: bool) Error!Database {
+    fn openPlain(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal, immutable: bool, look: *cwal_set.Look) cwal_set.OpenError!Database {
         const flags: sqlite.OpenFlags = if (options.read_only) .read_only else .read_write;
         // `immutable=1` ignores the WAL, so every member's must be empty.
         if (immutable) try requireRecovered(path);
@@ -1711,7 +1727,7 @@ pub const Database = struct {
                 try cwal_set.finishEnable(&raw);
                 raw_open = false;
                 raw.deinit();
-                return openCwal(path, options, registry, extension_mode, null);
+                return openCwal(path, options, registry, extension_mode, null, look);
             }
             try commit_protocol.refuseSqliteFlag(&raw);
         }
@@ -1765,9 +1781,9 @@ pub const Database = struct {
 
     /// Open a set whose main file holds the CWAL flag (database/cwal_set.zig).
     /// With `relocation`, for `relocateStores`.
-    fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, relocation: ?*relocate.Relocation) Error!Database {
+    fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, relocation: ?*relocate.Relocation, look: *cwal_set.Look) cwal_set.OpenError!Database {
         if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path, if (relocation) |r| r.moves else &.{});
-        const conn = try cwal_set.open(path, options, relocation);
+        const conn = try cwal_set.open(path, options, relocation, look);
         var raw = cwal_set.connection(conn);
         errdefer cwal_set.close(conn, &raw);
         // 2.0.0-alpha.1 could switch a set to plain WAL, and a crash could
@@ -1902,12 +1918,24 @@ pub const Database = struct {
                 db.deinit();
             } else |err| if (!try commit_protocol.rawFlagSet(path)) return err;
         }
-        try relocate.precheck(path, moves);
-        var relocation: relocate.Relocation = .init(moves);
-        var db = try openCwal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect, &relocation);
+        var relocation: relocate.Relocation = undefined;
+        var look: cwal_set.Look = .{};
+        defer look.release();
+        // Starts again as an open does; a set that is open is `Busy`.
+        var db = while (true) break openRelocated(path, moves, options, &relocation, &look) catch |err| {
+            if (look.again(path, err)) continue;
+            return @errorCast(err);
+        };
         defer db.deinit();
         try relocate.save(db.cwal_conn.?, &db.sqlite_db, &relocation);
         return .{ .unproven = relocation.unproven() };
+    }
+
+    fn openRelocated(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions, relocation: *relocate.Relocation, look: *cwal_set.Look) cwal_set.OpenError!Database {
+        look.begin();
+        try relocate.precheck(path, moves);
+        relocation.* = .init(moves);
+        return openCwal(path, .{ .busy_timeout_ms = options.busy_timeout_ms }, ExtensionRegistry.empty(), .inspect, relocation, look);
     }
 
     /// This handle cannot write: it was opened read-only, or a read-write

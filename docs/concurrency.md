@@ -415,7 +415,10 @@ Commits cost the same as without the protocol, and opening a database costs more
 [What CWAL costs](#what-cwal-costs).
 
 - **Opening** needs no option: open detects a CWAL set. A handle opened
-  with busy timeout 0 waits up to 10 seconds for a lock.
+  with busy timeout 0 waits up to 10 seconds for a lock. While another handle
+  has the set to itself, for `zova relocate-stores`, to switch replication on or
+  off, or to promote a standby, an open waits until that call is done, however
+  long it takes.
 - **Writers.** A CWAL set admits 64 read-write handles at once, in any
   number of processes; the next read-write open fails with a busy error that
   names the limit. Read-only handles are unlimited and run beside the

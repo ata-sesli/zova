@@ -968,7 +968,7 @@ pub const Applier = struct {
             paths[i] = path;
             slots[i] = member.slot;
         }
-        const conn = try cwal.Conn.open(paths[0..cut.len], .{
+        const conn = while (true) break cwal.Conn.open(paths[0..cut.len], .{
             .mode = .cwal,
             .role = .writer,
             .slots = slots[0..cut.len],
@@ -977,7 +977,13 @@ pub const Applier = struct {
             .resolver = applierResolver,
             .replica = true,
             .hold_gate = true,
-        });
+        }) catch |err| {
+            if (err != error.OpenAgain) return err;
+            // Only this applier's lock lets anyone change what the record
+            // says, so nothing has to be read again.
+            os.sleepUs(1000);
+            continue;
+        };
         errdefer conn.close();
         conn.replica_k = self.applied.k;
         // Another handle kept the set open across a crash: take the

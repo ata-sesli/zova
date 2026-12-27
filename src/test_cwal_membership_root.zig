@@ -24,6 +24,10 @@ test "database_cwal_temp_write_tests suite" {
     _ = @import("database_cwal_temp_write_tests.zig");
 }
 
+test "database_open_wait_tests suite" {
+    _ = @import("database_open_wait_tests.zig");
+}
+
 test "database_copy_crash_tests suite" {
     _ = @import("database_copy_crash_tests.zig");
 }

@@ -129,7 +129,17 @@ pub const fault = struct {
     /// whose truncation of those frames failed keeps committing),
     /// "no-txn-epoch"
     /// (marker numbers continue from the newest published one), "no-open-gate"
-    /// (opens and closes do not take the open/close gate), "no-late-alone"
+    /// (opens and closes do not take the open/close gate),
+    /// "open-waits-with-gate" (an open waits, with the gate, for a handle
+    /// that holds the set alone, #791), "open-unchecked" (an open uses what
+    /// was read before it had the gate, though it changed since),
+    /// "open-error-unconfirmed" (an open reports an error of that reading
+    /// without looking again), "open-error-restarts" (an open starts again
+    /// after every error of either reading, also one that no change of the
+    /// set explains), "standby-error-unconfirmed" (also when a
+    /// promotion moved the standby's files meanwhile),
+    /// "alone-gate-times-out" (a handle that holds the set alone waits for
+    /// the gate only up to its busy timeout), "no-late-alone"
     /// (no `-alive` check after SQLite has mapped the wal-indexes),
     /// "no-early-heads" (the late-alone path reads the wal-index heads after
     /// SQLite has mapped them), "heads-process-wide" (a shared open reads
@@ -369,7 +379,9 @@ pub const fault = struct {
     /// prep-sidecar-fsync (a prepare's sidecar sync, before its rename),
     /// prep-rollback (a prepare's rollback of a member after its sidecar
     /// was written, #410), prep-sidecar-open (EMFILE), prep-sidecar-read and
-    /// prep-sidecar-alloc (reading a sidecar, #416). A prepare's directory
+    /// prep-sidecar-alloc (reading a sidecar, #416). open-read-<error> and
+    /// open-check-<error> are the readings of the set by an open, before it
+    /// has the gate and then under it (#791, `cwal_set.failReading`). A prepare's directory
     /// steps are raw-dir-sync and prep-dir-op (`raw_file.Cell`). write-marker
     /// is the marker update of one member (#659), sync-snap the write of
     /// `-cwal-snap` to the disk (#631), live-sync the sync of a member's
@@ -2232,7 +2244,12 @@ pub const test_delay = struct {
     /// claim-recorded (an open made the stamps of an earlier close void, and
     /// recorded itself as a member's owner), live-unsynced, live-unknown and
     /// live-known (a file's `LiveStamp` ended in memory, on the disk too, and
-    /// set anew) (all #631).
+    /// set anew) (all #631), read-file (a file's protection is known, and
+    /// the file is not open yet), standby-found (a reader found a standby,
+    /// and has read nothing of it), open-gate (an open has read the set's
+    /// files, but does not hold the gate yet), open-gated (it holds the gate,
+    /// and has not looked for other handles), alone (a handle holds the set
+    /// alone, and no longer the gate).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -4018,13 +4035,29 @@ pub const Role = enum { writer, reader };
 /// `MemberChanged`: a commit resolution found a member it writes changed
 /// since the prepare (its base, #405, or its store identity, #407), or an
 /// abort its lowest write member (its store identity).
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged };
+/// `OpenAgain`: only `Conn.open` returns it. Another handle holds the set
+/// alone (`holdAlone`) and may be changing what the caller read before the
+/// open, or one did so before this open got the gate (`Options.current`). The
+/// caller reads all of it again and opens again.
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged, OpenAgain };
 
 /// The error of a rename or a delete that failed: `Busy` if another handle
 /// refuses it, which only Windows does.
 pub fn ioOrBusy(err: os.Error) error{ Io, Busy } {
     return if (err == error.Busy) error.Busy else error.Io;
 }
+
+/// Whether the set is still as the caller of `Conn.open` read it before:
+/// its members and everything else the open was given (`Options.current`).
+pub const Current = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) Answer,
+
+    /// `failed`: the caller could not read the set again, for want of a file
+    /// descriptor for example. That says nothing about the set, and the caller
+    /// keeps the error, which ends the open.
+    pub const Answer = enum { same, changed, failed };
+};
 
 /// Why the VFS gate or the commit hook refused SQLite (`Conn.refused`).
 /// `footprint`: a WAL lock on a member outside the open transaction's
@@ -4113,6 +4146,9 @@ pub const Options = struct {
     missing: u32 = 0,
     /// The open repairs the paths of moved stores: see `Relocation`.
     relocation: ?*Relocation = null,
+    /// Asked under the gate, before the open uses what the caller read
+    /// without it (`OpenAgain`).
+    current: ?Current = null,
     /// Reads a store that another set claimed last, before this handle may
     /// claim it (#710, `Claim`). Null: whoever finds a store unowned claims
     /// it.
@@ -4675,6 +4711,8 @@ pub const Conn = struct {
     /// `Options.missing`, and `Options.relocation` while `open` runs.
     missing: u32 = 0,
     relocation: ?*Relocation = null,
+    /// `Options.current`.
+    current: ?Current = null,
     /// The set was closed cleanly before this handle recovered it alone.
     began_clean: bool = false,
     /// How the last process ended before that recovery.
@@ -4756,6 +4794,7 @@ pub const Conn = struct {
             .ctr_floor = options.ctr_floor,
             .missing = options.missing,
             .relocation = options.relocation,
+            .current = options.current,
             .peek = options.peek,
             .shares = options.shares,
             .rows_unread = options.rows_unread,
@@ -5139,8 +5178,9 @@ pub const Conn = struct {
     }
 
     /// Take `-alive` exclusively if no other handle has the set open, and
-    /// keep it until `releaseAlone`: openers then wait at their `-alive`
-    /// check, and this handle writes and checkpoints without reservations.
+    /// keep it until `releaseAlone`: openers then start again (`OpenAgain`)
+    /// until it is shared, and this handle writes and checkpoints without
+    /// reservations.
     /// Before that, it finishes or recovers what dead handles left (death
     /// checks and fence recovery on every member). False, with nothing
     /// changed, when another handle has the set open. Runs under the gate,
@@ -5149,14 +5189,18 @@ pub const Conn = struct {
     ///
     /// `Busy` while a prepared transaction holds a member.
     pub fn holdAlone(conn: *Conn) Error!bool {
-        return conn.takeAlone(false);
+        const alone = try conn.takeAlone(false);
+        if (alone) test_delay.hit("alone");
+        return alone;
     }
 
     /// `holdAlone` over outstanding prepared transactions (#416), for a
     /// transition that writes no held member: every hold stays and every
     /// other check runs, and `gateWrite` refuses a write of a held member.
     pub fn holdAloneOverPrepares(conn: *Conn) Error!bool {
-        return conn.takeAlone(true);
+        const alone = try conn.takeAlone(true);
+        if (alone) test_delay.hit("alone");
+        return alone;
     }
 
     fn takeAlone(conn: *Conn, over_prepares: bool) Error!bool {
@@ -6286,6 +6330,7 @@ pub const Conn = struct {
     /// not rebuild one.
     fn openCoordination(conn: *Conn) Error!void {
         conn.gate_fd = try conn.openLockFile("gate");
+        test_delay.hit("open-gate");
         if (!fault.mutated("no-open-gate")) {
             if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
             conn.gate_held = true;
@@ -6294,15 +6339,22 @@ pub const Conn = struct {
         conn.lock_fd = try conn.openLockFile("lock");
         try conn.mapSnap();
 
+        test_delay.hit("open-gated");
         fault.event("open-alive");
         if (lock(conn.alive_fd, .exclusive, .no_wait)) {
+            try conn.requireCurrent();
             conn.opened_alone = true;
             // `recover` reads the heads once it owns every member (#351).
             if (fault.mutated("heads-before-ownership")) conn.readShmHeads();
             try conn.recoverAlone();
         } else {
             if (conn.relocation != null) return error.Busy;
-            if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
+            // Never wait here for a handle that holds the set alone: it needs
+            // the gate to give that up (`releaseAlone`), and both would wait
+            // forever (#791).
+            const wait: os.Wait = if (fault.mutated("open-waits-with-gate")) .wait else .no_wait;
+            os.lockFile(conn.alive_fd, .shared, wait) catch |err| return if (err == error.Busy) error.OpenAgain else error.Io;
+            try conn.requireCurrent();
             // No recovery runs, which would have done it.
             try conn.recordRecovered();
             // The handle that opened alone initialised the page before it
@@ -6330,6 +6382,20 @@ pub const Conn = struct {
         }
         if (conn.role == .writer) try conn.claimWriterSlot();
         test_delay.hit("open-sqlite");
+    }
+
+    /// This open has the gate, and no handle holds the set alone: from here
+    /// on, nothing changes what the caller read before, unless it changed
+    /// already.
+    fn requireCurrent(conn: *Conn) Error!void {
+        const current = conn.current orelse return;
+        const answer = current.check(current.context);
+        if (fault.mutated("open-unchecked")) return;
+        return switch (answer) {
+            .same => {},
+            .changed => error.OpenAgain,
+            .failed => error.Io,
+        };
     }
 
     /// Open and map `-cwal-snap`, if this handle has not done it yet.
@@ -9645,14 +9711,17 @@ pub const Conn = struct {
 
     /// Take the open/close gate exclusively for a membership change,
     /// polling up to the busy timeout (`Busy`). Opens and closes wait
-    /// meanwhile; open handles keep reading and writing.
+    /// meanwhile; open handles keep reading and writing. A handle that holds
+    /// the set alone waits without end: no gate holder waits for it (#791),
+    /// and it must not stop halfway because an open looked at the set.
     pub fn lockGate(conn: *Conn) Error!void {
         if (conn.mode != .cwal or conn.gate_held) return error.ProtocolViolation;
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        const alone = conn.alone_held and !fault.mutated("alone-gate-times-out");
         while (true) {
             os.lockFile(conn.gate_fd, .exclusive, .no_wait) catch |err| {
                 if (err != error.Busy) return error.Io;
-                if (monotonicNs() > deadline) return error.Busy;
+                if (!alone and monotonicNs() > deadline) return error.Busy;
                 os.sleepUs(1000);
                 continue;
             };
