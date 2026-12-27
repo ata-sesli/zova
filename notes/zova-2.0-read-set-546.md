@@ -272,12 +272,33 @@ For rule 4:
   not only after a `begin` (`joinWrite`). Its counter is the one from the start
   of the first statement.
 - `beginImmediate` beside an open write must not end in `Conflict` at its
-  commit. So it compares the counter when it takes its reservations
-  (`reserveAll`), and returns `Conflict` there.
+  commit. So it compares the counter once it has every reservation
+  (`reserveAll`; before the last one is not enough), and returns `Conflict`
+  there.
 - After a rollback with the write still open (`keepOpenWrite`), the counter of
-  the rolled-back transaction stays. A new one would hide a change.
+  the rolled-back transaction stays. A new one would hide a change. That
+  transaction can also have been a declared one, `beginImmediate` or a single
+  write, so each of them takes the counter at its start too, not only `begin`.
 - If it changed a schema itself, it counts every member, like a transaction from
   `begin`.
+- With that, `beginImmediate` beside an open write would still fail at its commit
+  after a `create table`: it would compare members it never used with their
+  versions from the start of the first statement. So once it has every
+  reservation and its checks have passed, each member that is not in
+  `read_touched` gets its present version (`cut_ver`), and its `cut_win` bit is
+  cleared. Nobody can change it from then on. Members it has read keep theirs.
+- A transaction that only reads has no commit hook, so nothing would compare its
+  counter. After a rollback under an open write it can see two moments: an empty
+  answer about `t2`, then, once another handle has created and filled `t2`, its
+  rows. So the first use of a member by a joined statement (`joinRead`) also
+  compares the counter, and returns `Conflict` if it moved. A caller can see this
+  `Conflict` where the 2.0.0-alpha.3 engine returns the rows.
+
+The verification session searched every state of its model with these additions
+and found no error; without any one of the first three it finds one. The model
+does not cover a schema that is outdated at the first statement (#824), prepared
+transactions with joins, savepoints inside a joined transaction, bind and unbind,
+and waiting.
 
 **Which commits changed a schema:** the hook compares each written member's
 schema cookie (`sqlite3BtreeGetMeta`, through a small function in
@@ -395,6 +416,9 @@ runs the death check first, as today.
    kill. Beside an open `insert … returning`: an empty `PRAGMA` with nothing else,
    after `begin`, after `beginImmediate`, and with a rollback in between. The
    wrong-table steps above for a single write, `beginImmediate` and `begin`.
+   `beginImmediate` beside an open write after another handle's commit to a store,
+   then `create table main.x9(x)`: the commit is ok. The two moments after a
+   rollback, above: `Conflict`.
    What must still work: `create temp table` in a transaction gives no other
    transaction a `Conflict`; a single `create table` succeeds beside continuous
    writers of another store, and beside an open transaction that wrote there; a
