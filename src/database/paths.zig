@@ -135,6 +135,13 @@ pub fn ensurePathExists(path: []const u8) Error!void {
     };
 }
 
+/// Whether nothing is at `path`, or its directory is not there either. Not a
+/// file that this process may not read.
+pub fn isMissingPath(path: []const u8) bool {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
 fn missingPathError(io: std.Io, path: []const u8) Error {
     const parent = std.fs.path.dirname(path) orelse return error.NotZovaDatabase;
     if (parent.len == 0) return error.NotZovaDatabase;

@@ -270,9 +270,12 @@ While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.
 
-A set whose store file is lost for good cannot be opened, not even read-only. No
-command unbinds the lost store or copies the rest, `zova salvage` included, so
-the way back is a backup of the whole set.
+A set whose store file is lost for good cannot be opened, not even read-only. A
+backup of the whole set from before the loss is the best way back. Without one,
+`zova salvage` copies what the other files hold into a new database, and names
+each store that has no file, with its path, under `missing_stores`. The files
+may disagree about the last commit that wrote more than one of them. A
+replication source is refused.
 
 ### A store file that was replaced
 
