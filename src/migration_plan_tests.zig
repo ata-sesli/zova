@@ -197,17 +197,47 @@ test "planMigration plans every bound store and flags existing destinations like
     try std.testing.expectError(error.DestinationExists, zova.migrateDatabase(source, destination, .{}));
 }
 
+/// Where the one page of the index of `_zova_meta` is, and its size.
+fn metaIndexPage(store_path: [:0]const u8) !struct { u64, usize } {
+    var store = try sqlite.Database.openWithFlags(store_path, .read_only);
+    defer store.deinit();
+    var stmt = try store.prepare("select (rootpage - 1) * page_size, page_size from sqlite_schema, pragma_page_size where name = 'sqlite_autoindex__zova_meta_1'");
+    defer stmt.deinit();
+    try std.testing.expectEqual(.row, try stmt.step());
+    return .{ @intCast(stmt.columnInt64(0)), @intCast(stmt.columnInt64(1)) };
+}
+
+/// The index lost the entry of the store's epoch. Unlike what `damageEpoch`
+/// does, `quick_check` finds this.
+fn loseEpochEntry(store_path: [:0]const u8, kind: []const u8) !void {
+    const offset, const page_size = try metaIndexPage(store_path);
+    const cwd = std.Io.Dir.cwd();
+    const good = try cwd.readFileAlloc(io(), store_path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(good);
+    {
+        var store = try sqlite.Database.openWithFlags(store_path, .read_write);
+        defer store.deinit();
+        var sql: [96]u8 = undefined;
+        try store.exec(try std.fmt.bufPrintSentinel(&sql, "delete from _zova_meta where key = '{s}_epoch'", .{kind}, 0));
+    }
+    {
+        const file = try cwd.openFile(io(), store_path, .{});
+        defer file.close(io());
+        try std.testing.expectEqual(page_size, try file.readPositionalAll(io(), good[@intCast(offset)..][0..page_size], offset));
+    }
+    try cwd.writeFile(io(), .{ .sub_path = store_path, .data = good });
+    var store = try sqlite.Database.openWithFlags(store_path, .read_only);
+    defer store.deinit();
+    var check = try store.prepare("pragma quick_check");
+    defer check.deinit();
+    try std.testing.expectEqual(.row, try check.step());
+    try std.testing.expect(std.mem.indexOf(u8, check.columnText(0), "wrong # of entries in index") != null);
+}
+
 /// The index entry of the store's epoch now names a row that is not there, so
 /// SQLite reports a read of the epoch as Corrupt.
 fn damageEpoch(store_path: [:0]const u8, kind: []const u8) !void {
-    const offset, const page_size = place: {
-        var store = try sqlite.Database.openWithFlags(store_path, .read_only);
-        defer store.deinit();
-        var stmt = try store.prepare("select (rootpage - 1) * page_size, page_size from sqlite_schema, pragma_page_size where name = 'sqlite_autoindex__zova_meta_1'");
-        defer stmt.deinit();
-        try std.testing.expectEqual(.row, try stmt.step());
-        break :place .{ @as(u64, @intCast(stmt.columnInt64(0))), @as(usize, @intCast(stmt.columnInt64(1))) };
-    };
+    const offset, const page_size = try metaIndexPage(store_path);
     const file = try std.Io.Dir.cwd().openFile(io(), store_path, .{ .mode = .read_write });
     defer file.close(io());
     var page: [65536]u8 = undefined;
@@ -295,8 +325,12 @@ test "a store with a malformed epoch migrates with the epoch its database record
     const kinds = [_][]const u8{ "object", "vector", "graph" };
     const suffixes = [_][]const u8{ "objects", "vectors", "graphs" };
     const damaged_index = "";
+    const lost_index_entry = "lost";
     const damages = [_][]const u8{
         damaged_index,
+        // The check for a damaged source (#799) refuses this one before the
+        // repair.
+        lost_index_entry,
         "update _zova_meta set value = '9223372036854775807' where key = '{s}_epoch'",
         "update _zova_meta set value = '18446744073709551615' where key = '{s}_epoch'",
         "delete from _zova_meta where key = '{s}_epoch'",
@@ -320,6 +354,8 @@ test "a store with a malformed epoch migrates with the epoch its database record
                 var sql_buffer: [256]u8 = undefined;
                 if (damage.len == 0) {
                     try damageEpoch(store_path, kind);
+                } else if (comptime std.mem.eql(u8, damage, lost_index_entry)) {
+                    try loseEpochEntry(store_path, kind);
                 } else {
                     var store = try sqlite.Database.open(store_path);
                     defer store.deinit();
