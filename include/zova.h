@@ -1458,7 +1458,9 @@ typedef struct zova_database_checkpoint_request {
  * received envelopes) and returns its handle in *out_standby; close it with
  * zova_standby_close. One handle per standby: ZOVA_BUSY while another one has
  * it open or promotes it. A missing or invalid sidecar returns
- * ZOVA_REPLICATION_NEEDS_BOOTSTRAP.
+ * ZOVA_REPLICATION_NEEDS_BOOTSTRAP. A missing store file returns
+ * ZOVA_NOT_ZOVA_DATABASE, or ZOVA_CANTOPEN if its directory is missing too,
+ * and the message names it; so does zova_standby_apply.
  *
  * zova_standby_receive makes one envelope durable and advances the received
  * position. Envelopes must arrive in order: a gap returns

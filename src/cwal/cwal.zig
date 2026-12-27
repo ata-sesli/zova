@@ -4832,6 +4832,7 @@ pub const Conn = struct {
         recovery_absent = 0;
         recovery_unopened = null;
         recovery_dropped = false;
+        forgetMissing();
         // One connection attaches every member but main, within SQLite's
         // SQLITE_MAX_ATTACHED (30 in Zova's native builds).
         if (paths.len == 0 or paths.len > max_members) return error.ProtocolViolation;
@@ -4916,6 +4917,11 @@ pub const Conn = struct {
             // A member publishes only after its WAL sync, which SQLite runs
             // at commit only with synchronous=FULL or EXTRA.
             if (!std.ascii.eqlIgnoreCase(options.synchronous, "FULL") and !std.ascii.eqlIgnoreCase(options.synchronous, "EXTRA")) return error.ProtocolViolation;
+            // A standby lists its members' files itself, so each must be
+            // there: seen before this handle makes a lock file or recovers.
+            if (options.replica) for (1..max_members) |i| {
+                if (conn.has(i)) if (conn.missingMember(conn.paths[i], conn.schemas[i])) return error.Sqlite;
+            };
             try conn.acquireMembers();
             try conn.openCoordination();
             if (options.replication) conn.repl = repl_source.Source.open(conn.paths[0], &conn.snap.?.repl) catch return error.Io;
@@ -5104,7 +5110,10 @@ pub const Conn = struct {
             if (i == 0 or !conn.has(i)) continue;
             var sql_buf: [1200]u8 = undefined;
             const sql = bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ conn.paths[i], id, i, conn.schemas[i] }) catch return error.Io;
-            try conn.rawExec(sql);
+            conn.rawExec(sql) catch |err| {
+                if (err == error.Sqlite) _ = conn.missingMember(conn.paths[i], conn.schemas[i]);
+                return err;
+            };
         }
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
@@ -9585,6 +9594,7 @@ pub const Conn = struct {
     /// a resolver only the generation is adopted. Runs when the generation
     /// changed, or always with `force`; loops until it is stable.
     pub fn refreshMembers(conn: *Conn, force: bool) Error!void {
+        forgetMissing();
         if (conn.mode != .cwal) return;
         if (conn.txn != .none or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         conn.releaseRetained();
@@ -9674,10 +9684,7 @@ pub const Conn = struct {
         const id = fileId(path.ptr);
         // SQLite would only say that it cannot open it, and the claim would
         // leave its lock files where the store was.
-        if (id == null and !os.exists(path) and !fault.mutated("missing-store-attached")) {
-            conn.setMissing(path, schema);
-            return error.Sqlite;
-        }
+        if (id == null and conn.missingMember(path, schema)) return error.Sqlite;
         for (0..max_members) |j| {
             if (!conn.has(j)) continue;
             if (std.mem.eql(u8, conn.paths[j], path)) return error.ProtocolViolation;
@@ -9724,7 +9731,7 @@ pub const Conn = struct {
         // Test point: the store's file was there, and SQLite has not opened it.
         test_delay.hit("attach-checked");
         conn.rawExec(bufPrintZ(&sql_buf, "attach 'file:{s}?cwal={d}&cwm={d}' as {s}", .{ path, conn.id, s, schema }) catch return error.Io) catch |err| {
-            if (err == error.Sqlite and !os.exists(path) and !fault.mutated("missing-store-attached")) conn.setMissing(path, schema);
+            if (err == error.Sqlite) _ = conn.missingMember(path, schema);
             return err;
         };
         attached = true;
@@ -9745,9 +9752,12 @@ pub const Conn = struct {
         conn.log("attached member {d} as {s}", .{ s, schema });
     }
 
-    fn setMissing(conn: *Conn, path: []const u8, schema: []const u8) void {
+    /// Whether the store at `path` has no file; then it is `missing`.
+    fn missingMember(conn: *Conn, path: [:0]const u8, schema: []const u8) bool {
+        if (os.exists(path) or fault.mutated("missing-store-attached")) return false;
         missing.set(path);
         missing_schema.set(if (conn.replica) "" else schema);
+        return true;
     }
 
     /// Detach member `s`, outside any transaction, and keep or give up its
@@ -13924,6 +13934,13 @@ pub threadlocal var emptied: StorePath = .{};
 /// source's files.
 pub threadlocal var missing: StorePath = .{};
 pub threadlocal var missing_schema: StorePath = .{};
+
+/// Before each attach, so that no failure inherits an older one's store.
+fn forgetMissing() void {
+    if (fault.mutated("old-missing-kept")) return;
+    missing.len = 0;
+    missing_schema.len = 0;
+}
 
 /// The store of another set that made this thread's last recovery fail with
 /// `MemberOwned`: a commit that recovery keeps needs it.
