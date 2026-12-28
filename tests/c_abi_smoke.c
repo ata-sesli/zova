@@ -1341,6 +1341,55 @@ static void run_notification_smoke(zova_database *db) {
     }
     zova_notification_free(&notification);
 
+    /* A write outside a transaction delivers when it ends, and nothing if it
+     * fails. */
+    zova_statement *write_stmt = NULL;
+    expect_status(zova_database_prepare(&(zova_database_prepare_request){
+                      .db = db,
+                      .sql = "create temp table notify_rows(id integer primary key)",
+                      .out_statement = &write_stmt,
+                  }),
+                  ZOVA_OK,
+                  "prepare notify table");
+    expect_status(zova_statement_step(&(zova_statement_step_request){.statement = write_stmt, .out_result = &step}), ZOVA_OK, "create notify table");
+    expect_status(zova_statement_finalize(write_stmt), ZOVA_OK, "finalize notify table");
+    for (int attempt = 0; attempt < 2; attempt++) {
+        expect_status(zova_database_prepare(&(zova_database_prepare_request){
+                          .db = db,
+                          .sql = "insert into notify_rows select 1 where zova_notify('message:1:attachments', 'write') returning id",
+                          .out_statement = &write_stmt,
+                      }),
+                      ZOVA_OK,
+                      "prepare notifying write");
+        expect_status(zova_statement_step(&(zova_statement_step_request){.statement = write_stmt, .out_result = &step}),
+                      attempt == 0 ? ZOVA_OK : ZOVA_CONSTRAINT,
+                      "step notifying write");
+        expect_status(zova_subscription_try_receive(&(zova_subscription_try_receive_request){
+                          .subscription = subscription,
+                          .out_notification = &notification,
+                          .out_has_notification = &has_notification,
+                      }),
+                      ZOVA_OK,
+                      "receive before the write ends");
+        if (has_notification != 0) {
+            fprintf(stderr, "receive before the write ends: unexpected notification\n");
+            exit(1);
+        }
+        zova_statement_finalize(write_stmt);
+        expect_status(zova_subscription_try_receive(&(zova_subscription_try_receive_request){
+                          .subscription = subscription,
+                          .out_notification = &notification,
+                          .out_has_notification = &has_notification,
+                      }),
+                      ZOVA_OK,
+                      "receive after the write ended");
+        if (has_notification != (attempt == 0)) {
+            fprintf(stderr, "receive after the write ended: %d notifications\n", (int)has_notification);
+            exit(1);
+        }
+        if (has_notification) zova_notification_free(&notification);
+    }
+
     expect_status(zova_subscription_close(subscription), ZOVA_OK, "close subscription");
 }
 

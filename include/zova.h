@@ -129,7 +129,10 @@
  *   delivered only to subscription queues, each holding at most 1024
  *   notifications. They are transaction-aware when callers use Zova
  *   transaction/savepoint helpers; raw SQL transaction scopes that Zova
- *   cannot track are rejected for zova_notify(). zova_database_has_changed
+ *   cannot track are rejected for zova_notify(). Outside a transaction,
+ *   zova_notify() inside a statement that writes delivers when that statement
+ *   succeeds, and nothing if it fails; with rows left (RETURNING), when it is
+ *   stepped to its end, reset or finalized. zova_database_has_changed
  *   detects commits from other handles and processes without notifications.
  */
 
@@ -196,8 +199,10 @@ typedef enum zova_status {
      * died after part of it had published, and recovery could not clear the
      * fence for this call. Recovery applies that commit whole or not at all.
      * Roll back and retry the transaction: the next transaction that needs
-     * the member recovers it while other handles stay open. If the status
-     * persists, close every handle of the set, then reopen. */
+     * the member recovers it while other handles stay open. A single
+     * statement outside a transaction is rolled back already, even if it has
+     * returned rows: run it again. If the status persists, close every handle
+     * of the set, then reopen. */
     ZOVA_COMMIT_SET_BROKEN = 39,
     /* CWAL found a state it cannot resolve alone. Retrying the same call does
      * not help; the case decides what does:
@@ -228,7 +233,8 @@ typedef enum zova_status {
      * local filesystem. FUSE and 9P mounts are not detected. */
     ZOVA_UNSUPPORTED_FILESYSTEM = 42,
     /* A multi-writer CWAL transaction was aborted because it conflicted with
-     * another writer. Later statements return ZOVA_CONFLICT until rollback,
+     * another writer: one that committed to a member it used, or changed a
+     * table in any member. Later statements return ZOVA_CONFLICT until rollback,
      * which succeeds. Retry the whole transaction: Zova never replays it.
      * Distinct from ZOVA_BUSY and ZOVA_BUSY_SNAPSHOT. */
     ZOVA_CONFLICT = 43,
@@ -2658,8 +2664,9 @@ typedef struct zova_subscription_try_receive_request {
  * handle and then returns BUSY; timeout_ms = 0 does not wait and
  * ZOVA_POOL_WAIT_FOREVER waits until one is free.
  * zova_database_begin on a writer is an ordinary optimistic begin, as on any
- * handle: writers on disjoint members commit at once, and a transaction that conflicts with another
- * writer fails with ZOVA_CONFLICT; roll it back and run it again.
+ * handle: writers on disjoint members commit at once. A transaction fails with
+ * ZOVA_CONFLICT if another writer has committed to a member that it used, or
+ * changed a table in any member, since the begin; roll it back and run it again.
  * zova_database_begin_immediate reserves every member, never returns
  * ZOVA_CONFLICT, and makes other writers wait (BUSY at their timeout).
  *

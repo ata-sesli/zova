@@ -2711,13 +2711,33 @@ test "#631 a set that a release with layout 10 used keeps its check after a clea
     }
 }
 
-test "#631 a set that a release with layout 10 has open is refused, and the other way round" {
+/// 2.0.0-alpha.3 writes layout 11. What its page says of the files counts,
+/// also after a crash, which sets `clean` to 2.
+fn layout11Used(clean: u32) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try olderAfterKill(&set, .{});
+    try patchPage(&set, layout_field, @as(u32, 11));
+    if (clean == 1) try patchPage(&set, @offsetOf(cwal.SnapPage, "clean"), clean);
+    try expectChanged(&set);
+}
+
+test "#546 a set that a release with layout 11 used keeps its check, also after a crash" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try layout11Used(2);
+    try layout11Used(1);
+    setMutation("layout-11-unknown");
+    defer setMutation("");
+    try testing.expectError(error.ChangedStoreOpened, layout11Used(2));
+}
+
+test "#631 a set that a release with an earlier layout has open is refused, and the other way round" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set = try Set.init();
     defer set.deinit();
     var db = try Database.open(set.main);
     defer db.deinit();
-    for ([_]u32{ 10, cwal.snap_layout }) |layout| {
+    for ([_]u32{ 10, 11, cwal.snap_layout }) |layout| {
         try patchPage(&set, @offsetOf(cwal.SnapPage, "layout"), layout);
         if (Database.open(set.main)) |opened| {
             var other = opened;
@@ -2725,7 +2745,7 @@ test "#631 a set that a release with layout 10 has open is refused, and the othe
             try testing.expectEqual(cwal.snap_layout, layout);
         } else |err| {
             try testing.expectEqual(error.CommitSetNeedsRepair, err);
-            try testing.expectEqual(@as(u32, 10), layout);
+            try testing.expect(layout != cwal.snap_layout);
         }
     }
 }

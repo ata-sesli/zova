@@ -218,7 +218,8 @@ thread pool.
     which. Otherwise such an open succeeds as a read-only handle, which
     `zova_database_is_read_only` reports.
   - `ZOVA_CONFLICT` (43): a multi-writer CWAL transaction was aborted because
-    it conflicted with another writer. Later statements return it until the
+    it conflicted with another writer: one that committed to a member it used, or
+    changed a table in any member. Later statements return it until the
     rollback, which succeeds. Retry the whole transaction; Zova never replays
     caller code. A begin or a write that returns it because a query of an
     ended transaction is still open has started nothing: finish or close that

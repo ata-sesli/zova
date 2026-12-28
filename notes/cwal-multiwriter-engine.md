@@ -358,22 +358,73 @@ update.
   by the two #315 tests in `src/cwal/cwal_tests.zig`. Until #295 the tests
   change the generation with `Conn.testingBumpGeneration`.
 
-**OCC read set (deviation from the prototype).** The prototype opened a
-member's snapshot lazily at its first access and validated only the members
-a transaction touched. The engine opens every member's snapshot at begin,
+**OCC read set (#546).** The engine opens every member's snapshot at begin,
 because SQLite starts a member's read transaction on its own at first
-access and the engine cannot place it at the cut from inside the VFS. A
-caller's OCC commit therefore validates and takes `R[s]` SH on every member
-it did not write (`present & ~wmask`). This is conservative, never unsafe:
-two caller OCC transactions with disjoint write sets that overlap in time
-conflict when one commits first, where the prototype let both commit.
-#315 keeps this for caller transactions: an exact read set needs per-member
-access tracking (an authorizer or SQLite-level snapshot placement), and the
-writers that must run in parallel on disjoint members (D17) are Zova calls,
-which are declared on their exact footprint, and raw statements outside a
-transaction, whose statement-level OCC records the members each statement
-read. The directed scenario C4 (two torn commits) is therefore exercised
-with declared writers only.
+access and the engine cannot place it at the cut from inside the VFS. So the
+WAL locks do not show what a caller's transaction read. `Conn.txn_read` does:
+
+- With `SQLITE_USE_FCNTL_TRACE` (set in `src/zova_sqlite.c`) SQLite sends
+  `SQLITE_FCNTL_TRACE` to the file of each database a statement names, each
+  time one starts; `ioFileControl` adds the member. `Blob.open` and a backup
+  start no such statement and call `Conn.readsSchema`.
+- `beginOcc` empties the set after it opened the snapshots, unless a statement
+  is still open, or SQLite was built without the option
+  (`Conn.traces_statements`): then every member counts, as before #546.
+- The commit validates and takes `R[s]` SH on `txn_read & present & ~wmask`.
+- Test builds record the members from which a page was read (`Conn.paged`), and
+  fail a commit that does not count one of them.
+
+**Schema rule (#546).** SQLite answers "no such table", a `PRAGMA` with no row
+and the choice between two tables of one name from the schemas it has in
+memory, and names no database. So a transaction that commits without counting
+every member (*partial*, `partial_flag`) depends on every schema:
+
+- `Data.schema_gen` (shared page, layout 12) is raised by the page update that
+  keeps a commit marked `schema_flag`: `closeWindows`, `deathCheck` and
+  `recoverFence`, through `countSchema`. The commit hook marks a commit that
+  changed the schema cookie of a member it wrote, compared with the cookie in
+  page 1 when SQLite got the write lock (`base_cookie`). Such a commit never
+  takes the solo path.
+- Every start takes `schema_gen` with its versions (`cut_schema`); a partial
+  commit fails with `Conflict` if it moved.
+- The two commits never overlap. A partial commit fails with `Conflict` beside
+  an entry or fence marked `schema_flag`. A schema change that did not reserve
+  every member waits for entries marked `partial_flag` (`awaitPartials`), then
+  `Busy`. A transaction from `begin` that changes a schema counts every member,
+  and its reservations keep it apart from every partial commit.
+- With writers in several members there is nearly always a partial commit under
+  way, so a schema change could wait in vain. Once one that it waited for has
+  ended and another is there, it sets `SnapPage.schema_wait`, a time 100 ms
+  ahead, and renews it while it waits. Until that time a partial commit fails
+  with `Conflict` before it starts, as it would after the change. The waiter
+  clears its mark when its own entry is on the page or when it gives up; that of
+  a dead one runs out.
+- The other way round, schema changes without a pause would refuse every
+  transaction from `begin` beside them. A transaction refused for a schema sets
+  `SnapPage.schema_refused`. The end of the next schema change clears that and
+  sets `schema_rest`, 50 ms ahead; until then the one after it waits in its
+  commit hook, at most for half of the busy timeout that is left, and then
+  goes on (`restForOthers`): it may still have to wait for a commit. A transaction that takes longer than the rest can still
+  fail each time.
+- Both decide only who goes first: no commit's correctness depends on them.
+- What a dead handle left is settled by whoever meets it (`settleDead`),
+  because perhaps nobody else ever needs its members. A fence of a partial
+  commit can still be completed, so the schema change gives up
+  (`Refusal.peer_fence`), recovers it outside its transaction and runs again;
+  a declared or prepared commit returns `Busy`, and the next begin recovers it.
+- A dead `begin` transaction no longer names every member, so a single write may
+  first meet its fence in its own commit hook, over a member that it only read.
+  It runs again then. One with `RETURNING` cannot once the caller has its rows,
+  so its read members are checked at its first row (`undoUnfinishedRead`).
+  If the other handle dies after that row, the write fails with
+  `CommitSetBroken`.
+- A statement that runs again calls its functions again. `zova_notify` in a
+  write outside a transaction is therefore held (`notify.Hub.held`) until the
+  outermost write on the connection is saved.
+- What joins an open write is part of its transaction (#828): `joinRead` and
+  `reserveAll` compare `schema_gen` too, and `joinImmediate` takes the present
+  versions of the members that nothing has read once it holds every
+  reservation.
 
 ### Contention (REPORT.md section 5)
 

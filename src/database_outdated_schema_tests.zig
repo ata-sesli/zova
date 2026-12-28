@@ -618,6 +618,11 @@ const Beside = struct {
         try w.b.exec("insert into log values (1)");
     }
 
+    /// The first of them creates a table whose name `a` does not use.
+    fn unrelatedTable(start: usize) !void {
+        try w.b.exec(if (start == 1) "create table main.other(x)" else "insert into log values (1)");
+    }
+
     /// Main has the table at every other start.
     fn toggle(start: usize) !void {
         try w.b.exec(if (start % 2 == 1) "create table main.v(a, g)" else "drop table main.v");
@@ -658,11 +663,15 @@ test "commits that change nothing for a waiting write do not make it fail or wri
         for (1..6) |n| {
             const result = try Beside.run(&w, way, Beside.unrelated);
             try testing.expectEqual(@as(?anyerror, null), result);
-            // It compares the tables under its reservation, once.
-            try testing.expectEqual(@as(usize, 2), Beside.starts);
+            // Rows alone are no reason to compare the tables.
+            try testing.expectEqual(@as(usize, 1), Beside.starts);
             try testing.expectEqual(@as(i64, @intCast(n)), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9"));
         }
-        try testing.expectEqual(@as(usize, if (way == .returning) 5 else 0), w.rows);
+        try testing.expectEqual(@as(?anyerror, null), try Beside.run(&w, way, Beside.unrelatedTable));
+        // It compares the tables under its reservation, once.
+        try testing.expectEqual(@as(usize, 2), Beside.starts);
+        try testing.expectEqual(@as(i64, 6), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9"));
+        try testing.expectEqual(@as(usize, if (way == .returning) 6 else 0), w.rows);
         try membership.expectHealthy(&w.a);
     }
 }
@@ -908,6 +917,20 @@ test "a write of two files uses the tables of a commit that ends between its res
     try membership.expectHealthy(&two.w.a);
 }
 
+test "a write that starts again between its reservations notifies once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.w select 9 where zova_notify('messages', 'p') returning a");
+    defer two.deinit();
+    var sub = try two.w.a.listen("messages");
+    defer sub.deinit();
+    try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.table));
+    try testing.expectEqual(@as(i64, 1), try two.count("main.p"));
+    var note = (try sub.tryReceive(testing.allocator)) orelse return error.TestUnexpectedResult;
+    note.deinit(testing.allocator);
+    try testing.expect(try sub.tryReceive(testing.allocator) == null);
+}
+
 test "mutation schema-first-only: a write of two files uses outdated tables for the second" {
     if (!cwal_set.available) return error.SkipZigTest;
     cwal.fault.mutate = "schema-first-only";
@@ -927,12 +950,79 @@ test "commits of other rows between a write's reservations do not make it fail o
     defer two.deinit();
     for (1..6) |n| {
         try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.rows));
-        // It keeps both reservations when it starts again.
-        try testing.expectEqual(@as(usize, 1), Beside.starts);
+        // No schema changed, so it goes on to its second reservation.
+        try testing.expectEqual(@as(usize, 2), Beside.starts);
         try testing.expectEqual(@as(i64, @intCast(n)), try two.count("object_store.p"));
         try testing.expectEqual(@as(i64, @intCast(n)), try two.count("vector_store.w"));
     }
     try membership.expectHealthy(&two.w.a);
+}
+
+/// A plain write of two files is allowed beside an open write, here one of a
+/// TEMP table, which reserves nothing.
+fn besideTemp(two: *Two) !?anyerror {
+    const w = &two.w;
+    try w.a.exec("create temp table scratch(a)");
+    var open = try w.a.sqlite_db.prepare("insert into scratch values (1), (2) returning a");
+    defer open.deinit();
+    try testing.expectEqual(.row, try open.step());
+    const result = try Beside.run(w, .prepared, Two.table);
+    try testing.expect(Beside.starts >= 1);
+    while (open.step() catch .done == .row) {}
+    open.reset() catch {};
+    return result;
+}
+
+test "#828 a write of two files beside an open write does not use outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.w values (9)");
+    defer two.deinit();
+    try testing.expectEqual(@as(?anyerror, error.Conflict), try besideTemp(&two));
+    try testing.expectEqual(@as(i64, 0), try two.count("object_store.p") + try two.count("main.p") + try two.count("vector_store.w"));
+    try two.w.b.exec("begin immediate; commit");
+    try membership.expectHealthy(&two.w.a);
+}
+
+test "#828 without the comparisons, a write of two files beside an open write uses outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.w values (9)");
+    defer two.deinit();
+    cwal.fault.mutate = "joined-schema-unchecked,schema-gen-unchecked";
+    defer cwal.fault.mutate = "";
+    try testing.expectEqual(@as(?anyerror, null), try besideTemp(&two));
+    try testing.expectEqual(@as(i64, 1), try two.count("object_store.p"));
+}
+
+/// A write of the vector store is open. Another handle's commit then creates
+/// `p` in main and writes the object store, and a second write names `p`.
+fn besideStore(two: *Two) !?anyerror {
+    const w = &two.w;
+    var open = try w.a.sqlite_db.prepare("insert into vector_store.v values (1, 1), (2, 1) returning a");
+    defer open.deinit();
+    try testing.expectEqual(.row, try open.step());
+    Beside.w = w;
+    try Two.table(1);
+    const result: anyerror!void = w.a.exec("insert into p select 9, (select max(g) from object_store.p)");
+    while (open.step() catch .done == .row) {}
+    open.reset() catch {};
+    return if (result) null else |err| @as(?anyerror, err);
+}
+
+test "#828 a write beside an open write of a store does not use outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "joined-schema-unchecked,schema-gen-unchecked" }) |mutation| {
+        var two: Two = .{};
+        try two.init("select 1");
+        defer two.deinit();
+        cwal.fault.mutate = mutation;
+        defer cwal.fault.mutate = "";
+        const checked = mutation.len == 0;
+        try testing.expectEqual(if (checked) @as(?anyerror, error.Conflict) else null, try besideStore(&two));
+        try testing.expectEqual(@as(i64, @intFromBool(!checked)), try two.count("object_store.p"));
+        try testing.expectEqual(@as(i64, 0), try two.count("main.p"));
+    }
 }
 
 test "a write that SQLite prepares again after its first reservation uses the tables of a later commit" {

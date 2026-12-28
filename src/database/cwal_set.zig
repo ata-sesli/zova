@@ -1192,6 +1192,8 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .commit_refused = commitRefused,
         .footprint_violation = footprintViolation,
         .denied_reason = deniedReason,
+        .reads_schema = readsSchema,
+        .count_reads = countReads,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
@@ -1207,6 +1209,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .set_busy_timeout = setBusyTimeout,
         .refusal = refusal,
         .recover_statement = recoverStatement,
+        .reads_unfinished = readsUnfinished,
         .kept_statement = keptStatement,
     };
     var db = connection(conn);
@@ -1911,8 +1914,12 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqli
     const between = coordination.coordinator.depth == 0;
     const committed: sqlite.Error!void = if (owner) endQueryRead(coordination, statement) else if (between and coordination.coordinator.wrote) commitStatements(context) else {};
     const kept = checkKept(conn, statement);
+    coordination.coordinator.only_own_lost = false;
     try committed;
-    try kept;
+    kept catch |err| {
+        coordination.coordinator.only_own_lost = true;
+        return err;
+    };
 }
 
 /// The query that owns the open read ended.
@@ -2098,7 +2105,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
         .conflict, .moved => error.Conflict,
-        .busy, .held => error.Busy,
+        .busy, .held, .peer_fence => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
@@ -2171,11 +2178,21 @@ fn recoverStatement(context: *anyopaque, tries: u8) bool {
         return false;
     }
     if (inside) return false;
-    if (conn.role != .writer or conn.refused != .fenced or tries > 8) return false;
+    if (conn.role != .writer or (conn.refused != .fenced and conn.refused != .peer_fence) or tries > 8) return false;
     if (mutated("no-statement-fence-recovery")) return false;
+    // A schema change that met the fence of a commit elsewhere (#546).
+    if (conn.refused == .peer_fence) {
+        if (!conn.recoverPeerNow()) return false;
+        conn.refused = .none;
+        return true;
+    }
     conn.recoverFence(conn.fenced_member) catch return false;
     conn.refused = .none;
     return true;
+}
+
+fn readsUnfinished(context: *anyopaque) bool {
+    return connFrom(context).undoUnfinishedRead();
 }
 
 /// The lock gate refused a member outside the open transaction's declared
@@ -2187,6 +2204,14 @@ fn footprintViolation(context: *anyopaque, buffer: []u8) ?[]const u8 {
 
 fn deniedReason(context: *anyopaque) ?[:0]const u8 {
     return connFrom(context).takeDeniedReason();
+}
+
+fn readsSchema(context: *anyopaque, schema: []const u8) void {
+    connFrom(context).readsSchema(schema);
+}
+
+fn countReads(context: *anyopaque, on: bool) void {
+    connFrom(context).counts_reads = on;
 }
 
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {
