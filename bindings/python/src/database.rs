@@ -2395,9 +2395,9 @@ pub(crate) fn create_store(role: &str, path: &str) -> PyResult<()> {
 /// that the CWAL set whose main file is `path` opens again. `moves` has a
 /// `(role, name, path)` tuple for every store that is missing, and no other
 /// handle may have the set open (`ZOVA_BUSY` after `busy_timeout_ms`). No file
-/// is moved, copied or deleted; a store's `-wal` file, or `-zwal` with
-/// replication enabled, must be beside its new file if it has one. A second call
-/// with the same moves changes nothing.
+/// is moved, copied or deleted; a store's `-wal` and `-zwal` files, those of the
+/// two that it has, must be beside its new file. A second call with the same
+/// moves changes nothing.
 ///
 /// The present path of a store accepts a file that was changed or replaced
 /// outside Zova. Every such store must be in `moves`, and none may have a WAL

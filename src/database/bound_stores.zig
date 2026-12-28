@@ -269,7 +269,7 @@ pub fn ensureStoreExists(role: []const u8, name: []const u8, path: []const u8) E
 
 /// How a message tells to move a store's file: its WAL can hold commits. A
 /// set with replication enabled, and a standby, name it `-zwal` (#820).
-pub const with_its_wal = "together with its -wal or -zwal file if it has one";
+pub const with_its_wal = "together with every -wal and -zwal file beside it, without overwriting one that is already there";
 
 /// The detail of `err`, an open refused because the store `name` of `role`
 /// has no file at `path`.

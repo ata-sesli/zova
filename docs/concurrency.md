@@ -765,6 +765,21 @@ begins and keeps it until the transaction ends:
   release can be tried again. After any other refusal the writes are gone and
   the transaction is still open: every commit and release fails, until you roll
   back the transaction, or roll back to the savepoint that started it.
+- **Tables another handle changed.** A transaction, and a statement outside one,
+  uses the tables as they are when it starts, in every member. So a name without
+  a schema means the table in main as soon as another handle has created one
+  there, even if the same name was a store's table before. (Plain SQLite with
+  attached files can go on using the store's table.) A statement that was
+  prepared before the change is prepared again when it next starts, and fails if
+  its SQL no longer fits the tables.
+  A single write that has to wait for another handle's commit uses the tables as
+  that commit left them, and so does a transaction from `beginPreparable`. If a
+  function of your own runs SQL inside a single write and that SQL writes another
+  member, it fails with `Conflict` when another handle has committed to a member
+  that the write has not reserved. What
+  the handle changes itself is different: after its own `create table main.v`, a
+  statement that it prepared before still writes to the store's `v`, as in plain
+  SQLite.
 - **`PRAGMA` outside a transaction.** These read every member at one commit,
   like a query, so they never return what a writer that died left behind:
   `user_version`, `application_id`, `schema_version`, `page_count`,
@@ -990,8 +1005,9 @@ size leaves the transaction in doubt.
    it reads and the members it writes (at least one): main, or a bound store
    by kind and name. A member it writes is read too. It waits up to the busy
    timeout for its members and never fails with `Conflict`. A call that
-   reaches an undeclared member fails. `commit` and `rollback` end it as
-   usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
+   reaches an undeclared member fails. So does SQL whose table name, without a
+   schema, now means a table that another handle created in an undeclared
+   member. `commit` and `rollback` end it as usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
    and the bindings); the transaction stays open.
 2. `prepareTransaction(xid)` ends that transaction whatever the result. On
    success its changes are durable but invisible, and every member it

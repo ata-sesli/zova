@@ -57,7 +57,7 @@ Options of 0 select the defaults.
 | Option | Default | Meaning |
 |---|---|---|
 | `batch_budget_us` | 40000 | Target time one batch holds the write lock. Batch sizes adapt to it. |
-| `max_duty_percent` | 50 | While writers write the table, the largest share of time (1–100) the build may hold the write lock. Before each batch, `step` sleeps out the pause it owes them, with no lock held. 100 means no pause. |
+| `max_duty_percent` | 50 | While writers write the table, the largest share of time (1–100) the build may hold the write lock. Before each batch, `step` sleeps out the pause it owes them, with no lock held. The pause counts the time the last batch held the lock and the whole time of its ack, the ack's wait for the lock included. 100 means no pause. |
 | `max_snapshots` | 8 | Snapshots one execution may take (see [Tracking](#tracking)). When they are spent, a step fails with `ZOVA_INDEX_BUILD_EXPIRED`, and the build stays resumable. |
 | `budgets` | change-tracking defaults | Budgets of the table's tracking, when the build starts it. |
 
