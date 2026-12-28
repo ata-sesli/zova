@@ -139,7 +139,9 @@ fn afterDeath(form: Form, at: usize) !Dead {
 
 test "#654: a TEMP table never keeps a row of a dead writer's commit that is rolled back" {
     defer setMutation("");
-    for (forms[0..3]) |form| for ([_][:0]const u8{ "", "temp-write-uncut" }) |mutation| {
+    // A write with `returning` also settles the dead commit at its first row.
+    const both = "temp-write-uncut,returning-unsettled";
+    for (forms[0..3], [_][:0]const u8{ "temp-write-uncut", "temp-write-uncut", both }) |form, uncut| for ([_][:0]const u8{ "", uncut }) |mutation| {
         setMutation(mutation);
         var wrong: usize = 0;
         var at: usize = 1;
@@ -314,10 +316,13 @@ test "#654: a TEMP write with rows left holds one moment of the set, as a SELECT
         try std.testing.expectEqualStrings("row", try pair.run(&pair.a, "open", temp));
         try std.testing.expectEqualStrings("ok", try pair.run(&pair.b, "exec", theirs));
         for (after) |step| try std.testing.expectEqualStrings(step[3], pair.run(&pair.a, step[1], step[2]) catch |err| @errorName(err));
-        // The TEMP write itself goes on, and once it has ended the same
-        // write works.
-        try std.testing.expectEqualStrings("ok", try pair.run(&pair.a, "done", ""));
+        // The TEMP write itself goes on, unless its rows went with the
+        // transaction. Once it has ended the same write works.
+        const ends: []const u8 = if (after.len == 2) "Conflict" else "ok";
+        try std.testing.expectEqualStrings(ends, pair.run(&pair.a, "done", "") catch |err| @errorName(err));
+        const rows = if (after.len == 2) "0" else "3";
         if (after.len == 2) try pair.a.exec("rollback");
+        try std.testing.expectEqualStrings(rows, try Pair.value(&pair.a, "select count(*) from temp.t"));
         try pair.a.sqlite_db.exec(ours);
     };
 }
