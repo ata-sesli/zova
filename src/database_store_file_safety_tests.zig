@@ -3958,3 +3958,64 @@ test "#555 what works on a database works the same beside the frames of an abort
         };
     };
 }
+
+/// A second database that binds two stores of the first at each step of a
+/// prepare there: one that the first lists, and one that it gave up.
+const Binder = struct {
+    var other: *Database = undefined;
+    var listed: [:0]const u8 = undefined;
+    var given_up: [:0]const u8 = undefined;
+    var steps: usize = 0;
+    var wrong: ?anyerror = null;
+
+    fn atStep(name: []const u8) void {
+        if (!std.mem.startsWith(u8, name, "prep-") and !std.mem.startsWith(u8, name, "fence-")) return;
+        // Its own bind runs the hook too.
+        cwal.test_delay.point_hook = null;
+        defer cwal.test_delay.point_hook = atStep;
+        bind() catch |err| {
+            std.debug.print("#555 bind at {s}: {t}\n", .{ name, err });
+            if (wrong == null) wrong = err;
+        };
+        steps += 1;
+    }
+
+    fn bind() !void {
+        if (other.bindNamedStore(.object, "listed", listed)) |_| return error.ListedStoreBound else |err| {
+            if (err != error.MemberOwned) return err;
+        }
+        try other.bindNamedStore(.object, "given_up", given_up);
+        try other.unbindNamedStore(.object, "given_up");
+    }
+};
+
+test "#555 a bind's look into a database that prepares finds which stores it lists" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    Binder.listed = set.objects;
+    Binder.given_up = try set.path("given-up.zova");
+    try zova.createObjectStore(Binder.given_up);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try db.bindNamedStore(.object, "given_up", Binder.given_up);
+    try db.unbindNamedStore(.object, "given_up");
+    var other = try Database.create(try set.path("other.zova"));
+    defer other.deinit();
+    Binder.other = &other;
+    Binder.steps = 0;
+    Binder.wrong = null;
+    _ = try db.checkpoint(.truncate);
+    try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .object, .name = "default" } } } });
+    try db.exec("insert into t values (99)");
+    _ = try db.putObject("undecided");
+    {
+        cwal.test_delay.point_hook = Binder.atStep;
+        defer cwal.test_delay.point_hook = null;
+        _ = try db.prepareTransaction(leftover_xid);
+    }
+    if (Binder.wrong) |err| return err;
+    try testing.expect(Binder.steps >= 4);
+    try testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(leftover_xid, .commit)).outcome);
+    try testing.expect(try db.hasObject(zova.objectId("undecided")));
+}

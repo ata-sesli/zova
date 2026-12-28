@@ -2337,6 +2337,63 @@ test "#555 a dead prepare over a torn commit with the same first pages: that com
     try scenarioLeftTorn();
 }
 
+/// A connection from outside the protocol that begins to read when a prepare's
+/// frames are published, and ends that read a while later.
+const OutsideReader = struct {
+    var db: ?*c.sqlite3 = null;
+    var stmt: ?*c.sqlite3_stmt = null;
+    var seen: i64 = 0;
+    var ended: std.atomic.Value(bool) = .init(false);
+    var thread: ?std.Thread = null;
+
+    fn atStep(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "prep-before-rollback") or thread != null) return;
+        if (c.sqlite3_step(stmt) == c.SQLITE_ROW) seen = c.sqlite3_column_int64(stmt, 0);
+        thread = std.Thread.spawn(.{}, end, .{}) catch null;
+    }
+
+    fn end() void {
+        os.sleepUs(150_000);
+        ended.store(true, .seq_cst);
+        _ = c.sqlite3_reset(stmt);
+    }
+};
+
+test "#555 a prepare waits for an outside reader of its frames, as before, and then leaves them" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var options = writer;
+    options.busy_timeout_ms = 10_000;
+    const w = try cwal.Conn.open(set.slice(), options);
+    defer w.close();
+    try emptyWals(w);
+    const O = OutsideReader;
+    O.ended.store(false, .seq_cst);
+    O.thread = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(set.paths[1].ptr, &O.db, c.SQLITE_OPEN_READWRITE, null));
+    defer _ = c.sqlite3_close(O.db);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(O.db, "select count(*) from t", -1, &O.stmt, null));
+    defer _ = c.sqlite3_finalize(O.stmt);
+    {
+        cwal.test_delay.point_hook = O.atStep;
+        defer cwal.test_delay.point_hook = null;
+        defer if (O.thread) |t| t.join();
+        try prepareRows(w, xidOf(27));
+        try std.testing.expect(O.ended.load(.seq_cst));
+    }
+    // It saw the undecided rows; its next read does not.
+    try std.testing.expectEqual(@as(i64, base_rows + added), O.seen);
+    try std.testing.expect(try walSize(&set, 1) > 10 * 4096);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(O.stmt));
+    try std.testing.expectEqual(@as(i64, base_rows), c.sqlite3_column_int64(O.stmt, 0));
+    _ = c.sqlite3_reset(O.stmt);
+    try std.testing.expectEqual(cwal.Conn.Outcome.aborted, (try w.resolveOutcome(xidOf(27), false)).outcome);
+    try expectRows(w, .aborted);
+    try std.testing.expect(try integrityOk(w));
+}
+
 /// Something outside Zova emptied a WAL beside a dead prepare: refused, and
 /// nothing is changed.
 fn scenarioLeftEmptied() anyerror!void {
