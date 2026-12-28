@@ -951,6 +951,12 @@ On a CWAL set, also:
   something it read. One statement that writes several members itself, through a
   `TEMP` trigger, works here with `RETURNING`; without it, run it inside a
   transaction, or it fails with `Misuse`.
+- **If another process dies while a write has rows left,** in the middle of its
+  own commit, the write can fail at its end with `CommitSetBroken` or
+  `Conflict`, even after it returned rows. Nothing of it is saved, and its
+  notifications are dropped. Ignore the rows and run the statement again; the
+  handle stays usable. If the process died before the first row, Zova runs the
+  statement again itself.
 - **A query while a write has rows left** reads each member when it reaches it,
   not all of them at one commit. It fails with `Conflict` if another handle has
   changed a member that was read before, or a table in any member since the
