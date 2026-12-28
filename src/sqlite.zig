@@ -315,6 +315,9 @@ pub const Coordinator = struct {
     /// The open transaction must be rolled back as soon as no statement of
     /// the connection is being stepped (`rollBackAll`).
     owes_rollback: bool = false,
+    /// How many transactions ended because SQL or a call asked for it, with
+    /// success or not. An SQL function can do that inside a statement.
+    asked_ends: u32 = 0,
     /// Start a transaction; `immediate` asks for the write lock up front.
     /// `footprint` is the complete footprint of a declared transaction
     /// (database/footprint.zig), or null for an undeclared one.
@@ -547,7 +550,10 @@ fn callerTransaction(handle: *c.sqlite3) bool {
 /// If SQLite rolled back the caller's whole transaction (`was_open`) for it,
 /// as it does when it has no memory, what follows must not be saved without
 /// what came before: on database files it fails until the caller's
-/// `rollback` (#837). `ON CONFLICT ROLLBACK` asks for that rollback.
+/// `rollback` (#837). A constraint does that only where the SQL asks for it:
+/// `ON CONFLICT ROLLBACK`, `RAISE(ROLLBACK)`, and a `COMMIT` that a commit
+/// hook refuses. If SQLite cannot undo a statement that broke any other
+/// constraint, `rc` is the error of the undo.
 fn checkDropped(handle: *c.sqlite3, was_open: bool, rc: c_int) void {
     if (!was_open or c.sqlite3_get_autocommit(handle) == 0 or rc & 0xff == c.SQLITE_CONSTRAINT) return;
     if (observerOf(handle)) |observer| observer.ended(observer.context, false);
@@ -1048,6 +1054,7 @@ pub const Database = struct {
             if (!rollBackAll(self.handle)) return error.Misuse;
             co.conflicted = false;
             co.lost = false;
+            co.asked_ends +%= 1;
             return;
         };
         if (owesRollback(self.handle)) return if (rollBackAll(self.handle)) {} else error.Misuse;
@@ -1682,6 +1689,7 @@ pub const Statement = struct {
         var pragma_read = false;
         // A call inside this statement failed and rolled back everything.
         var abandoned = false;
+        const asked_ends = if (co) |coord| coord.asked_ends else 0;
         if (joins and starts) if (co) |coord| if (try coord.join_statement(coord.context, self.handle)) return .done;
         const rc = while (true) {
             if (starts and !in_transaction) {
@@ -1785,13 +1793,19 @@ pub const Statement = struct {
             if (result) |_| result = err else |_| {}
         };
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
-        // SQLite rolled back the caller's whole transaction, as it does when
-        // it has no memory, or when a write is interrupted. What follows
-        // must not be saved without what came before (#837). A `COMMIT` that
-        // fails ends the transaction, and `ON CONFLICT ROLLBACK` asks for it.
-        if (co) |coord| if (rc != c.SQLITE_DONE and in_transaction and !joins and !coord.conflicted and c.sqlite3_get_autocommit(connection_handle) != 0) {
-            const asked = rc & 0xff == c.SQLITE_CONSTRAINT or ends;
-            if ((abandoned or !asked) and !mutated("dropped-transaction-goes-on")) coord.conflict(coord.context, true);
+        // SQLite rolled back the caller's whole transaction, as it does after
+        // an I/O error, for lack of memory or disk space, or when a write is
+        // interrupted. What follows must not be saved without what came
+        // before (#837, `checkDropped`). A `COMMIT` that fails ends the
+        // transaction, and so can an SQL function that this statement calls.
+        if (co) |coord| if (in_transaction and !joins and c.sqlite3_get_autocommit(connection_handle) != 0) {
+            const asked = ends or rc & 0xff == c.SQLITE_CONSTRAINT or
+                (coord.asked_ends != asked_ends and !mutated("inner-end-not-asked"));
+            if (asked and !abandoned) {
+                coord.asked_ends +%= 1;
+            } else if (rc != c.SQLITE_DONE and !coord.conflicted and !mutated("dropped-transaction-goes-on")) {
+                coord.conflict(coord.context, true);
+            }
         };
         if (in_transaction) {
             if (co) |coord| coord.lost = switch (c.sqlite3_get_autocommit(connection_handle)) {

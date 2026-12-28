@@ -294,6 +294,28 @@ test "#837: a query goes on after the caller's transaction is given up, a write 
     try std.testing.expect(try plays("", &inside, "1- 2- 3-", false));
 }
 
+test "#837: when SQLite itself drops the caller's transaction, the next write is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // SQLite rolls back everything when a write is interrupted.
+    const steps = [_]Step{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", "insert into r values (7, 'a')", ok },
+        .{ 'a', "open1", "insert into r values (6, 'a') returning n", "row" },
+        .{ 'a', "interrupt", "", ok },
+        .{ 'a', "next1", "", "Interrupt" },
+        .{ 'a', "drop1", "", ok },
+        .{ 'a', "drop", "", ok },
+        .{ 'a', "auto", "", "closed" },
+        .{ 'a', "exec", "insert into r values (8, 'a')", "Conflict" },
+        .{ 'a', "commit", "", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+    };
+    try std.testing.expect(try plays("", &steps, "1- 2- 3- 9a", false));
+    try std.testing.expect(!try plays("dropped-transaction-goes-on", &steps, "1- 2- 3- 9a", true));
+}
+
 test "#837: a write with rows left ends with Conflict when its transaction is given up" {
     if (!cwal_set.available) return error.SkipZigTest;
     const steps = [_]Step{
@@ -323,6 +345,87 @@ test "#837: OR ROLLBACK stays SQLite's: the next statement runs by itself" {
         .{ 'a', "stuck", "", "no" },
         .{ 'a', "exec", "insert into r values (8, 'a')", ok },
     }, "1- 2- 3- 8a", false));
+}
+
+/// A transaction of `db` in which `sql` fails with SQLite's code `want`. Whether SQLite
+/// rolled back the whole transaction, and then: on files, every statement
+/// and `commit` are refused until `rollback`, and in memory the next
+/// statement is saved by itself. The first `fault` in `sql` fails, if any.
+fn failsInside(db: *zova.Database, sql: [:0]const u8, fault: ?[]const u8, want: c_int) !bool {
+    const files = db.sqlite_db.coordinator() != null;
+    try db.begin();
+    try db.exec("insert into r values (7, 'a')");
+    {
+        cwal.fault.fail_seen = 0;
+        cwal.fault.fail_at = 1;
+        cwal.fault.fail_tag = fault;
+        defer cwal.fault.fail_tag = null;
+        defer cwal.fault.fail_at = 0;
+        try std.testing.expectError(error.SqliteError, db.exec(sql));
+        try std.testing.expectEqual(want, sqlite.c.sqlite3_errcode(db.sqlite_db.handle) & 0xff);
+    }
+    const dropped = sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0;
+    if (dropped and files) {
+        try std.testing.expectError(error.Conflict, db.exec("insert into r values (8, 'a')"));
+        try std.testing.expectError(error.Conflict, db.commit());
+        try db.rollback();
+        try db.exec("insert into r values (9, 'a')");
+    } else if (dropped) {
+        try db.exec("insert into r values (9, 'a')");
+        if (db.commit()) |_| return error.TestUnexpectedResult else |_| {}
+        if (db.rollback()) |_| return error.TestUnexpectedResult else |_| {}
+    } else {
+        try db.exec("insert into r values (9, 'a')");
+        try db.commit();
+    }
+    var rows = try db.prepare("select group_concat(n, ' ') from (select n from r where n > 3 order by n)");
+    defer rows.deinit();
+    _ = try rows.step();
+    try std.testing.expectEqualStrings(if (dropped) "9" else "7 9", rows.columnText(0));
+    return dropped;
+}
+
+test "#837: a full disk in a plain statement, on files and in memory" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const limit = "pragma max_page_count = 1";
+    // One row has no savepoint of its own, several have one.
+    const one = "insert into r values (4, zeroblob(300000))";
+    const several = "insert into r values (4, 'a'), (5, zeroblob(300000))";
+    for ([_]bool{ true, false }) |files| for ([_][:0]const u8{ one, several }) |sql| {
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        defer pair.closeHandles();
+        var memory = try zova.Database.createMemory();
+        defer memory.deinit();
+        try memory.exec("create table r(n, w)");
+        const db = if (files) &pair.a else &memory;
+        // SQLite takes the current size when the limit is below it.
+        try db.exec(limit);
+        try std.testing.expectEqual(sql.ptr == one.ptr, try failsInside(db, sql, null, sqlite.c.SQLITE_FULL));
+    };
+}
+
+test "#837: an I/O error in a plain statement ends the caller's transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.fault.fail_full = false;
+    // The first writes the WAL because the page cache is full, the second
+    // reads pages that are not in memory.
+    for ([_][2][:0]const u8{
+        .{ "write-wal", "insert into r select 5, zeroblob(3000) from (select 1 union all select 2 union all select 3), r a, r b" },
+        .{ "read-db,read-wal", "select sum(length(w)) from big" },
+    }) |case| for ([_]bool{ false, true }) |full| {
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        defer pair.closeHandles();
+        try pair.b.exec("create table big(w); insert into big select zeroblob(3000) from r a, r b, r c");
+        try pair.a.exec("pragma cache_size = 5");
+        cwal.fault.fail_full = full and std.mem.eql(u8, case[0], "write-wal");
+        try std.testing.expect(try failsInside(&pair.a, case[1], case[0], if (cwal.fault.fail_full) sqlite.c.SQLITE_FULL else sqlite.c.SQLITE_IOERR));
+    };
 }
 
 test "#837: an in-memory database keeps SQLite's rule, and half of a failed call is never saved" {
@@ -430,4 +533,36 @@ test "#837: what a call inside an SQL function could not undo is rolled back whe
         try std.testing.expectEqualStrings("", try Half.run("", inside));
         try std.testing.expect((try Half.run("rollback-not-owed", inside)).len != 0);
     }
+}
+
+/// The SQL function `ending(how)`: ends the caller's transaction, 1 with
+/// `commit` and 0 with `rollback`, and fails.
+fn ending(context: ?*sqlite.c.sqlite3_context, _: c_int, args: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+    const how = sqlite.c.sqlite3_value_int(args[0]);
+    (if (how == 1) Half.db.commit() else Half.db.rollback()) catch return sqlite.c.sqlite3_result_error(context, "not ended", -1);
+    sqlite.c.sqlite3_result_error(context, "ended", -1);
+}
+
+test "#837: an SQL function that ends the transaction itself leaves no Conflict behind" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    for ([_][]const u8{ "", "inner-end-not-asked" }) |mutate| for ([_][:0]const u8{ "select ending(0) from r", "select ending(1) from r" }, 0..) |sql, commits| {
+        cwal.fault.mutate = mutate;
+        var pair: Pair = undefined;
+        try pair.init(false);
+        defer pair.d.deinit();
+        defer pair.seen.deinit(std.testing.allocator);
+        defer pair.closeHandles();
+        Half.db = &pair.a;
+        const handle = pair.a.sqlite_db.handle;
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(handle, "ending", 1, sqlite.c.SQLITE_UTF8 | sqlite.c.SQLITE_DIRECTONLY, null, ending, null, null, null));
+        try pair.a.begin();
+        try pair.a.exec("insert into r values (7, 'a')");
+        if (pair.a.exec(sql)) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expect(sqlite.c.sqlite3_get_autocommit(handle) != 0);
+        try std.testing.expectEqual(mutate.len != 0, pair.a.sqlite_db.conflicted());
+        if (mutate.len != 0) continue;
+        try pair.a.exec("insert into r values (8, 'a')");
+        try std.testing.expectEqualStrings(if (commits == 1) "7 8" else "8", try Pair.value(&pair.b, "select group_concat(n, ' ') from (select n from r where n > 3 order by n)"));
+    };
 }

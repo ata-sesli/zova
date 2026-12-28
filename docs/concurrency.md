@@ -758,8 +758,10 @@ begins and keeps it until the transaction ends:
   undoes its own changes, and your transaction goes on. An interrupt or a lack
   of memory can make that impossible. Then the call returns its own error, and
   Zova rolls back your whole transaction, so that no half of the call is saved.
-  SQLite does the same by itself when it runs out of memory in a statement,
-  a `SELECT` too, or when a write is interrupted.
+  SQLite does the same by itself after an I/O error in a statement, a `SELECT`
+  too, and when a write is interrupted. For lack of memory or disk space, it
+  does so unless it can undo that statement alone; then your transaction goes
+  on.
   - Every later statement, Zova call, savepoint, release, `ROLLBACK TO` and
     commit on the handle fails with `Conflict` until you roll back. Nothing
     you wrote in the transaction is saved.
@@ -770,8 +772,9 @@ begins and keeps it until the transaction ends:
     statement is running, it fails with a misuse error.
   - This does not apply to `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK` and
     `RAISE(ROLLBACK)`, which ask for the rollback, or to a statement that ends
-    the transaction itself. After those, SQLite's rule holds: no transaction is
-    open, and the next statement runs by itself.
+    the transaction itself or through an SQL function that it calls. After
+    those, SQLite's rule holds: no transaction is open, and the next statement
+    runs by itself.
   - An in-memory database keeps SQLite's rule in every case: after the failed
     call no transaction is open, the next statement is saved by itself, and
     `commit()` fails because there is nothing to commit. Check the error of
