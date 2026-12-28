@@ -480,6 +480,7 @@ const Others = enum {
 
 /// Rolls back like `ROLLBACK`, without a statement (`zova_sqlite.c`).
 extern fn zova_rollback(db: *c.sqlite3) c_int;
+extern fn zova_has_savepoint(db: *c.sqlite3, name: [*:0]const u8) c_int;
 /// The browser package compiles SQLite without Zova's functions.
 const has_zova_rollback = @import("builtin").os.tag != .emscripten;
 
@@ -1144,6 +1145,13 @@ pub const Database = struct {
                 co.conflicted = true;
             },
         }
+    }
+
+    /// Whether a savepoint of this valid name is open.
+    pub fn hasSavepoint(self: *const Database, name: []const u8) bool {
+        var buffer: [65]u8 = undefined;
+        const text = std.fmt.bufPrintSentinel(&buffer, "{s}", .{name}, 0) catch unreachable;
+        return zova_has_savepoint(self.handle, text.ptr) != 0;
     }
 
     /// Roll back changes made after a named SQLite savepoint.

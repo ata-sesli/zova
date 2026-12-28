@@ -3212,9 +3212,12 @@ pub const Database = struct {
         // rollback ends the transaction then. After a `Conflict` on a CWAL
         // set, only a rollback makes the handle usable again.
         defer if (owned and (inCallerTransaction(&self.sqlite_db) or self.sqlite_db.conflicted())) self.rollback() catch {};
-        callback(context) catch |callback_err| {
+        const result = callback(context);
+        // If the callback ended the savepoint, there is nothing to undo.
+        const undoes = self.sqlite_db.hasSavepoint(name);
+        result catch |callback_err| {
             self.rollbackToSavepoint(name) catch |cleanup_err| {
-                self.sqlite_db.abandonTransaction(owner);
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
                 return cleanup_err;
             };
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;
@@ -3222,7 +3225,7 @@ pub const Database = struct {
         };
         self.releaseSavepoint(name) catch |release_err| {
             self.rollbackToSavepoint(name) catch {
-                self.sqlite_db.abandonTransaction(owner);
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
                 return release_err;
             };
             self.releaseSavepoint(name) catch {};

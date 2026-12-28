@@ -687,6 +687,16 @@ int zova_release_ends(sqlite3 *db, const char *zName){
   return ends;
 }
 
+/* 1 if a savepoint of that name is open (#837). */
+int zova_has_savepoint(sqlite3 *db, const char *zName){
+  const Savepoint *p;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.pSavepoint; struct Savepoint. */
+  for(p=db->pSavepoint; p && sqlite3StrICmp(p->zName, zName); p=p->pNext){}
+  sqlite3_mutex_leave(db->mutex);
+  return p!=0;
+}
+
 /* Commit markers (#659): what sqlite3_changes64 and sqlite3_total_changes64
 ** return from now on, so that an update which the application did not make
 ** leaves its counts alone. */
