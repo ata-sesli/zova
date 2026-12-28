@@ -1360,6 +1360,16 @@ graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
 
+Salvage reads the source at one moment, also in a dry run, so other programs may
+keep writing to it. (Before 2.0.0-alpha.4 the copy could hold a part of a commit
+that another program made meanwhile.) If it cannot hold such a read, it goes on
+without one and says so with a line `one_moment: false`; the copy may then mix
+the states before and after a commit made during the salvage. That happens to a
+set that Zova refuses to open, to a set of several files without CWAL, and after
+an error while reading a file. The JSON output always has the field
+`one_moment`. While salvage runs, the source's WAL
+[can grow](docs/concurrency.md#operating-notes-for-wal).
+
 A split, a backup, a compact and a restore keep the keys of graph nodes and
 edges too.
 

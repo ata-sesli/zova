@@ -3240,11 +3240,19 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     try expectContains(dry_run.stderr, "cwal_set_needs_repair");
     try expectContains(dry_run.stderr, "newest commit marker ");
     try expectContains(dry_run.stderr, ": main; behind: vector_store (");
+    // Such a set is read outside the protocol, which has no read of every
+    // file at one commit (#848).
+    try expectContains(dry_run.stderr, "\"one_moment\": false");
+    var dry_run_text = try runCli(&.{ "zova", "salvage", "--dry-run", main_path });
+    defer dry_run_text.deinit();
+    try expectCliCode(&dry_run_text, 4);
+    try expectContains(dry_run_text.stderr, "one_moment: false (");
 
     var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination_path });
     defer salvage.deinit();
     try expectCliCode(&salvage, 0);
     try expectContains(salvage.stdout, "cwal_set_needs_repair");
+    try expectContains(salvage.stdout, "\"one_moment\": false");
 
     // The source is as it was, and the destination is a new single file,
     // CWAL as every new database is, with the rows and vectors each member
@@ -4141,10 +4149,13 @@ test "cli store creation and split name the WAL or journal that a deleted databa
 const CommitBetweenReads = struct {
     var path: [:0]const u8 = undefined;
     var commits: u8 = 0;
+    /// The points between two reads that pass before the commit.
+    var skip: u8 = 0;
     var failure: ?anyerror = null;
 
     fn arm(main: [:0]const u8) void {
         path = main;
+        skip = 0;
         commits = 0;
         failure = null;
         cli.common.read_hook = run;
@@ -4152,6 +4163,10 @@ const CommitBetweenReads = struct {
 
     fn run() void {
         if (commits != 0) return;
+        if (skip != 0) {
+            skip -= 1;
+            return;
+        }
         commits += 1;
         commit() catch |err| {
             failure = err;
@@ -4223,6 +4238,56 @@ test "cli info and stats report the numbers of one moment beside a writer" {
         var after = try runCli(&.{ "zova", command, "--json", main_path });
         defer after.deinit();
         try CommitBetweenReads.check(&after, 2);
+    };
+}
+
+/// The numbers under `group` in a salvage report, all of them `expected`.
+fn expectSalvaged(result: *const CliResult, group: []const u8, expected: i64) !void {
+    errdefer std.debug.print("{s}{s}", .{ result.stdout, result.stderr });
+    try std.testing.expectEqual(@as(u8, 0), result.code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.stdout, .{});
+    defer parsed.deinit();
+    const counts = (parsed.value.object.get(group) orelse return error.TestUnexpectedResult).object;
+    for ([_][]const u8{ "user_rows", "kv_entries", "objects", "vectors" }) |name| {
+        errdefer std.debug.print("{s}.{s}\n", .{ group, name });
+        try std.testing.expectEqual(expected, (counts.get(name) orelse return error.TestUnexpectedResult).integer);
+    }
+    try std.testing.expect((parsed.value.object.get("one_moment") orelse return error.TestUnexpectedResult).bool);
+}
+
+test "cli salvage copies one moment beside a writer (#848)" {
+    defer cli.common.read_hook = null;
+    // The commit comes while the plan is made, or during the copy.
+    for ([_]bool{ false, true }) |bound| for ([_]u8{ 0, 1 }) |skip| for ([_]bool{ true, false }) |dry_run| {
+        if (dry_run and skip != 0) continue;
+        errdefer std.debug.print("stores bound: {}, dry run: {}, points before the commit: {d}\n", .{ bound, dry_run, skip });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "moment.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "moment-objects.zova");
+        const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "moment-vectors.zova");
+        const copy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "moment-copy.zova");
+        try CommitBetweenReads.create(main_path, if (bound) .{ objects, vectors } else null);
+        CommitBetweenReads.arm(main_path);
+        CommitBetweenReads.skip = skip;
+        var beside = try runCli(if (dry_run)
+            &.{ "zova", "salvage", "--dry-run", "--json", main_path }
+        else
+            &.{ "zova", "salvage", "--json", main_path, copy });
+        defer beside.deinit();
+        if (CommitBetweenReads.failure) |err| return err;
+        try std.testing.expectEqual(@as(u8, 1), CommitBetweenReads.commits);
+        try expectSalvaged(&beside, "recoverable", 1);
+        // The next one sees the commit.
+        var after = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
+        defer after.deinit();
+        try expectSalvaged(&after, "recoverable", 2);
+        if (dry_run) continue;
+        try expectSalvaged(&beside, "copied", 1);
+        var copied = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", copy });
+        defer copied.deinit();
+        try expectSalvaged(&copied, "recoverable", 1);
     };
 }
 
