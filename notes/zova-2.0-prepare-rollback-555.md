@@ -154,6 +154,10 @@ left only frames of a prepare:
 Both will look for a valid commit instead (`walLastCommit` already does this,
 with SQLite's own rules). With a real commit in the WAL they refuse as today.
 
+As built, the check that no WAL stays at a store's old path, or beside another
+store's file (#827), looks for a commit in the same way. A file there that is
+no WAL at all still counts as one with commits.
+
 ### Alternatives
 
 | Alternative | Why not |
