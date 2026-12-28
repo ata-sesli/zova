@@ -379,9 +379,10 @@ pub const Coordinator = struct {
     refusal: *const fn (context: *anyopaque) ?Error,
     /// A statement in autocommit mode failed at its first step, and SQLite
     /// ended it: true when the protocol removed the cause, so that the
-    /// statement runs once more (a fence its own death check recorded,
-    /// #598).
-    recover_statement: *const fn (context: *anyopaque) bool,
+    /// statement starts again (a fence its own death check recorded, #598, or
+    /// another handle's commit while it waited to write, #824). `tries`
+    /// counts the starts that failed, from 1; the protocol sets the limit.
+    recover_statement: *const fn (context: *anyopaque, tries: u8) bool,
     /// Where the protocol keeps the prepared statement for `sql`, one
     /// transaction-control statement (`execKept`), or null to prepare it
     /// this time. The protocol finalizes what it keeps before the
@@ -1358,9 +1359,10 @@ pub const Statement = struct {
         // What a release that commits may lose (`Coordinator.lost`).
         const at_stake = if (savepoint) |statement| statement == .release and co != null and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;
         // A first step in autocommit mode that SQLite refused as busy or
-        // locked ran nothing the caller sees: it runs once more if the
-        // protocol cleared the cause.
-        var may_retry = starts and !in_transaction;
+        // locked ran nothing the caller sees: it runs again if the protocol
+        // cleared the cause.
+        const may_retry = starts and !in_transaction;
+        var tries: u8 = 0;
         var pragma_read = false;
         if (joins and starts) if (co) |coord| if (try coord.join_statement(coord.context, self.handle)) return .done;
         const rc = while (true) {
@@ -1379,11 +1381,11 @@ pub const Statement = struct {
             const step_rc = c.sqlite3_step(self.handle);
             if (co) |coord| coord.depth -= 1;
             if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED)) break step_rc;
-            may_retry = false;
+            tries += 1;
             const coord = co orelse break step_rc;
             if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;
             endStatementRead(connection_handle, self.handle) catch {};
-            if (!coord.recover_statement(coord.context)) break step_rc;
+            if (!coord.recover_statement(coord.context, tries)) break step_rc;
             _ = c.sqlite3_reset(self.handle);
         };
         if (rc == c.SQLITE_ROW) {

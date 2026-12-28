@@ -68,6 +68,10 @@
 pub const Footprint = struct {
     read: u32 = 0,
     write: u32 = 0,
+    /// The transaction runs the caller's SQL, in which a name without a
+    /// schema can mean a table of any member: the begin compares the schemas
+    /// of the others too (#824).
+    any_sql: bool = false,
 
     /// Read and write main.
     pub const main: Footprint = member(0);
