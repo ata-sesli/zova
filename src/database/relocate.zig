@@ -200,7 +200,7 @@ fn notTheStoreNow(move: StoreMove, row: *const bound_stores.BoundStoreRow) Error
     var wal_buffer: WalBuffer = undefined;
     const wal = liveWal(&wal_buffer, move.path, "-wal") catch |err| return err;
     const right = isFileOf(move.path, row) catch |err| return err;
-    if (!right or !hasFrames(wal)) return notTheStore(move);
+    if (!right or !holdsCommits(wal)) return notTheStore(move);
     filesystem.setDetail(error.BoundStoreInvalid, "{s} is the file of the {s} \"{s}\", but {s} is not its WAL: it holds commits of another store; nothing was changed. Move it beside the file of the store that it belongs to, and the WAL of this store, if it has one, to its place", .{ move.path, move.kind.role(), move.name, wal });
     return error.BoundStoreInvalid;
 }
@@ -302,7 +302,7 @@ fn checkTakenName(self: *const Relocation, conn: *cwal.Conn, move: StoreMove, ro
     const taker = try takerOf(self, row, rows) orelse return;
     for (wal_suffixes) |suffix| {
         var wal_buffer: WalBuffer = undefined;
-        const wal = try walWithFrames(&wal_buffer, row.path, suffix) orelse continue;
+        const wal = try walWithCommits(&wal_buffer, row.path, suffix) orelse continue;
         if (conn.hadWal(taker.slot, wal)) continue;
         const open = if (conn.lost != null) "remove the lost stores without naming new paths" else "open the set, resolve every prepared transaction that is still undecided, and close it";
         filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" has taken the name of the {s} \"{s}\", and nothing shows whose commits {s} holds; nothing was changed. Put each file back at its recorded path together with its own -wal and -zwal files, {s}, then move the files and relocate the stores again", .{ taker.kind.role(), taker.name, move.kind.role(), move.name, wal, open });
@@ -322,15 +322,15 @@ fn walNamed(buffer: *WalBuffer, path: []const u8, suffix: []const u8) Error![:0]
     return std.fmt.bufPrintSentinel(buffer, "{s}{s}", .{ full, suffix }, 0) catch error.CantOpen;
 }
 
-fn hasFrames(wal: [:0]const u8) bool {
-    const stamp = cwal.os.fileStamp(wal.ptr) orelse return false;
-    return stamp.size > cwal.wal_header_size;
+/// The frames that an aborted prepare left are no commit (#555).
+fn holdsCommits(wal: [:0]const u8) bool {
+    return cwal.Conn.walHoldsCommits(wal);
 }
 
 /// The WAL of a store file at `path` with this suffix, if it can hold commits.
-fn walWithFrames(buffer: *WalBuffer, path: []const u8, suffix: []const u8) Error!?[:0]const u8 {
+fn walWithCommits(buffer: *WalBuffer, path: []const u8, suffix: []const u8) Error!?[:0]const u8 {
     const wal = try walNamed(buffer, path, suffix);
-    return if (hasFrames(wal)) wal else null;
+    return if (holdsCommits(wal)) wal else null;
 }
 
 /// Where the file of `row` is now: as the call names it, else as recorded.
@@ -367,7 +367,7 @@ fn checkWalOwners(self: *const Relocation, conn: *cwal.Conn, rows: []const bound
         if (recorded == 1 and presentAt(self, rows, path)) continue;
         for (wal_suffixes) |suffix| {
             var wal_buffer: WalBuffer = undefined;
-            const wal = try walWithFrames(&wal_buffer, path, suffix) orelse continue;
+            const wal = try walWithCommits(&wal_buffer, path, suffix) orelse continue;
             const owner = ownerOf(conn, rows, wal) orelse continue;
             // Left behind at its old name: `checkOldPath`, which knows a file
             // copy of the database.
@@ -378,7 +378,7 @@ fn checkWalOwners(self: *const Relocation, conn: *cwal.Conn, rows: []const bound
             if (cwal.fileId(place)) |at| if (at.same(file)) continue;
             // The file of a store that the call does not name: `checkOldPath`.
             if (!named(self, owner) and try isFileOf(path, owner)) continue;
-            misplaced.add(wal, owner, place, if (!hasFrames(place)) .free else if (ownerOf(conn, rows, place)) |there| (if (there == owner) .same_store else .free) else .unknown);
+            misplaced.add(wal, owner, place, if (!holdsCommits(place)) .free else if (ownerOf(conn, rows, place)) |there| (if (there == owner) .same_store else .free) else .unknown);
         }
     };
     return misplaced.refuse();
@@ -481,12 +481,12 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
 }
 
 /// A file that something other than Zova changed or replaced must not have a
-/// WAL with frames beside it (#631). They follow the last checkpoint of the
+/// WAL with commits beside it (#631). They follow the last checkpoint of the
 /// store's own file; on an older copy, which lacks the pages of that
 /// checkpoint, they make a damaged store. Nothing tells the store's own file
 /// with another time from such a copy, so the caller decides.
 fn checkChangedWal(conn: *cwal.Conn, move: StoreMove, slot: usize) Error!void {
-    if (!conn.keepsWalFrames(slot) or mutated("relocate-changed-wal")) return;
+    if (!conn.keepsWalCommits(slot) or mutated("relocate-changed-wal")) return;
     var wal_buffer: [max_path_bytes + 8]u8 = undefined;
     const wal = try cwal_set.walPath(&wal_buffer, move.path);
     filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova, and {s} holds commits that may belong to another copy of the {s} \"{s}\" and would then damage this one; nothing was changed. Put the store's own file back together with its own WAL and its modification time; or, to use this file without those commits, move {s} away, then relocate the store again", .{ move.path, wal, move.kind.role(), move.name, wal });
@@ -529,13 +529,13 @@ fn checkOldPath(conn: *cwal.Conn, move: StoreMove, row: *const bound_stores.Boun
     if (mutated("relocate-ignores-old-wal")) return;
     for (wal_suffixes) |suffix| {
         var wal_buffer: WalBuffer = undefined;
-        const wal = try walWithFrames(&wal_buffer, old, suffix) orelse continue;
+        const wal = try walWithCommits(&wal_buffer, old, suffix) orelse continue;
         const role = move.kind.role();
         var new_buffer: WalBuffer = undefined;
         const new = try liveWal(&new_buffer, move.path, suffix);
         if (unnamed) |other| {
             filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" is now at {s}, where the {s} \"{s}\" was, and this call does not name it; nothing was changed. Leave {s} where it is, and name the {s} \"{s}\" with its present path in the same call", .{ other.kind.role(), other.name, old, role, move.name, wal, other.kind.role(), other.name });
-        } else if (hasFrames(new)) {
+        } else if (holdsCommits(new)) {
             // One of them must go, and no advice may cost the other.
             if (conn.hadWal(row.slot, new)) {
                 filesystem.setDetail(error.CommitSetNeedsRepair, "{s} and {s} both hold commits, and the {s} \"{s}\" used the second one last; nothing was changed. Keep the first one too, and find its store before you relocate, or its commits can be missing. Move it away, then relocate the stores again", .{ wal, new, role, move.name });

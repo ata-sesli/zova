@@ -205,6 +205,24 @@ const Child = struct {
         try ch.conn.commit();
     }
 
+    /// Prepare and abort a transaction that writes 20 pages to each member:
+    /// its frames stay in the WALs (#555).
+    fn aborted(ch: *Child) cwal.Conn.PrepareError!void {
+        const all = (@as(u32, 1) << @intCast(ch.members)) - 1;
+        const xid: cwal.Xid = @splat(9);
+        try ch.conn.beginDeclared(all, all);
+        errdefer ch.conn.rollbackOpen();
+        for (0..ch.members) |m| {
+            var sb: [8]u8 = undefined;
+            var buf: [200]u8 = undefined;
+            const s = schema(&sb, m);
+            try ch.conn.exec(std.fmt.bufPrintSentinel(&buf, "create table {s}.leftover(x); with recursive n(i) as (select 1 union all select i + 1 from n where i < 20)" ++
+                " insert into {s}.leftover select randomblob(3000) from n", .{ s, s }, 0) catch unreachable);
+        }
+        try ch.conn.prepare(xid);
+        if ((try ch.conn.resolveOutcome(xid, false)).outcome != .aborted) return error.ProtocolViolation;
+    }
+
     /// `VACUUM` of member m, as `Database.vacuum` runs it (#372).
     fn vacuum(ch: *Child, m: u64) cwal.Error!void {
         var sb: [8]u8 = undefined;
@@ -319,6 +337,8 @@ const Child = struct {
             if (ch.conn.exec(sql)) ch.out("ok", .{}) else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "pad")) {
             if (ch.pad(word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
+        } else if (std.mem.eql(u8, cmd, "aborted")) {
+            if (ch.aborted()) ch.out("ok", .{}) else |err| ch.out("err {t}", .{err});
         } else if (std.mem.eql(u8, cmd, "vacuum")) {
             if (ch.vacuum(word(&it))) ch.out("ok", .{}) else |err| ch.fail(err);
         } else if (std.mem.eql(u8, cmd, "freelist")) {
@@ -2068,31 +2088,56 @@ fn lateReader(s: *Scenario) !void {
     try expectRecovery(s, d, .recovers, &before, null);
 }
 
+/// H9: the recovery cuts a dead commit's frames from the WALs, unlike those
+/// of a prepare (#555): they end in a valid commit. If not, m0's part of the
+/// commit comes back after a crash of every process (`Scenario.finish`), since
+/// a later commit over the other two members makes the dead one look whole.
+fn deadCommitCut(s: *Scenario) !void {
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    const before = try tearHeader(s, d, true, 7);
+    _ = d.begin(2, 0, 6, 'd');
+    _ = d.put(1, 0);
+    _ = d.put(2, 0);
+    const cm = d.commit(15_000);
+    s.note("t2 commit: {?s}", .{cm});
+    if (!isOk(cm)) s.violation("HARNESS t2 commit: {?s}", .{cm});
+    s.note("before: {s}, after: {?s}", .{ before.slice(), d.read() });
+}
+
 /// H5: fence recovery lowers the value too. The commits after it reuse the
 /// torn commit's frame numbers, so a cut inside the next commit's window on
-/// m1 would be refused while that window is open.
-fn healRollback(s: *Scenario) !void {
-    const d = try s.proc("d", .{ .wait_ms = 1000 });
-    const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = unhealed });
-    const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
-    const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
-    const before = try tearHeader(s, d, true, 7);
-    expectBusy(s, r, "without the fix");
-    // The recovery, by a begin.
-    const b = d.begin(2, 0, 2, 'd');
-    s.note("d begin: {?s}", .{b});
-    if (!isOk(b)) s.violation("HEAL d could not recover: {?s}", .{b});
-    d.abort();
-    const left = try WalIndex.of(s, "recovered");
-    if (left.attempted > left.mx) s.violation("HEAL recovery left nBackfillAttempted={d} past mxFrame={d}", .{ left.attempted, left.mx });
-    _ = w.begin(3, 0, 3, 'd');
-    _ = w.put(0, 0);
-    _ = w.put(1, 0);
-    w.commitAsync();
-    if (!w.reached("phase2")) s.violation("HARNESS w did not reach phase2", .{});
-    expectView(s, q, "in w's window", &before);
-    w.go("phase2");
-    s.note("t3 commit: {?s}", .{w.commitDone(15_000)});
+/// m1 would be refused while that window is open. With `leftovers`, frames of an
+/// aborted prepare follow the torn commit's (#555).
+fn healRollback(comptime leftovers: bool) fn (*Scenario) anyerror!void {
+    return struct {
+        fn run(s: *Scenario) anyerror!void {
+            const d = try s.proc("d", .{ .wait_ms = 1000 });
+            const r = try s.proc("r", .{ .role = .reader, .wait_ms = 300, .env = unhealed });
+            const q = try s.proc("q", .{ .role = .reader, .wait_ms = 1000 });
+            const w = try s.proc("w", .{ .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+            if (leftovers) {
+                const res = d.call("aborted", .{});
+                if (!isOk(res)) s.violation("HARNESS no aborted prepare: {?s}", .{res});
+            }
+            const before = try tearHeader(s, d, true, 7);
+            expectBusy(s, r, "without the fix");
+            // The recovery, by a begin.
+            const b = d.begin(2, 0, 2, 'd');
+            s.note("d begin: {?s}", .{b});
+            if (!isOk(b)) s.violation("HEAL d could not recover: {?s}", .{b});
+            d.abort();
+            const left = try WalIndex.of(s, "recovered");
+            if (left.attempted > left.mx) s.violation("HEAL recovery left nBackfillAttempted={d} past mxFrame={d}", .{ left.attempted, left.mx });
+            _ = w.begin(3, 0, 3, 'd');
+            _ = w.put(0, 0);
+            _ = w.put(1, 0);
+            w.commitAsync();
+            if (!w.reached("phase2")) s.violation("HARNESS w did not reach phase2", .{});
+            expectView(s, q, "in w's window", &before);
+            w.go("phase2");
+            s.note("t3 commit: {?s}", .{w.commitDone(15_000)});
+        }
+    }.run;
 }
 
 /// H6: a connection outside the protocol checkpointed the torn commit into
@@ -4173,7 +4218,12 @@ test "mw H8 a snapshot open finds a header torn after its cut (#554)" {
 }
 
 test "mw H5 fence recovery lowers a rebuilt nBackfillAttempted (#416)" {
-    try directed("H5 recovery", 3, healRollback, &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-rollback" }});
+    try directed("H5 recovery", 3, healRollback(false), &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-rollback" }});
+    try directed("H5 recovery, frames of a prepare", 3, healRollback(true), &.{.declared}, &.{.{ .mode = .declared, .mutate = "no-attempted-rollback" }});
+}
+
+test "mw H9 fence recovery cuts a dead commit from the WALs (#555)" {
+    try directed("H9 dead commit", 3, deadCommitCut, &.{.declared}, &.{.{ .mode = .declared, .mutate = "dead-commit-uncut" }});
 }
 
 test "mw H6 an outside checkpoint of the torn commit keeps its value (#416)" {

@@ -2069,6 +2069,9 @@ const RollbackCase = struct {
     /// Main's wal-index is rebuilt after the death, from the WAL as it is.
     /// (A death between the two header copies makes that happen too.)
     rebuilt: bool = false,
+    /// The prepare wrote more than its rollback leaves in a WAL (#555), so
+    /// it cuts main's.
+    cut: bool = false,
 
     const xid: zova.PreparedXid = @splat(0x35);
     /// It grows main, so it writes page 1, which every open reads.
@@ -2090,9 +2093,10 @@ const RollbackCase = struct {
         try db.exec("insert into t values (4, 'recoverer')");
     }
 
-    fn dieInPrepare(main: [:0]const u8) !void {
+    fn dieInPrepare(main: [:0]const u8, cut: [:0]const u8) !void {
         var db = try openWaiting(main);
         defer db.deinit();
+        if (std.mem.eql(u8, cut, "cut")) db.cwal_conn.?.autocheckpoint = 1;
         try db.beginPreparable(.{ .writes = &.{.main} });
         try db.exec(dead_row);
         _ = try db.prepareTransaction(xid);
@@ -2130,7 +2134,7 @@ const RollbackCase = struct {
         const env: []const [2][]const u8 = &.{ .{ "CWAL_KILL", case.point }, .{ "CWAL_MUTATE", mutation } };
         try expectKilled(switch (case.died) {
             .commit => try cwal_child.spawn(dieInRecovery, .{main}, .{ .env = env }),
-            .prepare => try cwal_child.spawn(dieInPrepare, .{main}, .{ .env = env }),
+            .prepare => try cwal_child.spawn(dieInPrepare, .{ main, if (case.cut) "cut" else "" }, .{ .env = env }),
         });
         if (case.rebuilt) {
             var child = try cwal_child.spawn(tearMainHeader, .{main}, .{});
@@ -2194,7 +2198,14 @@ fn rollbackDeaths(died: Died) !void {
     for (rollback_points) |point| {
         for ([_]bool{ false, true }) |restarted| {
             for ([_]Next{ .new, .open, .closed }) |next| {
-                try (RollbackCase{ .died = died, .point = point, .next = next, .restarted = restarted }).expectNone();
+                for ([_]bool{ false, true }) |cut| {
+                    if (cut and died == .commit) continue;
+                    const case: RollbackCase = .{ .died = died, .point = point, .next = next, .restarted = restarted, .cut = cut };
+                    // A small prepare's frames stay: that rollback has no cut.
+                    if (died == .prepare and !cut and std.mem.eql(u8, point, "fence-truncated-m0")) {
+                        try std.testing.expectError(error.PointNotReached, case.run(""));
+                    } else try case.expectNone();
+                }
             }
         }
     }
@@ -2213,7 +2224,10 @@ test "#305: a wal-index rebuilt between a rollback's header and its WAL cut star
     for ([_]Died{ .commit, .prepare }) |died| {
         for ([_]bool{ false, true }) |restarted| {
             for ([_]Next{ .new, .open }) |next| {
-                try (RollbackCase{ .died = died, .point = "fence-published-m0", .next = next, .restarted = restarted, .rebuilt = true }).expectNone();
+                for ([_]bool{ false, true }) |cut| {
+                    if (cut and died == .commit) continue;
+                    try (RollbackCase{ .died = died, .point = "fence-published-m0", .next = next, .restarted = restarted, .rebuilt = true, .cut = cut }).expectNone();
+                }
             }
         }
     }
@@ -2222,7 +2236,7 @@ test "#305: a wal-index rebuilt between a rollback's header and its WAL cut star
 test "#305 mutation rollback-cut-first: a new handle cannot open the set" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]Died{ .commit, .prepare }) |died| {
-        const case: RollbackCase = .{ .died = died, .point = "fence-truncated-m0", .next = .new };
+        const case: RollbackCase = .{ .died = died, .point = "fence-truncated-m0", .next = .new, .cut = died == .prepare };
         const err = try case.run("rollback-cut-first");
         std.debug.print("rollback-cut-first, {s}: {s}\n", .{ @tagName(died), if (err) |e| @errorName(e) else "not caught" });
         try std.testing.expect(err != null);

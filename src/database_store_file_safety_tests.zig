@@ -15,6 +15,7 @@ const Set = @import("database_moved_store_tests.zig").Set;
 const replication = @import("replication.zig");
 const standby_tests = if (cwal_set.available) @import("replication_standby_tests.zig") else struct {};
 const relocate_tests = @import("database_relocate_tests.zig");
+const export_tests = if (cwal_set.available) @import("replication_export_tests.zig") else struct {};
 
 const Database = zova.Database;
 const StoreMove = zova.StoreMove;
@@ -3828,4 +3829,221 @@ test "#631 #791 mutation relocation-shares-set: an open uses a changed store bef
         other_open = false;
         try testing.expectEqual(.failed, outcome);
     }
+}
+
+const leftover_xid: zova.PreparedXid = @splat(0x55);
+
+/// A child's body: an aborted prepare over main and the object store leaves
+/// its frames as all that the store's WAL has (#555), then every handle dies.
+fn leaveFramesAndDie(main: [:0]const u8, source: bool) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    if (source) try db.enableReplication(.{});
+    try putLarge(&db, 40);
+    _ = try db.checkpoint(.truncate);
+    try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .object, .name = "default" } } } });
+    try db.exec("insert into t values (99)");
+    try putLarge(&db, 41);
+    _ = try db.putObject("undecided");
+    _ = try db.prepareTransaction(leftover_xid);
+    if ((try db.resolvePrepared(leftover_xid, .abort)).outcome != .aborted) return error.TestUnexpectedResult;
+    return die();
+}
+
+/// The store's WAL has frames.
+fn expectLeftovers(set: *Set) !void {
+    const stat = try set.tmp.dir.statFile(testing.io, try hiddenOrPlainWal(set), .{});
+    try testing.expect(stat.size > 40 * 4096);
+}
+
+/// Nothing of the prepare is there, all else is, and both files take writes.
+fn expectWithoutPrepare(path: [:0]const u8) !void {
+    var db = try Database.open(path);
+    defer db.deinit();
+    try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+    try testing.expect(try db.hasObject(zova.objectId("payload")));
+    {
+        var stmt = try db.prepare("select count(*) from t where x = 99");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        try testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+        var check = try db.prepare("pragma integrity_check");
+        defer check.deinit();
+        try testing.expect(try check.step() == .row);
+        try testing.expectEqualStrings("ok", check.columnText(0));
+    }
+    _ = try db.putObject("after");
+    try testing.expect(try db.hasObject(zova.objectId("after")));
+}
+
+fn relocateLeftovers(source: bool) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(leaveFramesAndDie, .{ set.main, source }, &.{});
+    try expectLeftovers(&set);
+    try touch(&set, "objects.zova");
+    try testing.expectEqual(@as(u32, 1), try acceptObjects(&set));
+    try expectWithoutPrepare(set.main);
+}
+
+test "#555 a changed store whose WAL has only the frames of an aborted prepare is accepted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        errdefer std.debug.print("#555 relocate, replication {}\n", .{source});
+        try relocateLeftovers(source);
+    }
+    // A WAL that cannot be read is taken for one with commits.
+    cwal.fault.fail_tag = "scan-wal";
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = 1;
+    cwal.fault.fail_sticky = true;
+    defer {
+        cwal.fault.fail_tag = null;
+        cwal.fault.fail_at = 0;
+        cwal.fault.fail_sticky = false;
+    }
+    try testing.expectError(error.CommitSetNeedsRepair, relocateLeftovers(false));
+}
+
+test "#555 mutation leftovers-as-commits: the store is refused for frames that are no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("leftovers-as-commits");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, relocateLeftovers(false));
+}
+
+const AfterLeftovers = enum { open, read_only, checkpoint, unbind, backup, compact, enable, disable, drop_lost, moved, bound_elsewhere, salvage };
+
+fn afterLeftovers(what: AfterLeftovers, source: bool) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(leaveFramesAndDie, .{ set.main, source }, &.{});
+    try expectLeftovers(&set);
+    var path = set.main;
+    switch (what) {
+        .open => {},
+        .read_only => {
+            var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+            defer db.deinit();
+            try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+        },
+        .moved => {
+            const moved = try moveObjects(&set);
+            _ = try Database.relocateStores(set.main, &.{.{ .kind = .object, .path = moved }}, .{});
+        },
+        .drop_lost => {
+            // The other store is the lost one.
+            try set.tmp.dir.deleteFile(testing.io, "stores/images.zova");
+            var result = try Database.dropLostStores(a, set.main, &.{.{ .kind = .vector, .name = "images" }}, .{ .confirm_data_loss = true });
+            result.deinit(a);
+        },
+        .salvage => {
+            var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.bundledExtensionRegistry());
+            defer db.deinit();
+            try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+            try testing.expect(try db.hasObject(zova.objectId("payload")));
+        },
+        .bound_elsewhere => {
+            // Another database is refused: the store is this one's.
+            const other = try set.path("other.zova");
+            var db = try Database.create(other);
+            defer db.deinit();
+            if (db.bindNamedStore(.object, "taken", set.objects)) |_| return error.TestUnexpectedResult else |_| {}
+        },
+        else => {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            switch (what) {
+                .checkpoint => _ = try db.checkpoint(.truncate),
+                .unbind => {
+                    try db.unbindNamedStore(.object, "default");
+                    // The slot is free only after a cut without the store.
+                    if (source) _ = try export_tests.cut(&db);
+                    try db.bindNamedStore(.object, "default", set.objects);
+                },
+                .backup, .compact => {
+                    path = try set.path("copy.zova");
+                    if (what == .backup) try db.backupTo(path, .{}) else try db.compactTo(path, .{});
+                },
+                .enable => try db.enableReplication(.{}),
+                .disable => try db.disableReplication(),
+                else => unreachable,
+            }
+        },
+    }
+    try expectWithoutPrepare(path);
+}
+
+test "#555 what works on a database works the same beside the frames of an aborted prepare" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(AfterLeftovers)) |what| for ([_]bool{ false, true }) |source| {
+        if (what == .enable and source or what == .disable and !source) continue;
+        // A replicating set is never read outside the protocol.
+        if (what == .salvage and source) continue;
+        afterLeftovers(what, source) catch |err| {
+            std.debug.print("#555 {t}, replication {}: {t}\n", .{ what, source, err });
+            return err;
+        };
+    };
+}
+
+/// A second database that binds two stores of the first at each step of a
+/// prepare there: one that the first lists, and one that it gave up.
+const Binder = struct {
+    var other: *Database = undefined;
+    var listed: [:0]const u8 = undefined;
+    var given_up: [:0]const u8 = undefined;
+    var steps: usize = 0;
+    var wrong: ?anyerror = null;
+
+    fn atStep(name: []const u8) void {
+        if (!std.mem.startsWith(u8, name, "prep-") and !std.mem.startsWith(u8, name, "fence-")) return;
+        // Its own bind runs the hook too.
+        cwal.test_delay.point_hook = null;
+        defer cwal.test_delay.point_hook = atStep;
+        bind() catch |err| {
+            std.debug.print("#555 bind at {s}: {t}\n", .{ name, err });
+            if (wrong == null) wrong = err;
+        };
+        steps += 1;
+    }
+
+    fn bind() !void {
+        if (other.bindNamedStore(.object, "listed", listed)) |_| return error.ListedStoreBound else |err| {
+            if (err != error.MemberOwned) return err;
+        }
+        try other.bindNamedStore(.object, "given_up", given_up);
+        try other.unbindNamedStore(.object, "given_up");
+    }
+};
+
+test "#555 a bind's look into a database that prepares finds which stores it lists" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    Binder.listed = set.objects;
+    Binder.given_up = try set.path("given-up.zova");
+    try zova.createObjectStore(Binder.given_up);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try db.bindNamedStore(.object, "given_up", Binder.given_up);
+    try db.unbindNamedStore(.object, "given_up");
+    var other = try Database.create(try set.path("other.zova"));
+    defer other.deinit();
+    Binder.other = &other;
+    Binder.steps = 0;
+    Binder.wrong = null;
+    _ = try db.checkpoint(.truncate);
+    try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .object, .name = "default" } } } });
+    try db.exec("insert into t values (99)");
+    _ = try db.putObject("undecided");
+    {
+        cwal.test_delay.point_hook = Binder.atStep;
+        defer cwal.test_delay.point_hook = null;
+        _ = try db.prepareTransaction(leftover_xid);
+    }
+    if (Binder.wrong) |err| return err;
+    try testing.expect(Binder.steps >= 4);
+    try testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(leftover_xid, .commit)).outcome);
+    try testing.expect(try db.hasObject(zova.objectId("undecided")));
 }
