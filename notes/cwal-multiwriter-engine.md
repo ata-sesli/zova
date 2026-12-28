@@ -412,6 +412,15 @@ every member (*partial*, `partial_flag`) depends on every schema:
   commit can still be completed, so the schema change gives up
   (`Refusal.peer_fence`), recovers it outside its transaction and runs again;
   a declared or prepared commit returns `Busy`, and the next begin recovers it.
+- A dead `begin` transaction no longer names every member, so a single write may
+  first meet its fence in its own commit hook, over a member that it only read.
+  It runs again then. One with `RETURNING` cannot once the caller has its rows,
+  so its read members are checked at its first row (`undoUnfinishedRead`).
+  If the other handle dies after that row, the write fails with
+  `CommitSetBroken`.
+- A statement that runs again calls its functions again. `zova_notify` in a
+  write outside a transaction is therefore held (`notify.Hub.held`) until the
+  outermost write on the connection is saved.
 - What joins an open write is part of its transaction (#828): `joinRead` and
   `reserveAll` compare `schema_gen` too, and `joinImmediate` takes the present
   versions of the members that nothing has read once it holds every
