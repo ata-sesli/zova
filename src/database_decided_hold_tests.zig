@@ -611,7 +611,8 @@ test "#833: a statement that a decided hold refused notifies once" {
         try set.dieResolving(one, .commit, "resolve-before-release");
 
         if (in_transaction) try db.begin();
-        try db.exec("insert into t values (1)");
+        // Outside one, a statement writes one file.
+        try db.exec(if (in_transaction) "insert into t values (1)" else "insert into graph_store.x values (zova_notify('messages', 'p'))");
         if (in_transaction) try db.commit();
         try testing.expectEqual(@as(usize, 0), holds(&db));
         try testing.expectEqual(@as(i64, 1), try count(&db, "graph_store.x"));
