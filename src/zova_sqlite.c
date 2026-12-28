@@ -741,8 +741,8 @@ int zova_loading_schema(sqlite3 *db){
 **
 ** A commit hook always gets SQLITE_ERROR: SQLite has set autoCommit by then.
 ** A rollback hook must not call this function. */
+static void zovaRollbackAll(sqlite3 *db);
 int zova_rollback(sqlite3 *db){
-  Vdbe self;
   int rc = SQLITE_OK;
   sqlite3_mutex_enter(db->mutex);
   /* S2: sqlite3.nVdbeExec, autoCommit. */
@@ -751,37 +751,43 @@ int zova_rollback(sqlite3 *db){
   }else if( db->autoCommit ){
     rc = SQLITE_ERROR;
   }else{
-    /* S4 item 25: stand in for the ROLLBACK statement, which is running and
-    ** counts as a reader. Without it, SQLite would end the read transaction
-    ** of a single open query. S2: sqlite3.pVdbe, nVdbeActive, nVdbeRead;
-    ** struct Vdbe, VDBE_RUN_STATE. */
-    memset(&self, 0, sizeof(self));
-    self.db = db;
-    self.eVdbeState = VDBE_RUN_STATE;
-    self.readOnly = 1;
-    self.bIsReader = 1;
-    self.pVNext = db->pVdbe;
-    if( self.pVNext ) self.pVNext->ppVPrev = &self.pVNext;
-    self.ppVPrev = &db->pVdbe;
-    db->pVdbe = &self;
-    db->nVdbeActive++;
-    db->nVdbeRead++;
-    db->nVdbeExec++;
-    /* The same calls in the same order as OP_AutoCommit. The halt takes the
-    ** statement out of the counts and ends the read transactions that no open
-    ** query needs. It cannot be busy: nothing is left to commit. */
-    sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
-    db->autoCommit = 1;
-    sqlite3VdbeHalt(&self);
-    sqlite3CloseSavepoints(db);
-    db->nVdbeExec--;
-    *self.ppVPrev = self.pVNext;
-    if( self.pVNext ) self.pVNext->ppVPrev = self.ppVPrev;
-    /* As at the end of an API call, but the connection's error stays. */
-    sqlite3OomClear(db);
+    zovaRollbackAll(db);
   }
   sqlite3_mutex_leave(db->mutex);
   return rc;
+}
+
+/* What an OP_AutoCommit that rolls back does. */
+static void zovaRollbackAll(sqlite3 *db){
+  Vdbe self;
+  /* S4 item 25: stand in for the ROLLBACK statement, which is running and
+  ** counts as a reader. Without it, SQLite would end the read transaction
+  ** of a single open query. S2: sqlite3.pVdbe, nVdbeActive, nVdbeRead;
+  ** struct Vdbe, VDBE_RUN_STATE. */
+  memset(&self, 0, sizeof(self));
+  self.db = db;
+  self.eVdbeState = VDBE_RUN_STATE;
+  self.readOnly = 1;
+  self.bIsReader = 1;
+  self.pVNext = db->pVdbe;
+  if( self.pVNext ) self.pVNext->ppVPrev = &self.pVNext;
+  self.ppVPrev = &db->pVdbe;
+  db->pVdbe = &self;
+  db->nVdbeActive++;
+  db->nVdbeRead++;
+  db->nVdbeExec++;
+  /* The same calls in the same order as OP_AutoCommit. The halt takes the
+  ** statement out of the counts and ends the read transactions that no open
+  ** query needs. It cannot be busy: nothing is left to commit. */
+  sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
+  db->autoCommit = 1;
+  sqlite3VdbeHalt(&self);
+  sqlite3CloseSavepoints(db);
+  db->nVdbeExec--;
+  *self.ppVPrev = self.pVNext;
+  if( self.pVNext ) self.pVNext->ppVPrev = self.ppVPrev;
+  /* As at the end of an API call, but the connection's error stays. */
+  sqlite3OomClear(db);
 }
 
 /* A write with rows left to return has made all its changes: a RETURNING
@@ -879,31 +885,137 @@ static void zovaStartsLast(Vdbe *p){
   db->pVdbe = p;
 }
 
-/* The write `p` failed in its first step, and an SQL function that it called
-** may have left a write open (#844). What that write changed goes with `p`'s
-** own changes, and it is lost.
+/* A statement inside `zova_step`, and the one whose SQL function runs it. */
+typedef struct ZovaStep ZovaStep;
+struct ZovaStep {
+  Vdbe *p;
+  ZovaStep *pOuter;
+  /* It is a write in its first step, the only one that changes anything. */
+  u8 starts;
+  /* It started in autocommit mode, with no other statement that reads or
+  ** writes: everything in the transaction was written since. */
+  u8 alone;
+  /* One of its functions began a transaction, and it is not over. */
+  u8 began;
+  /* `zovaSavepoints` gave it a savepoint that SQLite did not provide for. */
+  u8 given;
+};
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) ZovaStep *zovaSteps = 0;
+#else
+static __thread ZovaStep *zovaSteps = 0;
+#endif
+
+/* Whether a write that waits for its function needs a savepoint for what the
+** function writes. One that is `alone` does not (`zovaWriteFailed`). */
+static int zovaNeedsSavepoint(const ZovaStep *pStep, const sqlite3 *db){
+  Vdbe *p = pStep->p;
+  return p->db==db && pStep->starts && !pStep->alone && p->eVdbeState==VDBE_RUN_STATE;
+}
+
+/* A write is about to start inside `pStep`, by an SQL function. If a write that
+** waits fails, everything that its functions wrote must go with it, in every
+** file (#844, #857). SQLite gives a write no savepoint if it changes a single
+** row, and has the savepoint only in the files that the write itself changes.
+** So every write that waits gets one here if it has none, the outermost first,
+** as `OP_Transaction` does it. It has changed nothing yet: SQLite gives a
+** savepoint to every write that can fail after its first change, and one that
+** calls a function can. */
+static int zovaSavepoints(ZovaStep *pStep, sqlite3 *db){
+  Vdbe *p;
+  int rc;
+  int i;
+  if( pStep==0 ) return SQLITE_OK;
+  rc = zovaSavepoints(pStep->pOuter, db);
+  if( rc!=SQLITE_OK || !zovaNeedsSavepoint(pStep, db) ) return rc;
+  p = pStep->p;
+  if( p->iStatement!=0 ) return SQLITE_OK;
+  db->nStatement++;
+  p->iStatement = db->nSavepoint + db->nStatement;
+  pStep->given = !p->usesStmtJournal;
+  p->usesStmtJournal = 1;
+  p->nStmtDefCons = db->nDeferredCons;
+  p->nStmtDefImmCons = db->nDeferredImmCons;
+  rc = sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, p->iStatement-1);
+  for(i=0; i<db->nDb && rc==SQLITE_OK; i++){
+    Btree *pBt = db->aDb[i].pBt;
+    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ) rc = sqlite3BtreeBeginStmt(pBt, p->iStatement);
+  }
+  if( rc!=SQLITE_OK ) sqlite3Error(db, rc);
+  return rc;
+}
+
+/* `sqlite3_step` for the first step of a write inside another one. With a
+** savepoint of its own, `OP_Transaction` opens the savepoints of the writes
+** that wait in every file that this one changes, before it changes it.
+** SQLite's own loop would forget that when it prepares the statement again. */
+static int zovaStepInside(Vdbe *p){
+  sqlite3 *db = p->db;
+  int uses = p->usesStmtJournal;
+  int nRetry = 0;
+  int rc;
+  while( 1 ){
+    int savedPc;
+    p->usesStmtJournal = 1;
+    rc = sqlite3Step(p);
+    if( rc!=SQLITE_SCHEMA || nRetry++>=SQLITE_MAX_SCHEMA_RETRY ) break;
+    savedPc = p->pc;
+    rc = sqlite3Reprepare(p);
+    if( rc!=SQLITE_OK ){
+      const char *zErr = (const char*)sqlite3_value_text(db->pErr);
+      sqlite3DbFree(db, p->zErrMsg);
+      if( !db->mallocFailed ){
+        p->zErrMsg = sqlite3DbStrDup(db, zErr);
+        p->rc = rc = sqlite3ApiExit(db, rc);
+      }else{
+        p->zErrMsg = 0;
+        p->rc = rc = SQLITE_NOMEM_BKPT;
+      }
+      break;
+    }
+    uses = p->usesStmtJournal;
+    sqlite3_reset((sqlite3_stmt*)p);
+    if( savedPc>=0 ) p->minWriteFileFormat = 254;
+  }
+  /* Its next run may be by itself. */
+  if( p->eVdbeState!=VDBE_RUN_STATE ) p->usesStmtJournal = uses;
+  return rc;
+}
+
+/* The write of `pStep` failed in its first step. What its functions wrote goes
+** with its own changes (#844).
 **
-** If `p` started `alone`, in autocommit mode and with no other statement that
-** reads or writes, it has no savepoint: SQLite counts on rolling the whole
-** transaction back, but does so only when no other write is open. So this
-** does it: everything in the transaction was written since `p` started. If
-** `p` had a savepoint, SQLite has undone it, with the function's
-** writes. OR FAIL keeps what is written, and OR ROLLBACK keeps SQLite's
-** rule. */
-static void zovaWriteFailed(Vdbe *p, int alone){
+** SQLite has undone its savepoint, if it has one. If it started `alone` it has
+** none: SQLite counts on rolling the whole transaction back, but does so only
+** when no other write is open and the transaction is still the write's own. So
+** this does it. The writes that its functions left open are lost.
+**
+** If a function began a transaction, that goes as well, with every write that
+** is open: what the caller does next would otherwise run in it unnoticed.
+** Returns 1 then.
+**
+** OR FAIL keeps what is written, and OR ROLLBACK keeps SQLite's rule. */
+static int zovaWriteFailed(ZovaStep *pStep, int keep){
+  Vdbe *p = pStep->p;
   sqlite3 *db = p->db;
   Vdbe *pOpen;
   int primary = p->rc & 0xff;
   int special = primary==SQLITE_NOMEM || primary==SQLITE_IOERR || primary==SQLITE_INTERRUPT || primary==SQLITE_FULL;
-  if( p->eVdbeState!=VDBE_HALT_STATE || primary==SQLITE_OK || db->nVdbeWrite==0 ) return;
-  if( !special && p->errorAction!=OE_Abort ) return;
-  if( alone && db->autoCommit ){
-    sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
-    sqlite3CloseSavepoints(db);
-  }else if( (alone || !p->usesStmtJournal) && sqlite3_txn_state(db, 0)==SQLITE_TXN_WRITE ){
-    return;
+  if( p->eVdbeState!=VDBE_HALT_STATE || primary==SQLITE_OK ) return 0;
+  if( !special && p->errorAction!=OE_Abort ) return 0;
+  if( pStep->began && keep!=6 ){
+    if( !db->autoCommit ) zovaRollbackAll(db);
+    for(pOpen=db->pVdbe; pOpen; pOpen=pOpen->pVNext) zovaWriteLost(pOpen);
+    return 1;
+  }
+  if( db->nVdbeWrite==0 ) return 0;
+  if( pStep->alone && db->autoCommit ){
+    zovaRollbackAll(db);
+  }else if( (pStep->alone || !p->usesStmtJournal) && sqlite3_txn_state(db, 0)==SQLITE_TXN_WRITE ){
+    return 0;
   }
   for(pOpen=db->pVdbe; pOpen && pOpen!=p; pOpen=pOpen->pVNext) zovaWriteLost(pOpen);
+  return 0;
 }
 
 /* `sqlite3_step`, except that
@@ -913,8 +1025,10 @@ static void zovaWriteFailed(Vdbe *p, int alone){
 **   (#841);
 ** - an open write fails once a failure has rolled back what it wrote
 **   (`zova_writes_lost`);
-** - a write that fails takes the writes with it that its SQL functions left
-**   open (#844, `zovaWriteFailed`);
+** - a write that fails takes everything with it that its SQL functions wrote
+**   (#844, #857: `zovaSavepoints`, `zovaWriteFailed`). `*pBegan`, unless null,
+**   is 1 if that includes a transaction that a function began, and 2 if such a
+**   transaction goes on;
 ** - a BEGIN keeps the number of open statement savepoints (#839). SQLite sets
 **   it to 0 there, also while a statement in autocommit mode has one open.
 **   That statement's savepoint would then stay behind, and a later statement
@@ -931,17 +1045,20 @@ static void zovaWriteFailed(Vdbe *p, int alone){
 **
 ** For tests, `keep` 1 leaves the first out, 2 lets a write that gave its
 ** savepoint up fail and keep its rows, 3 leaves the second out, and 4 the
-** third. */
-int zova_step(sqlite3_stmt *pStmt, int keep){
+** third. 5 leaves only its savepoints out, and 6 keeps the transaction that a
+** function began. */
+int zova_step(sqlite3_stmt *pStmt, int keep, int *pBegan){
   Vdbe *p = (Vdbe*)pStmt;
   sqlite3 *db;
   int nStatement;
   int autoCommit;
   int writing;
-  int starts;
-  int alone;
+  int inside = 0;
+  ZovaStep step;
+  ZovaStep *pStep;
   int rc = SQLITE_OK;
   int i;
+  if( pBegan ) *pBegan = 0;
   if( p==0 || p->db==0 ) return sqlite3_step(pStmt);
   db = p->db;
   sqlite3_mutex_enter(db->mutex);
@@ -955,10 +1072,18 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   }
   /* S4 item 27: a statement that has returned a row has a result row until
   ** it ends, and one inside its first step has none. */
-  starts = !p->readOnly && p->eVdbeState!=VDBE_RUN_STATE;
-  if( starts && db->nVdbeWrite>0 ){
+  step.p = p;
+  step.pOuter = zovaSteps;
+  step.starts = !p->readOnly && p->eVdbeState!=VDBE_RUN_STATE;
+  step.began = 0;
+  step.given = 0;
+  if( step.starts && db->nVdbeWrite>0 ){
     if( keep!=1 ) rc = zovaGiveUpSavepoints(db, keep);
     zovaStartsLast(p);
+    if( rc==SQLITE_OK && keep!=4 && keep!=5 ){
+      for(pStep=zovaSteps; pStep; pStep=pStep->pOuter) inside |= zovaNeedsSavepoint(pStep, db);
+      if( inside ) rc = zovaSavepoints(zovaSteps, db);
+    }
   }
   /* S2: sqlite3.nStatement, autoCommit; Vdbe.aOp, nOp. S4 item 26: only the
   ** statement's own OP_AutoCommit decides. A function that this statement
@@ -967,13 +1092,27 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   nStatement = db->nStatement;
   writing = db->nVdbeWrite>0 && sqlite3_txn_state(db, 0)==SQLITE_TXN_WRITE;
   /* S4 item 29: when OP_Transaction gives a statement a savepoint. */
-  alone = autoCommit && db->nVdbeRead==0;
+  step.alone = autoCommit && db->nVdbeRead==0;
   if( rc==SQLITE_OK ){
-    rc = sqlite3_step(pStmt);
-    if( starts && keep!=4 && rc!=SQLITE_ROW && rc!=SQLITE_DONE ) zovaWriteFailed(p, alone);
+    zovaSteps = &step;
+    rc = inside ? zovaStepInside(p) : sqlite3_step(pStmt);
+    zovaSteps = step.pOuter;
+    if( pBegan && step.began ) *pBegan = 2;
+    if( step.starts && keep!=4 && rc!=SQLITE_ROW && rc!=SQLITE_DONE && zovaWriteFailed(&step, keep) && pBegan ) *pBegan = 1;
+    if( step.given && p->eVdbeState!=VDBE_RUN_STATE ) p->usesStmtJournal = 0;
     if( keep!=1 && rc==SQLITE_ROW && p->iStatement && db->nVdbeExec>0 && zovaWriteCalls(p) ){
       int rc2 = zovaGiveUpSavepoint(p, keep);
       if( rc2!=SQLITE_OK ) rc = rc2;
+    }
+  }
+  /* The writes that wait for the function that ran this one learn that it began
+  ** a transaction, or rolled one back. After that, everything in the
+  ** transaction was written since they started. */
+  if( autoCommit!=db->autoCommit && rc==SQLITE_DONE ){
+    for(pStep=zovaSteps; pStep; pStep=pStep->pOuter){
+      if( pStep->p->db!=db ) continue;
+      pStep->began = autoCommit;
+      if( !autoCommit ) pStep->alone = 1;
     }
   }
   if( autoCommit && !db->autoCommit && db->nVdbeWrite>0 ){
@@ -1004,7 +1143,7 @@ int zova_exec(sqlite3 *db, const char *zSql, int keep){
     rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zSql);
     /* No statement: a comment or white space. */
     if( rc!=SQLITE_OK || pStmt==0 ) continue;
-    while( zova_step(pStmt, keep)==SQLITE_ROW ){}
+    while( zova_step(pStmt, keep, 0)==SQLITE_ROW ){}
     rc = sqlite3_finalize(pStmt);
   }
   sqlite3_mutex_leave(sqlite3_db_mutex(db));

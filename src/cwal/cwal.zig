@@ -6589,7 +6589,7 @@ pub const Conn = struct {
     }
 
     fn stepKept(stmt: *c.sqlite3_stmt) c_int {
-        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt, keepsSavepoints());
+        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt, keepsSavepoints(), null);
     }
 
     /// Finalize the statements `stepCached` keeps (before the connection
@@ -14993,7 +14993,7 @@ extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) vo
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
 /// may start beside an open write (#839).
-extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int, began: ?*c_int) c_int;
 extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or

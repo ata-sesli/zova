@@ -102,7 +102,7 @@ ITEMS = [
     ("struct", "FuncDef", "S2: funcFlags"),
     ("macro", "SQLITE_FUNC_BUILTIN", "S2, S4.17"),
     ("function", "sqlite3FinishCoding", "S4.16, S4.27"),
-    ("opcode", "OP_Transaction", "S4.16, S4.21, S4.29"),
+    ("opcode", "OP_Transaction", "S4.16, S4.21, S4.29, S4.30"),
     ("function", "sqlite3VdbeLinkSubProgram", "S4.17"),
     ("function", "sqlite3CreateFunc", "S4.17"),
     # Savepoints (#732): whether a RELEASE ends the transaction.
@@ -123,14 +123,22 @@ ITEMS = [
     ("function", "checkActiveVdbeCnt", "S4.25"),
     # A BEGIN beside an open write (#839): the statement savepoints' count.
     ("function", "vdbeCloseStatement", "S4.26, S4.27"),
-    ("function", "sqlite3VdbeCloseStatement", "S1, S4.27"),
+    ("function", "sqlite3VdbeCloseStatement", "S1, S4.27, S4.30"),
     ("function", "sqlite3Error", "S1"),
     ("opcode", "OP_ResultRow", "S4.27"),
     ("function", "sqlite3Step", "S4.27: Vdbe.pResultRow; S4.28"),
     ("function", "sqlite3VdbeReset", "S4.27: Vdbe.pResultRow; S4.28"),
-    ("function", "sqlite3VdbeMakeReady", "S4.28: Vdbe.usesStmtJournal, expired"),
+    ("function", "sqlite3VdbeMakeReady", "S4.28: Vdbe.usesStmtJournal, expired; S4.30"),
     ("macro", "OE_Fail", "S2, S4.28"),
     ("macro", "OE_Abort", "S2, S4.29"),
+    # What a write's functions change (#844, #857).
+    ("function", "sqlite3_step", "S4.30: zovaStepInside repeats its loop"),
+    ("function", "sqlite3VdbeAddFunctionCall", "S4.30"),
+    ("function", "sqlite3VtabSavepoint", "S1, S4.30"),
+    ("function", "sqlite3VtabBegin", "S4.30"),
+    ("function", "sqlite3BtreeBeginStmt", "S1, S4.30"),
+    ("function", "sqlite3PagerOpenSavepoint", "S4.30"),
+    ("function", "pagerOpenSavepoint", "S4.30"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

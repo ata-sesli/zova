@@ -486,7 +486,7 @@ extern fn zova_has_savepoint(db: *c.sqlite3, name: [*:0]const u8) c_int;
 /// savepoint of an open write cannot be mistaken for another statement's
 /// (#839 and #841, `zova_sqlite.c`). A test sets `keep` to take a part of the
 /// second fix out.
-extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int, began: ?*c_int) c_int;
 extern fn zova_exec(db: *c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
 
 /// After a call that returned `rc`: if it rolled everything back, the writes
@@ -494,12 +494,15 @@ extern fn zova_exec(db: *c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
 extern fn zova_writes_lost(db: *c.sqlite3, writing: c_int, rc: c_int) void;
 
 fn keepsSavepoints() c_int {
-    return if (mutated("open-write-savepoint-kept")) 1 else if (mutated("open-write-fails-alone")) 2 else if (mutated("open-write-loss-unnoticed")) 3 else if (mutated("function-write-kept")) 4 else 0;
+    return if (mutated("open-write-savepoint-kept")) 1 else if (mutated("open-write-fails-alone")) 2 else if (mutated("open-write-loss-unnoticed")) 3 else if (mutated("function-write-kept")) 4 else if (mutated("function-write-saved-alone")) 5 else if (mutated("function-transaction-kept")) 6 else 0;
 }
 
-fn stepRaw(statement: *c.sqlite3_stmt) c_int {
+/// `began` tells about a transaction that an SQL function of the statement
+/// began: 1 if it was rolled back with the statement, 2 if it is open.
+fn stepRaw(statement: *c.sqlite3_stmt, began: *c_int) c_int {
+    began.* = 0;
     if (mutated("open-write-savepoint-forgotten")) return c.sqlite3_step(statement);
-    return zova_step(statement, keepsSavepoints());
+    return zova_step(statement, keepsSavepoints(), began);
 }
 
 fn execRaw(db: *c.sqlite3, sql: [:0]const u8) c_int {
@@ -1746,6 +1749,7 @@ pub const Statement = struct {
         // A call inside this statement failed and rolled back everything.
         var abandoned = false;
         const asked_ends = if (co) |coord| coord.asked_ends else 0;
+        var began: c_int = 0;
         if (joins and starts) if (co) |coord| if (try coord.join_statement(coord.context, self.handle)) return .done;
         const rc = while (true) {
             if (starts and !in_transaction) {
@@ -1764,7 +1768,7 @@ pub const Statement = struct {
                 const frame: Running = .{ .statement = self.handle, .outer = running };
                 running = &frame;
                 defer running = frame.outer;
-                break :blk stepRaw(self.handle);
+                break :blk stepRaw(self.handle, &began);
             };
             if (co) |coord| coord.depth -= 1;
             if (owesRollback(connection_handle)) {
@@ -1851,6 +1855,13 @@ pub const Statement = struct {
             if (result) |_| result = err else |_| {}
         };
         if (result == error.Conflict and !lost) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
+        // So is one that a function of this statement began: the caller may
+        // believe that it is open.
+        if (began == 1 or (began == 2 and abandoned)) {
+            others.* = .undone;
+            if (observerOf(connection_handle)) |observer| observer.ended(observer.context, false);
+            if (co) |coord| if (!mutated("function-transaction-forgotten")) coord.conflict(coord.context, true);
+        }
         // SQLite rolled back the caller's whole transaction, as it does after
         // an I/O error, for lack of memory or disk space, or when a write is
         // interrupted. What follows must not be saved without what came

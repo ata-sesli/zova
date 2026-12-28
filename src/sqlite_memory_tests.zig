@@ -218,10 +218,38 @@ const more_calls = [_]Call{
             }
         }.undo,
     },
+    // Of one row and of two: SQLite gives a savepoint only to the second.
+    calling("a function that writes, for a row", "insert into t(id, x) values (2, also())"),
+    calling("a function that writes, for two rows", "insert into t(id, x) values (2, 'two'), (3, also())"),
     returning("returning, read to its end", .done),
     returning("returning, reset", .reset),
     returning("returning, finalized", .finalize),
 };
+
+/// A write whose SQL function writes too, on a set to another file.
+fn calling(name: []const u8, comptime sql: [:0]const u8) Call {
+    return .{
+        .name = name,
+        .run = struct {
+            fn run(db: *Database) !void {
+                also_db = db;
+                try db.exec(sql);
+            }
+        }.run,
+        .undo = struct {
+            fn undo(db: *Database) !void {
+                try db.exec("delete from t where id in (2, 3); delete from s");
+            }
+        }.undo,
+    };
+}
+
+var also_db: *Database = undefined;
+
+fn also(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+    also_db.exec("insert into s values (1); insert into s values (2)") catch return c.sqlite3_result_error(context, "the function could not write", -1);
+    c.sqlite3_result_int(context, 1);
+}
 
 /// A write whose rows the caller reads one by one, and how it ends.
 fn returning(name: []const u8, comptime end: enum { done, reset, finalize }) Call {
@@ -308,6 +336,7 @@ const Sweep = struct {
         var a = try Database.open(paths[0]);
         errdefer a.deinit();
         try a.exec("pragma cache_size = 10");
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_create_function_v2(a.sqlite_db.handle, "also", 0, c.SQLITE_UTF8, null, also, null, null, null));
         return .{ .paths = paths, .templates = templates, .a = a, .b = try Database.open(paths[0]) };
     }
 
@@ -480,7 +509,7 @@ const Sweep = struct {
         const stride: usize = if (std.c.getenv("ZOVA_MEMORY_STRIDE")) |text| try std.fmt.parseInt(usize, std.mem.span(text), 10) else 29;
         var offset: usize = 0;
         for (calls ++ more_calls, 0..) |call, i| for ([_]bool{ false, true }) |query| for ([_]bool{ false, true }) |warm| for (std.enums.values(Around)) |around| {
-            const sql = i == 0 or i >= calls.len and (std.mem.startsWith(u8, call.name, "returning") or std.mem.startsWith(u8, call.name, "update"));
+            const sql = i == 0 or i >= calls.len and (std.mem.startsWith(u8, call.name, "returning") or std.mem.startsWith(u8, call.name, "update") or std.mem.startsWith(u8, call.name, "a function"));
             // Zova's own calls want a transaction beside an open query.
             if (query and around == .none and !sql) continue;
             // The suite runs those on one file.
@@ -545,6 +574,7 @@ fn sweepSet(split: bool) !void {
             _ = try db.splitVectorStore(paths[2]);
             _ = try db.splitGraphStore(paths[3]);
         }
+        try db.sqlite_db.exec(if (split) "create table vector_store.s(x)" else "create table s(x)");
     }
     const files = paths[0..if (split) 4 else 1];
     var templates: [4][]const u8 = undefined;

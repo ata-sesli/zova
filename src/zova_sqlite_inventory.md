@@ -62,6 +62,9 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3OomClear` | 32331 | `zova_rollback`: clear a failed allocation, as the end of an API call does, but keep the error that the application can read |
 | `sqlite3VdbeCloseStatement(p, SAVEPOINT_RELEASE)` | 91139 | `zova_step` (#841, S4 item 27): close an open write's savepoint in the b-trees and virtual tables |
 | `sqlite3Error` | 36518 | `zova_step`: the error of a savepoint that could not be closed |
+| `sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, n)` | 162994 | `zova_step` (#844, S4 item 30): tell the virtual tables about a savepoint |
+| `sqlite3BtreeBeginStmt` | 77812 | `zova_step` (#844): open a write's savepoint in a b-tree |
+| `sqlite3Step`, `sqlite3Reprepare`, `sqlite3ApiExit`, `sqlite3DbStrDup`, `sqlite3DbFree` | 94459, 148792 | `zova_step` (#844): the loop of `sqlite3_step` for a function's write |
 
 `sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
 not used: the pager's count is authoritative after writes past the end.
@@ -98,6 +101,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3` fields `nStatement`, `autoCommit`; `struct Vdbe` fields `db`, `aOp`, `nOp` | 18799, 24730 | `zova_step` (#839): the open statement savepoints, and whether a statement is a `BEGIN` (S4 item 26) |
 | `struct sqlite3` fields `nSavepoint`, `nVdbeWrite`, `nVdbeExec`, `pVdbe`; `struct Vdbe` fields `iStatement`, `pResultRow`, `readOnly`, `eVdbeState`, `pVNext`, `usesStmtJournal`, `expired`; `VDBE_RUN_STATE` | 18678, 24730 | `zova_step` (#841): the open writes that wait between two rows, and their savepoints (S4 items 27 and 28) |
 | `struct sqlite3` fields `autoCommit`, `nVdbeRead`, `nVdbeWrite`, `pVdbe`; `struct Vdbe` fields `ppVPrev`, `pVNext`, `eVdbeState`, `rc`, `errorAction`, `usesStmtJournal`; `VDBE_HALT_STATE`, `OE_Abort` | 18678, 24730 | `zova_step` (#844): how a write that failed was undone, and which open writes started after it (S4 item 29) |
+| `struct sqlite3` fields `nDb`, `aDb`, `nStatement`, `nSavepoint`, `nDeferredCons`, `nDeferredImmCons`, `pErr`, `mallocFailed`; `struct Vdbe` fields `iStatement`, `usesStmtJournal`, `nStmtDefCons`, `nStmtDefImmCons`, `pc`, `zErrMsg`, `minWriteFileFormat`; `SQLITE_MAX_SCHEMA_RETRY` | 18678, 24730, 24298 | `zova_step` (#844, #857): a savepoint for what the functions of a write change (S4 item 30) |
 | `struct Vdbe` fields `rc`, `errorAction`, `nChange`, `changeCntOn`; `OE_Fail` | 24730 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28) |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
@@ -312,6 +316,19 @@ S1 functions.
     `sqlite3.pVdbe` lists the statements from the newest to the oldest, by when
     they were prepared. SQLite only walks the list, so `zova_step` can move a
     write to its front.
+30. A write that changes one row gets no savepoint, since it can only fail
+    before its change, and `OP_Transaction` opens a savepoint only in the files
+    that the statement changes. What an SQL function wrote before the failure
+    then stays (#844, #857). `sqlite3VdbeAddFunctionCall` counts a call as a
+    possible failure, so a write that has changed a row before it calls a
+    function has a savepoint already. `sqlite3VdbeMakeReady` alone sets
+    `usesStmtJournal`, from the compiled statement. So `zova_step` can give a
+    write that waits for its function a savepoint late, as `OP_Transaction`
+    does, and set `usesStmtJournal` for the function's own write. Its
+    `OP_Transaction` opens every missing savepoint below its own in each file
+    (`sqlite3PagerOpenSavepoint`), and `sqlite3VtabBegin` tells a virtual table
+    that joins later. `zovaStepInside` repeats the loop of `sqlite3_step`,
+    which would prepare the statement again without the flag.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

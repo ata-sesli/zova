@@ -991,13 +991,21 @@ transaction. Outside one, on any database:
   next step, or when you close it: with `Conflict` on database files and with an
   SQL error in memory, or with `Interrupt` while the interrupt still holds. What
   you write after the failure is saved.
-- **A write that fails takes the writes with it that its functions left open.**
-  An SQL function can start a write with `RETURNING` and return while that write
-  still has rows left. If the statement that called the function then fails, all
-  that both wrote is undone, and the function's write fails as above, at its
-  next step or when you close it. A write that was open before keeps its rows,
-  and the next statement works as usual. After `INSERT OR FAIL` and
-  `RAISE(FAIL)`, the rows from before the failure stay, also the function's.
+- **A write that fails takes with it what its SQL functions wrote.** An SQL
+  function can write to the database itself. If the statement that called it
+  then fails, everything the function wrote is undone as well, in the main
+  database, in every store and in `TEMP` tables. A transaction of yours stays
+  open, with what was written before, and so does a write that was open before.
+  This includes rows that a function adds to a log: to keep them, write them
+  after the statement has failed.
+  - If the function's write still has rows left to return, it is undone too,
+    and fails as above, at its next step or when you close it.
+  - If the function began a transaction, that is rolled back too, with every
+    write that is open. On database files, every statement then fails with
+    `Conflict` until you call `rollback()`. In memory, no transaction is open.
+  - `INSERT OR FAIL` and `RAISE(FAIL)` undo nothing. The rows from before the
+    failure stay, so do all rows that the function wrote, and a transaction
+    that it began is still open.
 
 On a CWAL set, also:
 

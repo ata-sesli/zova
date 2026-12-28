@@ -292,3 +292,382 @@ test "#844: outside a transaction, nothing is told of rows that were undone" {
         try std.testing.expectEqual(@as(usize, if (beside == .transaction) 3 else 1), try delivered(place, beside, inner));
     };
 }
+
+/// A file, or the TEMP database.
+const Where = enum {
+    main,
+    temp,
+    store,
+
+    fn prefix(self: Where) []const u8 {
+        return switch (self) {
+            .main => "main.",
+            .temp => "temp.",
+            .store => "vector_store.",
+        };
+    }
+};
+
+/// How the outer write fails.
+const Fails = enum {
+    /// One row: SQLite itself gives such a write no savepoint.
+    one_row,
+    rows,
+    function,
+    or_fail,
+
+    fn sql(self: Fails) []const u8 {
+        return switch (self) {
+            .one_row => "insert into $o values (w())",
+            .rows => "insert into $o values (20), (20 + w()), (1)",
+            .function => "update $o set id = 5 + w() where id = 1",
+            .or_fail => "insert or fail into $o values (20), (20 + w()), (1)",
+        };
+    }
+};
+
+/// What the function does.
+const Writes = enum {
+    ordinary,
+    full_text,
+    /// It leaves the statement open.
+    open,
+    /// With a statement that SQLite has to prepare again first.
+    stale,
+    /// Two writes, each to another file.
+    both,
+    /// Its write calls a function that writes.
+    deep,
+};
+
+/// `text` with `$o` for the outer write's file and `$f` for the function's.
+fn placed(text: []const u8, outer: Where, inner: Where, buffer: *[400]u8) ![:0]const u8 {
+    var out = std.Io.Writer.fixed(buffer);
+    var at: usize = 0;
+    while (at < text.len) : (at += 1) {
+        if (text[at] != '$') {
+            try out.writeByte(text[at]);
+            continue;
+        }
+        at += 1;
+        try out.print("{s}{c}", .{ (if (text[at] == 'o') outer else inner).prefix(), text[at] });
+    }
+    try out.writeByte(0);
+    return buffer[0 .. out.end - 1 :0];
+}
+
+const Files = struct {
+    db: *zova.Database,
+    outer: Where,
+    inner: Where,
+    writes: Writes,
+    fails: Fails,
+    open: ?sqlite.Statement = null,
+    stale: ?sqlite.Statement = null,
+    calls: usize = 0,
+    failed: ?anyerror = null,
+
+    fn run(self: *Files, text: []const u8) !void {
+        var buffer: [400]u8 = undefined;
+        try self.db.exec(try placed(text, self.outer, self.inner, &buffer));
+    }
+
+    fn prepare(self: *Files, text: []const u8) !sqlite.Statement {
+        var buffer: [400]u8 = undefined;
+        return self.db.prepare(try placed(text, self.outer, self.inner, &buffer));
+    }
+
+    fn number(self: *Files, text: []const u8) !i64 {
+        var statement = try self.prepare(text);
+        defer statement.finalize() catch {};
+        try std.testing.expectEqual(.row, try statement.step());
+        return statement.columnInt64(0);
+    }
+
+    fn call(self: *Files) !void {
+        self.calls += 1;
+        if (self.calls > 1) return;
+        switch (self.writes) {
+            .ordinary => try self.run("insert into $f values (50)"),
+            .full_text => try self.run("insert into $ft values ('function wrote')"),
+            .open => {
+                self.open = try self.prepare("insert into $f values (50), (51) returning id");
+                try std.testing.expectEqual(.row, try self.open.?.step());
+            },
+            .stale => try std.testing.expectEqual(.done, try self.stale.?.step()),
+            .both => {
+                try self.run("insert into $f values (50)");
+                try self.run("insert into $o2 values (50)");
+                try self.run("insert into $ft values ('function wrote')");
+            },
+            .deep => try self.run("insert into $f values (50 + deeper())"),
+        }
+    }
+
+    fn w(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+        const self: *Files = @ptrCast(@alignCast(c.sqlite3_user_data(context)));
+        self.call() catch |err| {
+            self.failed = err;
+        };
+        if (self.fails == .function) return c.sqlite3_result_error(context, "the function fails", -1);
+        c.sqlite3_result_int(context, 1);
+    }
+
+    fn deeper(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+        const self: *Files = @ptrCast(@alignCast(c.sqlite3_user_data(context)));
+        self.run("insert into $ft values ('function wrote')") catch |err| {
+            self.failed = err;
+        };
+        c.sqlite3_result_int(context, 0);
+    }
+};
+
+/// Whether each file holds what the rule asks for. If so, `one` is as before.
+fn everywhere(one: *Case, beside: Beside, outer: Where, inner: Where, writes: Writes, fails: Fails) !bool {
+    const db = &one.db;
+    var files: Files = .{ .db = db, .outer = outer, .inner = inner, .writes = writes, .fails = fails };
+    defer if (files.open) |*statement| statement.finalize() catch {};
+    defer if (files.stale) |*statement| statement.finalize() catch {};
+    try files.run("create table $o(id integer primary key); insert into $o values (1)");
+    try files.run("create table $o2(id integer primary key)");
+    try files.run("create table $f(id integer primary key)");
+    try files.run("create virtual table $ft using fts5(x); insert into $ft values ('first')");
+    if (writes == .stale) files.stale = try files.prepare("insert into $f values (50)");
+    if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "w", 0, c.SQLITE_UTF8, &files, Files.w, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+    if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "deeper", 0, c.SQLITE_UTF8, &files, Files.deeper, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+
+    var earlier: ?sqlite.Statement = null;
+    defer if (earlier) |*statement| statement.finalize() catch {};
+    switch (beside) {
+        .nothing => {},
+        .query => earlier = try one.open("select id from other"),
+        .write => earlier = try one.open("insert into other values (30), (31) returning id"),
+        .transaction => {
+            try db.begin();
+            try db.savepoint("s");
+            try db.exec("insert into other values (10)");
+        },
+    }
+    const failed: anyerror!void = files.run(fails.sql());
+    try std.testing.expectError(@as(anyerror, if (fails == .function) error.SqliteError else error.Constraint), failed);
+    try std.testing.expectEqual(null, files.failed);
+    var told = true;
+    if (files.open) |*statement| {
+        const ended: anyerror!void = statement.finalize();
+        files.open = null;
+        told = if (ended) fails == .or_fail else |_| fails != .or_fail;
+    }
+    // The index works on, before the commit and after it.
+    try files.run("insert into $ft values ('later')");
+    if (earlier) |*statement| {
+        _ = try statement.step();
+        try statement.finalize();
+        earlier = null;
+    }
+    if (beside == .transaction) {
+        try db.releaseSavepoint("s");
+        try db.commit();
+    }
+    try std.testing.expect(beside_write.autocommit(db));
+    const kept: i64 = @intFromBool(fails == .or_fail);
+    const full_text: i64 = if (writes == .full_text or writes == .both or writes == .deep) kept else 0;
+    const ordinary: i64 = if (writes == .full_text) 0 else if (writes == .open) 2 * kept else kept;
+    var damaged = false;
+    var buffer: [400]u8 = undefined;
+    const check = try placed("insert into $ft(ft) values ('integrity-check')", outer, inner, &buffer);
+    db.exec(check) catch {
+        damaged = true;
+    };
+    const right_everywhere = told and !damaged and
+        try files.number("select count(*) from $o") == 1 + 2 * kept and
+        try files.number("select count(*) from $f") == ordinary and
+        try files.number("select count(*) from $o2") == (if (writes == .both) kept else 0) and
+        try files.number("select count(*) from $ft") == 2 + full_text and
+        try files.number("select count(*) from $ft where ft match 'function'") == full_text and
+        try files.number("select count(*) from $ft where ft match 'later'") == 1 and
+        try files.number("select count(*) from other") == @as(i64, switch (beside) {
+            .nothing, .query => 3,
+            .write => 5,
+            .transaction => 4,
+        }) and
+        try files.number("select count(*) from (pragma_quick_check) where quick_check <> 'ok'") == 0;
+    if (files.stale) |*statement| try statement.finalize();
+    files.stale = null;
+    if (right_everywhere) try files.run("drop table $o; drop table $o2; drop table $f; drop table $ft; delete from other where id > 3");
+    return right_everywhere;
+}
+
+fn wrongEverywhere(places: []const Place, quiet: bool) !struct { usize, usize } {
+    var count: [2]usize = .{ 0, 0 };
+    for (places) |place| for (std.enums.values(Where)) |outer| for (std.enums.values(Where)) |inner| {
+        if (place != .store and (outer == .store or inner == .store)) continue;
+        var one: Case = undefined;
+        try one.init(place);
+        defer one.deinit();
+        for (std.enums.values(Beside)) |beside| for (std.enums.values(Writes)) |writes| for (std.enums.values(Fails)) |fails| {
+            errdefer std.debug.print("{t}, {t} calls {t}, beside {t}, {t}, {t}\n", .{ place, outer, inner, beside, writes, fails });
+            count[1] += 1;
+            if (try everywhere(&one, beside, outer, inner, writes, fails)) continue;
+            count[0] += 1;
+            one.deinit();
+            try one.init(place);
+            if (!quiet) std.debug.print("{t}, {t} calls {t}, beside {t}, {t}, {t}: wrong\n", .{ place, outer, inner, beside, writes, fails });
+        };
+    };
+    return .{ count[0], count[1] };
+}
+
+test "#857: a write that fails undoes what its functions wrote, in every file" {
+    try std.testing.expectEqual(.{ 0, (4 + 9) * 4 * 6 * 4 }, try wrongEverywhere(&.{ .memory, .store }, false));
+}
+
+test "#857: the test sees rows that stay in another file" {
+    setMutation("function-write-saved-alone");
+    defer setMutation("");
+    const result = try wrongEverywhere(&.{.memory}, true);
+    try std.testing.expect(result[0] > 50);
+}
+
+/// How a function begins a transaction.
+const Begins = enum { sql, immediate, call, again, then_rollback };
+
+const Beginner = struct {
+    db: *zova.Database,
+    how: Begins,
+    writes: bool,
+    interrupt: bool,
+    calls: usize = 0,
+    failed: ?anyerror = null,
+
+    fn begin(self: *Beginner) !void {
+        self.calls += 1;
+        if (self.calls > 1) return;
+        switch (self.how) {
+            .sql, .then_rollback => try self.db.exec("begin"),
+            .immediate => try self.db.exec("begin immediate"),
+            .call => try self.db.begin(),
+            .again => {
+                try self.db.exec("begin");
+                try self.db.rollback();
+                try self.db.exec("begin");
+            },
+        }
+        if (self.writes) try self.db.exec("insert into other values (50)");
+        if (self.how == .then_rollback) try self.db.rollback();
+        if (self.interrupt) c.sqlite3_interrupt(self.db.sqlite_db.handle);
+    }
+
+    fn b(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+        const self: *Beginner = @ptrCast(@alignCast(c.sqlite3_user_data(context)));
+        self.begin() catch |err| {
+            self.failed = err;
+        };
+        c.sqlite3_result_int(context, 1);
+    }
+};
+
+const Outer = enum {
+    one_row,
+    rows,
+    interrupt,
+    or_fail,
+    succeeds,
+
+    fn sql(self: Outer) []const u8 {
+        return switch (self) {
+            .one_row => "insert into @ values (b(), 1)",
+            .rows, .interrupt => "insert into @ values (20, 1), (21, b()), (1, 1)",
+            .or_fail => "insert or fail into @ values (20, 1), (21, b()), (1, 1)",
+            .succeeds => "insert into @ values (20, b())",
+        };
+    }
+};
+
+/// A write in autocommit mode whose function begins a transaction.
+fn begun(place: Place, beside_open: bool, how: Begins, outer: Outer, writes: bool) !bool {
+    var one: Case = undefined;
+    try one.init(place);
+    defer one.deinit();
+    const db = &one.db;
+    var beginner: Beginner = .{ .db = db, .how = how, .writes = writes, .interrupt = outer == .interrupt };
+    if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "b", 0, c.SQLITE_UTF8, &beginner, Beginner.b, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+    var earlier: ?sqlite.Statement = if (beside_open) try one.open("insert into other values (30), (31) returning id") else null;
+    defer if (earlier) |*statement| statement.finalize() catch {};
+
+    const result: anyerror!void = one.run(outer.sql());
+    try std.testing.expectEqual(null, beginner.failed);
+    const rolled_back = how == .then_rollback or how == .again;
+    var kept = outer == .succeeds;
+    if (result) |_| {
+        if (!kept) return false;
+    } else |err| switch (err) {
+        error.Constraint => {
+            if (outer == .succeeds or outer == .interrupt) return false;
+            // OR FAIL keeps what is written, and the transaction with it.
+            kept = outer == .or_fail;
+        },
+        error.Interrupt => if (outer != .interrupt) return false,
+        // SQLite ends a write whose function rolls back.
+        else => if (rolled_back) {
+            kept = false;
+        } else return err,
+    }
+    const goes_on = how != .then_rollback and kept;
+    if (beside_write.autocommit(db) == goes_on) return false;
+    const undone = how != .then_rollback and !goes_on;
+    if (undone and place != .memory) {
+        // Until the rollback, nothing may run as if by itself.
+        for ([_][]const u8{ "insert into other values (60)", "select 1 from other", "begin", "commit" }) |text| {
+            if (one.run(text)) return false else |err| switch (err) {
+                error.Conflict => {},
+                // An interrupt holds while a statement is open.
+                error.Interrupt => if (outer != .interrupt or !beside_open) return false,
+                else => return false,
+            }
+        }
+        if (earlier == null or outer != .interrupt) try db.rollback() else db.rollback() catch {};
+    }
+    if (earlier) |*statement| {
+        const ended: anyerror!void = statement.finalize();
+        earlier = null;
+        // What it wrote was a part of the transaction, or the function rolled
+        // it back.
+        const is_lost = undone or rolled_back or outer == .interrupt;
+        if (ended) {
+            if (is_lost) return false;
+        } else |_| if (!is_lost) return false;
+    }
+    try one.run("insert into @ values (40, 1)");
+    if (goes_on) try db.commit();
+    if (!beside_write.autocommit(db)) return false;
+    if (!try one.holds(if (!kept) "1 40" else if (outer == .succeeds) "1 20 40" else "1 20 21 40")) return false;
+    one.table = "other";
+    const other = goes_on and writes;
+    const kept_open = goes_on and beside_open and !rolled_back;
+    return one.holds(if (other and kept_open) "1 2 3 30 31 50" else if (other) "1 2 3 50" else if (kept_open) "1 2 3 30 31" else "1 2 3");
+}
+
+fn wrongBegun(quiet: bool) !struct { usize, usize } {
+    var count: [2]usize = .{ 0, 0 };
+    for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |beside_open| for (std.enums.values(Begins)) |how| for (std.enums.values(Outer)) |outer| for ([_]bool{ false, true }) |writes| {
+        errdefer std.debug.print("{t}, beside a write {}, {t}, {t}, writes {}\n", .{ place, beside_open, how, outer, writes });
+        count[1] += 1;
+        if (try begun(place, beside_open, how, outer, writes)) continue;
+        count[0] += 1;
+        if (!quiet) std.debug.print("{t}, beside a write {}, {t}, {t}, writes {}: wrong\n", .{ place, beside_open, how, outer, writes });
+    };
+    return .{ count[0], count[1] };
+}
+
+test "#844: a transaction that a function began goes with the write that fails" {
+    try std.testing.expectEqual(.{ 0, 3 * 2 * 5 * 5 * 2 }, try wrongBegun(false));
+}
+
+test "#844: the test sees a transaction that stays or is forgotten" {
+    defer setMutation("");
+    for ([_][:0]const u8{ "function-transaction-kept", "function-transaction-forgotten" }) |name| {
+        setMutation(name);
+        const result = try wrongBegun(true);
+        try std.testing.expect(result[0] > 20);
+    }
+}
