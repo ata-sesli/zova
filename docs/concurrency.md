@@ -1079,7 +1079,9 @@ first call may have prepared the id: ask for its outcome instead.
   timeout or on reopen. A recovering coordinator resolves every id that
   `preparedTransactions()` lists; one it has no record of is presumed
   aborted. A listed id can belong to a prepare that is still running;
-  `preparedOutcome` then reports `Busy`.
+  `preparedOutcome` then reports `Busy`. It can also be one that is already
+  decided, if the process that resolved it died before it removed the prepare
+  file: resolving it again returns the recorded outcome.
 - `unknown` means the id is neither held nor recorded. It was never
   prepared, its prepare failed before it was durable, or its outcome was
   forgotten. Resolving an `unknown` id records nothing and returns
@@ -1110,6 +1112,9 @@ first call may have prepared the id: ask for its outcome instead.
   file is removed after that, which can fail too. `ZOVA_CANT_OPEN` does not
   prove that the transaction is still prepared. Repeat the same decision, or
   ask `preparedOutcome(xid)`, from a new handle if this one is broken.
+- After any failure of a resolution, and also when the process that ran it
+  died, repeat it. Asking for the outcome tells what was recorded, but only a
+  repeat also releases what the first call may have left held.
 
 ### With replication
 
@@ -1206,6 +1211,27 @@ transaction is resolved.
 - Retrying the refused write inside the same OCC transaction is not a valid retry strategy: it returns Busy while the hold exists and Conflict after resolution.
 - To perform that write, the caller must restart the transaction after resolution.
 - A prepare-time read-hold refusal is different: it rolls back the transaction and constitutes an immediate no vote.
+
+A process can die after it recorded a transaction's outcome and before it
+released the holds. A read-write open releases them, and so does a write that
+one of them refuses on a handle that was already open: the handle reads the
+recorded outcome, releases the hold and goes on with the write. That covers
+statements, `begin`, `beginImmediate`, Zova's own calls such as `putObject`,
+`beginPreparable`, also for a member it only reads, bind, unbind, split,
+`vacuum`, disabling replication, and `forgetPrepared`. The holds of a
+transaction with no recorded outcome stay, and refuse the write at once as
+before. Only if a process also died inside a commit on the same files, the
+write settles that commit first, and may wait for another writer of those
+files up to the busy timeout. Two cases still return `Busy`:
+
+- In a transaction that began before the outcome was recorded, the write
+  stays `Busy`. So it can in one that began later, if the process died in the
+  middle of recording the outcome. Roll the transaction back: the next one can
+  write. A write made while a query of the same handle is open belongs to the
+  transaction of that query: close the query first.
+- A write made while another statement of the same handle is still writing
+  (one with `RETURNING` that has rows left, or a function that writes inside
+  such a statement) stays `Busy`. Repeat it once that statement has ended.
 
 Reads of a held member see its last committed state. A membership change
 cannot remove a member a prepared transaction reads or writes, nor detach a

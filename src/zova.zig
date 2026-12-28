@@ -2994,6 +2994,7 @@ pub const Database = struct {
             footprint.write |= f.write;
         }
         for (scope.reads) |member| footprint.read |= Footprint.readOf(try self.preparedSlot(member)).read;
+        if (self.cwal_conn) |conn| cwal_set.releaseDecided(conn, footprint.read & ~footprint.write);
         try self.sqlite_db.beginDeclared(footprint);
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -3090,7 +3091,8 @@ pub const Database = struct {
     /// since the prepare file is removed after it, or the file cannot be
     /// read now and nothing is recorded. Retry with the same decision, or
     /// ask `preparedOutcome` (after reopening the set if this handle is
-    /// broken).
+    /// broken). After any failure repeat it: only that also releases holds
+    /// the first call left (#833).
     ///
     /// `ObjectTransactionActive` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.
@@ -3131,7 +3133,9 @@ pub const Database = struct {
 
     /// Delete the recorded outcome of `xid` once its coordinator needs it
     /// no more (#410); true when there was one. `Busy` while `xid` is held:
-    /// an unresolved prepared transaction is never discarded. The id must
+    /// an unresolved prepared transaction is never discarded. A hold whose
+    /// resolver died after it recorded the outcome is released first (#833).
+    /// The id must
     /// still never be reused: afterwards it reads `unknown`, so a late
     /// resolution of the old transaction could not be told apart.
     pub fn forgetPrepared(self: *Database, xid: PreparedXid) Error!bool {
@@ -3144,7 +3148,8 @@ pub const Database = struct {
     /// The prepared transactions outstanding on the set this handle has
     /// open (#410), from their sidecars: the ids a recovering coordinator
     /// resolves. The preparer of a listed id may still be running, or have
-    /// died before its prepare was durable; `preparedOutcome` and
+    /// died before its prepare was durable, or its resolver may have died
+    /// after it recorded the outcome; `preparedOutcome` and
     /// `resolvePrepared` tell. Free the slice with `allocator`.
     pub fn preparedTransactions(self: *Database, allocator: std.mem.Allocator) Error![]PreparedTransaction {
         _ = try self.preparedConn(false);
