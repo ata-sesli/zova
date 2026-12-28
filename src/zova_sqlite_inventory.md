@@ -16,8 +16,13 @@ whether a `RELEASE` ends the transaction (#732: `zova_release_ends`), and
 setting the change counts (#659: `zova_set_changes`), and whether SQLite
 loaded a schema again, after which every statement is prepared again (#824:
 `zova_schema_loads`, `zova_expire_statements`), and a rollback that needs no
-statement (#837: `zova_rollback`). The
-browser package keeps compiling stock `sqlite3.c` (decision O2).
+statement (#837: `zova_rollback`), and the steps that keep the savepoints of
+open writes apart (#839, #841: `zova_step`, `zova_exec`).
+
+The browser package compiles this file with `ZOVA_STATEMENTS_ONLY` (decision
+O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_step` and
+`zova_exec` only. The page module and the other helpers stay out, and so do
+the features that need them.
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
 qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
@@ -54,6 +59,8 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3VdbeHalt` | 91189 | `zova_rollback`: end the statement that stands in for `ROLLBACK` |
 | `sqlite3CloseSavepoints` | 188558 | `zova_rollback`: forget the open savepoints |
 | `sqlite3OomClear` | 32331 | `zova_rollback`: clear a failed allocation, as the end of an API call does, but keep the error that the application can read |
+| `sqlite3VdbeCloseStatement(p, SAVEPOINT_RELEASE)` | 91139 | `zova_step` (#841, S4 item 27): close an open write's savepoint in the b-trees and virtual tables |
+| `sqlite3Error` | 36518 | `zova_step`: the error of a savepoint that could not be closed |
 
 `sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
 not used: the pager's count is authoritative after writes past the end.
@@ -88,6 +95,8 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3` fields `autoCommit`, `pVdbe`, `nVdbeActive`, `nVdbeRead`, `nVdbeExec` | 18678 | `zova_rollback` (#837): whether a transaction is open, and the statement counts (S4 item 25) |
 | `struct Vdbe` fields `db`, `ppVPrev`, `pVNext`, `eVdbeState`, `readOnly`, `bIsReader`; `VDBE_RUN_STATE` | 24730, 24808 | `zova_rollback`: the statement that stands in for `ROLLBACK`; all other fields are 0 |
 | `struct sqlite3` fields `nStatement`, `autoCommit`; `struct Vdbe` fields `db`, `aOp`, `nOp` | 18799, 24730 | `zova_step` (#839): the open statement savepoints, and whether a statement is a `BEGIN` (S4 item 26) |
+| `struct sqlite3` fields `nSavepoint`, `nVdbeWrite`, `nVdbeExec`, `pVdbe`; `struct Vdbe` fields `iStatement`, `pResultRow`, `readOnly`, `eVdbeState`, `pVNext`, `usesStmtJournal`, `expired`; `VDBE_RUN_STATE` | 18678, 24730 | `zova_step` (#841): the open writes that wait between two rows, and their savepoints (S4 items 27 and 28) |
+| `struct Vdbe` fields `rc`, `errorAction`, `nChange`; `OE_Fail` | 24730 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28) |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -263,6 +272,32 @@ S1 functions.
     other statement, so the count from before its step is the right one.
     `SAVEPOINT` cannot start a transaction there: it fails while a write is
     open.
+27. A statement that changes several rows makes all its changes in its first
+    step. For `RETURNING`, `sqlite3FinishCoding` puts the loop that returns
+    rows after them and after `OP_FkCheck`, and that loop reads a temporary
+    table. So a write that has returned a row no longer needs its savepoint
+    (`Vdbe.iStatement`), and `zova_step` closes it with
+    `sqlite3VdbeCloseStatement` before another write starts (#841).
+    `Vdbe.pResultRow` is set by `OP_ResultRow` and stays set until the
+    statement ends, so it tells such a write from one inside its first step.
+    `vdbeCloseStatement` closes every savepoint from its own number up, so
+    only the newest may be closed: its number is `nSavepoint + nStatement`.
+    When closing it fails, `sqlite3VdbeHalt` rolls the transaction back, and
+    so does `zova_step`.
+28. When a statement runs out of memory or disk space, `sqlite3VdbeHalt`
+    undoes it alone if `Vdbe.usesStmtJournal` is set, and else rolls
+    everything back. It does not check that the statement still has its
+    savepoint: with `iStatement` 0 nothing is undone, and the rows of a
+    statement that failed stay. So `zova_step` clears `usesStmtJournal` with
+    the savepoint. `sqlite3VdbeMakeReady` sets it again when `sqlite3Step`
+    prepares a statement that has `expired` 2 before its next run. A running
+    statement goes on with `expired` 2, as after
+    `sqlite3ExpirePreparedStatements(db, 1)`.
+    `sqlite3RollbackAll` does not stop an open write that has returned a row:
+    its rows come from a temporary table, and it ends as if it had been saved.
+    `zova_writes_lost` sets its `rc`, so that `sqlite3VdbeHalt` and
+    `sqlite3VdbeReset` report the loss, and `errorAction` to `OE_Fail`, with
+    which `sqlite3VdbeHalt` undoes nothing that was written since.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
@@ -287,7 +322,7 @@ The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
   `btreeInitPage`, `struct MemPage`, `walRestartLog`, `walCheckpoint`,
   `struct WalIndexHdr`, `sqlite3FinishCoding`, `sqlite3VdbeLinkSubProgram`,
   `OP_AutoCommit`, `sqlite3BtreeRollback`, `btreeEndTransaction`,
-  `sqlite3BtreeTripAllCursors`, `checkActiveVdbeCnt`,
+  `sqlite3BtreeTripAllCursors`, `checkActiveVdbeCnt`, `sqlite3VdbeMakeReady`,
   and the `sqlite_dbpage` write path) and compares them
   with `src/zova_sqlite_fingerprints.txt`. CI runs it in the repository job.
   Run it with `--sqlite <new sqlite3.c>` to list what changed.

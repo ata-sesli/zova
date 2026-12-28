@@ -480,23 +480,30 @@ const Others = enum {
 
 /// Rolls back like `ROLLBACK`, without a statement (`zova_sqlite.c`).
 extern fn zova_rollback(db: *c.sqlite3) c_int;
-/// The browser package compiles SQLite without Zova's functions.
-const has_zova_rollback = @import("builtin").os.tag != .emscripten;
 
-/// `sqlite3_step`, and `sqlite3_exec` without a callback, except that a
-/// transaction started beside an open write keeps that write's savepoint
-/// (#839, `zova_sqlite.c`).
-extern fn zova_step(statement: *c.sqlite3_stmt) c_int;
-extern fn zova_exec(db: *c.sqlite3, sql: [*:0]const u8) c_int;
+/// `sqlite3_step`, and `sqlite3_exec` without a callback, except that the
+/// savepoint of an open write cannot be mistaken for another statement's
+/// (#839 and #841, `zova_sqlite.c`). A test sets `keep` to take a part of the
+/// second fix out.
+extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_exec(db: *c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
+
+/// After a call that returned `rc`: if it rolled everything back, the writes
+/// that have rows left fail from now on (`zova_sqlite.c`).
+extern fn zova_writes_lost(db: *c.sqlite3, writing: c_int, rc: c_int) void;
+
+fn keepsSavepoints() c_int {
+    return if (mutated("open-write-savepoint-kept")) 1 else if (mutated("open-write-fails-alone")) 2 else if (mutated("open-write-loss-unnoticed")) 3 else 0;
+}
 
 fn stepRaw(statement: *c.sqlite3_stmt) c_int {
-    if (!has_zova_rollback or mutated("open-write-savepoint-forgotten")) return c.sqlite3_step(statement);
-    return zova_step(statement);
+    if (mutated("open-write-savepoint-forgotten")) return c.sqlite3_step(statement);
+    return zova_step(statement, keepsSavepoints());
 }
 
 fn execRaw(db: *c.sqlite3, sql: [:0]const u8) c_int {
-    if (!has_zova_rollback or mutated("open-write-savepoint-forgotten")) return c.sqlite3_exec(db, sql.ptr, null, null, null);
-    return zova_exec(db, sql.ptr);
+    if (mutated("open-write-savepoint-forgotten")) return c.sqlite3_exec(db, sql.ptr, null, null, null);
+    return zova_exec(db, sql.ptr, keepsSavepoints());
 }
 
 /// Whether a connection of this process ever owed a rollback. Until then,
@@ -536,12 +543,12 @@ fn setOwed(handle: *c.sqlite3, owes: bool) void {
 /// allocation stops: the transaction would stay open, and later writes would
 /// report success in it and be lost (#837). This one fails only while a
 /// statement of the connection is being stepped, because a function that the
-/// statement calls got here, or in the browser. Then the rollback is owed:
-/// it runs when that statement returns, or before the next one, and nothing
-/// else runs meanwhile. Whether no transaction is open any more.
+/// statement calls got here. Then the rollback is owed: it runs when that
+/// statement returns, or before the next one, and nothing else runs
+/// meanwhile. Whether no transaction is open any more.
 pub fn rollBackAll(handle: *c.sqlite3) bool {
     if (c.sqlite3_get_autocommit(handle) == 0) {
-        if (!has_zova_rollback or mutated("rollback-by-statement-only")) {
+        if (mutated("rollback-by-statement-only")) {
             _ = c.sqlite3_exec(handle, "rollback", null, null, null);
         } else {
             _ = zova_rollback(handle);
@@ -562,16 +569,36 @@ fn callerTransaction(handle: *c.sqlite3) bool {
     return c.sqlite3_get_autocommit(handle) == 0 and !inStatementRead(handle);
 }
 
+/// What may be rolled back by a call that fails.
+const Before = struct {
+    /// The caller's transaction.
+    open: bool,
+    /// Any write, also one outside a transaction.
+    writing: bool,
+
+    fn of(handle: *c.sqlite3) Before {
+        return .{ .open = callerTransaction(handle), .writing = c.sqlite3_txn_state(handle, null) == c.SQLITE_TXN_WRITE };
+    }
+};
+
+/// Whether a statement that was running ended with `rc` because an earlier
+/// failure had rolled back what it wrote (`zova_writes_lost`). What was written
+/// since is saved.
+fn isLostWrite(statement: *c.sqlite3_stmt, rc: c_int) bool {
+    return rc & 0xff == c.SQLITE_ABORT and c.sqlite3_stmt_readonly(statement) == 0;
+}
+
 /// After the end of a statement or blob handle, with SQLite's result `rc`.
-/// If SQLite rolled back the caller's whole transaction (`was_open`) for it,
+/// If SQLite rolled back the caller's whole transaction for it,
 /// as it does when it has no memory, what follows must not be saved without
 /// what came before: on database files it fails until the caller's
 /// `rollback` (#837). A constraint does that only where the SQL asks for it:
 /// `ON CONFLICT ROLLBACK`, `RAISE(ROLLBACK)`, and a `COMMIT` that a commit
 /// hook refuses. If SQLite cannot undo a statement that broke any other
 /// constraint, `rc` is the error of the undo.
-fn checkDropped(handle: *c.sqlite3, was_open: bool, rc: c_int) void {
-    if (!was_open or c.sqlite3_get_autocommit(handle) == 0 or rc & 0xff == c.SQLITE_CONSTRAINT) return;
+fn checkDropped(handle: *c.sqlite3, before: Before, rc: c_int) void {
+    if (!mutated("open-write-loss-unnoticed")) zova_writes_lost(handle, @intFromBool(before.writing), rc);
+    if (!before.open or c.sqlite3_get_autocommit(handle) == 0 or rc & 0xff == c.SQLITE_CONSTRAINT) return;
     if (observerOf(handle)) |observer| observer.ended(observer.context, false);
     if (mutated("dropped-transaction-goes-on")) return;
     if (coordinatorOf(handle)) |co| co.conflict(co.context, true);
@@ -1056,8 +1083,6 @@ pub const Database = struct {
     /// Before a call that may start a transaction.
     fn startsTransaction(self: *Database) Error!void {
         try settleOwed(self.handle);
-        // In the browser every rollback may be owed (`rollBackAll`).
-        if (!has_zova_rollback) try reserveOwed(self.handle);
     }
 
     /// Roll back the active transaction using SQLite's normal `rollback` semantics.
@@ -1346,7 +1371,7 @@ pub const Blob = struct {
 
         db.readsSchema(schema_name);
         var raw_blob: ?*c.sqlite3_blob = null;
-        const was_open = callerTransaction(db.handle);
+        const before: Before = .of(db.handle);
         const rc = c.sqlite3_blob_open(
             db.handle,
             schema_name.ptr,
@@ -1356,7 +1381,7 @@ pub const Blob = struct {
             0,
             &raw_blob,
         );
-        checkDropped(db.handle, was_open, rc);
+        checkDropped(db.handle, before, rc);
         if (rc != c.SQLITE_OK) return mapResultCode(rc);
 
         const handle = raw_blob orelse return error.NoMemory;
@@ -1400,9 +1425,9 @@ pub const Blob = struct {
     pub fn reopen(self: *Blob, rowid: i64) Error!void {
         const handle = self.handle orelse return error.Misuse;
         if (rowid <= 0) return error.InvalidArgument;
-        const was_open = callerTransaction(self.db.handle);
+        const before: Before = .of(self.db.handle);
         const rc = c.sqlite3_blob_reopen(handle, rowid);
-        checkDropped(self.db.handle, was_open, rc);
+        checkDropped(self.db.handle, before, rc);
         if (rc != c.SQLITE_OK) return mapResultCode(rc);
         const size = c.sqlite3_blob_bytes(handle);
         if (size < 0) return error.SqliteError;
@@ -1414,9 +1439,9 @@ pub const Blob = struct {
         const handle = self.handle orelse return;
         self.handle = null;
         self.size = 0;
-        const was_open = callerTransaction(self.db.handle);
+        const before: Before = .of(self.db.handle);
         const rc = c.sqlite3_blob_close(handle);
-        checkDropped(self.db.handle, was_open, rc);
+        checkDropped(self.db.handle, before, rc);
         if (rc != c.SQLITE_OK) return mapResultCode(rc);
     }
 
@@ -1784,7 +1809,9 @@ pub const Statement = struct {
             },
             else => {},
         }
-        var result: Error!Step = if (rc == c.SQLITE_DONE) .done else if (rc == c.SQLITE_ROW) .row else connectionError(connection_handle, rc);
+        const lost = !starts and isLostWrite(self.handle, rc);
+        if (lost) others.* = .kept;
+        var result: Error!Step = if (rc == c.SQLITE_DONE) .done else if (rc == c.SQLITE_ROW) .row else if (lost) transactionLost(connection_handle) else connectionError(connection_handle, rc);
         if (abandoned) {
             // Its rows belong to what is rolled back.
             others.* = .undone;
@@ -1808,7 +1835,7 @@ pub const Statement = struct {
             others.* = .undone;
             if (result) |_| result = err else |_| {}
         };
-        if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
+        if (result == error.Conflict and !lost) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
         // SQLite rolled back the caller's whole transaction, as it does after
         // an I/O error, for lack of memory or disk space, or when a write is
         // interrupted. What follows must not be saved without what came
@@ -1877,18 +1904,21 @@ pub const Statement = struct {
         const connection_handle = c.sqlite3_db_handle(self.handle).?;
         // Resetting a write that has rows left commits it, and the protocol
         // may refuse that commit.
-        const commits = c.sqlite3_stmt_busy(self.handle) != 0 and coordinatorOf(connection_handle) != null;
-        const was_open = callerTransaction(connection_handle);
+        const busy = c.sqlite3_stmt_busy(self.handle) != 0;
+        const commits = busy and coordinatorOf(connection_handle) != null;
+        // The reset of a statement that has ended rolls nothing back.
+        const before: Before = if (busy) .of(connection_handle) else .{ .open = callerTransaction(connection_handle), .writing = false };
         const rc = c.sqlite3_reset(self.handle);
-        checkDropped(connection_handle, was_open, rc);
-        const err: ?Error = if (rc == c.SQLITE_OK) null else if (commits) connectionError(connection_handle, rc) else failed(connection_handle, rc);
+        checkDropped(connection_handle, before, rc);
+        const lost = isLostWrite(self.handle, rc);
+        const err: ?Error = if (rc == c.SQLITE_OK) null else if (lost) transactionLost(connection_handle) else if (commits) connectionError(connection_handle, rc) else failed(connection_handle, rc);
         // SQLite's own error says why the write is not saved.
         const ended = endStatementRead(connection_handle, self.handle);
         const prepared: Error!void = if (coordinatorOf(connection_handle)) |co| co.prepare_open_write(co.context) else {};
         if (ended) {} else |_| others.* = .afterFailedEnd(coordinatorOf(connection_handle));
         if (prepared) {} else |_| others.* = .undone;
         if (err) |e| {
-            others.* = .undone;
+            if (!lost) others.* = .undone else if (others.* == .follow) others.* = .kept;
             return e;
         }
         try ended;

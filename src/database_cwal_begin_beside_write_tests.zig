@@ -16,7 +16,7 @@ const setMutation = membership.setMutation;
 
 const forgotten = "open-write-savepoint-forgotten";
 
-const Place = enum { memory, file, store };
+pub const Place = enum { memory, file, store };
 
 /// Every way a transaction starts.
 const Start = enum { begin, begin_immediate, exec, exec_immediate, statement, statement_immediate, exec_more, function };
@@ -24,10 +24,10 @@ const Start = enum { begin, begin_immediate, exec, exec_immediate, statement, st
 /// The other open statement, which gives the write a savepoint of its own.
 /// Beside a query in autocommit mode, a handle on files has a transaction of
 /// Zova's open already, which `begin` takes over.
-const Beside = enum { query, query_of_ended_transaction, write };
+pub const Beside = enum { query, query_of_ended_transaction, write };
 
 /// What fails or is undone inside the transaction.
-const Undo = enum { nothing, insert, update, savepoint_sql, savepoint_call };
+pub const Undo = enum { nothing, insert, update, savepoint_sql, savepoint_call };
 
 var calling: ?*Database = null;
 
@@ -35,13 +35,13 @@ fn beginFn(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) cal
     if (calling.?.exec("begin")) |_| c.sqlite3_result_int(context, 1) else |_| c.sqlite3_result_error_code(context, c.SQLITE_BUSY);
 }
 
-const Case = struct {
+pub const Case = struct {
     dir: Dir,
     db: Database,
     /// The table's name in SQL.
     table: []const u8,
 
-    fn init(case: *Case, place: Place) !void {
+    pub fn init(case: *Case, place: Place) !void {
         case.dir = Dir.init();
         errdefer case.dir.deinit();
         case.db = if (place == .memory) try Database.createMemory() else try Database.create(try case.dir.path("main.zova"));
@@ -59,25 +59,25 @@ const Case = struct {
         if (c.sqlite3_create_function_v2(case.db.sqlite_db.handle, "start", 0, c.SQLITE_UTF8, null, beginFn, null, null, null) != c.SQLITE_OK) return error.SqliteError;
     }
 
-    fn deinit(case: *Case) void {
+    pub fn deinit(case: *Case) void {
         case.db.deinit();
         case.dir.deinit();
     }
 
     /// `text` with the table's name for each `@`.
-    fn sql(case: *Case, text: []const u8, buffer: *[160]u8) ![:0]const u8 {
+    pub fn sql(case: *Case, text: []const u8, buffer: *[160]u8) ![:0]const u8 {
         var out = std.Io.Writer.fixed(buffer);
         for (text) |byte| if (byte == '@') try out.writeAll(case.table) else try out.writeByte(byte);
         try out.writeByte(0);
         return buffer[0 .. out.end - 1 :0];
     }
 
-    fn run(case: *Case, text: []const u8) !void {
+    pub fn run(case: *Case, text: []const u8) !void {
         var buffer: [160]u8 = undefined;
         try case.db.exec(try case.sql(text, &buffer));
     }
 
-    fn open(case: *Case, text: []const u8) !sqlite.Statement {
+    pub fn open(case: *Case, text: []const u8) !sqlite.Statement {
         var buffer: [160]u8 = undefined;
         var statement = try case.db.prepare(try case.sql(text, &buffer));
         errdefer statement.finalize() catch {};
@@ -85,7 +85,7 @@ const Case = struct {
         return statement;
     }
 
-    fn openBeside(case: *Case, beside: Beside) !sqlite.Statement {
+    pub fn openBeside(case: *Case, beside: Beside) !sqlite.Statement {
         if (beside == .query_of_ended_transaction) try case.db.begin();
         const statement = try case.open(if (beside == .write) "insert into other values (10), (11) returning id" else "select id from other");
         if (beside == .query_of_ended_transaction) try case.db.commit();
@@ -114,7 +114,7 @@ const Case = struct {
     }
 
     /// Five rows, each a statement of its own, then what is undone.
-    fn work(case: *Case, undo: Undo) !void {
+    pub fn work(case: *Case, undo: Undo) !void {
         const db = &case.db;
         inline for (.{ 100, 101, 102, 103, 104 }) |id| try case.run(std.fmt.comptimePrint("insert into @ values ({d}, 1)", .{id}));
         switch (undo) {
@@ -135,7 +135,7 @@ const Case = struct {
         }
     }
 
-    fn holds(case: *Case, want: []const u8) !bool {
+    pub fn holds(case: *Case, want: []const u8) !bool {
         var buffer: [160]u8 = undefined;
         var statement = try case.db.prepare(try case.sql("select coalesce(group_concat(id, ' '), '') from (select id from @ order by id)", &buffer));
         defer statement.finalize() catch {};
@@ -144,7 +144,7 @@ const Case = struct {
     }
 };
 
-fn autocommit(db: *Database) bool {
+pub fn autocommit(db: *Database) bool {
     return c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0;
 }
 

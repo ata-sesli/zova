@@ -766,7 +766,12 @@ begins and keeps it until the transaction ends:
     commit on the handle fails with `Conflict` until you roll back. Nothing
     you wrote in the transaction is saved.
   - A write that still has rows to return fails with `Conflict` at its next
-    step. A query that is open can be read to its end.
+    step, or when you close it. A query that is open can be read to its end.
+  - A write that runs out of memory or disk space after it has returned a row
+    (`RETURNING`) is undone alone only if no other write and no `BEGIN` ran
+    since that row, and no SQL function opened it for another write. Otherwise
+    its rows can no longer be told from what was written later, and the whole
+    transaction goes, also one that a `BEGIN` started while the write was open.
   - `rollback()` works even while an interrupt is pending, and when it reports
     success no transaction is open. Called by an SQL function while its own
     statement is running, it fails with a misuse error.
@@ -778,7 +783,9 @@ begins and keeps it until the transaction ends:
   - An in-memory database keeps SQLite's rule in every case: after the failed
     call no transaction is open, the next statement is saved by itself, and
     `commit()` fails because there is nothing to commit. Check the error of
-    each call there.
+    each call there. Only a write that still has rows to return differs: it
+    fails with an SQL error at its next step, or when you close it, because
+    what it wrote is gone.
 - **A refused release.** Releasing the savepoint that started the transaction
   commits it, and that commit can be refused, for example with `Busy`,
   `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign
@@ -966,6 +973,13 @@ transaction. Outside one, on any database:
   way. Zig's `deinit`, dropping a statement in Rust, closing the database, and
   leaving a browser `iterate()` loop early do not return that error, so step it
   to its end or reset it first there.
+- **Writes that are open together are saved together,** when the last of them
+  ends. If one of them, or another statement beside them, runs out of memory or
+  disk space, has an I/O error or is interrupted, that can undo all of them, also
+  those that have ended. Each that still has rows to return then fails at its
+  next step, or when you close it: with `Conflict` on database files and with an
+  SQL error in memory, or with `Interrupt` while the interrupt still holds. What
+  you write after the failure is saved.
 
 On a CWAL set, also:
 

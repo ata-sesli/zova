@@ -6513,13 +6513,18 @@ pub const Conn = struct {
         return @intCast(c.sqlite3_column_int64(stmt, 0));
     }
 
+    /// The mutations that `zova_step` has.
+    fn keepsSavepoints() c_int {
+        return if (fault.mutated("open-write-savepoint-kept")) 1 else if (fault.mutated("open-write-fails-alone")) 2 else 0;
+    }
+
     /// Run `sql`. A failure the gate or the commit hook caused returns its
     /// reason (`Busy`, `Conflict`, `Fenced`, `ProtocolViolation`,
     /// `Rebuild`); any other failure returns `Sqlite`.
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
         defer conn.endStatement();
         conn.refused = .none;
-        const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr);
+        const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr, keepsSavepoints());
         if (rc != c.SQLITE_OK) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
@@ -6553,7 +6558,7 @@ pub const Conn = struct {
     }
 
     fn stepKept(stmt: *c.sqlite3_stmt) c_int {
-        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt);
+        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt, keepsSavepoints());
     }
 
     /// Finalize the statements `stepCached` keeps (before the connection
@@ -14844,8 +14849,8 @@ extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) vo
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
 /// may start beside an open write (#839).
-extern fn zova_step(statement: *c.sqlite3_stmt) c_int;
-extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8) c_int;
+extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".
