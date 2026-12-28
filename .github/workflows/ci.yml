@@ -147,7 +147,7 @@ jobs:
           - { name: engine, steps: test-cwal }
           - { name: replication, steps: test-replication }
           - { name: core, steps: test-core test-c-api test-migration test-online-index test-change-capture cli-test }
-          - { name: data, steps: test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions, tools: true }
+          - { name: data, steps: test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-memory test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions, tools: true }
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -227,7 +227,7 @@ jobs:
           - { name: engine 3, steps: test-cwal-3 }
           - { name: replication, steps: test-replication }
           - { name: core, steps: test-core test-c-api test-migration test-online-index test-change-capture }
-          - { name: data, steps: test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions }
+          - { name: data, steps: test-sqlite-capabilities test-sqlite-diagnostics test-sqlite-memory test-sqlite-page-apply test-resolution-scope-100 test-objects test-vectors test-graphs test-kv test-statement-cache test-graph-walk-scratch test-extensions }
           - { name: tools, steps: cli-test }
     steps:
       - uses: actions/checkout@v4
