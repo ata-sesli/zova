@@ -11,6 +11,7 @@ const filesystem = @import("database/filesystem.zig");
 const history_fx = @import("replication_history_tests.zig");
 const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
 const Snapshot = @import("database_relocate_tests.zig").Snapshot;
+const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 pub const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -45,7 +46,7 @@ pub fn expectRefusedMoving(set: *Set, err: zova.Error, text: []const u8, stores:
     defer before.deinit();
     try testing.expectError(err, dropMoving(set, stores, moves));
     const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
-    testing.expect(std.mem.indexOf(u8, detail, text) != null) catch |e| {
+    testing.expect(testingDetailHas(detail, text)) catch |e| {
         std.debug.print("detail: {s}\n", .{detail});
         return e;
     };
@@ -76,7 +77,7 @@ pub fn expectRefusedWith(set: *Set, err: zova.Error, texts: []const []const u8, 
     try testing.expectError(err, dropWith(set, stores, prepared));
     if (texts.len != 0) {
         const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
-        for (texts) |text| testing.expect(std.mem.indexOf(u8, detail, text) != null) catch |e| {
+        for (texts) |text| testing.expect(testingDetailHas(detail, text)) catch |e| {
             std.debug.print("detail: {s}\n", .{detail});
             return e;
         };
