@@ -67,3 +67,7 @@ test "database_emptied_file_tests suite" {
 test "database_convert_source_tests suite" {
     _ = @import("database_convert_source_tests.zig");
 }
+
+test "database_decided_hold_tests suite" {
+    _ = @import("database_decided_hold_tests.zig");
+}

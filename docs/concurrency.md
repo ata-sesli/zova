@@ -163,7 +163,7 @@ These errors report a conflict with another handle:
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
 | Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
-| CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit | No | See the second table below | See the second table below |
+| CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit, also that of a single write | No | See the second table below | See the second table below |
 
 A prepared statement that is refused with one of these errors before its first
 row is already reset. Step it again to run it from its start with the same
@@ -203,7 +203,7 @@ What each of the errors of the commit protocol means:
 | --- | --- |
 | `Conflict` | Another writer committed a change this transaction read or wrote first, or held a member this transaction needed to write: for the first member it writes, past the busy timeout; for any later one, at that moment. The transaction stays open, but every later statement, Zova call and commit on the handle fails with `Conflict` until it is rolled back. Roll back and run the transaction again. A statement outside a transaction that fails with `Conflict` did nothing and can be run again. If a query of an ended transaction is still open, finish or close it first ([overlapping statements](#statements-that-overlap-on-one-handle)). |
 | `Busy` from a statement that changes a table, or from the commit of a declared or prepared transaction that does | Another handle's `begin` transaction was still being committed when the busy timeout ended. The change was rolled back; run it again. See "Tables another handle changes meanwhile" under [Several writers](#several-writers-on-a-cwal-set). |
-| `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction: the next transaction recovers the member while other handles stay open. If it persists, close every handle on the set, then open it again. |
+| `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction on the same handle: the next transaction recovers the member while other handles stay open. A single statement outside a transaction is rolled back already, also one with `RETURNING` that has returned rows: ignore those rows and run it again. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion (if the message says so, promote the standby again instead), and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it says that a store was changed or replaced outside Zova, see [a store file that was replaced](#a-store-file-that-was-replaced). If it says that another database's bind reset a store's commit marker, copy out what the files hold with `zova salvage`. If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
 | `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back (if the copy has another modification time, [accept it](#a-store-file-that-was-replaced) with `zova relocate-stores`), or copy out what this database holds with `zova salvage`, which leaves that store out and names it. If the message says that one database is a file copy of the other, see [a file copy of the main database](#cross-file-commit-protocol). A bind returns it for a store that another database still lists: unbind it there first. |
 
@@ -1016,7 +1016,8 @@ On a CWAL set, also:
   wrote is undone, and its notifications are dropped, but not what a function of
   yours did outside the database, such as sending a message or counting calls.
   Do that after the statement has ended, or run the statement inside a
-  transaction, where it is never repeated.
+  transaction: there Zova repeats a statement only if it was refused before it
+  called any function.
 
 ## Prepared transactions
 
@@ -1111,7 +1112,9 @@ first call may have prepared the id: ask for its outcome instead.
   timeout or on reopen. A recovering coordinator resolves every id that
   `preparedTransactions()` lists; one it has no record of is presumed
   aborted. A listed id can belong to a prepare that is still running;
-  `preparedOutcome` then reports `Busy`.
+  `preparedOutcome` then reports `Busy`. It can also be one that is already
+  decided, if the process that resolved it died before it removed the prepare
+  file: resolving it again returns the recorded outcome.
 - `unknown` means the id is neither held nor recorded. It was never
   prepared, its prepare failed before it was durable, or its outcome was
   forgotten. Resolving an `unknown` id records nothing and returns
@@ -1142,6 +1145,9 @@ first call may have prepared the id: ask for its outcome instead.
   file is removed after that, which can fail too. `ZOVA_CANT_OPEN` does not
   prove that the transaction is still prepared. Repeat the same decision, or
   ask `preparedOutcome(xid)`, from a new handle if this one is broken.
+- After any failure of a resolution, and also when the process that ran it
+  died, repeat it. Asking for the outcome tells what was recorded, but only a
+  repeat also releases what the first call may have left held.
 
 ### With replication
 
@@ -1238,6 +1244,27 @@ transaction is resolved.
 - Retrying the refused write inside the same OCC transaction is not a valid retry strategy: it returns Busy while the hold exists and Conflict after resolution.
 - To perform that write, the caller must restart the transaction after resolution.
 - A prepare-time read-hold refusal is different: it rolls back the transaction and constitutes an immediate no vote.
+
+A process can die after it recorded a transaction's outcome and before it
+released the holds. A read-write open releases them, and so does a write that
+one of them refuses on a handle that was already open: the handle reads the
+recorded outcome, releases the hold and goes on with the write. That covers
+statements, `begin`, `beginImmediate`, Zova's own calls such as `putObject`,
+`beginPreparable`, also for a member it only reads, bind, unbind, split,
+`vacuum`, disabling replication, and `forgetPrepared`. The holds of a
+transaction with no recorded outcome stay, and refuse the write at once as
+before. Only if a process also died inside a commit on the same files, the
+write settles that commit first, and may wait for another writer of those
+files up to the busy timeout. Two cases still return `Busy`:
+
+- In a transaction that began before the outcome was recorded, the write
+  stays `Busy`. So it can in one that began later, if the process died in the
+  middle of recording the outcome. Roll the transaction back: the next one can
+  write. A write made while a query of the same handle is open belongs to the
+  transaction of that query: close the query first.
+- A write made while another statement of the same handle is still writing
+  (one with `RETURNING` that has rows left, or a function that writes inside
+  such a statement) stays `Busy`. Repeat it once that statement has ended.
 
 Reads of a held member see its last committed state. A membership change
 cannot remove a member a prepared transaction reads or writes, nor detach a

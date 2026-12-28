@@ -282,6 +282,8 @@ pub const fault = struct {
     /// hold goes when its sidecar cannot be read), "prep-unlink-late" (a
     /// failed prepare's hold goes before its sidecar), "prep-unlink-unchecked"
     /// (and goes even if the sidecar could not be removed),
+    /// "prep-unlink-unsynced" (a hold goes before the removal of its
+    /// sidecar is synced, #833),
     /// "prep-dir-unsynced" (a prepare does not sync the entry of a
     /// `<main>-prep` it did not make) (all #416). A rebuild's
     /// nBackfillAttempted past a torn commit (#416): "no-attempted-heal" (a
@@ -4183,7 +4185,8 @@ pub const Current = struct {
 /// optimistic transaction (#403). An optimistic transaction stays open, but
 /// retrying the write in it is not a retry strategy: `Busy` while the hold
 /// lasts, then `Conflict` once it is resolved; only a new transaction,
-/// begun after the resolution, can make the write.
+/// begun after the resolution, can make the write. A hold whose outcome is
+/// already recorded is released instead (`Conn.releaseRefused`, #833).
 ///
 /// `peer_fence`: another handle's fenced commit, on members that this commit
 /// does not touch, must be recovered before it (`Conn.awaitPartials`).
@@ -4543,8 +4546,8 @@ pub const Stats = struct {
     /// Resolutions refused because a member's store identity no longer
     /// matched its prepare's (#407).
     identity_mismatches: u64 = 0,
-    /// Holds this handle's open released because their outcome was
-    /// already recorded (#407, the sweep after open).
+    /// Holds this handle released because their outcome was already
+    /// recorded: at its open (#407), or when one refused a write (#833).
     swept: u64 = 0,
     /// Retired sidecars deleted (#411).
     retired_deleted: u64 = 0,
@@ -4834,6 +4837,11 @@ pub const Conn = struct {
     resolve_token: ?repl_history.Position = null,
     resolve_xid: ?Xid = null,
     hold_exempt: bool = false,
+    /// The members whose hold refused a write, until `releaseRefused` has
+    /// looked at it. `held_later`: members it could not look at inside what
+    /// was open; the next begin does (#833).
+    held_members: u32 = 0,
+    held_later: u32 = 0,
     page_apply_registered: bool = false,
     /// The caller's hooks (`setTrackingHooks`, #404).
     tracking: ?*const TrackingHooks = null,
@@ -5458,6 +5466,8 @@ pub const Conn = struct {
     ///
     /// `Busy` while a prepared transaction holds a member.
     pub fn holdAlone(conn: *Conn) Error!bool {
+        // Before the gate: this can read the set's members.
+        _ = conn.releaseDecided(conn.present);
         const alone = try conn.takeAlone(false);
         if (alone) test_delay.hit("alone");
         return alone;
@@ -8685,6 +8695,7 @@ pub const Conn = struct {
                     conn.stats.prep_refusals += 1;
                     // Told apart from contention by the write's refusal.
                     if (!fault.mutated("prep-occ-held-conflict")) conn.refused = .held;
+                    conn.held_members |= slotBit(m);
                     return error.Busy;
                 },
                 // A resolver's write member that another prepare read
@@ -10835,6 +10846,7 @@ pub const Conn = struct {
         // SQLite would make the open write a part of this transaction.
         if (conn.writeRunning()) return error.Busy;
         conn.recoverPeer();
+        if (conn.kept_r == 0 and (kind == .occ or kind == .declared)) conn.releaseLater();
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         var restarts: u32 = 0;
         var attempt: u32 = 0;
@@ -10875,6 +10887,11 @@ pub const Conn = struct {
                     if (restarts >= 8) return err;
                     restarts += 1;
                     try conn.refreshMembers(false);
+                    continue;
+                },
+                error.Busy => {
+                    if (kind != .declared or restarts >= 8 or conn.refused != .held or !conn.releaseRefused()) return err;
+                    restarts += 1;
                     continue;
                 },
                 else => return err,
@@ -11280,6 +11297,7 @@ pub const Conn = struct {
         if (conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return conn.dropKept();
         if (conn.kept_r == 0) {
+            conn.releaseLater();
             conn.wait_start = 0;
             conn.autoCheckpoint();
             conn.recoverPeer();
@@ -12467,6 +12485,7 @@ pub const Conn = struct {
             return;
         }
         if (c.sqlite3_get_autocommit(conn.db) == 0) return error.Sqlite;
+        _ = conn.releaseDecided(conn.present);
         conn.resetTxn();
         try conn.acquireDeclared(conn.present, conn.present);
         if (conn.schemasStale()) {
@@ -13376,7 +13395,7 @@ pub const Conn = struct {
         test_delay.hit(unlinked);
         // Also when the name was gone: whoever took it may have died before
         // its sync.
-        try protect.syncParent(path);
+        if (!fault.mutated("prep-unlink-unsynced")) try protect.syncParent(path);
         // One that stays is removed by the next opener that has the set
         // alone (`scanSidecars`).
         (if (hooks) raw_file.Cell("prep").unlink(tmp) else os.unlink(tmp)) catch {};
@@ -13668,6 +13687,10 @@ pub const Conn = struct {
         return .{ .unknown, 0 };
     }
 
+    fn outcomeAt(conn: *Conn, xid: *const Xid) Error!Outcome {
+        return (try conn.lookupOutcomeAt(xid))[0];
+    }
+
     /// The outcome of prepared transaction `xid` (see `Outcome`).
     ///
     /// The holds are read first and the recorded outcome second: a resolver
@@ -13714,11 +13737,19 @@ pub const Conn = struct {
 
     /// Delete `xid`'s outcome record once the coordinator no longer needs
     /// it; the id is then `unknown`, and must still never be reused.
-    /// `Busy` while `xid` is held. False if there was no record.
+    /// `Busy` while `xid` is held; a hold whose resolver died after it
+    /// recorded the outcome is released first. False if there was no record.
     pub fn forgetOutcome(conn: *Conn, xid: Xid) Error!bool {
         if (conn.mode != .cwal or conn.role != .writer or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
-        const holds = conn.holdsNow();
+        var holds = conn.holdsNow();
+        if (holdOf(&holds, &xid)) |i| {
+            if (conn.releaseDecided(holds[i].wmask | holds[i].rmask)) holds = conn.holdsNow();
+        }
         if (holdOf(&holds, &xid) != null and !fault.mutated("prep-forget-held-ok")) return error.Busy;
+        // Whoever released the hold, or rebuilt the holds without it, synced
+        // the removal of its sidecar first (`dropSidecar`, `rebuildHolds`):
+        // no power loss brings the sidecar back without its outcome.
+        test_delay.hit("forget-released");
         const found = try conn.lookupOutcomeAt(&xid);
         if (found[0] == .unknown) return false;
         const m = found[1];
@@ -13735,27 +13766,112 @@ pub const Conn = struct {
         return true;
     }
 
-    /// After a writer's open (#407): release every hold whose outcome is
-    /// already recorded, as the resolver that recorded it would have, had
-    /// it not died between its commit and the release. The outcome is read
-    /// at one cut, so only a durable and published resolution counts; then
-    /// the sidecar goes, then the hold, in the resolver's order. Best
-    /// effort: a hold left here is still cleared by any `resolveOutcome`.
-    /// A re-mint runs it too (#489): it does not reopen.
+    /// After a writer's open (#407): `releaseDecided` for every hold. A
+    /// re-mint runs it too (#489): it does not reopen.
     pub fn sweepResolved(conn: *Conn) void {
         if (fault.mutated("prep-no-sweep")) return;
+        _ = conn.releaseDecided(std.math.maxInt(u32));
+    }
+
+    /// Release every hold on one of `members` whose outcome is already
+    /// recorded, as the resolver that recorded it would have, had it not
+    /// died between its commit and the release; whether there was one. The
+    /// outcome is read at one cut, so only a durable and published
+    /// resolution counts; then the sidecar goes, then the hold, in the
+    /// resolver's order. A resolver that is only slow finds both gone and
+    /// ends as usual. Best effort: a hold left here is still cleared by any
+    /// `resolveOutcome`.
+    ///
+    /// A resolver can also die inside its commit: whether the outcome was
+    /// recorded is then settled first (`settleDecision`).
+    ///
+    /// In an open optimistic transaction the cut is the transaction's own:
+    /// one that began before the resolution releases nothing. The release
+    /// waits for no reservation, so the ones it holds cannot deadlock. To
+    /// settle a dead commit takes some: the next begin does it
+    /// (`held_later`).
+    pub fn releaseDecided(conn: *Conn, members: u32) bool {
+        if (conn.mode != .cwal or conn.role != .writer or conn.replica) return false;
+        const inside = c.sqlite3_get_autocommit(conn.db) == 0;
+        if (inside and conn.txn != .occ and conn.txn != .read) return false;
+        // A resolution that meets another hold keeps its own token.
+        const token = conn.resolve_token;
+        defer conn.resolve_token = token;
+        // Nor does the open transaction depend on what the lookup reads: the
+        // caller never sees it, and a recorded outcome does not change.
+        const reads = .{ conn.txn_read, conn.paged };
+        defer if (inside) {
+            conn.txn_read, conn.paged = reads;
+        };
+        var released = false;
         for (conn.holdsNow(), 0..) |h, i| {
-            if (h.state != 2) continue;
-            const found = conn.lookupOutcomeAt(&h.xid) catch |err| {
+            if (h.state != 2 or (h.wmask | h.rmask) & members == 0) continue;
+            const dead = conn.deadCommitOn(h.wmask) and !fault.mutated("prep-dead-decision-kept");
+            if (dead and inside) conn.held_later |= h.wmask;
+            if (dead and !inside) conn.settleDecision(&h) catch |err| conn.log("sweep: prepare {x}: {s}", .{ &h.xid, @errorName(err) });
+            const o = (if (inside) conn.recordedOutcome(h.xid) else conn.outcomeAt(&h.xid)) catch |err| {
                 conn.log("sweep: prepare {x}: {s}", .{ &h.xid, @errorName(err) });
                 continue;
             };
-            if (found[0] == .unknown) continue;
+            if (o == .unknown and !fault.mutated("prep-release-undecided")) continue;
             conn.dropSidecar(&h.xid) catch continue;
+            test_delay.hit("sweep-before-release");
             conn.releaseHold(i, &h.xid) catch continue;
+            released = true;
             conn.stats.swept += 1;
-            conn.log("sweep: prepare {x} was {s}: hold released", .{ &h.xid, @tagName(found[0]) });
+            conn.log("sweep: prepare {x} was {s}: hold released", .{ &h.xid, @tagName(o) });
         }
+        return released;
+    }
+
+    /// A write was refused by a prepared transaction's hold (`heldR`), and
+    /// what it ran has ended. Whether to run it again: the hold belonged to
+    /// a decided transaction, and is released (#833). One check per refusal.
+    ///
+    /// Inside another write statement no cut can be read: the hold still
+    /// refuses the write, and the handle's next begin looks at it.
+    pub fn releaseRefused(conn: *Conn) bool {
+        const members = conn.held_members;
+        conn.held_members = 0;
+        if (members == 0 or fault.mutated("prep-write-no-release")) return false;
+        if (conn.writeRunning()) {
+            conn.held_later |= members;
+            return false;
+        }
+        const released = conn.releaseDecided(members);
+        conn.refused = if (released) .none else .held;
+        return released;
+    }
+
+    /// Before a begin that may write: what `releaseRefused` could not look
+    /// at.
+    fn releaseLater(conn: *Conn) void {
+        const later = conn.held_later;
+        conn.held_later = 0;
+        if (later != 0) _ = conn.releaseDecided(later);
+    }
+
+    /// Whether a commit on one of `members` waits for a recovery: it is
+    /// fenced, or its writer died. Takes no reservation.
+    fn deadCommitOn(conn: *Conn, members: u32) bool {
+        var d: Data = undefined;
+        _ = conn.readPage(&d);
+        if (d.fence & members != 0) return true;
+        for (d.commit, 0..) |e, w| {
+            if (e.active != 0 and e.wmask & members != 0 and !conn.slotAlive(w)) return true;
+        }
+        return false;
+    }
+
+    /// A resolver of prepared hold `h` died in its commit: the death check
+    /// and fence recovery on the members it writes finish that commit or
+    /// roll it back, within the busy timeout (#833).
+    fn settleDecision(conn: *Conn, h: *const Hold) Error!void {
+        const was = conn.resolve_xid;
+        conn.resolve_xid = h.xid;
+        defer conn.resolve_xid = was;
+        try conn.beginDeclared(0, h.wmask);
+        conn.rollbackOpen();
     }
 
     /// Settle a hold of `xid` its prepare left reserved (state 1): its

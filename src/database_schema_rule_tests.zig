@@ -985,6 +985,39 @@ fn busyWriter(main: [:0]const u8) !void {
     if (commits < 10) return error.NoProgress;
 }
 
+/// Child: dies in the commit of a transaction on main and the graph store.
+fn dieInPartial(main: [:0]const u8) !void {
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 });
+    defer db.deinit();
+    try db.begin();
+    try db.exec("insert into r values (7); insert into g values (7)");
+    cwal_child.setHooks(&.{.{ "CWAL_KILL", "phase2" }});
+    try db.commit();
+}
+
+test "#546 a COMMIT that a dead commit elsewhere refuses is not repeated in the caller's transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |text| {
+        errdefer std.debug.print("#546 commit as text: {}\n", .{text});
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        var dead = try cwal_child.spawn(dieInPartial, .{set.main}, .{ .stderr = .ignore });
+        try testing.expectEqual(cwal_child.Outcome.killed, try cwal_child.outcome(&dead));
+        try set.a.begin();
+        try set.a.exec("create table vector_store.t2(x)");
+        // The transaction is gone: a repeated COMMIT would find none.
+        try testing.expectError(error.CommitSetBroken, if (text) set.a.exec("commit") else set.a.commit());
+        set.a.rollback() catch {};
+        try testing.expectEqual(@as(i64, 0), try number(&set.b, "select count(*) from vector_store.sqlite_schema where name = 't2'"));
+        // The next transaction settles the dead commit and goes on.
+        try set.a.begin();
+        try set.a.exec("create table vector_store.t2(x)");
+        try set.a.commit();
+        try membership.expectHealthy(&set.a);
+    }
+}
+
 test "#546 schema changes and continuous transactions elsewhere both make progress" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set: Set = undefined;

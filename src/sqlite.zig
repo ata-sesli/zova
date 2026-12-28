@@ -386,8 +386,10 @@ pub const Coordinator = struct {
     /// A statement in autocommit mode failed at its first step, and SQLite
     /// ended it: true when the protocol removed the cause, so that the
     /// statement starts again (a fence its own death check recorded, #598, or
-    /// another handle's commit while it waited to write, #824). `tries`
-    /// counts the starts that failed, from 1; the protocol sets the limit.
+    /// another handle's commit while it waited to write, #824). Also for one
+    /// inside a transaction, which stays open: a decided prepared
+    /// transaction's hold refused it (#833). `tries` counts the starts that
+    /// failed, from 1; the protocol sets the limit.
     recover_statement: *const fn (context: *anyopaque, tries: u8) bool,
     /// A write in autocommit mode is at its first row, which the caller has
     /// not seen: true if it read what an unfinished commit of a dead handle
@@ -1467,7 +1469,8 @@ pub const Statement = struct {
         const at_stake = if (savepoint) |statement| statement == .release and co != null and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;
         // A first step in autocommit mode that SQLite refused as busy or
         // locked ran nothing the caller sees: it runs again if the protocol
-        // cleared the cause.
+        // cleared the cause. So does one inside a transaction that a
+        // decided prepared transaction's hold refused (#833).
         const may_retry = starts and !in_transaction;
         var tries: u8 = 0;
         var pragma_read = false;
@@ -1493,15 +1496,18 @@ pub const Statement = struct {
             };
             if (co) |coord| coord.depth -= 1;
             // So does one whose commit the protocol refused, which SQLite has
-            // rolled back whole.
-            const refused = step_rc & 0xff == c.SQLITE_CONSTRAINT and c.sqlite3_extended_errcode(connection_handle) == c.SQLITE_CONSTRAINT_COMMITHOOK;
+            // rolled back whole. A COMMIT that it refused inside a transaction
+            // has ended the transaction, and does not run again.
+            const refused = may_retry and step_rc & 0xff == c.SQLITE_CONSTRAINT and c.sqlite3_extended_errcode(connection_handle) == c.SQLITE_CONSTRAINT_COMMITHOOK;
             const unfinished = may_retry and step_rc == c.SQLITE_ROW and co != null and co.?.reads_unfinished(co.?.context);
             if (unfinished) _ = c.sqlite3_reset(self.handle);
-            if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED and !refused and !unfinished)) break step_rc;
+            if (!starts or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED and !refused and !unfinished)) break step_rc;
             tries += 1;
             const coord = co orelse break step_rc;
-            if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;
-            endStatementRead(connection_handle, self.handle) catch {};
+            if (may_retry) {
+                if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;
+                endStatementRead(connection_handle, self.handle) catch {};
+            }
             if (!coord.recover_statement(coord.context, tries)) {
                 if (!unfinished) break step_rc;
                 unsaved.* = true;
