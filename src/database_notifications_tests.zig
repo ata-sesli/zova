@@ -670,14 +670,19 @@ test "a write that succeeds beside one that was rolled back delivers" {
 }
 
 test "a statement that fails in a transaction does not take back its notifications" {
-    try Single.run(&.{
-        .{ .sql = "begin" },
-        .{ .sql = "insert into t values (100), (1)", .fails = true },
-        .{ .sql = "savepoint s" },
-        .{ .sql = "insert into t values (101), (1)", .fails = true },
-        .{ .sql = "rollback to s" },
-        .{ .sql = "commit", .delivers = &.{"trigger 100"} },
-    });
+    for ([_]bool{ false, true }) |in_memory| {
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        try s.db.begin();
+        try std.testing.expectError(error.Constraint, s.db.exec("insert into t values (100), (1)"));
+        try s.db.exec("savepoint s");
+        try std.testing.expectError(error.Constraint, s.db.exec("insert into t values (101), (1)"));
+        try s.db.exec("rollback to s");
+        try expectDelivered(&s.sub, &.{});
+        try s.db.commit();
+        try expectDelivered(&s.sub, &.{"trigger 100"});
+    }
 }
 
 fn noMemory(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
