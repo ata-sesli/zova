@@ -4617,8 +4617,12 @@ pub const Conn = struct {
     /// unless the page still has it.
     generation: u64 = 0,
     /// SQLite may have cached a schema it read outside a cut, from a commit
-    /// that was then rolled back (`reloadSchemas`, #644).
+    /// that was then rolled back (`reloadSchemas`, #644), or the one that this
+    /// handle prepared (#840).
     schemas_raw: bool = false,
+    /// An open statement makes SQLite read, and load, the schema that this
+    /// handle prepared; it is dropped when that statement ends (#840).
+    schemas_held: bool = false,
     /// `attachMember` runs (test mutation "attach-no-discard").
     attaching: bool = false,
     /// The members the next cut covers: all, or main alone while
@@ -4863,6 +4867,8 @@ pub const Conn = struct {
     prep_xid: ?Xid = null,
     prep_index: ?usize = null,
     prep_err: ?Error = null,
+    /// The transaction that `prepare` commits changed a schema.
+    prep_schema: bool = false,
     /// This handle has synced the entry of `<main>-prep` (`writeSidecar`).
     prep_dir_synced: bool = false,
     /// The token of the last prepare's hold install, and of the last
@@ -6638,6 +6644,9 @@ pub const Conn = struct {
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
+        // Never under a write that is still running. None can start beside such
+        // a query: each is refused (`Conflict`).
+        defer if (conn.schemas_held and !conn.readsUnknown() and conn.openWriter() == null) conn.dropPrepared();
         if (conn.rolled_back) {
             conn.rolled_back = false;
             if (conn.role == .writer and conn.openWriter() != null and !fault.mutated("rollback-ends-write")) conn.keepOpenWrite();
@@ -11113,8 +11122,19 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = was_internal;
         try conn.exec("select 1 from temp.sqlite_schema limit 0");
-        conn.schemas_raw = false;
+        conn.schemas_raw = conn.readsUnknown() and !fault.mutated("reload-ends-raw");
         conn.stats.schema_settles += 1;
+    }
+
+    /// Whether a statement of an earlier transaction is still open and makes
+    /// SQLite read a member as it may never have been: as this handle prepared
+    /// it, or in the middle of another one's commit.
+    fn readsUnknown(conn: *const Conn) bool {
+        const read = conn.membersRead();
+        for (0..max_members) |m| {
+            if (read & slotBit(m) != 0 and conn.view_ver[m] == unknown_view) return true;
+        }
+        return false;
     }
 
     /// Outside any transaction, for a begin that has no cut of every member:
@@ -11392,6 +11412,7 @@ pub const Conn = struct {
         var restarts: u32 = 0;
         var checked = fault.mutated("schema-unchecked");
         var compared = false;
+        var reloaded = false;
         while (true) {
             conn.resetTxn();
             conn.takeVersions();
@@ -11406,7 +11427,7 @@ pub const Conn = struct {
             }
             // Once is enough: what changes from here on is not older than
             // this statement, or `statementOccWrite` sees it.
-            const reload = conn.schemasStale();
+            const reload = conn.schemasStale() and !reloaded;
             if (!reload and (checked or conn.schemasMoved() == 0)) break;
             const settled: Error!bool = if (reload) again: {
                 conn.settleSchemas() catch |err| break :again err;
@@ -11414,6 +11435,7 @@ pub const Conn = struct {
             } else conn.settleMoved();
             if (settled) |done| {
                 checked = checked or !reload;
+                reloaded = reloaded or reload;
                 compared = compared or done;
             } else |err| {
                 if (conn.kept_r == 0 or restarts >= 8) return err;
@@ -11996,7 +12018,10 @@ pub const Conn = struct {
         fault.event("commit-hook");
         test_delay.hit("hook-begin");
         const optimistic = conn.txn == .occ or conn.txn == .read;
-        const schema = conn.prep_xid == null and conn.changesSchema(w);
+        const changed = conn.changesSchema(w);
+        // A prepare publishes nothing: its commit, if any, counts the change.
+        const schema = conn.prep_xid == null and changed;
+        conn.prep_schema = conn.prep_xid != null and changed;
         // A transaction of several statements, also one that began with a
         // write statement (`joined`). If it changes a schema, it counts every
         // member, and its reservations keep it apart from the others.
@@ -12596,6 +12621,19 @@ pub const Conn = struct {
         var header: [48]u8 = undefined;
         conn.liveHeader(0, &header, false) catch return null;
         return header;
+    }
+
+    /// Drop the schema that this handle prepared. The next begin does it too
+    /// (`schemas_raw`), also if this fails, but SQLite looks the names of a
+    /// statement up before that. While a statement is open that still reads
+    /// what was prepared, SQLite can only load the same again.
+    fn dropPrepared(conn: *Conn) void {
+        if (fault.mutated("prepare-drops-late")) return;
+        conn.schemas_held = conn.readsUnknown() and !fault.mutated("query-keeps-schema");
+        // The caller may still ask why its own statement was refused.
+        const refused = conn.refused;
+        defer conn.refused = refused;
+        conn.dropSchemas() catch {};
     }
 
     /// Before `VACUUM` of one member on this writer. `sqlite3RunVacuum`
@@ -13538,6 +13576,9 @@ pub const Conn = struct {
         const foot = w | conn.hook_ro;
         const xid = conn.prep_xid.?;
         const gpa = std.heap.c_allocator;
+        // SQLite has the prepared schema, which is taken back below; the next
+        // change by another handle gets the same cookie (#840).
+        if (conn.prep_schema and !fault.mutated("prepare-keeps-schema")) conn.schemas_raw = true;
         // A query that is still open goes on reading what was prepared, whatever
         // is decided.
         for (0..max_members) |m| {
@@ -13779,7 +13820,9 @@ pub const Conn = struct {
         defer conn.prep_xid = null;
         try conn.writeMarkers();
         defer conn.endCommit();
+        conn.prep_schema = false;
         try conn.exec("commit");
+        if (conn.prep_schema and !fault.mutated("prepare-keeps-schema")) conn.dropPrepared();
         if (conn.prep_err) |err| return err;
         if (conn.prep_index == null) return error.ProtocolViolation;
         conn.stats.prepared += 1;
@@ -15031,6 +15074,14 @@ pub threadlocal var store_changed_standby: bool = false;
 pub threadlocal var relisted: StorePath = .{};
 pub threadlocal var relisted_from: StorePath = .{};
 pub threadlocal var relisted_to: StorePath = .{};
+
+/// Before each attempt to open a set, so that no error names a store of an
+/// earlier attempt whose refusal nobody reported (#843). `Conn.open` forgets
+/// `missing` itself.
+pub fn forgetNamed() void {
+    if (fault.mutated("old-names-kept")) return;
+    for ([_]*StorePath{ &unclaimed, &emptied, &elsewhere, &shared, &marker_reset, &store_changed, &relisted, &relisted_from, &relisted_to }) |name| name.len = 0;
+}
 
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;

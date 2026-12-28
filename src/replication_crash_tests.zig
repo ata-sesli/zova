@@ -1335,6 +1335,90 @@ test "a reader whose member list predates an applied unbind opens without the re
     try readerAcrossUnbind("standby-members", false);
 }
 
+/// The reader of the next test. `damaged` is another database, with a damaged
+/// prepare file, which each refusal must name.
+fn readerThenDamaged(main: [:0]const u8, damaged: [:0]const u8) !void {
+    try expectDamagedPrepare(damaged);
+    {
+        var db = try Database.openWithOptions(main, .{ .read_only = true });
+        defer db.deinit();
+        if (try boundStores(&db) != 2) return error.StoreListed;
+    }
+    try expectDamagedPrepare(damaged);
+}
+
+fn expectDamagedPrepare(path: [:0]const u8) !void {
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(path, .{ .read_only = true }));
+    const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
+    if (std.mem.indexOf(u8, detail, "is damaged") != null) return;
+    std.debug.print("#843: {s}\n", .{detail});
+    return error.WrongDetail;
+}
+
+/// A standby reader is refused over the file of a store that has left the
+/// set, and lists the stores again. `mutation` is the reader's.
+fn readerRefusedThenListsAgain(mutation: [:0]const u8) !Outcome {
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const damaged = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/damaged.zova", .{fixture.dir}, 0);
+    {
+        const xid: zova.PreparedXid = @splat(0x43);
+        var db = try Database.create(damaged);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec("insert into t values (1)");
+        _ = try db.prepareTransaction(xid);
+        var buffer: [1100]u8 = undefined;
+        const file = try cwal.Conn.sidecarPath(&buffer, damaged, &xid, false);
+        const cwd = std.Io.Dir.cwd();
+        const bytes = try cwd.readFileAlloc(testing.io, file, arena.allocator(), .limited(1 << 20));
+        bytes[300] ^= 1;
+        try cwd.writeFile(testing.io, .{ .sub_path = file, .data = bytes });
+    }
+    // Store `three` takes the slot that `two` leaves.
+    try fixture.source.unbind("two");
+    try fixture.source.bind("three");
+    const envelope = try fixture.source.cut();
+    defer a.free(envelope);
+    const reached = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/r.standby-members.reached", .{fixture.dir}, 0);
+    const go = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/r.standby-members.go", .{fixture.dir}, 0);
+    var handle = try replication.Standby.open(a, fixture.main);
+    var handle_open = true;
+    defer if (handle_open) handle.close();
+    try handle.receive(envelope);
+    var child = try cwal_child.spawn(readerThenDamaged, .{ fixture.main, damaged }, .{ .env = &.{
+        .{ "CWAL_PAUSE", "standby-members" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+        .{ "CWAL_MUTATE", mutation },
+    } });
+    defer child.kill();
+    try waitForFile(reached);
+    {
+        // As if the removal of `two`'s file had failed.
+        cwal.fault.mutate = "standby-keeps-departed";
+        defer cwal.fault.mutate = "";
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    handle.close();
+    handle_open = false;
+    touch(go);
+    return cwal_child.outcome(&child);
+}
+
+test "#843 an error after a standby's open does not name a store that an earlier attempt was refused over" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(Outcome.finished, try readerRefusedThenListsAgain(""));
+}
+
+test "#843 mutation: a name kept from an earlier attempt is in another database's error" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(Outcome.failed, try readerRefusedThenListsAgain("old-names-kept"));
+}
+
 test "a reader that lists a store before an applied unbind removes its file reads without it" {
     if (!cwal_set.available) return error.SkipZigTest;
     try readerAcrossUnbind("refresh-resolved", true);
