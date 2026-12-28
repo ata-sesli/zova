@@ -188,3 +188,7 @@ fn putHalf(db: *sqlite.Database) Error!void {
     errdefer db.exec("rollback") catch {};
     try db.exec("insert into t values (1)");
 }
+
+fn startRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "begin", null, null, null) == c.SQLITE_OK;
+}

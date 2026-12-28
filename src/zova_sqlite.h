@@ -73,4 +73,10 @@ void zova_set_changes(sqlite3 *db, sqlite3_int64 changes, sqlite3_int64 total_ch
 ** The error of the call before it stays readable. Not for a rollback hook. */
 int zova_rollback(sqlite3 *db);
 
+/* A transaction that starts beside an open write (#839): sqlite3_step, and
+** sqlite3_exec without a callback, except that a BEGIN keeps the savepoint of
+** a statement that is still open in autocommit mode. */
+int zova_step(sqlite3_stmt *pStmt);
+int zova_exec(sqlite3 *db, const char *sql);
+
 #endif

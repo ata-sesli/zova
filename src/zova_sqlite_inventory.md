@@ -87,6 +87,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3` fields `nChange`, `nTotalChange` | 18712 | the change counts (#659, S4 item 20) |
 | `struct sqlite3` fields `autoCommit`, `pVdbe`, `nVdbeActive`, `nVdbeRead`, `nVdbeExec` | 18678 | `zova_rollback` (#837): whether a transaction is open, and the statement counts (S4 item 25) |
 | `struct Vdbe` fields `db`, `ppVPrev`, `pVNext`, `eVdbeState`, `readOnly`, `bIsReader`; `VDBE_RUN_STATE` | 24730, 24808 | `zova_rollback`: the statement that stands in for `ROLLBACK`; all other fields are 0 |
+| `struct sqlite3` fields `nStatement`, `autoCommit`; `struct Vdbe` fields `db`, `aOp`, `nOp` | 18799, 24730 | `zova_step` (#839): the open statement savepoints, and whether a statement is a `BEGIN` (S4 item 26) |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -249,6 +250,19 @@ S1 functions.
     transaction or while `autoCommit` is 0. SQLite sets `autoCommit` before it
     calls a commit hook, so `zova_rollback` finds no transaction there.
     `nVdbeExec` counts the statements being stepped.
+26. `sqlite3.nStatement` counts the statement savepoints that are open.
+    `OP_Transaction` (100670) adds one for a write that may have to be undone
+    alone, in a transaction or beside another reader; `vdbeCloseStatement`
+    (91091) takes it away when that write ends. A commit in autocommit mode
+    and every rollback of the transaction set it to 0; no savepoint is left
+    then, also for a write that is still open. `BEGIN` (`OP_AutoCommit` 0) sets it to 0 as well,
+    in `sqlite3CloseSavepoints`, but a write that started in autocommit mode
+    may still be open. `vdbeCloseStatement` does nothing for that write then,
+    and its savepoint stays in the pager. `zova_step` puts the count back
+    after a `BEGIN` that started the transaction (#839). `BEGIN` runs no
+    other statement, so the count from before its step is the right one.
+    `SAVEPOINT` cannot start a transaction there: it fails while a write is
+    open.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

@@ -6517,14 +6517,11 @@ pub const Conn = struct {
     /// reason (`Busy`, `Conflict`, `Fenced`, `ProtocolViolation`,
     /// `Rebuild`); any other failure returns `Sqlite`.
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
-        var message: [*c]u8 = null;
         defer conn.endStatement();
         conn.refused = .none;
-        if (c.sqlite3_exec(conn.db, sql.ptr, null, null, &message) != c.SQLITE_OK) {
-            if (message != null) {
-                if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, message });
-                c.sqlite3_free(message);
-            }
+        const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr);
+        if (rc != c.SQLITE_OK) {
+            if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
     }
@@ -6546,13 +6543,17 @@ pub const Conn = struct {
             _ = c.sqlite3_bind_int64(stmt, 1, p[0]);
             _ = c.sqlite3_bind_int64(stmt, 2, p[1]);
         }
-        var rc = c.sqlite3_step(stmt);
-        while (rc == c.SQLITE_ROW) rc = c.sqlite3_step(stmt);
+        var rc = stepKept(stmt);
+        while (rc == c.SQLITE_ROW) rc = stepKept(stmt);
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
+    }
+
+    fn stepKept(stmt: *c.sqlite3_stmt) c_int {
+        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt);
     }
 
     /// Finalize the statements `stepCached` keeps (before the connection
@@ -14841,6 +14842,10 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 /// SQLite helper (`zova_sqlite.c`).
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
+/// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
+/// may start beside an open write (#839).
+extern fn zova_step(statement: *c.sqlite3_stmt) c_int;
+extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

@@ -227,3 +227,7 @@ fn putWhole(db: *sqlite.Database) Error!void {
     errdefer db.rollback() catch {};
     try db.exec("insert into t values (1)");
 }
+
+fn startKept(db: *c.sqlite3) bool {
+    return zova_exec(db, "begin") == c.SQLITE_OK;
+}

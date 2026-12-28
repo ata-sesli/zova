@@ -763,3 +763,51 @@ int zova_rollback(sqlite3 *db){
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
+
+/* A transaction that starts beside an open write (#839): `sqlite3_step` for
+** any statement, except that a BEGIN keeps the number of open statement
+** savepoints. SQLite sets it to 0 there, also while a statement in autocommit
+** mode has one open. That statement's savepoint would then stay behind, and a
+** later statement of the transaction would take it for its own: undoing that
+** statement would undo everything written since the first one. */
+int zova_step(sqlite3_stmt *pStmt){
+  Vdbe *p = (Vdbe*)pStmt;
+  sqlite3 *db;
+  int nStatement;
+  int rc;
+  int i;
+  if( p==0 || p->db==0 ) return sqlite3_step(pStmt);
+  db = p->db;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.nStatement, autoCommit; Vdbe.aOp, nOp. S4 item 26: only the
+  ** statement's own OP_AutoCommit decides. A function that this statement
+  ** calls can start a transaction as well, by a step of its own. */
+  nStatement = db->autoCommit ? db->nStatement : 0;
+  rc = sqlite3_step(pStmt);
+  if( nStatement>0 && !db->autoCommit ){
+    for(i=0; i<p->nOp; i++){
+      if( p->aOp[i].opcode!=OP_AutoCommit ) continue;
+      if( p->aOp[i].p1==0 ) db->nStatement = nStatement;
+      break;
+    }
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
+
+/* `sqlite3_exec` without a callback, each statement run by `zova_step`. The
+** error message is the connection's. */
+int zova_exec(sqlite3 *db, const char *zSql){
+  int rc = SQLITE_OK;
+  sqlite3_mutex_enter(sqlite3_db_mutex(db));
+  while( rc==SQLITE_OK && zSql[0] ){
+    sqlite3_stmt *pStmt = 0;
+    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zSql);
+    /* No statement: a comment or white space. */
+    if( rc!=SQLITE_OK || pStmt==0 ) continue;
+    while( zova_step(pStmt)==SQLITE_ROW ){}
+    rc = sqlite3_finalize(pStmt);
+  }
+  sqlite3_mutex_leave(sqlite3_db_mutex(db));
+  return rc;
+}

@@ -20,6 +20,22 @@ rule zig/swallowed-commit-error for zig {
   }
 }
 
+# #839: SQLite forgets the savepoint of a write that is still open when a BEGIN
+# runs, and a later failed statement undid rows that were already written.
+rule zig/raw-begin for zig {
+  summary "A transaction starts with sqlite3_exec"
+  find code(callee, db, sql) `callee(db, sql, null, null, null)`
+  where text(callee) matches "(^|\\.)sqlite3_exec$"
+  where text(sql) matches "(?i)^\"\\s*begin\\b"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Beside an open write this loses that write's savepoint; use begin(), Conn.exec or zova_exec"
+    evidence "transactions started with sqlite3_exec"
+  }
+}
+
 # #837: a cleanup ran `rollback` as SQL text and dropped its error. An interrupt
 # stops that statement too, and the transaction stayed open.
 rule zig/swallowed-rollback-statement for zig {
@@ -602,6 +618,14 @@ test zig/swallowed-commit-error "reports commits whose error is dropped" {
   }
 }
 test zig/swallowed-commit-error "accepts a returned error and savepoint cleanup" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-begin "reports a transaction that sqlite3_exec starts" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-begin "accepts Zova's own begin" {
   input "fixtures/good.zig"
   expect findings 0
 }

@@ -483,6 +483,22 @@ extern fn zova_rollback(db: *c.sqlite3) c_int;
 /// The browser package compiles SQLite without Zova's functions.
 const has_zova_rollback = @import("builtin").os.tag != .emscripten;
 
+/// `sqlite3_step`, and `sqlite3_exec` without a callback, except that a
+/// transaction started beside an open write keeps that write's savepoint
+/// (#839, `zova_sqlite.c`).
+extern fn zova_step(statement: *c.sqlite3_stmt) c_int;
+extern fn zova_exec(db: *c.sqlite3, sql: [*:0]const u8) c_int;
+
+fn stepRaw(statement: *c.sqlite3_stmt) c_int {
+    if (!has_zova_rollback or mutated("open-write-savepoint-forgotten")) return c.sqlite3_step(statement);
+    return zova_step(statement);
+}
+
+fn execRaw(db: *c.sqlite3, sql: [:0]const u8) c_int {
+    if (!has_zova_rollback or mutated("open-write-savepoint-forgotten")) return c.sqlite3_exec(db, sql.ptr, null, null, null);
+    return zova_exec(db, sql.ptr);
+}
+
 /// Whether a connection of this process ever owed a rollback. Until then,
 /// statements check nothing more.
 var any_owed: std.atomic.Value(bool) = .init(false);
@@ -875,7 +891,7 @@ pub const Database = struct {
         if (self.coordinator() != null or c.sqlite3_get_clientdata(self.handle, observer_key) != null or
             std.ascii.findIgnoreCase(sql, "vacuum") != null) return self.execStatements(sql);
         try settleOwed(self.handle);
-        const rc = c.sqlite3_exec(self.handle, sql.ptr, null, null, null);
+        const rc = execRaw(self.handle, sql);
         const err: ?Error = if (rc == c.SQLITE_OK) null else connectionError(self.handle, rc);
         if (owesRollback(self.handle)) {
             _ = rollBackAll(self.handle);
@@ -1708,7 +1724,7 @@ pub const Statement = struct {
                 const frame: Running = .{ .statement = self.handle, .outer = running };
                 running = &frame;
                 defer running = frame.outer;
-                break :blk c.sqlite3_step(self.handle);
+                break :blk stepRaw(self.handle);
             };
             if (co) |coord| coord.depth -= 1;
             if (owesRollback(connection_handle)) {
