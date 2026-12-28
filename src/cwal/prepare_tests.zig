@@ -2040,10 +2040,11 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-write-no-release", .scenario = scenarioSoloCommitted },
     .{ .name = "prep-write-no-release", .scenario = scenarioSoloAborted },
     .{ .name = "prep-release-undecided", .scenario = scenarioCommit },
-    .{ .name = "prep-dead-decision-kept", .scenario = scenarioDeadDecision },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloCommitted },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloAborted },
-    .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloSwept },
+    // Either one settles a one-member resolution whose resolver died.
+    .{ .name = "solo-cut-unsettled,prep-dead-decision-kept", .scenario = scenarioSoloSwept },
+    .{ .name = "solo-cut-unsettled,prep-dead-decision-kept", .scenario = scenarioDeadDecision },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloForgotten },
     .{ .name = "prep-no-flag", .scenario = scenarioSoloPrepare },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreCommit },

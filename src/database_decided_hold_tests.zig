@@ -379,6 +379,36 @@ test "#833: a member the decided transaction only read is released too, wherever
     };
 }
 
+/// A resolver died in its commit on main and the vector store, and `db` writes
+/// the graph store, which the transaction only read: that file shows no trace
+/// of the dead commit, and until it is settled no reader sees the outcome.
+fn writeReadMember(decision: zova.PreparedDecision) !void {
+    var set: Set = undefined;
+    try initGraph(&set);
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    try set.prepare(one, .{ .reads = &.{graph}, .writes = &.{ .main, vectors } });
+    try set.dieResolving(one, decision, "phase2");
+    try db.exec("insert into graph_store.x values (1)");
+    try testing.expectEqual(@as(usize, 0), holds(&db));
+    try testing.expectEqual(@as(i64, 1), try count(&db, "graph_store.x"));
+    const applied: i64 = @intFromBool(decision == .commit);
+    try testing.expectEqual(applied, try count(&db, "t"));
+    try testing.expectEqual(applied, try count(&db, "vector_store.x"));
+    try testing.expectEqual(@as(zova.PreparedOutcome, if (decision == .commit) .committed else .aborted), try db.preparedOutcome(one));
+    try membership.expectHealthy(&db);
+}
+
+test "#833: a write of a member that the transaction only read settles its resolver's dead commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try writeReadMember(.commit);
+    try writeReadMember(.abort);
+    membership.setMutation("prep-dead-decision-kept");
+    defer membership.setMutation("");
+    try testing.expectError(error.Busy, writeReadMember(.commit));
+}
+
 test "#833: a transaction that began before the decision stays Busy; the next one goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set: Set = undefined;
