@@ -604,6 +604,25 @@ returns ok and is saved by itself, `commit()` fails, and row 5 is gone. It was
 so for each of the three reads that `prepare` made. With this design everything
 after the failed `prepare` says `Conflict` until `rollback()`.
 
+**Statements that Zova runs without `Statement`.** `prepareTransaction`,
+`readTrackingPage` and `recordedPreparedOutcome` run statements directly on the
+engine, on the caller's handle and in the caller's transaction. An I/O error or a
+full disk there ends the transaction, and nobody notices (#849). That is fixed
+in a pull request of its own, with the check that main has today. This change
+builds on the merged version, puts the new check in its place and keeps its
+tests.
+
+Branch 21e0ad86 has a list of all direct calls (`RAW_CALLS` in
+`scripts/check-sqlite-internals.py`) and accepts many of them because they only
+read. That is a good reason for savepoints (D4), but not here: a read that fails
+can lose the transaction as well. So each entry gets a second answer: can it run
+on the caller's handle while a transaction or a write is open? If so, it goes
+through the checked step, and its prepare through the checked prepare, or the
+public call that contains it checks before it returns. Under a running write only
+the first way is enough, since D2 has to act at once. The list is compared with
+the one in #849's pull request, and the script fails for a new direct call that
+has no entry.
+
 **Who calls it:** `rollBackAll` when it isn't the caller's own `rollback`;
 `onConflict` and `endsNow`; `markOpenWrite`, `settleInRead`,
 `undoUnfinishedRead` and `rollbackOpen` in `cwal.zig` (through the coordinator,
@@ -619,6 +638,7 @@ failed.
 | Finding 9: two open writes, markers can't be written | first `Conflict`, second ok though its change is gone (44 of the runs that rolled back) | both `Conflict` |
 | Finding 10: `release` beside open writes, no memory | both end with ok, the next write is saved by itself | both `Conflict`, everything is `Conflict` until `rollback()`; and D5 makes the case rare |
 | `Conflict` in a statement of a transaction with two open writes | only one is told | both |
+| An I/O error in `prepareTransaction`, `readTrackingPage` or `recordedPreparedOutcome` in a transaction (#849) | the call fails, the next write is saved by itself | as after #849's fix: `Conflict` until `rollback()`; and open writes say it too |
 | `commit()` returns `Busy` because another handle holds a file that the transaction has read (#866) | the transaction is gone, the next write is saved by itself, `rollback()` fails | `commit()` still returns `Busy`, then `Conflict` until `rollback()` |
 | The caller's own `rollback` beside open writes | the writes end with ok, SQLite's rule | the same |
 | `or rollback`, `RAISE(ROLLBACK)` beside open writes, outside a transaction | on files the first says `Conflict`, the second ok | both `Conflict` (decision 1) |
@@ -753,6 +773,7 @@ function, so they keep it for now (decision 4).
 
 **Still unknown, to be measured before the change is ready:**
 
+- which of the other direct calls (`RAW_CALLS`) can lose a caller's transaction;
 - D2 when the function's own query ends with `Conflict`. The test for D2 had
   another handle commit before the outer write, but the function's query never
   got `Conflict` from it;
@@ -826,7 +847,7 @@ write fails, 16 left trigram rows changed before and none did with it. The other
 | | Mutation | Must fail |
 | --- | --- | --- |
 | D1 | the check is skipped; it looks only at the innermost step; it is skipped inside a transaction; the trigram entry covers the caller's functions too; a trigram function under a function's query is exempt | 2, and one test for each |
-| D2 | the write isn't stopped; it is stopped but may commit; a single write counts as the caller's transaction; opening a blob or preparing isn't checked | 3 |
+| D2 | the write isn't stopped; it is stopped but may commit; a single write counts as the caller's transaction; opening a blob, preparing or a direct call isn't checked | 3 |
 | D3 | only one open write is marked; the early way out doesn't look; a refused commit counts as asked for; the hidden read is cleared before the owed rollback has run | findings 9 and 10, #866, a loss in a function of a query |
 | D4 | the four of branch 21e0ad86 | its tests |
 | D5 | markers are cleared without a transaction; a hidden read counts as one; `release` passes no name | #855, also beside a query; finding 10 |
