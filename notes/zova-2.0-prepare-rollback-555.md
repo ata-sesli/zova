@@ -157,7 +157,9 @@ with SQLite's own rules). With a real commit in the WAL they refuse as today.
 As built, the check that no WAL stays at a store's old path, or beside another
 store's file (#827), looks for a commit in the same way. A file there that is
 no WAL at all, or one with a damaged or shortened frame where a commit could
-have been, still counts as one with commits.
+have been, still counts as one with commits. One case cannot be told apart: a WAL
+whose first frame is damaged in its salt looks like such leftovers and is
+accepted, reported as unproven. A plain open drops its commits as well.
 
 ### Alternatives
 
