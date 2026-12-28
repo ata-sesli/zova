@@ -480,6 +480,7 @@ const Others = enum {
 
 /// Rolls back like `ROLLBACK`, without a statement (`zova_sqlite.c`).
 extern fn zova_rollback(db: *c.sqlite3) c_int;
+extern fn zova_has_savepoint(db: *c.sqlite3, name: [*:0]const u8) c_int;
 
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, except that the
 /// savepoint of an open write cannot be mistaken for another statement's
@@ -1185,6 +1186,13 @@ pub const Database = struct {
                 co.conflicted = true;
             },
         }
+    }
+
+    /// Whether a savepoint of this valid name is open.
+    pub fn hasSavepoint(self: *const Database, name: []const u8) bool {
+        var buffer: [65]u8 = undefined;
+        const text = std.fmt.bufPrintSentinel(&buffer, "{s}", .{name}, 0) catch unreachable;
+        return zova_has_savepoint(self.handle, text.ptr) != 0;
     }
 
     /// Roll back changes made after a named SQLite savepoint.

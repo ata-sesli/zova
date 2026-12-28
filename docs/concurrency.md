@@ -560,6 +560,12 @@ Commits cost the same as without the protocol, and opening a database costs more
   Close other connections before a set's first handle opens: that open
   replaces each member's `-shm` file, and a connection that still has the old
   one open is not held off.
+- **Another SQLite connection that starts to read while a transaction is being
+  prepared** can see that transaction's rows, which are not decided yet. Rarely,
+  when all read marks of the WAL are in use or the connection cannot write the
+  `-shm` file, it can then also read a mix of old and new rows without an error.
+  A salvage of a set that another process is using reads in the same way. Open
+  Zova databases never do. Read a set that prepares transactions through Zova.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
@@ -750,7 +756,8 @@ begins and keeps it until the transaction ends:
   first write to each member and again at commit. After a `Conflict` the
   transaction stays open until the caller rolls it back, and every statement,
   Zova call, savepoint and commit on that handle fails with `Conflict`
-  meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
+  meanwhile, and so does the next step of a write that still has rows to
+  return; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
   A savepoint helper with a callback (`withSavepoint` and its like in the
   bindings) rolls back a transaction it started itself.
@@ -1322,6 +1329,20 @@ and leaves the store of that bind out, so that the transaction can be resolved.
 The first open after that undoes the bind. Until then every bind, unbind and
 split fails with `Busy`, and so do an enable and a disable of replication; the
 error detail names the store and the transaction.
+
+### What a prepare leaves in the `-wal` file
+
+A prepare leaves the pages that it wrote in each member's `-wal` file, up to
+four times the automatic checkpoint size (16 MiB with 4096-byte pages and the
+default of 1000). It cuts off a larger number of pages, which takes longer.
+They are no commit: no query, checkpoint or recovery reads them, and later
+commits write over them. Two things follow:
+
+- The file can be larger than its commits need. A `truncate` checkpoint, or
+  closing the last handle, makes it small again.
+- After an abort, the pages of the aborted transaction stay readable in the raw
+  file until later commits write over them, as do those of a large transaction
+  that rolled back.
 
 ### Notifications and change tracking
 

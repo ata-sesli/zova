@@ -16,13 +16,14 @@ whether a `RELEASE` ends the transaction (#732: `zova_release_ends`), and
 setting the change counts (#659: `zova_set_changes`), and whether SQLite
 loaded a schema again, after which every statement is prepared again (#824:
 `zova_schema_loads`, `zova_expire_statements`), and a rollback that needs no
-statement (#837: `zova_rollback`), and the steps that keep the savepoints of
-open writes apart (#839, #841: `zova_step`, `zova_exec`).
+statement (#837: `zova_rollback`, `zova_has_savepoint`), and the steps that
+keep the savepoints of open writes apart (#839, #841: `zova_step`,
+`zova_exec`, `zova_writes_lost`).
 
 The browser package compiles this file with `ZOVA_STATEMENTS_ONLY` (decision
-O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_step` and
-`zova_exec` only. The page module and the other helpers stay out, and so do
-the features that need them.
+O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_step`,
+`zova_exec` and `zova_writes_lost` only. The page module and the other helpers
+stay out, and so do the features that need them.
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
 qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
@@ -90,7 +91,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct VdbeOp` fields `opcode`, `p4type`, `p1`, `p2`, `p4`; `P4_FUNCDEF`, `P4_FUNCCTX` | 17550 | TEMP writes: what the program does |
 | `struct SubProgram` fields `aOp`, `nOp`, `pNext` | 17596 | TEMP writes: the triggers' programs |
 | `struct sqlite3_context` field `pFunc`; `struct FuncDef` field `funcFlags`; `SQLITE_FUNC_BUILTIN` | 24667, 18984 | TEMP writes: functions that are not SQLite's own |
-| `struct sqlite3` fields `pSavepoint`, `isTransactionSavepoint`; `struct Savepoint` fields `zName`, `pNext` | 18678, 19206 | the open savepoints (#732, S4 item 19) |
+| `struct sqlite3` fields `pSavepoint`, `isTransactionSavepoint`; `struct Savepoint` fields `zName`, `pNext` | 18678, 19206 | the open savepoints (#732, S4 item 19; #837) |
 | `struct sqlite3` fields `nChange`, `nTotalChange` | 18712 | the change counts (#659, S4 item 20) |
 | `struct sqlite3` fields `autoCommit`, `pVdbe`, `nVdbeActive`, `nVdbeRead`, `nVdbeExec` | 18678 | `zova_rollback` (#837): whether a transaction is open, and the statement counts (S4 item 25) |
 | `struct Vdbe` fields `db`, `ppVPrev`, `pVNext`, `eVdbeState`, `readOnly`, `bIsReader`; `VDBE_RUN_STATE` | 24730, 24808 | `zova_rollback`: the statement that stands in for `ROLLBACK`; all other fields are 0 |

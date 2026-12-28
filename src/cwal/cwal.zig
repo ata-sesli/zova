@@ -243,9 +243,15 @@ pub const fault = struct {
     /// prepare's commit frame reaches the disk valid), "prep-no-flag" (a
     /// prepare's entry lacks `prep_flag`, so a dead one can be finished),
     /// "prep-no-rollback" (phase two leaves the prepare's frames
-    /// published), "prep-no-ctr" (recovery does not raise the marker
-    /// counter past the sidecars' numbers), "prep-no-hold" (a hold does
-    /// not make R EX run the slow check, so it refuses nothing),
+    /// published), "prep-cut-kept" (phase two cuts them from the WAL, as
+    /// before #555), "prep-large-uncut" (it leaves any number of them),
+    /// "fence-prep-uncut" (so does the recovery of a dead prepare),
+    /// "dead-commit-uncut" (and that of a dead commit), "leftovers-as-commits"
+    /// (a WAL with only such frames counts as one with commits),
+    /// "damaged-frame-ignored" (one with a damaged commit does not),
+    /// "prep-no-ctr" (recovery does not raise the marker counter past the
+    /// sidecars' numbers), "prep-no-hold" (a hold does not make R EX run the
+    /// slow check, so it refuses nothing),
     /// "prep-no-outcome" (a prepare's images carry no committed outcome
     /// row), "prep-always-apply" (a resolution ignores a recorded
     /// outcome), "prep-no-abort-guard" (an abort ignores a recorded
@@ -429,6 +435,7 @@ pub const fault = struct {
     /// is the marker update of one member (#659), sync-snap the write of
     /// `-cwal-snap` to the disk (#631), live-sync the sync of a member's
     /// database file before it gets a stamp (`Conn.liveSynced`),
+    /// scan-wal a read of a frame in the search for commits (`walScan`),
     /// accept-changed the step of `acceptChanged` after a source's history is
     /// interrupted (#630).
     pub fn shouldFail(tag: []const u8) bool {
@@ -3056,7 +3063,16 @@ const LastCommit = struct { start: i64, end: i64 = 0, writes_page: bool, page_fr
 /// and each frame carries the header salts and continues the checksum
 /// chain. Null if the WAL holds no valid commit.
 fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
+    var unread = false;
+    return walScan(fd, page, &unread);
+}
+
+/// `walLastCommit`; sets `unread` if a failure ended the search early, if the
+/// header is not one of a WAL, or if the search met a frame of this WAL that
+/// is damaged or cut short: it can have been a commit.
+fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
+    unread.* = true;
     if (os.pread(fd, &header, header.len, 0) != header.len) return null;
     const magic = std.mem.readInt(u32, header[0..4], .big);
     if (magic & 0xffff_fffe != 0x377f_0682) return null;
@@ -3066,8 +3082,12 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     var s: [2]u32 = .{ 0, 0 };
     walChecksum(big, header[0..24], &s);
     if (s[0] != std.mem.readInt(u32, header[24..28], .big) or s[1] != std.mem.readInt(u32, header[28..32], .big)) return null;
+    unread.* = false;
     const frame_size: usize = wal_frame_header_size + page_size;
-    const frame = std.heap.c_allocator.alloc(u8, frame_size) catch return null;
+    const frame = std.heap.c_allocator.alloc(u8, frame_size) catch {
+        unread.* = true;
+        return null;
+    };
     defer std.heap.c_allocator.free(frame);
     var last: ?i64 = null;
     var prev: i64 = wal_header_size;
@@ -3077,12 +3097,17 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     var last_frame: i64 = 0;
     var offset: i64 = wal_header_size;
     while (true) : (offset += @intCast(frame_size)) {
-        if (os.pread(fd, frame.ptr, frame_size, offset) != frame_size) break;
+        const n = os.pread(fd, frame.ptr, frame_size, offset);
+        if (n < 0 or fault.shouldFail("scan-wal")) unread.* = true;
+        if (n < 16 or unread.*) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
+        unread.* = !fault.mutated("damaged-frame-ignored");
+        if (n != frame_size) break;
         if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
         walChecksum(big, frame[0..8], &s);
         walChecksum(big, frame[wal_frame_header_size..], &s);
         if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
+        unread.* = false;
         if (std.mem.readInt(u32, frame[0..4], .big) == page) {
             group_writes = true;
             group_frame = offset;
@@ -7361,7 +7386,9 @@ pub const Conn = struct {
     /// Whom the record of the store at `path` names, and the store's own
     /// contents, for a bind that claimed it (`claimMember`) and found it
     /// protected. Changes no file. `Busy` while another handle holds it.
-    pub const Orphan = struct { ours: bool, other: bool, frames: bool, seen: Peek };
+    /// `commits`: its WAL holds a commit. Frames alone do not count, as a
+    /// prepare can leave some (`leavesFrames`).
+    pub const Orphan = struct { ours: bool, other: bool, commits: bool, seen: Peek };
 
     pub fn claimedOrphan(conn: *Conn, s: usize, path: []const u8) Error!Orphan {
         const full = try fullPath(path);
@@ -7377,7 +7404,23 @@ pub const Conn = struct {
         defer allocator.free(id);
         const recorded = try conn.recordedSet(conn.claimed_fd[s], id);
         const store = try conn.peekStore(full);
-        return .{ .ours = recorded == .ours, .other = recorded == .other, .frames = store.frames, .seen = store.seen };
+        return .{ .ours = recorded == .ours, .other = recorded == .other, .commits = store.frames and holdsCommits(full), .seen = store.seen };
+    }
+
+    /// Before the store at `path`, which this handle claimed and whose WAL has
+    /// no commits (`claimedOrphan`), gets the plain layout: empty that WAL.
+    /// Only a WAL without frames may get another name (`protect.unprotect`).
+    pub fn dropLeftovers(conn: *Conn, path: []const u8) Error!void {
+        const full = try fullPath(path);
+        defer allocator.free(full);
+        const state = try protect.inspect(full);
+        if ((state.hidden_size orelse 0) <= wal_header_size) return;
+        var buf: [1100]u8 = undefined;
+        const wal = try protect.walPath(&buf, full, true);
+        const fd = os.open(wal, .{ .access = .read_write }) catch return error.Io;
+        defer os.close(fd);
+        try truncateDurably(fd, wal, emptied_wal_size, "orphan");
+        conn.log("{s}: frames of a prepare removed", .{full});
     }
 
     /// Whether a bind may look closer at the protected store at `path`
@@ -8394,6 +8437,31 @@ pub const Conn = struct {
         return false;
     }
 
+    /// Whether member `i`'s WAL file holds a commit, as SQLite's recovery
+    /// would find it, or cannot be read.
+    pub fn keepsWalCommits(conn: *Conn, i: usize) bool {
+        return conn.keepsWalFrames(i) and holdsCommits(conn.paths[i]);
+    }
+
+    fn holdsCommits(path: [:0]const u8) bool {
+        var buf: [1100]u8 = undefined;
+        for ([_]bool{ false, true }) |hidden| {
+            if (walHoldsCommits(protect.walPath(&buf, path, hidden) catch return true)) return true;
+        }
+        return false;
+    }
+
+    /// The same for one WAL file by its own name. One with contents that are
+    /// no WAL counts as one that cannot be read.
+    pub fn walHoldsCommits(wal: [:0]const u8) bool {
+        const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
+        defer os.close(fd);
+        if ((fileSize(fd) orelse return true) <= wal_header_size) return false;
+        if (fault.mutated("leftovers-as-commits")) return true;
+        var unread = false;
+        return walScan(fd, 1, &unread) != null or unread;
+    }
+
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
     /// longer than its header, or cannot be checked.
     pub fn keepsWalFrames(conn: *Conn, i: usize) bool {
@@ -8918,9 +8986,13 @@ pub const Conn = struct {
     fn frameEnd(hdr: *const [48]u8) i64 {
         const mx = hdrMx(hdr);
         if (mx == 0) return 0;
+        return wal_header_size + mx * frameSize(hdr);
+    }
+
+    /// The bytes of one frame in the WAL of header `hdr`.
+    fn frameSize(hdr: *const [48]u8) i64 {
         const sz: u32 = std.mem.readInt(u16, hdr[14..16], native_endian);
-        const page_size = (sz & 0xfe00) + ((sz & 1) << 16);
-        return wal_header_size + @as(i64, mx) * (wal_frame_header_size + page_size);
+        return wal_frame_header_size + (sz & 0xfe00) + ((sz & 1) << 16);
     }
 
     // -- VFS gate ---------------------------------------------------------------
@@ -10400,14 +10472,17 @@ pub const Conn = struct {
                                 if (e.active != 0 and e.wmask == slotBit(m) and e.op & prep_flag == 0) conn.cut_solo |= slotBit(m);
                             }
                         }
-                        if (!hdrSaltsEqual(&live, &conn.cut[m]) and hdrMx(&live) == 0 and !fault.mutated("empty-cut-edited")) {
+                        const other = !hdrSaltsEqual(&live, &conn.cut[m]);
+                        if (hdrMx(&live) == 0 and (other or hdrMx(&conn.cut[m]) == 0) and !fault.mutated("empty-cut-edited")) {
                             // Nothing is published in the WAL: the state
                             // before the commit is the database file alone,
                             // which the live header stands for. It can be
                             // one SQLite rebuilt from an emptied WAL, which
-                            // has nothing of the saved one (#416).
+                            // has nothing of the saved one (#416), or from
+                            // the frames of a prepare, which has other
+                            // fields (#555).
                             conn.cut[m] = live;
-                        } else if (!hdrSaltsEqual(&live, &conn.cut[m])) {
+                        } else if (other) {
                             // The window's commit restarted the WAL (only
                             // after a full checkpoint): the state before it
                             // is the database file alone. Seal the edited
@@ -13540,7 +13615,7 @@ pub const Conn = struct {
                     rolled = false;
                     continue;
                 }
-                conn.rollBackMember(m, &saved[m], conn.marker_num, deadline) catch {
+                conn.rollBackMember(m, &saved[m], conn.marker_num, deadline, true) catch {
                     rolled = false;
                 };
             }
@@ -14613,7 +14688,10 @@ pub const Conn = struct {
         // 5. Torn: put each write member back at its saved header.
         for (0..max_members) |s| {
             if (wmask & slotBit(s) == 0) continue;
-            try conn.rollBackMember(s, &saved[s], rec.num, deadline);
+            try conn.rollBackMember(s, &saved[s], rec.num, deadline, if (fault.mutated("dead-commit-uncut"))
+                rec.op & prep_flag == 0
+            else
+                rec.op & prep_flag != 0 and fault.mutated("fence-prep-uncut"));
             test_delay.hitm("fence-member-m", s);
         }
         var voted: u32 = 0;
@@ -14659,20 +14737,24 @@ pub const Conn = struct {
     /// has its mark, so none can follow the second look. Not covered: a
     /// reader of the commit's frames whose mark is at or below the saved
     /// end, which SQLite takes when it cannot raise one. It cannot be told
-    /// from a reader of the older state, and its reads of the cut frames
-    /// fail. Only a read without a cut, from outside the protocol or of a
-    /// member the set reads directly, can be one.
+    /// from a reader of the older state. Its reads of cut frames fail; if a
+    /// prepare's frames stay, it goes on reading them, and what the next
+    /// commits write over them. Only a read without a cut, from outside the
+    /// protocol or of a member the set reads directly, can be one.
     ///
     /// The header is not written if it is already the one wanted, since a
     /// death between its copies would count as published (`recoverFence`);
-    /// the WAL is cut even then.
+    /// the WAL is cut even then, unless its frames may stay.
     ///
     /// A WAL cut to its header proves that the set cut it, here or in
     /// `discardUnpublished`: SQLite empties a WAL to 0 bytes or deletes it.
     /// So a rollback that died after its truncation runs again the same way,
     /// and a WAL that someone else emptied is refused (`num` is the
     /// commit's marker number).
-    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, num: u64, deadline: u64) Error!void {
+    ///
+    /// `after_prepare`: the frames are those of a prepare that has written its
+    /// commit frame, and may stay (`leavesFrames`).
+    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, num: u64, deadline: u64, after_prepare: bool) Error!void {
         const now = monotonicNs();
         const f = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
         const shm = shmOf(f) orelse return error.ProtocolViolation;
@@ -14733,6 +14815,7 @@ pub const Conn = struct {
             if (readers & slotBit(r) != 0) _ = realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
         };
         const keep = if (target_mx != 0) frameEnd(&target) else emptied_wal_size;
+        const leave = after_prepare and got == file_hdr.len and conn.leavesFrames(std.mem.readInt(u32, file_hdr[8..12], .big), size - keep);
         var locked = false;
         var published = false;
         while (true) {
@@ -14771,7 +14854,25 @@ pub const Conn = struct {
             os.sleepUs(100);
         }
         defer if (exclusive) ckptUnlock(f);
-        if (!fault.mutated("rollback-cut-first")) try conn.cutRolledBack(s, fd, wal, size, keep);
+        if (!leave and !fault.mutated("rollback-cut-first")) try conn.cutRolledBack(s, fd, wal, size, keep);
+    }
+
+    /// Whether the `bytes` of frames that a prepare wrote may stay in the WAL
+    /// after its rollback (#555). No recovery accepts them: the prepare's
+    /// commit frame has a wrong salt, and none before it ends a commit. The
+    /// next commit writes over them. The cut costs a truncation and a sync per
+    /// member, so it is made only for more frames than an automatic checkpoint
+    /// leaves in a WAL (`auto_truncate_factor`), because those checkpoints
+    /// do not count these. The recovery of a prepare that died cuts always
+    /// (`recoverFence`), as for any commit that did. `page_size` is that of
+    /// the WAL's own header: the wal-index header that the rollback puts back
+    /// has none if the prepare was the first write after an open.
+    fn leavesFrames(conn: *const Conn, page_size: i64, bytes: i64) bool {
+        if (fault.mutated("prep-cut-kept")) return false;
+        // SQLite's own size where none is set.
+        const size: i64 = if (conn.autocheckpoint == 0) 1000 else conn.autocheckpoint;
+        const frames = auto_truncate_factor * size;
+        return bytes <= frames * (wal_frame_header_size + page_size) or fault.mutated("prep-large-uncut");
     }
 
     /// `rollBackMember`: cut member s's WAL (`fd`, -1 if it has none) from
