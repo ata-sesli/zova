@@ -3277,7 +3277,10 @@ pub const Database = struct {
     ///
     /// Outside a Zova transaction helper this is immediately receiveable.
     /// Inside `begin`/`beginImmediate` and savepoints, delivery follows commit,
-    /// rollback, and savepoint release semantics.
+    /// rollback, and savepoint release semantics. After a `Conflict` ended the
+    /// transaction it fails with `Conflict` until the rollback. In a transaction
+    /// that SQL text began, which has no scope to hold the message, it fails
+    /// with `InvalidArgument`.
     pub fn notify(self: *Database, channel: []const u8, payload: []const u8) Error!void {
         try self.notifications.notify(channel, payload);
     }

@@ -918,9 +918,10 @@ preserves them for the outer scope.
 Outside a transaction, SQL `zova_notify(...)` inside a statement that writes is
 delivered when that statement succeeds and dropped when it fails; in a query it
 is delivered at once.
-SQL `zova_notify(...)` participates in this model when transactions/savepoints
-are opened through Zova helpers; raw SQL transaction scopes that Zova cannot
-track are rejected instead of guessed.
+`notify` and SQL `zova_notify(...)` participate in this model when
+transactions/savepoints are opened through Zova helpers; in raw SQL transaction
+scopes, which Zova cannot track, both are rejected instead of guessed. After a
+`Conflict` ended the transaction, both fail with `Conflict` until the rollback.
 
 In-memory databases support the full event model with no changes:
 

@@ -251,7 +251,9 @@ transaction that conflicts with another writer's commit fails with
 - `listen(channel)` returns a `Subscription` that receives notifications
   committed on any pool handle, such as SQL `zova_notify(...)` run through
   `exec`. Outside a transaction, a statement that writes delivers its
-  notifications when it succeeds and drops them when it fails. The
+  notifications when it succeeds and drops them when it fails. Inside a
+  transaction that SQL text began, `notify` and `zova_notify(...)` are
+  rejected; after a conflict they fail with the same error until the rollback. The
   subscription keeps the native pool open until it is closed.
 - `Database.hasChanged()` reports whether the main database or a bound store
   committed since the previous call on that handle, through any handle or

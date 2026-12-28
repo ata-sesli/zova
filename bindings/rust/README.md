@@ -279,9 +279,14 @@ so the notification belongs to the same serialized transaction scope.
 SQL `zova_notify(...)` follows the same transaction rules when the surrounding
 transaction/savepoint was opened through Zova helpers; raw SQL transaction
 scopes are rejected because Zova cannot track their notification lifetime.
+`notify` is rejected there too, with an invalid-argument error.
 Outside a transaction, `zova_notify(...)` inside a statement that writes is
 delivered when that statement succeeds and dropped when it fails; in a query it
 is delivered at once.
+
+After a transaction failed with a conflict, `notify` fails with the same error until
+the rollback, and nothing is delivered. So does the next step of an open query
+that calls `zova_notify(...)`: it cannot be read to its end.
 
 Event delivery is queue-only in v0.18: no callbacks, no blocking receive, no
 cross-process delivery, no replay after restart, and no automatic logging of SQL,
