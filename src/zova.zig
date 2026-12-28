@@ -2325,7 +2325,9 @@ pub const Database = struct {
     /// `ReplicationHistoryDiscontinuity` and of an invalidation. Read-write,
     /// outside a transaction
     /// (`ObjectTransactionActive`), and no other handle may have the set open
-    /// (`Busy`), a producer included. `Misuse` on a set without replication.
+    /// (`Busy`), a producer included. `Busy` too while a query is still open
+    /// that was open when this handle prepared a transaction: end the query
+    /// and call it again. `Misuse` on a set without replication.
     /// A crash leaves the history invalidated until it runs again
     /// (database/cwal_set.zig `remintHistory`).
     pub fn remintHistory(self: *Database) Error!void {
@@ -3125,7 +3127,9 @@ pub const Database = struct {
     }
 
     /// The recorded outcome of `xid` read in the open transaction, holds
-    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`.
+    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. On the
+    /// handle that prepared `xid`, `unknown` while a query it had open then
+    /// still is: it reads what was there before the decision.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = self.cwal_conn orelse return .unknown;
         return cwal_set.recordedOutcome(conn, xid);

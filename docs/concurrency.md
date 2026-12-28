@@ -1260,7 +1260,9 @@ An id is never reused on any node of the lineage. A decided commit stays
 authoritative even when no standby can be promoted: the participant is
 unavailable, not aborted. Re-minting a history keeps every outstanding
 prepared transaction and its vote; one whose members no longer match fails the
-re-mint with `PreparedMemberChanged` before anything changes.
+re-mint with `PreparedMemberChanged` before anything changes. While a query is
+still open that was open when the same handle prepared, the re-mint fails with
+`Busy`: end the query and repeat it.
 
 ### No reuse after forget
 
