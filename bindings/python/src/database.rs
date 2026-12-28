@@ -576,7 +576,9 @@ impl PyDatabase {
     /// Read the changes after `cursor` (None: after the consumer's
     /// acknowledged revision) as a `TrackingPage`, in one snapshot: the open
     /// transaction's, or a read transaction of its own. `limit` 0 selects
-    /// 1000 entries; `keys_only` reads no rows.
+    /// 1000 entries; `keys_only` reads no rows. In an open transaction that
+    /// changed tracked rows, a failure such as a disk error can end that
+    /// transaction: then every call raises `ZOVA_CONFLICT` until `rollback`.
     #[pyo3(signature = (table, consumer, cursor = None, *, limit = 0, keys_only = false))]
     pub(crate) fn read_tracking_page(
         &mut self,
