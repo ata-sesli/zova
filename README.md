@@ -544,17 +544,26 @@ database no longer opens until it has their new paths:
 
   A store may have taken the old name of another one, and two may have swapped
   their names: name all of them in one call. Each `-wal` and `-zwal` file must be
-  beside the file of its own store. The command refuses one that is beside
-  another store's file and names both stores.
+  beside the file of its own store. If the command knows that one is not, or that
+  it has the wrong one of the two suffixes, it refuses it and says where it
+  belongs.
 
-  It also refuses correct names if it cannot tell whose commits such a file
-  holds. That happens after a crash, in four cases: the store's last commit was
-  the one that began or restarted its WAL; the database was opened again, and
-  crashed again before another commit to that store; a relocation was killed
-  before it saved the new paths; or `<main>-cwal-snap` was deleted. Then put every
-  file back at its old name, together with its own `-wal` and `-zwal` files, open
-  and close the database once, and move the files again. A prepared transaction
-  that is still undecided keeps its WAL: resolve it before you close the database.
+  After a crash it cannot always know whose commits such a file holds. There are
+  four cases: the store's last commit was the one that began or restarted its WAL;
+  the database was opened again, and crashed again before another commit to that
+  store; a relocation was killed before it saved the new paths; or
+  `<main>-cwal-snap` was deleted. What the command does then depends on the new
+  name of the store:
+
+  - **Another store had it before:** the command refuses the file, even a correct
+    one. Put every file back at its old name, together with its own `-wal` and
+    `-zwal` files, open and close the database once, and move the files again. A
+    prepared transaction that is still undecided keeps its WAL: resolve it before
+    you close the database.
+  - **No store had it before:** the command may accept a WAL of another store, and
+    then the stores can have each other's commits. Only `proven=false` tells it.
+    Check in this case that each file is beside its own store before you run the
+    command.
 
   If the command finds a WAL at the old name and another one at the new name, it
   says which of them the store used last, if it can tell. Keep both until the

@@ -1960,7 +1960,9 @@ pub const Database = struct {
     ///
     /// A new path can be the recorded path of another store in `moves`. A WAL
     /// with commits there must be known to belong to the store that has the
-    /// name now (`CommitSetNeedsRepair`).
+    /// name now, and one at any other name must not be known to be another
+    /// store's (`CommitSetNeedsRepair`). At a name that no store had, one that
+    /// nothing is known about is accepted and reported in `unproven`.
     ///
     /// Each file must be the store main has bound (`BoundStoreInvalid`), and
     /// its recorded path must not hold another copy (`BoundStoreExists`) or

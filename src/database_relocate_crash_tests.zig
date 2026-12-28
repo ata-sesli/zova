@@ -4,6 +4,7 @@
 //! accepts and refuses: database_relocate_tests.zig.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
@@ -955,7 +956,229 @@ test "#827 a WAL at the old and at the new name: the message says which one the 
     };
 }
 
-test "mutations relocate-taken-refused and relocate-taken-wal: right names are refused, and a wrong WAL is replayed" {
+/// Rows of plain SQL tables in the stores (#827): unlike the writes of
+/// `commitEachAndDie`, a WAL with these alone does not have the page that
+/// names its store.
+const Rows = struct {
+    const rows = 3;
+    /// The two object stores go to names that no store had.
+    const free = [_][2][]const u8{ .{ "objects.zova", "o.zova" }, .{ "stores/images.zova", "stores/images.zova" }, .{ "more.zova", "m.zova" } };
+    /// `default` takes the name of `more`.
+    const taken = [_][2][]const u8{ .{ "objects.zova", "more.zova" }, .{ "stores/images.zova", "stores/images.zova" }, .{ "more.zova", "m.zova" } };
+
+    /// A set whose process died after its own commits of `rows` rows to each
+    /// store, and nothing else in the WALs.
+    fn init(names: []const [2][]const u8, replicated: bool) !Renamed {
+        var renamed = try Renamed.init(names, replicated, 1);
+        errdefer renamed.set.deinit();
+        {
+            var db = try Database.open(renamed.set.main);
+            defer db.deinit();
+            for (0..3) |i| try exec(&db, i, "create table {s}.u(x)", 0);
+        }
+        try insert(&renamed);
+        return renamed;
+    }
+
+    fn insert(renamed: *Renamed) !void {
+        var child = try test_child.spawn(insertAndDie, .{renamed.set.main}, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    }
+
+    fn insertAndDie(main: [:0]const u8) !void {
+        var db = try Database.open(main);
+        for (0..rows) |n| for (0..3) |i| try exec(&db, i, "insert into {s}.u values ({d})", 10 * i + n);
+        test_child.exit(7);
+    }
+
+    fn exec(db: *Database, store: usize, comptime sql: []const u8, value: usize) !void {
+        var schema_buffer: [64]u8 = undefined;
+        const schema = try schemaOf(db, store, &schema_buffer);
+        var buffer: [128]u8 = undefined;
+        try db.exec(if (comptime std.mem.indexOf(u8, sql, "{d}") != null) try std.fmt.bufPrintSentinel(&buffer, sql, .{ schema, value }, 0) else try std.fmt.bufPrintSentinel(&buffer, sql, .{schema}, 0));
+    }
+
+    /// The name that SQL has for a store of `Renamed.stores`.
+    fn schemaOf(db: *Database, store: usize, buffer: *[64]u8) ![]const u8 {
+        var info = (try db.namedStoreInfo(a, Renamed.stores[store][0], Renamed.stores[store][1])).?;
+        defer info.deinit(a);
+        var query = try db.sqlite_db.prepare("select name from pragma_database_list where file = ?1");
+        defer query.deinit();
+        var real: [std.fs.max_path_bytes]u8 = undefined;
+        try query.bindText(1, real[0..try std.Io.Dir.cwd().realPathFile(testing.io, info.path, &real)]);
+        try testing.expect(try query.step() == .row);
+        const name = query.columnText(0);
+        @memcpy(buffer[0..name.len], name);
+        return buffer[0..name.len];
+    }
+
+    /// Every store has its own rows, and no other.
+    fn whole(renamed: *Renamed) !bool {
+        var db = try Database.open(renamed.set.main);
+        defer db.deinit();
+        for (0..3) |i| {
+            var schema_buffer: [64]u8 = undefined;
+            var buffer: [128]u8 = undefined;
+            var query = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select count(*), total(x) from {s}.u", .{try schemaOf(&db, i, &schema_buffer)}, 0));
+            defer query.deinit();
+            try testing.expect(try query.step() == .row);
+            if (query.columnInt64(0) != rows or query.columnInt64(1) != 30 * i + 3) return false;
+        }
+        return true;
+    }
+
+    /// Exchange two files beside the stores.
+    fn exchange(renamed: *Renamed, comptime one: []const u8, comptime other: []const u8, suffix: []const u8) !void {
+        var buffers: [2][64]u8 = undefined;
+        const x = try std.fmt.bufPrint(&buffers[0], one ++ "{s}", .{suffix});
+        const y = try std.fmt.bufPrint(&buffers[1], other ++ "{s}", .{suffix});
+        try renamed.set.rename(x, "between");
+        try renamed.set.rename(y, x);
+        try renamed.set.rename("between", y);
+    }
+};
+
+fn walSuffix(replicated: bool) []const u8 {
+    return if (replicated) cwal_set.hidden_wal_suffix else "-wal";
+}
+
+test "#827 the WAL of another store is refused at a name that no store had, and the message says where it belongs" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |taken| {
+        errdefer std.debug.print("replicated {}, taken {}\n", .{ replicated, taken });
+        var renamed = try Rows.init(if (taken) &Rows.taken else &Rows.free, replicated);
+        defer renamed.set.deinit();
+        try renamed.renameAll(false);
+        const suffix = walSuffix(replicated);
+        if (taken) try Rows.exchange(&renamed, "more.zova", "m.zova", suffix) else try Rows.exchange(&renamed, "o.zova", "m.zova", suffix);
+        try renamed.expectRefused("holds commits of the object_store \"more\" and belongs at ");
+        try renamed.expectRefused("holds commits of the object_store \"default\" and belongs at ");
+        if (taken) try Rows.exchange(&renamed, "more.zova", "m.zova", suffix) else try Rows.exchange(&renamed, "o.zova", "m.zova", suffix);
+        try renamed.relocate("");
+        try testing.expect(try Rows.whole(&renamed));
+    };
+}
+
+test "#827 a WAL left at the old name of another store is not called needless" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("replicated {}\n", .{replicated});
+        var renamed = try Rows.init(&Rows.free, replicated);
+        defer renamed.set.deinit();
+        try renamed.renameAll(false);
+        const suffix = walSuffix(replicated);
+        var buffers: [2][64]u8 = undefined;
+        const right = try std.fmt.bufPrint(&buffers[0], "m.zova{s}", .{suffix});
+        const wrong = try std.fmt.bufPrint(&buffers[1], "objects.zova{s}", .{suffix});
+        try renamed.set.rename(right, wrong);
+        var text: [96]u8 = undefined;
+        try renamed.expectRefused(try std.fmt.bufPrint(&text, "m.zova{s}. Put each at its place", .{suffix}));
+        // Something else is at its place: the message must not let it go.
+        try renamed.set.tmp.dir.writeFile(testing.io, .{ .sub_path = right, .data = &@as([4096]u8, @splat(1)) });
+        try renamed.expectRefused("nothing shows whose they are: keep that file");
+        try renamed.set.rename(right, "kept");
+        try renamed.set.rename(wrong, right);
+        try renamed.relocate("");
+        try testing.expect(try Rows.whole(&renamed));
+    }
+}
+
+test "#827 a store's own WAL under the suffix that its file does not use is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_][]const u8{ "more.zova", "m.zova" }) |name| {
+        errdefer std.debug.print("replicated {}, {s}\n", .{ replicated, name });
+        var renamed = try Rows.init(&Rows.taken, replicated);
+        defer renamed.set.deinit();
+        try renamed.renameAll(false);
+        var buffers: [2][64]u8 = undefined;
+        const right = try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ name, walSuffix(replicated) });
+        const wrong = try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ name, walSuffix(!replicated) });
+        try renamed.set.rename(right, wrong);
+        var text: [96]u8 = undefined;
+        try renamed.expectRefused(try std.fmt.bufPrint(&text, "{s}. Put each at its place", .{right}));
+        try renamed.set.rename(wrong, right);
+        try renamed.relocate("");
+        try testing.expect(try Rows.whole(&renamed));
+    };
+}
+
+/// `more` was used at `r.zova` through a symbolic link at its recorded path.
+/// Then its file alone went to `m.zova`, and `default` to `r.zova` (`taken`)
+/// or to `o.zova`.
+fn leaveBehindLink(replicated: bool, taken: bool) !Renamed {
+    var renamed = try Rows.init(&Rows.free, replicated);
+    errdefer renamed.set.deinit();
+    const suffix = walSuffix(replicated);
+    var buffers: [2][64]u8 = undefined;
+    try renamed.set.rename("more.zova", "r.zova");
+    try renamed.set.rename(try std.fmt.bufPrint(&buffers[0], "more.zova{s}", .{suffix}), try std.fmt.bufPrint(&buffers[1], "r.zova{s}", .{suffix}));
+    try renamed.set.tmp.dir.symLink(testing.io, "r.zova", "more.zova", .{});
+    {
+        var db = try Database.open(renamed.set.main);
+        defer db.deinit();
+        for (0..3) |i| try Rows.exec(&db, i, "delete from {s}.u", 0);
+    }
+    try Rows.insert(&renamed);
+    try renamed.set.rename("r.zova", "m.zova");
+    const to = if (taken) "r.zova" else "o.zova";
+    try renamed.set.rename("objects.zova", to);
+    try renamed.set.rename(try std.fmt.bufPrint(&buffers[0], "objects.zova{s}", .{suffix}), if (taken) "default-wal" else try std.fmt.bufPrint(&buffers[1], "o.zova{s}", .{suffix}));
+    renamed.moves[0].path = try renamed.set.path(to);
+    return renamed;
+}
+
+test "#827 a WAL beside the file that a recorded symbolic link leads to is seen" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |taken| {
+        errdefer std.debug.print("replicated {}, taken {}\n", .{ replicated, taken });
+        var renamed = try leaveBehindLink(replicated, taken);
+        defer renamed.set.deinit();
+        try renamed.expectRefused(if (taken) "holds commits of the object_store \"more\" and belongs at " else "holds commits that may be missing from the object_store \"more\"");
+        const suffix = walSuffix(replicated);
+        var buffers: [2][64]u8 = undefined;
+        const left = try std.fmt.bufPrint(&buffers[0], "r.zova{s}", .{suffix});
+        try renamed.set.rename(left, try std.fmt.bufPrint(&buffers[1], "m.zova{s}", .{suffix}));
+        if (taken) try renamed.set.rename("default-wal", left);
+        try renamed.relocate("");
+        try testing.expect(try Rows.whole(&renamed));
+    };
+}
+
+test "#827 the message names the place of every misplaced WAL" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var renamed = try Renamed.init(Renamed.circle, false, 2);
+    defer renamed.set.deinit();
+    try renamed.rename("", false);
+    for ([_][]const u8{ "3 WAL files are not", "object_store \"default\" and belongs at ", "vector_store \"images\" and belongs at ", "object_store \"more\" and belongs at " }) |text| try renamed.expectRefused(text);
+}
+
+test "#827 nothing shows whose WAL is at a name that no store had: the file is not blamed, or the result says so" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    {
+        // The WALs name their stores: refused.
+        var renamed = try Renamed.init(&Rows.free, false, 2);
+        defer renamed.set.deinit();
+        try delete(&renamed.set, "main.zova-cwal-snap");
+        try renamed.renameAll(false);
+        try Rows.exchange(&renamed, "o.zova", "m.zova", "-wal");
+        try testing.expectError(error.BoundStoreInvalid, renamed.relocate(""));
+        const detail = filesystem.takeDetail(error.BoundStoreInvalid) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, detail, "o.zova is the file of the object_store \"default\", but ") != null);
+        try Rows.exchange(&renamed, "o.zova", "m.zova", "-wal");
+        try renamed.relocate("");
+        try renamed.expectWhole(2);
+    }
+    // They do not: README.md says that the result has them as unproven.
+    var renamed = try Rows.init(&Rows.free, false);
+    defer renamed.set.deinit();
+    try delete(&renamed.set, "main.zova-cwal-snap");
+    try renamed.renameAll(false);
+    try Rows.exchange(&renamed, "o.zova", "m.zova", "-wal");
+    const result = try Database.relocateStores(renamed.set.main, renamed.moves[0..3], .{});
+    try testing.expectEqual(@as(u32, 0b101), result.unproven & 0b101);
+}
+
+test "mutations relocate-taken-refused and relocate-taken-wal: right names are refused, and an unknown WAL is replayed" {
     if (!cwal_set.available) return error.SkipZigTest;
     {
         var renamed = try Renamed.init(&Renamed.chain, false, 2);
@@ -965,11 +1188,28 @@ test "mutations relocate-taken-refused and relocate-taken-wal: right names are r
         try renamed.relocate("");
         try renamed.expectWhole(2);
     }
-    var renamed = try Renamed.init(&Renamed.twins, false, 2);
+    var renamed = try Renamed.init(&Renamed.twins, false, 1);
     defer renamed.set.deinit();
     try renamed.rename("", false);
     if (renamed.relocate("relocate-taken-wal")) |_| {} else |err| try testing.expect(err != error.CommitSetNeedsRepair);
-    if (renamed.expectWhole(2)) |_| return error.TestUnexpectedResult else |_| {}
+    if (renamed.expectWhole(1)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "mutations relocate-wal-owners and relocate-linked-wal: a store does not have its own rows" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    {
+        var renamed = try Rows.init(&Rows.free, false);
+        defer renamed.set.deinit();
+        try renamed.renameAll(false);
+        try Rows.exchange(&renamed, "o.zova", "m.zova", "-wal");
+        try renamed.relocate("relocate-wal-owners");
+        try testing.expect(!try Rows.whole(&renamed));
+    }
+    if (builtin.os.tag == .windows) return;
+    var renamed = try leaveBehindLink(false, false);
+    defer renamed.set.deinit();
+    try renamed.relocate("relocate-linked-wal");
+    try testing.expect(!try Rows.whole(&renamed));
 }
 
 test "#827 a relocation of swapped stores killed at any event is finished by the same call or by the way out" {

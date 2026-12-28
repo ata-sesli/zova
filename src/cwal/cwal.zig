@@ -3173,8 +3173,8 @@ pub const Marker = struct { txn: u64 = 0, mask: u32 = 0, root: u32 = 0 };
 /// The name SQLite gives a file: absolute, with symlinks resolved. SQLite
 /// puts a database's -wal and -shm next to this name, so recovery and the
 /// set's lock files must use it too. SQLite on Windows resolves nothing,
-/// so there it is given the resolved name.
-fn fullPath(p: []const u8) Error![:0]u8 {
+/// so there it is given the resolved name. The caller frees it (`c_allocator`).
+pub fn fullPath(p: []const u8) Error![:0]u8 {
     const vfs = c.sqlite3_vfs_find(os.vfs_name) orelse return error.Io;
     var in: [1100]u8 = undefined;
     const z = bufPrintZ(&in, "{s}", .{p}) catch return error.Io;
