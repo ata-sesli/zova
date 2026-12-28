@@ -235,7 +235,9 @@ await jobs.close();
 
 Notifications follow native same-process semantics within this database's
 worker: a notification sent inside a transaction or savepoint is received only
-after commit, and never after rollback. `tryReceive()` polls; there is no
+after commit, and never after rollback. Outside a transaction, SQL
+`zova_notify(...)` inside a statement that writes is delivered when that
+statement succeeds and dropped when it fails. `tryReceive()` polls; there is no
 push delivery. A subscription created on `db` waits like other `db` calls while
 a `transaction()` callback runs; create one through `tx` to read inside it.
 Notifications do not cross workers or tabs.

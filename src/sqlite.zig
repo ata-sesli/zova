@@ -389,6 +389,12 @@ pub const Coordinator = struct {
     /// another handle's commit while it waited to write, #824). `tries`
     /// counts the starts that failed, from 1; the protocol sets the limit.
     recover_statement: *const fn (context: *anyopaque, tries: u8) bool,
+    /// A write in autocommit mode is at its first row, which the caller has
+    /// not seen: true if it read what an unfinished commit of a dead handle
+    /// changes. It is rolled back then, and starts again once
+    /// `recover_statement` has settled that commit. At its end that would be
+    /// too late.
+    reads_unfinished: *const fn (context: *anyopaque) bool,
     /// Where the protocol keeps the prepared statement for `sql`, one
     /// transaction-control statement (`execKept`), or null to prepare it
     /// this time. The protocol finalizes what it keeps before the
@@ -419,7 +425,54 @@ pub const TransactionObserver = struct {
     after_savepoint: *const fn (context: *anyopaque, statement: SavepointStatement, succeeded: bool) void,
     /// The transaction ended.
     ended: *const fn (context: *anyopaque, committed: bool) void,
+    /// While a write holds notifications (`holding`): after each step and
+    /// each reset of a statement.
+    after_statement: *const fn (context: *anyopaque, statement: *c.sqlite3_stmt, after: AfterStatement) void,
 };
+
+/// What a step or a reset did to the notifications that writes hold.
+pub const AfterStatement = struct {
+    /// What the statement itself wrote.
+    own: enum {
+        /// It has rows left: nothing is decided.
+        open,
+        /// It ended without an error.
+        ended,
+        /// It failed, or starts again: it wrote nothing.
+        undone,
+    },
+    /// Everything written outside a transaction up to now.
+    all: enum {
+        /// Another write has rows left, or the caller has a transaction.
+        open,
+        saved,
+        /// SQLite rolled it back.
+        undone,
+    },
+};
+
+/// How many notifications writes hold, on every connection of the process.
+/// Statements ask their observer only while there is one.
+pub var holding: std.atomic.Value(usize) = .init(0);
+
+/// The steps that run on this thread, one inside the other.
+const Running = struct {
+    statement: *c.sqlite3_stmt,
+    outer: ?*const Running,
+};
+threadlocal var running: ?*const Running = null;
+
+/// The statement whose end decides whether what runs now on `handle` counts:
+/// the innermost that writes. Null inside a transaction, and while only
+/// queries run.
+pub fn runningWrite(handle: *c.sqlite3) ?*c.sqlite3_stmt {
+    if (c.sqlite3_get_autocommit(handle) == 0 and !inStatementRead(handle)) return null;
+    var at = running;
+    while (at) |r| : (at = r.outer) {
+        if (c.sqlite3_db_handle(r.statement) == handle and c.sqlite3_stmt_readonly(r.statement) == 0) return r.statement;
+    }
+    return null;
+}
 
 const observer_key = "zova_transaction_observer";
 
@@ -674,7 +727,9 @@ pub const Database = struct {
     /// Execute SQL that does not need bound parameters or returned rows.
     pub fn exec(self: *Database, sql: [:0]const u8) Error!void {
         // `Statement.step` checks a `VACUUM` before it runs (vacuum_guard.zig).
-        if (self.coordinator() != null or observerOf(self.handle) != null or
+        // A write holds its notifications until it ends, which only a step
+        // of Zova's shows.
+        if (self.coordinator() != null or c.sqlite3_get_clientdata(self.handle, observer_key) != null or
             std.ascii.findIgnoreCase(sql, "vacuum") != null) return self.execStatements(sql);
         const rc = c.sqlite3_exec(self.handle, sql.ptr, null, null, null);
         if (rc == c.SQLITE_OK) return;
@@ -1361,6 +1416,30 @@ pub const Statement = struct {
     /// Returns `.row` when a result row is available and `.done` when the
     /// statement has completed.
     pub fn step(self: *Statement) Error!Step {
+        var unsaved = false;
+        const result = self.stepUnheld(&unsaved);
+        if (holding.load(.monotonic) != 0) self.afterStatement(if (result) |step_result| (if (step_result == .row) .open else .ended) else |_| .undone, unsaved);
+        return result;
+    }
+
+    /// Tell the observer what happened to the notifications that writes
+    /// outside a transaction hold. `unsaved`: what other statements wrote is
+    /// gone too.
+    fn afterStatement(self: *Statement, own: @FieldType(AfterStatement, "own"), unsaved: bool) void {
+        const handle = c.sqlite3_db_handle(self.handle).?;
+        const observer = observerOf(handle) orelse return;
+        const open = runningWrite(handle) != null or
+            (c.sqlite3_get_autocommit(handle) == 0 and !inStatementRead(handle)) or
+            c.sqlite3_txn_state(handle, null) == c.SQLITE_TXN_WRITE;
+        // A query that fails leaves what others wrote.
+        const undone = unsaved or (own == .undone and c.sqlite3_stmt_readonly(self.handle) == 0);
+        const all: @FieldType(AfterStatement, "all") = if (open) .open else if (undone) .undone else .saved;
+        observer.after_statement(observer.context, self.handle, .{ .own = own, .all = all });
+    }
+
+    /// `step` without the notifications. `unsaved` is set if a commit after
+    /// the statement failed, or if SQLite rolled back everything.
+    fn stepUnheld(self: *Statement, unsaved: *bool) Error!Step {
         if (@import("builtin").is_test) if (before_step_hook) |hook| {
             if (c.sqlite3_db_handle(self.handle) == hook.connection) hook.run(hook.context);
         };
@@ -1406,21 +1485,36 @@ pub const Statement = struct {
                 }
             }
             if (co) |coord| coord.depth += 1;
-            const step_rc = c.sqlite3_step(self.handle);
+            const step_rc = blk: {
+                const frame: Running = .{ .statement = self.handle, .outer = running };
+                running = &frame;
+                defer running = frame.outer;
+                break :blk c.sqlite3_step(self.handle);
+            };
             if (co) |coord| coord.depth -= 1;
             // So does one whose commit the protocol refused, which SQLite has
             // rolled back whole.
             const refused = step_rc & 0xff == c.SQLITE_CONSTRAINT and c.sqlite3_extended_errcode(connection_handle) == c.SQLITE_CONSTRAINT_COMMITHOOK;
-            if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED and !refused)) break step_rc;
+            const unfinished = may_retry and step_rc == c.SQLITE_ROW and co != null and co.?.reads_unfinished(co.?.context);
+            if (unfinished) _ = c.sqlite3_reset(self.handle);
+            if (!may_retry or (step_rc & 0xff != c.SQLITE_BUSY and step_rc & 0xff != c.SQLITE_LOCKED and !refused and !unfinished)) break step_rc;
             tries += 1;
             const coord = co orelse break step_rc;
             if (c.sqlite3_get_autocommit(connection_handle) == 0) break step_rc;
             endStatementRead(connection_handle, self.handle) catch {};
-            if (!coord.recover_statement(coord.context, tries)) break step_rc;
+            if (!coord.recover_statement(coord.context, tries)) {
+                if (!unfinished) break step_rc;
+                unsaved.* = true;
+                return recordFailure(connection_handle, coord.commit_refused(coord.context));
+            }
             _ = c.sqlite3_reset(self.handle);
+            if (holding.load(.monotonic) != 0) if (observerOf(connection_handle)) |observer| {
+                observer.after_statement(observer.context, self.handle, .{ .own = .undone, .all = .open });
+            };
         };
         if (rc == c.SQLITE_ROW) {
             if (co) |coord| if (coord.wrote and coord.depth == 0) coord.commit_statements(coord.context) catch |err| {
+                unsaved.* = true;
                 _ = c.sqlite3_reset(self.handle);
                 endStatementRead(connection_handle, self.handle) catch {};
                 return err;
@@ -1433,11 +1527,17 @@ pub const Statement = struct {
                 return err;
             };
             if (starts) if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
+                unsaved.* = true;
                 _ = c.sqlite3_reset(self.handle);
                 endStatementRead(connection_handle, self.handle) catch {};
                 return err;
             };
             return .row;
+        }
+        // SQLite rolls back everything after these, also in a query.
+        switch (rc & 0xff) {
+            c.SQLITE_NOMEM, c.SQLITE_IOERR, c.SQLITE_FULL => unsaved.* = true,
+            else => {},
         }
         var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
         // SQLite leaves a statement that it refused as busy running, to be
@@ -1447,9 +1547,11 @@ pub const Statement = struct {
         // with its bindings.
         if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
+            unsaved.* = true;
             if (rc == c.SQLITE_DONE) result = err;
         };
         if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
+            unsaved.* = true;
             if (result) |_| result = err else |_| {}
         };
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
@@ -1462,7 +1564,7 @@ pub const Statement = struct {
                     coord.lost and !(savepoint != null and savepoint.? == .rollback_to and coord.at_start(coord.context)),
                 else => false,
             };
-            self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
+            if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
         }
         return result;
     }
@@ -1496,6 +1598,13 @@ pub const Statement = struct {
     /// Existing bindings are preserved, matching SQLite's behavior. Use
     /// `clearBindings` when the next execution should start unbound.
     pub fn reset(self: *Statement) Error!void {
+        const open = c.sqlite3_stmt_busy(self.handle) != 0;
+        const result = self.resetUnheld();
+        if (open and holding.load(.monotonic) != 0) self.afterStatement(if (result) .ended else |_| .undone, if (result) false else |_| true);
+        return result;
+    }
+
+    fn resetUnheld(self: *Statement) Error!void {
         const connection_handle = c.sqlite3_db_handle(self.handle).?;
         // Resetting a write that has rows left commits it, and the protocol
         // may refuse that commit.

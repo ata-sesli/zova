@@ -917,6 +917,20 @@ test "a write of two files uses the tables of a commit that ends between its res
     try membership.expectHealthy(&two.w.a);
 }
 
+test "a write that starts again between its reservations notifies once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.w select 9 where zova_notify('messages', 'p') returning a");
+    defer two.deinit();
+    var sub = try two.w.a.listen("messages");
+    defer sub.deinit();
+    try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.table));
+    try testing.expectEqual(@as(i64, 1), try two.count("main.p"));
+    var note = (try sub.tryReceive(testing.allocator)) orelse return error.TestUnexpectedResult;
+    note.deinit(testing.allocator);
+    try testing.expect(try sub.tryReceive(testing.allocator) == null);
+}
+
 test "mutation schema-first-only: a write of two files uses outdated tables for the second" {
     if (!cwal_set.available) return error.SkipZigTest;
     cwal.fault.mutate = "schema-first-only";

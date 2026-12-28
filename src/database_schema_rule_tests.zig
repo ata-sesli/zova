@@ -568,6 +568,78 @@ test "#546 a commit that fails, beside a schema change" {
 }
 
 // ---------------------------------------------------------------------------
+// What a write that runs again notifies
+// ---------------------------------------------------------------------------
+
+var calls: usize = 0;
+
+/// `called()`: counts how often a statement ran it.
+fn called(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+    calls += 1;
+    sqlite.c.sqlite3_result_int(context, 1);
+}
+
+fn received(sub: *zova.NotificationSubscription) !usize {
+    var n: usize = 0;
+    while (try sub.tryReceive(testing.allocator)) |note| : (n += 1) @constCast(&note).deinit(testing.allocator);
+    return n;
+}
+
+/// `text` beside a commit that dies at each of its events. It succeeds and
+/// notifies once, or not at all. `again`: how often it ran more than once;
+/// `broken`: how often it failed with `CommitSetBroken`.
+fn besideDead(text: [:0]const u8) !struct { again: usize, broken: usize } {
+    var again: usize = 0;
+    var broken: usize = 0;
+    var at: u64 = 1;
+    while (at < 2000) : (at += 1) {
+        errdefer std.debug.print("killed at {d}: {s}\n", .{ at, text });
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        var buf: [24]u8 = undefined;
+        var dead = try cwal_child.spawn(Dead.child, .{ .partial, set.main, null, try std.fmt.bufPrintSentinel(&buf, "{d}", .{at}, 0) }, .{ .stderr = .ignore });
+        if (try cwal_child.outcome(&dead) == .finished) break;
+        try testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(set.a.sqlite_db.handle, "called", 0, sqlite.c.SQLITE_UTF8, null, called, null, null, null));
+        var sub = try set.a.listen("messages");
+        defer sub.deinit();
+        calls = 0;
+        const saved = if (set.a.exec(text)) true else |err| failed: {
+            if (err != error.Busy and err != error.CommitSetBroken) return err;
+            if (err == error.CommitSetBroken) broken += 1;
+            break :failed false;
+        };
+        if (calls > 1) again += 1;
+        try testing.expectEqual(@as(usize, @intFromBool(saved)), try received(&sub));
+        try testing.expectEqual(@as(i64, @intFromBool(saved)), if (std.mem.startsWith(u8, text, "create")) @intFromBool(saved) else try number(&set.a, "select count(*) from vector_store.v"));
+    }
+    std.debug.print("{d} points, ran again at {d}, broken at {d}: {s}\n", .{ at - 1, again, broken, text });
+    return .{ .again = again, .broken = broken };
+}
+
+const returning = "insert into vector_store.v select zova_notify('messages', 'p') + called() from (select count(*) from r) returning x";
+
+test "#546 a write that a dead commit makes run again notifies once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{
+        "create table vector_store.t2 as select zova_notify('messages', 'p') + called() n",
+        "insert into vector_store.v select zova_notify('messages', 'p') + called() from (select count(*) from r)",
+        returning,
+    }) |text| {
+        const got = try besideDead(text);
+        try testing.expect(got.again != 0);
+        try testing.expectEqual(@as(usize, 0), got.broken);
+    }
+}
+
+test "#546 mutation returning-unsettled: insert ... returning fails beside a dead commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("returning-unsettled");
+    defer setMutation("");
+    try testing.expect((try besideDead(returning)).broken != 0);
+}
+
+// ---------------------------------------------------------------------------
 // What joins an open write (#828)
 // ---------------------------------------------------------------------------
 

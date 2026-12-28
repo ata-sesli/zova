@@ -11734,6 +11734,28 @@ pub const Conn = struct {
         };
     }
 
+    /// A write statement in autocommit mode, alone on the connection, is at
+    /// its first row (`RETURNING`): whether a member that it read has an
+    /// unfinished commit of a dead handle that only `recoverFence` can
+    /// settle. It is rolled back then. The commit hook would refuse it
+    /// (`fenced`), when the caller has seen its rows and it cannot run again.
+    pub fn undoUnfinishedRead(conn: *Conn) bool {
+        if (conn.txn != .occ or !conn.stmt_occ or conn.joined or conn.writers() != 1) return false;
+        if (fault.mutated("returning-unsettled")) return false;
+        const read = conn.read_touched & conn.present & ~(conn.r_ex | conn.r_sh);
+        for (0..max_members) |m| {
+            if (read & slotBit(m) == 0 or !conn.deathCheckNeeded(m, false)) continue;
+            _ = conn.settleDead(m) catch |err| {
+                if (err != error.Fenced) continue;
+                conn.exec("begin") catch return false;
+                conn.exec("rollback") catch {};
+                conn.refused = .fenced;
+                return true;
+            };
+        }
+        return false;
+    }
+
     /// The mutation "marker-number-race": two writers can take one number.
     fn racedNumber(conn: *Conn) u64 {
         const n = @atomicLoad(u64, &conn.snap.?.ctr, .seq_cst) + 1;

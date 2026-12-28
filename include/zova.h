@@ -129,7 +129,10 @@
  *   delivered only to subscription queues, each holding at most 1024
  *   notifications. They are transaction-aware when callers use Zova
  *   transaction/savepoint helpers; raw SQL transaction scopes that Zova
- *   cannot track are rejected for zova_notify(). zova_database_has_changed
+ *   cannot track are rejected for zova_notify(). Outside a transaction,
+ *   zova_notify() inside a statement that writes delivers when that statement
+ *   succeeds, and nothing if it fails; with rows left (RETURNING), when it is
+ *   stepped to its end, reset or finalized. zova_database_has_changed
  *   detects commits from other handles and processes without notifications.
  */
 

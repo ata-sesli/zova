@@ -137,3 +137,25 @@ def test_notification_vector_metadata_workflow(tmp_path):
             assert note is not None
             assert note.payload == "changed"
             assert db.search_vectors("chunks", zova.VectorElementType.F32, [0.0, 0.0], 1)[0].id == "chunk:1"
+
+
+def test_a_write_outside_a_transaction_notifies_when_it_is_saved(tmp_path):
+    with zova.Database.create(str(tmp_path / "single-write.zova")) as db:
+        db.exec("create table t(id integer primary key)")
+        db.exec(
+            "create trigger told after insert on t begin"
+            " select zova_notify('t', 'row ' || new.id); end"
+        )
+        with db.listen("t") as sub:
+            db.exec("insert into t values (1)")
+            assert sub.try_receive().payload == "row 1"
+            with pytest.raises(zova.ZovaError):
+                db.exec("insert into t values (2), (1)")
+            assert sub.try_receive() is None
+
+            stmt = db.prepare("insert into t values (3), (4) returning id")
+            stmt.step()
+            assert sub.try_receive() is None
+            stmt.close()
+            assert [sub.try_receive().payload for _ in range(2)] == ["row 3", "row 4"]
+            assert sub.try_receive() is None

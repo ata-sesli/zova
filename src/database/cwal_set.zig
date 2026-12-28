@@ -1209,6 +1209,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .set_busy_timeout = setBusyTimeout,
         .refusal = refusal,
         .recover_statement = recoverStatement,
+        .reads_unfinished = readsUnfinished,
         .kept_statement = keptStatement,
     };
     var db = connection(conn);
@@ -2171,6 +2172,10 @@ fn recoverStatement(context: *anyopaque, tries: u8) bool {
     conn.recoverFence(conn.fenced_member) catch return false;
     conn.refused = .none;
     return true;
+}
+
+fn readsUnfinished(context: *anyopaque) bool {
+    return connFrom(context).undoUnfinishedRead();
 }
 
 /// The lock gate refused a member outside the open transaction's declared

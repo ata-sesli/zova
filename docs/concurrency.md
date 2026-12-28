@@ -1010,6 +1010,13 @@ On a CWAL set, also:
   `select zova_trgm_put(…)`, saves what it wrote before the step returns its row,
   and an error of that commit is the step's. A query that calls it for each row
   commits once for each row; use a transaction around it to commit once.
+- **Your own SQL functions can run twice.** Outside a transaction, Zova can
+  start a statement again from its beginning before you see a row or a result,
+  for example after another process died in its commit. What the first attempt
+  wrote is undone, and its notifications are dropped, but not what a function of
+  yours did outside the database, such as sending a message or counting calls.
+  Do that after the statement has ended, or run the statement inside a
+  transaction, where it is never repeated.
 
 ## Prepared transactions
 
@@ -1283,6 +1290,15 @@ Notifications are in memory and never leave the process.
   transaction commits. A rolled-back transaction delivers nothing. Sequence
   numbers are unique across the pool. A pool subscription keeps no handle
   checked out and can be used from any thread.
+- **A single write holds its notifications until it is saved.** Outside a
+  transaction, what `zova_notify(...)` publishes inside a statement that writes,
+  also in its triggers, is delivered once when the statement succeeds and
+  dropped when it fails, also with `INSERT OR FAIL`, which keeps the rows before
+  the failing one. A write with rows left (`RETURNING`) delivers when it ends or
+  is closed; if a `BEGIN` or another open write takes it over, with that one. A
+  query such as `select zova_notify(...)` delivers at once. Dropped
+  notifications leave gaps in the sequence numbers. (Before 2.0.0-alpha.4 a
+  single write delivered at once, even if it then failed.)
 - **Standalone handles do not.** A notification published on a handle opened
   on its own reaches only that handle's subscriptions, even when another
   handle in the same process has the same file open.
