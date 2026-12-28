@@ -12,6 +12,7 @@ const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
 const history_fx = @import("replication_history_tests.zig");
 const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
+const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 pub const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -75,7 +76,7 @@ fn expectRefused(set: *Set, err: zova.Error, text: ?[]const u8, moves: []const S
     try testing.expectError(err, relocate(set, moves));
     if (text) |t| {
         const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
-        testing.expect(std.mem.indexOf(u8, detail, t) != null) catch |e| {
+        testing.expect(testingDetailHas(detail, t)) catch |e| {
             std.debug.print("detail: {s}\n", .{detail});
             return e;
         };
