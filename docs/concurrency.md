@@ -773,7 +773,8 @@ begins and keeps it until the transaction ends:
     commit on the handle fails with `Conflict` until you roll back. Nothing
     you wrote in the transaction is saved.
   - A write that still has rows to return fails with `Conflict` at its next
-    step, or when you close it. A query that is open can be read to its end.
+    step. A query that is open goes on with the rows it began with, or it
+    fails: after an I/O error or on a full disk, usually with the same error.
   - A write that runs out of memory or disk space after it has returned a row
     (`RETURNING`) is undone alone only if no other write and no `BEGIN` ran
     since that row, and no SQL function opened it for another write. Otherwise
@@ -782,6 +783,9 @@ begins and keeps it until the transaction ends:
   - `rollback()` works even while an interrupt is pending, and when it reports
     success no transaction is open. Called by an SQL function while its own
     statement is running, it fails with a misuse error.
+  - If the call that failed was made by an SQL function, Zova rolls back when
+    the statement that called the function returns. Until then, do not run a
+    `COMMIT` on the raw SQLite handle, past Zova: it can save half of the call.
   - This does not apply to `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK` and
     `RAISE(ROLLBACK)`, which ask for the rollback, or to a statement that ends
     the transaction itself or through an SQL function that it calls. After

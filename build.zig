@@ -1113,7 +1113,7 @@ pub fn build(b: *std.Build) void {
         // reach a job's 60 minutes (#644).
         for ([_][]const []const u8{
             &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_drop_lost_crash_tests", "database_copy_crash_tests" },
-            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_cwal_begin_beside_write_tests", "database_cwal_open_writes_tests", "database_cwal_open_statement_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_store_file_safety_tests", "database_open_wait_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests" },
+            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_cwal_begin_beside_write_tests", "database_cwal_open_writes_tests", "database_cwal_open_statement_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_store_file_safety_tests", "database_open_wait_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{
                 .name = b.fmt("test-cwal-membership-{d}", .{part}),
