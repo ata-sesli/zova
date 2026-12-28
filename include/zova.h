@@ -236,6 +236,8 @@ typedef enum zova_status {
      * another writer: one that committed to a member it used, or changed a
      * table in any member. Later statements return ZOVA_CONFLICT until rollback,
      * which succeeds. Retry the whole transaction: Zova never replays it.
+     * On database files also after a call that failed, as when it is
+     * interrupted or has no memory, and took the open transaction with it.
      * Distinct from ZOVA_BUSY and ZOVA_BUSY_SNAPSHOT. */
     ZOVA_CONFLICT = 43,
     ZOVA_OBJECT_NOT_FOUND = 50,

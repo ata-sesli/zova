@@ -158,6 +158,23 @@ pub const Pair = struct {
             _ = try h.putObject("some bytes");
         } else if (is(what, "checkpoint")) {
             _ = try h.checkpoint(.passive);
+        } else if (is(what, "full")) {
+            _ = try h.checkpoint(.full);
+        } else if (is(what, "truncate")) {
+            _ = try h.checkpoint(.truncate);
+        } else if (is(what, "interrupt")) {
+            sqlite.c.sqlite3_interrupt(h.sqlite_db.handle);
+        } else if (is(what, "lose")) {
+            // Like a Zova call that fails, and an interrupt that keeps it
+            // from being undone. It lasts beside an open statement.
+            const owner = try h.sqlite_db.startSavepoint("zova_call");
+            try h.exec("insert into r values (5, 'half')");
+            sqlite.c.sqlite3_interrupt(h.sqlite_db.handle);
+            h.sqlite_db.undoSavepoint("zova_call", owner);
+        } else if (is(what, "abandon")) {
+            h.sqlite_db.abandonTransaction(.caller);
+        } else if (is(what, "auto")) {
+            return if (sqlite.c.sqlite3_get_autocommit(h.sqlite_db.handle) == 0) "open" else "closed";
         } else if (is(what, "reclaim")) {
             _ = try h.reclaimSpace(.{});
         } else if (is(what, "vacuum")) {
@@ -206,7 +223,7 @@ pub const Pair = struct {
 
     /// Everything closed: a fresh handle, and one without the `-shm`, both
     /// see `want` and pass SQLite's check.
-    fn finish(self: *Pair, sql: [:0]const u8, want: []const u8) !void {
+    pub fn finish(self: *Pair, sql: [:0]const u8, want: []const u8) !void {
         {
             var f = try Database.open(self.main);
             defer f.deinit();
@@ -1569,7 +1586,10 @@ test "#657: the last checks: no page of a file another handle may write, no lost
     try std.testing.expect(!try rolledBack());
     setMutation("open-write-released");
     try std.testing.expect(try unowned());
+    // The commit has a guard of its own.
     setMutation("open-write-released,no-owner-guard");
+    try std.testing.expect(try unowned());
+    setMutation("open-write-released,no-owner-guard,unreserved-commits,unreserved-truncated,unreserved-restart");
     try std.testing.expect(!try unowned());
 }
 

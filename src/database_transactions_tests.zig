@@ -196,6 +196,48 @@ test "scoped savepoint helper releases rolls back nests and reports cleanup fail
     try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from notes where body like '%rolled back%'"));
 }
 
+test "a callback that ends the savepoint itself keeps the caller's transaction as it left it" {
+    const End = enum { release, rollback, commit };
+    const Ctx = struct {
+        db: *Database,
+        end: End,
+        fail: bool,
+
+        fn run(self: *@This()) Error!void {
+            try self.db.exec("insert into t values (2)");
+            switch (self.end) {
+                .release => try self.db.releaseSavepoint("sp"),
+                .rollback => try self.db.rollback(),
+                .commit => try self.db.commit(),
+            }
+            if (self.fail) return error.InvalidArgument;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "savepoint-ended.zova");
+    var db = try Database.create(path);
+    defer db.deinit();
+    try db.exec("create table t(v integer)");
+    var other = try Database.open(path);
+    defer other.deinit();
+    for (std.enums.values(End)) |end| for ([_]bool{ false, true }) |fail| for ([_]bool{ false, true }) |inside| {
+        errdefer std.debug.print("^ {t}, fail {}, inside {}\n", .{ end, fail, inside });
+        try db.exec("delete from t");
+        if (inside) {
+            try db.begin();
+            try db.exec("insert into t values (1)");
+        }
+        var ctx: Ctx = .{ .db = &db, .end = end, .fail = fail };
+        try std.testing.expectError(error.SqliteError, db.withSavepoint("sp", &ctx, Ctx.run));
+        try db.exec("insert into t values (4)");
+        if (inside and end == .release) try db.commit();
+        const kept: i64 = if (end == .rollback) 0 else if (inside) 3 else 2;
+        try std.testing.expectEqual(4 + kept, try testingCount(&other, "select sum(v) from t"));
+    };
+}
+
 test "a savepoint helper whose release fails leaves no transaction of its own open (#664)" {
     const Ctx = struct {
         db: *Database,
