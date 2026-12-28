@@ -232,6 +232,7 @@ pub const fault = struct {
     /// "fence-prep-uncut" (so does the recovery of a dead prepare),
     /// "dead-commit-uncut" (and that of a dead commit), "leftovers-as-commits"
     /// (a WAL with only such frames counts as one with commits),
+    /// "damaged-frame-ignored" (one with a damaged commit does not),
     /// "prep-no-ctr" (recovery does not raise the marker counter past the
     /// sidecars' numbers), "prep-no-hold" (a hold does not make R EX run the
     /// slow check, so it refuses nothing),
@@ -3023,8 +3024,9 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     return walScan(fd, page, &unread);
 }
 
-/// `walLastCommit`; sets `unread` if a failure ended the search early, or if
-/// the header is not one of a WAL.
+/// `walLastCommit`; sets `unread` if a failure ended the search early, if the
+/// header is not one of a WAL, or if the search met a frame of this WAL that
+/// is damaged or cut short: it can have been a commit.
 fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
     unread.* = true;
@@ -3054,12 +3056,15 @@ fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
     while (true) : (offset += @intCast(frame_size)) {
         const n = os.pread(fd, frame.ptr, frame_size, offset);
         if (n < 0 or fault.shouldFail("scan-wal")) unread.* = true;
-        if (n != frame_size or unread.*) break;
+        if (n < 16 or unread.*) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
+        unread.* = !fault.mutated("damaged-frame-ignored");
+        if (n != frame_size) break;
         if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
         walChecksum(big, frame[0..8], &s);
         walChecksum(big, frame[wal_frame_header_size..], &s);
         if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
+        unread.* = false;
         if (std.mem.readInt(u32, frame[0..4], .big) == page) {
             group_writes = true;
             group_frame = offset;
@@ -8313,10 +8318,10 @@ pub const Conn = struct {
     /// The same for one WAL file by its own name. One with contents that are
     /// no WAL counts as one that cannot be read.
     pub fn walHoldsCommits(wal: [:0]const u8) bool {
-        if (fault.mutated("leftovers-as-commits")) return true;
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
         defer os.close(fd);
         if ((fileSize(fd) orelse return true) <= wal_header_size) return false;
+        if (fault.mutated("leftovers-as-commits")) return true;
         var unread = false;
         return walScan(fd, 1, &unread) != null or unread;
     }

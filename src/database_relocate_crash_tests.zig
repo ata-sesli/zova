@@ -617,6 +617,25 @@ test "mutation relocate-ignores-old-wal: commits left behind in the old WAL are 
     try testing.expect(!try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("alone"));
 }
 
+test "#555 a WAL whose commit is damaged or cut short, left at the old name, is refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |short| {
+        errdefer std.debug.print("short {}\n", .{short});
+        var set = try Set.init();
+        defer set.deinit();
+        var child = try test_child.spawn(commitStoreAndDie, .{set.main}, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+        try set.rename("stores/images.zova", "old.zova");
+        const bytes = try set.tmp.dir.readFileAlloc(testing.io, "stores/images.zova-wal", a, .limited(1 << 20));
+        defer a.free(bytes);
+        const first = 32 + 24;
+        bytes[first + 100] ^= 1;
+        try set.tmp.dir.writeFile(testing.io, .{ .sub_path = "stores/images.zova-wal", .data = if (short) bytes[0 .. first + 50] else bytes });
+        try testing.expectError(error.CommitSetNeedsRepair, relocateOld(&set, ""));
+        _ = try relocateOld(&set, "damaged-frame-ignored");
+    }
+}
+
 fn commitStoreAndDie(main: [:0]const u8) !void {
     var db = try Database.open(main);
     try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("alone", .{ .dimensions = 2, .metric = .l2 });
