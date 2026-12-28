@@ -1101,21 +1101,46 @@ fn writeElsewhere(main: [:0]const u8, insert: [:0]const u8) !void {
     try test_child.parent.send(&.{commits});
 }
 
-/// How many of these the slowest of three writers got through beside another
-/// handle that changes a schema without a pause, and how many it did.
-fn besideChanges() ![2]u32 {
+/// Changes the schema of a store of its own without a pause for two seconds;
+/// reports how often, 255 for more.
+fn changeElsewhere(main: [:0]const u8) !void {
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 });
+    defer db.deinit();
+    try test_child.parent.send("r");
+    var changes: u8 = 0;
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(2000));
+    while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) : (changes +|= 1) {
+        try db.exec(if (changes % 2 == 0) "create table if not exists vector_store_second.t2(x)" else "drop table if exists vector_store_second.t2");
+    }
+    try test_child.parent.send(&.{changes});
+}
+
+/// How many of these the slowest of three writers got through beside one or
+/// two other handles that change a schema without a pause, and how many
+/// changes the slower one did.
+fn besideChanges(two: bool) ![2]u32 {
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
     const extra = try set.dir.path("extra.zova");
     try zova.createVectorStore(extra);
     try set.b.bindNamedStore(.vector, "extra", extra);
+    const second = try set.dir.path("second.zova");
+    try zova.createVectorStore(second);
+    try set.b.bindNamedStore(.vector, "second", second);
+    // Changes that wait in turn must not keep a transaction out for good.
+    try set.b.setBusyTimeout(5000);
     var writers: [3]test_child.Child = undefined;
     for (&writers, [_][:0]const u8{ "insert into r values (4)", "insert into v values (4)", "insert into g values (4)" }) |*w, insert| {
         w.* = try cwal_child.spawn(writeElsewhere, .{ set.main, insert }, .{});
     }
     var byte: [1]u8 = undefined;
     for (&writers) |*w| try w.receive(&byte);
+    var other: test_child.Child = undefined;
+    if (two) {
+        other = try cwal_child.spawn(changeElsewhere, .{set.main}, .{});
+        try other.receive(&byte);
+    }
     var changes: u32 = 0;
     while (writers[0].running()) : (changes += 1) {
         try set.b.exec(if (changes % 2 == 0) "create table vector_store_extra.t2(x)" else "drop table vector_store_extra.t2");
@@ -1126,13 +1151,24 @@ fn besideChanges() ![2]u32 {
         least = @min(least, byte[0]);
         try testing.expectEqual(cwal_child.Outcome.finished, try cwal_child.outcome(w));
     }
+    if (two) {
+        try other.receive(&byte);
+        changes = @min(changes, byte[0]);
+        try testing.expectEqual(cwal_child.Outcome.finished, try cwal_child.outcome(&other));
+    }
     std.debug.print("#546 beside schema changes elsewhere: at least {d} commits, {d} changes\n", .{ least, changes });
     return .{ least, changes };
 }
 
 test "#546 schema changes without a pause leave transactions on other members their turn" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const commits, const changes = try besideChanges();
+    const commits, const changes = try besideChanges(false);
+    try testing.expect(commits >= 20 and changes >= 5);
+}
+
+test "#546 two handles that change schemas without a pause leave transactions on other members their turn" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const commits, const changes = try besideChanges(true);
     try testing.expect(commits >= 20 and changes >= 5);
 }
 
@@ -1268,7 +1304,7 @@ const Wrong = struct {
     }
 
     fn changesOnly() !bool {
-        return (try besideChanges())[0] < 20;
+        return (try besideChanges(false))[0] < 20;
     }
 
     fn markKept() !bool {
