@@ -3539,9 +3539,12 @@ pub const Database = struct {
     /// transaction still runs on this handle, such as an `insert` whose
     /// `returning` rows are not all read. Fails with `Busy` as well inside a
     /// transaction with uncommitted changes in any file of the set; one that
-    /// only read does not stop it.
+    /// only read does not stop it. And it fails with `Busy` while a query
+    /// that was open when this handle prepared a transaction still is, or
+    /// one that began beside it: they read rows that are not decided yet.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
+        try self.refuseUndecidedCopy();
         var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
         try self.copySetPages(&files, options.store_files, options.progress);
@@ -3638,9 +3641,11 @@ pub const Database = struct {
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
     /// each into its own compacted file beside the destination. A write that
-    /// still runs on this handle fails the call as it fails `backupTo`.
+    /// still runs on this handle fails the call as it fails `backupTo`, and
+    /// so does a query that reads what this handle prepared.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
+        try self.refuseUndecidedCopy();
         try self.refreshStores();
         var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
@@ -4588,6 +4593,14 @@ pub const Database = struct {
     fn refuseRunningWrite(self: *Database) Error!void {
         if (inCallerTransaction(&self.sqlite_db)) return;
         if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) == sqlite.c.SQLITE_TXN_WRITE) return filesystem.writeRunning();
+    }
+
+    /// Refuse a copy that would take the rows of a transaction this handle
+    /// prepared (#868). A transaction that is lost already fails with its
+    /// `Conflict` first.
+    fn refuseUndecidedCopy(self: *Database) Error!void {
+        if (self.sqlite_db.conflicted()) return;
+        if (self.cwal_conn) |conn| try cwal_set.refuseCopyOfOwnPrepare(conn);
     }
 
     /// Refuse a copy inside a transaction that wrote a file of the set.

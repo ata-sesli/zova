@@ -1045,3 +1045,235 @@ test "#858: a process that dies beside its own prepared transaction leaves it to
         try membership.expectHealthy(&db);
     }
 }
+
+/// The names in the directory of `d` that belong to a copy.
+fn copyFiles(d: *Dir) !usize {
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, std.fs.path.dirname(try d.path("copy.zova")).?, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(testing.io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "copy")) n += 1;
+    }
+    return n;
+}
+
+/// The rows of the prepared transaction that a copy holds.
+fn copied(path: [:0]const u8, stores: Stores) !i64 {
+    var db = try Database.open(path);
+    defer db.deinit();
+    try membership.expectHealthy(&db);
+    return rows(&db, stores);
+}
+
+fn rows(db: *Database, stores: Stores) !i64 {
+    const vector = if (stores == .named) try (try membership.vectorsOf(db, "extra")).hasVector("v", "new") else try db.hasVector("v", "new");
+    return try count(db, "t where x = 100") + @intFromBool(vector);
+}
+
+const Stores = enum { none, default, named };
+
+const Copy = enum {
+    backup,
+    compact,
+
+    fn run(copy: Copy, db: *Database, path: [:0]const u8, store_files: bool) !void {
+        switch (copy) {
+            .backup => try db.backupTo(path, .{ .store_files = store_files }),
+            .compact => try db.compactTo(path, .{ .store_files = store_files }),
+        }
+    }
+};
+
+/// Which queries are open at the copy: the one from before the prepare, a
+/// second one that began beside it, or that one alone.
+const Beside = enum { older, both, younger };
+
+fn copyCase(copy: Copy, stores: Stores, from_store: bool, beside: Beside, store_files: bool, decided_first: bool, decision: zova.PreparedDecision) !void {
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    if (stores == .default) try membership.createSet(main, try d.path("store.zova")) else {
+        var db = try Database.create(main);
+        defer db.deinit();
+        if (stores == .named) {
+            const extra = try d.path("extra.zova");
+            try zova.createVectorStore(extra);
+            try db.bindNamedStore(.vector, "extra", extra);
+            const view = try membership.vectorsOf(&db, "extra");
+            try view.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+            try view.putVector("v", "a", .{ .f32 = &.{ 1, 2 } });
+        } else try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    }
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 100 });
+    defer db.deinit();
+    try db.exec("create table t(x); create table p(x); insert into p values (1), (2), (3)");
+    var other = try openWaiting(main);
+    defer other.deinit();
+    const store: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = if (stores == .named) "extra" else zova.default_store_name } };
+    const written: i64 = 2;
+    // `compactTo` into one file takes main's write lock for a pragma, which
+    // the hold of the transaction refuses until it is resolved.
+    const needs_main = copy == .compact and (stores == .none or (stores == .default and !store_files));
+    {
+        try db.beginPreparable(.{ .writes = if (stores != .none) &.{ .main, store } else &.{.main} });
+        var sql_buffer: [128]u8 = undefined;
+        const from = if (from_store) try std.fmt.bufPrintSentinel(&sql_buffer, "select rowid from {s}._zova_vectors", .{try storeSchema(&db)}, 0) else "select x from p";
+        var older: ?sqlite.Statement = try db.sqlite_db.prepare(from);
+        defer if (older) |*q| q.deinit();
+        try testing.expect(try older.?.step() == .row);
+        try db.exec("insert into t values (100)");
+        if (stores == .named) try (try membership.vectorsOf(&db, "extra")).putVector("v", "new", .{ .f32 = &.{ 9, 9 } }) else try db.putVector("v", "new", .{ .f32 = &.{ 9, 9 } });
+        _ = try db.prepareTransaction(one);
+        var younger: ?sqlite.Statement = if (beside == .older) null else try db.sqlite_db.prepare("select x from p");
+        defer if (younger) |*q| q.deinit();
+        if (younger) |*q| try testing.expect(try q.step() == .row);
+        if (beside == .younger) {
+            older.?.deinit();
+            older = null;
+        }
+        // The queries still read the set as prepared, whatever is decided.
+        if (decided_first) _ = try other.resolvePrepared(one, decision);
+        for (0..2) |_| {
+            try testing.expectError(error.Busy, copy.run(&db, try d.path("copy.zova"), store_files));
+            try testing.expectEqual(0, try copyFiles(&d));
+        }
+        // Another handle copies what is committed.
+        const committed: i64 = if (decided_first and decision == .commit) written else 0;
+        const others = try d.path("others.zova");
+        if (needs_main and !decided_first) {
+            try testing.expectError(error.Busy, copy.run(&other, others, store_files));
+        } else {
+            try copy.run(&other, others, store_files);
+            try testing.expectEqual(committed, try copied(others, stores));
+        }
+    }
+    if (!decided_first) {
+        const undecided = try d.path("copy.zova");
+        if (needs_main) {
+            try testing.expectError(error.Busy, copy.run(&db, undecided, store_files));
+            try testing.expectEqual(0, try copyFiles(&d));
+        } else {
+            try copy.run(&db, undecided, store_files);
+            try testing.expectEqual(0, try copied(undecided, stores));
+        }
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+        _ = try db.resolvePrepared(one, decision);
+    }
+    const last = try d.path("last.zova");
+    try copy.run(&db, last, store_files);
+    try testing.expectEqual(if (decision == .commit) written else 0, try copied(last, stores));
+}
+
+/// The schema name of the set's only store.
+fn storeSchema(db: *Database) ![]const u8 {
+    for (db.stores) |maybe| if (maybe) |store| return store.schema.sqliteName();
+    return error.TestUnexpectedResult;
+}
+
+fn everyCopy(copy: Copy) !void {
+    for (std.enums.values(Stores)) |stores| for ([_]bool{ false, true }) |from_store| {
+        if (stores == .none and from_store) continue;
+        for (std.enums.values(Beside)) |beside| for ([_]bool{ false, true }) |store_files| for ([_]bool{ false, true }) |decided_first| for (decisions) |decision| {
+            errdefer std.debug.print("^ {t}, stores {t}, query of a store {}, {t}, store files {}, decided first {}, {t}\n", .{ copy, stores, from_store, beside, store_files, decided_first, decision });
+            try copyCase(copy, stores, from_store, beside, store_files, decided_first, decision);
+        };
+    };
+}
+
+test "#868: a backup never takes rows of a prepared transaction that is not decided" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try everyCopy(.backup);
+}
+
+test "#868: a compacted copy never takes rows of a prepared transaction that is not decided" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try everyCopy(.compact);
+}
+
+test "#868: a restore reads only what is committed, and a migration refuses the set" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try membership.createSet(main, try d.path("store.zova"));
+    var db = try openWaiting(main);
+    defer db.deinit();
+    try db.exec("create table t(x); insert into t values (1), (2), (3)");
+    try db.beginPreparable(.{ .writes = &.{ .main, vectors } });
+    var query = try db.sqlite_db.prepare("select x from t");
+    defer query.deinit();
+    try testing.expect(try query.step() == .row);
+    try db.exec("insert into t values (100)");
+    try db.putVector("v", "new", .{ .f32 = &.{ 9, 9 } });
+    _ = try db.prepareTransaction(one);
+    var younger = try db.sqlite_db.prepare("select x from t");
+    defer younger.deinit();
+    try testing.expect(try younger.step() == .row);
+    // The handle that prepared sees its rows, as long as the query is open.
+    try testing.expectEqual(2, try rows(&db, .default));
+
+    for ([_]bool{ false, true }) |store_files| {
+        const path = try d.path(if (store_files) "files.zova" else "inline.zova");
+        try zova.restoreBackup(main, path, .{ .store_files = store_files });
+        try testing.expectEqual(0, try copied(path, .default));
+    }
+    var memory = try zova.restoreBackupToMemory(main, .{});
+    defer memory.deinit();
+    try testing.expectEqual(0, try rows(&memory, .default));
+    try testing.expectError(error.NoMigrationPath, zova.migrateDatabase(main, try d.path("copy.zova"), .{}));
+    try testing.expectEqual(0, try copyFiles(&d));
+}
+
+test "#868: mutation copy-own-prepare" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "copy-own-prepare";
+    defer cwal.fault.mutate = "";
+    try testing.expect(std.meta.isError(copyCase(.backup, .none, false, .both, false, false, .abort)));
+    try testing.expect(std.meta.isError(copyCase(.compact, .default, false, .younger, true, false, .abort)));
+}
+
+test "#868: a copy beside a query fails with Conflict for another handle's commit, as before" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    var other = try openWaiting(set.main);
+    defer other.deinit();
+    const copy = try set.d.path("copy.zova");
+    for (std.enums.values(Copy)) |way| try conflictCase(way, &set, &db, &other, copy);
+}
+
+fn conflictCase(way: Copy, set: *Set, db: *Database, other: *Database, copy: [:0]const u8) !void {
+    try db.exec("delete from t; insert into t values (1), (2), (3)");
+    // A query left open by a transaction that has ended, without a prepare.
+    {
+        try db.begin();
+        var query = try db.sqlite_db.prepare("select x from t");
+        defer query.deinit();
+        try testing.expect(try query.step() == .row);
+        try db.commit();
+        try other.exec("insert into t values (4)");
+        try testing.expectError(error.Conflict, way.run(db, copy, true));
+        try testing.expectEqual(0, try copyFiles(&set.d));
+    }
+    // A transaction that is already lost, also after an earlier prepare.
+    const xid = if (way == .backup) one else two;
+    try prepareOn(db, xid, .{ .writes = &.{.main} });
+    _ = try other.resolvePrepared(xid, .commit);
+    try db.begin();
+    _ = try count(db, "t");
+    try other.exec("insert into t values (5)");
+    try testing.expectError(error.Conflict, db.exec("insert into t values (6)"));
+    try testing.expectError(error.Conflict, way.run(db, copy, true));
+    try testing.expectEqual(0, try copyFiles(&set.d));
+    try db.rollback();
+    // The query of this prepare has ended: nothing stops the copy.
+    const last = try set.d.path(if (way == .backup) "last-backup.zova" else "last-compact.zova");
+    try way.run(db, last, true);
+    var made = try Database.open(last);
+    defer made.deinit();
+    try testing.expectEqual(6, try count(&made, "t"));
+}
