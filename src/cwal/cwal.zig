@@ -14194,7 +14194,7 @@ pub const Conn = struct {
             if (readers & slotBit(r) != 0) _ = realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
         };
         const keep = if (target_mx != 0) frameEnd(&target) else emptied_wal_size;
-        const leave = after_prepare and conn.leavesFrames(&target, size - keep);
+        const leave = after_prepare and got == file_hdr.len and conn.leavesFrames(std.mem.readInt(u32, file_hdr[8..12], .big), size - keep);
         var locked = false;
         var published = false;
         while (true) {
@@ -14243,13 +14243,15 @@ pub const Conn = struct {
     /// member, so it is made only for more frames than an automatic checkpoint
     /// leaves in a WAL (`auto_truncate_factor`), because those checkpoints
     /// do not count these. The recovery of a prepare that died cuts always
-    /// (`recoverFence`), as for any commit that did.
-    fn leavesFrames(conn: *const Conn, hdr: *const [48]u8, bytes: i64) bool {
+    /// (`recoverFence`), as for any commit that did. `page_size` is that of
+    /// the WAL's own header: the wal-index header that the rollback puts back
+    /// has none if the prepare was the first write after an open.
+    fn leavesFrames(conn: *const Conn, page_size: i64, bytes: i64) bool {
         if (fault.mutated("prep-cut-kept")) return false;
         // SQLite's own size where none is set.
         const size: i64 = if (conn.autocheckpoint == 0) 1000 else conn.autocheckpoint;
         const frames = auto_truncate_factor * size;
-        return bytes <= frames * frameSize(hdr) or fault.mutated("prep-large-uncut");
+        return bytes <= frames * (wal_frame_header_size + page_size) or fault.mutated("prep-large-uncut");
     }
 
     /// `rollBackMember`: cut member s's WAL (`fd`, -1 if it has none) from

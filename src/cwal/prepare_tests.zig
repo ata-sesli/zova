@@ -2030,22 +2030,28 @@ test "#555 a prepare leaves its frames in the WAL: no truncation, no sync, the r
 
 /// A prepare with one frame more than the limit is cut, one at the limit is
 /// not. The limit is `auto_truncate_factor` (4) times the size of an
-/// automatic checkpoint.
+/// automatic checkpoint, also for the first write after the set was opened,
+/// when no wal-index header has the page size yet.
 fn scenarioLargePrepare() anyerror!void {
     var frames: u32 = 0;
-    for (0..3) |step| {
+    for (0..5) |step| {
+        const first = step > 2;
+        errdefer std.debug.print("large prepare, step {d}\n", .{step});
         var set: Set = undefined;
         try set.init(base_rows);
         defer set.deinit();
         var options = writer;
         options.autocheckpoint = switch (step) {
             0 => 1000,
-            1 => std.math.divCeil(u32, frames, 4) catch unreachable,
+            1, 3 => std.math.divCeil(u32, frames, 4) catch unreachable,
             else => (frames - 1) / 4,
         };
+        // The first open of a new set writes its marker tables.
+        if (first) (try cwal.Conn.open(set.slice(), options)).close();
         const w = try cwal.Conn.open(set.slice(), options);
         defer w.close();
-        try emptyWals(w);
+        if (!first) try emptyWals(w);
+        if (first) try std.testing.expect(try walSize(&set, 1) <= 0);
         try prepareRows(w, xidOf(21));
         const sizes = [2]i64{ try walSize(&set, 0), try walSize(&set, 1) };
         switch (step) {
@@ -2054,7 +2060,7 @@ fn scenarioLargePrepare() anyerror!void {
                 try std.testing.expect(per > 12);
                 frames = @intCast(per);
             },
-            1 => try std.testing.expectEqual(@as(i64, 32) + frames * (4096 + 24), sizes[1]),
+            1, 3 => try std.testing.expectEqual(@as(i64, 32) + frames * (4096 + 24), sizes[1]),
             else => try std.testing.expectEqual(@as(i64, 32), sizes[1]),
         }
         try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(21), true)).outcome);
