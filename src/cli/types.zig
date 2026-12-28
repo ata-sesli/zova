@@ -609,6 +609,8 @@ pub const DiagnosticReport = struct {
     issues: []DiagnosticIssue = &.{},
     issues_truncated: bool = false,
     issue_limit: usize = 10,
+    /// `check --deep` and `doctor` read everything in one transaction.
+    one_moment: bool = true,
     missing_object_store: bool = false,
     missing_vector_store: bool = false,
     missing_graph_store: bool = false,
@@ -713,6 +715,8 @@ pub const SalvagePlan = struct {
     /// What the source has and salvage leaves out on purpose (#712).
     left_out: std.EnumSet(SalvageLeftOut) = .empty,
     findings: SalvageFindings = .{},
+    /// Everything salvage read of the source is of one moment (#848).
+    one_moment: bool = true,
 
     pub fn deinit(self: *SalvagePlan, allocator: std.mem.Allocator) void {
         self.report.deinit(allocator);

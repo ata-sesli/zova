@@ -615,7 +615,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         , .{ objects, objects });
         summary.chunk_bytes += try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_chunks", .{objects});
     }
-    betweenReads();
+    betweenReads(db);
     var vector_buffer: [zova.max_bound_store_slot]StorePlace(zova.VectorStoreView) = undefined;
     for (try storePlaces(zova.VectorStoreView, db, &vector_buffer)) |*place| {
         const vectors = place.prefix();
