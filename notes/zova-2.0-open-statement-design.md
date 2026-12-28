@@ -525,6 +525,14 @@ can't fail. The browser build gets it with the rest of that file.
 `Conflict` in a function's query goes the same way: Zova's own rollback there is
 owed too, instead of being run under the outer write.
 
+**What the stop leaves out.** Without a cursor, a stopped write could still do
+four things after the function returned: update a virtual table (FTS5 keeps the
+terms of the row in memory, and the next commit writes them; an assertion of
+FTS5 found it), set a header value, clear a table and read the definitions
+again (`create table … as select`, `create index` and `reindex` change a page
+that way). The stop turns these steps of the statement into empty ones. The
+statement is prepared again before its next run, so they are back then.
+
 ### How it was tested
 
 A throwaway version of these three steps, in optimized builds, one file and two:
@@ -605,7 +613,7 @@ are both a constraint for the engine.
 | a commit hook of the program refuses | `SQLITE_CONSTRAINT_COMMITHOOK`, and neither the commit protocol nor change tracking has refused | SQLite's rule |
 | `commit` or `release` fails for any other reason, and the transaction is gone: Zova refuses it (`Busy`, `CommitSetBroken`, `ReplicationBackpressure`), an I/O error, no memory | the statement ends the transaction, fails, and none is open after it | the call returns its own error, then `Conflict` until `rollback()` (#866, decisions 5 and 6) |
 | `commit` or `release` fails and changes nothing: a deferred foreign key, a write with rows left | a transaction is open after it | nothing is lost; it can be tried again |
-| `release` of the savepoint that began the transaction, and the commit in it fails for any other reason | a transaction is open after it, without what was written | as today and in the docs ("A refused release"): every commit and release fails until `rollback()` |
+| `release` of the savepoint that began the transaction, and the commit in it fails for any other reason | before the release something was written, and after it no write is open; the engine leaves an empty transaction | as for `commit`: its own error, then `Conflict` until `rollback()` (#866). Today later writes return ok and only the next commit fails; `rollback to` that savepoint recovers, which now fails with `Conflict` too |
 
 **Preparing a statement** can lose the transaction too. If the engine has to
 read the tables' definitions again, for example after a `create table` was
@@ -651,7 +659,8 @@ failed.
 | Finding 9: two open writes, markers can't be written | first `Conflict`, second ok though its change is gone (44 of the runs that rolled back) | both `Conflict` |
 | Finding 10: `release` beside open writes, no memory | both end with ok, the next write is saved by itself | both `Conflict`, everything is `Conflict` until `rollback()`; and D5 makes the case rare |
 | `Conflict` in a statement of a transaction with two open writes | only one is told | both |
-| An I/O error in `prepareTransaction`, `readTrackingPage` or `recordedPreparedOutcome` in a transaction (#849) | the call fails, the next write is saved by itself | as after #849's fix: `Conflict` until `rollback()`; and open writes say it too |
+| An I/O error in `readTrackingPage` or `recordedPreparedOutcome` in a transaction (#849) | the call fails, the next write is saved by itself | `Conflict` until `rollback()`; and open writes say it too |
+| The same in `prepareTransaction` (#849) | the call fails, its transaction may stay open or be gone | it ends its transaction whatever the result, as documented: no `Conflict` after it |
 | `commit()` returns `Busy` because another handle holds a file that the transaction has read (#866) | the transaction is gone, the next write is saved by itself, `rollback()` fails | `commit()` still returns `Busy`, then `Conflict` until `rollback()` |
 | The caller's own `rollback` beside open writes | the writes end with ok, SQLite's rule | the same |
 | `or rollback`, `RAISE(ROLLBACK)` beside open writes, outside a transaction | on files the first says `Conflict`, the second ok | both `Conflict` (decision 1) |
@@ -931,8 +940,11 @@ The user decided these on 2026-12-28 ("Approve all four", for 1, 2, 4 and 5):
    `Conflict` until `rollback()`,** as for any other failed statement in a
    transaction.
 6. **`commit()` that fails and loses the transaction, for example with `Busy`, on
-   files** (#866). The coordinating session decided this one, as the rule of
-   #837. Today the transaction is gone and the next write is saved by itself. **The call returns
+   files** (#866). The user decided this one too ("Yes, block it"). It holds for
+   the call, for `COMMIT` as SQL text and for the `release` of the savepoint
+   that began the transaction. Zova's own transactions, as in `kvPut` or
+   `withSavepoint` outside a transaction, leave the handle usable, and so does
+   `prepareTransaction`. Today the transaction is gone and the next write is saved by itself. **The call returns
    the same error as today, and everything after it says `Conflict` until
    `rollback()`,** as after `Conflict` from `commit()`. `docs/concurrency.md` says
    the opposite today for "a statement that ends the transaction itself", so that
