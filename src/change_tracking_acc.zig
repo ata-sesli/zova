@@ -100,6 +100,9 @@ pub const Mutation = enum {
     flush_unreserved,
     /// `acc-rollback-to`: ROLLBACK TO keeps the keys it undid.
     rollback_to,
+    /// `acc-rollback-to-first`: ROLLBACK TO the savepoint that began the
+    /// transaction keeps the keys it undid.
+    rollback_to_first,
     /// `acc-end-clear`: the end of a transaction keeps the buffer.
     end_clear,
     /// `acc-sync`: COMMIT does not flush.
@@ -304,8 +307,12 @@ pub const Acc = struct {
         if (i < acc.marks.items.len) acc.marks.shrinkRetainingCapacity(i);
     }
 
-    /// ROLLBACK TO level `i`: drop its keys; it stays open.
-    fn rollbackTo(acc: *Acc, a: std.mem.Allocator, i: usize) void {
+    /// ROLLBACK TO `level`: drop its keys; it stays open. SQLite does not
+    /// count the savepoint that began the transaction and passes -1 for it:
+    /// every key goes, and every level inside it ends (#851).
+    fn rollbackTo(acc: *Acc, a: std.mem.Allocator, level: c_int) void {
+        if (level < 0) return acc.clear(a);
+        const i: usize = @intCast(level);
         if (i >= acc.marks.items.len) return;
         acc.truncate(a, acc.marks.items[i]);
         acc.marks.shrinkRetainingCapacity(i + 1);
@@ -1380,6 +1387,8 @@ fn end(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
     return c.SQLITE_OK;
 }
 
+// SQLite passes a level below 0 only to `rollbackToFn`: the release of the
+// savepoint that began the transaction is a commit.
 fn savepointFn(v: ?*c.sqlite3_vtab, i: c_int) callconv(.c) c_int {
     const t = VTab.of(v);
     const found = (t.joinedTarget() catch return t.fail(stale_message)) orelse return c.SQLITE_OK;
@@ -1406,7 +1415,8 @@ fn rollbackToFn(v: ?*c.sqlite3_vtab, i: c_int) callconv(.c) c_int {
     const found = (t.joinedTarget() catch return t.fail(stale_message)) orelse return c.SQLITE_OK;
     const reg, const acc = .{ found.reg, found.acc };
     if (reg.flushing or reg.mutation == .rollback_to) return c.SQLITE_OK;
-    acc.rollbackTo(reg.allocator, @intCast(i));
+    if (i < 0 and reg.mutation == .rollback_to_first) return c.SQLITE_OK;
+    acc.rollbackTo(reg.allocator, i);
     return c.SQLITE_OK;
 }
 

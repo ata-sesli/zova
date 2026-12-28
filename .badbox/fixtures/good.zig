@@ -227,3 +227,7 @@ fn putWhole(db: *sqlite.Database) Error!void {
     errdefer db.rollback() catch {};
     try db.exec("insert into t values (1)");
 }
+
+fn undoSignedLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
+    acc.rollbackTo(allocator, level);
+}
