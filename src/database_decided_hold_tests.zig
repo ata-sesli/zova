@@ -922,6 +922,42 @@ test "#858: a prepared transaction outlives every call of its handle beside a qu
     }
 }
 
+test "#858: the same with no store bound" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const calls = [_]struct { [:0]const u8, anyerror }{
+        .{ "begin immediate", error.Busy },
+        .{ "vacuum", error.Conflict },
+        .{ "insert into t values (1)", error.Conflict },
+    };
+    for (calls) |call| for (decisions) |decision| {
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        var db = try Database.create(main);
+        defer db.deinit();
+        try db.exec("create table t(x); create table p(x); insert into p values (1), (2), (3)");
+        {
+            try db.beginPreparable(.{ .writes = &.{.main} });
+            var query = try db.sqlite_db.prepare("select x from p");
+            defer query.deinit();
+            try testing.expect(try query.step() == .row);
+            try db.exec("insert into t values (100)");
+            _ = try db.prepareTransaction(one);
+            try testing.expectError(call[1], db.exec(call[0]));
+            try testing.expectError(error.Busy, db.beginImmediate());
+            try testing.expectEqual(zova.PreparedOutcome.unknown, try db.recordedPreparedOutcome(one));
+            try testing.expectEqual(@as(usize, 1), holds(&db));
+        }
+        const resolution = try db.resolvePrepared(one, decision);
+        try testing.expectEqual(@as(zova.PreparedOutcome, if (decision == .commit) .committed else .aborted), resolution.outcome);
+        try testing.expect(resolution.recorded);
+        var other = try openWaiting(main);
+        defer other.deinit();
+        for ([_]*Database{ &db, &other }) |handle| try testing.expectEqual(@as(i64, @intFromBool(decision == .commit)), try count(handle, "t"));
+        try membership.expectHealthy(&other);
+    };
+}
+
 /// Child: prepares with a query open, is refused, and dies.
 fn dieBesideOwnPrepare(main: [:0]const u8) !void {
     var db = try openWaiting(main);
