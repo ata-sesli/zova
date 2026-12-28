@@ -828,6 +828,121 @@ test "a write that starts again waits no longer than the busy timeout in all" {
     try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select count(*) from main.v where a = 9"));
 }
 
+/// One statement writes the vector store, and through a trigger `p`, which is
+/// in the object store. Between its two reservations another commit ends: it
+/// writes the object store and creates `p` in main.
+const Two = struct {
+    w: Waiting = undefined,
+
+    fn init(self: *Two, text: [:0]const u8) !void {
+        const w = &self.w;
+        try w.init(4000);
+        errdefer w.deinit();
+        const objects = try w.dir.path("o.zova");
+        try zova.createObjectStore(objects);
+        try w.b.bindObjectStore(objects);
+        try w.b.exec("create table object_store.p(a, g); create table vector_store.w(a)");
+        // Its next begin attaches the third file.
+        try w.a.begin();
+        try w.a.rollback();
+        try w.a.exec("create temp trigger t after insert on vector_store.w begin insert into p values (new.a, 1); end");
+        try testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(w.a.sqlite_db.handle, "put", 1, sqlite.c.SQLITE_UTF8, null, put, null, null, null));
+        w.kept.deinit();
+        w.kept = try w.a.sqlite_db.prepare(text);
+        Beside.point = "statement-reserved";
+    }
+
+    fn deinit(self: *Two) void {
+        Beside.point = "statement-begun";
+        self.w.deinit();
+    }
+
+    /// Writes `p` while the calling statement writes.
+    fn put(ctx: ?*sqlite.c.sqlite3_context, _: c_int, argv: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+        const rc = sqlite.c.sqlite3_exec(sqlite.c.sqlite3_context_db_handle(ctx), "insert into p values (9, 1)", null, null, null);
+        if (rc != sqlite.c.SQLITE_OK) return sqlite.c.sqlite3_result_error_code(ctx, rc);
+        sqlite.c.sqlite3_result_value(ctx, argv[0]);
+    }
+
+    fn commit(change: [:0]const u8) !void {
+        const db = &Beside.w.b.sqlite_db;
+        // Main and the object store: `a` holds the vector store.
+        try db.beginDeclared(.{ .read = 5, .write = 5 });
+        errdefer db.rollback() catch {};
+        try db.exec(change);
+        try db.commit();
+    }
+
+    fn table(n: usize) !void {
+        if (n == 1) try commit("create table main.p(a, g); insert into object_store.p values (5, 1)");
+    }
+
+    fn rows(n: usize) !void {
+        if (n == 1) try commit("insert into main.log values (1); insert into object_store.p values (5, 1)");
+    }
+
+    fn count(self: *Two, from: [:0]const u8) !i64 {
+        var buffer: [80]u8 = undefined;
+        return Waiting.one(&self.w.b, try std.fmt.bufPrintSentinel(&buffer, "select count(*) from {s} where a = 9", .{from}, 0));
+    }
+};
+
+/// Without RETURNING, such a statement is refused outside a transaction.
+const two_write = "insert into vector_store.w values (9) returning a";
+
+test "a write of two files uses the tables of a commit that ends between its reservations" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init(two_write);
+    defer two.deinit();
+    try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.table));
+    try testing.expectEqual(@as(i64, 0), try two.count("object_store.p"));
+    try testing.expectEqual(@as(i64, 1), try two.count("main.p"));
+    try testing.expectEqual(@as(i64, 1), try two.count("vector_store.w"));
+    // Nothing stays reserved.
+    try two.w.b.exec("begin immediate; commit");
+    try membership.expectHealthy(&two.w.a);
+}
+
+test "mutation schema-first-only: a write of two files uses outdated tables for the second" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "schema-first-only";
+    defer cwal.fault.mutate = "";
+    var two: Two = .{};
+    try two.init(two_write);
+    defer two.deinit();
+    try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.table));
+    try testing.expectEqual(@as(i64, 1), try two.count("object_store.p"));
+    try testing.expectEqual(@as(i64, 0), try two.count("main.p"));
+}
+
+test "commits of other rows between a write's reservations do not make it fail or write twice" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init(two_write);
+    defer two.deinit();
+    for (1..6) |n| {
+        try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.rows));
+        // It keeps both reservations when it starts again.
+        try testing.expectEqual(@as(usize, 1), Beside.starts);
+        try testing.expectEqual(@as(i64, @intCast(n)), try two.count("object_store.p"));
+        try testing.expectEqual(@as(i64, @intCast(n)), try two.count("vector_store.w"));
+    }
+    try membership.expectHealthy(&two.w.a);
+}
+
+test "a function that writes another file for a write does not use outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.v select put(9), 1 returning a");
+    defer two.deinit();
+    const result = try Beside.run(&two.w, .prepared, Two.table);
+    try testing.expectEqual(@as(?anyerror, error.Conflict), result);
+    try testing.expectEqual(@as(i64, 0), try two.count("object_store.p") + try two.count("main.p") + try two.count("vector_store.v"));
+    try two.w.b.exec("begin immediate; commit");
+    try membership.expectHealthy(&two.w.a);
+}
+
 test "mutation schema-wait-unchecked: a write that waited uses outdated tables" {
     if (!cwal_set.available) return error.SkipZigTest;
     cwal.fault.mutate = "schema-wait-unchecked";
