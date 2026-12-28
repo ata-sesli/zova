@@ -3892,7 +3892,7 @@ test "#555 mutation leftovers-as-commits: the store is refused for frames that a
     try testing.expectError(error.CommitSetNeedsRepair, relocateLeftovers(false));
 }
 
-const AfterLeftovers = enum { open, read_only, checkpoint, unbind, backup, compact, enable, disable, drop_lost, moved, bound_elsewhere };
+const AfterLeftovers = enum { open, read_only, checkpoint, unbind, backup, compact, enable, disable, drop_lost, moved, bound_elsewhere, salvage };
 
 fn afterLeftovers(what: AfterLeftovers, source: bool) !void {
     var set = try Set.init();
@@ -3916,6 +3916,12 @@ fn afterLeftovers(what: AfterLeftovers, source: bool) !void {
             try set.tmp.dir.deleteFile(testing.io, "stores/images.zova");
             var result = try Database.dropLostStores(a, set.main, &.{.{ .kind = .vector, .name = "images" }}, .{ .confirm_data_loss = true });
             result.deinit(a);
+        },
+        .salvage => {
+            var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.bundledExtensionRegistry());
+            defer db.deinit();
+            try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+            try testing.expect(try db.hasObject(zova.objectId("payload")));
         },
         .bound_elsewhere => {
             // Another database is refused: the store is this one's.
@@ -3952,6 +3958,8 @@ test "#555 what works on a database works the same beside the frames of an abort
     if (!cwal_set.available) return error.SkipZigTest;
     for (std.enums.values(AfterLeftovers)) |what| for ([_]bool{ false, true }) |source| {
         if (what == .enable and source or what == .disable and !source) continue;
+        // A replicating set is never read outside the protocol.
+        if (what == .salvage and source) continue;
         afterLeftovers(what, source) catch |err| {
             std.debug.print("#555 {t}, replication {}: {t}\n", .{ what, source, err });
             return err;
