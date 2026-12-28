@@ -1,10 +1,12 @@
-# Open statements, transactions and SQL functions: what happens today
+# Open statements, transactions and SQL functions
 
-First half of the design for #839, #841, #844, #854, #855, #857, #859, #860 and
-the verification session's findings 9 and 10. It describes the state at commit
-4f705717 (the head of ata-sesli/zova#853). Nothing in the product was changed
-for it. The second half, the design itself, waits for the decision in "The
-alternative".
+The design for #839, #841, #844, #854, #855, #857, #859, #860 and the
+verification session's findings 9 and 10.
+
+- **First half:** what happens today, at commit 4f705717 (the head of
+  ata-sesli/zova#853), and the alternative that was put to the user.
+- **Second half, from "The decision" on:** what will be built. Nothing in the
+  product has been changed yet.
 
 ## How the table was made
 
@@ -57,15 +59,14 @@ transaction with open writes.
 | write that fails (`ABORT`) | right | right | right | right | right alone; after #839 or #841 it takes earlier rows with it | rule 2 | #839 #841 |
 | `OR FAIL`, `RAISE(FAIL)` | right | right, but if the commit of the kept rows is refused, the caller gets `Constraint` **[issue]** (`stepUnheld`, the call of `endStatementRead` keeps SQLite's error) | same as Q: unknown | right | right | rule 7: the refusal, `Conflict` for example | #860 |
 | `OR ROLLBACK`, `RAISE(ROLLBACK)` | right | right | everything open is rolled back. In memory the open writes end with ok. On files the first one ends with `Conflict`, the second with ok (`cwal.zig` `startWriter`/`checkKept`: one writer is remembered) | the transaction ends, SQLite's rule | same, all open writes end with ok | the same for every open write; see question 1 | new, same cause as finding 9 |
-| write to FTS5 | right | right | right | right | right | rule 1 | – |
-| write to R-Tree | right | right | beside a query that ends first: the handle keeps the hidden read, `commit()` by mistake fails, others get `Busy` (`cwal_set.zig` 1948) | right | right | rule 6 | #854 |
+| write to FTS5 or R-Tree | right | right; if the first of two open queries ends first, the handle keeps the hidden read (`cwal_set.zig` 1948): others get `Busy` | beside a query that ends first: the same | right | right | rule 6 | #854 |
 | `create table` | right | right | right | right | right | rule 1 | – |
 | `begin()`, `begin`, `beginImmediate()` | right | right; `begin immediate` fails with `Misuse` on files, documented | the transaction starts and takes the open write in, but the count of statement savepoints starts again: a later failing statement also undoes the open write, `commit()` returns ok. Wrong with two open writes, or with an older open query beside one; also with a new query in memory (`sqlite.zig` 1005, `cwal_set.zig` 1549) | refused | refused | rule 1 | #839 |
 | `savepoint` | right | right in memory and as SQL; the call fails with `Misuse` on files, see question 2 | refused with `Busy` | right | refused with `Busy` | rule 5 | – |
 | `release` of an open savepoint | – | – | – | right | refused with `Busy` | rule 5 | – |
-| `release` of an unknown savepoint | refused | refused | refused | refused | refused. If it runs out of memory, the transaction is gone and the next write is saved by itself **[code]**, seen once by the verification session (`sqlite.zig` `endsTransaction` 717) | rule 4 | finding 10 |
+| `release` of an unknown savepoint | refused | refused | refused | refused | refused. If it runs out of memory, the transaction is gone, the open writes end with ok and the next write is saved by itself: 4 of 54 failing allocations. `release` of an open savepoint, inner or outer, does the same (`sqlite.zig` `endsTransaction` 717, see "Finding 10") | rule 4 | finding 10 |
 | `rollback to` | – | – | – | right | right | rule 1 | – |
-| `commit()` or `commit` | refused | refused; as SQL on files it returns ok and ends the hidden read, see question 2 | refused, but on two files the markers of the open write are cleared: it ends with `Misuse`, and a write that had returned ok is gone too (`cwal_set.zig` `prepareCommit` 2016, `endCommit` 2091) | right | refused with `Busy` | rule 5 | #855 |
+| `commit()` or `commit` | refused | refused; as SQL on files it returns ok and ends the hidden read, see question 2 | refused, but on two files the markers of the open write are cleared: it ends with `Misuse`, and a write that had returned ok is gone too (`cwal_set.zig` `prepareCommit` 2016, `endCommit` 2091). The call `releaseSavepoint` with a name that is not open does the same; `commit` and `release` as SQL text and `rollback()` are right | right | refused with `Busy` | rule 5 | #855 |
 | `rollback()` or `rollback` | refused | on files it returns ok, see question 2 | refused, the open writes go on | right | the transaction ends, the open writes end with ok (SQLite's rule) | – | – |
 | checkpoint | right | `Locked` | `Locked` | `Locked` | `Locked` | rule 5 | – |
 | interrupt | right | the query ends with `Interrupt` | the writes are rolled back and say `Interrupt` | right | the transaction is gone; on files the next statement gets `Conflict`, one open write says `Interrupt`, the other `Conflict` | rules 3 and 4 | – |
@@ -74,7 +75,7 @@ transaction with open writes.
 | no memory while the markers are written | – | – | everything is rolled back, one open write ends with `Conflict`, the other with ok though its change is gone **[issue]** (`cwal.zig` `markOpenWrite` 11870) | – | – | rule 3 | finding 9 |
 | no memory while a row is read | right | unknown | unknown | the failing write alone is undone, or the whole transaction with `Conflict` (#837) | #841 decides it; on branch 21e0ad86 | rules 2 to 4 | #841 |
 | I/O error, full disk | tests of #837 | #860 for `OR FAIL`; else unknown | unknown | tests of #837 | tests of #837 for one open write, two unknown | rules 2 to 4 | – |
-| `withSavepoint("s")` whose callback releases its own `s`, then fails | – | – | refused | with an outer `s` of the caller: rolls back to and releases the caller's `s`; only the callback's error is returned **[code]** (`sqlite.zig` `hasSavepoint` 1151 looks for the name only) | same | rule 5: count the savepoints of that name | new |
+| `withSavepoint("s")` whose callback releases its own `s`, then fails | – | – | refused | with an outer `s` of the caller: rolls back to and releases the caller's `s`; only the callback's error is returned (`sqlite.zig` `hasSavepoint` 1151 looks for the name only). If the callback succeeds, the caller's `s` is released and the call returns ok. If the callback leaves a second `s` open and fails, only that one is undone | same | rule 5: count the savepoints of that name | new |
 | `prepareTransaction` and the other calls for prepared transactions | #410 tests | unknown | unknown | #410 tests | unknown | rule 5 | – |
 
 ### 2. The same event inside an SQL function
@@ -97,6 +98,7 @@ write of the caller is open beside it made no difference unless noted.
 | `rollback`, `rollback()` in a transaction | ends it, right | outer write fails (`SqliteError`) and leaves nothing, right | fails, right | **outer write returns ok after the rollback.** One file: its rows are gone. Memory and two files: its rows are saved. (Which one depends on the pages used, see the issue.) `cwal_set.zig` `onConflict` 2127, `sqlite.zig` 1052 | the outer write fails and leaves nothing; the handle's later writes are saved | #859 |
 | `OR ROLLBACK` or `RAISE(ROLLBACK)` on a duplicate | right | fails, right | fails, right | as the row above, also outside a transaction. Outside one with nothing or a query open, on files: outer write returns `Conflict`; on two files its rows are saved all the same | same | #859; right in all 108 combinations if the function passes its error on |
 | `rollback to s` | right | outer write fails, right | fails, right | outer write returns ok and its rows are saved. Not a loss, but different from a table without a trigger | see question 3 | new |
+| I/O error in the function's own query, or no memory there | unknown | outer write fails, right | fails, right | as `rollback`, if the function hides the error; see "A function that only reads" | same as `rollback` | #859 |
 | I/O error or `Conflict` in the function's write | unknown | unknown | unknown | as `rollback` **[issue]** | same as `rollback` | #859 |
 | interrupt | outer ends with `Interrupt` | same, and the transaction is gone; right | same | same | rules 3, 4 | – |
 | no memory | unknown | tests on branch 21e0ad86 | tests on branch 21e0ad86 | unknown | rules 2 to 4 | – |
@@ -145,7 +147,7 @@ trigger.
 | A statement of a function is undone with the outer one only in the outer one's file, and only if it has ended | #844 #857 |
 | A rollback runs while a statement of the same connection is in the middle of its work, and that statement is not stopped in every case | #859 |
 | The first error wins, even if the second one says that rows are lost | #860 |
-| A name is taken for the savepoint itself | finding 10, `withSavepoint` |
+| A name is taken for the savepoint itself | `withSavepoint`; finding 10 (which `release` ends the transaction) |
 
 ## Every place that begins or ends a transaction or read by itself
 
@@ -165,7 +167,7 @@ connection, not on the statement that caused them.
 | `sqlite.zig` `stepUnheld` 1652 | gives an open write a savepoint, or rolls everything back when the write failed and cannot be undone alone | every step | #841 #844 #857 |
 | `sqlite.zig` 1784 (`stepUnheld`) | `rollBackAll` for a rollback that was owed | a cleanup failed inside the statement | – |
 | `sqlite.zig` `rollBackAll` 527 | ends the transaction and every open write; while a statement is being stepped it is only noted (`setOwed` 508) and done by `settleOwed` 567 | cleanup, `Conflict` | #859 |
-| `sqlite.zig` `checkDropped` 558 | does not end anything: finds out that SQLite dropped the transaction and turns it into `Conflict` | reset, finalize, blob close | finding 10 |
+| `sqlite.zig` `checkDropped` 558 | does not end anything: finds out that SQLite dropped the transaction and turns it into `Conflict` | reset, finalize, blob close | – |
 | `cwal_set.zig` `beginStatementRead` 1657 | starts the hidden read of a query | first step of a query | #854 |
 | `cwal_set.zig` `endQueryRead` 1931 | commits or rolls back the hidden read, or hands it to the next open statement (1948, 1951) | the query ends | #854 |
 | `cwal_set.zig` `beginStatementWrite` 1674 | starts the write transaction of a single write, or joins the open one | first step of a write | #839 |
@@ -241,6 +243,20 @@ pooled handle that comes back with a transaction open).
 `sqlite.zig`, `endsTransaction` 717 decides whether an SQL statement was such a
 call. It takes any `release` as one and does not compare the name (finding 10).
 
+### Finding 10: the cause
+
+An earlier version of this note, and the comment on #841, named
+`markOpenWrite`. It does not run there. What happens, traced in all 12 losing
+runs:
+
+1. `release i` is taken for a release that ends the transaction, so the commit
+   markers are written before it (`stepUnheld`, `prepareCommit`).
+2. Writing them runs out of memory, and SQLite rolls the whole transaction back.
+3. `stepUnheld` returns the error at once. It never reaches its end, where a
+   lost transaction is noticed.
+
+So the transaction is gone and nobody has noted it.
+
 ## The alternative: refuse writes and transaction control in a function of a running write
 
 The rule that was checked: while a statement that writes is being stepped on a
@@ -290,7 +306,7 @@ the same 10,642 combinations.
 | --- | --- | --- | --- |
 | #844 (both cases) | 96 | 0 | the function can't write or begin |
 | #857, with the new `OR FAIL` case | 34 | 0 | same |
-| #859 | 176 | 0 | the function can't roll back |
+| #859 | 176 | 0 | the function can't roll back. **Correction:** a function that only reads can still cause it; the program had no such function. See "A function that only reads" |
 | #839 | 42 | 42 | needs no function |
 | #854 | 16 | 10 | needs no function; only the way through a function in a write goes |
 | #855 | 1 | 1 | needs no function |
@@ -328,15 +344,469 @@ Case 1 of #844 and #857 would still need the code on branch 21e0ad86.
 | | Fix the bugs (decided for #844) | Refuse |
 | --- | --- | --- |
 | #844 and #857 | built on branch 21e0ad86, tested; costs 0.9 to 1.3 µs per one-row write that calls a writing function, 0.02 to 0.03 µs for other statements in a transaction | gone with the check |
-| #859 | not solved; needs a way to stop a statement that is running, and to drop the handle's cached pages | gone, for calls through Zova |
+| #859 | not solved; needs a way to stop a statement that is running | gone for writes and rollbacks; the same way to stop is still needed for a function that only reads |
 | #839 #841 #854 #855 #860, findings 9 and 10 | to be fixed | the same work |
 | New code | a second savepoint for writes with functions, bookkeeping of what each function wrote, and #859's part | one check when a statement starts, one exemption |
 | Programs that break | none | Zig programs whose function writes inside a write |
 | Documentation | rules for what happens to a function's writes | one sentence; for every other language it is already the rule |
 
 **Recommendation: refuse**, with an error that names the reason (`Misuse`), and
-with the trigram functions exempt. It removes three of the eight issues, among
-them the only one without a known fix, and makes Zig follow the rule that every
+with the trigram functions exempt. It removes two of the eight issues and the
+common ways into a third, #859, and makes Zig follow the rule that every
 other language already has. The price is a behaviour that `docs/concurrency.md`
 describes today; it would need a line in the release notes. If a Zig program is
 known that writes in a function of a write, fixing is the better choice.
+
+# Second half: the design
+
+## The decision
+
+The user was asked: "May an SQL function write or begin/end a transaction while
+another write runs?" The answer, on 2026-12-28: **"Refuse it".** It replaces
+"Yes, undo both" for #844.
+
+## Overview
+
+Each cause from "What the wrong cells have in common" gets one mechanism.
+
+| | Mechanism | Issues | Where |
+| --- | --- | --- | --- |
+| D1 | A function of a running write may not write or control transactions | #844 #857 #859 | `sqlite.zig` |
+| D2 | A running write is stopped when everything under it was rolled back | rest of #859 | `sqlite.zig`, `zova_sqlite.c` |
+| D3 | One function for "everything is lost" | findings 9 and 10, `Conflict` with several open writes | `sqlite.zig`, `cwal_set.zig`, `cwal.zig` |
+| D4 | An open write gives up its own savepoint before anything else starts | #839 #841 | `zova_sqlite.c` |
+| D5 | Commit markers belong to the transaction that they were written for | #855, finding 10 | `sqlite.zig`, `cwal_set.zig` |
+| D6 | Only the caller's statements can own the hidden read | #854 | `cwal_set.zig`, `cwal.zig` |
+| D7 | The error that says that rows are not saved wins | #860 | `sqlite.zig` |
+| D8 | A savepoint is known by its name and its place | `withSavepoint` | `sqlite.zig`, `zova.zig` |
+
+No stored byte, no version, no C ABI function and no vendored source changes.
+
+## D1. The refusal
+
+**Rule.** While a statement that writes is being stepped on a handle, everything
+that its SQL functions call through Zova on the same handle and that would write
+or control a transaction fails with `Misuse`. The text is: "an SQL function
+cannot write, begin or end a transaction while a write that calls it is
+running". It is the same on files and in memory.
+
+**When a statement counts.** Zova keeps a list of the steps that run on this
+thread (`running`). The check walks it from the inside out and looks for a
+statement of the same handle that writes. Tables in `TEMP` count too. It looks at
+the whole list, not only at the innermost one, and also inside a transaction,
+where `runningWrite` returns nothing today.
+
+**What is refused**
+
+- A statement that starts and is not read-only, or is `begin`, `commit`, `end`,
+  `rollback`, `savepoint` or `release`. The check is in `Statement.step`, before
+  anything else in it.
+- The calls that act before their first step: `begin`, `beginImmediate`,
+  `beginDeclared`, `beginPreparable`, `commit`, `rollback`, `savepoint`,
+  `releaseSavepoint`, `rollbackToSavepoint`. Their check comes first, before
+  they clear `preparable` (`zova.zig` 2886 ff.) or write markers.
+- Opening a blob for writing, and writing to one that was opened before.
+- Every other Zova call that writes. Most start with a savepoint or a writing
+  statement and are covered by that. For the rest (prepared transactions, bind
+  and unbind, replication, checkpoint) the test below decides whether they need
+  a check of their own.
+
+**What is not refused**
+
+- Reading: queries, and Zova calls that only read. They start no transaction of
+  their own there, since `hasActiveTransaction` is true while a write runs.
+  A few that read through a savepoint (change tracking reads, the layout of an
+  online index) fail there today with `Busy`. They will fail with `Misuse`.
+- Taking the next row of a write that was open before, and closing it.
+- A write of a function that a query calls.
+- Triggers, foreign keys, FTS5, R-Tree and change tracking. They don't go
+  through `Statement.step`.
+- The trigram functions. They push an entry on the list that ends the search.
+  What they run counts as if they had been called alone, so a function that one
+  of *their* writes calls is refused again.
+
+**Answers to the open cases**
+
+| Case | Result |
+| --- | --- |
+| What a refused call changes | Nothing: no row, no savepoint, no lock, no marker, no notification. The transaction and the open statements go on |
+| The function hides the error | The outer write goes on and succeeds without the function's write |
+| The function passes it on | The outer write fails with the function's error. Its rows are undone, the transaction stays open |
+| `exec` in memory | It calls `sqlite3_exec` today, which the check can't see. It uses `execStatements` always, as on files |
+| `exec` with several statements | Those before the refused one have run. That matters only for queries |
+| A query's function starts a write, and that write calls a function | The inner function is refused, because the write runs. The function of the query may go on writing |
+| A query's function leaves a write open with rows left | That write isn't running any more. The function may write again. The write follows the rules for open writes |
+| A write calls a function, that runs a query, and the query calls a function that writes | Refused: the outer write is still on the list |
+| A function in a `CHECK`, a generated column, an index expression, a trigger or `RETURNING` | It is called by the write, so it is refused |
+| A collation, virtual table or hook of the program that writes through Zova | The same: whatever runs during the step |
+| Plugins | No change. An operation that writes already fails there, and every such error reaches the plugin as the same status |
+| C ABI, Rust, Python, Go, JavaScript, browser | No change. A function can't use the same handle at all |
+| Raw SQLite calls on `sqlite_db.handle` | Not checked. The docs say so |
+
+**Existing tests that change.** Five have a function that writes inside a write:
+#654, #657, two of #659, and one of notifications. They get the new expected
+result, or a query as the outer statement where the test is about something
+else. The three of #673 use trigram functions and stay as they are.
+
+**Not run yet with the check:** the plugin, C ABI and bindings' tests. They run
+before the pull request is ready.
+
+## D2. Stopping a running write
+
+### A function that only reads
+
+The refusal doesn't cover this. A function of a running write runs a query, the
+query fails with an I/O error or without memory, and the function hides the
+error and returns a value. The engine has rolled everything back at that moment,
+but the outer write goes on without a transaction. Seen with a throwaway test on
+main 5930601f:
+
+| Outer write | What went wrong |
+| --- | --- |
+| into a table with a trigger, outside a transaction | It returns `Conflict`. The next write to the same table returns ok, but its row is missing. If the next write goes to another table, the rows of the failed write are saved with it |
+| the same in a transaction | It returns ok. Later statements and `commit()` say `Conflict`. After the caller's `rollback()`, the next write saves the rows that were rolled back |
+| into an FTS5 table | In a transaction it returns ok, outside one `Conflict`. A part of its rows is saved, and `integrity_check` fails in the file |
+| into an ordinary table without a trigger | Right: the write fails |
+| any, if the function passes the error on | Right |
+
+### What stops it
+
+When a step, a reset or a blob close *inside* a running write ends, and the
+write transaction that was open before it is gone:
+
+1. Every write that waits for its function is marked as expired. The engine then
+   refuses to open another table for it. The tables it had open were already
+   closed to it by the rollback.
+2. Autocommit is switched off, as by `begin`. So nothing that the outer write
+   still does, for example inside FTS5, can be saved by its end.
+3. The rollback is noted as owed. That exists since #837: no new statement
+   starts on the handle, so a second query in the same function fails too. When
+   the outermost step returns, everything is rolled back.
+
+In memory the note needs a place that is reserved in advance. Today that happens
+only when Zova opens a savepoint. It has to happen when a write starts.
+
+The outer write then returns `Conflict` on files and a general SQL error in
+memory, also if it was the stop that made it fail. If the function passed its
+error on, or the write was interrupted, the caller gets that error. Then D3
+applies: a caller's transaction stays `Conflict` until `rollback()`. Outside a
+transaction, the handle is usable at once.
+
+The stop looks at every write that runs, also past the entry of an exempt
+trigram function.
+
+Steps 1 and 2 are one small function in `zova_sqlite.c`. It needs no memory and
+can't fail. The browser build gets it with the rest of that file.
+
+`Conflict` in a function's query goes the same way: Zova's own rollback there is
+owed too, instead of being run under the outer write.
+
+### How it was tested
+
+A throwaway version of these three steps, in optimized builds, one file and two:
+
+- **Outer writes:** inserts of three rows, plain, with a trigger, with a trigger
+  inside a savepoint, and with a trigger that writes FTS5; `update` with a
+  trigger; `insert` into FTS5; `create table as select`; two `insert … select`
+  whose function is an aggregate that reads in its last call.
+- **Failures in the function's query:** I/O error, each allocation in turn,
+  interrupt, a commit of another handle, and none.
+- **States:** in and outside a transaction; the function hides the error or
+  passes it on. After it: a write, a commit, a rollback, another write, and
+  `integrity_check` through a second handle.
+
+| | Combinations | Wrong today | Wrong with the stop |
+| --- | --- | --- | --- |
+| files | 4,976 | 553 | 0 |
+| in memory | 1,054 | 0 | 0 |
+
+In memory the engine itself makes the outer write fail when its function ran out
+of memory, and there are no I/O errors. The stop is the same code there and
+stays, so that the rule doesn't depend on that.
+
+The throwaway version still returned a general SQL error in some cases on files
+where this design says `Conflict`.
+
+## D3. One function for "everything is lost"
+
+Zova rolls everything back by itself in several places, and each place notes
+something else. There will be one function, `loseAll`, and every such place
+calls it:
+
+1. If a write is running and waits for its function: D2.
+2. Otherwise it rolls back everything (`zova_rollback`, which needs no memory).
+3. It marks every open write as lost. The mark is in the statement itself
+   (`zova_writes_lost`, from branch 21e0ad86), needs no memory, and can't miss
+   one. The next step or the end of each says `Conflict` on files and a general
+   SQL error in memory.
+4. If it was the caller's transaction and the caller didn't end it: `Conflict`
+   until `rollback()` on files (`conflicted`).
+5. It clears the commit markers and the hidden read, and drops the held
+   notifications.
+
+SQLite also rolls back by itself, after an I/O error for example. Then steps 3
+to 5 run without 2. This is checked in one place, after every step, reset, finalize
+and blob close, on **every** way out of `stepUnheld`, also the early ones.
+
+**Who calls it:** `rollBackAll` when it isn't the caller's own `rollback`;
+`onConflict` and `endsNow`; `markOpenWrite`, `settleInRead`,
+`undoUnfinishedRead` and `rollbackOpen` in `cwal.zig` (through the coordinator,
+since `cwal.zig` doesn't know `sqlite.zig`); `abandonTransaction` and
+`undoSavepoint` when a savepoint can't be undone; and a `prepareCommit` that
+failed.
+
+**What it replaces:** `conn.writer`, `writer_rolled_back`, `startWriter` and
+`checkKept`, which remember one writer.
+
+| Case | Today | Then |
+| --- | --- | --- |
+| Finding 9: two open writes, markers can't be written | first `Conflict`, second ok though its change is gone (44 of the runs that rolled back) | both `Conflict` |
+| Finding 10: `release` beside open writes, no memory | both end with ok, the next write is saved by itself | both `Conflict`, everything is `Conflict` until `rollback()`; and D5 makes the case rare |
+| `Conflict` in a statement of a transaction with two open writes | only one is told | both |
+| The caller's own `rollback` beside open writes | the writes end with ok, SQLite's rule | the same |
+| `or rollback`, `RAISE(ROLLBACK)` beside open writes, outside a transaction | on files the first says `Conflict`, the second ok | question 1 below |
+
+## D4. Savepoints of open writes
+
+Built on branch 21e0ad86 and kept from it. The database engine numbers the
+savepoints of single statements by how many are open, so they are only right if
+the statements end in the reverse order of their start. Zova takes away the two
+ways to break that:
+
+- `begin` beside an open write keeps the count (#839).
+- Before another write or a transaction starts, a write that is already open
+  gives up its own savepoint (#841). Its rows stay. It can't be undone alone any
+  more.
+
+If such a write fails later, the whole transaction is rolled back through D3.
+That is the user's decision for #841. For the caller: a constraint or no memory
+in the *last* step of an open write that had another write beside it.
+
+With D1, a nested write exists only in the trigram functions, and it always ends
+before the outer one goes on. So the part of the branch that handles a nested
+write with rows left goes.
+
+## D5. Commit markers
+
+- `commit()` and `releaseSavepoint()` write or clear markers only if the caller
+  has a transaction open. If not, only the statement runs, and the caller gets
+  the same error as today. The markers of the open write stay (#855).
+- `release` as SQL text passes its name to `prepareCommit`, as the call does. An
+  unknown or an inner savepoint doesn't end the transaction, so no markers are
+  written for it (finding 10).
+- If writing the markers fails, the way out goes through D3.
+- In builds with checks, an assertion: whenever a call returns to the caller, an
+  open write outside a transaction that has reserved two files has its markers.
+
+## D6. The hidden read
+
+When a query ends, its hidden read goes on only for another open query *of the
+caller*. Today `openStatement` returns any statement that is open, also one that
+FTS5 or R-Tree keeps for itself and never ends.
+
+- Each handle keeps a list of the statements that `Statement.step` has started
+  and that still have rows. The place in it is made before the step, so a
+  failure there changes nothing.
+- `endQueryRead` picks from this list. Before it uses an entry, it looks it up in
+  the engine's own list, so a statement that was closed by a raw call is only
+  dropped from the list.
+- The hand-over itself stays: it is what #658 needs, and the mutation
+  `first-query-ends-read` stays with its test.
+
+A throwaway version was run with FTS5, R-Tree and an ordinary table, and with
+both orders of ending the queries: another handle could write in all six cases.
+Without it, it got `Busy` in the two cases where the first query over FTS5 or
+R-Tree ended first.
+
+A statement that the program steps with raw calls doesn't keep the view. The docs
+already say not to mix them.
+
+## D7. Which error
+
+In `stepUnheld` and `resetUnheld`: if the end of the statement (its commit, or
+its reservation) is refused, that error replaces a `Constraint` from SQLite.
+Without a refusal the caller still gets `Constraint`, also for `or fail` that
+keeps rows. If nothing was kept (`ABORT`), nothing can be refused, and nothing
+changes.
+
+The same for one file and an I/O error in that commit (#860).
+
+## D8. Savepoint names
+
+`zova_has_savepoint` returns how many savepoints of that name are open instead of
+whether there is one. `withSavepoint` counts before it opens its own and after the
+callback:
+
+| The callback | Then |
+| --- | --- |
+| left the savepoints as they were | as today |
+| released its own `s` | the caller's `s` isn't touched. The call returns the error that it returns today when no outer `s` exists ("no such savepoint"), also if the callback succeeded |
+| left another `s` open | on failure, everything down to its own is undone; on success, everything down to its own is released |
+
+What the callback had written before it released its own `s` stays in the
+caller's transaction. That is what a release means.
+
+The bindings have the same helper with the same mistake **[code]**
+(`WithSavepoint` in Go, `with_savepoint` in Rust, `savepoint` in Python,
+JavaScript and the browser). They can't count savepoints without a new C
+function. See question 4.
+
+## Which cells are covered
+
+| Cells | By |
+| --- | --- |
+| Table 1: `begin`, `create table`, writes beside open writes | D4 |
+| Table 1: `OR FAIL` beside a query or an open write | D7 |
+| Table 1: `OR ROLLBACK` beside open writes | D3 and question 1 |
+| Table 1: FTS5 and R-Tree | D6 |
+| Table 1: `release`, `commit()` | D5, D3 |
+| Table 1: `Conflict`, no memory, I/O error, full disk, with open writes | D3 |
+| Table 1: `withSavepoint` | D8 |
+| Table 2, column "Outer is a query" | as today; D6 for R-Tree and FTS5 |
+| Table 2, all columns with a writing outer statement, for a write or transaction control | D1: refused |
+| Table 2, the same columns, for reading, I/O error, no memory, `Conflict`, interrupt | D2 |
+
+**Still unknown, to be measured before the change is ready:**
+
+- prepared transactions beside open statements;
+- an I/O error, a full disk or no memory with more than one open statement;
+- `OR FAIL` beside an open write when the commit is refused;
+- `TEMP` tables in all rows;
+- plugins, the C ABI and the bindings' tests with D1;
+- a killed process in each new path.
+
+## What stays of branch 21e0ad86
+
+| Stays | Goes |
+| --- | --- |
+| `zova_step` and `zova_exec`, without the `began` result | the stack of steps in C (`ZovaStep`) and everything that asks it |
+| `begin` keeps the count (#839) | `zovaStartsLast`, `zovaNeedsSavepoint`, `zovaSavepoints`, `zovaStepInside`, `zovaWriteFailed`, `zovaWriteCalls` |
+| `zovaGiveUpSavepoint` before another write or a transaction starts (#841) | the handling of a transaction that a function began |
+| `zova_writes_lost`, the mark in each statement | the docs paragraph "A write that fails takes with it what its SQL functions wrote" |
+| `isLostWrite`, `writeLost`, the longer `checkDropped` (they become part of D3) | `database_cwal_function_writes_tests`; new tests for the refusal replace it |
+| `Conn.exec` and `stepCached` through the same step | the mutations `function-write-kept`, `function-write-saved-alone`, `function-transaction-kept`, `function-transaction-forgotten` |
+| the small C file for the browser | |
+| the list of raw step users in `scripts/check-sqlite-internals.py`, the rule `zig/raw-begin` | |
+| the tests for #839 and #841, their random sequences and their four mutations | |
+
+### The trigram functions
+
+They still write inside a write, so rule 2 has to hold for them. A throwaway test
+found that it doesn't: in a transaction,
+`insert into t values (zova_trgm_put(…), null)` fails because of the second
+column, and the document stays in the index. The same with `zova_trgm_delete`
+and `zova_trgm_create_index`, and with the outer write in a store. An outer write
+that can change several rows is right, except beside `zova_trgm_create_index`
+with the outer write in a store. This is #844's cause: the engine gives a write
+of one row no savepoint.
+
+A small part of the branch therefore stays, for these functions only:
+
+- When one of them starts inside a running write that has no savepoint, that
+  write gets one, in every file that is being written (`zovaSavepoints` without
+  the stack of steps). It has changed nothing at that point.
+- `createIndex` runs through `completely`, as put, delete and drop do. That makes
+  the savepoint cover main when the outer write is in a store.
+
+A throwaway version of both was run with put, delete and create, ten outer writes
+each, in and outside a transaction (90 combinations). Of the 72 where the outer
+write fails, 16 left trigram rows changed before and none did with it. The other
+18 succeed and keep their rows, as they should.
+
+## Tests
+
+1. **The table as a test.** The throwaway program of the first half becomes a
+   test: every state against every event, with the rules at the top as the only
+   judge. It gets the events that it didn't have: a function that only reads,
+   `withSavepoint`, `releaseSavepoint` with an unknown name, `TEMP`, and
+   prepared transactions.
+2. **Every call inside a function.**
+   `database_call_beside_write_tests.zig` has a list of nearly every public call.
+   It runs a second time inside a function of a running write, in memory, on one
+   file, with stores and with replication. Each call either only reads, or fails
+   and leaves the files, the open transaction and the locks as they were.
+3. **Failures.** Every failing allocation for findings 9 and 10 and for D2, and
+   I/O errors through the existing fault points, with one and with two open
+   writes.
+4. **Existing suites** on the final commit: statements, transactions, sets,
+   extensions, change tracking, FTS5, plugins, C ABI, the bindings, the browser,
+   the crash suites that a commit path goes through, and the build with
+   SQLite's own checks.
+
+| | Mutation | Must fail |
+| --- | --- | --- |
+| D1 | the check is skipped; it looks only at the innermost step; it is skipped inside a transaction; the trigram entry covers the caller's functions too | 2, and one test for each |
+| D2 | the write isn't stopped; it is stopped but may commit | 3 |
+| D3 | only one open write is marked; the early way out doesn't look | findings 9 and 10 |
+| D4 | the four of branch 21e0ad86 | its tests |
+| D5 | markers are cleared without a transaction; `release` passes no name | #855, finding 10 |
+| D6 | any open statement gets the read; none gets it (`first-query-ends-read`) | #854, #658 |
+| D7 | the first error wins | #860 |
+| D8 | only the name is compared | `withSavepoint` |
+
+**Badbox rules,** each with a bad and a good sample: a rollback in `src/` that
+isn't in the one function; a call of `prepareCommit` whose failure returns
+directly; `openStatement` as the owner of a read. If one of these shapes can't be
+matched without false alarms, the pull request says so.
+
+**Speed.** D1 costs one look at a thread-local pointer for each statement that
+starts. D4 cost 0.02 to 0.03 µs per statement in a transaction on the branch.
+D6 adds an entry to a list for each query. In memory, `exec` prepares and steps
+its statements in Zova instead of in SQLite. All four are measured with the
+existing benchmark against main, on one-row writes and short queries.
+
+## Documentation and release note
+
+- `docs/concurrency.md`: the new rule with one example; "Your own SQL functions"
+  loses the part about a function that writes another member in a single write;
+  "Statements that overlap", the text about prepared transactions ("a function
+  that writes inside such a statement") and the paragraph on failed calls in a
+  function are changed to match; "Writes that are open together are saved
+  together" comes from the branch; one sentence says that raw SQLite calls
+  aren't checked.
+- `include/zova_plugin.h` and `include/zova.h` stay as they are.
+- Release note, one line: "An SQL function can no longer write or begin or end a
+  transaction on the handle whose write is calling it; the call fails with
+  `Misuse`. Functions that a query calls can still write."
+
+## What callers will notice
+
+These follow from decisions that were made: the refusal (D1); `Conflict` for
+every open write whose rows are gone (D3, #841); a whole transaction rolled back
+if an open write can't be undone alone (D4, #841); the refusal instead of
+`Constraint` (D7, #860).
+
+These need a decision. Each has a proposal:
+
+1. **`or rollback` and `RAISE(ROLLBACK)` beside open writes, outside a
+   transaction, on files.** Today the first open write says `Conflict` and the
+   second says ok, though both lost their rows. *Proposal:* both say `Conflict`.
+   In memory, and inside a transaction, SQLite's rule stays: they end with ok.
+2. **An error hidden by a function that only reads (D2).** The outer write
+   returns ok today in a transaction, or leaves rows that were rolled back.
+   *Proposal:* it fails with `Conflict`, even though the function returned a
+   value. This is about files; in memory it already fails.
+3. **`savepoint`, `commit` and `rollback` on files beside an open query, outside a
+   transaction.** `savepoint` works as SQL and fails with `Misuse` as a call.
+   `commit` as SQL and `rollback` return ok though no transaction is open. No row
+   is lost. *Proposal:* leave it.
+4. **`withSavepoint`.** In Zig (D8): if the callback releases the savepoint of
+   the call and an outer one has the same name, the call returns an error, also
+   when the callback succeeded; today it releases the caller's savepoint and
+   returns ok. The bindings have the same mistake and need a new C function for
+   it, which is an ABI addition. *Proposal:* Zig in this change; the bindings
+   only if the user wants the ABI addition. The way out today is to use
+   different names.
+5. **`release` or `commit` that runs out of memory beside open writes** (finding
+   10). The transaction is gone. *Proposal:* the call returns `NoMemory`, and
+   everything after it says `Conflict` until `rollback()`, as for any other
+   failed statement in a transaction.
+
+The former question 3 of the first half (`rollback to` in a function of a write)
+is answered by the refusal.
+
+## Order of the work
+
+One change, in this order, so that each step can be tested: D3 and D2 with the
+parts of D4 that mark statements; D4; D1; D5; D7; D6; D8. Nothing starts before
+the verification session has checked this design.
