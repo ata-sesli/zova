@@ -1186,6 +1186,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     const coordinator = &coordination.coordinator;
     coordinator.* = .{
         .context = coordination,
+        .writes = conn.role == .writer,
         .begin = begin,
         .prepare_commit = prepareCommit,
         .at_start = atStart,

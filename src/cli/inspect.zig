@@ -9,6 +9,9 @@ const ChunkReference = @import("types.zig").ChunkReference;
 const CommandContext = @import("types.zig").CommandContext;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
 const ReplicationSummary = @import("types.zig").ReplicationSummary;
+const beginInspectionRead = @import("common.zig").beginInspectionRead;
+const betweenReads = @import("common.zig").betweenReads;
+const endInspectionRead = @import("common.zig").endInspectionRead;
 const ExitCode = @import("common.zig").ExitCode;
 const ManifestRow = @import("types.zig").ManifestRow;
 const NumericStats = @import("types.zig").NumericStats;
@@ -115,10 +118,17 @@ pub fn infoCommand(
     var db = openReportedDatabase(ctx, path, protocol) catch |err| return openErrorFormat(stderr, "info", format, err);
     defer db.deinit();
 
-    var summary = try loadDatabaseSummary(allocator, &db, path);
+    // One read for all numbers: they are those of one commit.
+    var summary = load: {
+        const inspection_read = try beginInspectionRead(&db);
+        defer endInspectionRead(&db, inspection_read);
+        var loaded = try loadDatabaseSummary(allocator, &db, path);
+        errdefer loaded.deinit(allocator);
+        loaded.protocol = protocol;
+        loaded.stores = try db.listStoresWithoutEpochs(allocator);
+        break :load loaded;
+    };
     defer summary.deinit(allocator);
-    summary.protocol = protocol;
-    summary.stores = try db.listStoresWithoutEpochs(allocator);
 
     switch (format) {
         .text => try writeInfoText(stdout, raw_path, summary),
@@ -167,7 +177,12 @@ pub fn statsCommand(
     var db = openInspectionDatabase(ctx, path) catch |err| return openErrorFormat(stderr, "stats", format, err);
     defer db.deinit();
 
-    var summary = try loadStatsSummary(allocator, &db, path, limit);
+    // One read for all numbers: they are those of one commit.
+    var summary = load: {
+        const inspection_read = try beginInspectionRead(&db);
+        defer endInspectionRead(&db, inspection_read);
+        break :load try loadStatsSummary(allocator, &db, path, limit);
+    };
     defer summary.deinit(allocator);
 
     switch (format) {
@@ -600,6 +615,7 @@ pub fn loadDatabaseSummary(allocator: std.mem.Allocator, db: *zova.Database, pat
         , .{ objects, objects });
         summary.chunk_bytes += try storeScalarU64(allocator, db, "select coalesce(sum(size_bytes), 0) from {s}_zova_chunks", .{objects});
     }
+    betweenReads(db);
     var vector_buffer: [zova.max_bound_store_slot]StorePlace(zova.VectorStoreView) = undefined;
     for (try storePlaces(zova.VectorStoreView, db, &vector_buffer)) |*place| {
         const vectors = place.prefix();
