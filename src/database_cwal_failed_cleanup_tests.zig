@@ -428,6 +428,41 @@ test "#837: an I/O error in a plain statement ends the caller's transaction" {
     };
 }
 
+test "#848: only a read-only handle goes on after an error that ends its transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var pair: Pair = undefined;
+    try pair.init(false);
+    defer pair.d.deinit();
+    defer pair.seen.deinit(std.testing.allocator);
+    defer pair.closeHandles();
+    try pair.b.exec("create table big(w); insert into big select zeroblob(3000) from r a, r b, r c");
+    var reader = try zova.Database.openWithOptions(pair.main, .{ .read_only = true });
+    defer reader.deinit();
+    for ([_]*zova.Database{ &reader, &pair.a }, [_]bool{ true, false }) |db, goes_on| {
+        errdefer std.debug.print("^ read-only: {}\n", .{goes_on});
+        try db.exec("pragma cache_size = 5");
+        db.sqlite_db.readOnWhenDropped();
+        try db.begin();
+        if (!goes_on) try db.exec("insert into r values (7, 'a')");
+        {
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = 1;
+            cwal.fault.fail_tag = "read-db,read-wal";
+            defer cwal.fault.fail_tag = null;
+            defer cwal.fault.fail_at = 0;
+            try std.testing.expectError(error.SqliteError, db.exec("select sum(length(w)) from big"));
+        }
+        try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+        if (goes_on) {
+            try db.exec("select sum(length(w)) from big");
+        } else {
+            try std.testing.expectError(error.Conflict, db.exec("select sum(length(w)) from big"));
+            try std.testing.expectError(error.Conflict, db.exec("insert into r values (8, 'a')"));
+            try db.rollback();
+        }
+    }
+}
+
 test "#837: an in-memory database keeps SQLite's rule, and half of a failed call is never saved" {
     var db = try zova.Database.create(":memory:");
     defer db.deinit();

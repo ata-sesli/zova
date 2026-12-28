@@ -564,8 +564,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   prepared** can see that transaction's rows, which are not decided yet. Rarely,
   when all read marks of the WAL are in use or the connection cannot write the
   `-shm` file, it can then also read a mix of old and new rows without an error.
-  A salvage of a set that another process is using reads in the same way. Open
-  Zova databases never do. Read a set that prepares transactions through Zova.
+  So does `zova salvage` with a set that Zova refuses to open, while another
+  process has it open. Open Zova databases never do. Read a set that prepares transactions through Zova.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
@@ -1480,7 +1480,9 @@ database is written only through its own worker connection.
   writer begins. For that the writer waits for the reads that are open: 10 ms at
   first, and up to 250 ms twice for each file after tries that failed. If reads
   follow each other without a gap and each lasts longer than 250 ms, the WAL can
-  still keep growing.
+  still keep growing. `zova salvage` is one such read from its start to its end:
+  while it copied a database of 200 MiB, another program committed 92 MiB, and
+  the WAL grew to 92 MiB.
 
 ## Checkpoint calls
 
