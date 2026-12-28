@@ -145,6 +145,9 @@ const Case = struct {
             const found = number(db, "select count(*) from {s}.{s} where x in (7, 50)", .{ case.schema(), rows_of });
             if (case.all or case.place == .one_file) try testing.expectEqual(@as(i64, 1), try found) else try testing.expectError(error.Conflict, found);
         }
+        // So no write of the handle can be running when the query ends.
+        try testing.expectError(error.Conflict, exec(db, "insert into {s}.t(x) values (60)", .{case.schema()}));
+        try testing.expectError(error.Conflict, exec(db, "insert into temp.own values (60)", .{}));
     }
 
     fn run(case: Case) !bool {
@@ -171,6 +174,7 @@ const Case = struct {
 
         var a = try membership.openWaiting(main);
         defer a.deinit();
+        if (case.query != .none) try exec(&a, "create table temp.own(x)", .{});
         var buf: [128]u8 = undefined;
         var wide: [256]u8 = undefined;
         const ask = try std.fmt.bufPrintSentinel(&buf, "select x from {s}.t order by rowid", .{s}, 0);

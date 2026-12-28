@@ -6632,7 +6632,9 @@ pub const Conn = struct {
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
-        if (conn.schemas_held and !conn.readsUnknown()) conn.dropPrepared();
+        // Never under a write that is still running. None can start beside such
+        // a query: each is refused (`Conflict`).
+        defer if (conn.schemas_held and !conn.readsUnknown() and conn.openWriter() == null) conn.dropPrepared();
         if (conn.rolled_back) {
             conn.rolled_back = false;
             if (conn.role == .writer and conn.openWriter() != null and !fault.mutated("rollback-ends-write")) conn.keepOpenWrite();
@@ -12579,6 +12581,9 @@ pub const Conn = struct {
     fn dropPrepared(conn: *Conn) void {
         if (fault.mutated("prepare-drops-late")) return;
         conn.schemas_held = conn.readsUnknown() and !fault.mutated("query-keeps-schema");
+        // The caller may still ask why its own statement was refused.
+        const refused = conn.refused;
+        defer conn.refused = refused;
         conn.dropSchemas() catch {};
     }
 
