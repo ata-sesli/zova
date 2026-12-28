@@ -4120,9 +4120,8 @@ pub const Current = struct {
 /// lasts, then `Conflict` once it is resolved; only a new transaction,
 /// begun after the resolution, can make the write.
 /// `moved`: another commit ended while a statement waited to write, so it
-/// starts again (`restartStatement`). `late`: such a statement has now waited
-/// for the busy timeout.
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, moved, late };
+/// starts again (`restartStatement`).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, moved };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -4806,6 +4805,9 @@ pub const Conn = struct {
     any_sql: bool = false,
     /// When the statement first had to wait to write, or 0.
     wait_start: u64 = 0,
+    /// SQLite's busy timeout is not `wait_ms` for this statement
+    /// (`shortenWait`).
+    wait_short: bool = false,
     /// The members that an open statement held as they were when this one
     /// began.
     views_held: u32 = 0,
@@ -6465,7 +6467,7 @@ pub const Conn = struct {
     pub fn refusalError(conn: *const Conn) ?Error {
         return switch (conn.refused) {
             .none => null,
-            .busy, .held, .late => error.Busy,
+            .busy, .held => error.Busy,
             .conflict, .moved => error.Conflict,
             .fenced => error.Fenced,
             .protocol, .footprint => error.ProtocolViolation,
@@ -8972,9 +8974,10 @@ pub const Conn = struct {
         }
         conn.acquireR(m, true, false) catch |err| {
             conn.stats.gate_refusals += 1;
+            if (conn.wait_start == 0) conn.wait_start = monotonicNs();
             conn.refused = switch (err) {
                 error.Fenced => .fenced,
-                error.Busy => if (conn.refused == .held) .held else if (!first) .conflict else if (conn.waitedOut()) .late else .busy,
+                error.Busy => if (conn.refused == .held) .held else if (first) .busy else .conflict,
                 error.Rebuild => .rebuild,
                 else => .protocol,
             };
@@ -8989,13 +8992,14 @@ pub const Conn = struct {
         return true;
     }
 
-    /// Whether the statement has waited to write for the busy timeout,
-    /// counted over all its starts. SQLite's busy handler counts each start
-    /// alone.
-    fn waitedOut(conn: *Conn) bool {
-        const now = monotonicNs();
-        if (conn.wait_start == 0) conn.wait_start = now;
-        return now - conn.wait_start > conn.wait_ms * std.time.ns_per_ms;
+    /// SQLite's busy handler counts each start of a statement alone. Give one
+    /// that starts again only what is left of the busy timeout (`resetTxn`
+    /// puts it back).
+    fn shortenWait(conn: *Conn) void {
+        if (conn.wait_start == 0) return;
+        const waited = (monotonicNs() - conn.wait_start) / std.time.ns_per_ms;
+        _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms -| waited) orelse std.math.maxInt(c_int));
+        conn.wait_short = true;
     }
 
     /// Lock-free: whether a member other than m has changed since its schema
@@ -9100,7 +9104,7 @@ pub const Conn = struct {
             .backpressure => c.SQLITE_LOCKED,
             // Nor a prepared transaction's hold (#403): `Busy` at once.
             .held => c.SQLITE_LOCKED,
-            .moved, .late => c.SQLITE_LOCKED,
+            .moved => c.SQLITE_LOCKED,
             // Nor a fence a statement's own death check recorded at its
             // first write: the statement recovers it and runs again
             // (#598, `Statement.step`).
@@ -9569,6 +9573,10 @@ pub const Conn = struct {
         conn.stmt_occ = false;
         conn.restarts = false;
         conn.restart_r = 0;
+        if (conn.wait_short) {
+            conn.wait_short = false;
+            _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+        }
         conn.decl_r = 0;
         conn.decl_w = 0;
         conn.cut_win = 0;
@@ -11147,6 +11155,7 @@ pub const Conn = struct {
         conn.read_touched = if (fault.mutated("held-view-unchecked")) 0 else conn.views_held;
         conn.restarts = writes;
         conn.restart_r = conn.kept_r;
+        if (conn.kept_r != 0) conn.shortenWait();
         // From here on it is the statement's, which releases it at its end.
         conn.kept_r = 0;
         test_delay.hit("statement-begun");

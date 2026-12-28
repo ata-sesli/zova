@@ -2094,7 +2094,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
         .conflict, .moved => error.Conflict,
-        .busy, .held, .late => error.Busy,
+        .busy, .held => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
@@ -2138,8 +2138,6 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
         // `moved`: it started again as often as it may.
         .conflict, .moved => error.Conflict,
         .backpressure => error.ReplicationBackpressure,
-        // It waited for the busy timeout, over several starts.
-        .late => error.Busy,
         // A prepared transaction holds the member (#403): the transaction
         // stays open.
         .held => error.Busy,

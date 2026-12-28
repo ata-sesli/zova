@@ -722,7 +722,7 @@ const Third = struct {
 
     fn start(n: usize) !void {
         if (n != 1) return;
-        try Beside.unrelated(n);
+        try Beside.w.b.exec("create table main.other(x)");
         Beside.point = "schemas-settled";
         Beside.act = settled;
     }
@@ -809,6 +809,11 @@ test "a write that starts again waits no longer than the busy timeout in all" {
     errdefer std.debug.print("{d} ms\n", .{ms});
     // Two waits, each with a timeout of its own, take 2500 ms.
     try testing.expect(ms >= 1400 and ms < 2200);
+    try testing.expectEqualStrings("database is locked", w.a.sqlite_db.errorMessage());
+    // The next statement waits for the whole timeout again.
+    const second = cwal.monotonicNs();
+    try testing.expectError(error.Busy, w.a.exec("insert into v values (9, 1)"));
+    try testing.expect((cwal.monotonicNs() - second) / std.time.ns_per_ms >= 1400);
     try third.rollback();
     try w.a.exec("insert into v values (9, 1)");
     try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select count(*) from main.v where a = 9"));
