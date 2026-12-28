@@ -303,6 +303,10 @@ pub const Coordinator = struct {
     /// SQLite rolled back what the transaction wrote but left it open: no
     /// commit or release may succeed before a rollback (#732).
     lost: bool = false,
+    /// The last `end_statement_read` failed only because SQLite had rolled
+    /// back what its statement wrote, earlier: what other statements wrote
+    /// is not affected.
+    only_own_lost: bool = false,
     /// `prepare_commit` has run for the statement that `execCommitting` runs.
     committing: bool = false,
     /// Start a transaction; `immediate` asks for the write lock up front.
@@ -451,6 +455,20 @@ pub const AfterStatement = struct {
         /// SQLite rolled it back.
         undone,
     },
+};
+
+/// What happened to the writes of other statements when one ended.
+const Others = enum {
+    /// Undone if the one that ended is a write that failed.
+    follow,
+    /// Not undone, although it failed.
+    kept,
+    undone,
+
+    /// `coord` could not end a statement.
+    fn afterFailedEnd(co: ?*const Coordinator) Others {
+        return if (co) |coord| (if (coord.only_own_lost) .kept else .undone) else .undone;
+    }
 };
 
 /// How many notifications writes hold, on every connection of the process.
@@ -1418,30 +1436,31 @@ pub const Statement = struct {
     /// Returns `.row` when a result row is available and `.done` when the
     /// statement has completed.
     pub fn step(self: *Statement) Error!Step {
-        var unsaved = false;
-        const result = self.stepUnheld(&unsaved);
-        if (holding.load(.monotonic) != 0) self.afterStatement(if (result) |step_result| (if (step_result == .row) .open else .ended) else |_| .undone, unsaved);
+        var others: Others = .follow;
+        const result = self.stepUnheld(&others);
+        if (holding.load(.monotonic) != 0) self.afterStatement(if (result) |step_result| (if (step_result == .row) .open else .ended) else |_| .undone, others);
         return result;
     }
 
     /// Tell the observer what happened to the notifications that writes
-    /// outside a transaction hold. `unsaved`: what other statements wrote is
-    /// gone too.
-    fn afterStatement(self: *Statement, own: @FieldType(AfterStatement, "own"), unsaved: bool) void {
+    /// outside a transaction hold.
+    fn afterStatement(self: *Statement, own: @FieldType(AfterStatement, "own"), others: Others) void {
         const handle = c.sqlite3_db_handle(self.handle).?;
         const observer = observerOf(handle) orelse return;
         const open = runningWrite(handle) != null or
             (c.sqlite3_get_autocommit(handle) == 0 and !inStatementRead(handle)) or
             c.sqlite3_txn_state(handle, null) == c.SQLITE_TXN_WRITE;
-        // A query that fails leaves what others wrote.
-        const undone = unsaved or (own == .undone and c.sqlite3_stmt_readonly(self.handle) == 0);
+        const undone = switch (others) {
+            .follow => own == .undone and c.sqlite3_stmt_readonly(self.handle) == 0,
+            .kept => false,
+            .undone => true,
+        };
         const all: @FieldType(AfterStatement, "all") = if (open) .open else if (undone) .undone else .saved;
         observer.after_statement(observer.context, self.handle, .{ .own = own, .all = all });
     }
 
-    /// `step` without the notifications. `unsaved` is set if a commit after
-    /// the statement failed, or if SQLite rolled back everything.
-    fn stepUnheld(self: *Statement, unsaved: *bool) Error!Step {
+    /// `step` without the notifications.
+    fn stepUnheld(self: *Statement, others: *Others) Error!Step {
         if (@import("builtin").is_test) if (before_step_hook) |hook| {
             if (c.sqlite3_db_handle(self.handle) == hook.connection) hook.run(hook.context);
         };
@@ -1510,7 +1529,7 @@ pub const Statement = struct {
             }
             if (!coord.recover_statement(coord.context, tries)) {
                 if (!unfinished) break step_rc;
-                unsaved.* = true;
+                others.* = .undone;
                 return recordFailure(connection_handle, coord.commit_refused(coord.context));
             }
             _ = c.sqlite3_reset(self.handle);
@@ -1520,7 +1539,7 @@ pub const Statement = struct {
         };
         if (rc == c.SQLITE_ROW) {
             if (co) |coord| if (coord.wrote and coord.depth == 0) coord.commit_statements(coord.context) catch |err| {
-                unsaved.* = true;
+                others.* = .undone;
                 _ = c.sqlite3_reset(self.handle);
                 endStatementRead(connection_handle, self.handle) catch {};
                 return err;
@@ -1533,16 +1552,19 @@ pub const Statement = struct {
                 return err;
             };
             if (starts) if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
-                unsaved.* = true;
+                others.* = .undone;
                 _ = c.sqlite3_reset(self.handle);
                 endStatementRead(connection_handle, self.handle) catch {};
                 return err;
             };
             return .row;
         }
-        // SQLite rolls back everything after these, also in a query.
+        // SQLite rolls back everything after these, also in a query, but not
+        // in one that reads no table.
         switch (rc & 0xff) {
-            c.SQLITE_NOMEM, c.SQLITE_IOERR, c.SQLITE_FULL => unsaved.* = true,
+            c.SQLITE_NOMEM, c.SQLITE_IOERR, c.SQLITE_FULL => if (c.sqlite3_txn_state(connection_handle, null) != c.SQLITE_TXN_WRITE) {
+                others.* = .undone;
+            },
             else => {},
         }
         var result: Error!Step = if (rc == c.SQLITE_DONE) .done else connectionError(connection_handle, rc);
@@ -1553,11 +1575,13 @@ pub const Statement = struct {
         // with its bindings.
         if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = c.sqlite3_reset(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
-            unsaved.* = true;
+            const after = Others.afterFailedEnd(co);
+            // A write that failed in SQLite too undid the others itself.
+            if (after == .undone or rc == c.SQLITE_DONE) others.* = after;
             if (rc == c.SQLITE_DONE) result = err;
         };
         if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
-            unsaved.* = true;
+            others.* = .undone;
             if (result) |_| result = err else |_| {}
         };
         if (result == error.Conflict) if (co) |coord| coord.conflict(coord.context, in_transaction and !joins);
@@ -1605,12 +1629,13 @@ pub const Statement = struct {
     /// `clearBindings` when the next execution should start unbound.
     pub fn reset(self: *Statement) Error!void {
         const open = c.sqlite3_stmt_busy(self.handle) != 0;
-        const result = self.resetUnheld();
-        if (open and holding.load(.monotonic) != 0) self.afterStatement(if (result) .ended else |_| .undone, if (result) false else |_| true);
+        var others: Others = .follow;
+        const result = self.resetUnheld(&others);
+        if (open and holding.load(.monotonic) != 0) self.afterStatement(if (result) .ended else |_| .undone, others);
         return result;
     }
 
-    fn resetUnheld(self: *Statement) Error!void {
+    fn resetUnheld(self: *Statement, others: *Others) Error!void {
         const connection_handle = c.sqlite3_db_handle(self.handle).?;
         // Resetting a write that has rows left commits it, and the protocol
         // may refuse that commit.
@@ -1620,7 +1645,12 @@ pub const Statement = struct {
         // SQLite's own error says why the write is not saved.
         const ended = endStatementRead(connection_handle, self.handle);
         const prepared: Error!void = if (coordinatorOf(connection_handle)) |co| co.prepare_open_write(co.context) else {};
-        if (err) |e| return e;
+        if (ended) {} else |_| others.* = .afterFailedEnd(coordinatorOf(connection_handle));
+        if (prepared) {} else |_| others.* = .undone;
+        if (err) |e| {
+            others.* = .undone;
+            return e;
+        }
         try ended;
         try prepared;
     }

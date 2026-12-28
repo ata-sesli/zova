@@ -1914,8 +1914,12 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqli
     const between = coordination.coordinator.depth == 0;
     const committed: sqlite.Error!void = if (owner) endQueryRead(coordination, statement) else if (between and coordination.coordinator.wrote) commitStatements(context) else {};
     const kept = checkKept(conn, statement);
+    coordination.coordinator.only_own_lost = false;
     try committed;
-    try kept;
+    kept catch |err| {
+        coordination.coordinator.only_own_lost = true;
+        return err;
+    };
 }
 
 /// The query that owns the open read ended.

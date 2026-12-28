@@ -838,7 +838,7 @@ begins and keeps it until the transaction ends:
   commits follow each other without a gap, the change goes first: a `begin`
   transaction that commits while it still waits fails with `Conflict`, as it
   would after the change. After a change that made such transactions fail, the
-  next one leaves them 50 ms, within its busy timeout, so a series of single
+  next one leaves them 50 ms, at most half of its busy timeout, so a series of single
   changes beside constant writers takes longer; put the series in one
   `beginImmediate` transaction. A `begin` transaction that changes a table
   itself counts every member, and beside constant writers it rarely commits.
@@ -1325,7 +1325,9 @@ Notifications are in memory and never leave the process.
   is closed; if a `BEGIN` or another open write takes it over, with that one. A
   query such as `select zova_notify(...)` delivers at once. Dropped
   notifications leave gaps in the sequence numbers. (Before 2.0.0-alpha.4 a
-  single write delivered at once, even if it then failed.)
+  single write delivered at once, even if it then failed.) Inside a
+  transaction, a statement that fails while the transaction goes on does not
+  take back what it published: only a rollback does, also one to a savepoint.
 - **Standalone handles do not.** A notification published on a handle opened
   on its own reaches only that handle's subscriptions, even when another
   handle in the same process has the same file open.

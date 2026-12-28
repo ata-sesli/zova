@@ -403,8 +403,8 @@ every member (*partial*, `partial_flag`) depends on every schema:
   transaction from `begin` beside them. A transaction refused for a schema sets
   `SnapPage.schema_refused`. The end of the next schema change clears that and
   sets `schema_rest`, 50 ms ahead; until then the one after it waits in its
-  commit hook, at most for its busy timeout, and then goes on
-  (`restForOthers`). A transaction that takes longer than the rest can still
+  commit hook, at most for half of the busy timeout that is left, and then
+  goes on (`restForOthers`): it may still have to wait for a commit. A transaction that takes longer than the rest can still
   fail each time.
 - Both decide only who goes first: no commit's correctness depends on them.
 - What a dead handle left is settled by whoever meets it (`settleDead`),

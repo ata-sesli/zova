@@ -12186,11 +12186,18 @@ pub const Conn = struct {
     /// In the commit hook of a schema change: without a pause, such commits
     /// would refuse every transaction of other files that runs beside them.
     /// If the last one refused any, this one waits until they had time to
-    /// commit. It never fails for that.
+    /// commit.
     fn restForOthers(conn: *Conn, deadline: u64) void {
         if (fault.mutated("schema-unrested")) return;
-        const until = @min(@atomicLoad(u64, &conn.snap.?.schema_rest, .seq_cst), monotonicNs() + schema_rest_ns, deadline);
+        const until = restUntil(@atomicLoad(u64, &conn.snap.?.schema_rest, .seq_cst), monotonicNs(), deadline);
         while (monotonicNs() < until) os.sleepUs(500);
+    }
+
+    /// At most half of the time left: the rest of it is for the commits that
+    /// this one must then wait for (`awaitPartials`).
+    pub fn restUntil(rest: u64, now: u64, deadline: u64) u64 {
+        const left = deadline -| now;
+        return @min(rest, now + schema_rest_ns, now + if (fault.mutated("schema-rest-whole")) left else left / 2);
     }
 
     /// Before a transaction: recover the fence that stopped the last commit.

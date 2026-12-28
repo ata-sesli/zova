@@ -1205,6 +1205,22 @@ test "#546 two handles that change schemas without a pause leave transactions on
     try testing.expect(commits >= 20 and changes >= 5);
 }
 
+test "#546 a schema change rests for at most half of the time it has left" {
+    const ms = std.time.ns_per_ms;
+    const until = cwal.Conn.restUntil;
+    // The last change refused nobody, or long ago.
+    try testing.expectEqual(@as(u64, 0), until(0, 100 * ms, 5000 * ms));
+    try testing.expectEqual(@as(u64, 90 * ms), until(90 * ms, 100 * ms, 5000 * ms));
+    // Enough time: as long as the others were given.
+    try testing.expectEqual(@as(u64, 140 * ms), until(140 * ms, 100 * ms, 5000 * ms));
+    // A time from before a restart of the machine.
+    try testing.expectEqual(@as(u64, 150 * ms), until(std.math.maxInt(u64), 100 * ms, 5000 * ms));
+    // A short busy timeout, and one that is over.
+    try testing.expectEqual(@as(u64, 115 * ms), until(140 * ms, 100 * ms, 130 * ms));
+    try testing.expectEqual(@as(u64, 100 * ms), until(140 * ms, 100 * ms, 100 * ms));
+    try testing.expectEqual(@as(u64, 100 * ms), until(140 * ms, 100 * ms, 90 * ms));
+}
+
 /// A schema change that is killed once it has marked that it waits. The first
 /// commits it meets may be over before.
 fn dieWaiting(main: [:0]const u8) !void {
@@ -1340,6 +1356,10 @@ const Wrong = struct {
         return (try besideChanges(false))[0] < 20;
     }
 
+    fn wholeRest() !bool {
+        return cwal.Conn.restUntil(140, 100, 130) != 115;
+    }
+
     fn markKept() !bool {
         _ = besideOthers() catch |err| return if (err == error.MarkLeft) true else err;
         return false;
@@ -1365,6 +1385,7 @@ test "#546 #828 each part of the schema rule is needed" {
     for ([_]struct { [:0]const u8, *const fn () anyerror!bool }{
         .{ "schema-wait-unmarked", Wrong.starved },
         .{ "schema-unrested", Wrong.changesOnly },
+        .{ "schema-rest-whole", Wrong.wholeRest },
         .{ "schema-wait-kept", Wrong.markKept },
         .{ "schema-wait-forever", deadWaiterStops },
         .{ "schema-gen-unchecked", Wrong.answer },
