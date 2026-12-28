@@ -392,6 +392,14 @@ every member (*partial*, `partial_flag`) depends on every schema:
   every member waits for entries marked `partial_flag` (`awaitPartials`), then
   `Busy`. A transaction from `begin` that changes a schema counts every member,
   and its reservations keep it apart from every partial commit.
+- With writers in several members there is nearly always a partial commit under
+  way, so a schema change could wait in vain. Once one that it waited for has
+  ended and another is there, it sets `SnapPage.schema_wait`, a time 100 ms
+  ahead, and renews it while it waits. Until that time a partial commit fails
+  with `Conflict` before it starts, as it would after the change. The waiter
+  clears its mark when its own entry is on the page or when it gives up; that of
+  a dead one runs out. It decides only who goes first: no commit's correctness
+  depends on it.
 - What a dead handle left is settled by whoever meets it (`settleDead`),
   because perhaps nobody else ever needs its members. A fence of a partial
   commit can still be completed, so the schema change gives up

@@ -2314,7 +2314,8 @@ pub const test_delay = struct {
     /// files, but does not hold the gate yet), open-gated (it holds the gate,
     /// and has not looked for other handles), alone (a handle holds the set
     /// alone, and no longer the gate), lost-closing (a removal of lost stores
-    /// that did not commit closes).
+    /// that did not commit closes), schema-waits and schema-wait-marked (a
+    /// schema change waits for other commits, and has marked that it does).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -3849,6 +3850,9 @@ const prep_flag: u32 = 1 << 31;
 /// be as it was when it began, and its commit never overlaps one marked here.
 const schema_flag: u32 = 1 << 30;
 const partial_flag: u32 = 1 << 29;
+/// How long `SnapPage.schema_wait` lasts. A waiter renews it; that of one
+/// that died runs out.
+const schema_wait_ns: u64 = 100 * std.time.ns_per_ms;
 
 /// Page shared by every handle of a set (`main.db-cwal-snap`). Updated only
 /// under the page lock: `seq` turns odd, the next version is written into
@@ -3898,6 +3902,10 @@ pub const SnapPage = extern struct {
     repl: ReplShared,
     /// Per slot, its member file while the set is open (#631).
     live: [max_members]LiveStamp,
+    /// Until when (`monotonicNs`) transactions that would commit without
+    /// counting every member fail instead, so that a schema change that waits
+    /// for such commits gets its turn (#546, `awaitPartials`); 0 for none.
+    schema_wait: u64,
 };
 
 const closed_cleanly: u32 = 1;
@@ -3914,7 +3922,7 @@ const snap_page_size = 16384;
 /// and owed tokens in `repl` (#411). 10: export pins in `repl` (#414).
 /// 11: `live` (#631); the rest is as in 10. 12: `Data.schema_gen` and the
 /// marks that go with it (#546); a build without them would change a schema
-/// unseen. The stamps are as in 11.
+/// unseen; and `schema_wait`. The stamps are as in 11.
 pub const snap_layout: u32 = 12;
 
 /// Whether `SnapPage.live` of a page of this layout counts.
@@ -3964,6 +3972,7 @@ comptime {
     std.debug.assert(@sizeOf(ReplShared) == 656);
     std.debug.assert(@offsetOf(SnapPage, "live") == 12680 and @sizeOf(LiveStamp) == 32);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 12304);
+    std.debug.assert(@offsetOf(SnapPage, "schema_wait") == 13672);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
@@ -4625,6 +4634,8 @@ pub const Conn = struct {
     traces_statements: bool = false,
     /// `Data.schema_gen` when the transaction began.
     cut_schema: u32 = 0,
+    /// The mark this commit has set, 0 for none (`markSchemaWait`).
+    schema_wait: u64 = 0,
     /// Per member, the schema cookie in the file when SQLite got its write
     /// lock; null if it was not known.
     base_cookie: [max_members]?u32 = @splat(null),
@@ -7556,6 +7567,7 @@ pub const Conn = struct {
         }
         p.data = std.mem.zeroes([2]Data);
         p.repl = std.mem.zeroes(ReplShared);
+        @atomicStore(u64, &p.schema_wait, 0, .seq_cst);
         @atomicStore(u64, &p.cur, 0, .seq_cst);
         // Prepared transactions' holds, from their sidecars (#401). Their
         // marker numbers are on no member yet, and resolution commits
@@ -11843,7 +11855,14 @@ pub const Conn = struct {
         // commits that do not either: each could come before the other.
         const single = schema and !every and conn.txn != .read and !fault.mutated("schema-change-unwaited");
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        if (partial and conn.schemaWaits()) {
+            conn.refused = .conflict;
+            conn.log("commit hook: a schema change waits", .{});
+            return 1;
+        }
         if (partial and !conn.settleSchemaChange()) return 1;
+        // Once this commit's own entry is on the page, or it gave up.
+        defer conn.endSchemaWait();
         if (single and !conn.awaitPartials(deadline)) return 1;
         if (optimistic and !fault.mutated("occ-no-read-validation")) {
             // A read-only member that a dead writer's commit still names
@@ -12040,10 +12059,18 @@ pub const Conn = struct {
     /// member (`single`): wait until no commit marked `partial_flag` is under
     /// way. Each holds the reservations of its own members and needs only
     /// the page lock, so this cannot deadlock. A fenced one may still be
-    /// completed, and only outside a transaction (`recoverPeer`).
+    /// completed, and only outside a transaction (`recoverPeer`). When
+    /// another commit has taken the place of the first one, others could
+    /// go on doing so: from then on no more of them start (`schema_wait`).
+    /// They would fail after this change anyway.
     fn awaitPartials(conn: *Conn, deadline: u64) bool {
+        var first: ?struct { m: usize, ver: u64 } = null;
         while (conn.markedNow(partial_flag)) |found| {
             const m = lowestSlot(found.entry.wmask);
+            // A member's version rises when a commit on it ends.
+            if (first) |f| {
+                if (conn.pageVer(f.m) != f.ver) conn.markSchemaWait();
+            } else first = .{ .m = m, .ver = conn.pageVer(m) };
             if (found.fenced) {
                 if (fault.mutated("partial-fence-ignored")) return true;
                 conn.refused = .peer_fence;
@@ -12064,6 +12091,30 @@ pub const Conn = struct {
             os.sleepUs(100);
         }
         return true;
+    }
+
+    fn markSchemaWait(conn: *Conn) void {
+        if (fault.mutated("schema-wait-unmarked")) return;
+        const p = conn.snap.?;
+        const now = monotonicNs();
+        if (@atomicLoad(u64, &p.schema_wait, .seq_cst) > now + schema_wait_ns / 2) return;
+        conn.schema_wait = now + schema_wait_ns;
+        @atomicStore(u64, &p.schema_wait, conn.schema_wait, .seq_cst);
+        test_delay.hit("schema-wait-marked");
+    }
+
+    /// Another waiter's mark stays; one that relied on this mark sets its own.
+    fn endSchemaWait(conn: *Conn) void {
+        if (conn.schema_wait == 0) return;
+        if (!fault.mutated("schema-wait-kept")) _ = @cmpxchgStrong(u64, &conn.snap.?.schema_wait, conn.schema_wait, 0, .seq_cst, .seq_cst);
+        conn.schema_wait = 0;
+    }
+
+    /// Whether a schema change of another handle waits for its turn.
+    fn schemaWaits(conn: *Conn) bool {
+        const until = @atomicLoad(u64, &conn.snap.?.schema_wait, .seq_cst);
+        if (until == 0) return false;
+        return until > monotonicNs() or fault.mutated("schema-wait-forever");
     }
 
     /// Before a transaction: recover the fence that stopped the last commit.

@@ -904,6 +904,137 @@ test "#546 schema changes and continuous transactions elsewhere both make progre
     try testing.expect(done >= 10 and busy == 0);
 }
 
+/// Commits to main, the vector or the graph store without a pause for a while.
+/// Each commit takes long, and those of two writers a different time, so there
+/// is hardly a moment without one.
+fn busyElsewhere(main: [:0]const u8, which: [:0]const u8) !void {
+    const at = std.mem.indexOfScalar(u8, "rvg", which[0]).?;
+    const Slow = struct {
+        var ms: i64 = 0;
+        fn hook(name: []const u8) void {
+            if (std.mem.eql(u8, name, "hook")) std.Io.sleep(testing.io, .fromMilliseconds(ms), .awake) catch {};
+        }
+    };
+    Slow.ms = ([_]i64{ 13, 17, 23 })[at];
+    cwal.test_delay.point_hook = Slow.hook;
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 });
+    defer db.deinit();
+    try test_child.parent.send("r");
+    var commits: u32 = 0;
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(2000));
+    while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) {
+        try db.begin();
+        const insert = ([_][:0]const u8{ "insert into r values (4)", "insert into v values (4)", "insert into g values (4)" })[at];
+        const done = if (db.exec(insert)) db.commit() else |err| err;
+        if (done) commits += 1 else |err| {
+            if (err != error.Conflict and err != error.Busy) return err;
+            db.rollback() catch {};
+        }
+    }
+    std.debug.print("#546 {s}: {d} commits\n", .{ which, commits });
+    if (commits < 5) return error.NoProgress;
+}
+
+/// How many schema changes of one store got through, and how many failed with
+/// `Busy`, beside constant transactions in three other members.
+fn besideOthers() ![2]u32 {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const extra = try set.dir.path("extra.zova");
+    try zova.createVectorStore(extra);
+    try set.b.bindNamedStore(.vector, "extra", extra);
+    try set.b.setBusyTimeout(1000);
+    var writers: [3]test_child.Child = undefined;
+    for (&writers, [_][:0]const u8{ "r", "v", "g" }) |*w, which| {
+        w.* = try cwal_child.spawn(busyElsewhere, .{ set.main, which }, .{});
+    }
+    var byte: [1]u8 = undefined;
+    for (&writers) |*w| try w.receive(&byte);
+    var done: u32 = 0;
+    var busy: u32 = 0;
+    while (writers[0].running()) {
+        if (set.b.exec(if (done % 2 == 0) "create table vector_store_extra.t2(x)" else "drop table vector_store_extra.t2")) done += 1 else |err| {
+            if (err != error.Busy) return err;
+            busy += 1;
+        }
+        // Whether it got through or gave up, nobody waits any more.
+        if (set.b.cwal_conn.?.snap.?.schema_wait != 0) return error.MarkLeft;
+        std.Io.sleep(testing.io, .fromMilliseconds(20), .awake) catch {};
+    }
+    for (&writers) |*w| try testing.expectEqual(cwal_child.Outcome.finished, try cwal_child.outcome(w));
+    std.debug.print("#546 beside writers elsewhere: {d} schema changes, {d} Busy\n", .{ done, busy });
+    return .{ done, busy };
+}
+
+test "#546 a schema change gets through beside constant transactions in several other members" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const done, const busy = try besideOthers();
+    try testing.expect(done >= 10 and busy == 0);
+}
+
+/// A schema change that is killed once it has marked that it waits. The first
+/// commits it meets may be over before.
+fn dieWaiting(main: [:0]const u8) !void {
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 });
+    defer db.deinit();
+    cwal_child.setHooks(&.{.{ "CWAL_KILL", "schema-wait-marked" }});
+    for (0..200) |_| try db.exec("create table vector_store.t2(x); drop table vector_store.t2");
+}
+
+/// Whether transactions still fail after the time of the mark that a killed
+/// schema change left.
+fn deadWaiterStops() !bool {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var writers: [2]test_child.Child = undefined;
+    for (&writers, [_][:0]const u8{ "r", "g" }) |*w, which| {
+        w.* = try cwal_child.spawn(busyElsewhere, .{ set.main, which }, .{});
+    }
+    var byte: [1]u8 = undefined;
+    for (&writers) |*w| try w.receive(&byte);
+    var waiter = try cwal_child.spawn(dieWaiting, .{set.main}, .{});
+    try testing.expectEqual(cwal_child.Outcome.killed, try cwal_child.outcome(&waiter));
+    // Without this a transaction that commits shows nothing.
+    if (set.a.cwal_conn.?.snap.?.schema_wait == 0) return error.NoMark;
+    for (&writers) |*w| _ = try cwal_child.outcome(w);
+    std.Io.sleep(testing.io, .fromMilliseconds(150), .awake) catch {};
+    try set.a.begin();
+    try set.a.exec("insert into r values (1)");
+    set.a.commit() catch |err| {
+        if (err != error.Conflict) return err;
+        set.a.rollback() catch {};
+        return true;
+    };
+    return false;
+}
+
+test "#546 the mark of a schema change that died while it waited runs out" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(!try deadWaiterStops());
+}
+
+test "#546 the mark of a schema change that waits does not outlive the set's last handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    // A mark from before a restart of the machine, whose clock starts again.
+    set.a.cwal_conn.?.snap.?.schema_wait = std.math.maxInt(u64);
+    try set.a.begin();
+    try set.a.exec("insert into r values (1)");
+    try testing.expectError(error.Conflict, set.a.commit());
+    set.a.rollback() catch {};
+    set.a.deinit();
+    set.b.deinit();
+    set.a = try Set.open(set.main);
+    set.b = try Set.open(set.main);
+    try set.a.begin();
+    try set.a.exec("insert into r values (1)");
+    try set.a.commit();
+}
+
 // ---------------------------------------------------------------------------
 // Each part of the rule is needed
 // ---------------------------------------------------------------------------
@@ -968,6 +1099,16 @@ const Wrong = struct {
         }.wrong;
     }
 
+    fn starved() !bool {
+        const done, const busy = try besideOthers();
+        return done < 10 or busy != 0;
+    }
+
+    fn markKept() !bool {
+        _ = besideOthers() catch |err| return if (err == error.MarkLeft) true else err;
+        return false;
+    }
+
     fn immediate() !bool {
         return if (immediateBesideOpenWrite()) false else |_| true;
     }
@@ -986,6 +1127,9 @@ test "#546 #828 each part of the schema rule is needed" {
     defer setMutation("");
     var missed: usize = 0;
     for ([_]struct { [:0]const u8, *const fn () anyerror!bool }{
+        .{ "schema-wait-unmarked", Wrong.starved },
+        .{ "schema-wait-kept", Wrong.markKept },
+        .{ "schema-wait-forever", deadWaiterStops },
         .{ "schema-gen-unchecked", Wrong.answer },
         .{ "schema-change-unmarked", Wrong.answer },
         .{ "schema-uncounted-owner", Wrong.answer },

@@ -834,8 +834,12 @@ begins and keeps it until the transaction ends:
   waits while a `begin` transaction on another handle is being *committed*, and
   fails with `Busy` if that takes longer than the busy timeout. The commit of a
   transaction that declared its members, or that was prepared, does the same if
-  it changes a table. A transaction that is merely open delays neither. A `begin`
-  transaction that changes a table itself counts every member.
+  it changes a table. A transaction that is merely open delays neither. If such
+  commits follow each other without a gap, the change goes first: a `begin`
+  transaction that commits while it still waits fails with `Conflict`, as it
+  would after the change. A `begin` transaction that changes a table itself
+  counts every member. Beside constant writers it rarely commits; use
+  `beginImmediate` for it.
 - **A `begin` transaction can wait indefinitely.** While other writers commit
   continuously to a member that it uses, for example a stream of Zova calls
   writing a store that it reads, each attempt fails with `Conflict` (the member
