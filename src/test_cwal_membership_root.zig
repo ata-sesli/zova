@@ -20,6 +20,10 @@ test "database_cwal_open_statement_tests suite" {
     _ = @import("database_cwal_open_statement_tests.zig");
 }
 
+test "database_outdated_schema_tests suite" {
+    _ = @import("database_outdated_schema_tests.zig");
+}
+
 test "database_cwal_savepoint_tests suite" {
     _ = @import("database_cwal_savepoint_tests.zig");
 }

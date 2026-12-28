@@ -1588,6 +1588,8 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
     // member, as after a rollback of a schema change. Load them before a
     // declared transaction, so it reads its footprint only.
     if (footprint != null) try loadSchemas(coordination, &db);
+    conn.any_sql = if (footprint) |f| f.any_sql else false;
+    defer conn.any_sql = false;
     const started = if (footprint) |f|
         (if (f.write != 0) conn.beginDeclared(f.read | f.write, f.write) else conn.beginRead(0))
     else if (immediate)
@@ -1720,9 +1722,9 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
                 return false;
             }
             const writes = sqlite.c.sqlite3_stmt_readonly(statement) == 0;
-            const settles = conn.stats.schema_settles;
+            const settles = conn.stats.schema_settles + conn.stats.schema_moves;
             conn.beginWriteStatement(writes) catch |err| return stepError(conn, err);
-            if (conn.stats.schema_settles != settles) prepareAgain(statement) catch |err| {
+            if (conn.stats.schema_settles + conn.stats.schema_moves != settles) prepareAgain(statement) catch |err| {
                 conn.endStatement();
                 return err;
             };
@@ -2092,7 +2094,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     if (conn.violation) return error.Misuse;
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
-        .conflict => error.Conflict,
+        .conflict, .moved => error.Conflict,
         .busy, .held => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
@@ -2134,7 +2136,8 @@ fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
 
 fn refusal(context: *anyopaque) ?sqlite.Error {
     return switch (connFrom(context).refused) {
-        .conflict => error.Conflict,
+        // `moved`: it started again as often as it may.
+        .conflict, .moved => error.Conflict,
         .backpressure => error.ReplicationBackpressure,
         // A prepared transaction holds the member (#403): the transaction
         // stays open.
@@ -2151,10 +2154,11 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
 /// waiting would not clear it (`Conn.refusalCode`). The fence is recovered
 /// now, outside any transaction, as a begin recovers a fence it finds
 /// (`Conn.beginLoop`), within the busy timeout, and the statement runs
-/// once more: the peer's death is no `Busy` of its own.
-fn recoverStatement(context: *anyopaque) bool {
+/// again: the peer's death is no `Busy` of its own.
+fn recoverStatement(context: *anyopaque, tries: u8) bool {
     const conn = connFrom(context);
-    if (conn.role != .writer or conn.refused != .fenced) return false;
+    if (conn.refused == .moved) return conn.restartStatement(tries);
+    if (conn.role != .writer or conn.refused != .fenced or tries > 8) return false;
     if (mutated("no-statement-fence-recovery")) return false;
     conn.recoverFence(conn.fenced_member) catch return false;
     conn.refused = .none;

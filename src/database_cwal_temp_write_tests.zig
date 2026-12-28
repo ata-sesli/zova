@@ -240,8 +240,11 @@ test "#654: a prepared statement whose table is now a TEMP table" {
         try st.expectDone();
         try st.reset();
         cwal.test_delay.point_hook = null;
-        try std.testing.expectEqualStrings("1", try Pair.value(&pair.a, "select a - b from temp.t"));
+        // Asked at once: the next begin discards the schemas, because one was
+        // read while the other handle's commit was in progress (#644), and has
+        // every statement prepared again (#824).
         try std.testing.expectEqual(1, zova_temp_write_reads(st.handle));
+        try std.testing.expectEqualStrings("1", try Pair.value(&pair.a, "select a - b from temp.t"));
         // The name means main's table again.
         try pair.a.exec("drop table temp.t");
         try st.expectDone();

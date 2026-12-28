@@ -452,6 +452,29 @@ int zova_schema_cookies(sqlite3 *db, const char *zSchema, int *pMain, int *pTemp
   return rc;
 }
 
+/* A number that grows when a schema of the connection is cleared, which SQLite
+** does when the database has a newer one (S4 item 11). A detached database is
+** taken out of it. */
+sqlite3_uint64 zova_schema_loads(sqlite3 *db){
+  sqlite3_uint64 n = 0;
+  int i;
+  sqlite3_mutex_enter(db->mutex);
+  for(i=0; i<db->nDb; i++){
+    if( i!=1 && db->aDb[i].pSchema!=0 ) n += (u32)db->aDb[i].pSchema->iGeneration;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return n;
+}
+
+/* Every statement is prepared again before it starts the next time: one that
+** names a table without its database may mean another table now, and a PRAGMA
+** may have its answer compiled in. One that runs now goes on. */
+void zova_expire_statements(sqlite3 *db){
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3ExpirePreparedStatements(db, 1);
+  sqlite3_mutex_leave(db->mutex);
+}
+
 /* The name of the table trigger `zTrigger` of `zSchema` is on, or NULL if
 ** there is no such trigger or schema. The name is SQLite's own: it is valid
 ** until the connection's schema changes, so the caller copies it at once. */

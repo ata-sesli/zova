@@ -193,6 +193,14 @@ pub const fault = struct {
     /// reconciles while a dead commit on main is unresolved),
     /// "reader-reconciles" (a read-only open changes the page's slots),
     /// "schema-no-discard" (schemas read outside a cut stay cached),
+    /// "schema-unchecked" (a transaction or statement starts without a
+    /// look at the schemas of changed members), "statements-unexpired"
+    /// (statements prepared before a schema was loaded again stay as they
+    /// are), "schema-wait-unchecked" (a write that waited for another commit
+    /// goes on with the tables of before), "schema-first-only" (one that
+    /// writes two members compares them only at its first reservation),
+    /// "schema-later-reads" (one that started again does not notice what
+    /// changed since it compared them) (all #824),
     /// "attach-no-discard" (those a late attach read do), "route-by-page"
     /// (a member is active when the page says so), "row-no-slot-ok" (a store
     /// whose slot is missing is left out silently), "reconcile-no-slot-repair"
@@ -4113,7 +4121,9 @@ pub const Current = struct {
 /// retrying the write in it is not a retry strategy: `Busy` while the hold
 /// lasts, then `Conflict` once it is resolved; only a new transaction,
 /// begun after the resolution, can make the write.
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held };
+/// `moved`: another commit ended while a statement waited to write, so it
+/// starts again (`restartStatement`).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, moved };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -4452,6 +4462,12 @@ pub const Stats = struct {
     resolved: u64 = 0,
     /// Times every schema was dropped and read again at a cut (#644).
     schema_settles: u64 = 0,
+    /// Times SQLite had loaded a schema again, and every statement had to be
+    /// prepared again (`schemasChecked`).
+    schema_moves: u64 = 0,
+    /// Statements that started again because a commit ended while they
+    /// waited to write (`moved`).
+    statement_restarts: u64 = 0,
     /// Reads outside a cut that failed and were tried again (#644).
     raw_retries: u64 = 0,
     /// Resolutions refused because a member's store identity no longer
@@ -4528,6 +4544,16 @@ pub const Conn = struct {
     declared: ?Masks = null,
     /// The members this handle took a WAL read lock on since `declare`.
     read_touched: u32 = 0,
+    /// The version of each member at which SQLite last compared the schema it
+    /// has with the file's (`pinMembers`, #824). `unknown_view` is none.
+    schema_ver: [max_members]u64 = @splat(std.math.maxInt(u64)),
+    /// The same for a set's only member, whose commits change no version
+    /// (`soloCommit`): its wal-index header.
+    schema_hdr: [48]u8 = @splat(0),
+    /// `zova_schema_loads` when the statements were last known to fit.
+    /// A detach takes its database out of that number, so it sets this to
+    /// one that no sum has.
+    schema_loads: u64 = 0,
     /// The version of each member that SQLite reads (`noteView`), as long as
     /// it holds a read of the member. `unknown_view` equals no version.
     view_ver: [max_members]u64 = @splat(0),
@@ -4769,6 +4795,24 @@ pub const Conn = struct {
     /// (`beginWriteStatement`): its read set is the members it took a read
     /// lock on, and SQLite's busy handler retries its first write.
     stmt_occ: bool = false,
+    /// The statement of `stmt_occ` can start again: it began outside any
+    /// other, and has returned no row.
+    restarts: bool = false,
+    /// The reservations that `releaseAll` leaves: this handle compares the
+    /// schemas under them.
+    kept_r: u32 = 0,
+    /// The reservations with which a statement started again.
+    restart_r: u32 = 0,
+    /// The declared transaction that begins runs the caller's SQL.
+    any_sql: bool = false,
+    /// When the statement first had to wait to write, or 0.
+    wait_start: u64 = 0,
+    /// SQLite's busy timeout is not `wait_ms` for this statement
+    /// (`shortenWait`).
+    wait_short: bool = false,
+    /// The members that an open statement held as they were when this one
+    /// began.
+    views_held: u32 = 0,
     /// Per member, the optimistic first writes refused on it in a row; the
     /// backoff before the first reservation grows with it.
     occ_fails: [max_members]u8 = @splat(0),
@@ -6426,7 +6470,7 @@ pub const Conn = struct {
         return switch (conn.refused) {
             .none => null,
             .busy, .held => error.Busy,
-            .conflict => error.Conflict,
+            .conflict, .moved => error.Conflict,
             .fenced => error.Fenced,
             .protocol, .footprint => error.ProtocolViolation,
             .rebuild => error.Rebuild,
@@ -8457,20 +8501,20 @@ pub const Conn = struct {
     }
 
     fn releaseAll(conn: *Conn) void {
-        const held = conn.r_ex | conn.r_sh;
+        const held = (conn.r_ex | conn.r_sh) & ~conn.kept_r;
         if (held == 0) return;
         // Consecutive slots (a writer's whole set): one request, not one
         // per member.
         if (slotRun(held)) |run| {
             ofd.unlockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len));
-            conn.r_ex = 0;
-            conn.r_sh = 0;
+            conn.r_ex &= ~held;
+            conn.r_sh &= ~held;
             conn.temp_r &= ~held;
             conn.stmt_r &= ~held;
             return;
         }
         for (0..max_members) |m| {
-            if ((conn.r_ex | conn.r_sh) & slotBit(m) != 0) conn.dropR(m);
+            if (held & slotBit(m) != 0) conn.dropR(m);
         }
     }
 
@@ -8915,9 +8959,30 @@ pub const Conn = struct {
     /// retried by SQLite's busy handler; holding one, the statement must
     /// not wait: `Conflict`, with a code SQLite does not retry
     /// (`refusalCode`).
-    fn statementOccWrite(conn: *Conn, m: u8, first: bool) bool {
+    ///
+    /// While it waited, or since it compared the schemas, another commit may
+    /// have ended: one that wrote m and created a table in main, whose name
+    /// the statement took for m's. SQLite sees only what changed in the
+    /// members it names. So the statement starts again, still holding its
+    /// reservations, and compares them under these (`beginWriteStatement`):
+    /// a later commit cannot write their members.
+    ///
+    /// That holds for each member the statement writes: such a commit can also
+    /// end between two reservations. SQLite takes all of a statement's own
+    /// before its first row. One that asks later is another statement, which a
+    /// function runs inside it: that one gets `Conflict`, since the function
+    /// would run twice.
+    fn statementOccWrite(conn: *Conn, m: u8, none_held: bool) bool {
+        var first = none_held;
+        // Compared again, it writes another member first than those it held.
+        if (conn.restart_r != 0 and conn.r_ex | conn.r_sh == conn.restart_r and conn.write_locked & conn.restart_r == 0) {
+            for (0..max_members) |k| if (conn.restart_r & slotBit(k) != 0) conn.dropR(k);
+            conn.restart_r = 0;
+            first = true;
+        }
         conn.acquireR(m, true, false) catch |err| {
             conn.stats.gate_refusals += 1;
+            if (conn.wait_start == 0) conn.wait_start = monotonicNs();
             conn.refused = switch (err) {
                 error.Fenced => .fenced,
                 error.Busy => if (conn.refused == .held) .held else if (first) .busy else .conflict,
@@ -8926,7 +8991,68 @@ pub const Conn = struct {
             };
             return false;
         };
+        if ((first or !fault.mutated("schema-first-only")) and conn.restarts and !conn.joined and conn.movedBeside()) {
+            conn.stats.gate_refusals += 1;
+            if (!first and conn.writers() > 1) {
+                conn.refused = .conflict;
+                return false;
+            }
+            conn.refused = .moved;
+            conn.kept_r = conn.r_ex & ~conn.temp_r;
+            return false;
+        }
+        test_delay.hit("statement-reserved");
         return true;
+    }
+
+    /// SQLite's busy handler counts each start of a statement alone. Give one
+    /// that starts again only what is left of the busy timeout (`resetTxn`
+    /// puts it back).
+    fn shortenWait(conn: *Conn) void {
+        if (conn.wait_start == 0) return;
+        const waited = (monotonicNs() - conn.wait_start) / std.time.ns_per_ms;
+        _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms -| waited) orelse std.math.maxInt(c_int));
+        conn.wait_short = true;
+    }
+
+    /// Lock-free: whether a member that this handle has not reserved has
+    /// changed since its schema was compared. SQLite compares those it writes.
+    /// One that an open statement holds stays, for this handle, as it was.
+    fn movedBeside(conn: *Conn) bool {
+        if (fault.mutated("schema-unchecked") or fault.mutated("schema-wait-unchecked")) return false;
+        const others = conn.present & ~conn.r_ex & ~conn.views_held;
+        if (others == 0) return false;
+        const p = conn.snap.?;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            var moved = false;
+            var left = others;
+            while (left != 0) : (left &= left - 1) {
+                const k = lowestSlot(left);
+                if (d.ver[k] != conn.schema_ver[k]) moved = true;
+            }
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return moved;
+        }
+    }
+
+    /// The statement that `moved` refused has ended. Whether it starts again,
+    /// for the `tries`th time: it then holds its reservations.
+    pub fn restartStatement(conn: *Conn, tries: u8) bool {
+        conn.refused = .none;
+        if (tries <= 8) {
+            conn.stats.statement_restarts += 1;
+            return true;
+        }
+        conn.refused = .moved;
+        conn.dropKept();
+        return false;
+    }
+
+    fn dropKept(conn: *Conn) void {
+        const kept = conn.kept_r;
+        conn.kept_r = 0;
+        for (0..max_members) |m| if (kept & slotBit(m) != 0) conn.dropR(m);
     }
 
     /// Set the busy timeout: the reservations' waits and SQLite's busy
@@ -8991,6 +9117,7 @@ pub const Conn = struct {
             .backpressure => c.SQLITE_LOCKED,
             // Nor a prepared transaction's hold (#403): `Busy` at once.
             .held => c.SQLITE_LOCKED,
+            .moved => c.SQLITE_LOCKED,
             // Nor a fence a statement's own death check recorded at its
             // first write: the statement recovers it and runs again
             // (#598, `Statement.step`).
@@ -9457,6 +9584,12 @@ pub const Conn = struct {
         conn.member_pause = null;
         conn.marker_extra = 0;
         conn.stmt_occ = false;
+        conn.restarts = false;
+        conn.restart_r = 0;
+        if (conn.wait_short) {
+            conn.wait_short = false;
+            _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+        }
         conn.decl_r = 0;
         conn.decl_w = 0;
         conn.cut_win = 0;
@@ -9832,6 +9965,7 @@ pub const Conn = struct {
         conn.rebuild &= ~b;
         conn.foreign[s] = null;
         conn.read_touched &= ~b;
+        conn.schema_loads = std.math.maxInt(u64);
         conn.occ_fails[s] = 0;
         conn.ckpt_skipped[s] = false;
         if (retain != .release and !fault.mutated("own-release-early")) {
@@ -10162,7 +10296,8 @@ pub const Conn = struct {
             const headers = try conn.takeCut(full);
             // A standby's dead commit is fenced instead (`deathCheck`).
             if (conn.replica or fault.mutated("solo-cut-unsettled")) return headers;
-            var left = conn.cut_solo;
+            // The death check has run for the members this handle holds.
+            var left = conn.cut_solo & ~(conn.r_ex | conn.r_sh);
             while (left != 0) : (left &= left - 1) {
                 const m = lowestSlot(left);
                 test_delay.hitm("solo-cut-m", m);
@@ -10200,6 +10335,67 @@ pub const Conn = struct {
             test_delay.hitm("pin-m", i);
         }
     }
+
+    /// Inside a transaction that has the members at the versions `cut_ver`:
+    /// compare each schema SQLite has with the file's, where the file changed
+    /// since the last time. SQLite itself compares only those of the
+    /// databases a statement uses, so it misses a new table of main that
+    /// takes a name from a store (#824). `header` is `onlyHeader` if no
+    /// commit can have ended since the transaction got its version of the
+    /// file; null makes the next check pin a set's only member again.
+    fn checkSchemas(conn: *Conn, header: ?[48]u8) Error!void {
+        if (fault.mutated("schema-unchecked")) return;
+        const moved = conn.schemasMoved();
+        const all = conn.cut_mask;
+        conn.cut_mask &= moved;
+        defer conn.cut_mask = all;
+        if (moved != 0) try conn.pinMembers(0);
+        conn.schemasChecked(header);
+    }
+
+    /// The members that changed since `schemasChecked`.
+    fn schemasMoved(conn: *Conn) u32 {
+        var moved: u32 = 0;
+        for (0..max_members) |m| {
+            if (conn.has(m) and (conn.schema_ver[m] != conn.cut_ver[m] or conn.cut_ver[m] == unknown_view)) moved |= slotBit(m);
+        }
+        if (conn.onlyHeader()) |header| if (!std.mem.eql(u8, &header, &conn.schema_hdr)) {
+            moved |= conn.present;
+        };
+        return moved;
+    }
+
+    /// The live header of a set's only member.
+    fn onlyHeader(conn: *Conn) ?[48]u8 {
+        if (@popCount(conn.present) != 1) return null;
+        return conn.firstHeader(lowestSlot(conn.present));
+    }
+
+    /// The pins compared the schemas of the members in the cut, `header` of
+    /// a set's only one read before them.
+    fn schemasChecked(conn: *Conn, header: ?[48]u8) void {
+        for (0..max_members) |m| {
+            if (conn.inCut(m)) conn.schema_ver[m] = conn.cut_ver[m];
+        }
+        conn.schema_hdr = header orelse @splat(0);
+        const loads = zova_schema_loads(conn.db.?);
+        if (loads == conn.schema_loads) return;
+        conn.schema_loads = loads;
+        conn.stats.schema_moves += 1;
+        if (!fault.mutated("statements-unexpired")) zova_expire_statements(conn.db.?);
+    }
+
+    /// Member m's schema is about to change without SQLite noticing: the next
+    /// transaction compares it again.
+    fn forgetSchema(conn: *Conn, m: usize) void {
+        if (fault.mutated("images-keep-schema")) return;
+        conn.schema_ver[m] = unknown_view;
+        conn.schema_hdr = @splat(0);
+    }
+
+    /// SQLite helpers (`zova_sqlite.c`).
+    extern fn zova_schema_loads(db: *c.sqlite3) u64;
+    extern fn zova_expire_statements(db: *c.sqlite3) void;
 
     /// Open a snapshot at the cut on every member. error.Retry: a snapshot
     /// could not open there, or a checkpoint raced the opens.
@@ -10267,6 +10463,8 @@ pub const Conn = struct {
         const m = conn.failed_open orelse return false;
         conn.failed_open = null;
         if (fault.mutated("no-attempted-heal")) return false;
+        // Its reservation admits no fence.
+        if ((conn.r_ex | conn.r_sh) & slotBit(m) != 0) return false;
         // As for a rebuild, a prepared transaction's hold does not matter:
         // nothing is written to the member.
         const exempt_was = conn.hold_exempt;
@@ -10503,6 +10701,9 @@ pub const Conn = struct {
             // An attempt that failed read each member as it was at that
             // moment, perhaps with a dead commit's schema.
             if (result) |_| {} else |_| if (conn.schemaLoads() != loads) conn.rawRead();
+            // A recovery takes and releases reservations of its own: the
+            // caller gives up those it holds first.
+            if (conn.kept_r != 0) result catch |err| if (err != error.Retry) return err;
             result catch |err| switch (err) {
                 error.Retry => {
                     if (conn.healFailedOpen()) continue;
@@ -10575,14 +10776,16 @@ pub const Conn = struct {
         try conn.execStart(start);
         conn.txn = .read;
         if (!headers) {
+            const header = conn.onlyHeader();
             try conn.pinMembers(gap_us);
-            if (fault.mutated("no-seq-check") or @atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+            if (fault.mutated("no-seq-check") or @atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return conn.schemasChecked(header);
             conn.stats.seq_retries += 1;
             return error.Retry;
         }
         test_delay.hit("snap");
         if (fault.mutated("no-snapshot-open")) return conn.pinMembers(gap_us);
         try conn.openSnapshots(gap_us);
+        try conn.checkSchemas(null);
         conn.stats.snapshot_reads += 1;
     }
 
@@ -10674,6 +10877,37 @@ pub const Conn = struct {
         test_delay.hit("schemas-settled");
     }
 
+    /// Outside any transaction, with the versions of this moment in
+    /// `cut_ver`, before a transaction that does not begin on every member:
+    /// `checkSchemas` in a read of its own. `Conflict`: a statement of an
+    /// earlier transaction is still open, and SQLite goes on reading what
+    /// that one reads, with the schemas of then; whether that is too old is
+    /// up to the caller's own check (`keepViews`). While a statement writes,
+    /// SQLite could not end that read; the schemas were checked when it
+    /// started.
+    /// Returns whether it compared them.
+    fn settleMoved(conn: *Conn) Error!bool {
+        const moved = conn.schemasMoved();
+        if (moved == 0 or conn.openWriter() != null) return false;
+        const all = conn.cut_mask;
+        conn.cut_mask = moved;
+        defer conn.cut_mask = all;
+        conn.settleSchemas() catch |err| return if (err == error.Conflict) false else err;
+        return true;
+    }
+
+    /// In a declared begin that holds its reservations, for a transaction
+    /// that runs the caller's SQL (`Footprint.any_sql`): a name without a
+    /// schema can mean a table of a member it did not declare. A commit that
+    /// ends after this comparison cannot have written a member it declared.
+    fn settleUndeclared(conn: *Conn) Error!void {
+        if (fault.mutated("schema-unchecked") or fault.mutated("schema-wait-unchecked")) return;
+        conn.kept_r = conn.r_ex | conn.r_sh;
+        defer conn.kept_r = 0;
+        conn.takeVersions();
+        _ = try conn.settleMoved();
+    }
+
     /// Drop every schema SQLite has loaded. `writable_schema=reset` does it
     /// and also turns the setting off, so the caller's is put back. While a
     /// virtual table is being connected, SQLite would only mark the schemas:
@@ -10727,8 +10961,9 @@ pub const Conn = struct {
         if (!headers) {
             try conn.execStart(start);
             conn.txn = .occ;
+            const header = conn.onlyHeader();
             try conn.pinMembers(0);
-            if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return;
+            if (@atomicLoad(u64, &conn.snap.?.seq, .seq_cst) == conn.cut_seq) return conn.schemasChecked(header);
             conn.stats.seq_retries += 1;
             return error.Retry;
         }
@@ -10736,6 +10971,7 @@ pub const Conn = struct {
         try conn.execStart(start);
         conn.txn = .occ;
         try conn.openSnapshots(0);
+        try conn.checkSchemas(null);
     }
 
     /// Begin a declared transaction: R[s] SH on each read member and EX on
@@ -10769,6 +11005,12 @@ pub const Conn = struct {
             conn.resetTxn();
             try conn.reserve(rmask, wmask);
         }
+        if (conn.any_sql) {
+            try conn.settleUndeclared();
+            // It has them, and this notes the footprint again.
+            conn.resetTxn();
+            try conn.reserve(rmask, wmask);
+        }
         // Under the reservations: a membership change that removes one of
         // these members waits for them (#295), so the footprint, computed
         // at this handle's generation, stays valid to the commit.
@@ -10780,6 +11022,11 @@ pub const Conn = struct {
         if (conn.keepViews(conn.r_ex | conn.r_sh)) return error.Conflict;
         conn.txn = .declared;
         try conn.execStart(start);
+        const all = conn.cut_mask;
+        conn.cut_mask = conn.r_ex | conn.r_sh;
+        defer conn.cut_mask = all;
+        // The reservations keep every other commit out of the footprint.
+        try conn.checkSchemas(conn.onlyHeader());
     }
 
     /// Take the declared reservations (R[s] SH for read members, EX for
@@ -10861,36 +11108,70 @@ pub const Conn = struct {
     /// the statement (`endStatement`). One that `writes` nothing, such as a
     /// `ROLLBACK` with nothing to roll back, may run over an older view: what
     /// a function in it writes is validated against that view.
+    ///
+    /// One that starts again (`restartStatement`) holds the reservations it
+    /// has, and gives them up only for a recovery.
     pub fn beginWriteStatement(conn: *Conn, writes: bool) Error!void {
+        errdefer conn.dropKept();
         if (conn.mode != .cwal or conn.role != .writer) return;
-        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
-        conn.autoCheckpoint();
+        if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return conn.dropKept();
+        if (conn.kept_r == 0) {
+            conn.wait_start = 0;
+            conn.autoCheckpoint();
+        }
         var restarts: u32 = 0;
+        var checked = fault.mutated("schema-unchecked");
+        var compared = false;
         while (true) {
             conn.resetTxn();
             conn.takeVersions();
-            if (conn.membershipStale(conn.cut_generation)) {
-                if (restarts >= 8) return error.Stale;
-                restarts += 1;
-                try conn.refreshMembers(false);
-                continue;
-            }
             const fenced = conn.cut_fence & conn.present;
-            if (fenced == 0) {
-                if (!conn.schemasStale()) break;
-                try conn.settleSchemas();
+            const stale = conn.membershipStale(conn.cut_generation);
+            if (stale or fenced != 0) {
+                if (restarts >= 8) return if (stale) error.Stale else error.Fenced;
+                restarts += 1;
+                conn.dropKept();
+                if (stale) try conn.refreshMembers(false) else try conn.recoverFence(@ctz(fenced));
                 continue;
             }
-            if (restarts >= 8) return error.Fenced;
-            restarts += 1;
-            try conn.recoverFence(@ctz(fenced));
+            // Once is enough: what changes from here on is not older than
+            // this statement, or `statementOccWrite` sees it.
+            const reload = conn.schemasStale();
+            if (!reload and (checked or conn.schemasMoved() == 0)) break;
+            const settled: Error!bool = if (reload) again: {
+                conn.settleSchemas() catch |err| break :again err;
+                break :again false;
+            } else conn.settleMoved();
+            if (settled) |done| {
+                checked = checked or !reload;
+                compared = compared or done;
+            } else |err| {
+                if (conn.kept_r == 0 or restarts >= 8) return err;
+                restarts += 1;
+                conn.dropKept();
+            }
+        }
+        // Of the other members, a commit since then may have changed both the
+        // tables and what this statement reads: it is not to miss the one and
+        // see the other. The commit compares what it reads with these.
+        if (conn.kept_r != 0 and compared and !fault.mutated("schema-later-reads")) {
+            for (0..max_members) |m| if (conn.has(m)) {
+                conn.cut_ver[m] = conn.schema_ver[m];
+            };
         }
         if (conn.keepViews(conn.present) and writes) return error.Conflict;
         conn.txn = .occ;
         conn.stmt_occ = true;
+        conn.views_held = conn.membersRead();
         // SQLite locks no read mark again for a member it holds, so the
         // statement may read these unseen.
-        conn.read_touched = if (fault.mutated("held-view-unchecked")) 0 else conn.membersRead();
+        conn.read_touched = if (fault.mutated("held-view-unchecked")) 0 else conn.views_held;
+        conn.restarts = writes;
+        conn.restart_r = conn.kept_r;
+        if (conn.kept_r != 0) conn.shortenWait();
+        // From here on it is the statement's, which releases it at its end.
+        conn.kept_r = 0;
+        test_delay.hit("statement-begun");
     }
 
     /// Whether a write statement of this handle is open in autocommit mode
@@ -10907,6 +11188,16 @@ pub const Conn = struct {
             if (c.sqlite3_stmt_busy(s) != 0 and c.sqlite3_stmt_readonly(s) == 0) return s;
         }
         return null;
+    }
+
+    /// The statements that write and have started and not ended.
+    fn writers(conn: *const Conn) usize {
+        var n: usize = 0;
+        var statement = c.sqlite3_next_stmt(conn.db, null);
+        while (statement) |s| : (statement = c.sqlite3_next_stmt(conn.db, s)) {
+            if (c.sqlite3_stmt_busy(s) != 0 and c.sqlite3_stmt_readonly(s) == 0) n += 1;
+        }
+        return n;
     }
 
     /// Any statement that has started and not ended.
@@ -11537,6 +11828,8 @@ pub const Conn = struct {
         if (@popCount(conn.hook_w) >= 2) conn.stats.cross_commits += 1;
         if (conn.hook_solo) {
             conn.stats.solo_commits += 1;
+            // This handle's own commit: its schema is still the last.
+            if (std.mem.eql(u8, &conn.schema_hdr, &conn.solo_hdr)) conn.schema_hdr = conn.onlyHeader() orelse @splat(0);
             // A solo commit carries no membership change, so the value
             // needs no page update of its own.
             if (conn.replica) @atomicStore(u64, &conn.snap.?.repl.standby_applied_k, conn.replica_k, .seq_cst);
@@ -11558,6 +11851,8 @@ pub const Conn = struct {
         for (0..max_members) |m| {
             if (w & slotBit(m) == 0) continue;
             if (bump) {
+                // This handle's own commit: its schema is still the last.
+                if (conn.schema_ver[m] == d.ver[m]) conn.schema_ver[m] += 1;
                 d.ver[m] += 1;
                 // SQLite reads its own commit from here on.
                 conn.view_ver[m] = d.ver[m];
@@ -13352,7 +13647,10 @@ pub const Conn = struct {
     /// through the page module, and truncate each member to its final size.
     fn applyImages(conn: *Conn, sc: *const Sidecar) Error!void {
         var pages: [max_members]u32 = @splat(0);
-        for (sc.members[0..sc.nmembers]) |m| pages[m.slot] = try conn.pageCount(m.slot);
+        for (sc.members[0..sc.nmembers]) |m| {
+            pages[m.slot] = try conn.pageCount(m.slot);
+            conn.forgetSchema(m.slot);
+        }
         if (!conn.page_apply_registered) {
             if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
             conn.page_apply_registered = true;
