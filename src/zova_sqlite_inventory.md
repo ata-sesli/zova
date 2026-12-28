@@ -47,8 +47,10 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3GetToken` | 186355 | online index builds (#412): `zova_sql_token`, SQLite's own tokens of a CREATE INDEX statement |
 | `sqlite3IsIdChar` | 186272 | online index builds: tells a keyword token from an operator |
 | `sqlite3Reprepare` | 148792 | `zova_prepare_again` (#654): prepare a statement again, bindings kept |
+| `sqlite3DbNameToBtree` | 192369 | `zova_schema_cookie` (#546): a schema name's b-tree |
+| `sqlite3Get4byte` (`get4byte`) | 72912 | `zova_schema_cookie`: the cookie in page 1 |
 | `sqlite3ExpirePreparedStatements(db, 1)` | 93211 | `zova_expire_statements` (#824): each statement is prepared again before its next start; one that runs goes on |
-| `sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)` | 188866 | `zova_rollback` (#837, S4 item 22): roll back every database of the connection |
+| `sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)` | 188866 | `zova_rollback` (#837, S4 item 25): roll back every database of the connection |
 | `sqlite3VdbeHalt` | 91189 | `zova_rollback`: end the statement that stands in for `ROLLBACK` |
 | `sqlite3CloseSavepoints` | 188558 | `zova_rollback`: forget the open savepoints |
 | `sqlite3OomClear` | 32331 | `zova_rollback`: clear a failed allocation, as the end of an API call does, but keep the error that the application can read |
@@ -69,6 +71,8 @@ not used: the pager's count is authoritative after writes past the end.
 | `DbPage`, `Btree`, `Pager` | | opaque handles passed to S1 functions |
 | `SQLITE_MAX_ATTACHED` | | size of the per-database truncation table |
 | `struct Schema` fields `schema_cookie`, `tblHash`, `trigHash` | 18515 | change capture: the parsed schema (S4 items 11-14) |
+| `struct MemPage` field `aData`; `BTREE_SCHEMA_VERSION` | 72433, 17218 | `zova_schema_cookie` (#546, S4 item 22) |
+| `struct sqlite3` field `init.busy` | 18719 | `zova_loading_schema` (#546, S4 item 23) |
 | `struct Schema` field `iGeneration` | 18517 | `zova_schema_loads` (#824): grows each time SQLite clears a loaded schema |
 | `struct Hash`, `HashElem`; `sqliteHashFirst`, `sqliteHashNext`, `sqliteHashData` | 15420 | change capture: iterate TEMP triggers |
 | `struct Table` fields `zName`, `pTrigger`, `pIndex`, `iPKey`, `eTabType`, `tabFlags` | 19441 | change capture: trigger order and key |
@@ -81,7 +85,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3_context` field `pFunc`; `struct FuncDef` field `funcFlags`; `SQLITE_FUNC_BUILTIN` | 24667, 18984 | TEMP writes: functions that are not SQLite's own |
 | `struct sqlite3` fields `pSavepoint`, `isTransactionSavepoint`; `struct Savepoint` fields `zName`, `pNext` | 18678, 19206 | the open savepoints (#732, S4 item 19) |
 | `struct sqlite3` fields `nChange`, `nTotalChange` | 18712 | the change counts (#659, S4 item 20) |
-| `struct sqlite3` fields `autoCommit`, `pVdbe`, `nVdbeActive`, `nVdbeRead`, `nVdbeExec` | 18678 | `zova_rollback` (#837): whether a transaction is open, and the statement counts (S4 item 22) |
+| `struct sqlite3` fields `autoCommit`, `pVdbe`, `nVdbeActive`, `nVdbeRead`, `nVdbeExec` | 18678 | `zova_rollback` (#837): whether a transaction is open, and the statement counts (S4 item 25) |
 | `struct Vdbe` fields `db`, `ppVPrev`, `pVNext`, `eVdbeState`, `readOnly`, `bIsReader`; `VDBE_RUN_STATE` | 24730, 24808 | `zova_rollback`: the statement that stands in for `ROLLBACK`; all other fields are 0 |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
@@ -210,7 +214,25 @@ S1 functions.
     schema: `OP_Transaction` (100708) compares the statement's cookie with
     the one in page 1 and has the statement compiled again on the schema that
     the images bring.
-22. `ROLLBACK` is `OP_AutoCommit` (100619): `sqlite3RollbackAll` while
+22. The schema cookie is the big-endian number at byte 40 of page 1, where
+    `sqlite3BtreeGetMeta(BTREE_SCHEMA_VERSION)` reads it. Every change of a
+    schema writes it there (`OP_SetCookie`, `sqlite3BtreeUpdateMeta`), and a
+    rollback to a savepoint restores the page. `pPage1` is set for as long as
+    the b-tree has a transaction. `sqlite3BtreeBeginTrans` (77030) reads
+    page 1 before it asks the pager for the write lock, so the page is as it
+    was when the VFS gets that request; and SQLite calls the commit hook
+    before it writes a page of the commit (`vdbeCommit`).
+23. `sqlite3InitOne` (148125) sets `init.busy` before it reads a schema and
+    clears it at its end. Only a check in test builds uses it.
+24. `SQLITE_USE_FCNTL_TRACE`, a documented build option that this file sets.
+    `OP_Init` (105692) sends `SQLITE_FCNTL_TRACE` to the file of each database
+    in the statement's `btreeMask` each time a statement with SQL text starts,
+    before it reads a page. The code generator puts a database into that mask
+    (`sqlite3VdbeUsesBtree`) with every opcode that opens its b-tree or its
+    transaction, and a trigger's databases are in the outer statement's.
+    `sqlite3_blob_open`, whose program has no SQL text, and
+    `sqlite3_backup_step` send nothing.
+25. `ROLLBACK` is `OP_AutoCommit` (100619): `sqlite3RollbackAll` while
     `autoCommit` is still 0, then `autoCommit = 1`, then `sqlite3VdbeHalt` on
     the statement itself, then `sqlite3CloseSavepoints`. `zova_rollback` makes
     the same calls in that order, with a statement of its own in
@@ -262,7 +284,7 @@ The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
   `-Dsqlite-invariants=true` (adds `SQLITE_DEBUG`; Gate A row A5), and
   `scripts/check-generated-c-sanitizers.sh`:
   - `tests/sqlite_rollback.c`: `zova_rollback` leaves the same behind as
-    `ROLLBACK`, also when any of its allocations fails (S4 item 22);
+    `ROLLBACK`, also when any of its allocations fails (S4 item 25);
   - P-R7 byte replay over E2's corpus (page sizes 4096 and 65536 by
     `auto_vacuum` none, incremental and full): after each envelope every
     page equals the source except page 1 bytes 24-27 and 92-99, and

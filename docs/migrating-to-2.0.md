@@ -76,7 +76,7 @@ processes. What `begin` does has changed:
 
 | | 1.x | 2.0 |
 | --- | --- | --- |
-| `begin` | SQLite's deferred transaction | Optimistic: waits for nothing at the start. Can fail with `Conflict` if another handle committed meanwhile |
+| `begin` | SQLite's deferred transaction | Optimistic: waits for nothing at the start. Can fail with `Conflict` if another handle has meanwhile committed to a file that the transaction used, or changed a table in any file |
 | `begin` on a pool's writer | Immediate | Optimistic, the same |
 | `beginImmediate` | Takes the write lock | Reserves every file of the set, and waits for writers that hold one |
 | A SQL write outside a transaction | Takes the write lock | Optimistic for that statement. After a `Conflict` it has done nothing; run it again |

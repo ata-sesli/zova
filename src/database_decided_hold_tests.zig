@@ -517,6 +517,38 @@ test "#833: a transaction over several files meets a decided hold and an undecid
     };
 }
 
+test "#833: releasing a hold makes a transaction depend on no other file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try initGraph(&set);
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    var other = try openWaiting(set.main);
+    defer other.deinit();
+    // Each file has recorded an outcome, so a lookup reads all of them.
+    for ([_]zova.PreparedMember{ .main, vectors, graph }, [_][:0]const u8{ "insert into t values (1)", "insert into vector_store.x values (1)", "insert into graph_store.x values (1)" }) |member, insert| {
+        try db.beginPreparable(.{ .writes = &.{member} });
+        try db.exec(insert);
+        _ = try db.prepareTransaction(late);
+        _ = try db.resolvePrepared(late, .commit);
+        if (!std.meta.eql(member, graph)) try testing.expect(try db.forgetPrepared(late));
+    }
+    try other.beginPreparable(.{ .writes = &.{graph} });
+    try other.exec("insert into graph_store.x values (100)");
+    _ = try other.prepareTransaction(one);
+    try set.dieResolving(one, .commit, "resolve-before-release");
+
+    try db.begin();
+    try db.exec("insert into graph_store.x values (2)");
+    try testing.expectEqual(@as(usize, 0), holds(&db));
+    try other.exec("insert into t values (2)");
+    try other.exec("insert into vector_store.x values (2)");
+    try db.commit();
+    try testing.expectEqual(@as(i64, 3), try count(&db, "graph_store.x"));
+    try membership.expectHealthy(&db);
+}
+
 test "#833: one statement that writes several files runs once, whichever it is refused on" {
     if (!cwal_set.available) return error.SkipZigTest;
     // The members that `one` and `two` hold: both decided, or only one.
@@ -556,6 +588,37 @@ test "#833: one statement that writes several files runs once, whichever it is r
         try testing.expectEqual(@as(i64, 1), try count(&db, "vector_store.x"));
         try testing.expectEqual(@as(i64, 1), try count(&db, "graph_store.x"));
         try membership.expectHealthy(&db);
+    }
+}
+
+test "#833: a statement that a decided hold refused notifies once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |in_transaction| {
+        errdefer std.debug.print("#833 notifies: in a transaction: {}\n", .{in_transaction});
+        var set: Set = undefined;
+        try initGraph(&set);
+        defer set.d.deinit();
+        var db = try openWaiting(set.main);
+        defer db.deinit();
+        var other = try openWaiting(set.main);
+        defer other.deinit();
+        var sub = try db.listen("messages");
+        defer sub.deinit();
+        try db.exec("create temp trigger spread after insert on main.t begin insert into graph_store.x values (zova_notify('messages', 'p')); end");
+        try other.beginPreparable(.{ .writes = &.{graph} });
+        try other.exec("delete from graph_store.x");
+        _ = try other.prepareTransaction(one);
+        try set.dieResolving(one, .commit, "resolve-before-release");
+
+        if (in_transaction) try db.begin();
+        // Outside one, a statement writes one file.
+        try db.exec(if (in_transaction) "insert into t values (1)" else "insert into graph_store.x values (zova_notify('messages', 'p'))");
+        if (in_transaction) try db.commit();
+        try testing.expectEqual(@as(usize, 0), holds(&db));
+        try testing.expectEqual(@as(i64, 1), try count(&db, "graph_store.x"));
+        var note = (try sub.tryReceive(gpa)) orelse return error.NoNotification;
+        note.deinit(gpa);
+        try testing.expect(try sub.tryReceive(gpa) == null);
     }
 }
 

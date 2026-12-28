@@ -2,6 +2,8 @@
 
 const Database = @import("zova.zig").Database;
 const Notification = @import("zova.zig").Notification;
+const NotificationSubscription = @import("zova.zig").NotificationSubscription;
+const Pool = @import("pool.zig").Pool;
 const std = @import("std");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
@@ -424,4 +426,300 @@ test "a begin drops what a rollback outside Zova's statements left pending" {
     try db.notify("messages", "kept");
     try db.commit();
     try expectDelivered(&sub, &.{"kept"});
+}
+
+/// A handle that has `t` with row 1, and a subscription to its messages.
+/// Without a file it is in memory: no commit protocol.
+const Single = struct {
+    tmp: std.testing.TmpDir,
+    db: Database,
+    sub: NotificationSubscription,
+
+    fn init(self: *Single, in_memory: bool) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        self.db = if (in_memory) try Database.createMemory() else try Database.create(try testingDbPath(&path_buffer, self.tmp.sub_path[0..], "single.zova"));
+        errdefer self.db.deinit();
+        try self.db.exec("create table t(id integer primary key); insert into t values (1); create table u(x); insert into u values (1), (2)");
+        try self.db.exec("create trigger told after insert on t when new.id >= 100 begin select zova_notify('messages', 'trigger ' || new.id); end");
+        self.sub = try self.db.listen("messages");
+    }
+
+    fn deinit(self: *Single) void {
+        self.sub.deinit();
+        self.db.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// Run each text and expect what it alone delivered.
+    fn run(steps: []const Step) !void {
+        for ([_]bool{ false, true }) |in_memory| {
+            var s: Single = undefined;
+            try s.init(in_memory);
+            defer s.deinit();
+            for (steps) |step| {
+                errdefer std.debug.print("in memory {}: [{s}]\n", .{ in_memory, step.sql });
+                const failed = if (s.db.exec(step.sql)) false else |_| true;
+                try std.testing.expectEqual(step.fails, failed);
+                try expectDelivered(&s.sub, step.delivers);
+            }
+        }
+    }
+
+    const Step = struct { sql: [:0]const u8, delivers: []const []const u8 = &.{}, fails: bool = false };
+};
+
+test "a single write delivers its notifications when it is saved, and none if it fails" {
+    try Single.run(&.{
+        .{ .sql = "insert into t select 2 where zova_notify('messages', 'saved')", .delivers = &.{"saved"} },
+        // The second row violates the key after both have notified.
+        .{ .sql = "insert into t select x from (select 5 x union all select 1) where zova_notify('messages', 'lost ' || x)", .fails = true },
+        .{ .sql = "insert or rollback into t select 1 where zova_notify('messages', 'lost')", .fails = true },
+        .{ .sql = "insert or ignore into t select 1 where zova_notify('messages', 'nothing to do')", .delivers = &.{"nothing to do"} },
+        .{ .sql = "create table made as select zova_notify('messages', 'made') n", .delivers = &.{"made"} },
+        .{ .sql = "create temp table own as select zova_notify('messages', 'temp') n", .delivers = &.{"temp"} },
+        // A trigger, one row and many.
+        .{ .sql = "insert into t values (100)", .delivers = &.{"trigger 100"} },
+        .{ .sql = "insert into t values (101), (102)", .delivers = &.{ "trigger 101", "trigger 102" } },
+        .{ .sql = "insert into t values (103), (1)", .fails = true },
+        // Each statement of one text on its own.
+        .{ .sql = "insert into t values (104); insert into t values (105), (1)", .delivers = &.{"trigger 104"}, .fails = true },
+        // Nothing stays behind.
+        .{ .sql = "select 1" },
+        .{ .sql = "select zova_notify('messages', 'query')", .delivers = &.{"query"} },
+    });
+}
+
+test "a query outside a transaction still delivers at once" {
+    var s: Single = undefined;
+    try s.init(false);
+    defer s.deinit();
+    var query = try s.db.prepare("select zova_notify('messages', 'row ' || x) from u");
+    defer query.deinit();
+    try std.testing.expectEqual(.row, try query.step());
+    try expectDelivered(&s.sub, &.{"row 1"});
+    // A write inside the query's loop has its own.
+    try s.db.exec("insert into t values (100)");
+    try expectDelivered(&s.sub, &.{"trigger 100"});
+    try std.testing.expectError(error.Constraint, s.db.exec("insert into t values (101), (1)"));
+    try expectDelivered(&s.sub, &.{});
+    try std.testing.expectEqual(.row, try query.step());
+    try expectDelivered(&s.sub, &.{"row 2"});
+    try std.testing.expectEqual(.done, try query.step());
+    try expectDelivered(&s.sub, &.{});
+}
+
+test "a write with rows left delivers when it ends" {
+    const End = enum { done, reset, finalize };
+    for ([_]bool{ false, true }) |in_memory| for (std.enums.values(End)) |end| {
+        errdefer std.debug.print("{t}, in memory {}\n", .{ end, in_memory });
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        var write = try s.db.prepare("insert into t values (100), (101) returning id, zova_notify('messages', 'returned')");
+        {
+            defer if (end != .finalize) write.deinit();
+            try std.testing.expectEqual(.row, try write.step());
+            try expectDelivered(&s.sub, &.{});
+            // A query beside it changes nothing.
+            try s.db.exec("select zova_notify('messages', 'query')");
+            try expectDelivered(&s.sub, &.{"query"});
+            switch (end) {
+                .done => {
+                    try std.testing.expectEqual(.row, try write.step());
+                    try expectDelivered(&s.sub, &.{});
+                    try std.testing.expectEqual(.done, try write.step());
+                },
+                .reset => try write.reset(),
+                .finalize => try write.finalize(),
+            }
+        }
+        var n: usize = 0;
+        while (try s.sub.tryReceive(std.testing.allocator)) |note| : (n += 1) @constCast(&note).deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 4), n);
+        // Once: running it again is a new write.
+        try s.db.exec("select 1");
+        try expectDelivered(&s.sub, &.{});
+    };
+}
+
+test "a write with rows left that a transaction takes over delivers with it" {
+    for ([_]bool{ false, true }) |in_memory| for ([_]bool{ false, true }) |sql_text| for ([_]bool{ false, true }) |commit| {
+        errdefer std.debug.print("in memory {}, sql text {}, commit {}\n", .{ in_memory, sql_text, commit });
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        var write = try s.db.prepare("insert into t values (100) returning id");
+        defer write.deinit();
+        try std.testing.expectEqual(.row, try write.step());
+        if (sql_text) try s.db.exec("begin") else try s.db.begin();
+        try std.testing.expectEqual(.done, try write.step());
+        try expectDelivered(&s.sub, &.{});
+        if (!sql_text) try s.db.notify("messages", "own");
+        try s.db.exec("savepoint a; release a");
+        try expectDelivered(&s.sub, &.{});
+        if (sql_text) try s.db.exec(if (commit) "commit" else "rollback") else if (commit) try s.db.commit() else try s.db.rollback();
+        try expectDelivered(&s.sub, if (!commit) &.{} else if (sql_text) &.{"trigger 100"} else &.{ "trigger 100", "own" });
+        try s.db.notify("messages", "now");
+        try expectDelivered(&s.sub, &.{"now"});
+    };
+}
+
+test "a write beside one with rows left delivers when both are saved" {
+    for ([_]bool{ false, true }) |in_memory| {
+        errdefer std.debug.print("in memory {}\n", .{in_memory});
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        var write = try s.db.prepare("insert into t values (100) returning id");
+        defer write.deinit();
+        try std.testing.expectEqual(.row, try write.step());
+        try s.db.exec("insert into t values (101)");
+        // It fails alone: the other two go on.
+        try std.testing.expectError(error.Constraint, s.db.exec("insert into t values (102), (1)"));
+        try expectDelivered(&s.sub, &.{});
+        try write.reset();
+        try expectDelivered(&s.sub, &.{ "trigger 100", "trigger 101" });
+        // SQLite rolls back both.
+        try s.db.exec("delete from t where id >= 100");
+        try std.testing.expectEqual(.row, try write.step());
+        try std.testing.expectError(error.Constraint, s.db.exec("insert or rollback into t select 1 where zova_notify('messages', 'lost')"));
+        write.reset() catch {};
+        try expectDelivered(&s.sub, &.{});
+        try std.testing.expectEqual(@as(i64, 0), try count(&s.db, "select count(*) from t where id >= 100"));
+    }
+}
+
+test "a write on a pool's handle delivers to every subscriber once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "pool.zova");
+    {
+        var db = try Database.create(db_path);
+        defer db.deinit();
+        try db.exec("create table t(id integer primary key); insert into t values (1)");
+    }
+    const pool = try Pool.open(std.testing.allocator, db_path, .{ .writer_count = 2 });
+    defer pool.deinit() catch {};
+    const a = try pool.acquireWriter(null);
+    defer pool.release(a);
+    const b = try pool.acquireWriter(null);
+    defer pool.release(b);
+    var first = try a.listen("messages");
+    defer first.deinit();
+    var second = try b.listen("messages");
+    defer second.deinit();
+    try std.testing.expectError(error.Constraint, a.exec("insert into t select 1 where zova_notify('messages', 'lost')"));
+    try a.exec("insert into t select 2 where zova_notify('messages', 'saved')");
+    try b.exec("insert into t select 3 where zova_notify('messages', 'too')");
+    try expectDelivered(&first, &.{ "saved", "too" });
+    try expectDelivered(&second, &.{ "saved", "too" });
+}
+
+fn count(db: *Database, sql: [:0]const u8) !i64 {
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    _ = try stmt.step();
+    return stmt.columnInt64(0);
+}
+
+/// `run(sql)`: 1, or 0 if it failed. `fail()`: an error.
+fn runSql(context: ?*sqlite.c.sqlite3_context, _: c_int, argv: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+    const db: *Database = @ptrCast(@alignCast(sqlite.c.sqlite3_user_data(context)));
+    const text: [*:0]const u8 = @ptrCast(sqlite.c.sqlite3_value_text(argv[0]));
+    db.exec(std.mem.span(text)) catch return sqlite.c.sqlite3_result_int(context, 0);
+    sqlite.c.sqlite3_result_int(context, 1);
+}
+
+test "a write that succeeds beside one that was rolled back delivers" {
+    const End = enum { step, reset, finalize };
+    for ([_]bool{ false, true }) |in_memory| for (std.enums.values(End)) |end| for ([_]bool{ false, true }) |by_query| {
+        errdefer std.debug.print("{t}, in memory {}, by a query {}\n", .{ end, in_memory, by_query });
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(s.db.sqlite_db.handle, "no_memory", 0, sqlite.c.SQLITE_UTF8, null, noMemory, null, null, null));
+        var write = try s.db.prepare("insert into t values (100) returning id");
+        {
+            defer if (end != .finalize) write.deinit();
+            try std.testing.expectEqual(.row, try write.step());
+            // Either rolls back everything.
+            if (by_query)
+                try std.testing.expectError(error.NoMemory, s.db.exec("select no_memory() from u"))
+            else
+                try std.testing.expectError(error.Constraint, s.db.exec("insert or rollback into t values (1)"));
+            try expectDelivered(&s.sub, &.{});
+            try s.db.exec("insert into t values (101)");
+            // It reports its own loss.
+            switch (end) {
+                .step => if (write.step()) |_| {} else |_| {},
+                .reset => write.reset() catch {},
+                .finalize => write.finalize() catch {},
+            }
+        }
+        // What is delivered is what is saved.
+        try std.testing.expectEqual(@as(i64, 0), try count(&s.db, "select count(*) from t where id = 100"));
+        const kept = try count(&s.db, "select count(*) from t where id = 101") == 1;
+        try std.testing.expect(kept or end == .step);
+        try expectDelivered(&s.sub, if (kept) &.{"trigger 101"} else &.{});
+        try s.db.exec("insert into t values (102)");
+        try expectDelivered(&s.sub, &.{"trigger 102"});
+    };
+}
+
+test "a statement that fails in a transaction does not take back its notifications" {
+    for ([_]bool{ false, true }) |in_memory| {
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        try s.db.begin();
+        try std.testing.expectError(error.Constraint, s.db.exec("insert into t values (100), (1)"));
+        try s.db.exec("savepoint s");
+        try std.testing.expectError(error.Constraint, s.db.exec("insert into t values (101), (1)"));
+        try s.db.exec("rollback to s");
+        try expectDelivered(&s.sub, &.{});
+        try s.db.commit();
+        try expectDelivered(&s.sub, &.{"trigger 100"});
+    }
+}
+
+fn noMemory(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+    sqlite.c.sqlite3_result_error_nomem(context);
+}
+
+fn fail(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+    sqlite.c.sqlite3_result_error(context, "failed", -1);
+}
+
+test "a write that a function runs delivers if it is saved" {
+    for ([_]bool{ false, true }) |in_memory| {
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        const handle = s.db.sqlite_db.handle;
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(handle, "run", 1, sqlite.c.SQLITE_UTF8, &s.db, runSql, null, null, null));
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(handle, "fail", 0, sqlite.c.SQLITE_UTF8, null, fail, null, null, null));
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_function_v2(handle, "no_memory", 0, sqlite.c.SQLITE_UTF8, null, noMemory, null, null, null));
+        const steps = [_]Single.Step{
+            // In a query, each write is on its own.
+            .{ .sql = "select run('insert into t values (100)'), run('insert into t values (101), (1)')", .delivers = &.{"trigger 100"} },
+            .{ .sql = "select run('insert into t values (102)'), fail()", .delivers = &.{"trigger 102"}, .fails = true },
+            // SQLite rolls back nothing: the query reads no table.
+            .{ .sql = "select run('insert into t values (106)'), no_memory()", .delivers = &.{"trigger 106"}, .fails = true },
+            // In a write, it is a part of that.
+            .{ .sql = "insert into u select run('insert into t values (103)')", .delivers = &.{"trigger 103"} },
+            .{ .sql = "insert into u select run('insert into t values (104), (1)') + 0 * zova_notify('messages', 'outer')", .delivers = &.{"outer"} },
+            .{ .sql = "insert into u select run('insert into t values (105)') + fail()", .fails = true },
+        };
+        for (steps) |step| {
+            errdefer std.debug.print("in memory {}: [{s}]\n", .{ in_memory, step.sql });
+            const failed = if (s.db.exec(step.sql)) false else |_| true;
+            try std.testing.expectEqual(step.fails, failed);
+            try expectDelivered(&s.sub, step.delivers);
+        }
+        // Delivered is what was saved.
+        try std.testing.expectEqual(@as(i64, 4), try count(&s.db, "select count(*) from t where id >= 100"));
+    }
 }
