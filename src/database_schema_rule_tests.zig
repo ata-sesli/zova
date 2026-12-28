@@ -632,6 +632,40 @@ test "#546 a write that a dead commit makes run again notifies once" {
     }
 }
 
+test "#546 a write whose rows the caller has notifies only if it is saved, whenever another handle dies" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var saved: usize = 0;
+    var broken: usize = 0;
+    var at: u64 = 1;
+    while (at < 2000) : (at += 1) {
+        errdefer std.debug.print("killed at {d}\n", .{at});
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        var sub = try set.a.listen("messages");
+        defer sub.deinit();
+        var write = try set.a.sqlite_db.prepare("insert into vector_store.v select zova_notify('messages', 'p') from (select count(*) from r) returning x");
+        defer write.deinit();
+        try testing.expectEqual(.row, try write.step());
+        var buf: [24]u8 = undefined;
+        var dead = try cwal_child.spawn(Dead.child, .{ .partial, set.main, null, try std.fmt.bufPrintSentinel(&buf, "{d}", .{at}, 0) }, .{ .stderr = .ignore });
+        const finished = try cwal_child.outcome(&dead) == .finished;
+        const kept = if (write.step()) |step| step == .done else |err| failed: {
+            if (err != error.CommitSetBroken and err != error.Conflict and err != error.Busy) return err;
+            if (err == error.CommitSetBroken) broken += 1;
+            break :failed false;
+        };
+        try testing.expectEqual(@as(usize, @intFromBool(kept)), try received(&sub));
+        if (kept) saved += 1;
+        // Another attempt goes through.
+        if (!kept) try set.a.exec("insert into vector_store.v values (1)");
+        try testing.expectEqual(@as(i64, 1), try number(&set.b, "select count(*) from vector_store.v"));
+        if (finished) break;
+    }
+    std.debug.print("{d} points, saved at {d}, broken at {d}\n", .{ at - 1, saved, broken });
+    try testing.expect(at > 10 and saved != 0 and broken != 0);
+}
+
 test "#546 mutation returning-unsettled: insert ... returning fails beside a dead commit" {
     if (!cwal_set.available) return error.SkipZigTest;
     setMutation("returning-unsettled");
