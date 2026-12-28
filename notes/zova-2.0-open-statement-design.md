@@ -492,8 +492,11 @@ the write transaction that was open before the call is gone:
    starts on the handle, so a second query in the same function fails too. When
    the outermost step returns, everything is rolled back.
 
-Before step 2, Zova notes whose transaction it was: the caller's, or that of the
-write alone. After step 2, autocommit no longer tells that. A single write would
+Before step 2, Zova notes whose transaction it was: the caller's, that of a Zova
+call (D3), or that of the write alone. The answer comes from the state *before*
+the call that failed: when SQLite has rolled back by itself, autocommit is
+already on again when the check runs, and asking then would always say "not the
+caller's". After step 2, autocommit no longer tells that. A single write would
 look like a transaction of the caller, and a program that never called `begin`
 would get `Conflict` until a `rollback()`. While a rollback is owed, everything
 that asks for the caller's transaction gets the noted answer. The first note
@@ -554,7 +557,8 @@ Zova rolls everything back by itself in several places, and each place notes
 something else. There will be one function, `loseAll`, and every such place
 calls it:
 
-1. It notes whose transaction it was (D2), and if a write is running and waits
+1. It notes whose transaction it was, from the state before the failing call
+   (D2), and if a write is running and waits
    for its function, it stops that write (D2).
 2. It marks every open write as lost. The mark is in the statement itself
    (`zova_writes_lost`, from branch 21e0ad86), needs no memory, and can't miss
@@ -581,6 +585,14 @@ transaction: step, reset, finalize, the opening, reopening and closing of a
 blob, and preparing a statement. It runs on **every** way out of `stepUnheld`,
 also the early ones.
 
+**Three owners.** The transaction can be the caller's (`begin` or `savepoint`),
+that of a single statement, or that of a Zova call that began it for itself:
+`kvPut`, `putObject`, `withSavepoint` and others outside a transaction
+(`TransactionOwner.call`). Only for the first one step 4 applies. A call that
+loses its own transaction returns its error, and the handle is usable at once.
+Measured on main ddc7d461, with failed allocations and I/O errors in `kvPut`,
+`putObject` and `withSavepoint`: the next write is right every time. That stays.
+
 **What the caller asked for** isn't a loss, and the check has to tell these
 apart. The result code alone doesn't do that: a refused commit and `or rollback`
 are both a constraint for the engine.
@@ -588,6 +600,7 @@ are both a constraint for the engine.
 | What ended the transaction | How it is recognised | After it, on files |
 | --- | --- | --- |
 | `rollback` by the caller, a `commit` that succeeds | the statement ends the transaction and succeeds | nothing is lost |
+| `rollback` by the caller that fails although the transaction is gone (not seen yet) | the statement is a `rollback`, and none is open after it | the caller's own end: no `Conflict` after it |
 | `or rollback`, `RAISE(ROLLBACK)` | a constraint, and the statement isn't one that ends a transaction | in a transaction SQLite's rule; outside one, every open write says `Conflict` (decision 1) |
 | a commit hook of the program refuses | `SQLITE_CONSTRAINT_COMMITHOOK`, and neither the commit protocol nor change tracking has refused | SQLite's rule |
 | `commit` or `release` fails for any other reason, and the transaction is gone: Zova refuses it (`Busy`, `CommitSetBroken`, `ReplicationBackpressure`), an I/O error, no memory | the statement ends the transaction, fails, and none is open after it | the call returns its own error, then `Conflict` until `rollback()` (#866, decisions 5 and 6) |
@@ -731,8 +744,9 @@ whether the savepoint of the call was open all the time.
 
 `withSavepoint` therefore notes how deep its savepoint is, that is how many are
 open with it, whatever their names. While the callback runs, every statement that
-releases a savepoint or ends the transaction records the lowest depth that was
-reached. If that is ever lower than the savepoint's own depth, the savepoint has
+releases a savepoint, rolls back to one or ends the transaction records the
+lowest depth that was reached. `rollback to` an outer savepoint ends the ones
+above it too. If that is ever lower than the savepoint's own depth, the savepoint has
 ended, whatever is open now. The note is on the stack of the call, as the list
 of running steps is, so it needs no memory. Calls inside each other each have
 their own.
@@ -741,7 +755,8 @@ their own.
 | --- | --- |
 | left the savepoint open all the time | as today |
 | released its own `s`, or ended the transaction, also if it opened another `s` since | nothing is undone or released, and the caller's `s` isn't touched. The call returns the error that it returns today when no outer `s` exists ("no such savepoint"), also if the callback succeeded |
-| left another `s` open on top | on failure, everything down to its own is undone; on success, everything down to its own is released. It repeats the statement until the depth is reached |
+| left another `s` open on top | the upper ones of that name are released first, one `release` for each, until its own is the uppermost; then one `rollback to` and one `release` on failure, one `release` on success. (`rollback to` keeps the savepoint that it goes back to, so repeating it never gets deeper) |
+| lost the transaction (D3) | the loss wins: `Conflict` on files, although the savepoint is gone too, so that the caller knows that it can try again |
 
 If the callback fails *and* has released its own `s`, the call returns that same
 error and not the callback's: the callback's own error would say that everything
@@ -847,7 +862,7 @@ write fails, 16 left trigram rows changed before and none did with it. The other
 | | Mutation | Must fail |
 | --- | --- | --- |
 | D1 | the check is skipped; it looks only at the innermost step; it is skipped inside a transaction; the trigram entry covers the caller's functions too; a trigram function under a function's query is exempt | 2, and one test for each |
-| D2 | the write isn't stopped; it is stopped but may commit; a single write counts as the caller's transaction; opening a blob, preparing or a direct call isn't checked | 3 |
+| D2 | the write isn't stopped; it is stopped but may commit; a single write counts as the caller's transaction, or a call's own transaction does; opening a blob, preparing or a direct call isn't checked | 3 |
 | D3 | only one open write is marked; the early way out doesn't look; a refused commit counts as asked for; the hidden read is cleared before the owed rollback has run | findings 9 and 10, #866, a loss in a function of a query |
 | D4 | the four of branch 21e0ad86 | its tests |
 | D5 | markers are cleared without a transaction; a hidden read counts as one; `release` passes no name | #855, also beside a query; finding 10 |
@@ -876,7 +891,9 @@ existing benchmark against main, on one-row writes and short queries.
   together" comes from the branch; one sentence says that raw SQLite calls
   aren't checked. "When a failed call takes the transaction with it" no longer
   leaves out a commit that fails, and the table of errors says what follows a
-  `Busy` from `commit()`.
+  `Busy` from `commit()`. "When a prepare fails" says that `rollback()` comes
+  first, before the prepare is repeated, and before `preparedOutcome` if that is
+  refused in this state too.
 - `include/zova_plugin.h` and `include/zova.h` stay as they are.
 - Release note, one line: "An SQL function can no longer write or begin or end a
   transaction on the handle whose write is calling it; the call fails with
@@ -929,5 +946,5 @@ is answered by the refusal.
 
 One change, in this order, so that each step can be tested: D3 and D2 with the
 parts of D4 that mark statements; D4; D1; D5; D7; D6; D8. The verification
-session checked this design at 5b3428f8 and asked for the changes to D1, D2, D3,
-D5, D6 and D8 that are in it now.
+session checked this design at 5b3428f8 and at c180b7a7. Its points are in it,
+and it has no objection.
