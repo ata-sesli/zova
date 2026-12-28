@@ -1214,7 +1214,9 @@ statements, `begin`, `beginImmediate`, Zova's own calls such as `putObject`,
 `beginPreparable`, also for a member it only reads, bind, unbind, split,
 `vacuum`, disabling replication, and `forgetPrepared`. The holds of a
 transaction with no recorded outcome stay, and refuse the write at once as
-before. Two cases still return `Busy`:
+before. Only if a process also died inside a commit on the same files, the
+write settles that commit first, and may wait for another writer of those
+files up to the busy timeout. Two cases still return `Busy`:
 
 - In a transaction that began before the outcome was recorded, the write
   stays `Busy`. So it can in one that began later, if the process died in the
