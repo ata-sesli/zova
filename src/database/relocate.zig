@@ -61,6 +61,39 @@ pub const Relocation = struct {
         return error.CommitSetNeedsRepair;
     }
 
+    /// The detail of an open that the engine refused before `verify`, because
+    /// a moved store has the recorded path of one that the call does not
+    /// name: two members with one file. False, and no detail, without one.
+    pub fn sharedPathDetail(self: *const Relocation, main_path: [:0]const u8, members: []const [:0]u8) bool {
+        for (self.moves) |move| {
+            const file = idOf(move.path) orelse continue;
+            var users: usize = 0;
+            for (members) |path| if (idOf(path)) |id| {
+                if (id.same(file)) users += 1;
+            };
+            if (users < 2) continue;
+            self.takenDetail(main_path, move) catch filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" is now at {s}, the recorded path of another store of this set, and this call does not name that one; nothing was changed. " ++ name_it, .{ move.kind.role(), move.name, move.path });
+            return true;
+        }
+        return false;
+    }
+
+    const name_it = "Name it with its present path in the same call. If its file is lost, first move this one, with its -wal and -zwal files, to a name that no store had";
+
+    /// Names the other store, if main's file, without its WAL, lists it.
+    fn takenDetail(self: *const Relocation, main_path: [:0]const u8, move: StoreMove) !void {
+        var db = try cwal_set.openImmutable(main_path);
+        defer db.deinit();
+        var rows = try bound_stores.loadBoundStoreRows(allocator, &db);
+        defer rows.deinit(allocator);
+        for (rows.items) |*row| {
+            if (named(self, row) or !try atRecordedPath(move, row.path)) continue;
+            filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" is now at {s}, where the {s} \"{s}\" was, and this call does not name the {s} \"{s}\"; nothing was changed. " ++ name_it, .{ move.kind.role(), move.name, move.path, row.kind.role(), row.name, row.kind.role(), row.name });
+            return;
+        }
+        return error.BoundStoreNotFound;
+    }
+
     /// Bit i: nothing shows that the file of `moves[i]` is the newest copy.
     pub fn unproven(self: *const Relocation) u32 {
         var bits: u32 = 0;
@@ -333,13 +366,19 @@ const Misplaced = struct {
     fn add(self: *Misplaced, wal: []const u8, owner: *const bound_stores.BoundStoreRow, place: []const u8, at_place: Place) void {
         self.count += 1;
         if (self.listed + 1 != self.count) return;
-        const args = .{ wal, owner.kind.role(), owner.name, place };
-        const what = "{s} holds commits of the {s} \"{s}\" and belongs at {s}";
+        const store = .{ wal, owner.kind.role(), owner.name };
+        const args = store ++ .{place};
+        const what = "{s} holds commits of the {s} \"{s}\"";
+        const whole = what ++ " and belongs at {s}";
         const room = self.text[self.len..];
         const entry = switch (at_place) {
-            .free => std.fmt.bufPrint(room, what ++ ". ", args),
-            .unknown => std.fmt.bufPrint(room, what ++ ", but a file with commits is there, and nothing shows whose they are: keep that file, and find its store before you relocate, or its commits can be missing. ", args),
-            .same_store => std.fmt.bufPrint(room, what ++ ", but a file with commits of that store is there too: keep both, and leave the newer one there. ", args),
+            .free => std.fmt.bufPrint(room, whole ++ ". ", args),
+            .unknown => std.fmt.bufPrint(room, whole ++ ", but a file with commits is there, and nothing shows whose they are: keep that file, and find its store before you relocate, or its commits can be missing. ", args),
+            .same_store => std.fmt.bufPrint(room, whole ++ ", but a file with commits of that store is there too: keep both, and leave the newer one there. ", args),
+        } catch switch (at_place) {
+            // Long paths: the place is beside the store's file.
+            .free => std.fmt.bufPrint(room, what ++ ". ", store),
+            .unknown, .same_store => std.fmt.bufPrint(room, what ++ "; another file with commits is at its place: keep both. ", store),
         } catch return;
         self.len += entry.len;
         self.listed += 1;
@@ -347,7 +386,8 @@ const Misplaced = struct {
 
     fn refuse(self: *const Misplaced) Error!void {
         if (self.count == 0) return;
-        filesystem.setDetail(error.CommitSetNeedsRepair, "{d} WAL {s} not beside the file of {s}; nothing was changed. {s}{s}Put each at its place without overwriting a file, then relocate the stores again", .{ self.count, if (self.count == 1) "file is" else "files are", if (self.count == 1) "its store" else "their stores", self.text[0..self.len], if (self.listed < self.count) "The names of the others do not fit in this message. " else "" });
+        const left = if (self.listed == self.count) "" else if (self.listed == 0) "The paths are too long for this message. " else "The names of the others do not fit in this message. ";
+        filesystem.setDetail(error.CommitSetNeedsRepair, "{d} WAL {s} not beside the file of {s}; nothing was changed. {s}{s}Put each at its place, beside its store's file, without overwriting a file, then relocate the stores again", .{ self.count, if (self.count == 1) "file is" else "files are", if (self.count == 1) "its store" else "their stores", self.text[0..self.len], left });
         return error.CommitSetNeedsRepair;
     }
 };

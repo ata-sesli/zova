@@ -670,7 +670,7 @@ const Renamed = struct {
     /// Rename what `suffix` names of every store, as the user does: all of
     /// them at once.
     fn rename(self: *Renamed, suffix: []const u8, back: bool) !void {
-        var buffers: [2][64]u8 = undefined;
+        var buffers: [2][512]u8 = undefined;
         for ([_]bool{ true, false }) |away| for (self.names, 0..) |name, i| {
             const own = try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ name[if (away == back) 1 else 0], suffix });
             const between = try std.fmt.bufPrint(&buffers[1], "between{d}{s}", .{ i, suffix });
@@ -1150,6 +1150,38 @@ test "#827 the message names the place of every misplaced WAL" {
     defer renamed.set.deinit();
     try renamed.rename("", false);
     for ([_][]const u8{ "3 WAL files are not", "object_store \"default\" and belongs at ", "vector_store \"images\" and belongs at ", "object_store \"more\" and belongs at " }) |text| try renamed.expectRefused(text);
+}
+
+test "#827 long paths: the message still names a misplaced WAL and its store" {
+    // Windows allows no path that long.
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    const deep = @as([200]u8, @splat('d')) ++ "/" ++ @as([200]u8, @splat('e'));
+    const names = [_][2][]const u8{ .{ "objects.zova", deep ++ "/o.zova" }, .{ "stores/images.zova", "stores/images.zova" }, .{ "more.zova", deep ++ "/m.zova" } };
+    var renamed = try Renamed.init(&names, false, 2);
+    defer renamed.set.deinit();
+    try renamed.set.tmp.dir.createDirPath(testing.io, deep);
+    try renamed.rename("", false);
+    try renamed.set.rename("objects.zova-wal", deep ++ "/m.zova-wal");
+    try renamed.set.rename("more.zova-wal", deep ++ "/o.zova-wal");
+    for ([_][]const u8{ "2 WAL files are not", "o.zova-wal holds commits of the object_store \"more\"" }) |text| try renamed.expectRefused(text);
+}
+
+test "#827 a store has the recorded path of one that the call does not name" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ true, false }) |snapshot| {
+        errdefer std.debug.print("replicated {}, snapshot {}\n", .{ replicated, snapshot });
+        const names = [_][2][]const u8{ .{ "objects.zova", "more.zova" }, .{ "stores/images.zova", "stores/images.zova" }, .{ "more.zova", "m.zova" } };
+        var renamed = try Renamed.init(&names, replicated, 2);
+        defer renamed.set.deinit();
+        try renamed.renameAll(false);
+        if (!snapshot) try renamed.set.tmp.dir.deleteFile(testing.io, "main.zova-cwal-snap");
+        renamed.count = 2;
+        try renamed.expectRefused("and this call does not name the object_store \"more\"; nothing was changed. Name it with its present path");
+        renamed.count = 3;
+        if (!snapshot) continue;
+        try renamed.relocate("");
+        try renamed.expectWhole(2);
+    };
 }
 
 test "#827 nothing shows whose WAL is at a name that no store had: the file is not blamed, or the result says so" {
