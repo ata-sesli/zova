@@ -109,7 +109,7 @@ pub fn relocateStoresCommand(
     return ExitCode.ok;
 }
 
-const unproven_message = "nothing shows that this file is the newest copy of the store; if an older copy exists elsewhere, compare them before writing";
+const unproven_message = "nothing shows that this file is the newest copy of the store; if an older copy exists elsewhere, compare them before writing, and check that a -wal or -zwal file beside it is its own";
 
 fn writeRelocateStoresSuccess(stdout: *std.Io.Writer, parsed: RelocateStoresArgs, moves: []const zova.StoreMove, result: zova.RelocateResult) !void {
     switch (parsed.format) {

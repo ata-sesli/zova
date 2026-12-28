@@ -2377,8 +2377,9 @@ typedef struct zova_store_move {
  * that the CWAL set whose main file is path opens again. Every store that is
  * missing must be in moves, and no other handle may have the set open
  * (ZOVA_BUSY). The call does not move, copy or delete a file; a store's
- * "-wal" file, or "-zwal" with replication enabled, must be beside its new
- * file if it has one. Calling it again with the same moves changes nothing.
+ * "-wal" and "-zwal" files, those of the two that it has, must be beside its
+ * new file. Calling it again with the same moves changes nothing. A new path
+ * can be the recorded path of another store in moves.
  *
  * The present path of a store may be given too: that accepts a file which
  * was changed or replaced outside Zova, for which an open fails with
@@ -2390,8 +2391,10 @@ typedef struct zova_store_move {
  * path, and no other database uses that file. ZOVA_MEMBER_OWNED: the store
  * would still be shared with the database that this one is a file copy of.
  * ZOVA_COMMIT_SET_NEEDS_REPAIR: commits were left behind at the recorded
- * path, a crash interrupted a commit, a file is an older copy, or a file that
- * was changed has a WAL with commits beside it.
+ * path, a crash interrupted a commit, a file is an older copy, a file that
+ * was changed has a WAL with commits beside it, a WAL with commits is known
+ * to be another store's, or a store has the recorded path of another one and
+ * the WAL with commits there is not known to be its own.
  * ZOVA_BUSY also while a prepared transaction holds main.
  * ZOVA_REPLICATION_STANDBY for a standby; ZOVA_MIGRATION_REQUIRED for a
  * database without CWAL, which must be migrated first. The message says what to do. A
@@ -2400,7 +2403,8 @@ typedef struct zova_store_move {
  * out_unproven (may be NULL): bit i is set when nothing shows that the file
  * of moves[i] is the newest copy of its store. An older copy that only
  * commits of that store alone followed is not refused, and those commits are
- * then missing.
+ * then missing. Nor is a WAL of another store at a path that no store had, if
+ * nothing is known about it; its commits are then in the wrong store.
  */
 typedef struct zova_database_relocate_stores_request {
     const char *path;

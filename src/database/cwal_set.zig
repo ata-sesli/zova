@@ -1145,6 +1145,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
                 if (index) |n| if (unwritableSideFilesDetail(mapError(err), members.paths[n])) return mapError(err);
             }
             if (err == error.ProtocolViolation) {
+                if (relocation) |r| if (r.sharedPathDetail(path, members.paths[0..members.len])) return mapError(err);
                 const named = if (routing) |r| absentStoreDetail(path, r, cwal.recovery_absent) else false;
                 if (!named and (options.read_only or !foreignPreparesDetail(path))) damagedPreparesDetail(path);
             }

@@ -98,8 +98,9 @@ with `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` until you remint.
 A standby whose store file is missing opens neither for its own handle nor
 read-only: both fail with `ZOVA_NOT_ZOVA_DATABASE`, or `ZOVA_CANTOPEN` if the
 file's directory is missing too, and name the file. An apply that meets one
-fails the same way. Put the file back together with its `-zwal` or `-wal` file, if
-it has one, or, if it is lost, create the standby again from a new export.
+fails the same way. Put the file back together with every `-zwal` and `-wal`
+file that was beside it, without overwriting one that is already there. If the
+file is lost, create the standby again from a new export.
 
 A deleted replicating database can leave its `-zwal` file behind. If one with
 commits is at the name of a file of the set, `enable` fails with
