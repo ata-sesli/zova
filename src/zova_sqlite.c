@@ -838,26 +838,72 @@ static int zovaWriteCalls(Vdbe *self){
   return 0;
 }
 
+/* `p`, a write with rows left to return, has lost what it wrote. SQLite would
+** let it return its rows and end well. Instead it fails at its next step
+** (`zova_step`) or when it ends, without undoing what was written since
+** (`OE_Fail`). S4 item 28. A statement that is no INSERT, UPDATE or DELETE has
+** nothing to lose: some PRAGMAs return rows and count as writes. */
+static void zovaWriteLost(Vdbe *p){
+  if( p->eVdbeState!=VDBE_RUN_STATE || !p->pResultRow || p->readOnly || !p->changeCntOn || p->rc!=SQLITE_OK ) return;
+  p->rc = SQLITE_ABORT_ROLLBACK;
+  p->errorAction = OE_Fail;
+  p->nChange = 0;
+}
+
 /* After a call on `db` that returned `rc`, with a write transaction open before
 ** it (`writing`): if the failure rolled everything back, every write with rows
-** left to return has lost what it wrote. SQLite would let it return its rows
-** and end well. Instead it fails at its next step (`zova_step`) or when it
-** ends, without undoing what was written since (`OE_Fail`). A constraint
-** (`ON CONFLICT ROLLBACK`) keeps SQLite's rule. */
+** left to return is lost. A constraint (`ON CONFLICT ROLLBACK`) keeps SQLite's
+** rule. */
 void zova_writes_lost(sqlite3 *db, int writing, int rc){
   Vdbe *p;
   int primary = rc & 0xff;
   if( !writing || primary==SQLITE_OK || primary==SQLITE_ROW || primary==SQLITE_DONE || primary==SQLITE_CONSTRAINT ) return;
   sqlite3_mutex_enter(db->mutex);
   if( sqlite3_txn_state(db, 0)!=SQLITE_TXN_WRITE ){
-    for(p=db->pVdbe; p; p=p->pVNext){
-      if( p->eVdbeState!=VDBE_RUN_STATE || !p->pResultRow || p->readOnly || p->rc!=SQLITE_OK ) continue;
-      p->rc = SQLITE_ABORT_ROLLBACK;
-      p->errorAction = OE_Fail;
-      p->nChange = 0;
-    }
+    for(p=db->pVdbe; p; p=p->pVNext) zovaWriteLost(p);
   }
   sqlite3_mutex_leave(db->mutex);
+}
+
+/* The list of statements is in the order in which they were prepared. A write
+** that starts beside another one moves to its front, so that the open writes
+** before a statement in the list are those that started after it. */
+static void zovaStartsLast(Vdbe *p){
+  sqlite3 *db = p->db;
+  if( db->pVdbe==p ) return;
+  *p->ppVPrev = p->pVNext;
+  if( p->pVNext ) p->pVNext->ppVPrev = p->ppVPrev;
+  p->pVNext = db->pVdbe;
+  p->pVNext->ppVPrev = &p->pVNext;
+  p->ppVPrev = &db->pVdbe;
+  db->pVdbe = p;
+}
+
+/* The write `p` failed in its first step, and an SQL function that it called
+** may have left a write open (#844). What that write changed goes with `p`'s
+** own changes, and it is lost.
+**
+** If `p` started `alone`, in autocommit mode and with no other statement that
+** reads or writes, it has no savepoint: SQLite counts on rolling the whole
+** transaction back, but does so only when no other write is open. So this
+** does it: everything in the transaction was written since `p` started. If
+** `p` had a savepoint, SQLite has undone it, with the function's
+** writes. OR FAIL keeps what is written, and OR ROLLBACK keeps SQLite's
+** rule. */
+static void zovaWriteFailed(Vdbe *p, int alone){
+  sqlite3 *db = p->db;
+  Vdbe *pOpen;
+  int primary = p->rc & 0xff;
+  int special = primary==SQLITE_NOMEM || primary==SQLITE_IOERR || primary==SQLITE_INTERRUPT || primary==SQLITE_FULL;
+  if( p->eVdbeState!=VDBE_HALT_STATE || primary==SQLITE_OK || db->nVdbeWrite==0 ) return;
+  if( !special && p->errorAction!=OE_Abort ) return;
+  if( alone && db->autoCommit ){
+    sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
+    sqlite3CloseSavepoints(db);
+  }else if( (alone || !p->usesStmtJournal) && sqlite3_txn_state(db, 0)==SQLITE_TXN_WRITE ){
+    return;
+  }
+  for(pOpen=db->pVdbe; pOpen && pOpen!=p; pOpen=pOpen->pVNext) zovaWriteLost(pOpen);
 }
 
 /* `sqlite3_step`, except that
@@ -867,6 +913,8 @@ void zova_writes_lost(sqlite3 *db, int writing, int rc){
 **   (#841);
 ** - an open write fails once a failure has rolled back what it wrote
 **   (`zova_writes_lost`);
+** - a write that fails takes the writes with it that its SQL functions left
+**   open (#844, `zovaWriteFailed`);
 ** - a BEGIN keeps the number of open statement savepoints (#839). SQLite sets
 **   it to 0 there, also while a statement in autocommit mode has one open.
 **   That statement's savepoint would then stay behind, and a later statement
@@ -882,13 +930,16 @@ void zova_writes_lost(sqlite3 *db, int writing, int rc){
 ** `scripts/check-sqlite-internals.py` lists them, and fails for a new one.
 **
 ** For tests, `keep` 1 leaves the first out, 2 lets a write that gave its
-** savepoint up fail and keep its rows, and 3 leaves the second out. */
+** savepoint up fail and keep its rows, 3 leaves the second out, and 4 the
+** third. */
 int zova_step(sqlite3_stmt *pStmt, int keep){
   Vdbe *p = (Vdbe*)pStmt;
   sqlite3 *db;
   int nStatement;
   int autoCommit;
   int writing;
+  int starts;
+  int alone;
   int rc = SQLITE_OK;
   int i;
   if( p==0 || p->db==0 ) return sqlite3_step(pStmt);
@@ -904,8 +955,10 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   }
   /* S4 item 27: a statement that has returned a row has a result row until
   ** it ends, and one inside its first step has none. */
-  if( keep!=1 && db->nVdbeWrite>0 && !p->readOnly && p->eVdbeState!=VDBE_RUN_STATE ){
-    rc = zovaGiveUpSavepoints(db, keep);
+  starts = !p->readOnly && p->eVdbeState!=VDBE_RUN_STATE;
+  if( starts && db->nVdbeWrite>0 ){
+    if( keep!=1 ) rc = zovaGiveUpSavepoints(db, keep);
+    zovaStartsLast(p);
   }
   /* S2: sqlite3.nStatement, autoCommit; Vdbe.aOp, nOp. S4 item 26: only the
   ** statement's own OP_AutoCommit decides. A function that this statement
@@ -913,8 +966,11 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   autoCommit = db->autoCommit;
   nStatement = db->nStatement;
   writing = db->nVdbeWrite>0 && sqlite3_txn_state(db, 0)==SQLITE_TXN_WRITE;
+  /* S4 item 29: when OP_Transaction gives a statement a savepoint. */
+  alone = autoCommit && db->nVdbeRead==0;
   if( rc==SQLITE_OK ){
     rc = sqlite3_step(pStmt);
+    if( starts && keep!=4 && rc!=SQLITE_ROW && rc!=SQLITE_DONE ) zovaWriteFailed(p, alone);
     if( keep!=1 && rc==SQLITE_ROW && p->iStatement && db->nVdbeExec>0 && zovaWriteCalls(p) ){
       int rc2 = zovaGiveUpSavepoint(p, keep);
       if( rc2!=SQLITE_OK ) rc = rc2;

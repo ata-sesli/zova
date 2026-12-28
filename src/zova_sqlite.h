@@ -77,7 +77,8 @@ void zova_set_changes(sqlite3 *db, sqlite3_int64 changes, sqlite3_int64 total_ch
 int zova_rollback(sqlite3 *db);
 
 /* sqlite3_step, and sqlite3_exec without a callback, except that an open write
-** gives its savepoint up before another write starts (#841), and a BEGIN keeps
+** gives its savepoint up before another write starts (#841), a write that fails
+** undoes the writes that its SQL functions left open (#844), and a BEGIN keeps
 ** the count of the savepoints that are open (#839). `keep` is 0; a test sets it
 ** to leave a part out. */
 int zova_step(sqlite3_stmt *pStmt, int keep);

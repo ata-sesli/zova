@@ -92,7 +92,7 @@ ITEMS = [
     ("function", "sqlite3TriggerList", "S4.13"),
     # TEMP writes (#654): a compiled statement's program, S1/S2 and S4.16-18.
     ("function", "sqlite3Reprepare", "S1, S4.18"),
-    ("struct", "Vdbe", "S2: db, aOp, nOp, expired, eVdbeState, pProgram; S4.28: usesStmtJournal, rc, errorAction, nChange"),
+    ("struct", "Vdbe", "S2: db, aOp, nOp, expired, eVdbeState, pProgram; S4.28: usesStmtJournal, rc, errorAction, nChange; S4.29"),
     ("macro", "VDBE_READY_STATE", "S2"),
     ("struct", "VdbeOp", "S2: opcode, p4type, p1, p2, p4"),
     ("struct", "SubProgram", "S2: aOp, nOp, pNext"),
@@ -102,7 +102,7 @@ ITEMS = [
     ("struct", "FuncDef", "S2: funcFlags"),
     ("macro", "SQLITE_FUNC_BUILTIN", "S2, S4.17"),
     ("function", "sqlite3FinishCoding", "S4.16, S4.27"),
-    ("opcode", "OP_Transaction", "S4.16, S4.21"),
+    ("opcode", "OP_Transaction", "S4.16, S4.21, S4.29"),
     ("function", "sqlite3VdbeLinkSubProgram", "S4.17"),
     ("function", "sqlite3CreateFunc", "S4.17"),
     # Savepoints (#732): whether a RELEASE ends the transaction.
@@ -111,8 +111,8 @@ ITEMS = [
     # Commit markers (#659): the change counts.
     ("function", "sqlite3VdbeSetChanges", "S4.20"),
     # Cleanup rollbacks (#837): what ROLLBACK does.
-    ("function", "sqlite3RollbackAll", "S1, S4.25, S4.28"),
-    ("function", "sqlite3VdbeHalt", "S1, S4.25, S4.28"),
+    ("function", "sqlite3RollbackAll", "S1, S4.25, S4.28, S4.29"),
+    ("function", "sqlite3VdbeHalt", "S1, S4.25, S4.28, S4.29"),
     ("function", "sqlite3CloseSavepoints", "S1, S4.25"),
     ("function", "sqlite3OomClear", "S1"),
     ("macro", "VDBE_RUN_STATE", "S2"),
@@ -130,6 +130,7 @@ ITEMS = [
     ("function", "sqlite3VdbeReset", "S4.27: Vdbe.pResultRow; S4.28"),
     ("function", "sqlite3VdbeMakeReady", "S4.28: Vdbe.usesStmtJournal, expired"),
     ("macro", "OE_Fail", "S2, S4.28"),
+    ("macro", "OE_Abort", "S2, S4.29"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

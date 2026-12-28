@@ -97,7 +97,8 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct Vdbe` fields `db`, `ppVPrev`, `pVNext`, `eVdbeState`, `readOnly`, `bIsReader`; `VDBE_RUN_STATE` | 24730, 24808 | `zova_rollback`: the statement that stands in for `ROLLBACK`; all other fields are 0 |
 | `struct sqlite3` fields `nStatement`, `autoCommit`; `struct Vdbe` fields `db`, `aOp`, `nOp` | 18799, 24730 | `zova_step` (#839): the open statement savepoints, and whether a statement is a `BEGIN` (S4 item 26) |
 | `struct sqlite3` fields `nSavepoint`, `nVdbeWrite`, `nVdbeExec`, `pVdbe`; `struct Vdbe` fields `iStatement`, `pResultRow`, `readOnly`, `eVdbeState`, `pVNext`, `usesStmtJournal`, `expired`; `VDBE_RUN_STATE` | 18678, 24730 | `zova_step` (#841): the open writes that wait between two rows, and their savepoints (S4 items 27 and 28) |
-| `struct Vdbe` fields `rc`, `errorAction`, `nChange`; `OE_Fail` | 24730 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28) |
+| `struct sqlite3` fields `autoCommit`, `nVdbeRead`, `nVdbeWrite`, `pVdbe`; `struct Vdbe` fields `ppVPrev`, `pVNext`, `eVdbeState`, `rc`, `errorAction`, `usesStmtJournal`; `VDBE_HALT_STATE`, `OE_Abort` | 18678, 24730 | `zova_step` (#844): how a write that failed was undone, and which open writes started after it (S4 item 29) |
+| `struct Vdbe` fields `rc`, `errorAction`, `nChange`, `changeCntOn`; `OE_Fail` | 24730 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28) |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -299,6 +300,18 @@ S1 functions.
     `zova_writes_lost` sets its `rc`, so that `sqlite3VdbeHalt` and
     `sqlite3VdbeReset` report the loss, and `errorAction` to `OE_Fail`, with
     which `sqlite3VdbeHalt` undoes nothing that was written since.
+29. `OP_Transaction` gives a write a savepoint of its own if it has
+    `usesStmtJournal` and runs inside a transaction or beside another
+    statement that reads (`nVdbeRead`, which counts the write itself and every
+    open write). Otherwise `sqlite3VdbeHalt` undoes a failed write by rolling
+    everything back, but only if no other write is open. A function that the
+    write calls can have left one open. Then nothing is undone, so `zova_step`
+    rolls back itself (#844). `errorAction` still says after the halt what the
+    write asked for: only for `OE_Abort`, or out of memory, disk space, I/O or
+    after an interrupt, is its work undone.
+    `sqlite3.pVdbe` lists the statements from the newest to the oldest, by when
+    they were prepared. SQLite only walks the list, so `zova_step` can move a
+    write to its front.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

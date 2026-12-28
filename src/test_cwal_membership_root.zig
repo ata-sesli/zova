@@ -63,6 +63,9 @@ test "database_cwal_begin_beside_write_tests suite" {
 test "database_cwal_open_writes_tests suite" {
     _ = @import("database_cwal_open_writes_tests.zig");
 }
+test "database_cwal_function_writes_tests suite" {
+    _ = @import("database_cwal_function_writes_tests.zig");
+}
 
 test "database_cwal_failed_cleanup_tests suite" {
     _ = @import("database_cwal_failed_cleanup_tests.zig");
