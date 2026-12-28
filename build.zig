@@ -825,8 +825,20 @@ pub fn build(b: *std.Build) void {
         .flags = if (sqlite_invariants) &.{ "-std=c99", "-DZOVA_SQLITE_INVARIANTS" } else &.{"-std=c99"},
     });
     const page_apply_run = b.addRunArtifact(page_apply);
-    b.step("test-sqlite-page-apply", "Qualify the SQLite translation unit's page module (#357)").dependOn(&page_apply_run.step);
+    const page_apply_step = b.step("test-sqlite-page-apply", "Qualify the SQLite translation unit's page module (#357) and rollback (#837)");
+    page_apply_step.dependOn(&page_apply_run.step);
     test_step.dependOn(&page_apply_run.step);
+    const sqlite_rollback = b.addExecutable(.{
+        .name = "sqlite-rollback",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    addSqlite(sqlite_rollback.root_module, b, sqlite_lib);
+    sqlite_rollback.root_module.addIncludePath(b.path("src"));
+    sqlite_rollback.root_module.addCSourceFile(.{ .file = b.path("tests/sqlite_rollback.c"), .flags = &.{"-std=c99"} });
+    const sqlite_rollback_run = b.addRunArtifact(sqlite_rollback);
+    b.step("test-sqlite-rollback", "Compare the SQLite translation unit's rollback with ROLLBACK (#837)").dependOn(&sqlite_rollback_run.step);
+    page_apply_step.dependOn(&sqlite_rollback_run.step);
+    test_step.dependOn(&sqlite_rollback_run.step);
     const resolution_scope_100_test_step = addZigTestSuite(
         b,
         "test-resolution-scope-100",
@@ -887,6 +899,19 @@ pub fn build(b: *std.Build) void {
         plugin_fixture_options,
         sqlite_lib,
     );
+    const sqlite_memory_test_step = addZigTestSuite(
+        b,
+        "test-sqlite-memory",
+        "Run every kind of write with failing SQLite allocations (#837)",
+        "src/test_sqlite_memory_root.zig",
+        &.{"sqlite_memory_tests"},
+        target,
+        optimize,
+        zova_build_options,
+        plugin_fixture_options,
+        sqlite_lib,
+    );
+    test_step.dependOn(sqlite_memory_test_step);
     const kv_test_step = addZigTestSuite(
         b,
         "test-kv",
@@ -1088,7 +1113,7 @@ pub fn build(b: *std.Build) void {
         // reach a job's 60 minutes (#644).
         for ([_][]const []const u8{
             &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_drop_lost_crash_tests", "database_copy_crash_tests" },
-            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_open_statement_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_store_file_safety_tests", "database_open_wait_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests" },
+            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_cwal_open_statement_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_store_file_safety_tests", "database_open_wait_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{
                 .name = b.fmt("test-cwal-membership-{d}", .{part}),

@@ -162,6 +162,7 @@ These errors report a conflict with another handle:
 | --- | --- | --- | --- | --- |
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
 | Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
+| Conflict | After a failed call that took your transaction with it ([below](#several-writers-on-a-cwal-set)) | No | Already rolled back; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit, also that of a single write | No | See the second table below | See the second table below |
 
@@ -563,8 +564,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   prepared** can see that transaction's rows, which are not decided yet. Rarely,
   when all read marks of the WAL are in use or the connection cannot write the
   `-shm` file, it can then also read a mix of old and new rows without an error.
-  A salvage of a set that another process is using reads in the same way. Open
-  Zova databases never do. Read a set that prepares transactions through Zova.
+  So does `zova salvage` with a set that Zova refuses to open, while another
+  process has it open. Open Zova databases never do. Read a set that prepares transactions through Zova.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
@@ -755,10 +756,40 @@ begins and keeps it until the transaction ends:
   first write to each member and again at commit. After a `Conflict` the
   transaction stays open until the caller rolls it back, and every statement,
   Zova call, savepoint and commit on that handle fails with `Conflict`
-  meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
+  meanwhile, and so does the next step of a write that still has rows to
+  return; its notifications are discarded. The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
   A savepoint helper with a callback (`withSavepoint` and its like in the
   bindings) rolls back a transaction it started itself.
+- **When a failed call takes the transaction with it.** A Zova call that fails
+  undoes its own changes, and your transaction goes on. An interrupt or a lack
+  of memory can make that impossible. Then the call returns its own error, and
+  Zova rolls back your whole transaction, so that no half of the call is saved.
+  SQLite does the same by itself after an I/O error in a statement, a `SELECT`
+  too, and when a write is interrupted. For lack of memory or disk space, it
+  does so unless it can undo that statement alone; then your transaction goes
+  on.
+  - Every later statement, Zova call, savepoint, release, `ROLLBACK TO` and
+    commit on the handle fails with `Conflict` until you roll back. Nothing
+    you wrote in the transaction is saved.
+  - A write that still has rows to return fails with `Conflict` at its next
+    step. A query that is open goes on with the rows it began with, or it
+    fails: after an I/O error or on a full disk, usually with the same error.
+  - `rollback()` works even while an interrupt is pending, and when it reports
+    success no transaction is open. Called by an SQL function while its own
+    statement is running, it fails with a misuse error.
+  - If the call that failed was made by an SQL function, Zova rolls back when
+    the statement that called the function returns. Until then, do not run a
+    `COMMIT` on the raw SQLite handle, past Zova: it can save half of the call.
+  - This does not apply to `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK` and
+    `RAISE(ROLLBACK)`, which ask for the rollback, or to a statement that ends
+    the transaction itself or through an SQL function that it calls. After
+    those, SQLite's rule holds: no transaction is open, and the next statement
+    runs by itself.
+  - An in-memory database keeps SQLite's rule in every case: after the failed
+    call no transaction is open, the next statement is saved by itself, and
+    `commit()` fails because there is nothing to commit. Check the error of
+    each call there.
 - **A refused release.** Releasing the savepoint that started the transaction
   commits it, and that commit can be refused, for example with `Busy`,
   `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign
@@ -1448,7 +1479,9 @@ database is written only through its own worker connection.
   writer begins. For that the writer waits for the reads that are open: 10 ms at
   first, and up to 250 ms twice for each file after tries that failed. If reads
   follow each other without a gap and each lasts longer than 250 ms, the WAL can
-  still keep growing.
+  still keep growing. `zova salvage` is one such read from its start to its end:
+  while it copied a database of 200 MiB, another program committed 92 MiB, and
+  the WAL grew to 92 MiB.
 
 ## Checkpoint calls
 

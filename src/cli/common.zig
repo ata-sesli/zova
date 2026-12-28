@@ -29,12 +29,13 @@ pub fn beforeReport() void {
     if (@import("builtin").is_test) if (report_hook) |hook| hook();
 }
 
-/// Tests set this to let another handle commit between two of the reads that
-/// a report takes its numbers from.
-pub var read_hook: ?*const fn () void = null;
+/// Tests set this to let something happen between two of the reads that a
+/// report takes its numbers from: another handle's commit, or an error in the
+/// handle that reads.
+pub var read_hook: ?*const fn (*zova.Database) void = null;
 
-pub fn betweenReads() void {
-    if (@import("builtin").is_test) if (read_hook) |hook| hook();
+pub fn betweenReads(db: *zova.Database) void {
+    if (@import("builtin").is_test) if (read_hook) |hook| hook(db);
 }
 
 /// Whether nothing is at `path`, or its directory is not there either: a
@@ -80,8 +81,24 @@ pub fn usesCwal(db: *const zova.Database) bool {
 /// sets need no read: false.
 pub fn beginInspectionRead(db: *zova.Database) zova.Error!bool {
     if (!usesCwal(db)) return false;
+    // A check that finds a page it cannot read must not stop the others.
+    db.sqlite_db.readOnWhenDropped();
     try db.begin();
     return true;
+}
+
+/// Whether `db` still has the transaction that its reads began in. SQLite ends
+/// it when a file cannot be read (EIO): what is read afterwards is a read of
+/// its own again.
+// badbox-ignore zig/autocommit-is-not-idle: a read-only handle has no write to be running
+pub fn holdsRead(db: *const zova.Database) bool {
+    return zova.sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) == 0;
+}
+
+/// The line of a text report whose `command` could not hold one read.
+pub fn writeOneMomentText(writer: *std.Io.Writer, command: []const u8, one_moment: bool) !void {
+    if (one_moment) return;
+    try writer.print("one_moment: false ({s} could not hold one read of the source; if another program committed meanwhile, this may mix the states before and after that commit)\n", .{command});
 }
 
 pub fn endInspectionRead(db: *zova.Database, owns_read: bool) void {

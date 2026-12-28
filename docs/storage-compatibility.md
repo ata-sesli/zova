@@ -874,7 +874,8 @@ create table _zova_bound_stores (
   failed check of a store's file, and every one of main's, stops salvage. A
   stale page that leaves the file's structure whole is not noticed by any check.
   A store whose identity cannot be read is not recognized as a store, and every
-  command refuses the set.
+  command refuses the set. A salvage of a set that Zova refuses to open cannot
+  read all its files at one commit, and reports `one_moment: false`.
 
 The 15 → 16 step rebuilds the table inside the step's transaction. Each
 format-15 row becomes the `default` store of its role, slots follow the kind

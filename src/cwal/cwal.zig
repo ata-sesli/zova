@@ -2869,6 +2869,18 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             if (offset == wal_read_lock0 + 1) cn.stats.mark_skips += 1;
             return c.SQLITE_BUSY;
         }
+        // SQLite restarts the WAL before a transaction's first frame, once it
+        // is checkpointed and no reader uses it, whoever holds its write
+        // lock. Another handle may have committed there since if this one
+        // has not reserved the member, and only `checkpointMember` and a
+        // handle alone with the set may then overwrite it (#837). To SQLite
+        // this is a reader in the way: it appends.
+        if (offset == wal_read_lock0 + 1 and n == 4 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and
+            cn.r_ex & slotBit(f.member) == 0 and !cn.alone_held and !fault.mutated("unreserved-restart"))
+        {
+            cn.log("no WAL restart without the reservation (member {d})", .{f.member});
+            return c.SQLITE_BUSY;
+        }
         // The retention gate (#360 G1): SQLite takes read slots 1..4
         // exclusive together only to restart or truncate the WAL.
         if (cn.repl) |r| if (offset == wal_read_lock0 + 1 and n == 4 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) {
@@ -9831,7 +9843,7 @@ pub const Conn = struct {
 
     /// Roll back a transaction a begin left open, release everything.
     fn abandonBegin(conn: *Conn) void {
-        if (c.sqlite3_get_autocommit(conn.db) == 0) _ = c.sqlite3_exec(conn.db, "rollback", null, null, null);
+        if (c.sqlite3_get_autocommit(conn.db) == 0 and c.sqlite3_exec(conn.db, "rollback", null, null, null) != c.SQLITE_OK) conn.forceRollback();
         conn.releaseAll();
         conn.resetTxn();
     }
@@ -11003,7 +11015,7 @@ pub const Conn = struct {
         if (conn.mode != .cwal) {
             try conn.execStart(start);
             conn.pinMembers(gap_us) catch |err| {
-                conn.exec("rollback") catch {};
+                conn.rollBack();
                 return err;
             };
             return;
@@ -11716,9 +11728,17 @@ pub const Conn = struct {
         defer conn.keep_read = false;
         try conn.stepCached(&conn.commit_stmt, "commit", null);
         conn.exec(start) catch |err| {
-            conn.stepCached(&conn.begin_stmt, "begin", null) catch {};
+            conn.stepCached(&conn.begin_stmt, "begin", null) catch conn.endReadEarly();
             return err;
         };
+    }
+
+    /// A query's own read could not go on: the query keeps SQLite's
+    /// snapshots, and this handle's reservations end.
+    fn endReadEarly(conn: *Conn) void {
+        conn.keep_read = false;
+        conn.statement_read = null;
+        conn.endStatement();
     }
 
     /// The second half of `commitInRead`, which wrote the members `wrote` or
@@ -11728,7 +11748,10 @@ pub const Conn = struct {
     /// before the query ends.
     pub fn settleInRead(conn: *Conn, wrote: u32, committed: bool, reopen: bool) void {
         defer conn.keep_read = false;
-        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("rollback") catch {};
+        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.rollBack();
+        // What the write did is still in SQLite's open transaction, so its
+        // files stay reserved.
+        if (c.sqlite3_get_autocommit(conn.db) == 0 and !fault.mutated("open-write-unreserved")) return;
         if (!reopen) return;
         for (0..max_members) |m| {
             const b = slotBit(m);
@@ -11738,11 +11761,7 @@ pub const Conn = struct {
             } else if (conn.r_sh & b != 0 or (!committed and conn.r_ex & b != 0)) conn.dropR(m);
         }
         const again = if (fault.mutated("read-not-reopened")) error.Io else conn.stepCached(&conn.begin_stmt, "begin", null);
-        again catch {
-            conn.keep_read = false;
-            conn.statement_read = null;
-            conn.endStatement();
-        };
+        again catch conn.endReadEarly();
     }
 
     /// The part of `takeCut` a statement's optimistic transaction needs:
@@ -11790,7 +11809,21 @@ pub const Conn = struct {
     pub fn rollbackOpen(conn: *Conn) void {
         // In autocommit mode an open write is the caller's statement.
         if (conn.writeRunning()) return;
-        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.exec("rollback") catch {};
+        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.rollBack();
+        conn.endStatement();
+    }
+
+    /// Roll back the open transaction, also after an interrupt or without
+    /// memory, which stop the `ROLLBACK` statement (#837). It stays open only
+    /// if a statement of the connection is being stepped.
+    fn rollBack(conn: *Conn) void {
+        conn.exec("rollback") catch conn.forceRollback();
+    }
+
+    /// The `ROLLBACK` statement failed.
+    fn forceRollback(conn: *Conn) void {
+        if (fault.mutated("rollback-by-statement-only")) return;
+        _ = zova_rollback(conn.db);
         conn.endStatement();
     }
 
@@ -11859,7 +11892,7 @@ pub const Conn = struct {
         conn.writeMarkers() catch |err| {
             if (c.sqlite3_txn_state(conn.db, null) == c.SQLITE_TXN_WRITE) {
                 conn.exec("begin") catch return err;
-                conn.exec("rollback") catch {};
+                conn.rollBack();
             }
             return err;
         };
@@ -11879,7 +11912,7 @@ pub const Conn = struct {
             _ = conn.settleDead(m) catch |err| {
                 if (err != error.Fenced) continue;
                 conn.exec("begin") catch return false;
-                conn.exec("rollback") catch {};
+                conn.rollBack();
                 conn.refused = .fenced;
                 return true;
             };
@@ -11990,6 +12023,14 @@ pub const Conn = struct {
         // Only TEMP was written: no member commits, so no phase two or
         // rollback hook would end this commit.
         if (w == 0) return 0;
+        // Another handle may have written a file that this one has not
+        // reserved: a transaction that lost its reservations while SQLite
+        // kept it open must not commit (#837).
+        if (w & ~conn.r_ex != 0 and !conn.alone_held and !fault.mutated("unreserved-commits")) {
+            conn.log("commit hook: members {x} are not reserved", .{w & ~conn.r_ex});
+            conn.refused = .conflict;
+            return 1;
+        }
         fault.event("commit-hook");
         test_delay.hit("hook-begin");
         const optimistic = conn.txn == .occ or conn.txn == .read;
@@ -12500,11 +12541,13 @@ pub const Conn = struct {
     /// A commit the hook approved failed. A member that published cannot be
     /// taken back while other handles may read it: fence the footprint and
     /// keep the windows open. Otherwise truncate each write member's
-    /// unpublished frames durably, and fence if that fails.
+    /// unpublished frames durably, and fence if that fails. A member that
+    /// this handle has not reserved is another one's to write: it is neither
+    /// truncated nor is its window closed.
     fn failedCommit(conn: *Conn) void {
         if (!conn.in_commit) return;
         conn.in_commit = false;
-        const w = conn.hook_w;
+        const w = conn.hook_w & conn.mayTruncate();
         const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
         const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = conn.member_op | conn.prepFlag() | conn.hook_marks, .tid = conn.tid, .num = conn.marker_num };
         if (conn.hook_solo) return conn.failedSolo(entry);
@@ -12550,6 +12593,11 @@ pub const Conn = struct {
         conn.pageCommit(false);
     }
 
+    /// The members whose WAL a failed commit may shorten.
+    fn mayTruncate(conn: *const Conn) u32 {
+        return if (conn.alone_held or fault.mutated("unreserved-truncated")) ~@as(u32, 0) else conn.r_ex;
+    }
+
     /// `failedCommit` of a one-member set's commit (`soloCommit`). One that
     /// published is whole and readers may have seen it: it stays, as a
     /// finished commit. Otherwise its frames are discarded durably. If its
@@ -12557,6 +12605,7 @@ pub const Conn = struct {
     /// commit would be, with the header from before it.
     fn failedSolo(conn: *Conn, entry: Entry) void {
         conn.hook_solo = false;
+        if (entry.wmask == 0) return;
         const m = lowestSlot(entry.wmask);
         var live: [48]u8 = undefined;
         const known = if (conn.liveHeader(m, &live, true)) |_| true else |_| false;
@@ -14960,6 +15009,7 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 
 /// SQLite helper (`zova_sqlite.c`).
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
+extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

@@ -61,8 +61,19 @@ int zova_prepare_again(sqlite3_stmt *statement);
 ** savepoint. */
 int zova_release_ends(sqlite3 *db, const char *name);
 
+/* 1 if a savepoint of that name is open (#837). */
+int zova_has_savepoint(sqlite3 *db, const char *name);
+
 /* Commit markers (#659): set what sqlite3_changes64 and
 ** sqlite3_total_changes64 return. */
 void zova_set_changes(sqlite3 *db, sqlite3_int64 changes, sqlite3_int64 total_changes);
+
+/* Cleanup rollbacks (#837): roll back the open transaction as ROLLBACK does,
+** without a statement, so that neither an interrupt nor a failed allocation
+** can stop it. Open queries go on, on the snapshot they have. SQLITE_ERROR
+** if no transaction is open, as in a commit hook. SQLITE_MISUSE, with nothing
+** changed, while a statement of `db` is being stepped, as in an SQL function.
+** The error of the call before it stays readable. Not for a rollback hook. */
+int zova_rollback(sqlite3 *db);
 
 #endif

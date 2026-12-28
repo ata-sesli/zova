@@ -223,14 +223,15 @@ fn freshBuildDeferredForeignKeysPending(database: *DatabaseHandle) !bool {
     return current != 0;
 }
 
+/// Undo what the session did. Its savepoint is only opened inside the
+/// caller's transaction.
+fn undoFreshBuild(database: *DatabaseHandle, owns_transaction: bool) void {
+    if (owns_transaction) database.db.rollback() catch {} else database.db.sqlite_db.undoSavepoint("fresh_build_session", .caller);
+}
+
 fn freshBuildRollback(build: *FreshBuildHandle) void {
     if (!build.active) return;
-    if (build.owns_transaction) {
-        build.database.db.rollback() catch {};
-    } else {
-        build.database.db.rollbackToSavepoint("fresh_build_session") catch {};
-        build.database.db.releaseSavepoint("fresh_build_session") catch {};
-    }
+    undoFreshBuild(build.database, build.owns_transaction);
     freshBuildRestoreCache(build);
     build.database.fresh_build_active = false;
     build.active = false;
@@ -275,29 +276,20 @@ pub fn zova_fresh_build_begin(request: ?*const zova_fresh_build_begin_request) c
     if (owns_transaction) database.db.beginFreshBuild() catch |err| return failDb(database, err) else database.db.savepoint("fresh_build_session") catch |err| return failDb(database, err);
     const baseline_foreign_key_check_start = freshBuildTimestamp();
     freshBuildRunForeignKeyCheck(database) catch |err| {
-        if (owns_transaction) database.db.rollback() catch {} else {
-            database.db.rollbackToSavepoint("fresh_build_session") catch {};
-            database.db.releaseSavepoint("fresh_build_session") catch {};
-        }
+        undoFreshBuild(database, owns_transaction);
         return failDb(database, err);
     };
     const baseline_foreign_key_check_ms = freshBuildElapsedMs(baseline_foreign_key_check_start);
     const previous_cache_size = if (fresh_build_cache_policy == .session)
         graph.increaseFreshBuildCache(&database.db.sqlite_db) catch |err| {
-            if (owns_transaction) database.db.rollback() catch {} else {
-                database.db.rollbackToSavepoint("fresh_build_session") catch {};
-                database.db.releaseSavepoint("fresh_build_session") catch {};
-            }
+            undoFreshBuild(database, owns_transaction);
             return failDb(database, err);
         }
     else
         null;
     const build = allocator.create(FreshBuildHandle) catch |err| {
         graph.restoreFreshBuildCache(&database.db.sqlite_db, previous_cache_size) catch {};
-        if (owns_transaction) database.db.rollback() catch {} else {
-            database.db.rollbackToSavepoint("fresh_build_session") catch {};
-            database.db.releaseSavepoint("fresh_build_session") catch {};
-        }
+        undoFreshBuild(database, owns_transaction);
         return failDb(database, err);
     };
     build.* = .{

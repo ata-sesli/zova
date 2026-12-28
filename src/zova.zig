@@ -3167,10 +3167,10 @@ pub const Database = struct {
     /// case-insensitive `_zova_` prefix.
     pub fn savepoint(self: *Database, name: []const u8) Error!void {
         const followed = self.notifications.following() and hasActiveTransaction(&self.sqlite_db);
-        try self.sqlite_db.savepoint(name);
+        const owner = try self.sqlite_db.startSavepoint(name);
         if (followed) return;
         self.notifications.beginAtSavepoint(name) catch |err| {
-            self.sqlite_db.releaseSavepoint(name) catch {};
+            self.sqlite_db.undoSavepoint(name, owner);
             return err;
         };
     }
@@ -3208,18 +3208,28 @@ pub const Database = struct {
         comptime callback: fn (@TypeOf(context)) Error!void,
     ) Error!void {
         const owned = !inCallerTransaction(&self.sqlite_db);
+        const owner: sqlite.TransactionOwner = if (owned) .call else .caller;
         try self.savepoint(name);
         // A write the callback left running blocks every release, so only a
         // rollback ends the transaction then. After a `Conflict` on a CWAL
         // set, only a rollback makes the handle usable again.
         defer if (owned and (inCallerTransaction(&self.sqlite_db) or self.sqlite_db.conflicted())) self.rollback() catch {};
-        callback(context) catch |callback_err| {
-            self.rollbackToSavepoint(name) catch |cleanup_err| return cleanup_err;
+        const result = callback(context);
+        // If the callback ended the savepoint, there is nothing to undo.
+        const undoes = self.sqlite_db.hasSavepoint(name);
+        result catch |callback_err| {
+            self.rollbackToSavepoint(name) catch |cleanup_err| {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return cleanup_err;
+            };
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;
             return callback_err;
         };
         self.releaseSavepoint(name) catch |release_err| {
-            self.rollbackToSavepoint(name) catch return release_err;
+            self.rollbackToSavepoint(name) catch {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return release_err;
+            };
             self.releaseSavepoint(name) catch {};
             return release_err;
         };
@@ -4550,12 +4560,7 @@ pub const Database = struct {
     fn rollbackBatchMutation(self: *Database, scope: BatchMutationScope) Error!void {
         switch (scope) {
             .transaction => try self.sqlite_db.rollback(),
-            .savepoint => |started| {
-                // As `undoSavepoint`, but it never releases what it could not undo.
-                if (started and self.sqlite_db.conflicted()) return self.sqlite_db.rollback();
-                try self.sqlite_db.rollbackToSavepoint(batch_mutation_savepoint);
-                try self.sqlite_db.releaseSavepoint(batch_mutation_savepoint);
-            },
+            .savepoint => |owner| self.sqlite_db.undoSavepoint(batch_mutation_savepoint, owner),
         }
     }
 

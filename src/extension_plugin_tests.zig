@@ -2804,3 +2804,61 @@ test "extension_plugin query validates request bounds before touching input memo
     request.struct_size = 8;
     try std.testing.expectError(error.InvalidArgument, plugin.executeQuery(std.testing.allocator, &db, &request));
 }
+
+var interrupted_connection: ?*sqlite.c.sqlite3 = null;
+
+/// Stores its argument, and fails while an interrupt is pending, which stops
+/// every statement that would undo it (#837).
+fn writeInterrupted(base: *const plugin.Host, raw: ?*anyopaque, _: ?*anyopaque, call: *const data_api.OperationCall) callconv(.c) i32 {
+    const sql = "insert into main._zova_ext_c_test_rows values (?1)";
+    (data_api.Client{ .host = base, .connection = raw }).storage(&.{ .sql = sql, .sql_len = sql.len, .parameters = call.arguments, .parameter_count = 1, .row_limit = 1, .byte_limit = 1024, .row = cancelRows }) catch return 1;
+    sqlite.c.sqlite3_interrupt(interrupted_connection);
+    return 6;
+}
+
+fn registerInterrupted(base: *const plugin.Host, raw: ?*anyopaque) callconv(.c) i32 {
+    const operation: data_api.Operation = .{ .kind = data_api.operation_scalar, .flags = data_api.operation_exact | data_api.operation_mutating, .name = .from("interrupted"), .arguments = &scalar_args, .argument_count = 1, .columns = &scalar_columns, .column_count = 1, .scalar = writeInterrupted };
+    (data_api.Client{ .host = base, .connection = raw }).registerOperation(&operation) catch return 1;
+    return 0;
+}
+
+test "extension_plugin operation that fails after an interrupt leaves nothing of its write (#837)" {
+    const zova = @import("zova.zig");
+    var d = descriptor();
+    d.register_sql = registerInterrupted;
+    const ext = try plugin.validate(&d);
+    const registry: extension.Registry = .{ .extensions = &.{ext}, .plugins = &.{d} };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/main.zova", .{tmp.sub_path}, 0);
+    for ([_][:0]const u8{ main, ":memory:" }) |path| {
+        const file = path.ptr == main.ptr;
+        var db = if (file) try zova.Database.createWithOptionsAndExtensions(path, .{}, registry) else try zova.Database.createMemoryWithExtensions(registry);
+        defer db.deinit();
+        try db.exec("create table _zova_ext_c_test_rows(id integer); create table t(id integer)");
+        try db.installExtension("c_test");
+        interrupted_connection = db.sqlite_db.handle;
+        defer interrupted_connection = null;
+        const rows = "select (select count(*) from _zova_ext_c_test_rows) * 10 + (select count(*) from t)";
+
+        // Outside a transaction.
+        if (scalarValue(&db.sqlite_db, "select zova_c_test_interrupted(7)")) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expect(sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
+        try db.exec("insert into t values (1)");
+        try std.testing.expectEqual(1, try scalarValue(&db.sqlite_db, rows));
+
+        // In the caller's transaction, which goes with it.
+        try db.begin();
+        try db.exec("insert into t values (2)");
+        if (scalarValue(&db.sqlite_db, "select zova_c_test_interrupted(7)")) |_| return error.TestUnexpectedResult else |_| {}
+        if (file) {
+            try std.testing.expectError(error.Conflict, db.exec("insert into t values (3)"));
+            try std.testing.expectError(error.Conflict, db.commit());
+            try db.rollback();
+        } else try std.testing.expectError(error.SqliteError, db.commit());
+        try std.testing.expectEqual(1, try scalarValue(&db.sqlite_db, rows));
+        try db.exec("insert into t values (4)");
+        try std.testing.expectEqual(2, try scalarValue(&db.sqlite_db, rows));
+    }
+}
