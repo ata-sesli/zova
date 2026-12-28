@@ -4161,7 +4161,7 @@ const CommitBetweenReads = struct {
         cli.common.read_hook = run;
     }
 
-    fn run() void {
+    fn run(_: *zova.Database) void {
         if (commits != 0) return;
         if (skip != 0) {
             skip -= 1;
@@ -4241,8 +4241,85 @@ test "cli info and stats report the numbers of one moment beside a writer" {
     };
 }
 
+/// A statement of the command's own handle fails between two of its reads,
+/// as with a page that cannot be read. SQLite ends the transaction then.
+const ReadErrorBetweenReads = struct {
+    const c = zova.sqlite.c;
+    /// The points between two reads that pass before the error.
+    var skip: u8 = 0;
+    var dropped: bool = false;
+
+    fn arm(points: u8) void {
+        skip = points;
+        dropped = false;
+        cli.common.read_hook = run;
+    }
+
+    fn run(db: *zova.Database) void {
+        if (dropped) return;
+        if (skip != 0) {
+            skip -= 1;
+            return;
+        }
+        const handle = db.sqlite_db.handle;
+        const held = c.sqlite3_get_autocommit(handle) == 0;
+        if (c.sqlite3_create_function_v2(handle, "zova_test_read_error", 0, c.SQLITE_UTF8, null, fail, null, null, null) != c.SQLITE_OK) return;
+        db.exec("select zova_test_read_error() from sqlite_schema") catch {};
+        dropped = held and c.sqlite3_get_autocommit(handle) != 0;
+    }
+
+    fn fail(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+        c.sqlite3_result_error_code(context, c.SQLITE_IOERR);
+    }
+};
+
+test "cli reads what is left after an error that ends its read (#848)" {
+    defer cli.common.read_hook = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "error.zova");
+    const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "error-objects.zova");
+    const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "error-vectors.zova");
+    const copy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "error-copy.zova");
+    try CommitBetweenReads.create(main_path, .{ objects, vectors });
+    for ([_][]const []const u8{
+        &.{ "zova", "info", "--json", main_path },
+        &.{ "zova", "stats", "--json", main_path },
+        &.{ "zova", "doctor", "--json", main_path },
+    }) |args| {
+        errdefer std.debug.print("^ {s}\n", .{args[1]});
+        cli.common.read_hook = null;
+        var clean = try runCli(args);
+        defer clean.deinit();
+        ReadErrorBetweenReads.arm(0);
+        var after = try runCli(args);
+        defer after.deinit();
+        try std.testing.expect(ReadErrorBetweenReads.dropped);
+        try std.testing.expectEqualStrings(clean.stdout, after.stdout);
+        try std.testing.expectEqual(clean.code, after.code);
+    }
+    // While the plan is made, or during the copy.
+    for ([_]u8{ 0, 0, 1 }, [_]bool{ true, false, false }) |points, dry_run| {
+        errdefer std.debug.print("^ salvage, dry run: {}, points before the error: {d}\n", .{ dry_run, points });
+        tmp.dir.deleteFile(std.testing.io, "error-copy.zova") catch {};
+        ReadErrorBetweenReads.arm(points);
+        var result = try runCli(if (dry_run)
+            &.{ "zova", "salvage", "--dry-run", "--json", main_path }
+        else
+            &.{ "zova", "salvage", "--json", main_path, copy });
+        defer result.deinit();
+        try std.testing.expect(ReadErrorBetweenReads.dropped);
+        try expectSalvagedAt(&result, if (dry_run) "recoverable" else "copied", 1, false);
+    }
+}
+
 /// The numbers under `group` in a salvage report, all of them `expected`.
 fn expectSalvaged(result: *const CliResult, group: []const u8, expected: i64) !void {
+    return expectSalvagedAt(result, group, expected, true);
+}
+
+fn expectSalvagedAt(result: *const CliResult, group: []const u8, expected: i64, one_moment: bool) !void {
     errdefer std.debug.print("{s}{s}", .{ result.stdout, result.stderr });
     try std.testing.expectEqual(@as(u8, 0), result.code);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.stdout, .{});
@@ -4252,7 +4329,7 @@ fn expectSalvaged(result: *const CliResult, group: []const u8, expected: i64) !v
         errdefer std.debug.print("{s}.{s}\n", .{ group, name });
         try std.testing.expectEqual(expected, (counts.get(name) orelse return error.TestUnexpectedResult).integer);
     }
-    try std.testing.expect((parsed.value.object.get("one_moment") orelse return error.TestUnexpectedResult).bool);
+    try std.testing.expectEqual(one_moment, (parsed.value.object.get("one_moment") orelse return error.TestUnexpectedResult).bool);
 }
 
 test "cli salvage copies one moment beside a writer (#848)" {

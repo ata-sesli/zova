@@ -116,6 +116,58 @@ test "extension_upgrade salvage planning and skipped recovery do not mutate sour
     try destination.exec("INSERT INTO earlier VALUES(42); COMMIT");
 }
 
+/// Begins a transaction, which it cannot, and uses savepoints of its own.
+fn nestingSalvage(context: ext.SalvageContext, _: ext.Manifest) ext.Error!ext.SalvageResult {
+    const source = context.source;
+    if (source.begin()) |_| return error.ExtensionInvalid else |_| {}
+    if (source.exec("BEGIN")) |_| return error.ExtensionInvalid else |_| {}
+    try source.exec("SAVEPOINT hook; INSERT INTO _zova_ext_upgrade_data VALUES('undone'); ROLLBACK TO hook; RELEASE hook");
+    const owner = try source.startSavepoint("hook");
+    try source.exec("INSERT INTO _zova_ext_upgrade_data VALUES('provisional')");
+    source.undoSavepoint("hook", owner);
+    try source.exec("INSERT INTO _zova_ext_upgrade_data VALUES('provisional')");
+    return .{ .copied_extensions = 1, .copied_private_objects = 1 };
+}
+
+test "extension_upgrade salvage hooks see the same source with and without a transaction around them (#848)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/nesting.zova", .{tmp.sub_path}, 0);
+    var item = old();
+    item.salvage = nestingSalvage;
+    const with_hook = ext.Registry.init(&.{item});
+    for ([_][:0]const u8{ path, ":memory:" }) |place| {
+        errdefer std.debug.print("^ {s}\n", .{place});
+        var file: ?zova.Database = if (place.ptr == path.ptr) try zova.Database.create(place) else null;
+        defer if (file) |*db| db.deinit();
+        var memory: ?sqlite.Database = if (file == null) try sqlite.Database.open(place) else null;
+        defer if (memory) |*db| db.deinit();
+        const source = if (file) |*db| &db.sqlite_db else &memory.?;
+        if (file == null) try source.exec(ext.extensions_schema_sql);
+        try ext.install(source, with_hook, "upgrade", null);
+        for ([_]bool{ false, true }) |inside| {
+            errdefer std.debug.print("^ inside a transaction: {}\n", .{inside});
+            if (inside) {
+                try source.begin();
+                try source.exec("INSERT INTO _zova_ext_upgrade_data VALUES('earlier')");
+            }
+            const result = try ext.salvageInstalled(std.testing.allocator, source, null, with_hook, .plan);
+            try std.testing.expectEqual(@as(u64, 1), result.copied_extensions);
+            // The transaction around it is still open, with its own write
+            // and without the hook's.
+            try std.testing.expectEqual(!inside, sqlite.c.sqlite3_get_autocommit(source.handle) != 0);
+            {
+                var count = try source.prepare("SELECT count(*) FROM _zova_ext_upgrade_data");
+                defer count.deinit();
+                try std.testing.expect(try count.step() == .row);
+                try std.testing.expectEqual(@as(i64, if (inside) 2 else 1), count.columnInt64(0));
+            }
+            if (inside) try source.rollback();
+        }
+    }
+}
+
 test "extension_upgrade compatible salvage preserves source data version and code manifest" {
     var source = try sqlite.Database.open(":memory:");
     defer source.deinit();

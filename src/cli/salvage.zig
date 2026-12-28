@@ -79,6 +79,7 @@ const SourceRead = struct {
     whole: bool,
 
     fn begin(source: *zova.Database) SourceRead {
+        source.sqlite_db.readOnWhenDropped();
         source.begin() catch {};
         return .{ .whole = usesCwal(source) or !hasBoundStore(source) };
     }
@@ -945,7 +946,7 @@ fn executeSalvage(
     result_plan.recoverable.user_tables = copied.user_tables;
     result_plan.recoverable.user_schema_objects = copied.user_schema_objects;
     result_plan.recoverable.user_rows = copied.user_rows;
-    betweenReads();
+    betweenReads(source);
     // One by one, as the application's rows (#712).
     const kv_rows = try copyTableRows(allocator, source, &destination, "", "_zova_kv", plan.recoverable.kv_entries);
     copied.kv_entries = kv_rows.copied_rows;

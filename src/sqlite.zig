@@ -315,6 +315,8 @@ pub const Coordinator = struct {
     /// The open transaction must be rolled back as soon as no statement of
     /// the connection is being stepped (`rollBackAll`).
     owes_rollback: bool = false,
+    /// See `Database.readOnWhenDropped`.
+    reads_on_when_dropped: bool = false,
     /// How many transactions ended because SQL or a call asked for it, with
     /// success or not. An SQL function can do that inside a statement.
     asked_ends: u32 = 0,
@@ -559,7 +561,12 @@ fn checkDropped(handle: *c.sqlite3, was_open: bool, rc: c_int) void {
     if (!was_open or c.sqlite3_get_autocommit(handle) == 0 or rc & 0xff == c.SQLITE_CONSTRAINT) return;
     if (observerOf(handle)) |observer| observer.ended(observer.context, false);
     if (mutated("dropped-transaction-goes-on")) return;
-    if (coordinatorOf(handle)) |co| co.conflict(co.context, true);
+    if (coordinatorOf(handle)) |co| afterDrop(co);
+}
+
+/// SQLite rolled back the caller's transaction of `co`'s connection.
+fn afterDrop(co: *Coordinator) void {
+    if (co.reads_on_when_dropped) co.rolled_back(co.context) else co.conflict(co.context, true);
 }
 
 /// Before a statement, or a call that looks at the transaction: do the
@@ -1084,6 +1091,14 @@ pub const Database = struct {
     /// Before SQLite reads `schema` in a way that starts no statement.
     pub fn readsSchema(self: *const Database, schema: []const u8) void {
         if (self.coordinator()) |co| co.reads_schema(co.context, schema);
+    }
+
+    /// For the commands that read what they can of a damaged file: when
+    /// SQLite drops the open transaction for an error, such as a page that
+    /// cannot be read, later statements do not fail with `Conflict`. Each
+    /// reads for itself. Only for a handle that does not write.
+    pub fn readOnWhenDropped(self: *Database) void {
+        if (coordinatorOf(self.handle)) |co| co.reads_on_when_dropped = true;
     }
 
     /// Whether a `Conflict` on a CWAL set awaits `rollback`: until then,
@@ -1812,7 +1827,7 @@ pub const Statement = struct {
             if (asked and !abandoned) {
                 coord.asked_ends +%= 1;
             } else if (rc != c.SQLITE_DONE and !coord.conflicted and !mutated("dropped-transaction-goes-on")) {
-                coord.conflict(coord.context, true);
+                afterDrop(coord);
             }
         };
         if (in_transaction) {
