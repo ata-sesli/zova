@@ -1308,7 +1308,10 @@ const HeldMain = enum { refuse, leave };
 /// main.
 fn undoAbandoned(conn: *Conn, slot: u8, path: [:0]const u8) Error!bool {
     // Before the store is touched, and before a `Busy` of the store's own.
-    if (conn.preparedHolder(0) != null) return false;
+    if (conn.preparedHolder(0) != null) {
+        _ = conn.releaseDecided(1);
+        if (conn.preparedHolder(0) != null) return false;
+    }
     // A replication-enabled set protected the candidate (#575).
     var claim: ?c_int = null;
     defer if (claim) |fd| cwal.os.close(fd);
@@ -2154,10 +2157,20 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
 /// waiting would not clear it (`Conn.refusalCode`). The fence is recovered
 /// now, outside any transaction, as a begin recovers a fence it finds
 /// (`Conn.beginLoop`), within the busy timeout, and the statement runs
-/// again: the peer's death is no `Busy` of its own.
+/// again: the peer's death is no `Busy` of its own. Nor is the hold it left
+/// by dying after it had recorded a prepared transaction's outcome (#833):
+/// that one is released also for a statement inside a transaction.
 fn recoverStatement(context: *anyopaque, tries: u8) bool {
     const conn = connFrom(context);
-    if (conn.refused == .moved) return conn.restartStatement(tries);
+    const inside = sqlite.c.sqlite3_get_autocommit(conn.db) == 0;
+    if (conn.refused == .moved and !inside) return conn.restartStatement(tries);
+    if (conn.refused == .held and conn.held_members != 0) {
+        if (tries <= 8 and conn.releaseRefused()) return true;
+        // The refusal's own message again.
+        _ = sqlite.c.sqlite3_set_errmsg(conn.db, sqlite.c.SQLITE_LOCKED, null);
+        return false;
+    }
+    if (inside) return false;
     if (conn.role != .writer or conn.refused != .fenced or tries > 8) return false;
     if (mutated("no-statement-fence-recovery")) return false;
     conn.recoverFence(conn.fenced_member) catch return false;
@@ -2212,6 +2225,13 @@ pub fn isStandby(conn: *Conn) bool {
 /// (`Database.beginPreparable`).
 pub fn markPreparable(db: *sqlite.Database) void {
     if (coordinationOf(db)) |coordination| coordination.preparable = true;
+}
+
+/// Before a preparable transaction that reads `members`: the hold of a
+/// decided one that wrote them would refuse its prepare (#833).
+pub fn releaseDecided(conn: *Conn, members: u32) void {
+    if (!available) unreachable;
+    _ = conn.releaseDecided(members);
 }
 
 /// Whether the last transaction begun is one `markPreparable` marked. It

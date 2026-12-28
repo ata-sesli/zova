@@ -1176,10 +1176,12 @@ fn killSolo(set: *const Set, step: SoloStep, point: []const u8) !*cwal.Conn {
     return keeper;
 }
 
-/// A lookup reads a durable resolution whose resolver died, and the next
-/// writer's open releases its hold. Until then the hold keeps refusing
-/// writes and a forget.
-fn scenarioSoloResolved(commit: bool) !void {
+const Release = enum { open, write, forget };
+
+/// A lookup reads a durable resolution whose resolver died. A forget and the
+/// next writer's open release its hold, and so does a write, which goes on
+/// (#833).
+fn scenarioSoloResolved(commit: bool, release: Release) !void {
     var set: Set = undefined;
     try set.init(base_rows);
     defer set.deinit();
@@ -1189,26 +1191,66 @@ fn scenarioSoloResolved(commit: bool) !void {
     try std.testing.expectEqual(want, try k.lookupOutcome(xidOf(9)));
     try std.testing.expectEqual([2]i64{ base_rows, base_rows + @as(i64, @intFromBool(commit)) }, try rows(k));
     try std.testing.expectEqual(@as(usize, 1), holdCount(k));
-    try std.testing.expectError(error.Busy, k.autocommit("insert into m1.t(v) values (2)"));
-    try std.testing.expectError(error.Busy, k.forgetOutcome(xidOf(9)));
+    if (release == .write) try k.autocommit("insert into m1.t(v) values (2)");
+    if (release == .forget) try std.testing.expect(try k.forgetOutcome(xidOf(9)));
+    try std.testing.expectEqual(@as(u64, @intFromBool(release != .open)), k.stats.swept);
 
     const w = try cwal.Conn.open(set.slice(), writer);
     defer w.close();
-    try std.testing.expectEqual(@as(u64, 1), w.stats.swept);
+    try std.testing.expectEqual(@as(u64, @intFromBool(release == .open)), w.stats.swept);
     try std.testing.expectEqual(@as(usize, 0), holdCount(k));
     try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
-    try k.autocommit("insert into m1.t(v) values (2)");
-    try std.testing.expect(try k.forgetOutcome(xidOf(9)));
+    if (release != .write) try k.autocommit("insert into m1.t(v) values (2)");
+    try std.testing.expectEqual(release != .forget, try k.forgetOutcome(xidOf(9)));
     try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try w.lookupOutcome(xidOf(9)));
     try std.testing.expect(try integrityOk(w));
 }
 
 fn scenarioSoloCommitted() anyerror!void {
-    try scenarioSoloResolved(true);
+    for (std.enums.values(Release)) |release| try scenarioSoloResolved(true, release);
 }
 
 fn scenarioSoloAborted() anyerror!void {
-    try scenarioSoloResolved(false);
+    for (std.enums.values(Release)) |release| try scenarioSoloResolved(false, release);
+}
+
+/// A child: a prepare that reads main and writes m1, killed as its
+/// resolution has published m1.
+fn deadDecision(paths: []const []const u8) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try w.beginDeclared(0b01, 0b10);
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.prepare(xidOf(9));
+    kill_point = "phase2";
+    cwal.test_delay.point_hook = killAt;
+    _ = try w.resolveOutcome(xidOf(9), true);
+    return error.PointNotReached;
+}
+
+/// A write of a member the decided transaction only read finds no trace of
+/// the dead commit on it, and still learns that it was recorded (#833).
+fn scenarioDeadDecision() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try cwal.Conn.open(set.slice(), writer);
+    defer k.close();
+    var child = try cwal_child.spawn(deadDecision, .{set.slice()}, .{});
+    try child.finish();
+    try std.testing.expectEqual(@as(usize, 1), holdCount(k));
+    try k.beginDeclared(0, 0b01);
+    try k.exec("insert into main.t(v) values (1)");
+    try k.commit();
+    try std.testing.expectEqual(@as(u64, 1), k.stats.swept);
+    try std.testing.expectEqual(@as(usize, 0), holdCount(k));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try std.testing.expectEqual([2]i64{ base_rows + 1, base_rows + 1 }, try rows(k));
+    try std.testing.expect(try integrityOk(k));
+}
+
+test "prepare: a write finds the outcome of a resolver that died in its commit, on a member it only read (#833)" {
+    registerOnce();
+    try scenarioDeadDecision();
 }
 
 /// The same with no lookup first: the open's own read finds the outcome.
@@ -1995,6 +2037,10 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-no-install-check", .scenario = scenarioCopied },
     .{ .name = "prep-install-no-btime", .scenario = scenarioBirthTime },
     .{ .name = "prep-no-sweep", .scenario = sweepCases },
+    .{ .name = "prep-write-no-release", .scenario = scenarioSoloCommitted },
+    .{ .name = "prep-write-no-release", .scenario = scenarioSoloAborted },
+    .{ .name = "prep-release-undecided", .scenario = scenarioCommit },
+    .{ .name = "prep-dead-decision-kept", .scenario = scenarioDeadDecision },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloCommitted },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloAborted },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloSwept },
