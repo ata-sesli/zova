@@ -4287,20 +4287,44 @@ test "cli reads what is left after an error that ends its read (#848)" {
         &.{ "zova", "info", "--json", main_path },
         &.{ "zova", "stats", "--json", main_path },
         &.{ "zova", "doctor", "--json", main_path },
-    }) |args| {
-        errdefer std.debug.print("^ {s}\n", .{args[1]});
+        &.{ "zova", "doctor", "--json", main_path },
+        &.{ "zova", "check", "--deep", "--json", main_path },
+    }, [_]u8{ 0, 0, 0, 1, 0 }) |args, points| {
+        errdefer std.debug.print("^ {s}, points before the error: {d}\n", .{ args[1], points });
         cli.common.read_hook = null;
         var clean = try runCli(args);
         defer clean.deinit();
-        ReadErrorBetweenReads.arm(0);
+        ReadErrorBetweenReads.arm(points);
         var after = try runCli(args);
         defer after.deinit();
         try std.testing.expect(ReadErrorBetweenReads.dropped);
-        try std.testing.expectEqualStrings(clean.stdout, after.stdout);
         try std.testing.expectEqual(clean.code, after.code);
+        // The same numbers; the checks also say that they no longer belong
+        // to one moment.
+        const says = std.mem.eql(u8, args[1], "doctor") or std.mem.eql(u8, args[1], "check");
+        try std.testing.expectEqual(says, std.mem.indexOf(u8, clean.stdout, "\"one_moment\": true") != null);
+        const expected = try std.mem.replaceOwned(u8, std.testing.allocator, clean.stdout, "\"one_moment\": true", "\"one_moment\": false");
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, after.stdout);
+        if (!says) continue;
+        // `args` without `--json`.
+        var words: [4][]const u8 = undefined;
+        var len: usize = 0;
+        for (args) |word| if (!std.mem.eql(u8, word, "--json")) {
+            words[len] = word;
+            len += 1;
+        };
+        ReadErrorBetweenReads.arm(points);
+        var text = try runCli(words[0..len]);
+        defer text.deinit();
+        try expectContains(text.stdout, "one_moment: false (");
+        cli.common.read_hook = null;
+        var clean_text = try runCli(words[0..len]);
+        defer clean_text.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, clean_text.stdout, "one_moment") == null);
     }
     // While the plan is made, or during the copy.
-    for ([_]u8{ 0, 0, 1 }, [_]bool{ true, false, false }) |points, dry_run| {
+    for ([_]u8{ 0, 1, 0, 1, 2 }, [_]bool{ true, true, false, false, false }) |points, dry_run| {
         errdefer std.debug.print("^ salvage, dry run: {}, points before the error: {d}\n", .{ dry_run, points });
         tmp.dir.deleteFile(std.testing.io, "error-copy.zova") catch {};
         ReadErrorBetweenReads.arm(points);
@@ -4335,8 +4359,8 @@ fn expectSalvagedAt(result: *const CliResult, group: []const u8, expected: i64, 
 test "cli salvage copies one moment beside a writer (#848)" {
     defer cli.common.read_hook = null;
     // The commit comes while the plan is made, or during the copy.
-    for ([_]bool{ false, true }) |bound| for ([_]u8{ 0, 1 }) |skip| for ([_]bool{ true, false }) |dry_run| {
-        if (dry_run and skip != 0) continue;
+    for ([_]bool{ false, true }) |bound| for ([_]u8{ 0, 1, 2 }) |skip| for ([_]bool{ true, false }) |dry_run| {
+        if (dry_run and skip == 2) continue;
         errdefer std.debug.print("stores bound: {}, dry run: {}, points before the commit: {d}\n", .{ bound, dry_run, skip });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

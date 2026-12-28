@@ -21,6 +21,8 @@ const SalvageFindings = @import("types.zig").SalvageFindings;
 const StoreUserSql = @import("types.zig").StoreUserSql;
 const freeStoreUserSql = @import("types.zig").freeStoreUserSql;
 const betweenReads = @import("common.zig").betweenReads;
+const holdsRead = @import("common.zig").holdsRead;
+const writeOneMomentText = @import("common.zig").writeOneMomentText;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const cli_json_version = @import("common.zig").cli_json_version;
 const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
@@ -85,18 +87,11 @@ const SourceRead = struct {
     }
 
     fn end(_: SourceRead, source: *zova.Database) void {
-        if (held(source)) source.rollback() catch {};
-    }
-
-    /// SQLite ends the transaction when a file cannot be read (EIO). What is
-    /// read afterwards is a read of its own again.
-    // badbox-ignore zig/autocommit-is-not-idle: a read-only handle has no write to be running
-    fn held(source: *const zova.Database) bool {
-        return zova.sqlite.c.sqlite3_get_autocommit(source.sqlite_db.handle) == 0;
+        if (holdsRead(source)) source.rollback() catch {};
     }
 
     fn oneMoment(self: SourceRead, source: *const zova.Database) bool {
-        return self.whole and held(source);
+        return self.whole and holdsRead(source);
     }
 };
 
@@ -436,7 +431,7 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
     try writeStoreUserSqlText(writer, plan.store_user_sql, "recoverable");
     try writeLeftOutText(writer, plan.left_out);
     try writeFindingsText(writer, plan.findings);
-    try writeOneMomentText(writer, plan.one_moment);
+    try writeOneMomentText(writer, "salvage", plan.one_moment);
     try writer.writeAll("issues:\n");
     if (plan.report.issues.len == 0) {
         if (plan.report.issue_count == 0) {
@@ -579,7 +574,7 @@ fn writeSalvageExecutionText(
     try writeStoreUserSqlText(writer, result.plan.store_user_sql, "copied");
     try writeLeftOutText(writer, result.plan.left_out);
     try writeFindingsText(writer, result.plan.findings);
-    try writeOneMomentText(writer, result.plan.one_moment);
+    try writeOneMomentText(writer, "salvage", result.plan.one_moment);
     try writer.writeAll("issues:\n");
     if (result.plan.report.issues.len == 0) {
         if (result.plan.report.issue_count == 0) {
@@ -721,11 +716,6 @@ fn writeLeftOutJson(writer: *std.Io.Writer, left_out: std.EnumSet(SalvageLeftOut
     var first = true;
     while (items.next()) |item| : (first = false) try writer.print("{s}\"{t}\"", .{ if (first) "" else ", ", item });
     try writer.writeAll("]");
-}
-
-fn writeOneMomentText(writer: *std.Io.Writer, one_moment: bool) !void {
-    if (one_moment) return;
-    try writer.writeAll("one_moment: false (salvage could not hold one read of the source; if another program committed meanwhile, this may mix the states before and after that commit)\n");
 }
 
 /// What the report names one by one (#712): the application tables, indexes,

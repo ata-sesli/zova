@@ -87,6 +87,20 @@ pub fn beginInspectionRead(db: *zova.Database) zova.Error!bool {
     return true;
 }
 
+/// Whether `db` still has the transaction that its reads began in. SQLite ends
+/// it when a file cannot be read (EIO): what is read afterwards is a read of
+/// its own again.
+// badbox-ignore zig/autocommit-is-not-idle: a read-only handle has no write to be running
+pub fn holdsRead(db: *const zova.Database) bool {
+    return zova.sqlite.c.sqlite3_get_autocommit(db.sqlite_db.handle) == 0;
+}
+
+/// The line of a text report whose `command` could not hold one read.
+pub fn writeOneMomentText(writer: *std.Io.Writer, command: []const u8, one_moment: bool) !void {
+    if (one_moment) return;
+    try writer.print("one_moment: false ({s} could not hold one read of the source; if another program committed meanwhile, this may mix the states before and after that commit)\n", .{command});
+}
+
 pub fn endInspectionRead(db: *zova.Database, owns_read: bool) void {
     if (owns_read) db.rollback() catch {};
 }

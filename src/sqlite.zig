@@ -292,6 +292,9 @@ pub const Authorizer = *const fn (?*anyopaque, c_int, [*c]const u8, [*c]const u8
 /// authorizer changes through it.
 pub const Coordinator = struct {
     context: *anyopaque,
+    /// Whether the handle may write. SQLite does not know it: a read-only
+    /// handle opens its files for writing too, for their wal-index.
+    writes: bool,
     /// `Statement.step` calls that are running on the connection, one inside
     /// the other: a function that a statement calls steps statements of its
     /// own.
@@ -1096,9 +1099,13 @@ pub const Database = struct {
     /// For the commands that read what they can of a damaged file: when
     /// SQLite drops the open transaction for an error, such as a page that
     /// cannot be read, later statements do not fail with `Conflict`. Each
-    /// reads for itself. Only for a handle that does not write.
+    /// reads for itself. A handle that can write is left as it is: what its
+    /// lost transaction wrote must not be missed (#837).
     pub fn readOnWhenDropped(self: *Database) void {
-        if (coordinatorOf(self.handle)) |co| co.reads_on_when_dropped = true;
+        if (mutated("inspection-stops-at-a-drop")) return;
+        const co = coordinatorOf(self.handle) orelse return;
+        if (co.writes and !mutated("writer-reads-on")) return;
+        co.reads_on_when_dropped = true;
     }
 
     /// Whether a `Conflict` on a CWAL set awaits `rollback`: until then,

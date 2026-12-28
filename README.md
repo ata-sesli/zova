@@ -1240,6 +1240,12 @@ they report its error and exit with code 3. What each command verifies:
 - `doctor` runs the same checks as `check --deep`, but with `quick_check`, and
   adds a summary of the database and suggested actions.
 
+`check --deep` and `doctor` read the whole set at one moment. If they cannot,
+because an error while reading a file ended that read, or because the database
+was not written with the cross-file commit protocol, they go on without it and
+say so with a line `one_moment: false`; a commit made meanwhile can then look
+like damage. Their JSON reports always have the field `one_moment`.
+
 What they find in a file that a disk or a copy damaged:
 
 | Damage | `check` | `doctor` | `check --deep` |

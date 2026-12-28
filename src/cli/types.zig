@@ -609,6 +609,8 @@ pub const DiagnosticReport = struct {
     issues: []DiagnosticIssue = &.{},
     issues_truncated: bool = false,
     issue_limit: usize = 10,
+    /// `check --deep` and `doctor` read everything in one transaction.
+    one_moment: bool = true,
     missing_object_store: bool = false,
     missing_vector_store: bool = false,
     missing_graph_store: bool = false,
