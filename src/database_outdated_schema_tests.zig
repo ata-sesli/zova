@@ -944,6 +944,43 @@ test "commits of other rows between a write's reservations do not make it fail o
     try membership.expectHealthy(&two.w.a);
 }
 
+/// A plain write of two files is allowed beside an open write, here one of a
+/// TEMP table, which reserves nothing.
+fn besideTemp(two: *Two) !?anyerror {
+    const w = &two.w;
+    try w.a.exec("create temp table scratch(a)");
+    var open = try w.a.sqlite_db.prepare("insert into scratch values (1), (2) returning a");
+    defer open.deinit();
+    try testing.expectEqual(.row, try open.step());
+    const result = try Beside.run(w, .prepared, Two.table);
+    try testing.expect(Beside.starts >= 1);
+    while (open.step() catch .done == .row) {}
+    open.reset() catch {};
+    return result;
+}
+
+test "#828 a write of two files beside an open write does not use outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.w values (9)");
+    defer two.deinit();
+    try testing.expectEqual(@as(?anyerror, error.Conflict), try besideTemp(&two));
+    try testing.expectEqual(@as(i64, 0), try two.count("object_store.p") + try two.count("main.p") + try two.count("vector_store.w"));
+    try two.w.b.exec("begin immediate; commit");
+    try membership.expectHealthy(&two.w.a);
+}
+
+test "#828 without the comparisons, a write of two files beside an open write uses outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var two: Two = .{};
+    try two.init("insert into vector_store.w values (9)");
+    defer two.deinit();
+    cwal.fault.mutate = "joined-schema-unchecked,schema-gen-unchecked";
+    defer cwal.fault.mutate = "";
+    try testing.expectEqual(@as(?anyerror, null), try besideTemp(&two));
+    try testing.expectEqual(@as(i64, 1), try two.count("object_store.p"));
+}
+
 test "a write that SQLite prepares again after its first reservation uses the tables of a later commit" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][:0]const u8{ "insert into q values (9, 1)", "insert into q values (9, 1) returning a" }) |text| {
