@@ -162,6 +162,7 @@ These errors report a conflict with another handle:
 | --- | --- | --- | --- | --- |
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
 | Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
+| Conflict | After a failed call that took your transaction with it ([below](#several-writers-on-a-cwal-set)) | No | Already rolled back; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit, also that of a single write | No | See the second table below | See the second table below |
 
@@ -753,6 +754,28 @@ begins and keeps it until the transaction ends:
   `ROLLBACK`, or handing a pool handle back) always succeeds.
   A savepoint helper with a callback (`withSavepoint` and its like in the
   bindings) rolls back a transaction it started itself.
+- **When a failed call takes the transaction with it.** A Zova call that fails
+  undoes its own changes, and your transaction goes on. An interrupt or a lack
+  of memory can make that impossible. Then the call returns its own error, and
+  Zova rolls back your whole transaction, so that no half of the call is saved.
+  SQLite does the same by itself when it runs out of memory in a statement,
+  a `SELECT` too, or when a write is interrupted.
+  - Every later statement, Zova call, savepoint, release, `ROLLBACK TO` and
+    commit on the handle fails with `Conflict` until you roll back. Nothing
+    you wrote in the transaction is saved.
+  - A write that still has rows to return fails with `Conflict` at its next
+    step. A query that is open can be read to its end.
+  - `rollback()` works even while an interrupt is pending, and when it reports
+    success no transaction is open. Called by an SQL function while its own
+    statement is running, it fails with a misuse error.
+  - This does not apply to `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK` and
+    `RAISE(ROLLBACK)`, which ask for the rollback, or to a statement that ends
+    the transaction itself. After those, SQLite's rule holds: no transaction is
+    open, and the next statement runs by itself.
+  - An in-memory database keeps SQLite's rule in every case: after the failed
+    call no transaction is open, the next statement is saved by itself, and
+    `commit()` fails because there is nothing to commit. Check the error of
+    each call there.
 - **A refused release.** Releasing the savepoint that started the transaction
   commits it, and that commit can be refused, for example with `Busy`,
   `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign

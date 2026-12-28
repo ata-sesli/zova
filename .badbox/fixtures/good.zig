@@ -221,3 +221,9 @@ fn applyImages(conn: *Conn, images: []const Image) Error!void {
     if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
     for (images) |image| try conn.applyImage(image);
 }
+
+fn putWhole(db: *sqlite.Database) Error!void {
+    try db.beginImmediate();
+    errdefer db.rollback() catch {};
+    try db.exec("insert into t values (1)");
+}

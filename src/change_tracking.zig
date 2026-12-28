@@ -1043,6 +1043,7 @@ pub const Tracker = struct {
     /// Read a page of consumer `name`'s changes, and the rows they name, in
     /// one snapshot: the caller's transaction when one is open (after its
     /// buffered keys are flushed), else a read transaction of its own.
+    // badbox-ignore zig/swallowed-commit-error: a read transaction, nothing was written
     pub fn read(self: *Tracker, allocator: std.mem.Allocator, id: Id, name: []const u8, cursor: ?[]const u8, options: ReadOptions) Error!ReadPage {
         if (options.limit == 0) return error.InvalidArgument;
         var decoded: ?CursorToken = null;
@@ -1053,7 +1054,7 @@ pub const Tracker = struct {
         } else {
             try self.flushPending();
         }
-        defer if (own) self.db.commit() catch {};
+        defer if (own) self.db.commit() catch self.db.rollback() catch {};
         errdefer if (own) self.db.rollback() catch {};
         return self.readIn(allocator, id, name, if (decoded) |*d| d else null, options);
     }
@@ -1346,10 +1347,11 @@ pub const Tracker = struct {
     }
 
     /// The table's tracking status, read in one transaction.
+    // badbox-ignore zig/swallowed-commit-error: a read transaction, nothing was written
     pub fn status(self: *Tracker, allocator: std.mem.Allocator, id: Id) Error!Status {
         try self.flushPending();
         try self.db.beginDeclared(Footprint.readOf(0));
-        defer self.db.commit() catch {};
+        defer self.db.commit() catch self.db.rollback() catch {};
         try self.requireState(id);
         var st: Status = undefined;
         {

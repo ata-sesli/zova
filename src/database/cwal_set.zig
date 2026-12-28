@@ -1204,8 +1204,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .end_statement_read = endStatementRead,
         .in_statement_read = inStatementRead,
         .conflict = onConflict,
-        .rollback = rollback,
-        .conflicted = conflicted,
+        .rolled_back = rolledBack,
         .set_busy_timeout = setBusyTimeout,
         .refusal = refusal,
         .recover_statement = recoverStatement,
@@ -1435,9 +1434,6 @@ const Coordination = struct {
     own_reprepares: c_int = 0,
     /// A statement wrote inside the open query's own read (`joinStatement`).
     query_wrote: bool = false,
-    /// The caller's transaction ended in `Conflict`: every statement fails
-    /// with `Conflict` until the caller's `rollback`.
-    conflicted: bool = false,
     /// The last transaction begun is the one `markPreparable` marked; every
     /// later begin, SQL text included, clears it.
     preparable: bool = false,
@@ -1529,7 +1525,7 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
 /// changes within the transaction.
 fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
     const coordination = coordinationFrom(context);
-    if (coordination.conflicted) return error.Conflict;
+    if (coordination.coordinator.conflicted) return error.Conflict;
     const conn = coordination.conn;
     // A Zova call routed its footprint to stores at the handle's member
     // set; the begin may refresh it (#295). A store it names that left the
@@ -1611,7 +1607,7 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
 /// with the savepoint as its first statement.
 fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     const coordination = coordinationFrom(context);
-    if (coordination.conflicted) return error.Conflict;
+    if (coordination.coordinator.conflicted) return error.Conflict;
     const conn = coordination.conn;
     var db = connection(conn);
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
@@ -1650,7 +1646,7 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
     forgetEnded(conn);
-    if (coordination.conflicted) return error.Conflict;
+    if (coordination.coordinator.conflicted) return error.Conflict;
     if (conn.writeRunning()) {
         conn.joined = true;
         return;
@@ -1677,10 +1673,10 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     forgetEnded(conn);
     // Before anything else: an open write may have outlived the caller's
     // transaction, and nothing may join it before the caller's rollback.
-    if (coordination.conflicted) {
+    if (coordination.coordinator.conflicted) {
         if (!sqlite.isRollback(statement)) return error.Conflict;
         coordination.coordinator.lost = false;
-        coordination.conflicted = false;
+        coordination.coordinator.conflicted = false;
         coordination.preparable = false;
         return true;
     }
@@ -1881,7 +1877,12 @@ fn commitStatements(context: *anyopaque) sqlite.Error!void {
 
 fn prepareOpenWrite(context: *anyopaque) sqlite.Error!void {
     const conn = connFrom(context);
-    conn.markOpenWrite() catch |err| return stepError(conn, err);
+    conn.markOpenWrite() catch |err| {
+        const failure = stepError(conn, err);
+        // The open write is in autocommit mode, unless its rollback is owed.
+        endsNow(conn);
+        return failure;
+    };
 }
 
 fn commitInRead(coordination: *Coordination, reopen: bool) sqlite.Error!void {
@@ -1889,6 +1890,8 @@ fn commitInRead(coordination: *Coordination, reopen: bool) sqlite.Error!void {
     const wrote = conn.touched().write;
     const result: sqlite.Error!void = if (conn.commitInRead(reopen)) |_| {} else |err| sqlite.recordFailure(conn.db.?, commitError(conn, err));
     conn.settleInRead(wrote, if (result) |_| true else |_| false, reopen);
+    // What failed is still in the open transaction: nothing may commit it.
+    if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) endsNow(conn);
     return result;
 }
 
@@ -1929,6 +1932,7 @@ fn endQueryRead(coordination: *Coordination, statement: *sqlite.c.sqlite3_stmt) 
     const reading = inQueryRead(conn);
     conn.statement_read = null;
     if (!reading) return;
+    if (coordination.coordinator.owes_rollback) return endsNow(conn);
     if (coordination.coordinator.wrote) if (conn.openWriter()) |writer| {
         // A write that still has rows to return ends the read when it ends.
         conn.statement_read = writer;
@@ -1944,8 +1948,9 @@ fn endQueryRead(coordination: *Coordination, statement: *sqlite.c.sqlite3_stmt) 
     if (goes_on) return;
     // It only read: a failed commit loses nothing.
     conn.exec("commit") catch conn.rollbackOpen();
-    // An interrupt fails both while a content PRAGMA is at its first row. The
-    // read stays the PRAGMA's, whose reset clears the interrupt and ends it.
+    // Both fail inside a statement that is being stepped, while a content
+    // PRAGMA is at its first row. The read stays the PRAGMA's, whose reset
+    // ends it.
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0 and sqlite.c.sqlite3_stmt_busy(statement) != 0) conn.statement_read = statement;
 }
 
@@ -2009,7 +2014,7 @@ fn adoptStatementRead(conn: *Conn) bool {
 
 fn prepareCommit(context: *anyopaque, release: ?[:0]const u8) sqlite.Error!void {
     const conn = connFrom(context);
-    if (coordinationFrom(context).conflicted) return error.Conflict;
+    if (coordinationFrom(context).coordinator.conflicted) return error.Conflict;
     // The open transaction is a query's own read, not the caller's: as
     // without CWAL, there is no transaction to commit. A savepoint within
     // the query (`savepoint`) commits nothing: what was written in it is
@@ -2126,18 +2131,25 @@ fn onConflict(context: *anyopaque, in_transaction: bool) void {
     conn.rollbackOpen();
     coordination.coordinator.lost = false;
     conn.endCommit();
-    coordination.conflicted = true;
+    coordination.coordinator.conflicted = true;
+    endsNow(conn);
 }
 
-fn rollback(context: *anyopaque) bool {
+/// `Conn` rolled back the open transaction. If a statement that is being
+/// stepped kept it from that, the rollback is owed.
+fn endsNow(conn: *Conn) void {
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) _ = sqlite.rollBackAll(conn.db.?);
+}
+
+fn rolledBack(context: *anyopaque) void {
     const coordination = coordinationFrom(context);
-    if (!coordination.conflicted) return false;
-    coordination.conflicted = false;
-    return true;
-}
-
-fn conflicted(context: *anyopaque) bool {
-    return coordinationFrom(context).conflicted;
+    const conn = coordination.conn;
+    conn.statement_read = null;
+    conn.endStatement();
+    conn.endCommit();
+    coordination.coordinator.lost = false;
+    coordination.coordinator.wrote = false;
+    coordination.preparable = false;
 }
 
 fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
@@ -2561,7 +2573,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     try store.exec("pragma synchronous=FULL");
     try store.exec("begin immediate");
     {
-        errdefer store.exec("rollback") catch {};
+        errdefer store.rollback() catch {};
         try store.exec("create table if not exists _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)");
         try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
         try store.exec("create table if not exists _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid");
@@ -3510,6 +3522,7 @@ fn execPrint(db: *sqlite.Database, comptime fmt: []const u8, args: anytype) Erro
 ///
 /// A crash before step 4's checkpoint leaves a plain set; one between its
 /// commit and checkpoint is finished by the next open (`finishEnable`).
+// badbox-ignore zig/statement-prepare-inside-loop: another PRAGMA for each store, once
 pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     for (schemas) |schema| {
@@ -3538,7 +3551,7 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
 
     try db.exec("begin immediate");
     {
-        errdefer db.exec("rollback") catch {};
+        errdefer db.rollback() catch {};
         try setAttachedMetadataValue(db, "main", commit_protocol.meta_key, commit_protocol.cwal_value);
         try db.exec("commit");
     }
@@ -3546,7 +3559,7 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
 
     for (schemas) |schema| {
         try db.exec("begin immediate");
-        errdefer db.exec("rollback") catch {};
+        errdefer db.rollback() catch {};
         try execPrint(db, "create table if not exists {s}._zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)", .{schema});
         try execPrint(db, "insert or ignore into {s}._zova_cwal_marker values (0, 0, 0)", .{schema});
         if (std.mem.eql(u8, schema, "main")) try db.exec("insert or ignore into main._zova_cwal_marker values (1, 0, 0)");
