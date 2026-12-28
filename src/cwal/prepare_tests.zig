@@ -2487,6 +2487,9 @@ fn scenarioLeftPlain() anyerror!void {
         }
         if (checkpointed) {
             try std.testing.expectError(error.ProtocolViolation, cwal.Conn.open(set.slice(), writer));
+            // Taken, so that no later refusal on this thread names this file.
+            const named = cwal.store_changed.take() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(std.fs.path.basename(set.paths[1]), std.fs.path.basename(named));
             continue;
         }
         const w = try cwal.Conn.open(set.slice(), writer);
