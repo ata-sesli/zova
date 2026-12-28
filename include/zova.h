@@ -129,7 +129,8 @@
  *   delivered only to subscription queues, each holding at most 1024
  *   notifications. They are transaction-aware when callers use Zova
  *   transaction/savepoint helpers; raw SQL transaction scopes that Zova
- *   cannot track are rejected for zova_notify(). Outside a transaction,
+ *   cannot track are rejected for zova_notify() and zova_database_notify
+ *   (ZOVA_INVALID_ARGUMENT). Outside a transaction,
  *   zova_notify() inside a statement that writes delivers when that statement
  *   succeeds, and nothing if it fails; with rows left (RETURNING), when it is
  *   stepped to its end, reset or finalized. zova_database_has_changed
@@ -2627,7 +2628,10 @@ typedef struct zova_database_in_transaction_request {
 
 /*
  * Publish a notification. After ZOVA_CONFLICT ended the transaction, it fails
- * with ZOVA_CONFLICT until zova_database_rollback and delivers nothing.
+ * with ZOVA_CONFLICT until zova_database_rollback and delivers nothing. So does
+ * the next step of an open statement that calls zova_notify(). In a transaction
+ * that SQL text began, it fails with ZOVA_INVALID_ARGUMENT, except inside a
+ * savepoint from zova_database_savepoint.
  */
 typedef struct zova_database_notify_request {
     zova_database *db;

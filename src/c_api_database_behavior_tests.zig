@@ -341,6 +341,11 @@ test "c abi says whether a transaction is open (#664)" {
     try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = db }));
     try std.testing.expectEqual(zova_status.OK, notify(&.{ .db = db, .channel = "m", .payload = "x", .payload_len = 1 }));
     try State.expect(0, db);
+    // A transaction that SQL text began has none that holds it (#852).
+    try State.exec(db, "begin");
+    try std.testing.expectEqual(zova_status.INVALID_ARGUMENT, notify(&.{ .db = db, .channel = "m", .payload = "x", .payload_len = 1 }));
+    try State.exec(db, "commit");
+    try std.testing.expectEqual(zova_status.OK, notify(&.{ .db = db, .channel = "m", .payload = "x", .payload_len = 1 }));
 }
 
 test "c abi exposes savepoint helpers" {

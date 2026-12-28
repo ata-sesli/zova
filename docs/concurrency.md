@@ -776,6 +776,8 @@ begins and keeps it until the transaction ends:
   - A write that still has rows to return fails with `Conflict` at its next
     step. A query that is open goes on with the rows it began with, or it
     fails: after an I/O error or on a full disk, usually with the same error.
+    One that calls `zova_notify(...)` fails with `Conflict`
+    ([below](#notifications-and-change-detection)).
   - `rollback()` works even while an interrupt is pending, and when it reports
     success no transaction is open. Called by an SQL function while its own
     statement is running, it fails with a misuse error.
@@ -1386,6 +1388,20 @@ Notifications are in memory and never leave the process.
   single write delivered at once, even if it then failed.) Inside a
   transaction, a statement that fails while the transaction goes on does not
   take back what it published: only a rollback does, also one to a savepoint.
+- **After a lost transaction, notifications are refused.** Once a transaction
+  has failed with `Conflict`, or a failed call or statement took it along,
+  `notify` fails with `Conflict` until the rollback. Its message is not
+  delivered, then or later. The next step of an open query that calls
+  `zova_notify(...)` fails with `Conflict` too, also if the query began before
+  the transaction, so such a query cannot be read to its end. Other open
+  queries can. An in-memory database has no such state: once SQLite has rolled
+  the transaction back, a notification is delivered at once.
+- **Begin the transaction with a Zova call.** In a transaction that SQL text
+  began (`exec("begin")`, or a `SAVEPOINT` outside a transaction), `notify` and
+  `zova_notify(...)` fail with `InvalidArgument`, as no scope holds the message
+  until the commit. Inside a savepoint made by a Zova call they work there too.
+  (Before 2.0.0-alpha.4, `notify` delivered at once, even if the transaction was
+  then rolled back.)
 - **Standalone handles do not.** A notification published on a handle opened
   on its own reaches only that handle's subscriptions, even when another
   handle in the same process has the same file open.

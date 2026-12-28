@@ -631,11 +631,11 @@ const observer_key = "zova_transaction_observer";
 /// SQL text that does.
 threadlocal var beginning: usize = 0;
 
-/// `statement` ran to its end, with no transaction of the caller open before.
+/// `statement` ran, with no transaction of the caller open before.
 fn observeStart(handle: *c.sqlite3, statement: *c.sqlite3_stmt) void {
     if (beginning != 0 or c.sqlite3_get_autocommit(handle) != 0 or inStatementRead(handle)) return;
     var words = SqlWords.of(statement);
-    if (!words.skip("begin") and !words.skip("savepoint")) return;
+    if (!words.skip("begin") and !words.skip("savepoint") or mutated("text-begin-unseen")) return;
     const value = c.sqlite3_get_clientdata(handle, observer_key) orelse return;
     const observer: *const TransactionObserver = @ptrCast(@alignCast(value));
     observer.started(observer.context);
@@ -1729,6 +1729,7 @@ pub const Statement = struct {
         // mode.
         const in_transaction = c.sqlite3_get_autocommit(connection_handle) == 0;
         const joins = if (co) |coord| in_transaction and coord.in_statement_read(coord.context) else false;
+        defer if (starts and (!in_transaction or joins)) observeStart(connection_handle, self.handle);
         const savepoint = if (in_transaction) SavepointStatement.of(self.handle) else null;
         if (co) |coord| if (coord.lost and in_transaction and starts and commitsOrReleases(self.handle, savepoint)) {
             _ = c.sqlite3_set_errmsg(connection_handle, c.SQLITE_ERROR, "a release failed and rolled this transaction back: roll it back before you go on");
@@ -1880,7 +1881,6 @@ pub const Statement = struct {
             };
             if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
         }
-        if (rc == c.SQLITE_DONE and (!in_transaction or joins)) observeStart(connection_handle, self.handle);
         return result;
     }
 

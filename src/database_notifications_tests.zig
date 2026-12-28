@@ -615,7 +615,7 @@ test "a callback may notify while Zova's own transaction is open (#852)" {
     const progress: zova.ProgressCallback = .{ .context = &report, .report = Report.run };
     try db.backupTo(try testingDbPath(&buffers[1], tmp.sub_path[0..], "progress-backup.zova"), .{ .progress = progress });
     try db.compactTo(try testingDbPath(&buffers[2], tmp.sub_path[0..], "progress-compact.zova"), .{ .progress = progress });
-    std.debug.print("#852 progress inside a transaction: {d}\n", .{report.inside});
+    try std.testing.expect(report.inside > 0);
     var note = (try sub.tryReceive(std.testing.allocator)).?;
     note.deinit(std.testing.allocator);
 }
