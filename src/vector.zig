@@ -599,7 +599,7 @@ pub const Database = struct {
         const collection = try loadVectorCollection(self, collection_name);
         for (vector_ids) |vector_id| try validateVectorId(vector_id);
 
-        try self.sqlite_db.exec(
+        try self.sqlite_db.execTemp(
             \\create temp table if not exists _zova_vector_delete_ids (
             \\  vector_id text primary key
             \\) without rowid

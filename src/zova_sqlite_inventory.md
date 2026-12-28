@@ -46,6 +46,8 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3GetToken` | 186355 | online index builds (#412): `zova_sql_token`, SQLite's own tokens of a CREATE INDEX statement |
 | `sqlite3IsIdChar` | 186272 | online index builds: tells a keyword token from an operator |
 | `sqlite3Reprepare` | 148792 | `zova_prepare_again` (#654): prepare a statement again, bindings kept |
+| `sqlite3DbNameToBtree` | 192369 | `zova_schema_cookie` (#546): a schema name's b-tree |
+| `sqlite3Get4byte` (`get4byte`) | 72912 | `zova_schema_cookie`: the cookie in page 1 |
 | `sqlite3ExpirePreparedStatements(db, 1)` | 93211 | `zova_expire_statements` (#824): each statement is prepared again before its next start; one that runs goes on |
 
 `sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
@@ -64,6 +66,8 @@ not used: the pager's count is authoritative after writes past the end.
 | `DbPage`, `Btree`, `Pager` | | opaque handles passed to S1 functions |
 | `SQLITE_MAX_ATTACHED` | | size of the per-database truncation table |
 | `struct Schema` fields `schema_cookie`, `tblHash`, `trigHash` | 18515 | change capture: the parsed schema (S4 items 11-14) |
+| `struct MemPage` field `aData`; `BTREE_SCHEMA_VERSION` | 72433, 17218 | `zova_schema_cookie` (#546, S4 item 22) |
+| `struct sqlite3` field `init.busy` | 18719 | `zova_loading_schema` (#546, S4 item 23) |
 | `struct Schema` field `iGeneration` | 18517 | `zova_schema_loads` (#824): grows each time SQLite clears a loaded schema |
 | `struct Hash`, `HashElem`; `sqliteHashFirst`, `sqliteHashNext`, `sqliteHashData` | 15420 | change capture: iterate TEMP triggers |
 | `struct Table` fields `zName`, `pTrigger`, `pIndex`, `iPKey`, `eTabType`, `tabFlags` | 19441 | change capture: trigger order and key |
@@ -203,6 +207,24 @@ S1 functions.
     schema: `OP_Transaction` (100708) compares the statement's cookie with
     the one in page 1 and has the statement compiled again on the schema that
     the images bring.
+22. The schema cookie is the big-endian number at byte 40 of page 1, where
+    `sqlite3BtreeGetMeta(BTREE_SCHEMA_VERSION)` reads it. Every change of a
+    schema writes it there (`OP_SetCookie`, `sqlite3BtreeUpdateMeta`), and a
+    rollback to a savepoint restores the page. `pPage1` is set for as long as
+    the b-tree has a transaction. `sqlite3BtreeBeginTrans` (77030) reads
+    page 1 before it asks the pager for the write lock, so the page is as it
+    was when the VFS gets that request; and SQLite calls the commit hook
+    before it writes a page of the commit (`vdbeCommit`).
+23. `sqlite3InitOne` (148125) sets `init.busy` before it reads a schema and
+    clears it at its end. Only a check in test builds uses it.
+24. `SQLITE_USE_FCNTL_TRACE`, a documented build option that this file sets.
+    `OP_Init` (105692) sends `SQLITE_FCNTL_TRACE` to the file of each database
+    in the statement's `btreeMask` each time a statement with SQL text starts,
+    before it reads a page. The code generator puts a database into that mask
+    (`sqlite3VdbeUsesBtree`) with every opcode that opens its b-tree or its
+    transaction, and a trigger's databases are in the outer statement's.
+    `sqlite3_blob_open`, whose program has no SQL text, and
+    `sqlite3_backup_step` send nothing.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

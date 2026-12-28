@@ -1615,7 +1615,7 @@ pub const Database = struct {
         if (node_ids.len == 0) return;
 
         try ensureGraphBatchIndexes(self);
-        try self.sqlite_db.exec(
+        try self.sqlite_db.execTemp(
             \\create temp table if not exists temp._zova_graph_batch_delete_ids (
             \\  node_id text not null primary key
             \\) without rowid;
@@ -2007,7 +2007,7 @@ pub const Database = struct {
         self: *Database,
         distinct_endpoints: []const GraphBatchEndpoint,
     ) Error!ResolvedGraphEndpointSlots {
-        try self.sqlite_db.exec(
+        try self.sqlite_db.execTemp(
             \\create temp table if not exists temp._zova_graph_put_batch_endpoints (
             \\  slot integer primary key,
             \\  graph_name text not null,
@@ -2071,7 +2071,7 @@ pub const Database = struct {
         distinct_endpoints: ?[]const GraphBatchEndpoint,
         require_all: bool,
     ) Error!void {
-        try self.sqlite_db.exec(
+        try self.sqlite_db.execTemp(
             \\create temp table if not exists temp._zova_graph_batch_endpoints (
             \\  graph_name text not null,
             \\  node_id text not null,
@@ -2460,7 +2460,7 @@ pub const Database = struct {
     }
 
     fn stageOpaqueKeys(self: *Database, comptime table: []const u8, keys: []const i64) Error!void {
-        try self.sqlite_db.exec("create temp table if not exists temp." ++ table ++ " (ordinal integer primary key,row_key integer not null) without rowid; delete from temp." ++ table);
+        try self.sqlite_db.execTemp("create temp table if not exists temp." ++ table ++ " (ordinal integer primary key,row_key integer not null) without rowid; delete from temp." ++ table);
         var stmt = try self.sqlite_db.prepare("insert into temp." ++ table ++ "(ordinal,row_key) values(?,?)");
         defer stmt.deinit();
         for (keys, 0..) |key, ordinal| {
@@ -3169,6 +3169,10 @@ fn preloadGraphEdgeKeys(
 }
 
 fn ensureGraphBatchIndexes(self: *Database) Error!void {
+    // One that has to be made writes the store.
+    self.sqlite_db.countReads(false);
+    defer self.sqlite_db.countReads(true);
+
     var nodes_created_order = try self.prepareSchema(
         \\create index if not exists {s}_zova_graph_nodes_created_order_idx
         \\on _zova_graph_nodes (graph_key, created_order, node_key)

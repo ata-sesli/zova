@@ -915,6 +915,9 @@ open database handle, or shared by every handle of one pool. They are delivered
 to subscription queues after commit. Rollback discards pending notifications.
 Savepoint rollback discards inner pending notifications; savepoint release
 preserves them for the outer scope.
+Outside a transaction, SQL `zova_notify(...)` inside a statement that writes is
+delivered when that statement succeeds and dropped when it fails; in a query it
+is delivered at once.
 SQL `zova_notify(...)` participates in this model when transactions/savepoints
 are opened through Zova helpers; raw SQL transaction scopes that Zova cannot
 track are rejected instead of guessed.
