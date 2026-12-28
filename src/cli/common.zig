@@ -29,6 +29,14 @@ pub fn beforeReport() void {
     if (@import("builtin").is_test) if (report_hook) |hook| hook();
 }
 
+/// Tests set this to let another handle commit between two of the reads that
+/// a report takes its numbers from.
+pub var read_hook: ?*const fn () void = null;
+
+pub fn betweenReads() void {
+    if (@import("builtin").is_test) if (read_hook) |hook| hook();
+}
+
 /// Whether nothing is at `path`, or its directory is not there either: a
 /// store that a salvage leaves out for that reason (#630).
 pub fn isMissingFile(path: []const u8) bool {
