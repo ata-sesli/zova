@@ -881,6 +881,19 @@ const Two = struct {
         if (n == 1) try commit("insert into main.log values (1); insert into object_store.p values (5, 1)");
     }
 
+    /// Main loses `q` before the write reserves main, and then the vector
+    /// store gets one: SQLite itself notices only the first.
+    fn twice(n: usize) !void {
+        switch (n) {
+            1 => {
+                try Beside.w.b.exec("drop table main.q");
+                Beside.point = "statement-reserved";
+            },
+            2 => try Beside.w.b.exec("create table vector_store.q(a, g)"),
+            else => {},
+        }
+    }
+
     fn count(self: *Two, from: [:0]const u8) !i64 {
         var buffer: [80]u8 = undefined;
         return Waiting.one(&self.w.b, try std.fmt.bufPrintSentinel(&buffer, "select count(*) from {s} where a = 9", .{from}, 0));
@@ -929,6 +942,26 @@ test "commits of other rows between a write's reservations do not make it fail o
         try testing.expectEqual(@as(i64, @intCast(n)), try two.count("vector_store.w"));
     }
     try membership.expectHealthy(&two.w.a);
+}
+
+test "a write that SQLite prepares again after its first reservation uses the tables of a later commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "insert into q values (9, 1)", "insert into q values (9, 1) returning a" }) |text| {
+        var two: Two = .{};
+        try two.init("select 1");
+        defer two.deinit();
+        const w = &two.w;
+        try w.b.exec("create table main.q(a, g)");
+        try w.b.exec("create table object_store.q(a, g)");
+        w.kept.deinit();
+        w.kept = try w.a.sqlite_db.prepare(text);
+        Beside.point = "statement-begun";
+        try testing.expectEqual(@as(?anyerror, null), try Beside.run(w, .prepared, Two.twice));
+        try testing.expectEqual(@as(i64, 0), try two.count("object_store.q"));
+        try testing.expectEqual(@as(i64, 1), try two.count("vector_store.q"));
+        try w.b.exec("begin immediate; commit");
+        try membership.expectHealthy(&w.a);
+    }
 }
 
 test "a function that writes another file for a write does not use outdated tables" {
