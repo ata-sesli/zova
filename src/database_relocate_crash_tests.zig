@@ -787,6 +787,60 @@ test "#827 a WAL that stayed beside another store's file is refused, and moving 
     };
 }
 
+/// Child: every store's WAL has nothing but the frames of a prepare that was
+/// aborted.
+fn abortPrepareAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    // The first one of a handle makes the marker tables ready, in a commit.
+    try abortPrepare(&db, "first", 0x54);
+    _ = try db.checkpoint(.truncate);
+    try abortPrepare(&db, "undecided", 0x55);
+    test_child.exit(7);
+}
+
+/// The main file is written too: it then takes the record of the outcome,
+/// which is a commit.
+fn abortPrepare(db: *Database, name: []const u8, id: u8) !void {
+    try db.beginPreparable(.{ .writes = &.{
+        .main,
+        .{ .store = .{ .kind = .vector, .name = "images" } },
+        .{ .store = .{ .kind = .object, .name = "default" } },
+        .{ .store = .{ .kind = .object, .name = "more" } },
+    } });
+    try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection(name, .{ .dimensions = 2, .metric = .l2 });
+    _ = try db.putObject(name);
+    _ = try (try (try db.storeView(.object, "more")).objects()).putObject(name);
+    try db.exec("create table undecided(x)");
+    const xid: [16]u8 = @splat(id);
+    _ = try db.prepareTransaction(xid);
+    if ((try db.resolvePrepared(xid, .abort)).outcome != .aborted) return error.TestUnexpectedResult;
+}
+
+test "#555 a WAL that has only the frames of an aborted prepare stays behind, or beside another store's file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (Renamed.all, 0..) |names, n| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("arrangement {d}, replicated {}\n", .{ n, replicated });
+        var renamed = try Renamed.init(names, replicated, 2);
+        defer renamed.set.deinit();
+        var child = try test_child.spawn(abortPrepareAndDie, .{renamed.set.main}, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+        const wal = try std.fmt.allocPrint(a, "objects.zova{s}", .{walSuffix(replicated)});
+        defer a.free(wal);
+        try testing.expect((try renamed.set.tmp.dir.statFile(testing.io, wal, .{})).size > cwal.wal_header_size);
+        // The store files alone.
+        try renamed.rename("", false);
+        try testing.expectError(error.CommitSetNeedsRepair, renamed.relocate("leftovers-as-commits"));
+        try renamed.relocate("");
+        try renamed.expectWhole(2);
+        var db = try Database.open(renamed.set.main);
+        defer db.deinit();
+        try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+        try testing.expect(!try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection("undecided"));
+        _ = try db.putObject("after");
+        _ = try db.checkpoint(.truncate);
+    };
+}
+
 /// Child: a prepared write to `images`, which a death leaves undecided.
 fn prepareAndDie(main: [:0]const u8, commits: usize) !void {
     var db = try Database.open(main);

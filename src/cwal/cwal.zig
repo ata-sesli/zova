@@ -3023,12 +3023,12 @@ fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
     return walScan(fd, page, &unread);
 }
 
-/// `walLastCommit`; sets `unread` if a failure ended the search early.
+/// `walLastCommit`; sets `unread` if a failure ended the search early, or if
+/// the header is not one of a WAL.
 fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
-    const got = os.pread(fd, &header, header.len, 0);
-    if (got < 0) unread.* = true;
-    if (got != header.len) return null;
+    unread.* = true;
+    if (os.pread(fd, &header, header.len, 0) != header.len) return null;
     const magic = std.mem.readInt(u32, header[0..4], .big);
     if (magic & 0xffff_fffe != 0x377f_0682) return null;
     const big = magic & 1 != 0;
@@ -3037,6 +3037,7 @@ fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
     var s: [2]u32 = .{ 0, 0 };
     walChecksum(big, header[0..24], &s);
     if (s[0] != std.mem.readInt(u32, header[24..28], .big) or s[1] != std.mem.readInt(u32, header[28..32], .big)) return null;
+    unread.* = false;
     const frame_size: usize = wal_frame_header_size + page_size;
     const frame = std.heap.c_allocator.alloc(u8, frame_size) catch {
         unread.* = true;
@@ -8309,11 +8310,13 @@ pub const Conn = struct {
         return false;
     }
 
-    /// The same for one WAL file by its own name.
+    /// The same for one WAL file by its own name. One with contents that are
+    /// no WAL counts as one that cannot be read.
     pub fn walHoldsCommits(wal: [:0]const u8) bool {
         if (fault.mutated("leftovers-as-commits")) return true;
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
         defer os.close(fd);
+        if ((fileSize(fd) orelse return true) <= wal_header_size) return false;
         var unread = false;
         return walScan(fd, 1, &unread) != null or unread;
     }
