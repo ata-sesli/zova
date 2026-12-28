@@ -988,9 +988,21 @@ test "#858: a new history keeps the handle's own prepared transaction" {
             try testing.expect(try query.step() == .row);
             for (scope.writes) |member| try db.exec(if (member == .main) "insert into t values (100)" else "insert into vector_store.x values (100)");
             _ = try db.prepareTransaction(one);
-            if (if (remint) db.remintHistory() else db.enableReplication(.{})) |_| return error.RanBesidePrepare else |_| {}
+            const again: anyerror = if (remint) error.Busy else error.Misuse;
+            try testing.expectError(again, if (remint) db.remintHistory() else db.enableReplication(.{}));
+            try testing.expectEqual(@as(usize, 1), holds(&db));
         }
         try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+        if (remint) {
+            // A transaction that does not match is still told apart.
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const file = try cwal.Conn.sidecarPath(&buffer, set.main, &one, false);
+            const away = try set.d.path("away");
+            const cwd = std.Io.Dir.cwd();
+            try cwd.rename(file, cwd, away, testing.io);
+            try testing.expectError(error.PreparedMemberChanged, db.remintHistory());
+            try cwd.rename(away, cwd, file, testing.io);
+        }
         // The same call works once the query has ended.
         try if (remint) db.remintHistory() else db.enableReplication(.{});
         try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));

@@ -11592,7 +11592,7 @@ pub const Conn = struct {
     /// The members that SQLite still reads as this handle prepared them,
     /// because a query was open at the prepare and still is. The transaction
     /// looks committed there, and what was decided since is not there.
-    fn ownPrepares(conn: *const Conn) u32 {
+    pub fn ownPrepares(conn: *const Conn) u32 {
         if (fault.mutated("own-prepare-trusted")) return 0;
         var mask: u32 = 0;
         for (conn.own_prepare, 0..) |own, m| {

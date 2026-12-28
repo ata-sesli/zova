@@ -760,7 +760,9 @@ impl PyDatabase {
     /// history id. The way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY`
     /// and of an invalidation. Existing standbys must be created again from
     /// a bootstrap. Needs no other handle or producer on the set
-    /// (`ZOVA_BUSY`). Outstanding prepared transactions stay prepared and
+    /// (`ZOVA_BUSY`). A query still open from before this handle prepared a
+    /// transaction gives `ZOVA_BUSY` too: end it and call again.
+    /// Outstanding prepared transactions stay prepared and
     /// held, and resolve in the new history; one whose members no longer
     /// match fails it with `ZOVA_PREPARED_MEMBER_CHANGED` before anything
     /// changes.

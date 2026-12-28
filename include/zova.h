@@ -1379,8 +1379,9 @@ typedef struct zova_database_checkpoint_request {
  * the new history and must bootstrap again. It is the way out of
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY and of an invalidation. It needs a
  * read-write handle outside a transaction, and no other handle or producer
- * may have the set open (ZOVA_BUSY). Outstanding prepared transactions stay
- * prepared and held, and resolve in the new history; one whose members no
+ * may have the set open (ZOVA_BUSY). A statement still open from before this
+ * handle prepared a transaction gives ZOVA_BUSY too: reset it and call again.
+ * Outstanding prepared transactions stay prepared and held, and resolve in the new history; one whose members no
  * longer match fails it with ZOVA_PREPARED_MEMBER_CHANGED before anything
  * changes.
  *

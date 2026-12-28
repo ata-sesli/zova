@@ -400,7 +400,9 @@ impl Database {
     /// [`InvalidationReason::Manual`]). Existing standbys cannot continue
     /// against the new history and must be created again from a bootstrap.
     /// Needs a read-write handle outside a transaction and no other handle
-    /// or producer on the set ([`crate::Status::Busy`]). Outstanding prepared
+    /// or producer on the set ([`crate::Status::Busy`]). A query still open
+    /// from before this handle prepared a transaction gives `Busy` too: end it
+    /// and call again. Outstanding prepared
     /// transactions stay prepared and held, and resolve in the new history;
     /// one whose members no longer match fails it with
     /// [`crate::Status::PreparedMemberChanged`] before anything changes.

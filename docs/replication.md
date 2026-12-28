@@ -337,7 +337,9 @@ bootstrap. Outstanding prepared transactions keep their holds and votes
 across a remint, and resolve in the new history; their members stay held. A
 prepare whose members no longer match fails the remint with
 `ZOVA_PREPARED_MEMBER_CHANGED` before anything changes: abort it or repair the
-set first. Resolving prepares does not need a valid history. Disabling
+set first. While a query is still open that was open when the same handle
+prepared, the remint fails with `ZOVA_BUSY`: end the query and repeat it.
+Resolving prepares does not need a valid history. Disabling
 replication is refused while one is outstanding (`ZOVA_BUSY`). A standby of the
 old history can still be promoted, and it holds the same prepares; running it
 while the re-minted source keeps them is two primaries, which your

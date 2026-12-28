@@ -4469,7 +4469,8 @@ fn optionalIdEql(a: ?node_state.Id, b: ?node_state.Id) bool {
 }
 
 /// Start a new source history on the replication-enabled set this writer
-/// handle has open, while no other handle has it open (`Busy` otherwise),
+/// handle has open, while no other handle has it open (`Busy` otherwise, and
+/// beside a query left open since this handle prepared a transaction),
 /// outside a transaction (F10). Main is not written (#402). Outstanding
 /// prepared transactions keep their holds and votes (#489): each one's
 /// file moves through its stores' identities at incarnation 0 into the
@@ -4507,6 +4508,11 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (conn.repl == null) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
+    // The members could not be compared: SQLite reads them as prepared (#858).
+    if (conn.ownPrepares() != 0 and !mutated("remint-own-prepare")) {
+        filesystem.setDetail(error.Busy, "a query that was open when this handle prepared a transaction still is; the history cannot be re-minted until the query ends", .{});
+        return error.Busy;
+    }
     try payOwedTranslation(conn);
     // Writes no held member, and a write of one is still refused.
     const held = if (mutated("remint-hold-alone-plain")) conn.holdAlone() else conn.holdAloneOverPrepares();

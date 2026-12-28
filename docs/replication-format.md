@@ -425,7 +425,9 @@ new incarnation, so a re-mint moves each outstanding prepare's file through
 the identities at incarnation 0, the ones a file has before any history
 (#489). Each step is durable before the next:
 
-0. The handle holds the set alone; holds do not prevent that, and stay.
+0. A query that was open when this handle prepared, and still is, fails the
+   re-mint with `Busy`: the handle still reads the members as prepared.
+   The handle holds the set alone; holds do not prevent that, and stay.
    Every outstanding prepare without a recorded outcome must pass the checks
    its commit will run: its stores' identities (in the history or at
    incarnation 0), then its base. One that does not fails the re-mint with
