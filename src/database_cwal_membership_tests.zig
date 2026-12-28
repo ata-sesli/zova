@@ -2200,9 +2200,11 @@ fn rollbackDeaths(died: Died) !void {
             for ([_]Next{ .new, .open, .closed }) |next| {
                 for ([_]bool{ false, true }) |cut| {
                     if (cut and died == .commit) continue;
+                    const case: RollbackCase = .{ .died = died, .point = point, .next = next, .restarted = restarted, .cut = cut };
                     // A small prepare's frames stay: that rollback has no cut.
-                    if (died == .prepare and !cut and std.mem.eql(u8, point, "fence-truncated-m0")) continue;
-                    try (RollbackCase{ .died = died, .point = point, .next = next, .restarted = restarted, .cut = cut }).expectNone();
+                    if (died == .prepare and !cut and std.mem.eql(u8, point, "fence-truncated-m0")) {
+                        try std.testing.expectError(error.PointNotReached, case.run(""));
+                    } else try case.expectNone();
                 }
             }
         }
