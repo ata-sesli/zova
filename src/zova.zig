@@ -1976,6 +1976,13 @@ pub const Database = struct {
     /// without the commit protocol (`MigrationRequired`), as `open` refuses
     /// it.
     pub fn relocateStores(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions) Error!RelocateResult {
+        return relocateStoresNow(path, moves, options) catch |err| {
+            relocate.longPathDetail(err, path, moves);
+            return err;
+        };
+    }
+
+    fn relocateStoresNow(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions) Error!RelocateResult {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
@@ -2060,6 +2067,13 @@ pub const Database = struct {
     ///
     /// Free the result with `deinit`.
     pub fn dropLostStores(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
+        return dropLostStoresNow(allocator, path, stores, options) catch |err| {
+            relocate.longPathDetail(err, path, options.moves);
+            return err;
+        };
+    }
+
+    fn dropLostStoresNow(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (!isZovaPath(path)) return error.NotZovaPath;
         try drop_lost.checkArguments(stores, options);

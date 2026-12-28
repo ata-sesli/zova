@@ -12,6 +12,7 @@ const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const node_state = if (cwal_set.available) @import("cwal/node_state.zig") else struct {};
 const history_fx = @import("replication_history_tests.zig");
 const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
+const testingDetailHas = @import("zova_test_support.zig").testingDetailHas;
 pub const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -75,7 +76,7 @@ fn expectRefused(set: *Set, err: zova.Error, text: ?[]const u8, moves: []const S
     try testing.expectError(err, relocate(set, moves));
     if (text) |t| {
         const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
-        testing.expect(std.mem.indexOf(u8, detail, t) != null) catch |e| {
+        testing.expect(testingDetailHas(detail, t)) catch |e| {
             std.debug.print("detail: {s}\n", .{detail});
             return e;
         };
@@ -243,7 +244,8 @@ test "relocateStores refuses a file that is not the bound store, and changes not
     const images: StoreMove = .{ .kind = .vector, .name = "images", .path = new };
 
     try expectRefused(&set, error.InvalidArgument, null, &.{});
-    try expectRefused(&set, error.InvalidArgument, null, &.{ images, images });
+    try expectRefused(&set, error.InvalidArgument, "names the vector_store \"images\" twice", &.{ images, images });
+    try expectRefused(&set, error.InvalidArgument, "for the vector_store \"images\" and for the object_store \"default\"", &.{ images, .{ .kind = .object, .path = new } });
     try expectRefused(&set, error.NotZovaPath, null, &.{.{ .kind = .vector, .name = "images", .path = try set.path("images.db") }});
     try expectRefused(&set, error.NotZovaDatabase, null, &.{.{ .kind = .vector, .name = "images", .path = try set.path("none.zova") }});
     try expectRefused(&set, error.CantOpen, null, &.{.{ .kind = .vector, .name = "images", .path = try set.path("none/images.zova") }});
@@ -786,4 +788,42 @@ test "relocateStores moves all 30 stores of a full set in one call" {
     try expectRefused(&set, error.CantOpen, "\"s29\"", moves[0..29]);
     try testing.expectEqual(@as(u32, 0), try relocate(&set, &moves));
     try expectSet(&set, moves[0].path, moves[1].path, 1);
+}
+
+test "relocateStores and dropLostStores name the file whose full path is too long for SQLite" {
+    // Windows allows no path that long.
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    const limit = @as(usize, @intCast(sqlite.c.sqlite3_vfs_find(null).*.mxPathname)) - 8;
+    for ([_]bool{ false, true }) |main| for ([_]usize{ limit, limit + 1, limit + 7, limit + 8, limit + 200 }) |bytes| {
+        errdefer std.debug.print("main {}, {d} bytes\n", .{ main, bytes });
+        var set = try Set.init();
+        defer set.deinit();
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const base = try set.tmp.dir.realPathFile(testing.io, ".", &buffer);
+        // A name takes at most 255 bytes.
+        const name = try set.arena.allocator().alloc(u8, bytes - base - 1);
+        @memset(name, 'd');
+        var at: usize = 200;
+        while (at + 10 < name.len) : (at += 200) name[at] = '/';
+        @memcpy(name[name.len - 7 ..], "/x.zova");
+        try set.tmp.dir.createDirPath(testing.io, name[0 .. name.len - 7]);
+        try set.rename(if (main) "main.zova" else "stores/images.zova", name);
+        const file = try set.path(name);
+        if (main) set.main = file;
+        const moves = [_]StoreMove{.{ .kind = .vector, .name = "images", .path = if (main) set.images else file }};
+        if (bytes == limit) {
+            _ = try relocate(&set, &moves);
+            var db = try Database.open(set.main);
+            db.deinit();
+            continue;
+        }
+        // Up to 7 bytes too long, SQLite opens a store, but not its WAL.
+        const err: zova.Error = if (!main and bytes < limit + 8) error.BoundStoreInvalid else error.CantOpen;
+        var text: [160]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&text, "the full path of the {s} has {d} bytes, and SQLite takes at most {d}; nothing was changed", .{ if (main) "main file" else "vector_store \"images\"", bytes, limit });
+        try expectRefused(&set, err, expected, &moves);
+        try delete(&set, "objects.zova");
+        try testing.expectError(err, Database.dropLostStores(a, set.main, &.{.{ .kind = .object, .name = "default" }}, .{ .confirm_data_loss = true, .moves = &moves }));
+        try testing.expect(std.mem.indexOf(u8, filesystem.takeDetail(err) orelse return error.TestUnexpectedResult, expected) != null);
+    };
 }
