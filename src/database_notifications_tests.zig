@@ -231,6 +231,7 @@ test "closing a subscription releases its delivery hub and never re-delivers" {
     try std.testing.expectEqualStrings("after-reopen", note.payload);
 }
 
+const cwal = @import("cwal/cwal.zig");
 const sqlite = @import("sqlite.zig");
 const cwal_set = @import("database/cwal_set.zig");
 
@@ -405,6 +406,75 @@ test "under CWAL a conflict discards the notifications of its transaction" {
     try std.testing.expectError(error.Conflict, db.exec("insert into t values (2); commit"));
     try db.exec("rollback; begin; insert into t values (3); commit");
     try expectDelivered(&sub, &.{});
+    try db.notify("messages", "now");
+    try expectDelivered(&sub, &.{"now"});
+}
+
+/// Run `sql` on `db`, whose transaction has read `t`, after another handle
+/// committed to `t`: the transaction is lost.
+fn loseTransaction(db: *Database, other: *Database, sql: [:0]const u8) !void {
+    try db.exec("select * from t");
+    try db.notify("messages", "lost");
+    try other.exec("insert into t select coalesce(max(id), 0) + 1 from t");
+    try std.testing.expectError(error.Conflict, db.exec(sql));
+}
+
+test "under CWAL notify fails after a lost transaction until its rollback (#845)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "after-conflict.zova");
+    var db = try Database.create(db_path);
+    defer db.deinit();
+    try db.exec("create table t(id integer primary key)");
+    var other = try Database.open(db_path);
+    defer other.deinit();
+    var sub = try db.listen("messages");
+    defer sub.deinit();
+    var others = try other.listen("messages");
+    defer others.deinit();
+
+    for ([_][2][:0]const u8{ .{ "begin", "insert into t values (100)" }, .{ "savepoint", "insert into t values (100)" }, .{ "begin", "drop table t" } }) |sql| {
+        errdefer std.debug.print("{s}; {s}\n", .{ sql[0], sql[1] });
+        for ([_][:0]const u8{ ".rollback", "rollback" }) |undo| {
+            if (sql[0][0] == 'b') try db.begin() else try db.savepoint("s");
+            try loseTransaction(&db, &other, sql[1]);
+            try std.testing.expectError(error.Conflict, db.notify("messages", "after"));
+            try std.testing.expectError(error.Conflict, db.exec("select zova_notify('messages', 'after')"));
+            // Another handle is not affected, and a commit changes nothing.
+            try other.notify("messages", "other");
+            try expectDelivered(&others, &.{"other"});
+            try std.testing.expectError(error.Conflict, db.commit());
+            try std.testing.expectError(error.Conflict, db.notify("messages", "after"));
+            try expectDelivered(&sub, &.{});
+            if (undo[0] == '.') try db.rollback() else try db.exec(undo);
+            try expectDelivered(&sub, &.{});
+            try db.notify("messages", "now");
+            try expectDelivered(&sub, &.{"now"});
+        }
+    }
+
+    // Without the check, the listener hears of a change that was not saved.
+    if (!cwal.hooks) return;
+    try db.begin();
+    try loseTransaction(&db, &other, "insert into t values (100)");
+    cwal.fault.mutate = "notify-after-loss";
+    defer cwal.fault.mutate = "";
+    try db.notify("messages", "after");
+    try expectDelivered(&sub, &.{"after"});
+    try db.rollback();
+}
+
+test "in memory notify delivers at once after SQLite ended the transaction" {
+    var db = try Database.create(":memory:");
+    defer db.deinit();
+    try db.exec("create table t(id integer primary key); insert into t values (1)");
+    var sub = try db.listen("messages");
+    defer sub.deinit();
+    try db.begin();
+    try db.notify("messages", "lost");
+    try std.testing.expectError(error.Constraint, db.exec("insert or rollback into t values (1)"));
     try db.notify("messages", "now");
     try expectDelivered(&sub, &.{"now"});
 }

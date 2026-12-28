@@ -2623,6 +2623,10 @@ typedef struct zova_database_in_transaction_request {
     uint8_t *out_open;
 } zova_database_in_transaction_request;
 
+/*
+ * Publish a notification. After ZOVA_CONFLICT ended the transaction, it fails
+ * with ZOVA_CONFLICT until zova_database_rollback and delivers nothing.
+ */
 typedef struct zova_database_notify_request {
     zova_database *db;
     const char *channel;

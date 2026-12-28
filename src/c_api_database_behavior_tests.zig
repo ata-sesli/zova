@@ -334,7 +334,12 @@ test "c abi says whether a transaction is open (#664)" {
     try State.exec(other, "insert into t values (5)");
     try std.testing.expectEqual(zova_status.CONFLICT, zova_database_exec(&.{ .db = db, .sql = "insert into t values (6)" }));
     try State.expect(1, db);
+    // Until then a notification has no transaction to wait for (#845).
+    const notify = @import("c_api/notifications.zig").zova_database_notify;
+    try std.testing.expectEqual(zova_status.CONFLICT, notify(&.{ .db = db, .channel = "m", .payload = "x", .payload_len = 1 }));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "roll back and retry") != null);
     try std.testing.expectEqual(zova_status.OK, zova_database_rollback(&.{ .db = db }));
+    try std.testing.expectEqual(zova_status.OK, notify(&.{ .db = db, .channel = "m", .payload = "x", .payload_len = 1 }));
     try State.expect(0, db);
 }
 

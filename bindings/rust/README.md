@@ -283,6 +283,9 @@ Outside a transaction, `zova_notify(...)` inside a statement that writes is
 delivered when that statement succeeds and dropped when it fails; in a query it
 is delivered at once.
 
+After a transaction failed with a conflict, `notify` fails with the same error until
+the rollback, and nothing is delivered.
+
 Event delivery is queue-only in v0.18: no callbacks, no blocking receive, no
 cross-process delivery, no replay after restart, and no automatic logging of SQL,
 object, or vector mutations. Each subscription queue holds 1024 notifications

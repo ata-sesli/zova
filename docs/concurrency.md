@@ -755,7 +755,9 @@ begins and keeps it until the transaction ends:
   first write to each member and again at commit. After a `Conflict` the
   transaction stays open until the caller rolls it back, and every statement,
   Zova call, savepoint and commit on that handle fails with `Conflict`
-  meanwhile; its notifications are discarded. The rollback (`rollback`, SQL
+  meanwhile; its notifications are discarded, and `notify` fails with `Conflict`
+  too, so that no message is sent for a transaction that is gone. (Before
+  2.0.0-alpha.4 `notify` delivered at once then.) The rollback (`rollback`, SQL
   `ROLLBACK`, or handing a pool handle back) always succeeds.
   A savepoint helper with a callback (`withSavepoint` and its like in the
   bindings) rolls back a transaction it started itself.

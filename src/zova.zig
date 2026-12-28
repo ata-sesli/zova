@@ -3267,8 +3267,12 @@ pub const Database = struct {
     ///
     /// Outside a Zova transaction helper this is immediately receiveable.
     /// Inside `begin`/`beginImmediate` and savepoints, delivery follows commit,
-    /// rollback, and savepoint release semantics.
+    /// rollback, and savepoint release semantics. After a `Conflict` ended the
+    /// transaction it fails with `Conflict` until the rollback.
     pub fn notify(self: *Database, channel: []const u8, payload: []const u8) Error!void {
+        // The transaction the message belongs to is gone, so nothing would
+        // hold it back.
+        if (self.sqlite_db.conflicted() and !cwal_set.mutated("notify-after-loss")) return error.Conflict;
         try self.notifications.notify(channel, payload);
     }
 
