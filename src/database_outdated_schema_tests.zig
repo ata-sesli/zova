@@ -936,8 +936,8 @@ test "commits of other rows between a write's reservations do not make it fail o
     defer two.deinit();
     for (1..6) |n| {
         try testing.expectEqual(@as(?anyerror, null), try Beside.run(&two.w, .prepared, Two.rows));
-        // It keeps both reservations when it starts again.
-        try testing.expectEqual(@as(usize, 1), Beside.starts);
+        // No schema changed, so it goes on to its second reservation.
+        try testing.expectEqual(@as(usize, 2), Beside.starts);
         try testing.expectEqual(@as(i64, @intCast(n)), try two.count("object_store.p"));
         try testing.expectEqual(@as(i64, @intCast(n)), try two.count("vector_store.w"));
     }
