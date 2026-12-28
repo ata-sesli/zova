@@ -2335,6 +2335,7 @@ pub const Database = struct {
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
         const conn = self.cwal_conn orelse return error.Misuse;
+        try self.sqlite_db.refuseInFunction();
         return cwal_set.remintHistory(conn, &self.sqlite_db);
     }
 
@@ -2933,6 +2934,7 @@ pub const Database = struct {
 
     /// Commit the active transaction, then deliver pending notifications.
     pub fn commit(self: *Database) Error!void {
+        try self.sqlite_db.refuseInFunction();
         self.preparable = false;
         try self.sqlite_db.commit();
         self.notifications.commit();
@@ -2940,6 +2942,7 @@ pub const Database = struct {
 
     /// Roll back the active transaction and discard pending notifications.
     pub fn rollback(self: *Database) Error!void {
+        try self.sqlite_db.refuseInFunction();
         self.preparable = false;
         try self.sqlite_db.rollback();
         self.notifications.rollback();
@@ -2987,6 +2990,7 @@ pub const Database = struct {
     /// store that is not bound.
     pub fn beginPreparable(self: *Database, scope: PreparableScope) Error!void {
         _ = try self.preparedConn(true);
+        try self.sqlite_db.refuseInFunction();
         if (scope.writes.len == 0) return error.InvalidArgument;
         try self.refuseActiveTransaction();
         var footprint: Footprint = .{ .any_sql = true };
@@ -3042,6 +3046,7 @@ pub const Database = struct {
     /// decides.
     pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!PreparedToken {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        try self.sqlite_db.refuseInFunction();
         const still_open = self.preparableOpen();
         // A conflict rolled it back, and no other transaction began since.
         const conflicted = self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and self.sqlite_db.conflicted();
@@ -3100,6 +3105,7 @@ pub const Database = struct {
     /// handle, `InvalidArgument` for an all-zero id.
     pub fn resolvePrepared(self: *Database, xid: PreparedXid, decision: PreparedDecision) Error!PreparedResolution {
         const conn = try self.preparedConn(true);
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         const resolution = try cwal_set.resolvePrepared(conn, xid, decision == .commit);
@@ -3144,6 +3150,7 @@ pub const Database = struct {
     /// resolution of the old transaction could not be told apart.
     pub fn forgetPrepared(self: *Database, xid: PreparedXid) Error!bool {
         const conn = try self.preparedConn(true);
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         return cwal_set.forgetPrepared(conn, xid);
@@ -3203,6 +3210,11 @@ pub const Database = struct {
     /// the same way, and its error is returned. No transaction this call
     /// started stays open or, after a `Conflict`, blocks the handle; one the
     /// caller opened does.
+    ///
+    /// If the callback ends the savepoint itself, the call fails, also when
+    /// the callback succeeded, and undoes nothing: what the callback wrote
+    /// before that is a part of the caller's transaction, or saved. A
+    /// savepoint of the caller's with the same name stays as it is.
     pub fn withSavepoint(
         self: *Database,
         name: []const u8,
@@ -3216,10 +3228,26 @@ pub const Database = struct {
         // rollback ends the transaction then. After a `Conflict` on a CWAL
         // set, only a rollback makes the handle usable again.
         defer if (owned and (inCallerTransaction(&self.sqlite_db) or self.sqlite_db.conflicted())) self.rollback() catch {};
+        const depth = self.sqlite_db.savepointDepth(name);
+        var watch: sqlite.SavepointWatch = undefined;
+        self.sqlite_db.watchSavepoints(&watch);
         const result = callback(context);
+        watch.end();
+        const ended = if (cwal_set.mutated("savepoint-by-name-only"))
+            self.sqlite_db.savepointDepth(name) == 0
+        else if (cwal_set.mutated("savepoint-depth-only-after-callback"))
+            self.sqlite_db.savepointDepth(name) < depth
+        else
+            watch.lowest < depth;
+        // After a loss, `Conflict` says more: the caller can try again.
+        if (ended and !self.sqlite_db.lostEverything()) return self.sqlite_db.noSavepoint(name);
         // If the callback ended the savepoint, there is nothing to undo.
-        const undoes = self.sqlite_db.hasSavepoint(name);
+        const undoes = !ended;
         result catch |callback_err| {
+            self.releaseAbove(name, depth) catch |cleanup_err| {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return cleanup_err;
+            };
             self.rollbackToSavepoint(name) catch |cleanup_err| {
                 if (undoes) self.sqlite_db.abandonTransaction(owner);
                 return cleanup_err;
@@ -3227,7 +3255,11 @@ pub const Database = struct {
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;
             return callback_err;
         };
-        self.releaseSavepoint(name) catch |release_err| {
+        self.releaseOwn(name, depth) catch |release_err| {
+            self.releaseAbove(name, depth) catch {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return release_err;
+            };
             self.rollbackToSavepoint(name) catch {
                 if (undoes) self.sqlite_db.abandonTransaction(owner);
                 return release_err;
@@ -3235,6 +3267,18 @@ pub const Database = struct {
             self.releaseSavepoint(name) catch {};
             return release_err;
         };
+    }
+
+    /// Release the savepoints named `name` that lie above the one at `depth`:
+    /// SQL reaches only the newest of a name.
+    fn releaseAbove(self: *Database, name: []const u8, depth: usize) Error!void {
+        if (cwal_set.mutated("savepoint-by-name-only")) return;
+        while (self.sqlite_db.savepointDepth(name) > depth) try self.releaseSavepoint(name);
+    }
+
+    fn releaseOwn(self: *Database, name: []const u8, depth: usize) Error!void {
+        try self.releaseAbove(name, depth);
+        try self.releaseSavepoint(name);
     }
 
     /// Reclaim SQLite free pages with an explicit in-place `VACUUM`.
@@ -4874,6 +4918,7 @@ pub const Database = struct {
         // Step 1.
         if (!isZovaPath(path)) return error.NotZovaPath;
         try filesystem.requireCwal(path, .store);
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
@@ -5050,6 +5095,7 @@ pub const Database = struct {
     fn unbindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         const conn = self.cwal_conn.?;
         // Step 1.
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;

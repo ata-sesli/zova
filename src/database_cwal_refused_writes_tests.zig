@@ -10,6 +10,7 @@ const sqlite = @import("sqlite.zig");
 const filesystem = @import("database/filesystem.zig");
 const beside_write = @import("database_cwal_begin_beside_write_tests.zig");
 const membership = @import("database_cwal_membership_tests.zig");
+const cwal = @import("cwal/cwal.zig");
 
 const c = sqlite.c;
 const Case = beside_write.Case;
@@ -91,6 +92,7 @@ const acts = [_]Act{
     .{ .name = "insert into another table", .run = text("insert into copy values (50)") },
     .{ .name = "insert, stepped", .run = stepped("insert into other values (50)") },
     .{ .name = "insert returning, left open", .run = stepped("insert into other values (50), (51) returning id") },
+    .{ .name = "a savepoint around it", .run = text("savepoint x; insert into other values (50); release x") },
     .{ .name = "a query first", .run = text("select 1; insert into other values (50)") },
     .{ .name = "a comment first", .run = text("/* x */ insert into other values (50)") },
     .{ .name = "temp table", .run = text("insert into temp.scratch values (50)") },
@@ -256,7 +258,9 @@ fn check(place: Place, state: State, outer: Outer, one: *const Act, hidden: bool
             try db.savepoint("outer_one");
         },
     }
-    if (!autocommit(db)) try db.exec("insert into held values (3)");
+    const begun = state == .transaction or state == .savepoint;
+    if (begun) try db.exec("insert into held values (3)");
+    // On files, the read of an open query switches it off too.
     const before = autocommit(db);
 
     const result: anyerror!void = case.run(outer.sql());
@@ -286,7 +290,7 @@ fn check(place: Place, state: State, outer: Outer, one: *const Act, hidden: bool
     }
     try db.exec("insert into other values (90)");
     if (state == .savepoint) try db.releaseSavepoint("outer_one");
-    if (!before) try db.commit();
+    if (begun) try db.commit();
     try testing.expect(autocommit(db));
     try expectContents(db, " 90", made);
     try testing.expect(try case.holds(if (fails) "1" else outer.rows()));
@@ -346,8 +350,8 @@ test "a function of a running write is refused every write, begin and end: in a 
     try checkAll(.savepoint);
 }
 
-test "a function of a query may write, also through a write that it leaves open" {
-    for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |transaction| for (acts[0..4]) |*one| {
+fn queryWrites() !void {
+    for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |transaction| for (acts[0..5]) |*one| {
         errdefer std.debug.print("{t}, in a transaction {}, {s}\n", .{ place, transaction, one.name });
         var here: Case = undefined;
         case = &here;
@@ -359,7 +363,9 @@ test "a function of a query may write, also through a write that it leaves open"
         hides = false;
         calls = 0;
         if (transaction) try case.db.begin();
-        try case.db.exec("select f()");
+        // It reads a table: on files, the function's savepoint is inside that read.
+        try case.db.exec("select f() from other where id = 1");
+        try testing.expectEqual(1, calls);
         try acted;
         if (transaction) try case.db.commit();
         var statement = try case.db.prepare("select (select count(*) from other) + (select count(*) from copy)");
@@ -369,7 +375,11 @@ test "a function of a query may write, also through a write that it leaves open"
     };
 }
 
-test "Zova's trigram functions write inside a write, and go with it when it fails" {
+test "a function of a query may write, also through a write that it leaves open" {
+    try queryWrites();
+}
+
+fn trigramInWrite() !void {
     const put = "zova_trgm_put('docs', 'd1', 'record', 'messages', '1', 'some text')";
     const delete = "zova_trgm_delete('docs', 'd0')";
     const create = "zova_trgm_create_index('more')";
@@ -410,6 +420,10 @@ test "Zova's trigram functions write inside a write, and go with it when it fail
     try testing.expectEqual(0, wrong);
 }
 
+test "Zova's trigram functions write inside a write, and go with it when it fails" {
+    try trigramInWrite();
+}
+
 var trigram_result: anyerror!void = {};
 
 fn callTrigram(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
@@ -417,7 +431,7 @@ fn callTrigram(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value)
     c.sqlite3_result_int(context, 1);
 }
 
-test "a trigram function is refused in a query of a function that a write calls" {
+fn trigramInFunction() !void {
     for ([_]Place{ .memory, .file, .store }) |place| for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |by_write| {
         errdefer std.debug.print("{t}, in a transaction {}, called by a write {}\n", .{ place, transaction, by_write });
         var here: Case = undefined;
@@ -437,6 +451,79 @@ test "a trigram function is refused in a query of a function that a write calls"
         if (by_write) try testing.expectError(error.SqliteError, trigram_result) else try trigram_result;
         try testing.expectEqual(by_write, std.meta.eql(before, try trigrams(db)));
     };
+}
+
+test "a trigram function is refused in a query of a function that a write calls" {
+    try trigramInFunction();
+}
+
+/// A trigger on a trigram table calls a function of the program's, which
+/// writes: it is refused, whoever calls the trigram function.
+fn trigramTrigger() !void {
+    for ([_]bool{ false, true }) |by_write| {
+        errdefer std.debug.print("called by a write {}\n", .{by_write});
+        var here: Case = undefined;
+        case = &here;
+        try case.init(.file);
+        defer case.deinit();
+        const db = &case.db;
+        try db.installExtension("trgm");
+        try db.exec("select zova_trgm_create_index('docs')");
+        if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, callF, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+        try db.sqlite_db.exec("create temp trigger calls after insert on main._zova_ext_trgm_documents begin select f(); end");
+        act = &acts[0];
+        hides = true;
+        calls = 0;
+        const put = "zova_trgm_put('docs', 'd1', 'record', 'messages', '1', 'some text')";
+        try case.run(if (by_write) "insert into @ values (20, " ++ put ++ ")" else "select " ++ put);
+        try testing.expect(calls != 0);
+        try testing.expectError(error.Misuse, acted);
+        try testing.expectEqual(@as(i64, 1), (try trigrams(db))[1]);
+        case.table = "other";
+        try testing.expect(try case.holds("1 2 3"));
+    }
+}
+
+test "a trigram function does not let the program's functions write" {
+    try trigramTrigger();
+}
+
+fn nestedWrites() !void {
+    for (&acts) |*one| if (std.mem.eql(u8, one.name, "a query whose function writes")) try check(.file, .nothing, .insert, one, true);
+}
+
+fn insertsAlone() !void {
+    try check(.file, .nothing, .insert, &acts[0], true);
+}
+
+fn insertsInTransaction() !void {
+    try check(.file, .transaction, .insert, &acts[0], true);
+}
+
+fn begins() !void {
+    for (&acts) |*one| if (std.mem.eql(u8, one.name, "begin")) try check(.file, .nothing, .insert, one, true);
+}
+
+test "each part of the refusal is needed" {
+    defer cwal.fault.mutate = "";
+    var missed: usize = 0;
+    for ([_]struct { []const u8, *const fn () anyerror!void }{
+        .{ "function-write-allowed", insertsAlone },
+        .{ "function-write-innermost", nestedWrites },
+        .{ "function-write-in-transaction", insertsInTransaction },
+        .{ "function-call-unchecked", begins },
+        .{ "release-without-name", queryWrites },
+        .{ "trigram-no-savepoint", trigramInWrite },
+        .{ "trigram-under-a-query-exempt", trigramInFunction },
+        .{ "trigram-covers-functions", trigramTrigger },
+    }) |one| {
+        cwal.fault.mutate = one[0];
+        if (one[1]()) |_| {
+            missed += 1;
+            std.debug.print("mutation {s} is not noticed\n", .{one[0]});
+        } else |_| {}
+    }
+    try testing.expectEqual(0, missed);
 }
 
 fn trigrams(db: *zova.Database) ![4]i64 {

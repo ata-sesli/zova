@@ -917,7 +917,7 @@ fn fail(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3
     sqlite.c.sqlite3_result_error(context, "failed", -1);
 }
 
-test "a write that a function runs delivers if it is saved" {
+test "a write that a query's function runs delivers if it is saved" {
     for ([_]bool{ false, true }) |in_memory| {
         var s: Single = undefined;
         try s.init(in_memory);
@@ -932,8 +932,8 @@ test "a write that a function runs delivers if it is saved" {
             .{ .sql = "select run('insert into t values (102)'), fail()", .delivers = &.{"trigger 102"}, .fails = true },
             // SQLite rolls back nothing: the query reads no table.
             .{ .sql = "select run('insert into t values (106)'), no_memory()", .delivers = &.{"trigger 106"}, .fails = true },
-            // In a write, it is a part of that.
-            .{ .sql = "insert into u select run('insert into t values (103)')", .delivers = &.{"trigger 103"} },
+            // In a write, it is refused.
+            .{ .sql = "insert into u select run('insert into t values (103)')" },
             .{ .sql = "insert into u select run('insert into t values (104), (1)') + 0 * zova_notify('messages', 'outer')", .delivers = &.{"outer"} },
             .{ .sql = "insert into u select run('insert into t values (105)') + fail()", .fails = true },
         };
@@ -944,6 +944,6 @@ test "a write that a function runs delivers if it is saved" {
             try expectDelivered(&s.sub, step.delivers);
         }
         // Delivered is what was saved.
-        try std.testing.expectEqual(@as(i64, 4), try count(&s.db, "select count(*) from t where id >= 100"));
+        try std.testing.expectEqual(@as(i64, 3), try count(&s.db, "select count(*) from t where id >= 100"));
     }
 }

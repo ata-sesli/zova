@@ -44,13 +44,16 @@ fn end(statement: *sqlite.Statement) !void {
 
 // A function that only reads.
 
-const Outer = enum { insert, trigger, update_trigger, aggregate, fts, fts_trigger, create };
+const Outer = enum { insert, trigger, update_trigger, aggregate, fts, fts_trigger, create, create_empty, index, reindex };
 
 const reading = struct {
     var db: *Database = undefined;
     var hides = true;
     var calls: usize = 0;
     var failed: ?anyerror = null;
+    /// After the failed read, the end of the write that calls this still
+    /// decides, and not the end of a transaction of the caller.
+    var write_decides = false;
 
     /// Reads a table that isn't in the page cache; the read fails.
     fn call(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
@@ -62,6 +65,7 @@ const reading = struct {
             db.exec("select sum(length(x)) from big") catch |err| {
                 failed = err;
             };
+            write_decides = sqlite.runningWrite(db.sqlite_db.handle) != null;
             cwal.fault.fail_tag = null;
             cwal.fault.fail_at = 0;
             if (!hides) return c.sqlite3_result_error(context, "passed on", -1);
@@ -100,6 +104,9 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
     defer db.deinit();
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, reading.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "ag", 1, c.SQLITE_UTF8, null, null, reading.step, reading.final, null) != c.SQLITE_OK) return error.SqliteError;
+    if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "d", 0, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, null, reading.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+    reading.calls = 1;
+    if (outer == .reindex) try db.exec(inSchema(store, "create index @made on h(r + d())", &buffer));
     reading.db = &db;
     reading.hides = hides;
     reading.calls = 0;
@@ -117,8 +124,13 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
         .fts => "insert into words(rowid, x) values (20, 'a'), (21, f()), (22, 'b')",
         .fts_trigger => "insert into k values (20, 1), (21, f()), (22, 1)",
         .create => "create table @made as select 20 as id union all select f()",
+        // These three go on without a row that a cursor would write.
+        .create_empty => "create table @made as select f() as id where f() = 0",
+        .index => "create index @made on h(r) where d() = 0",
+        .reindex => "reindex @made",
     }, &buffer));
     try testing.expect(reading.failed != null);
+    try testing.expectEqual(!transaction, reading.write_decides);
     try expectResult(if (hides) error.Conflict else error.SqliteError, result);
     try testing.expect(autocommit(&db));
     if (transaction) {
@@ -127,6 +139,7 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
         try db.rollback();
     }
     try db.exec(inSchema(store, next, &buffer));
+    if (outer == .reindex) try db.exec(inSchema(store, "drop index @made", &buffer));
 
     var other = try Database.openWithOptions(try dir.path("main.zova"), .{ .busy_timeout_ms = 100 });
     defer other.deinit();
@@ -153,7 +166,7 @@ test "#859: a write whose function hides a failed read that rolled everything ba
     }
 }
 
-test "a failed read in a function of a query takes the open writes and the transaction with it" {
+fn queryReadFails() !void {
     var wrong: usize = 0;
     for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |rows_left| {
         errdefer std.debug.print("in a transaction {}, the query has rows left {}\n", .{ transaction, rows_left });
@@ -205,7 +218,11 @@ test "a failed read in a function of a query takes the open writes and the trans
     try testing.expectEqual(0, wrong);
 }
 
-test "a statement that cannot be prepared for a failed read takes the transaction with it, and says so" {
+test "a failed read in a function of a query takes the open writes and the transaction with it" {
+    try queryReadFails();
+}
+
+fn prepareFails() !void {
     var wrong: usize = 0;
     for ([_]bool{ false, true }) |blob| {
         var at: usize = 1;
@@ -264,9 +281,13 @@ test "a statement that cannot be prepared for a failed read takes the transactio
     try testing.expectEqual(0, wrong);
 }
 
+test "a statement that cannot be prepared for a failed read takes the transaction with it, and says so" {
+    try prepareFails();
+}
+
 // Two open writes.
 
-test "OR ROLLBACK and RAISE(ROLLBACK) beside two open writes: on files both say Conflict" {
+fn rolledBackByAnother() !void {
     var wrong: usize = 0;
     for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |raise| for ([_]bool{ false, true }) |second_first| {
         var case: Case = undefined;
@@ -295,7 +316,11 @@ test "OR ROLLBACK and RAISE(ROLLBACK) beside two open writes: on files both say 
     try testing.expectEqual(0, wrong);
 }
 
-test "#855: a call that ends no transaction leaves an open write on two files as it is" {
+test "OR ROLLBACK and RAISE(ROLLBACK) beside two open writes: on files both say Conflict" {
+    try rolledBackByAnother();
+}
+
+fn endsNothing() !void {
     const Call = enum { nothing, commit, sql_commit, release, sql_release, rollback, sql_rollback };
     var wrong: usize = 0;
     for (std.enums.values(Call)) |call| for ([_]bool{ false, true }) |beside_query| {
@@ -331,7 +356,11 @@ test "#855: a call that ends no transaction leaves an open write on two files as
     try testing.expectEqual(0, wrong);
 }
 
-test "#866: after a commit that another handle's transaction refuses, nothing is saved until the rollback" {
+test "#855: a call that ends no transaction leaves an open write on two files as it is" {
+    try endsNothing();
+}
+
+fn refusedCommit() !void {
     const End = enum { commit, sql_commit, release, sql_release };
     var wrong: usize = 0;
     for (std.enums.values(End)) |how| for ([_]bool{ false, true }) |query_open| for ([_]bool{ false, true }) |committed| {
@@ -361,12 +390,7 @@ test "#866: after a commit that another handle's transaction refuses, nothing is
             .release => db.releaseSavepoint("s"),
             .sql_release => db.exec("release s"),
         });
-        // A refused release leaves an empty transaction open, which nothing commits.
-        const stays = !committed and (how == .release or how == .sql_release);
-        if (stays) {
-            case.run("insert into @ values (21, 1)") catch {};
-            if (!std.meta.isError(db.commit())) wrong += 1;
-        } else for ([_][]const u8{ "insert into @ values (21, 1)", "select count(*) from @", "begin", "savepoint t", "commit" }) |sql| expectResult(error.Conflict, case.run(sql)) catch {
+        for ([_][]const u8{ "insert into @ values (21, 1)", "select count(*) from @", "begin", "savepoint t", "commit" }) |sql| expectResult(error.Conflict, case.run(sql)) catch {
             wrong += 1;
             std.debug.print("{t}, the query is open {}, the other has committed {}: {s}\n", .{ how, query_open, committed, sql });
         };
@@ -385,9 +409,91 @@ test "#866: after a commit that another handle's transaction refuses, nothing is
     try testing.expectEqual(0, wrong);
 }
 
+test "#866: after a commit that another handle's transaction refuses, nothing is saved until the rollback" {
+    try refusedCommit();
+}
+
+/// Calls of Zova's that start and end a transaction of their own.
+const OwnCall = enum {
+    kv_put,
+    kv_put_many,
+    put_object,
+    create_collection,
+    put_vector,
+    put_node,
+    with_savepoint,
+    install_extension,
+
+    fn run(self: OwnCall, db: *Database) anyerror!void {
+        switch (self) {
+            .kv_put => try db.kvPut("n", "k", "v"),
+            .kv_put_many => try db.kvPutMany("n", &.{ .{ .key = "a", .value = "1" }, .{ .key = "b", .value = "2" } }),
+            .put_object => _ = try db.putObject("an object"),
+            .create_collection => try db.createVectorCollection("more", .{ .dimensions = 2, .metric = .l2 }),
+            .put_vector => try db.putVector("have", "v", .{ .f32 = &.{ 1, 2 } }),
+            .put_node => try db.putGraphNode(.{ .graph_name = "g", .node_id = "n", .kind = "k" }),
+            .with_savepoint => {
+                var context: Callback = .{ .db = db, .does = .nothing, .fails = false };
+                try db.withSavepoint("s", &context, Callback.run);
+            },
+            .install_extension => try db.installExtension("trgm"),
+        }
+    }
+};
+
+/// Whatever fails in such a call, a program that began no transaction needs
+/// no `rollback` after it.
+fn ownCallFails() !void {
+    var wrong: usize = 0;
+    var failures: usize = 0;
+    for ([_][]const u8{ "write-wal,write-marker", "read-db,read-wal" }) |tag| for (std.enums.values(OwnCall)) |call| {
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            errdefer std.debug.print("{t}, {s} {d}\n", .{ call, tag, at });
+            var dir = membership.Dir.init();
+            defer dir.deinit();
+            {
+                var db = try Database.create(try dir.path("main.zova"));
+                defer db.deinit();
+                try zova.createVectorStore(try dir.path("v.zova"));
+                try db.bindVectorStore(try dir.path("v.zova"));
+                try db.createVectorCollection("have", .{ .dimensions = 2, .metric = .l2 });
+                try db.createGraph("g");
+                try db.exec("create table other(id integer primary key)");
+            }
+            var db = try Database.open(try dir.path("main.zova"));
+            defer db.deinit();
+            cwal.fault.fail_tag = tag;
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = at;
+            const result = call.run(&db);
+            const reached = cwal.fault.fail_seen >= at;
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            if (!reached) {
+                try result;
+                break;
+            }
+            if (!std.meta.isError(result)) continue;
+            failures += 1;
+            const next: anyerror!void = db.exec("insert into other values (60)");
+            const again: anyerror!void = call.run(&db);
+            if (autocommit(&db) and !std.meta.isError(next) and !std.meta.isError(again)) continue;
+            wrong += 1;
+            std.debug.print("{t}, {s} {d}: {any}, the next write {any}, the call again {any}\n", .{ call, tag, at, result, next, again });
+        }
+    };
+    try testing.expect(failures != 0);
+    try testing.expectEqual(0, wrong);
+}
+
+test "a call of Zova's that fails outside a transaction leaves the handle usable" {
+    try ownCallFails();
+}
+
 // The read of a query.
 
-test "#854: when the last query of the caller ends, another handle can write" {
+fn lastQueryEnds() !void {
     var wrong: usize = 0;
     for ([_][:0]const u8{ "create table u(id, lo, hi)", "create virtual table u using rtree(id, lo, hi)", "create virtual table u using fts5(id, lo, hi)" }, [_][]const u8{ "table", "R-Tree", "full-text" }) |create, name| {
         for ([_]bool{ true, false }) |first_ends_first| for ([_]bool{ false, true }) |deletes| {
@@ -415,7 +521,11 @@ test "#854: when the last query of the caller ends, another handle can write" {
     try testing.expectEqual(0, wrong);
 }
 
-test "#854: an open blob does not keep the read of a query that ended" {
+test "#854: when the last query of the caller ends, another handle can write" {
+    try lastQueryEnds();
+}
+
+fn blobStaysOpen() !void {
     var wrong: usize = 0;
     for ([_]bool{ false, true }) |blob_first| for ([_]bool{ false, true }) |writes| for ([_]bool{ false, true }) |closes| {
         var case: Case = undefined;
@@ -451,9 +561,13 @@ test "#854: an open blob does not keep the read of a query that ended" {
     try testing.expectEqual(0, wrong);
 }
 
+test "#854: an open blob does not keep the read of a query that ended" {
+    try blobStaysOpen();
+}
+
 // Which error.
 
-test "#860: OR FAIL whose rows cannot be saved says Conflict, not Constraint" {
+fn keepsRows() !void {
     var wrong: usize = 0;
     for ([_][:0]const u8{
         "insert or fail into t values (50), (51), (1)",
@@ -489,6 +603,10 @@ test "#860: OR FAIL whose rows cannot be saved says Conflict, not Constraint" {
     try testing.expectEqual(0, wrong);
 }
 
+test "#860: OR FAIL whose rows cannot be saved says Conflict, not Constraint" {
+    try keepsRows();
+}
+
 // `withSavepoint`.
 
 const Callback = struct {
@@ -513,7 +631,7 @@ const Callback = struct {
     }
 };
 
-test "withSavepoint leaves the caller's savepoint of the same name alone" {
+fn sameSavepointName() !void {
     var wrong: usize = 0;
     for ([_]Place{ .memory, .file }) |place| for ([_]bool{ false, true }) |begins| for (std.enums.values(Callback.Does)) |does| for ([_]bool{ false, true }) |fails| {
         var case: Case = undefined;
@@ -536,7 +654,7 @@ test "withSavepoint leaves the caller's savepoint of the same name alone" {
             .leaves_another => if (fails) "1 2 3 10" else "1 2 3 10 20 21",
         };
         const right = failed == (fails or does == .releases_its_own or does == .replaces_its_own) and try case.holds(rows);
-        if (does == .replaces_its_own and db.sqlite_db.hasSavepoint("s")) db.releaseSavepoint("s") catch {};
+        if (does == .replaces_its_own and db.sqlite_db.savepointDepth("s") > 1) db.releaseSavepoint("s") catch {};
         // The caller's own savepoint still undoes the caller's row.
         const undone: anyerror!void = db.rollbackToSavepoint("s");
         const kept = !std.meta.isError(undone) and try case.holds("1 2 3");
@@ -550,4 +668,40 @@ test "withSavepoint leaves the caller's savepoint of the same name alone" {
         std.debug.print("{t}, begin first {}, the callback {t}, fails {}: {any}, its rows are right {}, the caller's savepoint is there {}\n", .{ place, begins, does, fails, result, right, kept });
     };
     try testing.expectEqual(0, wrong);
+}
+
+test "withSavepoint leaves the caller's savepoint of the same name alone" {
+    try sameSavepointName();
+}
+
+fn singleWriteReadFails() !void {
+    try readFails(false, false, .insert, true);
+}
+
+test "each of these checks is needed: without it, a loss is not reported" {
+    defer cwal.fault.mutate = "";
+    var missed: usize = 0;
+    for ([_]struct { []const u8, *const fn () anyerror!void }{
+        .{ "running-write-not-stopped", singleWriteReadFails },
+        .{ "single-write-counts-as-callers-transaction", singleWriteReadFails },
+        .{ "hidden-read-counts-as-transaction", endsNothing },
+        .{ "prepare-unchecked", prepareFails },
+        .{ "blob-open-unchecked", prepareFails },
+        .{ "one-lost-write-marked", queryReadFails },
+        .{ "rollback-by-sql-unnoticed", rolledBackByAnother },
+        .{ "markers-cleared-without-transaction", endsNothing },
+        .{ "refused-commit-asked", refusedCommit },
+        .{ "call-transaction-is-callers", ownCallFails },
+        .{ "read-kept-by-any-statement", blobStaysOpen },
+        .{ "first-error-wins", keepsRows },
+        .{ "savepoint-by-name-only", sameSavepointName },
+        .{ "savepoint-depth-only-after-callback", sameSavepointName },
+    }) |one| {
+        cwal.fault.mutate = one[0];
+        if (one[1]()) |_| {
+            missed += 1;
+            std.debug.print("mutation {s} is not noticed\n", .{one[0]});
+        } else |_| {}
+    }
+    try testing.expectEqual(0, missed);
 }

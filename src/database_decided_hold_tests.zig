@@ -763,31 +763,24 @@ test "#833: a read-only handle leaves the hold of a decided transaction" {
 
 test "#833: a write inside another write releases the hold for the next one" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |function| {
-        var set: Set = undefined;
-        try set.init();
-        defer set.d.deinit();
-        var db = try openWaiting(set.main);
-        defer db.deinit();
-        try addWriter(&db);
-        try set.prepare(one, .{ .writes = &.{.main} });
-        try set.dieResolving(one, .commit, "resolve-before-release");
-        if (function) {
-            // The function runs once per statement, never twice.
-            try testing.expectError(error.SqliteError, db.exec("insert into vector_store.x values (write_t(1))"));
-            try db.exec("insert into vector_store.x values (write_t(1))");
-        } else {
-            var open = try db.sqlite_db.prepare("insert into vector_store.x values (1), (2) returning a");
-            defer open.deinit();
-            try testing.expect(try open.step() == .row);
-            try testing.expectError(error.Busy, db.exec("insert into t values (1)"));
-            try open.reset();
-            try db.exec("insert into t values (1)");
-        }
-        try testing.expectEqual(@as(i64, 2), try count(&db, "t"));
-        try testing.expectEqual(@as(usize, 0), holds(&db));
-        try membership.expectHealthy(&db);
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    try set.prepare(one, .{ .writes = &.{.main} });
+    try set.dieResolving(one, .commit, "resolve-before-release");
+    {
+        var open = try db.sqlite_db.prepare("insert into vector_store.x values (1), (2) returning a");
+        defer open.deinit();
+        try testing.expect(try open.step() == .row);
+        try testing.expectError(error.Busy, db.exec("insert into t values (1)"));
+        try open.reset();
+        try db.exec("insert into t values (1)");
     }
+    try testing.expectEqual(@as(i64, 2), try count(&db, "t"));
+    try testing.expectEqual(@as(usize, 0), holds(&db));
+    try membership.expectHealthy(&db);
 }
 
 /// Child: resolve `one`, and wait at `point` until the parent has written.

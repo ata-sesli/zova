@@ -20,6 +20,67 @@ rule zig/swallowed-commit-error for zig {
   }
 }
 
+# #839: SQLite forgets the savepoint of a write that is still open when a BEGIN
+# runs, and a later failed statement undid rows that were already written.
+rule zig/raw-begin for zig {
+  summary "A transaction starts with sqlite3_exec"
+  find code(callee, db, sql) `callee(db, sql, null, null, null)`
+  where text(callee) matches "(^|\\.)sqlite3_exec$"
+  where text(sql) matches "(?i)^\"\\s*begin\\b"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Beside an open write this loses that write's savepoint; use begin(), Conn.exec or zova_exec"
+    evidence "transactions started with sqlite3_exec"
+  }
+}
+
+# #841, #859: a rollback that runs beside an open or waiting write has to tell
+# it, or it reports rows as saved that are gone.
+rule zig/raw-rollback for zig {
+  summary "A rollback runs with sqlite3_exec"
+  find code(callee, db, sql) `callee(db, sql, null, null, null)`
+  where text(callee) matches "(^|\\.)sqlite3_exec$"
+  where text(sql) matches "(?i)^\"\\s*rollback\\s*;?\\s*\"$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Open writes, the owner of the transaction and notifications are not told; use loseAll or Database.rollback"
+    evidence "rollbacks run with sqlite3_exec"
+  }
+}
+
+# #866: a commit that Zova refused had rolled back the caller's transaction, and
+# only its own error said so: the next writes were saved one by one.
+rule zig/refused-commit-returned for zig {
+  summary "The refusal of a commit is returned as it is"
+  find code(callee, args...) `try callee(args)`
+  where text(callee) matches "\\.prepare_commit$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "If the transaction is gone, what follows must wait for the caller's rollback; return Before.commitFailed"
+    evidence "refused commits returned with try"
+  }
+}
+
+# #854: the read of a query that had ended was kept for whatever statement was
+# still open, an R-Tree's own among them, which never ends.
+rule zig/read-kept-for-any-statement for zig {
+  summary "A query's read is kept for any open statement"
+  find code(conn) `conn.openStatement()`
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The statement may be one that SQLite keeps for itself; use sqlite.openStatement, which knows the caller's"
+    evidence "reads kept for any open statement"
+  }
+}
+
 # #837: a cleanup ran `rollback` as SQL text and dropped its error. An interrupt
 # stops that statement too, and the transaction stayed open.
 rule zig/swallowed-rollback-statement for zig {
@@ -618,6 +679,38 @@ test zig/swallowed-commit-error "reports commits whose error is dropped" {
   }
 }
 test zig/swallowed-commit-error "accepts a returned error and savepoint cleanup" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-begin "reports a transaction that sqlite3_exec starts" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-begin "accepts Zova's own begin" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-rollback "reports a rollback that sqlite3_exec runs" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-rollback "accepts Zova's own rollback" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/refused-commit-returned "reports a refused commit that is only returned" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/refused-commit-returned "accepts one that looks at what is lost" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/read-kept-for-any-statement "reports a read kept for any statement" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/read-kept-for-any-statement "accepts a read kept for the caller's statement" {
   input "fixtures/good.zig"
   expect findings 0
 }

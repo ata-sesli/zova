@@ -313,7 +313,7 @@ test "#837: when SQLite itself drops the caller's transaction, the next write is
         .{ 'a', "exec", "insert into r values (9, 'a')", ok },
     };
     try std.testing.expect(try plays("", &steps, "1- 2- 3- 9a", false));
-    try std.testing.expect(!try plays("dropped-transaction-goes-on", &steps, "1- 2- 3- 9a", true));
+    try std.testing.expect(!try plays("lost-transaction-goes-on", &steps, "1- 2- 3- 9a", true));
 }
 
 test "#837: a write with rows left ends with Conflict when its transaction is given up" {
@@ -331,7 +331,7 @@ test "#837: a write with rows left ends with Conflict when its transaction is gi
         .{ 'a', "exec", "insert into r values (8, 'a')", ok },
     };
     try std.testing.expect(try plays("", &steps, "1- 2- 3- 8a", false));
-    try std.testing.expect(!try plays("lost-write-goes-on", &steps, "1- 2- 3- 8a", true));
+    try std.testing.expect(!try plays("open-write-loss-unnoticed", &steps, "1- 2- 3- 8a", true));
 }
 
 test "#837: OR ROLLBACK stays SQLite's: the next statement runs by itself" {

@@ -231,3 +231,19 @@ fn putWhole(db: *sqlite.Database) Error!void {
 fn undoSignedLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
     acc.rollbackTo(allocator, level);
 }
+
+fn startKept(db: *c.sqlite3) bool {
+    return zova_exec(db, "begin") == c.SQLITE_OK;
+}
+
+fn endAll(db: *c.sqlite3) void {
+    loseAll(db, .caller);
+}
+
+fn commitLooked(db: *c.sqlite3, co: *Coordinator, before: Before) Error!void {
+    co.prepare_commit(co.context, null) catch |err| return before.commitFailed(db, err);
+}
+
+fn keepOwnRead(conn: *Conn, statement: *c.sqlite3_stmt) void {
+    conn.statement_read = sqlite.openStatement(conn.db, statement);
+}

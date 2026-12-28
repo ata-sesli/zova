@@ -172,6 +172,15 @@ pub fn writeRunning() error{Busy} {
     return error.Busy;
 }
 
+/// The error of a write, or of a begin or end, in an SQL function that a
+/// running write on the same handle calls (#844, #857).
+pub const write_calls_this = "an SQL function cannot write, begin or end a transaction while a write that calls it is running";
+
+pub fn writeCallsThis() error{Misuse} {
+    setDetail(error.Misuse, write_calls_this ++ "; do it after that write has ended", .{});
+    return error.Misuse;
+}
+
 /// Detail for this thread's last refusal here, and the error it goes with.
 threadlocal var detail: ?anyerror = null;
 threadlocal var detail_buffer: [1200]u8 = undefined;

@@ -192,3 +192,19 @@ fn putHalf(db: *sqlite.Database) Error!void {
 fn undoLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
     acc.rollbackTo(allocator, @intCast(level));
 }
+
+fn startRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "begin", null, null, null) == c.SQLITE_OK;
+}
+
+fn endRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "rollback", null, null, null) == c.SQLITE_OK;
+}
+
+fn commitPlain(co: *Coordinator) Error!void {
+    try co.prepare_commit(co.context, null);
+}
+
+fn keepRead(conn: *Conn) void {
+    conn.statement_read = conn.openStatement();
+}

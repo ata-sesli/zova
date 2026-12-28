@@ -231,10 +231,8 @@ fn refused(store: bool, how: Refusal, next: []const u8) !void {
     errdefer std.debug.print("^ set {}, {s}, then {s}\n", .{ store, @tagName(how), next });
     try pair.b.exec("create table parent(id integer primary key); create table child(p references parent(id) deferrable initially deferred)");
     try a.exec("pragma foreign_keys = on");
-    // Main is only read, so another handle can commit to it.
-    const reads_main = store and how == .veto and std.mem.eql(u8, next, "rollback to");
     try a.savepoint("zz");
-    if (reads_main) _ = try Pair.value(a, "select count(*) from r") else try a.exec("insert into r values (9, 'a')");
+    try a.exec("insert into r values (9, 'a')");
     if (store) try a.exec("insert into vector_store.v values (9)");
     var write: ?sqlite.Statement = null;
     defer if (write) |*w| w.deinit();
@@ -280,38 +278,12 @@ fn refused(store: bool, how: Refusal, next: []const u8) !void {
         return testing.expectEqualStrings("1", try Pair.value(&pair.b, "select count(*) from r where n = 9"));
     }
     // Its writes are gone. A caller that does not look at the error above
-    // goes on: whatever it does, it is told.
+    // goes on: whatever it does fails until its rollback, as after a commit
+    // that failed (#866).
     if (std.mem.eql(u8, next, "write")) {
-        const wrote = if (a.exec("insert into r values (10, 'a')")) |_| true else |_| false;
-        try testing.expect(wrote == (how != .conflict));
+        try testing.expectError(error.Conflict, a.exec("insert into r values (10, 'a')"));
     }
-    if (std.mem.eql(u8, next, "rollback to")) {
-        // The caller takes back all it wrote, and goes on. Another handle's
-        // commit in between is neither lost nor read by half.
-        if (reads_main) {
-            try pair.b.exec("insert into r values (7, 'b')");
-            try a.rollbackToSavepoint("zz");
-            const n = try std.fmt.parseInt(i64, try Pair.value(a, "select count(*) from r"), 10);
-            const saved = if (a.exec("insert into vector_store.v values (11)")) |_| if (a.releaseSavepoint("zz")) |_| true else |err| blk: {
-                try testing.expectEqual(error.Conflict, err);
-                break :blk false;
-            } else |err| blk: {
-                try testing.expectEqual(error.Conflict, err);
-                break :blk false;
-            };
-            // What it read was current when it was saved.
-            if (saved) try testing.expectEqual(4, n) else try a.rollback();
-            try testing.expectEqualStrings(if (saved) "0,1,1" else "0,1,0", try Pair.value(&pair.b, "select (select count(*) from r where n = 9) || ',' || (select count(*) from r where n = 7) || ',' || (select count(*) from vector_store.v where a = 11)"));
-            return;
-        }
-        if (a.rollbackToSavepoint("zz")) |_| {
-            try testing.expect(how != .conflict);
-            try a.exec("insert into r values (11, 'a')");
-            if (store) try a.exec("insert into vector_store.v values (11)");
-            try a.releaseSavepoint("zz");
-            return testing.expectEqualStrings("0,1", try Pair.value(&pair.b, "select (select count(*) from r where n = 9) || ',' || (select count(*) from r where n = 11)"));
-        } else |err| try testing.expect(err == error.Conflict and how == .conflict);
-    }
+    if (std.mem.eql(u8, next, "rollback to")) try testing.expectError(error.Conflict, a.rollbackToSavepoint("zz"));
     for (0..2) |_| {
         try expectFails(a.commit());
         try expectFails(a.releaseSavepoint("zz"));
