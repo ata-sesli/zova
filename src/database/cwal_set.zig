@@ -1589,6 +1589,8 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
     // member, as after a rollback of a schema change. Load them before a
     // declared transaction, so it reads its footprint only.
     if (footprint != null) try loadSchemas(coordination, &db);
+    conn.any_sql = if (footprint) |f| f.any_sql else false;
+    defer conn.any_sql = false;
     const started = if (footprint) |f|
         (if (f.write != 0) conn.beginDeclared(f.read | f.write, f.write) else conn.beginRead(0))
     else if (immediate)
@@ -2093,7 +2095,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     if (conn.violation) return error.Misuse;
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
-        .conflict => error.Conflict,
+        .conflict, .moved => error.Conflict,
         .busy, .held, .peer_fence => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
@@ -2135,7 +2137,8 @@ fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
 
 fn refusal(context: *anyopaque) ?sqlite.Error {
     return switch (connFrom(context).refused) {
-        .conflict => error.Conflict,
+        // `moved`: it started again as often as it may.
+        .conflict, .moved => error.Conflict,
         .backpressure => error.ReplicationBackpressure,
         // A prepared transaction holds the member (#403): the transaction
         // stays open.
@@ -2152,10 +2155,11 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
 /// waiting would not clear it (`Conn.refusalCode`). The fence is recovered
 /// now, outside any transaction, as a begin recovers a fence it finds
 /// (`Conn.beginLoop`), within the busy timeout, and the statement runs
-/// once more: the peer's death is no `Busy` of its own.
-fn recoverStatement(context: *anyopaque) bool {
+/// again: the peer's death is no `Busy` of its own.
+fn recoverStatement(context: *anyopaque, tries: u8) bool {
     const conn = connFrom(context);
-    if (conn.role != .writer or (conn.refused != .fenced and conn.refused != .peer_fence)) return false;
+    if (conn.refused == .moved) return conn.restartStatement(tries);
+    if (conn.role != .writer or (conn.refused != .fenced and conn.refused != .peer_fence) or tries > 8) return false;
     if (mutated("no-statement-fence-recovery")) return false;
     // A schema change that met the fence of a commit elsewhere (#546).
     if (conn.refused == .peer_fence) {
@@ -2217,14 +2221,6 @@ pub fn close(conn: *Conn, db: *sqlite.Database) void {
 pub fn isStandby(conn: *Conn) bool {
     if (!available) unreachable;
     return conn.replica;
-}
-
-/// Before a transaction that declares only some members and then runs the
-/// caller's SQL (`Database.beginPreparable`): look at every member's schema.
-pub fn checkEverySchema(db: *sqlite.Database) sqlite.Error!void {
-    if (!available) return;
-    const coordination = coordinationOf(db) orelse return;
-    coordination.conn.checkEverySchema() catch |err| return stepError(coordination.conn, err);
 }
 
 /// Mark the transaction that just began as preparable

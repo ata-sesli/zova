@@ -767,6 +767,11 @@ begins and keeps it until the transaction ends:
   attached files can go on using the store's table.) A statement that was
   prepared before the change is prepared again when it next starts, and fails if
   its SQL no longer fits the tables.
+  A single write that has to wait for another handle's commit uses the tables as
+  that commit left them, and so does a transaction from `beginPreparable`. What
+  the handle changes itself is different: after its own `create table main.v`, a
+  statement that it prepared before still writes to the store's `v`, as in plain
+  SQLite.
 - **`PRAGMA` outside a transaction.** These read every member at one commit,
   like a query, so they never return what a writer that died left behind:
   `user_version`, `application_id`, `schema_version`, `page_count`,

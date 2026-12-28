@@ -2967,14 +2967,13 @@ pub const Database = struct {
         _ = try self.preparedConn(true);
         if (scope.writes.len == 0) return error.InvalidArgument;
         try self.refuseActiveTransaction();
-        var footprint: Footprint = .{};
+        var footprint: Footprint = .{ .any_sql = true };
         for (scope.writes) |member| {
             const f = Footprint.member(try self.preparedSlot(member));
             footprint.read |= f.read;
             footprint.write |= f.write;
         }
         for (scope.reads) |member| footprint.read |= Footprint.readOf(try self.preparedSlot(member)).read;
-        try cwal_set.checkEverySchema(&self.sqlite_db);
         try self.sqlite_db.beginDeclared(footprint);
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};

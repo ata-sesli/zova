@@ -10,6 +10,7 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const membership = @import("database_cwal_membership_tests.zig");
 const sqlite = @import("sqlite.zig");
+const cwal_child = @import("cwal/child.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 
 const Database = zova.Database;
@@ -440,4 +441,402 @@ test "mutation images-keep-schema: a handle that resolves uses outdated tables" 
     // Its own transaction ended with a rollback, after which SQLite loads the
     // schemas again.
     try testing.expect(!try resolves(false, true));
+}
+
+/// `a` waits for a commit of `b` that creates `v` in main and sets `g` to 1.
+/// Whatever `a` then does uses both, or neither.
+const Waiting = struct {
+    dir: membership.Dir,
+    a: Database,
+    b: Database,
+    kept: sqlite.Statement = undefined,
+    way: Way = undefined,
+    failed: ?anyerror = null,
+    rows: usize = 0,
+
+    const Way = enum { write, values, prepared, returning, preparable, immediate, immediate_sql };
+    const select = "insert into v select 9, (select g from vector_store.gen)";
+
+    fn init(self: *Waiting, timeout_ms: u32) !void {
+        self.* = .{ .dir = membership.Dir.init(), .a = undefined, .b = undefined };
+        errdefer self.dir.deinit();
+        const main = try self.dir.path("main.zova");
+        try membership.createSet(main, try self.dir.path("s.zova"));
+        self.b = try Database.openWithOptions(main, .{ .busy_timeout_ms = 4000 });
+        errdefer self.b.deinit();
+        try self.b.exec("create table log(x); create table vector_store.v(a, g); create table vector_store.gen(g); insert into vector_store.gen values (0)");
+        self.a = try Database.openWithOptions(main, .{ .busy_timeout_ms = timeout_ms });
+        errdefer self.a.deinit();
+        try testing.expectEqual(@as(i64, 0), try one(&self.a, "select (select count(*) from v) + (select sum(g) from vector_store.gen) + (select count(*) from log)"));
+        self.kept = try self.a.sqlite_db.prepare(select);
+    }
+
+    fn deinit(self: *Waiting) void {
+        self.kept.deinit();
+        self.a.deinit();
+        self.b.deinit();
+        self.dir.deinit();
+    }
+
+    fn one(db: *Database, text: [:0]const u8) !i64 {
+        var st = try db.sqlite_db.prepare(text);
+        defer st.deinit();
+        return Fixture.first(&st);
+    }
+
+    fn act(self: *Waiting) !void {
+        const a = &self.a;
+        switch (self.way) {
+            .write => try a.exec(select),
+            .values => try a.exec("insert into v values (9, 1)"),
+            .prepared => {
+                while (try self.kept.step() == .row) {}
+                try self.kept.reset();
+            },
+            .returning => {
+                var st = try a.sqlite_db.prepare(select ++ " returning a");
+                defer st.deinit();
+                while (try st.step() == .row) self.rows += 1;
+            },
+            .preparable, .immediate, .immediate_sql => {
+                switch (self.way) {
+                    .immediate => try a.beginImmediate(),
+                    .immediate_sql => try a.exec("begin immediate"),
+                    else => try a.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "default" } }} }),
+                }
+                errdefer a.rollback() catch {};
+                try a.exec(select);
+                try a.commit();
+            },
+        }
+    }
+
+    fn run(self: *Waiting) void {
+        self.act() catch |err| {
+            self.failed = err;
+        };
+    }
+
+    /// `b` commits once `a` waits for it.
+    fn wait(self: *Waiting, way: Way, change: [:0]const u8) !void {
+        self.way = way;
+        try self.b.begin();
+        try self.b.exec(change);
+        const refusals = &self.a.cwal_conn.?.stats.gate_refusals;
+        const before = @atomicLoad(u64, refusals, .monotonic);
+        const thread = try std.Thread.spawn(.{}, run, .{self});
+        defer thread.join();
+        for (0..100) |_| {
+            cwal.os.sleepUs(2000);
+            // A begin that waits counts nothing: 200 ms.
+            if (@atomicLoad(u64, refusals, .monotonic) != before) break;
+        }
+        try self.b.commit();
+    }
+};
+
+const change_both = "create table main.v(a, g); update vector_store.gen set g = 1; insert into vector_store.v values (5, 1)";
+
+test "a write that waited for another handle's commit uses the tables of that commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for (std.enums.values(Waiting.Way)) |way| {
+        var w: Waiting = undefined;
+        try w.init(4000);
+        defer w.deinit();
+        try w.wait(way, change_both);
+        const in_store = try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9");
+        const in_main = try Waiting.one(&w.b, "select count(*) from main.v where a = 9 and g = 1");
+        // The preparable transaction did not declare main.
+        const refused = way == .preparable;
+        if (in_store == 0 and in_main == @intFromBool(!refused) and (w.failed != null) == refused and w.rows == @intFromBool(way == .returning)) continue;
+        wrong += 1;
+        std.debug.print("{t}: {?t}, {d} rows in the store, {d} in main\n", .{ way, w.failed, in_store, in_main });
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "a write that waited for another handle's commit asks about the tables of that commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var w: Waiting = undefined;
+    try w.init(4000);
+    defer w.deinit();
+    w.kept.deinit();
+    w.kept = try w.a.sqlite_db.prepare("insert into log select count(*) from pragma_index_list('q', 'vector_store')");
+    try w.wait(.prepared, "create table vector_store.q(x unique); insert into log values (5)");
+    if (w.failed) |err| return err;
+    try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select x from log order by rowid desc limit 1"));
+}
+
+/// What other handles do each time `a` has begun a statement and has not
+/// yet written.
+const Beside = struct {
+    var w: *Waiting = undefined;
+    var starts: usize = 0;
+    var act: *const fn (start: usize) anyerror!void = undefined;
+    var failed: ?anyerror = null;
+    /// Where it happens.
+    var point: []const u8 = "statement-begun";
+
+    fn hook(name: []const u8) void {
+        if (!std.mem.eql(u8, name, point)) return;
+        // Not for what it does itself.
+        cwal.test_delay.point_hook = null;
+        defer cwal.test_delay.point_hook = hook;
+        starts += 1;
+        act(starts) catch |err| {
+            std.debug.print("beside start {d}: {t}\n", .{ starts, err });
+            failed = err;
+        };
+    }
+
+    /// Run `way` with `other` beside it; the error of what `a` did.
+    fn run(waiting: *Waiting, way: Waiting.Way, other: *const fn (start: usize) anyerror!void) !?anyerror {
+        w = waiting;
+        starts = 0;
+        act = other;
+        failed = null;
+        w.way = way;
+        w.failed = null;
+        cwal.test_delay.point_hook = hook;
+        w.run();
+        cwal.test_delay.point_hook = null;
+        if (failed) |err| return err;
+        return if (w.failed) |err| @as(?anyerror, err) else null;
+    }
+
+    fn commit(text: [:0]const u8) !void {
+        try w.b.beginImmediate();
+        errdefer w.b.rollback() catch {};
+        try w.b.exec(text);
+        try w.b.commit();
+    }
+
+    /// Commits that write main, which `a` neither reads nor writes.
+    fn unrelated(_: usize) !void {
+        // A transaction would read the store too, which `a` holds.
+        try w.b.exec("insert into log values (1)");
+    }
+
+    /// The first of them creates a table whose name `a` does not use.
+    fn unrelatedTable(start: usize) !void {
+        try w.b.exec(if (start == 1) "create table main.other(x)" else "insert into log values (1)");
+    }
+
+    /// Main has the table at every other start.
+    fn toggle(start: usize) !void {
+        try w.b.exec(if (start % 2 == 1) "create table main.v(a, g)" else "drop table main.v");
+    }
+
+    fn both(start: usize) !void {
+        if (start == 1) try commit(change_both);
+    }
+
+    /// Then a writer dies while it publishes a commit of main and the store.
+    fn bothAndDeath(start: usize) !void {
+        if (start != 1) return;
+        try commit(change_both);
+        var child = try cwal_child.spawn(die, .{try w.dir.path("main.zova")}, .{});
+        try testing.expectEqual(.killed, try cwal_child.outcome(&child));
+    }
+
+    fn die(main: [:0]const u8) !void {
+        cwal.test_delay.point_hook = dieHalfway;
+        var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 4000 });
+        defer db.deinit();
+        try db.beginImmediate();
+        try db.exec("insert into log values (77); insert into vector_store.v values (77, 77)");
+        try db.commit();
+    }
+
+    fn dieHalfway(name: []const u8) void {
+        if (std.mem.eql(u8, name, "phase2")) cwal.test_delay.crashAt(name);
+    }
+};
+
+test "commits that change nothing for a waiting write do not make it fail or write twice" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Waiting.Way{ .write, .prepared, .returning }) |way| {
+        var w: Waiting = undefined;
+        try w.init(4000);
+        defer w.deinit();
+        for (1..6) |n| {
+            const result = try Beside.run(&w, way, Beside.unrelated);
+            try testing.expectEqual(@as(?anyerror, null), result);
+            // Rows alone are no reason to compare the tables.
+            try testing.expectEqual(@as(usize, 1), Beside.starts);
+            try testing.expectEqual(@as(i64, @intCast(n)), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9"));
+        }
+        try testing.expectEqual(@as(?anyerror, null), try Beside.run(&w, way, Beside.unrelatedTable));
+        // It compares the tables under its reservation, once.
+        try testing.expectEqual(@as(usize, 2), Beside.starts);
+        try testing.expectEqual(@as(i64, 6), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9"));
+        try testing.expectEqual(@as(usize, if (way == .returning) 6 else 0), w.rows);
+        try membership.expectHealthy(&w.a);
+    }
+}
+
+test "a write whose table is dropped at each start ends with a conflict or in the right file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Waiting.Way{ .write, .prepared, .returning }) |way| {
+        var w: Waiting = undefined;
+        try w.init(4000);
+        defer w.deinit();
+        const result = try Beside.run(&w, way, Beside.toggle);
+        const main_has = try Waiting.one(&w.b, "select count(*) from main.sqlite_schema where name = 'v'") == 1;
+        const in_store = try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9");
+        const in_main = if (main_has) try Waiting.one(&w.b, "select count(*) from main.v where a = 9") else 0;
+        errdefer std.debug.print("{t}: {?t}, {d} starts, {d} rows in the store, {d} in main\n", .{ way, result, Beside.starts, in_store, in_main });
+        try testing.expect(Beside.starts <= 9);
+        if (result) |err| {
+            try testing.expectEqual(@as(anyerror, error.Conflict), err);
+            try testing.expectEqual(@as(i64, 0), in_store + in_main);
+        } else {
+            try testing.expectEqual(@as(i64, @intFromBool(main_has)), in_main);
+            try testing.expectEqual(@as(i64, @intFromBool(!main_has)), in_store);
+        }
+        // Nothing stays reserved.
+        try Beside.commit("insert into log values (1); insert into vector_store.v values (1, 1)");
+        try membership.expectHealthy(&w.a);
+    }
+}
+
+test "a write that starts again recovers what a writer left that died meanwhile" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Waiting.Way{ .write, .prepared, .returning }) |way| {
+        var w: Waiting = undefined;
+        try w.init(4000);
+        defer w.deinit();
+        const result = try Beside.run(&w, way, Beside.bothAndDeath);
+        try testing.expectEqual(@as(?anyerror, null), result);
+        try testing.expectEqual(@as(i64, 0), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9"));
+        try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select count(*) from main.v where a = 9 and g = 1"));
+        // The dead writer's commit is in both files or in neither.
+        try testing.expectEqual(try Waiting.one(&w.b, "select count(*) from log where x = 77"), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 77"));
+        try membership.expectHealthy(&w.a);
+    }
+}
+
+/// `a` holds the store while it compares the tables. A commit then creates
+/// `v` in main and changes a third file, which `a` reads.
+const Third = struct {
+    fn commit(_: usize) !void {
+        const db = &Beside.w.b.sqlite_db;
+        // Main and the object store: `a` holds the vector store.
+        try db.beginDeclared(.{ .read = 5, .write = 5 });
+        errdefer db.rollback() catch {};
+        try db.exec("create table main.v(a, g); update object_store.gen set g = 1");
+        try db.commit();
+    }
+
+    fn start(n: usize) !void {
+        if (n != 1) return;
+        try Beside.w.b.exec("create table main.other(x)");
+        Beside.point = "schemas-settled";
+        Beside.act = settled;
+    }
+
+    fn settled(_: usize) !void {
+        Beside.point = "statement-begun";
+        Beside.act = nothing;
+        try commit(0);
+    }
+
+    fn nothing(_: usize) !void {}
+
+    /// Whether `a` saw all of that commit or none of it.
+    fn consistent() !bool {
+        var w: Waiting = undefined;
+        try w.init(4000);
+        defer w.deinit();
+        const objects = try w.dir.path("o.zova");
+        try zova.createObjectStore(objects);
+        try w.b.bindObjectStore(objects);
+        try w.b.exec("create table object_store.gen(g); insert into object_store.gen values (0)");
+        const text = "insert into v select 9, (select g from object_store.gen)";
+        // So that it knows the third file, which its next begin attaches.
+        try w.a.begin();
+        try w.a.rollback();
+        try testing.expectEqual(@as(i64, 0), try Waiting.one(&w.a, "select g from object_store.gen"));
+        w.kept.deinit();
+        w.kept = try w.a.sqlite_db.prepare(text);
+        Beside.point = "statement-begun";
+        const result = try Beside.run(&w, .prepared, start);
+        try testing.expectEqualStrings("statement-begun", Beside.point);
+        try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select g from object_store.gen"));
+        if (result) |err| if (err != error.Conflict) return err;
+        return try Waiting.one(&w.b, "select count(*) from vector_store.v where g = 1") == 0;
+    }
+};
+
+test "a write that compared the tables again does not read a later commit without its tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try Third.consistent());
+    cwal.fault.mutate = "schema-later-reads";
+    defer cwal.fault.mutate = "";
+    try testing.expect(!try Third.consistent());
+}
+
+test "a write that starts again waits no longer than the busy timeout in all" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var w: Waiting = undefined;
+    try w.init(1500);
+    defer w.deinit();
+    var third = try Database.open(try w.dir.path("main.zova"));
+    defer third.deinit();
+    const Other = struct {
+        var third_handle: *Database = undefined;
+
+        /// At the second start `a` holds the store. It next wants main.
+        fn holdMain(start: usize) !void {
+            if (start != 2) return;
+            try third_handle.begin();
+            try third_handle.exec("insert into log values (3)");
+        }
+
+        fn release(b: *Database, failed: *?anyerror) void {
+            cwal.os.sleepUs(1_000_000);
+            b.commit() catch |err| {
+                failed.* = err;
+            };
+        }
+    };
+    Other.third_handle = &third;
+    const before = cwal.monotonicNs();
+    // The first wait ends after a second, the next one would go on.
+    try w.b.begin();
+    try w.b.exec(change_both);
+    var failed: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Other.release, .{ &w.b, &failed });
+    const result = result: {
+        defer thread.join();
+        break :result try Beside.run(&w, .write, Other.holdMain);
+    };
+    const ms = (cwal.monotonicNs() - before) / std.time.ns_per_ms;
+    if (failed) |err| return err;
+    try testing.expectEqual(@as(?anyerror, error.Busy), result);
+    errdefer std.debug.print("{d} ms\n", .{ms});
+    // Two waits, each with a timeout of its own, take 2500 ms.
+    try testing.expect(ms >= 1400 and ms < 2200);
+    try testing.expectEqualStrings("database is locked", w.a.sqlite_db.errorMessage());
+    // The next statement waits for the whole timeout again.
+    const second = cwal.monotonicNs();
+    try testing.expectError(error.Busy, w.a.exec("insert into v values (9, 1)"));
+    try testing.expect((cwal.monotonicNs() - second) / std.time.ns_per_ms >= 1400);
+    try third.rollback();
+    try w.a.exec("insert into v values (9, 1)");
+    try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select count(*) from main.v where a = 9"));
+}
+
+test "mutation schema-wait-unchecked: a write that waited uses outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "schema-wait-unchecked";
+    defer cwal.fault.mutate = "";
+    for ([_]Waiting.Way{ .write, .prepared, .returning }) |way| {
+        var w: Waiting = undefined;
+        try w.init(4000);
+        defer w.deinit();
+        try testing.expectEqual(@as(?anyerror, null), try Beside.run(&w, way, Beside.both));
+        try testing.expectEqual(@as(i64, 1), try Waiting.one(&w.b, "select count(*) from vector_store.v where a = 9 and g = 1"));
+    }
 }

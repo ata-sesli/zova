@@ -681,6 +681,57 @@ fn immediateBesideOpenWrite() !void {
     try testing.expectEqual(@as(i64, 1), try number(&set.b, "select count(*) from main.sqlite_schema where name = 'x9'"));
 }
 
+/// An open write of a TEMP table holds no file of the set. Another handle then
+/// creates a table that hides the store's, and what joins the write names it.
+fn joinedTempWrite(set: *Set, how: enum { writes, returns, reads }) !?anyerror {
+    try set.a.exec("create temp table if not exists scratch(x)");
+    const stored = try number(&set.b, "select count(*) from vector_store.v");
+    defer set.b.exec("drop table if exists main.v") catch {};
+    const got: anyerror!void = got: {
+        var st = try set.a.sqlite_db.prepare("insert into temp.scratch values (8), (9) returning x");
+        defer st.deinit();
+        try testing.expect(try st.step() == .row);
+        try set.b.begin();
+        try set.b.exec("create table main.v(x); insert into g values (1)");
+        try set.b.commit();
+        (switch (how) {
+            .writes => set.a.exec("insert into v select count(*) from g"),
+            .returns => one(&set.a, "insert into v select count(*) from g returning x"),
+            .reads => one(&set.a, "select x from v"),
+        }) catch |err| break :got err;
+        break :got finish(&st);
+    };
+    const in_store = try number(&set.b, "select count(*) from vector_store.v") - stored;
+    const in_main = try number(&set.b, "select count(*) from main.v");
+    try testing.expectEqual(@as(i64, 0), in_store);
+    try testing.expectEqual(@as(i64, 0), in_main);
+    return if (got) null else |err| @as(?anyerror, err);
+}
+
+test "#828 what joins an open write of a TEMP table never goes to the wrong file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    for (0..2) |_| {
+        try testing.expectEqual(@as(?anyerror, error.Conflict), try joinedTempWrite(&set, .writes));
+        try testing.expectEqual(@as(?anyerror, error.Conflict), try joinedTempWrite(&set, .returns));
+        try testing.expectEqual(@as(?anyerror, error.Conflict), try joinedTempWrite(&set, .reads));
+        // The next statement uses the tables as they are now.
+        try set.a.exec("insert into v values (1)");
+    }
+}
+
+test "#828 without the comparisons, what joins an open TEMP write goes to the wrong file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    setMutation("joined-schema-unchecked,schema-gen-unchecked");
+    defer setMutation("");
+    try testing.expectError(error.TestExpectedEqual, joinedTempWrite(&set, .writes));
+}
+
 test "#828 beginImmediate beside an open write commits after another handle's change elsewhere" {
     if (!cwal_set.available) return error.SkipZigTest;
     try immediateBesideOpenWrite();
