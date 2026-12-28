@@ -199,8 +199,10 @@ typedef enum zova_status {
      * died after part of it had published, and recovery could not clear the
      * fence for this call. Recovery applies that commit whole or not at all.
      * Roll back and retry the transaction: the next transaction that needs
-     * the member recovers it while other handles stay open. If the status
-     * persists, close every handle of the set, then reopen. */
+     * the member recovers it while other handles stay open. A single
+     * statement outside a transaction is rolled back already, even if it has
+     * returned rows: run it again. If the status persists, close every handle
+     * of the set, then reopen. */
     ZOVA_COMMIT_SET_BROKEN = 39,
     /* CWAL found a state it cannot resolve alone. Retrying the same call does
      * not help; the case decides what does:
