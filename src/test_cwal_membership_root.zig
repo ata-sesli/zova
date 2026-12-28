@@ -19,6 +19,18 @@ test "database_cwal_dead_commit_tests suite" {
 test "database_cwal_open_statement_tests suite" {
     _ = @import("database_cwal_open_statement_tests.zig");
 }
+test "database_cwal_begin_beside_write_tests suite" {
+    _ = @import("database_cwal_begin_beside_write_tests.zig");
+}
+test "database_cwal_open_writes_tests suite" {
+    _ = @import("database_cwal_open_writes_tests.zig");
+}
+test "database_cwal_refused_writes_tests suite" {
+    _ = @import("database_cwal_refused_writes_tests.zig");
+}
+test "database_cwal_lost_writes_tests suite" {
+    _ = @import("database_cwal_lost_writes_tests.zig");
+}
 
 test "database_read_set_tests suite" {
     _ = @import("database_read_set_tests.zig");

@@ -20,15 +20,15 @@ const Database = zova.Database;
 const allocator = std.testing.allocator;
 
 /// SQLite's allocator, with allocations that fail on demand.
-const memory = struct {
+pub const memory = struct {
     var real: c.sqlite3_mem_methods = undefined;
     var installed = false;
-    var count: usize = 0;
+    pub var count: usize = 0;
     var from: usize = 0;
     var span: usize = 0;
 
     /// Before any connection opens: SQLite takes its allocator when it starts.
-    fn install() !void {
+    pub fn install() !void {
         if (installed) return;
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_shutdown());
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_GETMALLOC, &real));
@@ -43,7 +43,7 @@ const memory = struct {
 
     /// Allocation `at` from now on fails, and with it the ones after it,
     /// `failures` in all. 0: none.
-    fn fail(at: usize, failures: Failures) void {
+    pub fn fail(at: usize, failures: Failures) void {
         count = 0;
         from = at;
         span = switch (failures) {
@@ -93,7 +93,7 @@ const interrupt = struct {
     }
 };
 
-const Failures = enum { one, two, all, interrupt };
+pub const Failures = enum { one, two, all, interrupt };
 
 /// How often something could fail.
 const Points = struct { allocations: usize, interrupts: usize };
