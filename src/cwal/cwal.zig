@@ -8257,16 +8257,20 @@ pub const Conn = struct {
     }
 
     fn holdsCommits(path: [:0]const u8) bool {
-        if (fault.mutated("leftovers-as-commits")) return true;
         var buf: [1100]u8 = undefined;
         for ([_]bool{ false, true }) |hidden| {
-            const wal = protect.walPath(&buf, path, hidden) catch return true;
-            const fd = os.open(wal, .{}) catch |err| if (err == error.NotFound) continue else return true;
-            defer os.close(fd);
-            var unread = false;
-            if (walScan(fd, 1, &unread) != null or unread) return true;
+            if (walHoldsCommits(protect.walPath(&buf, path, hidden) catch return true)) return true;
         }
         return false;
+    }
+
+    /// The same for one WAL file by its own name.
+    pub fn walHoldsCommits(wal: [:0]const u8) bool {
+        if (fault.mutated("leftovers-as-commits")) return true;
+        const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
+        defer os.close(fd);
+        var unread = false;
+        return walScan(fd, 1, &unread) != null or unread;
     }
 
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
