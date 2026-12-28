@@ -434,7 +434,9 @@ pub const RelocateResult = struct {
     /// Bit `i`: nothing shows that the file of `moves[i]` is the newest copy
     /// of the store. Its size or modification time is not what the last
     /// close of the set recorded, the set was not closed cleanly, or that
-    /// close left commits in the store's WAL.
+    /// close left commits in the store's WAL. At a path that no store had,
+    /// such a WAL can also be another store's: its commits are then in the
+    /// wrong store.
     unproven: u32 = 0,
 };
 

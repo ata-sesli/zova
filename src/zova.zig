@@ -1950,13 +1950,19 @@ pub const Database = struct {
     /// so that the CWAL set whose main file is `path` opens again. Every
     /// store that is missing must be in `moves`, and no other handle may have
     /// the set open (`Busy`). The files are not moved, copied or deleted;
-    /// each store's `-wal`, or `-zwal` with replication enabled, must be
-    /// beside its new file if it has one.
+    /// each store's `-wal` and `-zwal`, those of the two that it has, must
+    /// be beside its new file.
     /// Calling it again with the same moves changes nothing.
     ///
     /// The present path of a store accepts a file that was changed or replaced
     /// outside Zova. Every such store must be in `moves`, and none may have a
     /// WAL with commits beside it (`CommitSetNeedsRepair`).
+    ///
+    /// A new path can be the recorded path of another store in `moves`. A WAL
+    /// with commits there must be known to belong to the store that has the
+    /// name now, and one at any other name must not be known to be another
+    /// store's (`CommitSetNeedsRepair`). At a name that no store had, one that
+    /// nothing is known about is accepted and reported in `unproven`.
     ///
     /// Each file must be the store main has bound (`BoundStoreInvalid`), and
     /// its recorded path must not hold another copy (`BoundStoreExists`) or
