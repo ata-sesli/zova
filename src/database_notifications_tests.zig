@@ -232,6 +232,7 @@ test "closing a subscription releases its delivery hub and never re-delivers" {
 }
 
 const cwal = @import("cwal/cwal.zig");
+const zova = @import("zova.zig");
 const sqlite = @import("sqlite.zig");
 const cwal_set = @import("database/cwal_set.zig");
 
@@ -464,6 +465,159 @@ test "under CWAL notify fails after a lost transaction until its rollback (#845)
     try db.notify("messages", "after");
     try expectDelivered(&sub, &.{"after"});
     try db.rollback();
+}
+
+test "under CWAL an open query that notifies fails after a lost transaction (#845)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "query-after-conflict.zova");
+    var db = try Database.create(db_path);
+    defer db.deinit();
+    try db.exec("create table t(id integer primary key); create table u(id); insert into u values (1), (2), (3), (4)");
+    var other = try Database.open(db_path);
+    defer other.deinit();
+    var sub = try db.listen("messages");
+    defer sub.deinit();
+
+    // The query starts before the `begin`, or in the transaction.
+    for ([_]bool{ false, true }) |inside| {
+        errdefer std.debug.print("^ query started inside: {}\n", .{inside});
+        if (inside) try db.begin();
+        var plain = try db.prepare("select id from u");
+        defer plain.deinit();
+        try std.testing.expectEqual(.row, try plain.step());
+        var query = try db.prepare("select id, case when id > 2 then zova_notify('messages', 'q' || id) end from u");
+        defer query.deinit();
+        try std.testing.expectEqual(.row, try query.step());
+        if (!inside) try db.begin();
+        try loseTransaction(&db, &other, "insert into t values (100)");
+        // It can be read up to the row that notifies.
+        try std.testing.expectEqual(.row, try query.step());
+        try std.testing.expectEqual(@as(i64, 2), query.columnInt64(0));
+        for (0..2) |_| try std.testing.expectError(error.Conflict, query.step());
+        // A query that does not notify can be read to its end.
+        for (0..3) |_| try std.testing.expectEqual(.row, try plain.step());
+        try std.testing.expectEqual(.done, try plain.step());
+        try std.testing.expect(db.sqlite_db.conflicted());
+        try db.rollback();
+        try expectDelivered(&sub, &.{});
+        // It runs again, and delivers.
+        for (0..4) |_| try std.testing.expectEqual(.row, try query.step());
+        try std.testing.expectEqual(.done, try query.step());
+        try expectDelivered(&sub, &.{ "q3", "q4" });
+    }
+}
+
+/// Open `path` again, or a new database in memory, with a table `t`.
+fn openWithTable(path: ?[:0]const u8) !Database {
+    var db = if (path) |p| try Database.create(p) else try Database.createMemory();
+    errdefer db.deinit();
+    try db.exec("create table t(id integer primary key); insert into t values (1), (2)");
+    return db;
+}
+
+test "notify is refused in a transaction that SQL text began (#852)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "text-begin.zova");
+    for ([_]?[:0]const u8{ db_path, null }) |path| {
+        errdefer std.debug.print("^ in memory: {}\n", .{path == null});
+        var db = try openWithTable(path);
+        defer db.deinit();
+        var sub = try db.listen("messages");
+        defer sub.deinit();
+        for ([_][:0]const u8{ "begin", "/* x */ BEGIN immediate", "=begin", "savepoint s", "select 1; begin" }) |begin|
+            for ([_][:0]const u8{ "commit", "rollback", ".commit", ".rollback" }) |end| {
+                errdefer std.debug.print("^ {s}; {s}\n", .{ begin, end });
+                try SqlEnd.step(&db, begin);
+                try std.testing.expectError(error.InvalidArgument, db.notify("messages", "x"));
+                try std.testing.expectError(error.SqliteError, db.exec("select zova_notify('messages', 'x')"));
+                try db.exec("insert into t select max(id) + 1 from t");
+                try std.testing.expectError(error.InvalidArgument, db.notify("messages", "x"));
+                // A savepoint of Zova's has a scope.
+                try db.savepoint("inner");
+                try db.notify("messages", "kept");
+                try db.releaseSavepoint("inner");
+                try SqlEnd.step(&db, end);
+                try expectDelivered(&sub, if (std.mem.endsWith(u8, end, "commit")) &.{"kept"} else &.{});
+                try db.notify("messages", "now");
+                try expectDelivered(&sub, &.{"now"});
+            };
+        // Not the caller's transaction: a query's own read, and a write that
+        // has rows left, which holds nothing for a call beside it.
+        for ([_][:0]const u8{ "select id from t", "update t set id = id returning id" }) |sql| {
+            var open = try db.prepare(sql);
+            defer open.deinit();
+            try std.testing.expectEqual(.row, try open.step());
+            try db.notify("messages", "beside");
+            try expectDelivered(&sub, &.{"beside"});
+        }
+        // A `begin` beside an open query.
+        var query = try db.prepare("select id from t");
+        defer query.deinit();
+        try std.testing.expectEqual(.row, try query.step());
+        try db.exec("begin");
+        try std.testing.expectError(error.InvalidArgument, db.notify("messages", "x"));
+        try db.exec("rollback");
+        // And one of Zova's after it.
+        try db.begin();
+        try db.notify("messages", "call");
+        try db.commit();
+        try expectDelivered(&sub, &.{"call"});
+    }
+}
+
+test "under CWAL a conflict comes before the refusal of a transaction that SQL text began (#852)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "text-conflict.zova");
+    var db = try openWithTable(db_path);
+    defer db.deinit();
+    var other = try Database.open(db_path);
+    defer other.deinit();
+    var sub = try db.listen("messages");
+    defer sub.deinit();
+    try db.exec("begin; select * from t");
+    try other.exec("insert into t values (3)");
+    try std.testing.expectError(error.Conflict, db.exec("insert into t values (4)"));
+    try std.testing.expectError(error.Conflict, db.notify("messages", "x"));
+    try db.exec("rollback");
+    try db.notify("messages", "now");
+    try expectDelivered(&sub, &.{"now"});
+}
+
+test "a callback may notify while Zova's own transaction is open (#852)" {
+    const Report = struct {
+        db: *Database,
+        inside: usize = 0,
+
+        fn run(context: ?*anyopaque, _: zova.Progress) zova.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (sqlite.c.sqlite3_get_autocommit(self.db.sqlite_db.handle) == 0) self.inside += 1;
+            try self.db.notify("messages", "progress");
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+    var db = try openWithTable(try testingDbPath(&buffers[0], tmp.sub_path[0..], "progress.zova"));
+    defer db.deinit();
+    var sub = try db.listen("messages");
+    defer sub.deinit();
+    // A transaction of SQL text before it changes nothing.
+    try db.exec("begin; commit");
+    var report: Report = .{ .db = &db };
+    const progress: zova.ProgressCallback = .{ .context = &report, .report = Report.run };
+    try db.backupTo(try testingDbPath(&buffers[1], tmp.sub_path[0..], "progress-backup.zova"), .{ .progress = progress });
+    try db.compactTo(try testingDbPath(&buffers[2], tmp.sub_path[0..], "progress-compact.zova"), .{ .progress = progress });
+    std.debug.print("#852 progress inside a transaction: {d}\n", .{report.inside});
+    var note = (try sub.tryReceive(std.testing.allocator)).?;
+    note.deinit(std.testing.allocator);
 }
 
 test "in memory notify delivers at once after SQLite ended the transaction" {

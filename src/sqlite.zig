@@ -429,7 +429,10 @@ fn coordinatorOf(handle: *c.sqlite3) ?*Coordinator {
 /// that wrote nothing. The callbacks must not use the connection.
 pub const TransactionObserver = struct {
     context: *anyopaque,
-    /// Whether there is anything to follow. While not, nothing else is
+    /// SQL text (`BEGIN`, `SAVEPOINT`) began a transaction, not one of the
+    /// calls of `Database` below.
+    started: *const fn (context: *anyopaque) void,
+    /// Whether there is anything to follow. While not, only `started` is
     /// called.
     following: *const fn (context: *anyopaque) bool,
     /// Before a savepoint statement: an error fails it before it runs.
@@ -613,6 +616,27 @@ pub fn runningWrite(handle: *c.sqlite3) ?*c.sqlite3_stmt {
 }
 
 const observer_key = "zova_transaction_observer";
+
+/// Calls of `Database` on this thread that begin a transaction: it is not
+/// SQL text that does.
+threadlocal var beginning: usize = 0;
+
+/// `statement` ran to its end, with no transaction of the caller open before.
+fn observeStart(handle: *c.sqlite3, statement: *c.sqlite3_stmt) void {
+    if (beginning != 0 or c.sqlite3_get_autocommit(handle) != 0 or inStatementRead(handle)) return;
+    var words = SqlWords.of(statement);
+    if (!words.skip("begin") and !words.skip("savepoint")) return;
+    const value = c.sqlite3_get_clientdata(handle, observer_key) orelse return;
+    const observer: *const TransactionObserver = @ptrCast(@alignCast(value));
+    observer.started(observer.context);
+}
+
+/// Whether the caller's transaction on `handle` is gone and awaits its
+/// `rollback` (`Database.conflicted`).
+pub fn transactionGone(handle: *c.sqlite3) bool {
+    const co = coordinatorOf(handle) orelse return false;
+    return co.conflicted and !mutated("notify-after-loss");
+}
 
 /// The observer of `handle`'s open transaction, if one follows it.
 fn observerOf(handle: *c.sqlite3) ?*const TransactionObserver {
@@ -1004,6 +1028,8 @@ pub const Database = struct {
     /// locking, and failure modes are SQLite's normal semantics.
     pub fn begin(self: *Database) Error!void {
         try self.startsTransaction();
+        beginning += 1;
+        defer beginning -= 1;
         if (self.coordinator()) |co| return co.begin(co.context, false, null);
         try self.exec("begin");
     }
@@ -1015,6 +1041,8 @@ pub const Database = struct {
     /// busy behavior follow SQLite's normal `begin immediate` semantics.
     pub fn beginImmediate(self: *Database) Error!void {
         try self.startsTransaction();
+        beginning += 1;
+        defer beginning -= 1;
         if (self.coordinator()) |co| return co.begin(co.context, true, null);
         try self.exec("begin immediate");
     }
@@ -1027,6 +1055,8 @@ pub const Database = struct {
     // badbox-ignore zig/autocommit-is-not-idle: the check finds the write that still runs
     pub fn beginDeclared(self: *Database, footprint: Footprint) Error!void {
         try self.startsTransaction();
+        beginning += 1;
+        defer beginning -= 1;
         if (self.coordinator()) |co| return co.begin(co.context, footprint.write != 0, footprint);
         if (c.sqlite3_get_autocommit(self.handle) != 0 and c.sqlite3_txn_state(self.handle, null) == c.SQLITE_TXN_WRITE)
             return @import("database/filesystem.zig").writeRunning();
@@ -1099,6 +1129,8 @@ pub const Database = struct {
     /// built: 1-64 bytes, first byte `[A-Za-z_]`, remaining bytes
     /// `[A-Za-z0-9_]`, and not the reserved `_zova_` prefix.
     pub fn savepoint(self: *Database, name: []const u8) Error!void {
+        beginning += 1;
+        defer beginning -= 1;
         try self.execSavepoint("savepoint", name);
     }
 
@@ -1826,6 +1858,7 @@ pub const Statement = struct {
             };
             if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
         }
+        if (rc == c.SQLITE_DONE and (!in_transaction or joins)) observeStart(connection_handle, self.handle);
         return result;
     }
 
