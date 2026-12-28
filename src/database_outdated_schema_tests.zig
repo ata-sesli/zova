@@ -981,6 +981,36 @@ test "#828 without the comparisons, a write of two files beside an open write us
     try testing.expectEqual(@as(i64, 1), try two.count("object_store.p"));
 }
 
+/// A write of the vector store is open. Another handle's commit then creates
+/// `p` in main and writes the object store, and a second write names `p`.
+fn besideStore(two: *Two) !?anyerror {
+    const w = &two.w;
+    var open = try w.a.sqlite_db.prepare("insert into vector_store.v values (1, 1), (2, 1) returning a");
+    defer open.deinit();
+    try testing.expectEqual(.row, try open.step());
+    Beside.w = w;
+    try Two.table(1);
+    const result: anyerror!void = w.a.exec("insert into p select 9, (select max(g) from object_store.p)");
+    while (open.step() catch .done == .row) {}
+    open.reset() catch {};
+    return if (result) null else |err| @as(?anyerror, err);
+}
+
+test "#828 a write beside an open write of a store does not use outdated tables" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "joined-schema-unchecked,schema-gen-unchecked" }) |mutation| {
+        var two: Two = .{};
+        try two.init("select 1");
+        defer two.deinit();
+        cwal.fault.mutate = mutation;
+        defer cwal.fault.mutate = "";
+        const checked = mutation.len == 0;
+        try testing.expectEqual(if (checked) @as(?anyerror, error.Conflict) else null, try besideStore(&two));
+        try testing.expectEqual(@as(i64, @intFromBool(!checked)), try two.count("object_store.p"));
+        try testing.expectEqual(@as(i64, 0), try two.count("main.p"));
+    }
+}
+
 test "a write that SQLite prepares again after its first reservation uses the tables of a later commit" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_][:0]const u8{ "insert into q values (9, 1)", "insert into q values (9, 1) returning a" }) |text| {
