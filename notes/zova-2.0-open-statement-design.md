@@ -58,16 +58,16 @@ transaction with open writes.
 | write that succeeds | right | right | right; two files: see `commit()` below | right | right alone. Two open writes that end in the order they started: later rows can disappear, `commit()` returns ok **[issue]** (`sqlite.zig` 1652 ff., the numbered savepoints) | rule 1 | #841 |
 | write that fails (`ABORT`) | right | right | right | right | right alone; after #839 or #841 it takes earlier rows with it | rule 2 | #839 #841 |
 | `OR FAIL`, `RAISE(FAIL)` | right | right, but if the commit of the kept rows is refused, the caller gets `Constraint` **[issue]** (`stepUnheld`, the call of `endStatementRead` keeps SQLite's error) | same as Q: unknown | right | right | rule 7: the refusal, `Conflict` for example | #860 |
-| `OR ROLLBACK`, `RAISE(ROLLBACK)` | right | right | everything open is rolled back. In memory the open writes end with ok. On files the first one ends with `Conflict`, the second with ok (`cwal.zig` `startWriter`/`checkKept`: one writer is remembered) | the transaction ends, SQLite's rule | same, all open writes end with ok | the same for every open write; see question 1 | new, same cause as finding 9 |
+| `OR ROLLBACK`, `RAISE(ROLLBACK)` | right | right | everything open is rolled back. In memory the open writes end with ok. On files the first one ends with `Conflict`, the second with ok (`cwal.zig` `startWriter`/`checkKept`: one writer is remembered) | the transaction ends, SQLite's rule | same, all open writes end with ok | the same for every open write; decision 1 | new, same cause as finding 9 |
 | write to FTS5 or R-Tree | right | right; if the first of two open queries ends first, the handle keeps the hidden read (`cwal_set.zig` 1948): others get `Busy` | beside a query that ends first: the same | right | right | rule 6 | #854 |
 | `create table` | right | right | right | right | right | rule 1 | – |
 | `begin()`, `begin`, `beginImmediate()` | right | right; `begin immediate` fails with `Misuse` on files, documented | the transaction starts and takes the open write in, but the count of statement savepoints starts again: a later failing statement also undoes the open write, `commit()` returns ok. Wrong with two open writes, or with an older open query beside one; also with a new query in memory (`sqlite.zig` 1005, `cwal_set.zig` 1549) | refused | refused | rule 1 | #839 |
-| `savepoint` | right | right in memory and as SQL; the call fails with `Misuse` on files, see question 2 | refused with `Busy` | right | refused with `Busy` | rule 5 | – |
+| `savepoint` | right | right in memory and as SQL; the call fails with `Misuse` on files, decision 3 | refused with `Busy` | right | refused with `Busy` | rule 5 | – |
 | `release` of an open savepoint | – | – | – | right | refused with `Busy` | rule 5 | – |
 | `release` of an unknown savepoint | refused | refused | refused | refused | refused. If it runs out of memory, the transaction is gone, the open writes end with ok and the next write is saved by itself: 4 of 54 failing allocations. `release` of an open savepoint, inner or outer, does the same (`sqlite.zig` `endsTransaction` 717, see "Finding 10") | rule 4 | finding 10 |
 | `rollback to` | – | – | – | right | right | rule 1 | – |
-| `commit()` or `commit` | refused | refused; as SQL on files it returns ok and ends the hidden read, see question 2 | refused, but on two files the markers of the open write are cleared: it ends with `Misuse`, and a write that had returned ok is gone too (`cwal_set.zig` `prepareCommit` 2016, `endCommit` 2091). The call `releaseSavepoint` with a name that is not open does the same; `commit` and `release` as SQL text and `rollback()` are right | right | refused with `Busy` | rule 5 | #855 |
-| `rollback()` or `rollback` | refused | on files it returns ok, see question 2 | refused, the open writes go on | right | the transaction ends, the open writes end with ok (SQLite's rule) | – | – |
+| `commit()` or `commit` | refused | refused; as SQL on files it returns ok and ends the hidden read, decision 3 | refused, but on two files the markers of the open write are cleared: it ends with `Misuse`, and a write that had returned ok is gone too (`cwal_set.zig` `prepareCommit` 2016, `endCommit` 2091). The call `releaseSavepoint` with a name that is not open does the same; `commit` and `release` as SQL text and `rollback()` are right | right | refused with `Busy` | rule 5 | #855 |
+| `rollback()` or `rollback` | refused | on files it returns ok, decision 3 | refused, the open writes go on | right | the transaction ends, the open writes end with ok (SQLite's rule) | – | – |
 | checkpoint | right | `Locked` | `Locked` | `Locked` | `Locked` | rule 5 | – |
 | interrupt | right | the query ends with `Interrupt` | the writes are rolled back and say `Interrupt` | right | the transaction is gone; on files the next statement gets `Conflict`, one open write says `Interrupt`, the other `Conflict` | rules 3 and 4 | – |
 | another handle commits | right | the next write here gets `Conflict` | the other handle gets `Busy` | `Conflict` or `Busy` | `Busy` for the other handle | – | – |
@@ -97,7 +97,7 @@ write of the caller is open beside it made no difference unless noted.
 | `commit` | as in table 1 | refused | refused | refused | rule 5 | – |
 | `rollback`, `rollback()` in a transaction | ends it, right | outer write fails (`SqliteError`) and leaves nothing, right | fails, right | **outer write returns ok after the rollback.** One file: its rows are gone. Memory and two files: its rows are saved. (Which one depends on the pages used, see the issue.) `cwal_set.zig` `onConflict` 2127, `sqlite.zig` 1052 | the outer write fails and leaves nothing; the handle's later writes are saved | #859 |
 | `OR ROLLBACK` or `RAISE(ROLLBACK)` on a duplicate | right | fails, right | fails, right | as the row above, also outside a transaction. Outside one with nothing or a query open, on files: outer write returns `Conflict`; on two files its rows are saved all the same | same | #859; right in all 108 combinations if the function passes its error on |
-| `rollback to s` | right | outer write fails, right | fails, right | outer write returns ok and its rows are saved. Not a loss, but different from a table without a trigger | see question 3 | new |
+| `rollback to s` | right | outer write fails, right | fails, right | outer write returns ok and its rows are saved. Not a loss, but different from a table without a trigger | refused (D1) | new |
 | I/O error in the function's own query, or no memory there | unknown | outer write fails, right | fails, right | as `rollback`, if the function hides the error; see "A function that only reads" | same as `rollback` | #859 |
 | I/O error or `Conflict` in the function's write | unknown | unknown | unknown | as `rollback` **[issue]** | same as `rollback` | #859 |
 | interrupt | outer ends with `Interrupt` | same, and the transaction is gone; right | same | same | rules 3, 4 | – |
@@ -125,7 +125,9 @@ trigger.
 - **#859 outside a transaction on two files:** the outer write returns
   `Conflict`, but its rows are saved.
 
-### Questions that the table leaves for the second half
+### Questions that the table left for the second half
+
+They are answered in "What callers will notice".
 
 1. `OR ROLLBACK` beside open writes: the decision for #841 leaves it as it is.
    It is not one behaviour today: one open write is told, a second is not.
@@ -564,7 +566,7 @@ failed.
 | Finding 10: `release` beside open writes, no memory | both end with ok, the next write is saved by itself | both `Conflict`, everything is `Conflict` until `rollback()`; and D5 makes the case rare |
 | `Conflict` in a statement of a transaction with two open writes | only one is told | both |
 | The caller's own `rollback` beside open writes | the writes end with ok, SQLite's rule | the same |
-| `or rollback`, `RAISE(ROLLBACK)` beside open writes, outside a transaction | on files the first says `Conflict`, the second ok | question 1 below |
+| `or rollback`, `RAISE(ROLLBACK)` beside open writes, outside a transaction | on files the first says `Conflict`, the second ok | both `Conflict` (decision 1) |
 
 ## D4. Savepoints of open writes
 
@@ -649,7 +651,7 @@ caller's transaction. That is what a release means.
 The bindings have the same helper with the same mistake **[code]**
 (`WithSavepoint` in Go, `with_savepoint` in Rust, `savepoint` in Python,
 JavaScript and the browser). They can't count savepoints without a new C
-function. See question 4.
+function, so they keep it for now (decision 4).
 
 ## Which cells are covered
 
@@ -657,7 +659,7 @@ function. See question 4.
 | --- | --- |
 | Table 1: `begin`, `create table`, writes beside open writes | D4 |
 | Table 1: `OR FAIL` beside a query or an open write | D7 |
-| Table 1: `OR ROLLBACK` beside open writes | D3 and question 1 |
+| Table 1: `OR ROLLBACK` beside open writes | D3 and decision 1 |
 | Table 1: FTS5 and R-Tree | D6 |
 | Table 1: `release`, `commit()` | D5, D3 |
 | Table 1: `Conflict`, no memory, I/O error, full disk, with open writes | D3 |
@@ -779,31 +781,30 @@ every open write whose rows are gone (D3, #841); a whole transaction rolled back
 if an open write can't be undone alone (D4, #841); the refusal instead of
 `Constraint` (D7, #860).
 
-These need a decision. Each has a proposal:
+The user decided these on 2026-12-28 ("Approve all four", for 1, 2, 4 and 5):
 
-1. **`or rollback` and `RAISE(ROLLBACK)` beside open writes, outside a
+1. **`or rollback` and `RAISE(ROLLBACK)` beside two open writes, outside a
    transaction, on files.** Today the first open write says `Conflict` and the
-   second says ok, though both lost their rows. *Proposal:* both say `Conflict`.
-   In memory, and inside a transaction, SQLite's rule stays: they end with ok.
-2. **An error hidden by a function that only reads (D2).** The outer write
-   returns ok today in a transaction, or leaves rows that were rolled back.
-   *Proposal:* it fails with `Conflict`, even though the function returned a
+   second says ok, though both lost their rows. **Both say `Conflict`.** In
+   memory, and inside a transaction, SQLite's rule stays: they end with ok.
+2. **A failed read that rolled everything back, hidden by the function (D2).**
+   Today the outer write returns ok in a transaction, or leaves rows that were
+   rolled back. **It fails with `Conflict`,** even though the function returned a
    value. This is about files; in memory it already fails.
 3. **`savepoint`, `commit` and `rollback` on files beside an open query, outside a
    transaction.** `savepoint` works as SQL and fails with `Misuse` as a call.
    `commit` as SQL and `rollback` return ok though no transaction is open. No row
-   is lost. *Proposal:* leave it.
-4. **`withSavepoint`.** In Zig (D8): if the callback releases the savepoint of
-   the call and an outer one has the same name, the call returns an error, also
-   when the callback succeeded; today it releases the caller's savepoint and
-   returns ok. The bindings have the same mistake and need a new C function for
-   it, which is an ABI addition. *Proposal:* Zig in this change; the bindings
-   only if the user wants the ABI addition. The way out today is to use
-   different names.
-5. **`release` or `commit` that runs out of memory beside open writes** (finding
-   10). The transaction is gone. *Proposal:* the call returns `NoMemory`, and
-   everything after it says `Conflict` until `rollback()`, as for any other
-   failed statement in a transaction.
+   is lost. **It stays as it is.**
+4. **`withSavepoint`** whose callback releases the savepoint of the call while an
+   outer one has the same name (D8). Today the caller's savepoint is released and
+   the call returns ok. **The call returns an error, also when the callback
+   succeeded, and the caller's savepoint stays.** This is for Zig only. The
+   bindings need a new C function for it. That is an ABI addition and not part of
+   this change. The way out there is to use different names.
+5. **`release` or `commit` that runs out of memory and loses the transaction**
+   (finding 10). **The call returns `NoMemory`, and everything after it says
+   `Conflict` until `rollback()`,** as for any other failed statement in a
+   transaction.
 
 The former question 3 of the first half (`rollback to` in a function of a write)
 is answered by the refusal.
