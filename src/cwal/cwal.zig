@@ -197,9 +197,10 @@ pub const fault = struct {
     /// look at the schemas of changed members), "statements-unexpired"
     /// (statements prepared before a schema was loaded again stay as they
     /// are), "schema-wait-unchecked" (a write that waited for another commit
-    /// goes on with the tables of before), "schema-later-reads" (one that
-    /// started again does not notice what changed since it compared them)
-    /// (all #824),
+    /// goes on with the tables of before), "schema-first-only" (one that
+    /// writes two members compares them only at its first reservation),
+    /// "schema-later-reads" (one that started again does not notice what
+    /// changed since it compared them) (all #824),
     /// "attach-no-discard" (those a late attach read do), "route-by-page"
     /// (a member is active when the page says so), "row-no-slot-ok" (a store
     /// whose slot is missing is left out silently), "reconcile-no-slot-repair"
@@ -4799,7 +4800,7 @@ pub const Conn = struct {
     /// The reservations that `releaseAll` leaves: this handle compares the
     /// schemas under them.
     kept_r: u32 = 0,
-    /// The reservation with which a statement started again.
+    /// The reservations with which a statement started again.
     restart_r: u32 = 0,
     /// The declared transaction that begins runs the caller's SQL.
     any_sql: bool = false,
@@ -8961,14 +8962,20 @@ pub const Conn = struct {
     /// While it waited, or since it compared the schemas, another commit may
     /// have ended: one that wrote m and created a table in main, whose name
     /// the statement took for m's. SQLite sees only what changed in the
-    /// members it names. So the statement starts again, still holding R[m],
-    /// and compares them under it (`beginWriteStatement`): a later commit
-    /// cannot write m.
+    /// members it names. So the statement starts again, still holding its
+    /// reservations, and compares them under these (`beginWriteStatement`):
+    /// a later commit cannot write their members.
+    ///
+    /// That holds for each member the statement writes: such a commit can also
+    /// end between two reservations. SQLite takes all of a statement's own
+    /// before its first row. One that asks later is another statement, which a
+    /// function runs inside it: that one gets `Conflict`, since the function
+    /// would run twice.
     fn statementOccWrite(conn: *Conn, m: u8, none_held: bool) bool {
         var first = none_held;
-        // Compared again, it writes another member than the one it held.
+        // Compared again, it writes another member first than those it held.
         if (conn.restart_r != 0 and conn.r_ex | conn.r_sh == conn.restart_r and conn.write_locked & conn.restart_r == 0) {
-            conn.dropR(lowestSlot(conn.restart_r));
+            for (0..max_members) |k| if (conn.restart_r & slotBit(k) != 0) conn.dropR(k);
             conn.restart_r = 0;
             first = true;
         }
@@ -8983,12 +8990,17 @@ pub const Conn = struct {
             };
             return false;
         };
-        if (first and conn.restarts and !conn.joined and conn.movedBeside(m)) {
+        if ((first or !fault.mutated("schema-first-only")) and conn.restarts and !conn.joined and conn.movedBeside()) {
             conn.stats.gate_refusals += 1;
+            if (!first and conn.writers() > 1) {
+                conn.refused = .conflict;
+                return false;
+            }
             conn.refused = .moved;
-            conn.kept_r = slotBit(m);
+            conn.kept_r = conn.r_ex & ~conn.temp_r;
             return false;
         }
+        test_delay.hit("statement-reserved");
         return true;
     }
 
@@ -9002,12 +9014,12 @@ pub const Conn = struct {
         conn.wait_short = true;
     }
 
-    /// Lock-free: whether a member other than m has changed since its schema
-    /// was compared. One that an open statement holds stays, for this handle,
-    /// as it was.
-    fn movedBeside(conn: *Conn, m: usize) bool {
+    /// Lock-free: whether a member that this handle has not reserved has
+    /// changed since its schema was compared. SQLite compares those it writes.
+    /// One that an open statement holds stays, for this handle, as it was.
+    fn movedBeside(conn: *Conn) bool {
         if (fault.mutated("schema-unchecked") or fault.mutated("schema-wait-unchecked")) return false;
-        const others = conn.present & ~slotBit(m) & ~conn.views_held;
+        const others = conn.present & ~conn.r_ex & ~conn.views_held;
         if (others == 0) return false;
         const p = conn.snap.?;
         while (true) {
@@ -9024,7 +9036,7 @@ pub const Conn = struct {
     }
 
     /// The statement that `moved` refused has ended. Whether it starts again,
-    /// for the `tries`th time: it then holds its reservation.
+    /// for the `tries`th time: it then holds its reservations.
     pub fn restartStatement(conn: *Conn, tries: u8) bool {
         conn.refused = .none;
         if (tries <= 8) {
@@ -11096,8 +11108,8 @@ pub const Conn = struct {
     /// `ROLLBACK` with nothing to roll back, may run over an older view: what
     /// a function in it writes is validated against that view.
     ///
-    /// One that starts again (`restartStatement`) holds the reservation it
-    /// waited for, and gives it up only for a recovery.
+    /// One that starts again (`restartStatement`) holds the reservations it
+    /// has, and gives them up only for a recovery.
     pub fn beginWriteStatement(conn: *Conn, writes: bool) Error!void {
         errdefer conn.dropKept();
         if (conn.mode != .cwal or conn.role != .writer) return;
@@ -11175,6 +11187,16 @@ pub const Conn = struct {
             if (c.sqlite3_stmt_busy(s) != 0 and c.sqlite3_stmt_readonly(s) == 0) return s;
         }
         return null;
+    }
+
+    /// The statements that write and have started and not ended.
+    fn writers(conn: *const Conn) usize {
+        var n: usize = 0;
+        var statement = c.sqlite3_next_stmt(conn.db, null);
+        while (statement) |s| : (statement = c.sqlite3_next_stmt(conn.db, s)) {
+            if (c.sqlite3_stmt_busy(s) != 0 and c.sqlite3_stmt_readonly(s) == 0) n += 1;
+        }
+        return n;
     }
 
     /// Any statement that has started and not ended.

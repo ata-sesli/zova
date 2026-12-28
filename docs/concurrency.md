@@ -767,7 +767,10 @@ begins and keeps it until the transaction ends:
   prepared before the change is prepared again when it next starts, and fails if
   its SQL no longer fits the tables.
   A single write that has to wait for another handle's commit uses the tables as
-  that commit left them, and so does a transaction from `beginPreparable`. What
+  that commit left them, and so does a transaction from `beginPreparable`. If a
+  function of your own runs SQL inside a single write and that SQL writes another
+  member, it fails with `Conflict` when another handle has committed to a member
+  that the write has not reserved. What
   the handle changes itself is different: after its own `create table main.v`, a
   statement that it prepared before still writes to the store's `v`, as in plain
   SQLite.
