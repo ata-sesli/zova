@@ -838,3 +838,117 @@ test "#833: a resolver that is only slow finishes, and leaves the next hold alon
         try membership.expectHealthy(&db);
     }
 }
+
+/// How the prepared transaction of `ownPrepareCase` ends.
+const Resolver = enum { itself, other, new };
+
+/// `db` prepares with a query of `from` open, and calls `way` while it still
+/// is. The prepared transaction stays as it was (#858).
+fn ownPrepareCase(way: Way, scope: zova.PreparableScope, from: [:0]const u8, decision: zova.PreparedDecision, resolver: Resolver) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db = try Database.openWithOptions(set.main, .{ .busy_timeout_ms = 100 });
+    defer db.deinit();
+    if (way == .replication_off) try db.enableReplication(.{});
+    try db.exec("create table p(x); insert into p values (1), (2), (3); insert into t values (7), (8)");
+    try db.exec("create table vector_store.p(x); insert into vector_store.p values (1), (2), (3); insert into vector_store.x values (7)");
+    var other = try openWaiting(set.main);
+    defer other.deinit();
+    {
+        try db.beginPreparable(scope);
+        var query = try db.sqlite_db.prepare(from);
+        defer query.deinit();
+        try testing.expect(try query.step() == .row);
+        for (scope.writes) |member| try db.exec(if (member == .main) "insert into t values (100)" else "insert into vector_store.x values (100)");
+        _ = try db.prepareTransaction(one);
+        if (way.run(&set, &db)) |_| return error.RanBesidePrepare else |err| switch (way) {
+            // As before #833's fix: the hold refuses it.
+            .begin_immediate, .sql_begin_immediate => try testing.expectEqual(error.Busy, err),
+            // `Conflict` where the query already reads what the hold is on.
+            .vacuum => try testing.expect(err == error.Busy or err == error.Conflict),
+            else => {},
+        }
+        db.rollback() catch {};
+        try testing.expectEqual(zova.PreparedOutcome.unknown, try db.recordedPreparedOutcome(one));
+        try testing.expectEqual(@as(usize, 1), holds(&db));
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try other.preparedOutcome(one));
+    }
+    try testing.expectEqual(@as(usize, 1), try preparedCount(&db));
+    try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+    const outcome: zova.PreparedOutcome = if (decision == .commit) .committed else .aborted;
+    var new = try openWaiting(set.main);
+    defer new.deinit();
+    const resolution = try switch (resolver) {
+        .itself => &db,
+        .other => &other,
+        .new => &new,
+    }.resolvePrepared(one, decision);
+    try testing.expectEqual(outcome, resolution.outcome);
+    try testing.expect(resolution.recorded);
+    for ([_]*Database{ &db, &other, &new }) |handle| {
+        try testing.expectEqual(outcome, try handle.preparedOutcome(one));
+        try testing.expectEqual(@as(usize, 0), holds(handle));
+        const kept = try count(handle, "t where x = 100") + try count(handle, "vector_store.x where a = 100");
+        try testing.expectEqual(if (decision == .commit) @as(i64, @intCast(scope.writes.len)) else 0, kept);
+    }
+    try db.exec("insert into t values (3); insert into vector_store.x values (3)");
+    try membership.expectHealthy(&new);
+}
+
+test "#858: a prepared transaction outlives every call of its handle beside a query left open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const scopes = [_]zova.PreparableScope{
+        .{ .writes = &.{.main} },
+        .{ .writes = &.{vectors} },
+        .{ .writes = &.{ .main, vectors } },
+        .{ .writes = &.{vectors}, .reads = &.{.main} },
+    };
+    for (scopes, 0..) |scope, s| {
+        for (std.enums.values(Way), 0..) |way, i| {
+            // A query may read only what the transaction declared.
+            const from: [:0]const u8 = switch (s) {
+                0 => if (i % 2 == 0) "select x from p" else "select x from t",
+                1 => if (i % 2 == 0) "select x from vector_store.p" else "select a from vector_store.x",
+                else => if (i % 2 == 0) "select x from p" else "select x from vector_store.p",
+            };
+            const decision = decisions[(i / 2 + s) % 2];
+            const resolver = std.enums.values(Resolver)[(i + s) % 3];
+            ownPrepareCase(way, scope, from, decision, resolver) catch |err| {
+                std.debug.print("#858: {t}, scope {d}, {s}, {t} by {t}: {t}\n", .{ way, s, from, decision, resolver, err });
+                return err;
+            };
+        }
+    }
+}
+
+/// Child: prepares with a query open, is refused, and dies.
+fn dieBesideOwnPrepare(main: [:0]const u8) !void {
+    var db = try openWaiting(main);
+    try db.beginPreparable(.{ .writes = &.{ .main, vectors } });
+    var query = try db.sqlite_db.prepare("select x from t");
+    try testing.expect(try query.step() == .row);
+    try db.exec("insert into t values (100); insert into vector_store.x values (100)");
+    _ = try db.prepareTransaction(one);
+    try testing.expectError(error.Busy, db.beginImmediate());
+    cwal.fault.crash();
+}
+
+test "#858: a process that dies beside its own prepared transaction leaves it to be resolved" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (decisions) |decision| {
+        var set: Set = undefined;
+        try set.init();
+        defer set.d.deinit();
+        var db = try openWaiting(set.main);
+        defer db.deinit();
+        try db.exec("insert into t values (7), (8)");
+        var child = try test_child.spawn(dieBesideOwnPrepare, .{set.main}, .{});
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+        try testing.expect((try db.resolvePrepared(one, decision)).recorded);
+        try testing.expectEqual(@as(i64, @intFromBool(decision == .commit)), try count(&db, "vector_store.x where a = 100"));
+        try testing.expectEqual(@as(i64, @intFromBool(decision == .commit)), try count(&db, "t where x = 100"));
+        try membership.expectHealthy(&db);
+    }
+}

@@ -3125,7 +3125,9 @@ pub const Database = struct {
     }
 
     /// The recorded outcome of `xid` read in the open transaction, holds
-    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`.
+    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. On the
+    /// handle that prepared `xid`, `unknown` while a query it had open then
+    /// still is: it reads what was there before the decision.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = self.cwal_conn orelse return .unknown;
         return cwal_set.recordedOutcome(conn, xid);

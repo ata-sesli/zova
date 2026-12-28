@@ -4693,6 +4693,9 @@ pub const Conn = struct {
     /// The version of each member that SQLite reads (`noteView`), as long as
     /// it holds a read of the member. `unknown_view` equals no version.
     view_ver: [max_members]u64 = @splat(0),
+    /// The transaction that this handle prepared on the member, if SQLite has
+    /// begun no read of it since (`ownPrepares`).
+    own_prepare: [max_members]?Xid = @splat(null),
     /// The member of the last `footprint` refusal (`takeFootprintRefusal`).
     footprint_refused: ?u8 = null,
     alive_fd: c_int = -1,
@@ -11499,6 +11502,7 @@ pub const Conn = struct {
     /// the two SQLite reads is not known.
     fn noteView(conn: *Conn, m: u8) void {
         const b = slotBit(m);
+        conn.own_prepare[m] = null;
         if ((conn.txn == .read or conn.txn == .occ) and !conn.stmt_occ and conn.cut_mask & b != 0) {
             conn.view_ver[m] = conn.cut_ver[m];
             return;
@@ -11571,6 +11575,18 @@ pub const Conn = struct {
             if (conn.has(m) and c.sqlite3_txn_state(conn.db, conn.schemas[m].ptr) > c.SQLITE_TXN_NONE) mask |= slotBit(m);
         }
         return mask;
+    }
+
+    /// The members that SQLite still reads as this handle prepared them,
+    /// because a query was open at the prepare and still is. The transaction
+    /// looks committed there, and what was decided since is not there.
+    fn ownPrepares(conn: *const Conn) u32 {
+        if (fault.mutated("own-prepare-trusted")) return 0;
+        var mask: u32 = 0;
+        for (conn.own_prepare, 0..) |own, m| {
+            if (own != null) mask |= slotBit(@intCast(m));
+        }
+        return if (mask == 0) 0 else mask & conn.membersRead();
     }
 
     /// A statement that joined an open write (`joined`) starts to read
@@ -13533,7 +13549,9 @@ pub const Conn = struct {
         // A query that is still open goes on reading what was prepared, whatever
         // is decided.
         for (0..max_members) |m| {
-            if (w & slotBit(m) != 0) conn.view_ver[m] = unknown_view;
+            if (w & slotBit(m) == 0) continue;
+            conn.view_ver[m] = unknown_view;
+            conn.own_prepare[m] = xid;
         }
         var saved: [max_members][48]u8 = undefined;
         var idx: ?usize = null;
@@ -13673,6 +13691,9 @@ pub const Conn = struct {
 
     /// `xid`'s outcome row on member m, read in the open transaction (or
     /// in autocommit). A member without the outcome table has none.
+    ///
+    /// Not a row that this handle itself prepared and still reads: a prepare's
+    /// pages already have the row of its commit, whatever is decided (#858).
     fn outcomeOn(conn: *Conn, m: usize, xid: *const Xid) Error!Outcome {
         var buf: [200]u8 = undefined;
         const sql = bufPrintZ(&buf, "select outcome from \"{s}\"." ++ outcome_table ++ " where xid = ?1", .{conn.schemas[m]}) catch return error.Io;
@@ -13681,6 +13702,8 @@ pub const Conn = struct {
             error.Constraint => return error.Sqlite,
             else => |e| return e,
         } orelse return .unknown;
+        // The step above began a read of m unless one was open.
+        if (conn.ownPrepares() & slotBit(@intCast(m)) != 0 and std.mem.eql(u8, &conn.own_prepare[m].?, xid)) return .unknown;
         return switch (value) {
             1 => .committed,
             2 => .aborted,
@@ -13798,7 +13821,8 @@ pub const Conn = struct {
 
     /// `xid`'s outcome on any present member, in autocommit, and the
     /// member that records it. Read at one cut (`beginRead`), so an
-    /// unpublished resolution commit is not seen.
+    /// unpublished resolution commit is not seen. `Busy` if a query that is
+    /// still open makes the recorded outcome unreadable (`ownPrepares`).
     fn lookupOutcomeAt(conn: *Conn, xid: *const Xid) Error!struct { Outcome, usize } {
         if (c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         const raw = fault.mutated("outcome-raw-read");
@@ -13809,6 +13833,7 @@ pub const Conn = struct {
             const o = try conn.outcomeOn(m, xid);
             if (o != .unknown) return .{ o, m };
         }
+        if (conn.ownPrepares() != 0) return error.Busy;
         return .{ .unknown, 0 };
     }
 

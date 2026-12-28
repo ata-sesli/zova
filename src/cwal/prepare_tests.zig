@@ -1253,6 +1253,68 @@ test "prepare: a write finds the outcome of a resolver that died in its commit, 
     try scenarioDeadDecision();
 }
 
+/// A handle prepares with a query open: what it reads has the row of its own
+/// commit. No lookup of it may take that for the outcome (#858).
+fn scenarioOwnPrepare(commit: bool, by_other: bool) !void {
+    errdefer std.debug.print("^ commit: {}, decided by another handle: {}\n", .{ commit, by_other });
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try cwal.Conn.open(set.slice(), writer);
+    defer k.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    // An earlier one, whose row is true.
+    try prepareOne(k, xidOf(8));
+    _ = try k.resolveOutcome(xidOf(8), true);
+    const x = xidOf(9);
+    var query: ?*c.sqlite3_stmt = null;
+    {
+        defer _ = c.sqlite3_finalize(query);
+        try k.beginDeclared(0b11, 0b11);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(k.db, "select k from m1.t", -1, &query, null));
+        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(query));
+        try k.exec("insert into main.t(v) values (1); insert into m1.t(v) values (1)");
+        try k.prepare(x);
+        for ([_]bool{ false, true }) |decided| {
+            if (decided) {
+                if (!by_other) break;
+                try std.testing.expect((try other.resolveOutcome(x, commit)).recorded);
+            }
+            const held: usize = @intFromBool(!decided);
+            try std.testing.expectEqual(.unknown, try k.recordedOutcome(x));
+            try std.testing.expectEqual(.committed, try k.recordedOutcome(xidOf(8)));
+            try std.testing.expectError(error.Busy, k.lookupOutcome(x));
+            try std.testing.expectError(error.Busy, k.forgetOutcome(x));
+            if (k.resolveOutcome(x, commit)) |_| return error.ResolvedBesideQuery else |err| {
+                try std.testing.expect(err == error.Busy or err == error.Conflict);
+            }
+            k.sweepResolved();
+            try std.testing.expect(!k.releaseDecided(std.math.maxInt(u32)));
+            try std.testing.expectEqual(held, holdCount(other));
+            try std.testing.expectEqual(held, try set.sidecars());
+            try std.testing.expectEqual(@as(u64, 0), k.stats.swept);
+        }
+    }
+    const want: cwal.Conn.Outcome = if (commit) .committed else .aborted;
+    if (!by_other) {
+        try std.testing.expectEqual(.prepared, try k.lookupOutcome(x));
+        try std.testing.expect((try k.resolveOutcome(x, commit)).recorded);
+    }
+    try std.testing.expectEqual(want, try k.lookupOutcome(x));
+    try std.testing.expectEqual(want, try other.lookupOutcome(x));
+    const more: i64 = @intFromBool(commit);
+    try std.testing.expectEqual([2]i64{ base_rows + more, base_rows + 1 + more }, try rows(k));
+    try std.testing.expectEqual([2]i64{ base_rows + more, base_rows + 1 + more }, try rows(other));
+    try std.testing.expect(try k.forgetOutcome(x));
+    try std.testing.expect(try integrityOk(other));
+}
+
+test "prepare: a handle with a query open never takes its own prepare for the outcome (#858)" {
+    registerOnce();
+    for ([_]bool{ true, false }) |commit| for ([_]bool{ false, true }) |by_other| try scenarioOwnPrepare(commit, by_other);
+}
+
 /// The same with no lookup first: the open's own read finds the outcome.
 fn scenarioSoloSwept() anyerror!void {
     var set: Set = undefined;
