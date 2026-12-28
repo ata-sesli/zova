@@ -899,6 +899,19 @@ pub fn build(b: *std.Build) void {
         plugin_fixture_options,
         sqlite_lib,
     );
+    const sqlite_memory_test_step = addZigTestSuite(
+        b,
+        "test-sqlite-memory",
+        "Run every kind of write with failing SQLite allocations (#837)",
+        "src/test_sqlite_memory_root.zig",
+        &.{"sqlite_memory_tests"},
+        target,
+        optimize,
+        zova_build_options,
+        plugin_fixture_options,
+        sqlite_lib,
+    );
+    test_step.dependOn(sqlite_memory_test_step);
     const kv_test_step = addZigTestSuite(
         b,
         "test-kv",
