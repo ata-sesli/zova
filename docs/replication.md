@@ -174,6 +174,22 @@ Commits made within the **minimum cut interval** (`--min-cut-interval`,
 50 ms by default) share one envelope. A shorter interval makes envelopes
 appear sooner and makes more of them.
 
+**A shorter interval can make confirmations slower instead of faster.** A
+standby receives, acknowledges and applies each envelope with disk syncs of its
+own, however few commits the envelope holds. If the producer makes envelopes
+faster than the standby can apply them, the standby falls further and further
+behind, and waiting there for a commit takes longer and longer. In one
+measurement (#420), with source and standby on the same disk, the standby
+applied about 25 envelopes per second. With about 35 commits per second on the
+source, a 10 ms interval overloaded it, and a prepare that waits for the
+standby took more than five times as long as with 50 ms. With no other commits,
+10 ms was only about 10% faster than 50 ms.
+
+Before you shorten the interval, measure with your own disks and load. Under
+that load, the applied position that `zova replication standby status` prints
+must stay close to the last envelope number that `zova replication status`
+prints on the source.
+
 The producer keeps the set open, so `enable`, `disable` and `remint` wait for
 it to close.
 
