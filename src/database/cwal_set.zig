@@ -1078,6 +1078,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     }
     var attempts: usize = 0;
     const conn = while (true) : (attempts += 1) {
+        cwal.forgetNamed();
         // A standby reader keeps the applier that recovered the standby
         // until its own handle has the set open (`recoverForReader`).
         var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
