@@ -189,10 +189,10 @@ fn invokeLifecycle(call: LifecycleCall, db: *sqlite.Database, storage_prefix: []
     const host = serviceHost();
     // Scope both related source pages and private writes. On failure preserve
     // earlier caller work, including when lifecycle already owns a savepoint.
-    const started = try db.startSavepoint("zova_plugin_hook");
+    const owner = try db.startSavepoint("zova_plugin_hook");
     var released = false;
     defer if (!released) {
-        db.undoSavepoint("zova_plugin_hook", started);
+        db.undoSavepoint("zova_plugin_hook", owner);
     };
     for ([_][]const u8{ "main.", try data_access.schema(db, "graph_store"), try data_access.schema(db, "vector_store") }) |prefix| {
         var buffer: [128]u8 = undefined;
@@ -218,9 +218,9 @@ fn invokeLifecycle(call: LifecycleCall, db: *sqlite.Database, storage_prefix: []
 // badbox-ignore zig/statement-prepare-inside-loop: three schemas, each with a statement of its own
 pub fn invokeSalvage(hook: api.SalvageHook, context: extension.SalvageContext, prefix: []const u8, version: []const u8) extension.Error!extension.SalvageResult {
     const host = serviceHost();
-    const started = try context.source.startSavepoint("zova_plugin_salvage_source");
+    const owner = try context.source.startSavepoint("zova_plugin_salvage_source");
     defer {
-        context.source.undoSavepoint("zova_plugin_salvage_source", started);
+        context.source.undoSavepoint("zova_plugin_salvage_source", owner);
     }
     for ([_][]const u8{ "main.", try data_access.schema(context.source, "graph_store"), try data_access.schema(context.source, "vector_store") }) |schema_prefix| {
         var buffer: [128]u8 = undefined;
@@ -251,10 +251,10 @@ pub const OperationRunner = *const fn (*const Host, ?*anyopaque, ?*anyopaque) ca
 // badbox-ignore zig/statement-prepare-inside-loop: three schemas, each with a statement of its own
 pub fn callOperation(db: *sqlite.Database, prefix: []const u8, mutating: bool, source_pinned: bool, runner: OperationRunner, state: ?*anyopaque) i32 {
     std.debug.assert(!(mutating and source_pinned));
-    const started = mutating and (db.startSavepoint("zova_plugin_operation") catch |err| return serviceStatus(err));
+    const owner: sqlite.TransactionOwner = if (mutating) db.startSavepoint("zova_plugin_operation") catch |err| return serviceStatus(err) else .query;
     var success = false;
     defer if (mutating and !success) {
-        db.undoSavepoint("zova_plugin_operation", started);
+        db.undoSavepoint("zova_plugin_operation", owner);
     };
     var pins: [3]?sqlite.Statement = @splat(null);
     defer for (&pins) |*pin| if (pin.*) |*stmt| stmt.deinit();
@@ -452,10 +452,10 @@ fn storage(context: ?*anyopaque, request: ?*const QueryRequest) callconv(.c) i32
     if (state.storage_functions == null) {
         state.storage_functions = builtinFunctionMask(state.db) catch |err| return serviceStatus(err);
     }
-    const started = state.db.startSavepoint("zova_plugin_storage") catch |err| return serviceStatus(err);
+    const owner = state.db.startSavepoint("zova_plugin_storage") catch |err| return serviceStatus(err);
     var released = false;
     defer if (!released) {
-        state.db.undoSavepoint("zova_plugin_storage", started);
+        state.db.undoSavepoint("zova_plugin_storage", owner);
     };
     {
         // Keep the authorizer through step/reprepare and finalize, then remove

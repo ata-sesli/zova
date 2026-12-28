@@ -1527,11 +1527,8 @@ pub const Build = struct {
         const a = self.allocator;
         const prefix = "CREATE TABLE ";
         if (self.options.mutation != .virtual_table_allowed and !std.mem.startsWith(u8, table_sql, prefix)) return error.Unsupported;
-        try db.exec("savepoint zova_ib_layout");
-        defer {
-            db.exec("rollback to zova_ib_layout") catch {};
-            db.exec("release zova_ib_layout") catch {};
-        }
+        const owner = try db.startSavepoint("zova_ib_layout");
+        defer db.undoSavepoint("zova_ib_layout", owner);
         {
             const sql = try std.mem.concatWithSentinel(a, u8, &.{ "CREATE TEMP TABLE ", table_sql[prefix.len..] }, 0);
             defer a.free(sql);
@@ -3204,8 +3201,9 @@ const StatusRead = struct {
         return .{ .db = db, .own = own, .query_only = query_only };
     }
 
+    // badbox-ignore zig/swallowed-commit-error: a read transaction, nothing was written
     fn end(self: *StatusRead) void {
-        if (self.own) self.db.commit() catch {};
+        if (self.own) self.db.commit() catch self.db.rollback() catch {};
         if (self.query_only) self.db.setQueryOnly(true) catch {};
     }
 };

@@ -508,12 +508,7 @@ fn finishMutation(self: *Database, scope: KvMutationScope) Error!void {
 fn rollbackMutation(self: *Database, scope: KvMutationScope) Error!void {
     switch (scope) {
         .transaction => try self.sqlite_db.rollback(),
-        .savepoint => |started| {
-            // As `undoSavepoint`, but it never releases what it could not undo.
-            if (started and self.sqlite_db.conflicted()) return self.sqlite_db.rollback();
-            try self.sqlite_db.rollbackToSavepoint(kv_batch_savepoint);
-            try self.sqlite_db.releaseSavepoint(kv_batch_savepoint);
-        },
+        .savepoint => |owner| self.sqlite_db.undoSavepoint(kv_batch_savepoint, owner),
     }
 }
 

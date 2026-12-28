@@ -84,8 +84,7 @@ pub const bound_graph_store_role = "graph_store";
 
 pub const batch_mutation_savepoint = "zova_batch_mutation";
 
-/// `savepoint`: whether it started the transaction (`startSavepoint`).
-pub const BatchMutationScope = union(enum) { transaction, savepoint: bool };
+pub const BatchMutationScope = union(enum) { transaction, savepoint: sqlite.TransactionOwner };
 
 /// Savepoint used by synchronous object mutations that join a caller
 /// transaction. It is distinct from `batch_mutation_savepoint` so an object

@@ -306,6 +306,22 @@ next write after a full backfill.
 - **Checkpoints:** an idle handle, writer or reader, runs a PASSIVE
   checkpoint of a member under a non-blocking `R[s]` EX, skipping a fenced
   member. `autoCheckpoint` keeps its frame threshold.
+- **A transaction that could not be undone (#837).** An interrupt or a failed
+  allocation stops the `ROLLBACK` statement. `zova_rollback` (`zova_sqlite.c`)
+  does what the statement's step would do, and only a running statement of the
+  same connection stops it. Then the rollback is owed: `Statement.step` does it
+  when that statement returns, and nothing else runs before it
+  (`sqlite.rollBackAll`). Four guards hold even if a transaction stayed open:
+  - `settleInRead` keeps the reservations while SQLite's transaction is open.
+  - The commit hook refuses a commit of a member that is not reserved, with
+    `Conflict`.
+  - `failedCommit` truncates no WAL of a member that is not reserved.
+  - SQLite restarts a WAL before a transaction's first frame if every frame is
+    checkpointed and no read mark is in use, on its own wal-index header, which
+    may be older than another handle's commit. `ioShmLock` refuses that without
+    `R[s]`, except to a handle alone with the set. To SQLite this is a reader in
+    the way, so it appends. `checkpointMember` takes `R[s]` before it restarts
+    or truncates a WAL.
 
 ### Strategies
 
