@@ -668,6 +668,9 @@ function. See question 4.
 
 **Still unknown, to be measured before the change is ready:**
 
+- D2 when the function's own query ends with `Conflict`. The test for D2 had
+  another handle commit before the outer write, but the function's query never
+  got `Conflict` from it;
 - prepared transactions beside open statements;
 - an I/O error, a full disk or no memory with more than one open statement;
 - `OR FAIL` beside an open write when the commit is refused;
