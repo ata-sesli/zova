@@ -13791,13 +13791,14 @@ pub const Conn = struct {
     /// has its mark, so none can follow the second look. Not covered: a
     /// reader of the commit's frames whose mark is at or below the saved
     /// end, which SQLite takes when it cannot raise one. It cannot be told
-    /// from a reader of the older state, and its reads of the cut frames
-    /// fail. Only a read without a cut, from outside the protocol or of a
-    /// member the set reads directly, can be one.
+    /// from a reader of the older state. Its reads of cut frames fail; if a
+    /// prepare's frames stay, it goes on reading them, and what the next
+    /// commits write over them. Only a read without a cut, from outside the
+    /// protocol or of a member the set reads directly, can be one.
     ///
     /// The header is not written if it is already the one wanted, since a
     /// death between its copies would count as published (`recoverFence`);
-    /// the WAL is cut even then.
+    /// the WAL is cut even then, unless its frames may stay.
     ///
     /// A WAL cut to its header proves that the set cut it, here or in
     /// `discardUnpublished`: SQLite empties a WAL to 0 bytes or deletes it.
