@@ -203,8 +203,14 @@ const Case = struct {
 
         if (case.query == .prepare) close(&open);
         if (case.end != .undecided) {
+            if (case.own and case.query == .decision) {
+                // Refused while the query is open, whatever it decides.
+                for ([_]zova.PreparedDecision{ .abort, .commit }) |decision| try testing.expectError(error.ObjectTransactionActive, a.resolvePrepared(xid, decision));
+                try case.expectPrepared(&a);
+                close(&open);
+            }
             _ = try (if (case.own) &a else &b).resolvePrepared(xid, if (case.end == .commit) .commit else .abort);
-            if (case.query == .decision) {
+            if (open != null and case.query == .decision) {
                 try case.expectPrepared(&a);
                 close(&open);
             }
@@ -351,13 +357,35 @@ test "#840 the same with a query open across the prepare" {
             var each = case;
             each.prepared = prepared;
             each.end = end;
-            wrong += try count(&.{each});
-            if (place == .one_file) continue;
-            each.all = true;
-            wrong += try count(&.{each});
+            for ([_]bool{ false, true }) |own| for ([_]bool{ false, true }) |all| {
+                // Its own decision ends the query first, or there is no other
+                // file.
+                if (own and case.query != .decision or all and place == .one_file) continue;
+                each.own = own;
+                each.all = all;
+                wrong += try count(&.{each});
+            };
         };
     };
     try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "#840 no query opened before the transaction can be open across a prepare" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    try membership.createSet(main, try d.path("vectors.zova"));
+    var a = try membership.openWaiting(main);
+    defer a.deinit();
+    try a.exec("create table t(x)");
+    try a.exec("insert into t values (1), (2)");
+    var open: ?sqlite.Statement = try started(&a, "select x from t");
+    defer close(&open);
+    try testing.expectError(error.ObjectTransactionActive, a.beginPreparable(.{ .writes = &.{.main} }));
+    close(&open);
+    try a.beginPreparable(.{ .writes = &.{.main} });
+    try a.rollback();
 }
 
 test "#840 the same after a prepare that failed half-way" {
