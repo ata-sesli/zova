@@ -228,12 +228,12 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
 }
 
 /// A file that something other than Zova changed or replaced must not have a
-/// WAL with frames beside it (#631). They follow the last checkpoint of the
+/// WAL with commits beside it (#631). They follow the last checkpoint of the
 /// store's own file; on an older copy, which lacks the pages of that
 /// checkpoint, they make a damaged store. Nothing tells the store's own file
 /// with another time from such a copy, so the caller decides.
 fn checkChangedWal(conn: *cwal.Conn, move: StoreMove, slot: usize) Error!void {
-    if (!conn.keepsWalFrames(slot) or mutated("relocate-changed-wal")) return;
+    if (!conn.keepsWalCommits(slot) or mutated("relocate-changed-wal")) return;
     var wal_buffer: [max_path_bytes + 8]u8 = undefined;
     const wal = try cwal_set.walPath(&wal_buffer, move.path);
     filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova, and {s} holds commits that may belong to another copy of the {s} \"{s}\" and would then damage this one; nothing was changed. Put the store's own file back together with its own WAL and its modification time; or, to use this file without those commits, move {s} away, then relocate the store again", .{ move.path, wal, move.kind.role(), move.name, wal });

@@ -2721,9 +2721,9 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     const found = conn.claimedOrphan(slot, path) catch |err| return mapError(err);
     // `prepareStore` left the marker at 0. A store that was bound before
     // still has that binding's id, so only the record can tell.
-    const unbound = !found.frames and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
+    const unbound = !found.commits and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
     if (!unbound) {
-        if (!(found.ours and found.frames)) return protectedElsewhere(path);
+        if (!(found.ours and found.commits)) return protectedElsewhere(path);
         filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) });
         return error.BoundStoreInvalid;
     }
@@ -2733,6 +2733,7 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
         try checkIdentity(&store, path, identity);
     }
     conn.recordClaim(slot, path) catch |err| return mapError(err);
+    conn.dropLeftovers(path) catch |err| return mapError(err);
     protect.unprotect(path, null) catch |err| return mapProtectError(err);
 }
 

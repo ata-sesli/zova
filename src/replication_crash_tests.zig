@@ -7147,10 +7147,40 @@ test "#730 an unbound store counts as deleted only if its folder can be read and
 
 test "#730 an unbound store at a mount point comes back after another unbind took its place" {
     if (!cwal_set.available) return error.SkipZigTest;
+    // With commits in its WAL, without, and with only such frames as a
+    // prepare leaves (#555).
+    try backAtMountPoint("unbind-committed", false);
+    try backAtMountPoint("unbind-departed-checkpointed", false);
+    try backAtMountPoint("unbind-departed-checkpointed", true);
+}
+
+test "#555 mutation leftovers-as-commits: a store that came back is refused for frames that are no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "leftovers-as-commits" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    try testing.expectError(error.BoundStoreInvalid, backAtMountPoint("unbind-departed-checkpointed", true));
+}
+
+/// Make the WAL at `path` one whose frames are no commit: each has another
+/// salt than the header.
+fn writeLeftovers(s: *OwnerScenario, path: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const name = try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "frames.db");
+    var db = try @import("sqlite.zig").Database.open(name);
+    defer db.deinit();
+    try db.exec("pragma journal_mode = wal; create table t(x); insert into t values (zeroblob(9000))");
+    var wal_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{name}), testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var at: usize = 32;
+    while (at < bytes.len) : (at += 24 + 4096) bytes[at + 8] ^= 0xff;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = bytes });
+}
+
+fn backAtMountPoint(point: [:0]const u8, leftovers: bool) !void {
     const cwd = std.Io.Dir.cwd();
-    // With commits in its WAL, and without.
-    for ([_][:0]const u8{ "unbind-committed", "unbind-departed-checkpointed" }) |point| {
-        errdefer std.debug.print("#730 back, killed at {s}\n", .{point});
+    {
+        errdefer std.debug.print("#730 back, killed at {s}, leftovers {}\n", .{ point, leftovers });
         var s: OwnerScenario = undefined;
         try s.init(true, false);
         defer s.deinit();
@@ -7169,6 +7199,10 @@ test "#730 an unbound store at a mount point comes back after another unbind too
         }
         try cwd.deleteDir(testing.io, drive);
         try cwd.rename(away, cwd, drive, testing.io);
+        if (leftovers) {
+            var wal_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try writeLeftovers(&s, try std.fmt.bufPrint(&wal_buffer, "{s}" ++ cwal_set.hidden_wal_suffix, .{s.store}));
+        }
         const before = try storeFiles(testing.allocator, s.store);
         defer testing.allocator.free(before);
         const commits = std.mem.eql(u8, point, "unbind-committed");
@@ -7191,7 +7225,7 @@ test "#730 an unbound store at a mount point comes back after another unbind too
                 const after = try storeFiles(testing.allocator, s.store);
                 defer testing.allocator.free(after);
                 try testing.expectEqualStrings(before, after);
-                continue;
+                return;
             }
             // The way back: bind it here, and unbind it again.
             try bound;
