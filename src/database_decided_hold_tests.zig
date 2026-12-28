@@ -958,6 +958,51 @@ test "#858: the same with no store bound" {
     };
 }
 
+// `remintHistory` and `enableReplication` look at every outstanding prepare,
+// and only with the set alone, which the matrix above never is.
+test "#858: a new history keeps the handle's own prepared transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Shape = struct { zova.PreparableScope, [:0]const u8 };
+    const shapes = [_]Shape{
+        .{ .{ .writes = &.{ .main, vectors } }, "select x from p" },
+        .{ .{ .writes = &.{ .main, vectors } }, "select x from vector_store.p" },
+        .{ .{ .writes = &.{vectors}, .reads = &.{.main} }, "select x from p" },
+        .{ .{ .writes = &.{.main}, .reads = &.{vectors} }, "select x from vector_store.p" },
+        .{ .{ .writes = &.{.main} }, "select x from p" },
+    };
+    for ([_]bool{ true, false }) |remint| for (shapes, 0..) |shape, i| for (decisions) |decision| {
+        errdefer std.debug.print("^ re-mint {}, shape {d}, {t}\n", .{ remint, i, decision });
+        const scope, const from = shape;
+        var set: Set = undefined;
+        try set.init();
+        defer set.d.deinit();
+        var db = try Database.openWithOptions(set.main, .{ .busy_timeout_ms = 100 });
+        defer db.deinit();
+        try db.exec("create table p(x); insert into p values (1), (2), (3)");
+        try db.exec("create table vector_store.p(x); insert into vector_store.p values (1), (2), (3)");
+        if (remint) try db.enableReplication(.{});
+        {
+            try db.beginPreparable(scope);
+            var query = try db.sqlite_db.prepare(from);
+            defer query.deinit();
+            try testing.expect(try query.step() == .row);
+            for (scope.writes) |member| try db.exec(if (member == .main) "insert into t values (100)" else "insert into vector_store.x values (100)");
+            _ = try db.prepareTransaction(one);
+            if (if (remint) db.remintHistory() else db.enableReplication(.{})) |_| return error.RanBesidePrepare else |_| {}
+        }
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+        // The same call works once the query has ended.
+        try if (remint) db.remintHistory() else db.enableReplication(.{});
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+        const resolution = try db.resolvePrepared(one, decision);
+        try testing.expectEqual(@as(zova.PreparedOutcome, if (decision == .commit) .committed else .aborted), resolution.outcome);
+        try testing.expect(resolution.recorded);
+        const kept = try count(&db, "t where x = 100") + try count(&db, "vector_store.x where a = 100");
+        try testing.expectEqual(if (decision == .commit) @as(i64, @intCast(scope.writes.len)) else 0, kept);
+        try membership.expectHealthy(&db);
+    };
+}
+
 /// Child: prepares with a query open, is refused, and dies.
 fn dieBesideOwnPrepare(main: [:0]const u8) !void {
     var db = try openWaiting(main);
