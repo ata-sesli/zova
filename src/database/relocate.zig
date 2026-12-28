@@ -104,6 +104,34 @@ pub const Relocation = struct {
     }
 };
 
+/// The detail of a call that failed with `err` because the full path of a
+/// file is longer than SQLite takes. SQLite does not say so, and a moved file
+/// that it cannot open can look like one that is not the store.
+pub fn longPathDetail(err: Error, main_path: []const u8, moves: []const StoreMove) void {
+    if (!available) return;
+    if (err != error.CantOpen and err != error.BoundStoreInvalid) return;
+    // Windows has a lower limit, with a detail of its own.
+    filesystem.requireCwal(main_path, .main) catch return;
+    if (excessBytes(main_path)) |bytes| return filesystem.setDetail(err, "the full path of the main file has {d} bytes, and SQLite takes at most {d}; nothing was changed. Move the database to a shorter path", .{ bytes, longestPath() });
+    for (moves) |move| {
+        filesystem.requireCwal(move.path, .store) catch return;
+        if (excessBytes(move.path)) |bytes| return filesystem.setDetail(err, "the full path of the {s} \"{s}\" has {d} bytes, and SQLite takes at most {d}; nothing was changed. Move the file to a shorter path and name that one", .{ move.kind.role(), move.name, bytes, longestPath() });
+    }
+}
+
+/// SQLite keeps 8 bytes for the longest suffix of its own (`sqlite3PagerOpen`).
+fn longestPath() usize {
+    const vfs = sqlite.c.sqlite3_vfs_find(null) orelse return std.math.maxInt(usize);
+    return @as(usize, @intCast(vfs.*.mxPathname)) - 8;
+}
+
+/// The bytes of the full path of `path`, if they are too many.
+fn excessBytes(path: []const u8) ?usize {
+    var buffer: [max_path_bytes]u8 = undefined;
+    const bytes = std.Io.Dir.cwd().realPathFile(paths.defaultIo(), path, &buffer) catch path.len;
+    return if (bytes > longestPath()) bytes else null;
+}
+
 /// The checks that need no lock and write nothing: a file that is not a
 /// store of this set is refused as it was, with no file made beside it.
 pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
@@ -112,7 +140,9 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
     for (moves, 0..) |move, i| {
         if (!bound_stores.isValidStoreName(move.name)) return error.InvalidArgument;
         for (moves[0..i]) |other| {
-            if (other.kind == move.kind and std.mem.eql(u8, other.name, move.name)) return error.InvalidArgument;
+            if (other.kind != move.kind or !std.mem.eql(u8, other.name, move.name)) continue;
+            filesystem.setDetail(error.InvalidArgument, "the call names the {s} \"{s}\" twice; nothing was changed. Name each store once, with its present path", .{ move.kind.role(), move.name });
+            return error.InvalidArgument;
         }
         if (!paths.isZovaPath(move.path)) return error.NotZovaPath;
         paths.ensurePathExists(move.path) catch |err| {
@@ -134,7 +164,10 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
             return error.MemberOwned;
         }
         for (moves[0..i]) |other| {
-            if (cwal.fileId(other.path)) |o| if (o.same(file)) return error.InvalidArgument;
+            const there = cwal.fileId(other.path) orelse continue;
+            if (!there.same(file)) continue;
+            filesystem.setDetail(error.InvalidArgument, "the call names {s} for the {s} \"{s}\" and for the {s} \"{s}\"; nothing was changed. Name each store with its own file", .{ move.path, other.kind.role(), other.name, move.kind.role(), move.name });
+            return error.InvalidArgument;
         }
     }
     // Main's database file, without its WAL, can lack the row of a new bind;
