@@ -825,8 +825,20 @@ pub fn build(b: *std.Build) void {
         .flags = if (sqlite_invariants) &.{ "-std=c99", "-DZOVA_SQLITE_INVARIANTS" } else &.{"-std=c99"},
     });
     const page_apply_run = b.addRunArtifact(page_apply);
-    b.step("test-sqlite-page-apply", "Qualify the SQLite translation unit's page module (#357)").dependOn(&page_apply_run.step);
+    const page_apply_step = b.step("test-sqlite-page-apply", "Qualify the SQLite translation unit's page module (#357) and rollback (#837)");
+    page_apply_step.dependOn(&page_apply_run.step);
     test_step.dependOn(&page_apply_run.step);
+    const sqlite_rollback = b.addExecutable(.{
+        .name = "sqlite-rollback",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    addSqlite(sqlite_rollback.root_module, b, sqlite_lib);
+    sqlite_rollback.root_module.addIncludePath(b.path("src"));
+    sqlite_rollback.root_module.addCSourceFile(.{ .file = b.path("tests/sqlite_rollback.c"), .flags = &.{"-std=c99"} });
+    const sqlite_rollback_run = b.addRunArtifact(sqlite_rollback);
+    b.step("test-sqlite-rollback", "Compare the SQLite translation unit's rollback with ROLLBACK (#837)").dependOn(&sqlite_rollback_run.step);
+    page_apply_step.dependOn(&sqlite_rollback_run.step);
+    test_step.dependOn(&sqlite_rollback_run.step);
     const resolution_scope_100_test_step = addZigTestSuite(
         b,
         "test-resolution-scope-100",
