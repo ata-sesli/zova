@@ -15025,5 +15025,13 @@ pub threadlocal var relisted: StorePath = .{};
 pub threadlocal var relisted_from: StorePath = .{};
 pub threadlocal var relisted_to: StorePath = .{};
 
+/// Before each attempt to open a set, so that no error names a store of an
+/// earlier attempt whose refusal nobody reported (#843). `Conn.open` forgets
+/// `missing` itself.
+pub fn forgetNamed() void {
+    if (fault.mutated("old-names-kept")) return;
+    for ([_]*StorePath{ &unclaimed, &emptied, &elsewhere, &shared, &marker_reset, &store_changed, &relisted, &relisted_from, &relisted_to }) |name| name.len = 0;
+}
+
 pub const monotonicNs = os.monotonicNs;
 pub const fileSize = os.fileSize;
