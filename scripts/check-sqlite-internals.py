@@ -108,6 +108,17 @@ ITEMS = [
     ("opcode", "OP_Savepoint", "S4.19"),
     # Commit markers (#659): the change counts.
     ("function", "sqlite3VdbeSetChanges", "S4.20"),
+    # Cleanup rollbacks (#837): what ROLLBACK does.
+    ("function", "sqlite3RollbackAll", "S1, S4.22"),
+    ("function", "sqlite3VdbeHalt", "S1, S4.22"),
+    ("function", "sqlite3CloseSavepoints", "S1, S4.22"),
+    ("function", "sqlite3OomClear", "S1"),
+    ("macro", "VDBE_RUN_STATE", "S2"),
+    ("opcode", "OP_AutoCommit", "S4.22"),
+    ("function", "sqlite3BtreeRollback", "S4.22"),
+    ("function", "sqlite3BtreeTripAllCursors", "S4.22"),
+    ("function", "btreeEndTransaction", "S4.22"),
+    ("function", "checkActiveVdbeCnt", "S4.22"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

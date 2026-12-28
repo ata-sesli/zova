@@ -20,6 +20,22 @@ rule zig/swallowed-commit-error for zig {
   }
 }
 
+# #837: a cleanup ran `rollback` as SQL text and dropped its error. An interrupt
+# stops that statement too, and the transaction stayed open.
+rule zig/swallowed-rollback-statement for zig {
+  summary "A rollback runs as SQL text and its error is dropped"
+  find code(attempt, handler) `attempt catch handler`
+  where text(attempt) matches "(?i)\"\\s*rollback\\b"
+  where text(handler) matches "^\\{\\s*\\}$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "An interrupt or a failed allocation leaves the transaction open; use rollback(), undoSavepoint or rollBackAll"
+    evidence "rollback statements whose error is dropped"
+  }
+}
+
 # #660: the store list was refreshed only on a CWAL set. On other databases the
 # function returned at once, and a handle went on using tables that had moved.
 rule zig/silent-return-without-cwal for zig {
@@ -586,6 +602,14 @@ test zig/swallowed-commit-error "reports commits whose error is dropped" {
   }
 }
 test zig/swallowed-commit-error "accepts a returned error and savepoint cleanup" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/swallowed-rollback-statement "reports a rollback whose error is dropped" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/swallowed-rollback-statement "accepts the rollback that nothing stops" {
   input "fixtures/good.zig"
   expect findings 0
 }

@@ -687,6 +687,16 @@ int zova_release_ends(sqlite3 *db, const char *zName){
   return ends;
 }
 
+/* 1 if a savepoint of that name is open (#837). */
+int zova_has_savepoint(sqlite3 *db, const char *zName){
+  const Savepoint *p;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.pSavepoint; struct Savepoint. */
+  for(p=db->pSavepoint; p && sqlite3StrICmp(p->zName, zName); p=p->pNext){}
+  sqlite3_mutex_leave(db->mutex);
+  return p!=0;
+}
+
 /* Commit markers (#659): what sqlite3_changes64 and sqlite3_total_changes64
 ** return from now on, so that an update which the application did not make
 ** leaves its counts alone. */
@@ -711,4 +721,55 @@ sqlite3_int64 zova_schema_cookie(sqlite3 *db, const char *zDb){
 /* Whether SQLite is loading a schema (#546, S4 item 23): a test check. */
 int zova_loading_schema(sqlite3 *db){
   return db->init.busy;
+}
+
+/* Cleanup rollbacks (#837): roll back the open transaction, as ROLLBACK does,
+** without a statement, so that neither an interrupt nor a failed allocation
+** can stop it. SQLITE_OK if it did, SQLITE_ERROR if no transaction is open,
+** and SQLITE_MISUSE, with nothing changed, while a statement of `db` is being
+** stepped. The error of the call before it stays readable.
+**
+** A commit hook always gets SQLITE_ERROR: SQLite has set autoCommit by then.
+** A rollback hook must not call this function. */
+int zova_rollback(sqlite3 *db){
+  Vdbe self;
+  int rc = SQLITE_OK;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.nVdbeExec, autoCommit. */
+  if( db->nVdbeExec>0 ){
+    rc = SQLITE_MISUSE;
+  }else if( db->autoCommit ){
+    rc = SQLITE_ERROR;
+  }else{
+    /* S4 item 25: stand in for the ROLLBACK statement, which is running and
+    ** counts as a reader. Without it, SQLite would end the read transaction
+    ** of a single open query. S2: sqlite3.pVdbe, nVdbeActive, nVdbeRead;
+    ** struct Vdbe, VDBE_RUN_STATE. */
+    memset(&self, 0, sizeof(self));
+    self.db = db;
+    self.eVdbeState = VDBE_RUN_STATE;
+    self.readOnly = 1;
+    self.bIsReader = 1;
+    self.pVNext = db->pVdbe;
+    if( self.pVNext ) self.pVNext->ppVPrev = &self.pVNext;
+    self.ppVPrev = &db->pVdbe;
+    db->pVdbe = &self;
+    db->nVdbeActive++;
+    db->nVdbeRead++;
+    db->nVdbeExec++;
+    /* The same calls in the same order as OP_AutoCommit. The halt takes the
+    ** statement out of the counts and ends the read transactions that no open
+    ** query needs. It cannot be busy: nothing is left to commit. */
+    sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
+    db->autoCommit = 1;
+    sqlite3VdbeHalt(&self);
+    sqlite3CloseSavepoints(db);
+    db->nVdbeExec--;
+    *self.ppVPrev = self.pVNext;
+    if( self.pVNext ) self.pVNext->ppVPrev = self.ppVPrev;
+    /* As at the end of an API call, but the connection's error stays. */
+    sqlite3OomClear(db);
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
 }
