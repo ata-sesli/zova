@@ -398,8 +398,15 @@ every member (*partial*, `partial_flag`) depends on every schema:
   ahead, and renews it while it waits. Until that time a partial commit fails
   with `Conflict` before it starts, as it would after the change. The waiter
   clears its mark when its own entry is on the page or when it gives up; that of
-  a dead one runs out. It decides only who goes first: no commit's correctness
-  depends on it.
+  a dead one runs out.
+- The other way round, schema changes without a pause would refuse every
+  transaction from `begin` beside them. A transaction refused for a schema sets
+  `SnapPage.schema_refused`. The end of the next schema change clears that and
+  sets `schema_rest`, 50 ms ahead; until then the one after it waits in its
+  commit hook, at most for its busy timeout, and then goes on
+  (`restForOthers`). A transaction that takes longer than the rest can still
+  fail each time.
+- Both decide only who goes first: no commit's correctness depends on them.
 - What a dead handle left is settled by whoever meets it (`settleDead`),
   because perhaps nobody else ever needs its members. A fence of a partial
   commit can still be completed, so the schema change gives up

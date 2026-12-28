@@ -3853,6 +3853,9 @@ const partial_flag: u32 = 1 << 29;
 /// How long `SnapPage.schema_wait` lasts. A waiter renews it; that of one
 /// that died runs out.
 const schema_wait_ns: u64 = 100 * std.time.ns_per_ms;
+/// How long the next schema change leaves transactions alone after one that
+/// refused some of them (`SnapPage.schema_rest`).
+const schema_rest_ns: u64 = 50 * std.time.ns_per_ms;
 
 /// Page shared by every handle of a set (`main.db-cwal-snap`). Updated only
 /// under the page lock: `seq` turns odd, the next version is written into
@@ -3906,6 +3909,13 @@ pub const SnapPage = extern struct {
     /// counting every member fail instead, so that a schema change that waits
     /// for such commits gets its turn (#546, `awaitPartials`); 0 for none.
     schema_wait: u64,
+    /// The other way round: until when a schema change waits before it
+    /// commits, so that such transactions get theirs (`restForOthers`).
+    schema_rest: u64,
+    /// Set by a transaction that a schema change made fail; the end of the
+    /// next one clears it and starts such a rest.
+    schema_refused: u32,
+    _: u32,
 };
 
 const closed_cleanly: u32 = 1;
@@ -3922,7 +3932,7 @@ const snap_page_size = 16384;
 /// and owed tokens in `repl` (#411). 10: export pins in `repl` (#414).
 /// 11: `live` (#631); the rest is as in 10. 12: `Data.schema_gen` and the
 /// marks that go with it (#546); a build without them would change a schema
-/// unseen; and `schema_wait`. The stamps are as in 11.
+/// unseen; and `schema_wait` to `schema_refused`. The stamps are as in 11.
 pub const snap_layout: u32 = 12;
 
 /// Whether `SnapPage.live` of a page of this layout counts.
@@ -7568,6 +7578,8 @@ pub const Conn = struct {
         p.data = std.mem.zeroes([2]Data);
         p.repl = std.mem.zeroes(ReplShared);
         @atomicStore(u64, &p.schema_wait, 0, .seq_cst);
+        @atomicStore(u64, &p.schema_rest, 0, .seq_cst);
+        @atomicStore(u32, &p.schema_refused, 0, .seq_cst);
         @atomicStore(u64, &p.cur, 0, .seq_cst);
         // Prepared transactions' holds, from their sidecars (#401). Their
         // marker numbers are on no member yet, and resolution commits
@@ -11467,7 +11479,10 @@ pub const Conn = struct {
             var changed = (win | conn.cut_win) & before != 0;
             // An earlier statement may have had an answer from a schema that
             // has changed since, which shows no member (`schema_flag`).
-            if (d.schema_gen != conn.cut_schema and !fault.mutated("joined-schema-unchecked")) changed = true;
+            if (d.schema_gen != conn.cut_schema and !fault.mutated("joined-schema-unchecked")) {
+                conn.schemaRefuses();
+                changed = true;
+            }
             for (0..max_members) |i| {
                 if (before & slotBit(i) != 0 and d.ver[i] != conn.cut_ver[i]) changed = true;
             }
@@ -11544,7 +11559,10 @@ pub const Conn = struct {
         }
         if (conn.membershipStale(conn.pageMembers().generation)) return error.Conflict;
         // A query's own read counts every member.
-        if (!in_read and conn.pageSchemaGen() != conn.cut_schema and !fault.mutated("join-schema-unchecked")) return error.Conflict;
+        if (!in_read and conn.pageSchemaGen() != conn.cut_schema and !fault.mutated("join-schema-unchecked")) {
+            conn.schemaRefuses();
+            return error.Conflict;
+        }
     }
 
     /// Commit what statements of a caller in autocommit mode wrote inside a
@@ -11857,10 +11875,12 @@ pub const Conn = struct {
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         if (partial and conn.schemaWaits()) {
             conn.refused = .conflict;
+            conn.schemaRefuses();
             conn.log("commit hook: a schema change waits", .{});
             return 1;
         }
         if (partial and !conn.settleSchemaChange()) return 1;
+        if (schema) conn.restForOthers(deadline);
         // Once this commit's own entry is on the page, or it gave up.
         defer conn.endSchemaWait();
         if (single and !conn.awaitPartials(deadline)) return 1;
@@ -11925,6 +11945,7 @@ pub const Conn = struct {
         {
             conn.pageUnlock();
             conn.refused = .conflict;
+            conn.schemaRefuses();
             conn.log("commit hook: a schema changed", .{});
             return 1;
         }
@@ -12117,6 +12138,21 @@ pub const Conn = struct {
         return until > monotonicNs() or fault.mutated("schema-wait-forever");
     }
 
+    /// A schema change makes this transaction fail.
+    fn schemaRefuses(conn: *Conn) void {
+        @atomicStore(u32, &conn.snap.?.schema_refused, 1, .seq_cst);
+    }
+
+    /// In the commit hook of a schema change: without a pause, such commits
+    /// would refuse every transaction of other files that runs beside them.
+    /// If the last one refused any, this one waits until they had time to
+    /// commit. It never fails for that.
+    fn restForOthers(conn: *Conn, deadline: u64) void {
+        if (fault.mutated("schema-unrested")) return;
+        const until = @min(@atomicLoad(u64, &conn.snap.?.schema_rest, .seq_cst), monotonicNs() + schema_rest_ns, deadline);
+        while (monotonicNs() < until) os.sleepUs(500);
+    }
+
     /// Before a transaction: recover the fence that stopped the last commit.
     /// One that cannot be recovered now stops the next commit again.
     fn recoverPeer(conn: *Conn) void {
@@ -12233,6 +12269,8 @@ pub const Conn = struct {
                 at.gen +%= 1;
             };
             if (!fault.mutated("schema-uncounted-owner")) countSchema(d, conn.hook_marks);
+            const p = conn.snap.?;
+            if (@atomicRmw(u32, &p.schema_refused, .Xchg, 0, .seq_cst) != 0) @atomicStore(u64, &p.schema_rest, monotonicNs() + schema_rest_ns, .seq_cst);
         }
         // The commit's membership change becomes visible with it (#295).
         const op = if (bump) conn.member_op else 0;

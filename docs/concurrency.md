@@ -837,9 +837,11 @@ begins and keeps it until the transaction ends:
   it changes a table. A transaction that is merely open delays neither. If such
   commits follow each other without a gap, the change goes first: a `begin`
   transaction that commits while it still waits fails with `Conflict`, as it
-  would after the change. A `begin` transaction that changes a table itself
-  counts every member. Beside constant writers it rarely commits; use
-  `beginImmediate` for it.
+  would after the change. After a change that made such transactions fail, the
+  next one leaves them 50 ms, within its busy timeout, so a series of single
+  changes beside constant writers takes longer; put the series in one
+  `beginImmediate` transaction. A `begin` transaction that changes a table
+  itself counts every member, and beside constant writers it rarely commits.
 - **A `begin` transaction can wait indefinitely.** While other writers commit
   continuously to a member that it uses, for example a stream of Zova calls
   writing a store that it reads, each attempt fails with `Conflict` (the member
