@@ -202,6 +202,131 @@ test "acc-rollback-to mutation: undone keys are logged" {
     try testing.expect(try rollbackTo(.rollback_to));
 }
 
+const value_key_schema = "create table t(id int primary key not null, v) without rowid;";
+
+/// ROLLBACK TO the savepoint that began the transaction, whose level is -1,
+/// drops every key; the transaction and the savepoint stay open.
+fn rollbackToFirst(mutation: acc_mod.Mutation) !bool {
+    for ([_][:0]const u8{ rowid_schema, value_key_schema }) |schema| for ([_]usize{ 1 << 20, 48, 1 }) |flush_bytes| {
+        var m = try Conn.init(schema, mutation);
+        defer m.deinit();
+        m.tracker.acc.flush_bytes = flush_bytes;
+        // Straight from the savepoint, twice, and from nested ones; a schema
+        // change makes SQLite read its schema again.
+        try m.db.exec(
+            \\savepoint s;
+            \\insert into t values (1, 0); rollback to s;
+            \\insert into t values (2, 0), (3, 0); rollback to s;
+            \\savepoint n; insert into t values (4, 0); rollback to n; insert into t values (5, 0); release n;
+            \\savepoint m; insert into t values (6, 0); savepoint o; insert into t values (7, 0); rollback to s;
+            \\create table other(x); insert into t values (8, 0); rollback to s;
+            \\insert into t values (9, 0);
+            \\savepoint n; insert into t values (10, 0); rollback to n; insert into t values (11, 0); release n;
+        );
+        if (m.autocommit()) return error.TransactionEnded;
+        try m.tracker.acc.flushPending();
+        if (!try m.expectKeys("9,11")) return true;
+        try m.db.exec("release s");
+        if (!try m.expectKeys("9,11")) return true;
+        try testing.expectEqual(@as(i64, 2), try m.int("select count(*) from t", .{}));
+        try testing.expectEqual(@as(i64, 2), try m.int("select count(*) from _zova_ct_log_{d} where rev = 1", .{m.id}));
+        // Nothing is left to commit, or the whole transaction goes.
+        try m.db.exec("savepoint s; insert into t values (12, 0); rollback to s; release s");
+        try m.db.exec("savepoint s; insert into t values (13, 0); rollback to s; insert into t values (14, 0); rollback");
+        if (!try m.expectKeys("9,11")) return true;
+        // The next transaction takes the next revision.
+        try m.db.exec("insert into t values (15, 0)");
+        if (!try m.expectKeys("9,11,15")) return true;
+        try testing.expectEqual(@as(i64, 1), try m.int("select count(*) from _zova_ct_log_{d} where rev = 2", .{m.id}));
+    };
+    return false;
+}
+
+test "ROLLBACK TO the savepoint that began the transaction drops every key (#851)" {
+    try testing.expect(!try rollbackToFirst(.none));
+}
+
+test "acc-rollback-to-first mutation: keys undone with the whole transaction are logged" {
+    try testing.expect(try rollbackToFirst(.rollback_to_first));
+}
+
+// Random transactions, begun by BEGIN and by SAVEPOINT, against a model of
+// the keys that each savepoint undoes.
+test "random savepoints: the log holds the keys that were committed (#851)" {
+    for (0..400) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var m = try Conn.init(if (seed % 2 == 0) rowid_schema else value_key_schema, .none);
+        defer m.deinit();
+        m.tracker.acc.flush_bytes = ([_]usize{ 1, 48, 100, 1 << 20 })[seed / 2 % 4];
+        var committed: u32 = 0;
+        var now: u32 = 0;
+        // The keys when each open savepoint began.
+        var saved: [4]u32 = undefined;
+        var depth: usize = 0;
+        var open = false;
+        var by_savepoint = false;
+        for (0..60) |_| {
+            const key = random.uintLessThan(u5, 30);
+            const level = if (depth == 0) 0 else random.uintLessThan(usize, depth);
+            switch (random.uintLessThan(u8, 10)) {
+                0, 1, 2 => {
+                    try m.execf("insert into t values ({d}, 0) on conflict(id) do update set v = v + 1", .{key});
+                    now |= @as(u32, 1) << key;
+                },
+                // The first row's key goes with the statement.
+                3 => try testing.expectError(error.Constraint, m.execf("insert into t values ({d}, 0), (50, 0), (50, 0)", .{@as(u8, key) + 60})),
+                4, 5 => if (depth < saved.len) {
+                    try m.execf("savepoint s{d}", .{depth});
+                    if (!open) by_savepoint = true;
+                    open = true;
+                    saved[depth] = now;
+                    depth += 1;
+                },
+                6, 7 => if (depth != 0) {
+                    try m.execf("rollback to s{d}", .{level});
+                    now = saved[level];
+                    depth = level + 1;
+                },
+                8 => if (depth != 0) {
+                    try m.execf("release s{d}", .{level});
+                    depth = level;
+                    if (depth == 0 and by_savepoint) open = false;
+                } else if (!open) {
+                    try m.db.exec("begin");
+                    open = true;
+                },
+                9 => if (open) switch (random.uintLessThan(u8, 4)) {
+                    0 => {
+                        try m.db.exec("commit");
+                        open = false;
+                    },
+                    1 => {
+                        try m.db.exec("rollback");
+                        now = committed;
+                        open = false;
+                    },
+                    else => try m.tracker.acc.flushPending(),
+                },
+                else => unreachable,
+            }
+            try testing.expectEqual(!open, m.autocommit());
+            if (open) continue;
+            committed = now;
+            depth = 0;
+            by_savepoint = false;
+            var expected: [128]u8 = undefined;
+            var w = std.Io.Writer.fixed(&expected);
+            for (0..30) |k| {
+                if (committed >> @intCast(k) & 1 == 0) continue;
+                try w.print("{s}{d}", .{ if (w.end == 0) "" else ",", k });
+            }
+            try testing.expect(try m.expectKeys(w.buffered()));
+        }
+    }
+}
+
 /// A flush at the threshold writes the innermost level's keys and keeps
 /// the outer levels' buffered. 48 bytes: two rowid keys.
 fn outerKept(mutation: acc_mod.Mutation) !bool {

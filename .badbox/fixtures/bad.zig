@@ -188,3 +188,7 @@ fn putHalf(db: *sqlite.Database) Error!void {
     errdefer db.exec("rollback") catch {};
     try db.exec("insert into t values (1)");
 }
+
+fn undoLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
+    acc.rollbackTo(allocator, @intCast(level));
+}

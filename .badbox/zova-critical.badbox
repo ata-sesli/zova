@@ -594,6 +594,22 @@ rule zig/images-keep-schema for zig {
   }
 }
 
+# #851: SQLite passes -1 to xRollbackTo for the savepoint that began the
+# transaction. Converted to an unsigned level, it stopped the program.
+rule zig/savepoint-level-unsigned for zig {
+  summary "A savepoint level from SQLite is converted to an unsigned number"
+  find code(callee, gpa, level) `callee(gpa, level)`
+  where text(callee) matches "\\brollbackTo$"
+  where text(level) matches "^@intCast"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The level is -1 for the savepoint that began the transaction; pass it signed and undo everything"
+    evidence "rollbacks to a converted level"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -860,6 +876,14 @@ test zig/images-keep-schema "reports images beside a schema that stays known" {
   expect findings 1
 }
 test zig/images-keep-schema "accepts images that make it unknown" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/savepoint-level-unsigned "reports a converted level" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/savepoint-level-unsigned "accepts a signed level" {
   input "fixtures/good.zig"
   expect findings 0
 }

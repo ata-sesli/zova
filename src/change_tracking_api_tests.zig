@@ -70,6 +70,64 @@ test "a page carries each changed key once at its latest revision, with its row 
     try testing.expectEqualStrings("t", st.name.?);
 }
 
+// A savepoint is the transaction: a rollback to it undoes everything and
+// leaves it open. The consumer gets the rows that were committed.
+test "savepoints that begin the transaction: a page has the committed rows' keys (#851)" {
+    for ([_]enum { memory, file, stores }{ .memory, .file, .stores }) |place| for ([_]bool{ false, true }) |as_sql| for ([_]usize{ 1, 1 << 20 }) |flush_bytes| {
+        errdefer std.debug.print("{t}, SQL text {}, flush at {d}\n", .{ place, as_sql, flush_bytes });
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        var db = if (place == .memory) try zova.Database.createMemory() else try zova.Database.create(try test_support.testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova"));
+        defer db.deinit();
+        if (place == .stores) {
+            const vectors = try test_support.testingDbPath(&buffers[1], tmp.sub_path[0..], "vectors.zova");
+            const graphs = try test_support.testingDbPath(&buffers[2], tmp.sub_path[0..], "graphs.zova");
+            try zova.createVectorStore(vectors);
+            try zova.createGraphStore(graphs);
+            try db.bindVectorStore(vectors);
+            try db.bindGraphStore(graphs);
+            try db.exec("create table vector_store.x(a); create table graph_store.y(a)");
+        }
+        try db.exec("create table t(id integer primary key, v)");
+        try db.trackTable("t", big);
+        _ = try db.registerTrackingConsumer("t", "c", .{});
+        db.tracker.?.acc.flush_bytes = flush_bytes;
+        const Step = union(enum) { begin: []const u8, undo: []const u8, release: []const u8, row: u8 };
+        for ([_]Step{
+            .{ .begin = "s" }, .{ .row = 1 },       .{ .undo = "s" },
+            .{ .row = 2 },     .{ .begin = "n" },   .{ .row = 3 },
+            .{ .undo = "n" },  .{ .row = 4 },       .{ .begin = "o" },
+            .{ .row = 5 },     .{ .undo = "s" },    .{ .row = 6 },
+            .{ .begin = "n" }, .{ .row = 7 },       .{ .undo = "n" },
+            .{ .row = 8 },     .{ .release = "n" }, .{ .release = "s" },
+        }) |step| {
+            var sql: [128]u8 = undefined;
+            switch (step) {
+                .row => |id| {
+                    try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d}, 0)", .{id}, 0));
+                    if (place == .stores) {
+                        try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into vector_store.x values ({d})", .{id}, 0));
+                        try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into graph_store.y values ({d})", .{id}, 0));
+                    }
+                },
+                .begin => |name| if (as_sql) try db.exec(try std.fmt.bufPrintSentinel(&sql, "savepoint {s}", .{name}, 0)) else try db.savepoint(name),
+                .undo => |name| if (as_sql) try db.exec(try std.fmt.bufPrintSentinel(&sql, "rollback to {s}", .{name}, 0)) else try db.rollbackToSavepoint(name),
+                .release => |name| if (as_sql) try db.exec(try std.fmt.bufPrintSentinel(&sql, "release {s}", .{name}, 0)) else try db.releaseSavepoint(name),
+            }
+        }
+        try testing.expectEqual(@as(i64, 2), try test_support.testingCount(&db, "select count(*) from t where id in (6, 8)"));
+        try testing.expectEqual(@as(i64, 2), try test_support.testingCount(&db, "select count(*) from t"));
+        if (place == .stores) try testing.expectEqual(@as(i64, 4), try test_support.testingCount(&db, "select (select count(*) from vector_store.x where a in (6, 8)) + (select count(*) from graph_store.y where a in (6, 8))"));
+        var page = try read(&db, "c", null, 100);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 2), page.entries.len);
+        try expectKey(page.entries[0], 1, 6);
+        try expectKey(page.entries[1], 1, 8);
+        try testing.expect(page.entries[0].row == .present and page.entries[1].row == .present);
+    };
+}
+
 test "a page that stops inside a revision acknowledges only the revisions before it" {
     var db = try tracked("create table t(id integer primary key, v)");
     defer db.deinit();
