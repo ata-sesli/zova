@@ -19,7 +19,7 @@ const Dir = membership.Dir;
 /// The file whose tables change. `one_file`: main, in a set without a store.
 const Place = enum { one_file, main, vector, graph };
 /// What the prepared transaction changes, and what another handle does later.
-const Change = enum { none, create, create_index, drop, add_column };
+const Change = enum { none, create, create_index, drop, drop_index, add_column };
 const End = enum { abort, commit, undecided };
 
 const vectors: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = zova.default_store_name } };
@@ -77,6 +77,7 @@ const Case = struct {
             },
             .create_index => try exec(db, "create index {s}.{s}_i on t(x)", .{ s, name }),
             .drop => try exec(db, "drop table {s}.gone", .{s}),
+            .drop_index => try exec(db, "drop index {s}.t_i", .{s}),
             .add_column => try exec(db, "alter table {s}.t add column {s}_c default 3", .{ s, name }),
         }
     }
@@ -163,6 +164,7 @@ const Case = struct {
         }
         const s = case.schema();
         try exec(&b, "create table {s}.t(x)", .{s});
+        try exec(&b, "create index {s}.t_i on t(x)", .{s});
         try exec(&b, "create table {s}.gone(x)", .{s});
         try exec(&b, "insert into {s}.t values (1), (2), (3)", .{s});
         try exec(&b, "insert into {s}.gone values (5)", .{s});
@@ -203,7 +205,8 @@ const Case = struct {
                 close(&open);
             }
             // A commit has dropped it already.
-            if (case.end != .commit or case.prepared != .drop or case.later != .drop) try case.change(&b, case.later, "other");
+            const again = case.later == case.prepared and (case.later == .drop or case.later == .drop_index);
+            if (case.end != .commit or !again) try case.change(&b, case.later, "other");
         }
         if (case.query == .change) {
             try case.expectPrepared(&a);
@@ -269,7 +272,7 @@ fn answer(db: *Database, out: *std.Io.Writer, comptime sql: []const u8, args: an
     try rows(&statement, out);
 }
 
-const changes = [_]Change{ .create, .create_index, .drop, .add_column };
+const changes = [_]Change{ .create, .create_index, .drop, .drop_index, .add_column };
 
 /// How many of `cases` end with a wrong answer or an error.
 fn count(cases: []const Case) !usize {
@@ -407,7 +410,7 @@ test "#840 mutations: each part of the fix is needed" {
         cwal.fault.mutate = "prepare-keeps-schema";
         for (changes) |prepared| for (changes) |later| {
             // Twice the same leaves the handle right by luck.
-            if (prepared == later and (later == .drop or later == .create_index)) continue;
+            if (prepared == later and later != .create and later != .add_column) continue;
             errdefer std.debug.print("{t}: {t}, then {t}\n", .{ place, prepared, later });
             const case: Case = .{ .place = place, .prepared = prepared, .later = later, .backwards = true, .transaction = true };
             try testing.expectEqual(@as(usize, 1), try count(&.{case}));
