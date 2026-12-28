@@ -4135,6 +4135,97 @@ test "cli store creation and split name the WAL or journal that a deleted databa
     try std.testing.expectEqual(@as(u8, 0), split.code);
 }
 
+/// Another handle's commit between two reads of one command: an object, a
+/// vector, a row and a key together, so any committed state holds as many of
+/// each.
+const CommitBetweenReads = struct {
+    var path: [:0]const u8 = undefined;
+    var commits: u8 = 0;
+    var failure: ?anyerror = null;
+
+    fn arm(main: [:0]const u8) void {
+        path = main;
+        commits = 0;
+        failure = null;
+        cli.common.read_hook = run;
+    }
+
+    fn run() void {
+        if (commits != 0) return;
+        commits += 1;
+        commit() catch |err| {
+            failure = err;
+        };
+    }
+
+    fn commit() !void {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        try add(&db, "two");
+    }
+
+    fn add(db: *zova.Database, name: []const u8) !void {
+        try db.begin();
+        errdefer db.rollback() catch {};
+        _ = try db.putObject(name);
+        try db.putVector("docs", name, .{ .f32 = &.{ 1.0, 2.0 } });
+        try db.exec("insert into things(name) values ('x')");
+        try db.kvPut("things", name, "x");
+        try db.commit();
+    }
+
+    fn create(main: [:0]const u8, stores: ?[2][:0]const u8) !void {
+        var db = try zova.Database.create(main);
+        defer db.deinit();
+        if (stores) |files| {
+            try zova.createObjectStore(files[0]);
+            try zova.createVectorStore(files[1]);
+            try db.bindNamedStore(.object, "default", files[0]);
+            try db.bindNamedStore(.vector, "default", files[1]);
+        }
+        try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
+        try db.exec("create table things(id integer primary key, name text)");
+        try add(&db, "one");
+    }
+
+    /// The one commit succeeded, and the report counts `expected` objects
+    /// and as many vectors.
+    fn check(result: *const CliResult, expected: i64) !void {
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(u8, 1), commits);
+        errdefer std.debug.print("{s}{s}", .{ result.stdout, result.stderr });
+        try std.testing.expectEqual(@as(u8, 0), result.code);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.stdout, .{});
+        defer parsed.deinit();
+        for ([_][2][]const u8{ .{ "objects", "count" }, .{ "vectors", "rows" } }) |name| {
+            const group = parsed.value.object.get(name[0]) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(expected, (group.object.get(name[1]) orelse return error.TestUnexpectedResult).integer);
+        }
+    }
+};
+
+test "cli info and stats report the numbers of one moment beside a writer" {
+    defer cli.common.read_hook = null;
+    for ([_]bool{ false, true }) |bound| for ([_][]const u8{ "info", "stats" }) |command| {
+        errdefer std.debug.print("{s}, stores bound: {}\n", .{ command, bound });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "moment.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "moment-objects.zova");
+        const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "moment-vectors.zova");
+        try CommitBetweenReads.create(main_path, if (bound) .{ objects, vectors } else null);
+        CommitBetweenReads.arm(main_path);
+        var beside = try runCli(&.{ "zova", command, "--json", main_path });
+        defer beside.deinit();
+        try CommitBetweenReads.check(&beside, 1);
+        // The next one sees the commit.
+        var after = try runCli(&.{ "zova", command, "--json", main_path });
+        defer after.deinit();
+        try CommitBetweenReads.check(&after, 2);
+    };
+}
+
 test "cli bind suggests a split only when main holds data of the store's kind (#796)" {
     defer cli.common.report_hook = null;
     for ([_]zova.StoreKind{ .object, .vector, .graph }) |kind| {
