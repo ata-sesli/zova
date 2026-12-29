@@ -4,7 +4,7 @@
 //! open query is saved when the write itself ends. A write that reported
 //! success is there on a fresh handle, after a reopen without the `-shm`,
 //! and in a copy of the files made at any moment, as a kill would leave
-//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -1150,9 +1150,9 @@ test "#679: a transaction or a write over an older view than Zova checks fails w
     }
 }
 
-/// A query stays open over a prepare that another handle aborts: SQLite goes
-/// on reading the aborted row. Whether a write can still be based on it.
-fn abortedRowUsed() !bool {
+// A query left open over a prepare went on reading the prepared rows after
+// another handle aborted them. Since #887 no query is open over a prepare.
+test "#679: nothing is based on an aborted prepare that an open query still reads" {
     var pair: Pair = undefined;
     try pair.init(false);
     defer pair.d.deinit();
@@ -1164,22 +1164,13 @@ fn abortedRowUsed() !bool {
     try pair.a.beginPreparable(.{ .writes = &.{.main} });
     _ = try pair.run(&pair.a, "open1", "select n from r");
     try pair.a.exec("insert into r values (7, 'a')");
+    try std.testing.expectError(error.ObjectTransactionActive, pair.a.prepareTransaction(xid));
+    _ = try pair.run(&pair.a, "done1", "");
     _ = try pair.a.prepareTransaction(xid);
     try std.testing.expect((try pair.b.resolvePrepared(xid, .abort)).recorded);
-    if (pair.a.begin()) |_| return true else |err| try std.testing.expectEqual(error.Conflict, err);
-    try std.testing.expectError(error.Conflict, pair.a.exec(copy));
-    _ = try pair.run(&pair.a, "done1", "");
     try pair.a.exec(copy);
     closed = true;
     try pair.finish(all_rows, "1- 2- 3- 103a");
-    return false;
-}
-
-test "#679: nothing is based on an aborted prepare that an open query still reads" {
-    try std.testing.expect(!try abortedRowUsed());
-    defer setMutation("");
-    setMutation("held-view-unchecked");
-    try std.testing.expect(try abortedRowUsed());
 }
 
 test "#658: the files written beside two queries stay reserved until the second one ends" {

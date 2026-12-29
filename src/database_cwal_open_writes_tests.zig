@@ -2,7 +2,7 @@
 //! (#841): they may end in any order, and a statement or savepoint that is
 //! undone later takes no other rows with it. With random orders for #839 and
 //! #841 together. On files, in a bound store and in memory. Built with CWAL's
-//! test hooks (build.zig: test-cwal-membership-2).
+//! test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");

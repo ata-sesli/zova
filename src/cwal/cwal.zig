@@ -239,7 +239,9 @@ pub const fault = struct {
     /// "solo-cut-unsettled" (a cut keeps the state before a dead
     /// single-member commit, #416), "solo-cut-no-recheck" (a cut takes R[m]
     /// though the page changed after it).
-    /// Prepared transactions (#401): "prep-valid-commit-frame" (a
+    /// Prepared transactions (#401): "prepare-beside-query" (a prepare goes
+    /// ahead while a query is open on its handle, #887),
+    /// "prep-valid-commit-frame" (a
     /// prepare's commit frame reaches the disk valid), "prep-no-flag" (a
     /// prepare's entry lacks `prep_flag`, so a dead one can be finished),
     /// "prep-no-rollback" (phase two leaves the prepare's frames

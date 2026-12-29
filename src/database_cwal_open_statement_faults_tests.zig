@@ -1,7 +1,7 @@
 //! Something fails while several statements are open: a disk operation, a
 //! commit, a prepare or a query of a function. Whoever reports success has its
 //! rows saved, and nobody else has. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -183,7 +183,7 @@ test "OR FAIL beside an open write whose commit is refused saves neither, and th
     };
 }
 
-test "a prepare beside open statements leaves everything prepared or nothing" {
+test "a prepare beside open statements is refused, and after them prepares everything" {
     const xid: zova.PreparedXid = @splat(7);
     for ([_]usize{ 0, 1, 2 }) |writes| for ([_]bool{ false, true }) |query| {
         errdefer std.debug.print("{d} open writes, a query {}\n", .{ writes, query });
@@ -199,20 +199,22 @@ test "a prepare beside open statements leaves everything prepared or nothing" {
             open[i] = try db.prepare(sql);
             try testing.expectEqual(.row, try open[i].?.step());
         }
-        const prepared = if (db.prepareTransaction(xid)) |_| true else |_| false;
-        // As after a rollback, an open write may still end well.
-        for (&open) |*statement| if (statement.*) |*s| end(s) catch {};
-        // The transaction has ended, whatever the result.
+        if (writes > 0 or query) {
+            try testing.expectError(error.ObjectTransactionActive, db.prepareTransaction(xid));
+            try testing.expect(c.sqlite3_get_autocommit(db.sqlite_db.handle) == 0);
+        }
+        for (&open) |*statement| if (statement.*) |*s| try end(s);
+        _ = try db.prepareTransaction(xid);
         try testing.expect(c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
         var other = try Database.open(set.main);
         defer other.deinit();
         const listed = try other.preparedTransactions(allocator);
         defer allocator.free(listed);
-        try testing.expectEqual(@intFromBool(prepared), listed.len);
-        if (prepared) _ = try other.resolvePrepared(xid, .commit);
-        try testing.expectEqual(prepared, try set.has("a", 5));
-        try testing.expectEqual(prepared and writes > 0, try set.has("a", 10));
-        try testing.expectEqual(prepared and writes > 1, try set.has("a", 20));
+        try testing.expectEqual(1, listed.len);
+        _ = try other.resolvePrepared(xid, .commit);
+        try testing.expect(try set.has("a", 5));
+        try testing.expectEqual(writes > 0, try set.has("a", 10));
+        try testing.expectEqual(writes > 1, try set.has("a", 20));
         try db.exec("insert into a values (41, null)");
         try testing.expect(try set.has("a", 41));
     };

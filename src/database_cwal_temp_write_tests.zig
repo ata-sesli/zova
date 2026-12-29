@@ -3,7 +3,7 @@
 //! commit checks what was read, so the TEMP table kept rows of two moments,
 //! or of a commit whose writer died and that recovery rolled back. Such a
 //! statement reads as a query does. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

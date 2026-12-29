@@ -2,7 +2,7 @@
 //! `release` does what it does in plain SQLite, whatever names they repeat,
 //! and a release that is refused never lets a later commit report success
 //! for writes that are gone. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

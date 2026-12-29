@@ -3,7 +3,7 @@
 //! call fails with `Misuse` and changes nothing. What only reads goes on, and
 //! so do the functions of a query, except that they cannot start a savepoint on
 //! files outside a transaction (#878). On files, in a bound store and in memory.
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
