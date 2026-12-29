@@ -799,6 +799,9 @@ begins and keeps it until the transaction ends:
     release of the savepoint that started the transaction then return that
     error, and everything after them fails with `Conflict` until you roll back.
     So `begin()` right after `Busy` from `commit()` needs `rollback()` first.
+    After a commit over several files that failed on a disk error, `rollback()`
+    can wait up to the busy timeout while another handle writes to one of the
+    files.
     A commit that changed nothing can be tried again: with a deferred foreign
     key that is not satisfied, or while a write still has rows to return.
   - Only a transaction that you started waits for your rollback. After a Zova
