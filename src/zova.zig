@@ -1620,10 +1620,7 @@ pub const Database = struct {
                 var rows = loaded;
                 defer rows.deinit(std.heap.c_allocator);
                 for (rows.items) |row| try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, row.path, 0));
-            } else |err| switch (err) {
-                error.Corrupt => {},
-                else => return err,
-            }
+            } else |err| if (!mayBeTorn(err)) return err;
         }
         const dir = std.fs.path.dirname(path) orelse ".";
         for (members.items, 0..) |member, index| {
@@ -1653,6 +1650,13 @@ pub const Database = struct {
         }
     }
 
+    /// Whether main's database file, read without its WAL, can give `err`
+    /// because a checkpoint copied only some of its pages (#356, #908). The
+    /// open then finds out whether the file is damaged.
+    fn mayBeTorn(err: Error) bool {
+        return err == error.Corrupt or (err == error.BoundStoreInvalid and !cwal_set.mutated("stale-rows-refused"));
+    }
+
     /// Every member of a CWAL set is in WAL mode (#292, #293), and the
     /// engine would switch one that is not as it opens the set: refuse such
     /// a set first, reading each member's file header, which converts
@@ -1666,10 +1670,7 @@ pub const Database = struct {
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
         if (moves.len > 0) try store_routing.attachMoves(&db, path, moves);
-        var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| switch (err) {
-            error.Corrupt => return,
-            else => return err,
-        };
+        var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| return if (mayBeTorn(err)) {} else err;
         defer rows.deinit(std.heap.c_allocator);
         for (rows.items) |row| {
             if (!filesystem.canAccess(row.path, .{}) or try cwal_set.isProtected(row.path)) continue;

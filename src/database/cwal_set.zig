@@ -267,11 +267,15 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
     // Not through the index over the slots: an interrupted checkpoint can have
     // written only one of the two pages, and the index would then give a
     // store the slot of another one (#895). A row is whole on its own page.
+    // That page can be the one that was not written, and then has whatever it
+    // held before: `BoundStoreInvalid` for a row that is none (#908).
     var stmt = try db.prepare(if (mutated("rows-by-index")) "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot" else "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores not indexed order by slot");
     defer stmt.deinit();
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
         if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
+        if (bound_stores.StoreKind.fromRole(stmt.columnText(0)) == null or !bound_stores.isValidStoreName(stmt.columnText(1)) or
+            !isValidStoreId(stmt.columnText(4)) or !isValidStoreId(stmt.columnText(5))) return error.BoundStoreInvalid;
         var path_buffer: [max_path_bytes]u8 = undefined;
         const path = try store_routing.resolve(routing, .{
             .slot = @intCast(slot),
@@ -860,7 +864,7 @@ const Unlocked = struct {
         const routing = self.routing.?;
         const node = try store_routing.readNodeState(self.path);
         if (!node_state.same(if (node) |*n| n else null, routing.node)) return false;
-        var members = try listedMembers(self.path, routing);
+        var members = try listedMembers(self.path, routing, true);
         defer members.deinit();
         return members.same(self.members);
     }
@@ -982,8 +986,8 @@ fn failReading(comptime tag: []const u8) Error!void {
     }
 }
 
-/// Main's member list before the open.
-fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Error!Members {
+/// Main's member list before the open. `gated`: this open has the gate.
+fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing, gated: bool) Error!Members {
     return readMembers(path, routing) catch |err| switch (err) {
         // A crash during a checkpoint of main leaves its database file torn
         // until the next checkpoint. Open with main alone: an opener that
@@ -991,8 +995,28 @@ fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Erro
         // before recovery (`cwal.Conn.addWalListed`); another opener attaches
         // the page's members after the open (`reconcileOpen`).
         error.Corrupt => try mainOnly(path),
+        // The same, or main is damaged. To look at its WAL can keep another
+        // opener from recovering the set, so not without the gate: the open
+        // starts again with it (`Look.again`).
+        error.BoundStoreInvalid => if (gated and !try listDamaged(path) and !mutated("stale-rows-refused")) try mainOnly(path) else return err,
         else => return err,
     };
+}
+
+/// Whether main's store list is invalid with the commits in its WAL, too. An
+/// open that cannot tell goes on, and reports what it finds.
+fn listDamaged(path: [:0]const u8) Error!bool {
+    if (mutated("damaged-list-stale")) return false;
+    var db = openQuietly(path) catch |err| return if (err == error.NoMemory) err else false;
+    defer db.deinit();
+    var rows = bound_stores.loadBoundStoreRows(allocator, &db) catch |err| return switch (err) {
+        error.NoMemory => err,
+        else => err == error.BoundStoreInvalid,
+    };
+    defer rows.deinit(allocator);
+    const value = metadataValueAlloc(allocator, &db, pending_bind_key) catch |err| return if (err == error.NoMemory) err else false;
+    defer if (value) |v| allocator.free(v);
+    return if (value) |v| PendingBind.parse(v) == null else false;
 }
 
 /// How often a standby reader recovers again after finding itself alone
@@ -1097,7 +1121,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         // until its own handle has the set open (`recoverForReader`).
         var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
         defer if (recovery) |*applier| applier.close();
-        var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?);
+        var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?, look.gate >= 0);
         defer members.deinit();
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
