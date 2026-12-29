@@ -264,7 +264,10 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
     members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     if (!try tableExists(&db, "_zova_bound_stores")) return members;
-    var stmt = try db.prepare("select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot");
+    // Not through the index over the slots: an interrupted checkpoint can have
+    // written only one of the two pages, and the index would then give a
+    // store the slot of another one (#895). A row is whole on its own page.
+    var stmt = try db.prepare(if (mutated("rows-by-index")) "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot" else "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores not indexed order by slot");
     defer stmt.deinit();
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
@@ -2415,7 +2418,8 @@ fn readFileSlots(main_path: [:0]const u8) Error!u32 {
     defer db.deinit();
     var slots: u32 = 0;
     if (try tableExists(&db, "_zova_bound_stores")) {
-        var stmt = try db.prepare("select slot from _zova_bound_stores");
+        // The rows that `readMembers` would read.
+        var stmt = try db.prepare("select slot from _zova_bound_stores not indexed");
         defer stmt.deinit();
         while (try stmt.step() == .row) slots |= try slotBit(stmt.columnInt64(0));
     }

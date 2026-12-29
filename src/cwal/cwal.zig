@@ -353,6 +353,13 @@ pub const fault = struct {
     /// "live-main-unread" (and counts as unchanged).
     /// "relisted-unnamed" (a refusal does not name the store whose path is
     /// another one in main's WAL than in its file, #820).
+    /// The unbinds that main's file does not have yet (#895):
+    /// "rebound-store-refused" (a store that has another slot in main's WAL),
+    /// "listed-twice-refused" (or has both in main's file), "unlisted-counted"
+    /// (recovery takes a store that main no longer lists for a member),
+    /// "unlisted-lacks" (reads no marker of it, but expects its commits),
+    /// "unlisted-attached" (the open attaches it) and "rows-by-index" (the
+    /// rows are read through their index, a page of its own).
     /// "recovered-once" (recovery does not look
     /// at the commits under those that it dropped, #630),
     /// "recovered-under-main-only" (only if it dropped one of main). Before a removal of
@@ -5338,6 +5345,18 @@ pub const Conn = struct {
         conn.db = db;
         conn.traces_statements = c.sqlite3_compileoption_used("USE_FCNTL_TRACE") != 0 and !fault.mutated("no-statement-trace");
         _ = c.sqlite3_busy_timeout(db, options.busy_timeout_ms);
+        // A store that main no longer lists, or whose name another one has in
+        // main's file, which a checkpoint that died left half old: that name
+        // can be another store's by now (#895). As if it was attached, and
+        // then detached by the refresh that ends the open, which also attaches
+        // a store that main does list.
+        var left = conn.unlisted();
+        for (1..max_members) |i| for (1..i) |j| {
+            if ((conn.present & ~left) & slotBit(i) != 0 and conn.has(j) and left & slotBit(j) == 0 and std.mem.eql(u8, conn.schemas[i], conn.schemas[j])) left |= slotBit(i);
+        };
+        if (fault.mutated("unlisted-attached")) left = 0;
+        conn.present &= ~left;
+        errdefer conn.present |= left;
         for (0..max_members) |i| {
             if (i == 0 or !conn.has(i)) continue;
             var sql_buf: [1200]u8 = undefined;
@@ -5385,6 +5404,13 @@ pub const Conn = struct {
                 if (conn.member_db[i] == null) return error.ProtocolViolation;
                 try conn.pinMapped(i);
             }
+        }
+        for (1..max_members) |i| {
+            if (left & slotBit(i) == 0) continue;
+            conn.log("member {d} not attached: main does not list it", .{i});
+            // Another set's claim, by the store's record, stays that set's.
+            conn.forgetMember(i, if (conn.unrecorded & slotBit(i) != 0) .release else .until_checkpoint);
+            conn.unrecorded &= ~slotBit(i);
         }
     }
 
@@ -6882,8 +6908,18 @@ pub const Conn = struct {
             }
             for (0..i) |j| {
                 if (!conn.has(j)) continue;
-                if (std.mem.eql(u8, conn.paths[i], conn.paths[j])) return error.ProtocolViolation;
-                if (ids[i] != null and ids[j] != null and ids[i].?.same(ids[j].?)) return error.ProtocolViolation;
+                const same_file = ids[i] != null and ids[j] != null and ids[i].?.same(ids[j].?);
+                if (!same_file and !std.mem.eql(u8, conn.paths[i], conn.paths[j])) continue;
+                // A checkpoint of main that died can leave both the slot that
+                // an unbind freed and the one that a later bind took in the
+                // file (#895). Main's WAL still has every page of it, and says
+                // which slot counts: `addWalListed`, or a refresh.
+                if (j == 0 or !conn.keepsWalFrames(0) or fault.mutated("listed-twice-refused")) return error.ProtocolViolation;
+                const old = if (conn.pending & slotBit(j) != 0) j else i;
+                conn.log("slot {d}: main's file lists {s} twice", .{ old, conn.paths[old] });
+                conn.forgetMember(old, .release);
+                ids[old] = null;
+                if (old == i) break;
             }
         }
         for (ids) |id| {
@@ -7342,8 +7378,8 @@ pub const Conn = struct {
         const id = try conn.identity();
         defer allocator.free(id);
         for (1..max_members) |s| {
-            // Main no longer listed it.
-            if (conn.unrecorded & slotBit(s) == 0 or conn.own_fd[s] < 0) continue;
+            // Main no longer lists it.
+            if (conn.unrecorded & ~conn.unlisted() & slotBit(s) == 0 or conn.own_fd[s] < 0) continue;
             try writeOwner(conn.own_fd[s], conn.paths[s], id);
             conn.unrecorded &= ~slotBit(s);
         }
@@ -7514,6 +7550,11 @@ pub const Conn = struct {
     /// no marker of a present member names takes no part in a decision.
     /// One that does not exist holds no frame and is skipped, as is one
     /// another set owns; recovery refuses if a marker names it.
+    ///
+    /// A store can be in another slot in main's file than in its WAL, if it
+    /// was unbound and bound again since the last checkpoint of main (#895).
+    /// The WAL's slot counts: a bind writes its first commit after the unbind
+    /// is whole on every member, so no recovery brings the old slot back.
     fn addWalListed(conn: *Conn, owners: *[max_members]?*c.sqlite3) Error!void {
         const resolver = conn.resolver orelse return;
         if (fault.mutated("no-wal-listing")) return;
@@ -7550,11 +7591,25 @@ pub const Conn = struct {
                 }
                 return error.ProtocolViolation;
             }
+            const file = fileId(path.ptr);
+            var head: ?ShmHead = null;
             for (0..max_members) |j| {
-                if (conn.has(j) and std.mem.eql(u8, conn.paths[j], path)) return error.ProtocolViolation;
+                if (!conn.has(j)) continue;
+                const same_file = file != null and conn.member_id[j] != null and file.?.same(conn.member_id[j].?);
+                if (!same_file and !std.mem.eql(u8, conn.paths[j], path)) continue;
+                // Unbound and bound again (#895): main's file still has the
+                // slot that the unbind freed.
+                if (conn.unlisted() & slotBit(j) == 0 or fault.mutated("rebound-store-refused")) return error.ProtocolViolation;
+                if (file == null) continue;
+                conn.log("slot {d}: {s} is in slot {d} in main's WAL", .{ j, path, s });
+                head = conn.shm_heads[j];
+                if (owners[j]) |owner| _ = c.sqlite3_close(owner);
+                owners[j] = null;
+                conn.unrecorded &= ~slotBit(j);
+                conn.changed &= ~slotBit(j);
+                conn.forgetMember(j, .release);
             }
-            const file = fileId(path.ptr) orelse continue;
-            if (file.links > 1) continue;
+            if (file == null or file.?.links > 1) continue;
             const row = listing.pending & slotBit(s) == 0;
             var refused: Refused = .busy;
             const fd = conn.acquireMember(path, id, if (row) .{ .row = .{ .binding = listing.bindings[s], .deferred = true } } else .key, &refused) catch |err| {
@@ -7583,16 +7638,25 @@ pub const Conn = struct {
             listing.paths[s] = null;
             listing.schemas[s] = null;
             conn.own_fd[s] = fd;
-            conn.member_id[s] = file;
+            conn.member_id[s] = file.?;
             conn.present |= slotBit(s);
             if (listing.pending & slotBit(s) != 0) conn.pending |= slotBit(s);
             if (fault.mutated("no-repair-lock")) {
                 conn.shm_heads[s] = readShmHead(conn.paths[s]);
             } else if (try conn.ownMemberLogged(s)) |owner| {
                 owners[s] = owner;
-                conn.shm_heads[s] = readShmHead(conn.paths[s]);
+                // The late-alone path read it before SQLite mapped the -shm.
+                conn.shm_heads[s] = head orelse readShmHead(conn.paths[s]);
             }
         }
+    }
+
+    /// The members that main, read through its WAL, no longer lists: their
+    /// unbind is not in its database file yet. Only while the set is opened.
+    /// A standby's members are those of its apply record.
+    fn unlisted(conn: *const Conn) u32 {
+        if (conn.replica) return 0;
+        return conn.present & ~((conn.wal_listed orelse return 0) | 1);
     }
 
     /// With `-alive` held exclusively (no other handle has the set open):
@@ -8092,6 +8156,14 @@ pub const Conn = struct {
                 return conn.refuseRecovery("a store's marker was reset by another set's bind", max_txn.*);
             }
         }
+        // A store that main no longer lists is no member (#895): the unbind
+        // renewed every marker that named it, and its own can name stores
+        // that were unbound after it. It lacks no commit either. If the unbind
+        // is torn, the next pass lists the store again, once it is cut.
+        const members = if (fault.mutated("unlisted-counted") or fault.mutated("unlisted-lacks")) conn.present else conn.present & ~conn.unlisted();
+        if (fault.mutated("unlisted-lacks")) for (&markers, 0..) |*marker, i| {
+            if (conn.unlisted() & slotBit(i) != 0) marker.* = .{};
+        };
         var fds: [max_members]c_int = @splat(-1);
         defer for (fds) |fd| {
             if (fd >= 0) os.close(fd);
@@ -8103,13 +8175,13 @@ pub const Conn = struct {
             // The newest number not yet handled.
             var n: u64 = 0;
             for (0..max_members) |i| {
-                if (conn.has(i) and done & slotBit(i) == 0 and markers[i].txn > n) n = markers[i].txn;
+                if (members & ~done & slotBit(i) != 0 and markers[i].txn > n) n = markers[i].txn;
             }
             if (n == 0) break;
             var holders: u32 = 0;
             var mask: u32 = 0;
             for (0..max_members) |i| {
-                if (!conn.has(i) or markers[i].txn != n) continue;
+                if (members & slotBit(i) == 0 or markers[i].txn != n) continue;
                 // Marker numbers are unique: every member with this number
                 // carries the same member set.
                 if (holders != 0 and markers[i].mask != mask) return conn.refuseRecovery("markers disagree", n);
@@ -8122,7 +8194,7 @@ pub const Conn = struct {
             const taken = if (holders == 1) mask & conn.taken else 0;
             // The members whose files can tell whether they have the commit.
             const needed = mask & ~taken & ~lost;
-            if (needed & ~conn.present != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
+            if (needed & ~members != 0 and mask & holders == holders and fds[0] >= 0 and !fault.mutated("torn-list-kept")) {
                 conn.log("marker {d} names a store that a torn commit of main may have unlisted", .{n});
                 break;
             }
@@ -8133,8 +8205,8 @@ pub const Conn = struct {
                 elsewhere.set(conn.elsewhere[@ctz(needed & conn.owned_elsewhere)].?);
                 return error.MemberOwned;
             }
-            if (mask & holders != holders or needed & ~conn.present != 0) {
-                recovery_absent = needed & ~conn.present;
+            if (mask & holders != holders or needed & ~members != 0) {
+                recovery_absent = needed & ~members;
                 return conn.refuseRecovery("marker outside its member set", n);
             }
             var torn = taken != 0;
