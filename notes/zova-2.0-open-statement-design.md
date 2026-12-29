@@ -665,6 +665,16 @@ failed.
 | The caller's own `rollback` beside open writes | the writes end with ok, SQLite's rule | the same |
 | `or rollback`, `RAISE(ROLLBACK)` beside open writes, outside a transaction | on files the first says `Conflict`, the second ok | both `Conflict` (decision 1) |
 
+Two points about notifications came out of the check of the finished code (#879):
+
+- What marks the open writes as lost also tells the notifications. A `begin()`
+  or a blob that runs out of memory beside open writes ends no statement, so
+  nothing else drops the messages of the lost rows.
+- A write that has ended well in the function of another write is no part of
+  that one, since the function cannot have started it there. Beside an open
+  query on files, a failure of the calling write takes back only its own rows,
+  and so only its own messages. In every other case it takes back both.
+
 ## D4. Savepoints of open writes
 
 Built on branch 21e0ad86 and kept from it. The database engine numbers the
@@ -950,6 +960,13 @@ The user decided these on 2026-12-28 ("Approve all four", for 1, 2, 4 and 5):
    the opposite today for "a statement that ends the transaction itself", so that
    sentence changes. A program that calls `begin()` again after `Busy`, without
    `rollback()`, gets `Conflict` from it.
+
+7. **A savepoint in a function that a query calls, on files, with no transaction
+   open** (#878). It lies in the query's own read and is gone when the query
+   ends. **`savepoint` as a call and as SQL text fails with `Misuse`,** also if the
+   function would release it itself ("Yes, accept it"). `withSavepoint` always
+   ends its savepoint and stays allowed, and so do savepoints inside it and
+   those of Zova's own calls.
 
 The former question 3 of the first half (`rollback to` in a function of a write)
 is answered by the refusal.
