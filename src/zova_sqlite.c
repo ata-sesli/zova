@@ -795,12 +795,11 @@ static void zovaRollbackAll(sqlite3 *db){
 
 /* A write with rows left to return has made all its changes: a RETURNING
 ** statement does so in its first step, and later steps read a temporary
-** table. S4 item 27. Its savepoint must not stay open while another write
-** runs (#841). SQLite numbers these savepoints in the order in which they
-** open, and closes a savepoint together with every later one, so an earlier
-** write that ended first closed the later write's savepoint, and its number
-** then belonged to other rows. So the statement gives its savepoint up. When
-** that fails, the transaction goes, as at the end of a statement.
+** table. S4 item 27. So it no longer needs its savepoint, and gives it up
+** before another write runs (#841). Savepoints are numbered in the order in
+** which they open, and closing one closes every later one, so writes that end
+** in any order must not have one open each. When giving it up fails, the
+** transaction goes, as at the end of a statement.
 **
 ** From then on nothing can undo this statement alone. If it still fails, as
 ** without the memory for a row, the transaction has to go: without a statement
@@ -838,11 +837,11 @@ static int zovaGiveUpSavepoints(sqlite3 *db, int late){
   return rc;
 }
 
-/* `p`, a write with rows left to return, has lost what it wrote. SQLite would
-** let it return its rows and end well. Instead it fails at its next step
-** (`zova_step`) or when it ends, without undoing what was written since
-** (`OE_Fail`). S4 item 28. A statement that is no INSERT, UPDATE or DELETE has
-** nothing to lose: some PRAGMAs return rows and count as writes. */
+/* `p`, a write with rows left to return, has lost what it wrote, so it must
+** not end well: it fails at its next step (`zova_step`) or when it ends,
+** without undoing what was written since (`OE_Fail`). S4 item 28. A statement
+** that is no INSERT, UPDATE or DELETE has nothing to lose: some PRAGMAs return
+** rows and count as writes. */
 static void zovaWriteLost(Vdbe *p){
   if( p->eVdbeState!=VDBE_RUN_STATE || !p->pResultRow || p->readOnly || !p->changeCntOn || p->rc!=SQLITE_OK ) return;
   p->rc = SQLITE_ABORT_ROLLBACK;
@@ -882,16 +881,15 @@ int zova_failed_keeping(sqlite3_stmt *pStmt){
 }
 
 /* Everything was rolled back while a write waits for a function that it calls
-** (#859). SQLite would let that write go on: it opens its tables again, writes
-** the rest of its rows and commits them. So it is stopped: it fails where it
-** next opens a table or uses a cursor, and with autocommit off it commits
-** nothing where it does neither. What it could still change is left out: FTS5
-** would keep the terms of an updated row in memory until the next commit, and
-** CREATE TABLE AS SELECT, CREATE INDEX and REINDEX change a page without a
-** cursor, which has no transaction any more. The statement is prepared again
-** before its next run. The caller owes the rollback, which switches autocommit
-** on again, until the write has ended. S4 item 29. It needs no memory and
-** cannot fail. */
+** (#859). None of its rows may be saved then, also none that it would still
+** write, so it is stopped: it fails where it next opens a table or uses a
+** cursor, and with autocommit off it commits nothing where it does neither.
+** What it could still change is left out: FTS5 would keep the terms of an
+** updated row in memory until the next commit, and CREATE TABLE AS SELECT,
+** CREATE INDEX and REINDEX change a page without a cursor, which has no
+** transaction any more. The statement is prepared again before its next run.
+** The caller owes the rollback, which switches autocommit on again, until the
+** write has ended. S4 item 29. It needs no memory and cannot fail. */
 void zova_stop_writes(sqlite3 *db){
   Vdbe *p;
   sqlite3_mutex_enter(db->mutex);
@@ -958,11 +956,10 @@ int zova_is_writing(sqlite3 *db){
 **   a transaction starts (#841);
 ** - an open write fails once a failure has rolled back what it wrote. A
 **   constraint (`ON CONFLICT ROLLBACK`) is not one: that rule is the caller's;
-** - a BEGIN keeps the number of open statement savepoints (#839). SQLite sets
-**   it to 0 there, also while a statement in autocommit mode has one open.
-**   That statement's savepoint would then stay behind, and a later statement
-**   of the transaction would take it for its own: undoing that statement would
-**   undo everything written since the first one.
+** - a BEGIN keeps the number of open statement savepoints (#839), so that a
+**   statement in autocommit mode that is still open closes its own when it
+**   ends, and undoing a later statement of the transaction undoes only that
+**   one. S4 item 26.
 **
 ** Every statement that the application or a plugin runs, and every BEGIN,
 ** SAVEPOINT and COMMIT of Zova's own, comes through here or `zova_exec`. The
@@ -1027,17 +1024,25 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
 }
 
 /* `sqlite3_exec` without a callback, each statement run by `zova_step`. The
-** error message is the connection's. */
+** error message is the connection's. `zova_step` can fail when the statement
+** itself did not: an open write's savepoint did not close, and everything is
+** rolled back. Finalizing the statement does not report that. For a test,
+** `keep` 4 drops that error. */
 int zova_exec(sqlite3 *db, const char *zSql, int keep){
   int rc = SQLITE_OK;
+  int stepped;
   sqlite3_mutex_enter(sqlite3_db_mutex(db));
   while( rc==SQLITE_OK && zSql[0] ){
     sqlite3_stmt *pStmt = 0;
     rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zSql);
     /* No statement: a comment or white space. */
     if( rc!=SQLITE_OK || pStmt==0 ) continue;
-    while( zova_step(pStmt, keep)==SQLITE_ROW ){}
+    do{ stepped = zova_step(pStmt, keep); }while( stepped==SQLITE_ROW );
     rc = sqlite3_finalize(pStmt);
+    if( rc==SQLITE_OK && stepped!=SQLITE_DONE && keep!=4 ){
+      rc = stepped;
+      sqlite3Error(db, rc);
+    }
   }
   sqlite3_mutex_leave(sqlite3_db_mutex(db));
   return rc;

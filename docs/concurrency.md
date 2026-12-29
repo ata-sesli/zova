@@ -817,8 +817,8 @@ begins and keeps it until the transaction ends:
     each call there. Only a write that still has rows to return differs: it
     fails with an SQL error at its next step, or when you close it, because
     what it wrote is gone. After `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK`
-    or `RAISE(ROLLBACK)` it reports success there, as in SQLite, although what
-    it wrote is gone too.
+    or `RAISE(ROLLBACK)`, which ask for the rollback, it reports success there,
+    and what it wrote is gone too.
 - **A refused release.** Releasing the savepoint that started the transaction
   commits it, and that commit can be refused, for example with `Busy`,
   `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign
@@ -1014,9 +1014,9 @@ transaction. Outside one, on any database:
   rolls everything back.
   A constraint can undo a write that has ended too. If an SQL function that a
   write calls finishes another open write, and the calling write then fails with
-  a constraint error, SQLite undoes both, although the first one reported
-  success. This happens outside a transaction, and on database files only while
-  no query is open.
+  a constraint error, both are undone, also the one that has reported success.
+  This happens outside a transaction, and on database files only while no query
+  is open.
 - **An SQL function that a write calls cannot write.** While an `INSERT`,
   `UPDATE`, `DELETE` or another write runs, a function of yours that it calls,
   also through a trigger, may read and calculate. On the same handle, every

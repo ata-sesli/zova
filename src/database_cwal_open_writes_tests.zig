@@ -668,7 +668,7 @@ fn undone(place: Place, late: Late, around: Around, inside: bool) !bool {
         .reset => write.reset(),
         .finalize => write.finalize(),
     };
-    _ = c.sqlite3_hard_heap_limit64(0);
+    noMemoryLimit();
     try std.testing.expectError(error.NoMemory, failed);
     if (late != .finalize) try write.finalize();
 
@@ -747,7 +747,7 @@ fn lossTold(place: Place, inside: bool, close_early: bool, write_after: bool) !b
     var failing = try db.prepare("insert into other values (90 + 0 * length(randomblob(100000)))");
     _ = c.sqlite3_hard_heap_limit64(1);
     const failed = failing.step();
-    _ = c.sqlite3_hard_heap_limit64(0);
+    noMemoryLimit();
     try std.testing.expectError(error.NoMemory, failed);
     try failing.finalize();
     if (write_after and !inside) try case.run("insert into @ values (40, 1)");
@@ -767,6 +767,13 @@ fn lossTold(place: Place, inside: bool, close_early: bool, write_after: bool) !b
     try case.run("insert into @ values (50, 1)");
     try db.commit();
     return if (end) false else |err| err == @as(anyerror, if (place == .memory) error.SqliteError else error.Conflict);
+}
+
+/// Setting the hard limit lowers the soft one too, which would then keep the
+/// page cache of every later test empty.
+fn noMemoryLimit() void {
+    _ = c.sqlite3_hard_heap_limit64(0);
+    _ = c.sqlite3_soft_heap_limit64(0);
 }
 
 fn hiddenLosses() !usize {
@@ -798,7 +805,7 @@ test "#841: a lost write takes nothing from the transaction that follows" {
         var failing = try db.prepare("insert into other values (90 + 0 * length(randomblob(100000)))");
         _ = c.sqlite3_hard_heap_limit64(1);
         const failed = failing.step();
-        _ = c.sqlite3_hard_heap_limit64(0);
+        noMemoryLimit();
         try std.testing.expectError(error.NoMemory, failed);
         try failing.finalize();
         db.rollback() catch {};

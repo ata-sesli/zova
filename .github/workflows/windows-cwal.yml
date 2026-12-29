@@ -60,7 +60,7 @@ jobs:
         # suite is short.
         suite:
           - { name: membership crash 1, steps: test-cwal-membership-1 }
-          - { name: membership crash 2, steps: test-cwal-membership-2 }
+          - { name: membership crash 2, steps: test-cwal-membership-2 test-cwal-membership-3 }
           - { name: replication crash 1, steps: test-replication-crash-1 }
           - { name: replication crash 2 and online index crash, steps: test-replication-crash-2 test-online-index-crash }
           - { name: replication crash 3, steps: test-replication-crash-3 }

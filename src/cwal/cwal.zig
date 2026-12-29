@@ -6549,7 +6549,7 @@ pub const Conn = struct {
 
     /// The mutations that `zova_step` has.
     fn keepsSavepoints() c_int {
-        return if (fault.mutated("open-write-savepoint-kept")) 1 else if (fault.mutated("open-write-fails-alone")) 2 else 0;
+        return if (fault.mutated("open-write-savepoint-kept")) 1 else if (fault.mutated("open-write-fails-alone")) 2 else if (fault.mutated("begin-failure-dropped")) 4 else 0;
     }
 
     /// Run `sql`. A failure the gate or the commit hook caused returns its

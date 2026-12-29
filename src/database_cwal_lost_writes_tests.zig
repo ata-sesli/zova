@@ -727,8 +727,9 @@ test "withSavepoint leaves the caller's savepoint of the same name alone" {
 
 const Part = enum { insert, returning, trigger, beside_open_write };
 
-/// R-Tree goes on after a read of its own that failed and rolled everything
-/// back: the rows from before it are gone, the ones after it are saved.
+/// A read of an R-Tree's inside the write fails and rolls everything back, and
+/// the write is not told: the rows from before it are gone, the ones after it
+/// are saved.
 fn partIsLost(part: Part) !void {
     var partly: usize = 0;
     for ([_][:0]const u8{ "read-db", "read-wal" }) |tag| {

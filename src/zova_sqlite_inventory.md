@@ -66,7 +66,7 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3CloseSavepoints` | 188558 | `zova_rollback`: forget the open savepoints |
 | `sqlite3OomClear` | 32331 | `zova_rollback`: clear a failed allocation, as the end of an API call does, but keep the error that the application can read |
 | `sqlite3VdbeCloseStatement(p, SAVEPOINT_RELEASE)` | 91139 | `zova_step` (#841, S4 item 27): close an open write's savepoint in the b-trees and virtual tables |
-| `sqlite3Error` | 36518 | `zova_step`: the error of a savepoint that could not be closed |
+| `sqlite3Error` | 36518 | `zova_step`, `zova_exec`: the error of a savepoint that could not be closed |
 | `sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, n)` | 162994 | `zova_savepoint_writes` (#844, S4 item 30): tell the virtual tables about a savepoint |
 | `sqlite3BtreeBeginStmt` | 77812 | `zova_savepoint_writes`: open a write's savepoint in a b-tree |
 

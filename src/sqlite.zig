@@ -877,9 +877,10 @@ fn reprepares(statement: *c.sqlite3_stmt) c_int {
     return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_REPREPARE, 0);
 }
 
-/// SQLite rolls back on `handle`. A write that is being stepped may not hear
-/// of it: the statements of SQLite's own modules run inside it, and R-Tree
-/// goes on after one that failed and rolled everything back.
+/// Everything on `handle` is rolled back. Each write that is being stepped
+/// notes it, so that it cannot report success for rows that are gone: the
+/// rollback may come from a statement inside it whose error it is not told,
+/// such as a read of an R-Tree's.
 pub fn rolledBackInStep(handle: *c.sqlite3) void {
     var at = running;
     while (at) |r| : (at = r.outer) {
