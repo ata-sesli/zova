@@ -126,6 +126,9 @@ pub const Mutation = enum {
     vtab_triggers,
     /// `no-poison`: a failed flush leaves the transaction able to commit.
     no_poison,
+    /// `poison-outlives`: a failed flush whose transaction SQLite rolled
+    /// back refuses the next one too.
+    poison_outlives,
     /// `no-read-flush`: reads inside the writing transaction do not flush.
     no_read_flush,
     /// `alias-count`: every key that names a log row moves it, also keys
@@ -530,14 +533,19 @@ pub const Registry = struct {
             defer self.flushing = false;
             try exec(self.db, "savepoint _zova_ct_flush");
             self.write(acc, 0) catch |err| {
-                exec(self.db, "rollback to _zova_ct_flush; release _zova_ct_flush") catch {
-                    self.poisoned = true;
-                };
+                exec(self.db, "rollback to _zova_ct_flush; release _zova_ct_flush") catch self.poison();
                 return err;
             };
             try exec(self.db, "release _zova_ct_flush");
             self.forget(acc);
         }
+    }
+
+    /// Refuse the rest of the transaction. If SQLite has rolled it back whole
+    /// for the failure, `end` has already run for it, and the next one starts
+    /// clean (#849).
+    fn poison(self: *Registry) void {
+        if (c.sqlite3_txn_state(self.db, "main") == c.SQLITE_TXN_WRITE or self.mutation == .poison_outlives) self.poisoned = true;
     }
 
     /// Flush the keys from `from` and forget the innermost level's.
@@ -547,7 +555,7 @@ pub const Registry = struct {
         self.flushing = true;
         defer self.flushing = false;
         self.write(acc, from.keys) catch |err| {
-            if (self.mutation != .no_poison) self.poisoned = true;
+            if (self.mutation != .no_poison) self.poison();
             return err;
         };
         self.forget(acc);
@@ -1362,7 +1370,7 @@ fn sync(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
             reg.flushing = true;
             defer reg.flushing = false;
             reg.write(acc, 0) catch |err| {
-                if (reg.mutation != .no_poison) reg.poisoned = true;
+                if (reg.mutation != .no_poison) reg.poison();
                 return t.flushFailed(err);
             };
             return c.SQLITE_OK;

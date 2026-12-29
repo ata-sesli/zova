@@ -564,3 +564,161 @@ test "a failed allocation leaves no half of a call and no open transaction (#837
 test "a failed allocation leaves no half of a call in a set of four files (#837)" {
     try sweepSet(true);
 }
+
+/// The calls that run statements on SQLite itself inside the caller's
+/// transaction (#849).
+const RawCall = enum {
+    page,
+    outcome,
+    prepare,
+
+    fn run(call: RawCall, db: *Database) !void {
+        switch (call) {
+            .page => {
+                var page = try db.readTrackingPage(allocator, "t", "c", null, .{});
+                page.deinit();
+            },
+            .outcome => _ = try db.recordedPreparedOutcome(@splat(1)),
+            .prepare => _ = try db.prepareTransaction(@splat(1)),
+        }
+    }
+};
+
+const Place = enum { one_file, with_store, in_memory };
+
+/// Every allocation and interrupt of `call` fails once. Returns how often
+/// SQLite ended the caller's transaction for it.
+fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
+    try memory.install();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+    const main = if (place == .in_memory) ":memory:" else try test_support.testingDbPath(&buffers[0], &tmp.sub_path, "raw.zova");
+    var a = try Database.create(main);
+    defer a.deinit();
+    try a.exec("create table t(id integer primary key, x); create table p(id integer primary key, x)");
+    try a.trackTable("t", .{ .keys = 1_000_000, .bytes = 1_000_000_000 });
+    _ = try a.registerTrackingConsumer("t", "c", .{});
+    if (place == .with_store) _ = try a.splitObjectStore(try test_support.testingDbPath(&buffers[1], &tmp.sub_path, "store.zova"));
+    var other: ?Database = if (place == .in_memory) null else try Database.open(main);
+    defer if (other) |*b| b.deinit();
+    const b = if (other) |*b| b else &a;
+
+    var ended: usize = 0;
+    var at: usize = 1;
+    while (true) : (at += 1) {
+        const table = if (at % 2 == 0) "t" else "p";
+        errdefer std.debug.print("^ {t} {t} {t} at {d}, then {s}\n", .{ call, place, failures, at, table });
+        var buffer: [64]u8 = undefined;
+        const next = try std.fmt.bufPrintSentinel(&buffer, "insert into {s} values (9, 1)", .{table}, 0);
+        if (call == .prepare) try a.beginPreparable(.{ .writes = &.{.main} }) else try a.begin();
+        try a.exec("insert into t values (1, 1), (2, 1), (3, 1)");
+        const case: Case = .{ .call = nothing, .around = .none, .at = at, .failures = failures };
+        Sweep.arm(&a, case);
+        const result: anyerror!void = call.run(&a);
+        const points = if (failures == .interrupt) interrupt.count else memory.count;
+        Sweep.disarm();
+        const failed = std.meta.isError(result);
+        const gone = c.sqlite3_get_autocommit(a.sqlite_db.handle) != 0;
+        if (gone and failed) ended += 1;
+        if (call == .prepare) {
+            // It ends the transaction whatever its result: nothing is
+            // refused after it, and no file stays reserved.
+            try std.testing.expect(gone);
+            const listed = try b.preparedTransactions(allocator);
+            defer allocator.free(listed);
+            if (!failed) try std.testing.expectEqual(1, listed.len);
+            if (listed.len != 0) _ = try b.resolvePrepared(@splat(1), .abort);
+            try b.exec("insert into p values (5, 1)");
+            try a.exec(next);
+            try std.testing.expectEqual(0, try test_support.testingCount(b, "select count(*) from t where id < 5"));
+            _ = try b.forgetPrepared(@splat(1));
+        } else if (gone and place == .in_memory) {
+            // SQLite's rule: the next write is saved by itself.
+            try a.exec(next);
+            try std.testing.expectError(error.SqliteError, a.commit());
+            try std.testing.expectEqual(0, try test_support.testingCount(b, "select count(*) from t where id < 5"));
+        } else if (gone) {
+            try std.testing.expect(failed);
+            try b.exec("insert into p values (5, 1)");
+            try std.testing.expectError(error.Conflict, a.exec(next));
+            try std.testing.expectError(error.Conflict, call.run(&a));
+            try std.testing.expectError(error.Conflict, a.commit());
+            try std.testing.expectEqual(0, try test_support.testingCount(b, "select (select count(*) from t) + (select count(*) from p where id = 9)"));
+            try a.rollback();
+        } else {
+            const end: anyerror!void = if (a.exec(next)) |_| a.commit() else |err| err;
+            if (!failed) try end;
+            const saved: i64 = if (std.meta.isError(end)) 0 else 4;
+            try std.testing.expectEqual(saved, try test_support.testingCount(b, "select (select count(*) from t) + (select count(*) from p)"));
+            if (c.sqlite3_get_autocommit(a.sqlite_db.handle) == 0) try a.rollback();
+        }
+        // Nothing of the failure is left in the next transaction.
+        try a.begin();
+        try a.exec("delete from t; delete from p; insert into t values (7, 1)");
+        if (call != .prepare) try call.run(&a);
+        try a.exec("delete from t");
+        try a.commit();
+        if (at > points) return ended;
+    }
+}
+
+test "a call that runs its own statements leaves no half of a transaction without memory (#849)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]RawCall{ .page, .prepare }) |call| {
+        var ended: usize = 0;
+        for (std.enums.values(Place)) |place| {
+            // An in-memory database has no prepared transactions.
+            if (call == .prepare and place == .in_memory) continue;
+            for (std.enums.values(Failures)) |failures| {
+                ended += try sweepRawCall(call, place, failures);
+            }
+        }
+        try std.testing.expect(ended != 0);
+    }
+    for (std.enums.values(Place)) |place| for (std.enums.values(Failures)) |failures| {
+        _ = try sweepRawCall(.outcome, place, failures);
+    };
+}
+
+test "a tracking status without memory or interrupted frees everything once (#867)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try memory.install();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][:0]const u8{ ":memory:", try test_support.testingDbPath(&buffer, &tmp.sub_path, "status.zova") }) |path| {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table t(id integer primary key, x)");
+        try db.trackTable("t", .{ .keys = 1_000_000, .bytes = 1_000_000_000 });
+        _ = try db.registerTrackingConsumer("t", "a", .{});
+        _ = try db.registerTrackingConsumer("t", "b", .{});
+        try db.exec("insert into t values (1, 1), (2, 1)");
+        // This one reports memory that is freed twice or not at all.
+        const own = db.tracker.?.allocator;
+        defer db.tracker.?.allocator = own;
+        db.tracker.?.allocator = allocator;
+        for (std.enums.values(Failures)) |failures| {
+            var failed: usize = 0;
+            var at: usize = 1;
+            while (true) : (at += 1) {
+                errdefer std.debug.print("^ {s} {t} at {d}\n", .{ path, failures, at });
+                Sweep.arm(&db, .{ .call = nothing, .around = .none, .at = at, .failures = failures });
+                const result = db.trackingStatus(allocator, "t", .{ .physical_pages = true });
+                const points = if (failures == .interrupt) interrupt.count else memory.count;
+                Sweep.disarm();
+                if (result) |st| {
+                    var status = st;
+                    status.deinit(allocator);
+                } else |_| failed += 1;
+                var status = try db.trackingStatus(allocator, "t", .{ .physical_pages = true });
+                defer status.deinit(allocator);
+                try std.testing.expectEqualStrings("t", status.name.?);
+                try std.testing.expectEqual(2, status.consumers.len);
+                if (at > points) break;
+            }
+            try std.testing.expect(failed != 0);
+        }
+    }
+}

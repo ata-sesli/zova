@@ -610,6 +610,25 @@ rule zig/savepoint-level-unsigned for zig {
   }
 }
 
+# #849: a call ran statements on SQLite itself inside the caller's transaction. A
+# disk error in one ended the transaction, the files stayed reserved, and the
+# caller's next write was saved alone.
+rule zig/raw-call-drops-transaction for zig {
+  summary "A raw statement in the caller's transaction, and no look at whether it ended"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(cwal_set\\.recordedOutcome|acc\\.flushPending)$"
+  where group lacks any {
+    code(db, open) `db.afterRaw(open)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "If the statement ends the caller's transaction, what follows is saved without what came before; take `beforeRaw` first and call `afterRaw` on an error"
+    evidence "a raw call without `afterRaw`"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -884,6 +903,14 @@ test zig/savepoint-level-unsigned "reports a converted level" {
   expect findings 1
 }
 test zig/savepoint-level-unsigned "accepts a signed level" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-call-drops-transaction "reports raw calls that ignore the transaction" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/raw-call-drops-transaction "accepts raw calls that look at it" {
   input "fixtures/good.zig"
   expect findings 0
 }

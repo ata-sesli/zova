@@ -494,7 +494,10 @@ export class Database {
    * Read the changes after `cursor` (unset: after the consumer's acknowledged
    * revision) in one snapshot: the open transaction's, or a read transaction
    * of its own. A cursor from before an untrack and track, a reset or a new
-   * registration throws `ZOVA_TRACKING_INCARNATION_CHANGED`.
+   * registration throws `ZOVA_TRACKING_INCARNATION_CHANGED`. In an open
+   * transaction that changed tracked rows, a failure such as a disk error can
+   * end that transaction: then every call throws `ZOVA_CONFLICT` until
+   * `rollback()`.
    */
   readTrackingPage(
     table: string,

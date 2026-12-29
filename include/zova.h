@@ -2021,7 +2021,8 @@ typedef struct zova_tracking_page {
 /* Read the changes after cursor (NULL: after the consumer's acknowledged
  * revision). In an open transaction the page reads its snapshot; otherwise a
  * read transaction of its own. limit: entries, 0: 1000. keys_only: 1 reads
- * no rows. */
+ * no rows. In an open transaction that changed tracked rows, a failure such
+ * as a disk error can end that transaction: see ZOVA_CONFLICT. */
 typedef struct zova_database_read_tracking_page_request {
     zova_database *db;
     const char *table;
