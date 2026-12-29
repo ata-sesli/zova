@@ -202,6 +202,12 @@ fn flushUnseen(self: *Tracker) Error!void {
     self.acc.flushPending() catch return error.SqliteError;
 }
 
+fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}
+
 fn stepOnce(self: *Statement) c_int {
     return c.sqlite3_step(self.handle);
 }

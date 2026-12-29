@@ -4692,6 +4692,17 @@ pub fn readEnvelope(conn: *Conn, out_allocator: std.mem.Allocator, history_id: [
     return conn.replReadEnvelope(out_allocator, history_id, k) catch |err| mapError(err);
 }
 
+/// Refuse a copy of the set beside a query that was open when this handle
+/// prepared a transaction and still is. SQLite reads the set as prepared
+/// until then, also for a query that began later, and the copy would take
+/// rows that nobody has decided yet (#868).
+pub fn refuseCopyOfOwnPrepare(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    if (conn.ownPrepares() == 0 or mutated("copy-own-prepare")) return;
+    filesystem.setDetail(error.Busy, "a query that was open when this handle prepared a transaction still is, or one that began beside it; the set cannot be copied until those queries end", .{});
+    return error.Busy;
+}
+
 pub const HistoryPosition = struct { history_id: [16]u8, k: u64 };
 
 /// Write a bootstrap of the source history at a new cut to `dest_dir`

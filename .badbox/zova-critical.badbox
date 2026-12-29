@@ -629,6 +629,25 @@ rule zig/raw-call-drops-transaction for zig {
   }
 }
 
+# #868: a copy of an open set, made while a query from before a prepare is
+# open on the handle, held rows of the prepared transaction.
+rule zig/copy-with-undecided-rows for zig {
+  summary "An open handle copies its set without looking for an own prepare"
+  find code(callee, path, kind) `callee(path, kind)`
+  where text(callee) matches "^\\.init$"
+  where text(kind) matches "^\\.copy$"
+  where group lacks any {
+    code(db) `db.refuseUndecidedCopy()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The copy can hold rows of a prepared transaction that is not decided; call `refuseUndecidedCopy` before it"
+    evidence "copies that ignore an own prepare"
+  }
+}
+
 # #871: SQLite kept a read open after a failed statement rolled back a write to
 # an R-Tree table, and the next query read old rows.
 rule zig/statement-end-keeps-read for zig {
@@ -926,6 +945,14 @@ test zig/raw-call-drops-transaction "reports raw calls that ignore the transacti
   expect findings 2
 }
 test zig/raw-call-drops-transaction "accepts raw calls that look at it" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/copy-with-undecided-rows "reports a copy that ignores an own prepare" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
   input "fixtures/good.zig"
   expect findings 0
 }

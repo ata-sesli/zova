@@ -244,6 +244,13 @@ fn flushSeen(self: *Tracker) Error!void {
     self.acc.flushPending() catch return error.SqliteError;
 }
 
+fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
+    try self.refuseUndecidedCopy();
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}
+
 fn stepOnce(self: *Statement) c_int {
     return stepRaw(self.handle);
 }
