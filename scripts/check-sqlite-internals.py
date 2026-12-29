@@ -128,7 +128,7 @@ ITEMS = [
     ("function", "sqlite3Error", "S1"),
     ("opcode", "OP_ResultRow", "S4.27"),
     ("function", "sqlite3Step", "S4.27: Vdbe.pResultRow; S4.28, S4.29"),
-    ("function", "sqlite3VdbeReset", "S4.27: Vdbe.pResultRow; S4.28"),
+    ("function", "sqlite3VdbeReset", "S4.27: Vdbe.pResultRow; S4.28, S4.31"),
     ("function", "sqlite3VdbeMakeReady", "S4.28: Vdbe.usesStmtJournal, expired; S4.30"),
     ("macro", "OE_Fail", "S2, S4.28"),
     # A write that everything was rolled back under (#859). OP_OpenRead and
@@ -145,6 +145,16 @@ ITEMS = [
     ("function", "sqlite3BtreeBeginStmt", "S1, S4.30"),
     ("function", "sqlite3PagerOpenSavepoint", "S4.30"),
     ("function", "pagerOpenSavepoint", "S4.30"),
+    # Reads that nothing needs (#871): what keeps one, and what ends it.
+    ("function", "sqlite3BtreeCommit", "S1, S4.31"),
+    ("function", "sqlite3BtreeCommitPhaseTwo", "S1, S4.31"),
+    ("function", "rtreeEndTransaction", "S4.31"),
+    ("function", "rtreeSavepoint", "S4.31"),
+    ("function", "nodeAcquire", "S4.31"),
+    ("function", "nodeBlobReset", "S1, S4.31"),
+    ("function", "rtreeClose", "S4.31"),
+    ("struct", "Rtree", "S2: pNodeBlob, nCursor, inWrTrans"),
+    ("struct", "VTable", "S2: pMod, pVtab"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

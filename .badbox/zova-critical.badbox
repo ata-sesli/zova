@@ -728,6 +728,21 @@ rule zig/copy-with-undecided-rows for zig {
   }
 }
 
+# #871: SQLite kept a read open after a failed statement rolled back a write to
+# an R-Tree table, and the next query read old rows.
+rule zig/statement-end-keeps-read for zig {
+  summary "`Statement` steps or resets SQLite's statement without ending a read that SQLite kept"
+  find code(callee) `callee(self.handle)`
+  where text(callee) matches "^c\\.sqlite3_(step|reset)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "After a failure the next query can read an old snapshot; use `stepRaw` or `resetRaw`"
+    evidence "a raw step or reset"
+  }
+}
+
 # #884: a prepare held only the members that its transaction declared as a
 # read. One declared as a write and never written was free, and another handle
 # changed it before the decision.
@@ -1094,6 +1109,14 @@ test zig/copy-with-undecided-rows "reports a copy that ignores an own prepare" {
   expect findings 1
 }
 test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/statement-end-keeps-read "reports a raw step and a raw reset" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/statement-end-keeps-read "accepts the wrappers" {
   input "fixtures/good.zig"
   expect findings 0
 }

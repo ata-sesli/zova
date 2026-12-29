@@ -280,3 +280,11 @@ fn prepareWithoutQuery(self: *Db, conn: *Conn, xid: Xid) !Token {
     if (try self.queryOpen()) return error.ObjectTransactionActive;
     return cwal_set.prepare(conn, xid);
 }
+
+fn stepOnce(self: *Statement) c_int {
+    return stepRaw(self.handle);
+}
+
+fn endQuietly(self: *Statement) void {
+    _ = resetRaw(self.handle);
+}

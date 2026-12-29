@@ -235,3 +235,11 @@ fn declaredFootprint(conn: *Conn, w: u32) u32 {
 fn prepareBesideQuery(conn: *Conn, xid: Xid) !Token {
     return cwal_set.prepare(conn, xid);
 }
+
+fn stepOnce(self: *Statement) c_int {
+    return c.sqlite3_step(self.handle);
+}
+
+fn endQuietly(self: *Statement) void {
+    _ = c.sqlite3_reset(self.handle);
+}
