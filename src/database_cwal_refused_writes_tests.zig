@@ -317,8 +317,13 @@ fn check(place: Place, state: State, outer: Outer, one: *const Act, hidden: bool
 fn checkAll(state: State) !void {
     var wrong: usize = 0;
     var all: usize = 0;
-    for (std.enums.values(Place)) |place| for (std.enums.values(Outer)) |outer| for (&acts) |*one| for ([_]bool{ true, false }) |hidden| {
+    const outers = std.enums.values(Outer);
+    for (std.enums.values(Place)) |place| for (outers, 0..) |outer, o| for (&acts, 0..) |*one, a| for ([_]bool{ true, false }) |hidden| {
         if (!one.refused and !hidden) continue;
+        // Each case makes its own files, with real syncs: there, two outer
+        // writes for each act, others in each state, so that all five states
+        // together have every pair. In memory, every case.
+        if (place != .memory and (o + a + 2 * @as(usize, @backingInt(state))) % outers.len > 1) continue;
         all += 1;
         check(place, state, outer, one, hidden) catch |err| {
             wrong += 1;

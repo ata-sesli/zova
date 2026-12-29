@@ -171,15 +171,14 @@ jobs:
 
   # Full run only: the process-kill suites that the zig job leaves out, on
   # the same systems except Windows, where windows-cwal.yml runs them
-  # (#305). Four jobs per system: the replication suite alone
+  # (#305). Six jobs per system: the replication suite alone
   # takes about 90 minutes of a Debug step on an ARM64 runner, against a
   # 60-minute limit, so three jobs run a third of it each (build.zig's
-  # `replicationCrashPart`; the first job runs parts 1 and 5, the second
-  # parts 2 and 4, the third parts 3 and 6). The second job also runs the
-  # short online index suite, and the fourth the membership suite: on a slow
-  # runner the two did not fit in the second job's limit.
+  # `replicationCrashPart`). The second job also runs the short online index
+  # suite. The membership suite has the last three jobs: with real disk syncs
+  # it did not fit in one job's limit there.
   zig-crash:
-    name: Zig crash suites ${{ matrix.part }} (${{ matrix.os }})
+    name: Zig crash suites ${{ matrix.suite.part }} (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ${{ matrix.os }}
@@ -187,7 +186,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ["1", "2", "3", "4"]
+        suite:
+          - { part: 1, steps: test-replication-crash-1 test-replication-crash-5 }
+          - { part: 2, steps: test-replication-crash-2 test-replication-crash-4 test-online-index-crash }
+          - { part: 3, steps: test-replication-crash-3 test-replication-crash-6 }
+          - { part: 4, steps: test-cwal-membership-1 }
+          - { part: 5, steps: test-cwal-membership-2 test-cwal-membership-3 }
+          - { part: 6, steps: test-cwal-membership-4 }
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     # On ARM64 the suites run through a script that saves the state of a test
     # that stops making progress: one hung there once without a trace (#694).
@@ -196,15 +201,15 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1 test-replication-crash-5' || matrix.part == '2' && 'test-replication-crash-2 test-replication-crash-4 test-online-index-crash' || matrix.part == '3' && 'test-replication-crash-3 test-replication-crash-6' || 'test-cwal-membership' }} --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.suite.steps }} --summary all
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
-      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.part == '1' && 'test-replication-crash-1 test-replication-crash-5' || matrix.part == '2' && 'test-replication-crash-2 test-replication-crash-4 test-online-index-crash' || matrix.part == '3' && 'test-replication-crash-3 test-replication-crash-6' || 'test-cwal-membership' }} -Doptimize=ReleaseSafe --summary all
+      - run: ${{ matrix.os == 'ubuntu-24.04-arm' && 'scripts/ci-hang-capture.sh ' || '' }}zig build ${{ matrix.suite.steps }} -Doptimize=ReleaseSafe --summary all
         if: needs.changes.outputs.full == 'true'
         timeout-minutes: ${{ matrix.os == 'macos-latest' && 100 || 60 }}
       - uses: actions/upload-artifact@v4
         if: failure() && matrix.os == 'ubuntu-24.04-arm'
         with:
-          name: hang-capture-${{ matrix.part }}
+          name: hang-capture-${{ matrix.suite.part }}
           path: hang.txt
           if-no-files-found: ignore
           retention-days: 14
