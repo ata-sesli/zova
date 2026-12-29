@@ -779,6 +779,23 @@ rule zig/prepare-beside-query for zig {
   }
 }
 
+# #893: `begin` beside a second query took over a read that was older than
+# another handle's commit, and its first write failed instead of the begin.
+rule zig/old-read-adopted for zig {
+  summary "A transaction takes over a query's read without looking whether it is outdated"
+  find code(conn) `adoptStatementRead(conn)`
+  where group lacks any {
+    code(c) `refuseOldRead(c)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The read can be older than another handle's commit; call `refuseOldRead` before it"
+    evidence "reads taken over unchecked"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1133,6 +1150,14 @@ test zig/prepare-beside-query "reports a prepare that ignores an open query" {
   expect findings 1
 }
 test zig/prepare-beside-query "accepts a prepare that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/old-read-adopted "reports a begin that ignores an outdated read" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/old-read-adopted "accepts a begin that looks for one" {
   input "fixtures/good.zig"
   expect findings 0
 }

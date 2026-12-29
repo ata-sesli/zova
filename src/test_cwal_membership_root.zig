@@ -119,3 +119,7 @@ test "database_open_statement_random_tests suite" {
 test "database_failed_read_tests suite" {
     _ = @import("database_failed_read_tests.zig");
 }
+
+test "database_cwal_rebound_store_tests suite" {
+    _ = @import("database_cwal_rebound_store_tests.zig");
+}

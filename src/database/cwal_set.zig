@@ -264,7 +264,10 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
     members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     if (!try tableExists(&db, "_zova_bound_stores")) return members;
-    var stmt = try db.prepare("select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot");
+    // Not through the index over the slots: an interrupted checkpoint can have
+    // written only one of the two pages, and the index would then give a
+    // store the slot of another one (#895). A row is whole on its own page.
+    var stmt = try db.prepare(if (mutated("rows-by-index")) "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot" else "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores not indexed order by slot");
     defer stmt.deinit();
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
@@ -1588,6 +1591,7 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
         // are checked against that read (optimistic). A begin that must
         // not end in `Conflict` cannot adopt it.
         if (immediate) return error.Misuse;
+        try refuseOldRead(conn);
         _ = adoptStatementRead(conn);
         if (conn.role == .writer) conn.declare(declared);
         return;
@@ -1815,6 +1819,7 @@ fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
     const kind = statementKind(statement);
+    if (kind == .begin_immediate and (coordination.coordinator.depth != 0 or !writeInRead(conn))) try sqlite.refuseBeginImmediate(conn.db.?);
     // SQLite does not call BEGIN IMMEDIATE read-only.
     if (sqlite.c.sqlite3_stmt_readonly(statement) == 0 and kind != .begin_immediate) {
         coordination.coordinator.wrote = true;
@@ -1837,6 +1842,7 @@ fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.
     }
     if (kind != .begin and kind != .savepoint) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
+    try refuseOldRead(conn);
     if (kind == .savepoint) {
         // The savepoint starts the transaction, so that its release ends it.
         conn.beginInRead(sql) catch |err| return stepError(conn, err);
@@ -1974,6 +1980,7 @@ fn writeInRead(conn: *Conn) bool {
 /// of the caller's transaction, which takes the read over.
 fn adoptWrite(coordination: *Coordination, immediate: bool) sqlite.Error!void {
     const conn = coordination.conn;
+    try refuseOldRead(conn);
     if (immediate) conn.reserveAll(true) catch |err| return stepError(conn, err);
     _ = adoptStatementRead(conn);
     coordination.coordinator.wrote = false;
@@ -1985,6 +1992,13 @@ fn adoptWrite(coordination: *Coordination, immediate: bool) sqlite.Error!void {
 /// calls, so that it returns before that statement does.
 fn inStatement(coordination: *const Coordination) bool {
     return coordination.coordinator.depth != 0;
+}
+
+/// A query that started beside one left open by an ended transaction reads as
+/// that one does. If another handle had committed since, no transaction of a
+/// writer may take that read over (#893): alone, its begin would fail too.
+fn refuseOldRead(conn: *const Conn) sqlite.Error!void {
+    if (conn.role == .writer and conn.views_old and !mutated("old-read-adopted")) return error.Conflict;
 }
 
 /// Hand a query's open read to the caller. False when there is none (a
@@ -2424,7 +2438,8 @@ fn readFileSlots(main_path: [:0]const u8) Error!u32 {
     defer db.deinit();
     var slots: u32 = 0;
     if (try tableExists(&db, "_zova_bound_stores")) {
-        var stmt = try db.prepare("select slot from _zova_bound_stores");
+        // The rows that `readMembers` would read.
+        var stmt = try db.prepare("select slot from _zova_bound_stores not indexed");
         defer stmt.deinit();
         while (try stmt.step() == .row) slots |= try slotBit(stmt.columnInt64(0));
     }

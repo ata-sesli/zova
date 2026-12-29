@@ -1091,11 +1091,19 @@ On a CWAL set, also:
   member get `Busy`, and so does `BEGIN IMMEDIATE`, each after the busy timeout.
   A write beside a query on another handle also fails, with `Busy` or `Conflict`,
   while this handle keeps any member. Do not leave a query open after a write.
+- **When the reservation of such a write ends earlier.** A write that is refused
+  when it is saved, with `Conflict` or by a deferred foreign key, ends the
+  reservation of every member. One that a constraint or a trigger refuses while
+  it runs does not. And a write reserves nothing beyond its own end if the query
+  is left over from a transaction that has ended, or if it was opened beside
+  another query that ended before the first write. In all these cases another
+  handle can write in between, and the next write on this handle then fails with
+  `Conflict` until its open queries have ended.
 - **`COMMIT`, `ROLLBACK`, `BEGIN` and `SAVEPOINT` while a query has rows left.**
   After a SQL write, `COMMIT` and `ROLLBACK` without a `BEGIN` fail, as in SQLite:
   the write is already saved. `BEGIN` and `SAVEPOINT` start a transaction at the
   query's view; rolling it back undoes only what came after it. `BEGIN IMMEDIATE`
-  fails there.
+  fails there and reserves nothing.
 - **A query left open after its transaction ended** keeps its older view of every
   member, for the whole handle: SQLite gives no newer one before the query ends.
   A later transaction would read that view too. So once another handle has
@@ -1104,10 +1112,13 @@ On a CWAL set, also:
   started then, so there is nothing to roll back: `COMMIT` and `ROLLBACK` say
   that no transaction is active. The handle's own commits do not count. Finish
   or close the open query first, then begin again: trying again while it is open
-  fails the same way. A query outside a transaction still runs, on the older
-  view, and so does any other statement that writes nothing. A query fails with
-  `Conflict` if the open query has read only some of the members, as the others
-  would be newer.
+  fails the same way. A second query outside a transaction still runs, on the
+  older view, and so does any other statement that writes nothing, but a
+  transaction that starts beside it fails with `Conflict` as well. If the second
+  query started before the other handle's commit, `begin` still works, and if
+  the transaction writes, the write or its commit fails with `Conflict`. A query
+  fails with `Conflict` if the open query has read only some of the members, as
+  the others would be newer.
 - **A SQL function that writes** inside a query's step, such as
   `select zova_trgm_put(…)`, saves what it wrote before the step returns its row,
   and an error of that commit is the step's. A query that calls it for each row
