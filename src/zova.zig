@@ -3093,15 +3093,21 @@ pub const Database = struct {
             handles = true;
         }
         if (!handles) return false;
-        // R-Tree and Geopoly keep one of their own open from a write to the
-        // end of the transaction, or to a savepoint. The caller's stay open.
-        try self.sqlite_db.savepoint(prepare_savepoint);
-        try self.sqlite_db.releaseSavepoint(prepare_savepoint);
+        // The caller's stay open.
+        try self.closeHiddenHandles();
         statement = sqlite.c.sqlite3_next_stmt(db, null);
         while (statement) |s| : (statement = sqlite.c.sqlite3_next_stmt(db, s)) {
             if (sqlite.c.sqlite3_stmt_busy(s) != 0) return true;
         }
         return false;
+    }
+
+    /// SQLite's R-Tree and Geopoly keep a BLOB handle of their own open from a
+    /// write to the end of the transaction, or to a savepoint.
+    // badbox-ignore zig/own-savepoint-start-unseen: a preparable transaction is open, and after an error the prepare ends it
+    fn closeHiddenHandles(self: *Database) Error!void {
+        try self.sqlite_db.savepoint(prepare_savepoint);
+        try self.sqlite_db.releaseSavepoint(prepare_savepoint);
     }
 
     fn endPreparable(self: *Database) void {
