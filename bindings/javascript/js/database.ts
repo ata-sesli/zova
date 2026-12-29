@@ -367,12 +367,20 @@ export class Database {
    * table in it. Without it, a set whose stores are all named `default` is
    * copied into one file, and the copy fails with `ZOVA_MISUSE` when a store
    * file holds a table Zova does not own.
+   *
+   * Throws `ZOVA_BUSY`, and writes no file, while a query is open that was
+   * open when this handle prepared a transaction, or that began beside it: it
+   * reads rows that are not decided yet.
    */
   backupTo(destination: string, verify = true, storeFiles = false): void {
     callNative(() => this.#native.backupTo(destination, verify, storeFiles));
   }
 
-  /** `storeFiles` works as in `backupTo`. */
+  /**
+   * `storeFiles` works as in `backupTo`, and so does `ZOVA_BUSY`. Into one
+   * file it is also thrown, on every handle, while a prepared transaction
+   * holds the main file.
+   */
   compactTo(destination: string, verify = true, storeFiles = false): void {
     callNative(() => this.#native.compactTo(destination, verify, storeFiles));
   }

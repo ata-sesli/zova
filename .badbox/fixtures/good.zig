@@ -243,3 +243,10 @@ fn flushSeen(self: *Tracker) Error!void {
     errdefer self.db.afterRaw(was_open);
     self.acc.flushPending() catch return error.SqliteError;
 }
+
+fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
+    try self.refuseUndecidedCopy();
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}

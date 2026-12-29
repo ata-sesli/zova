@@ -1139,6 +1139,12 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a
  * transaction with uncommitted changes in any file of the set; one that only
  * read does not stop it.
+ *
+ * Both return ZOVA_BUSY and write no file as well while a query is open that
+ * was open when this handle prepared a transaction, or that began beside it:
+ * it reads rows that are not decided yet. End those queries, then copy again.
+ * Compact into one file also returns ZOVA_BUSY, on every handle, while a
+ * prepared transaction holds the main file.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;

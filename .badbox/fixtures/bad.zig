@@ -201,3 +201,9 @@ fn recordedOutcomeUnseen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome 
 fn flushUnseen(self: *Tracker) Error!void {
     self.acc.flushPending() catch return error.SqliteError;
 }
+
+fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}

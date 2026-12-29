@@ -193,7 +193,8 @@ The errors are `error.Busy` and `error.Conflict` in Zig, `ZOVA_BUSY` (10) and
   It does, and writes no file, while a write outside a transaction still runs
   there, such as an `insert` whose `returning` rows are not all read. Waiting
   does not help: read the rows or reset the statement, then copy again. See
-  [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction.
+  [copying a bound set](storage-compatibility.md#copying-a-bound-set) for a copy inside a transaction,
+  and [holds and `Busy`](#holds-and-busy) for a copy beside a prepared transaction.
   A reclaim of free space, every change-tracking call but a consumer's expiry,
   and an online index build return `Busy` there too, in an in-memory database
   as well, and change nothing.
@@ -565,7 +566,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   when all read marks of the WAL are in use or the connection cannot write the
   `-shm` file, it can then also read a mix of old and new rows without an error.
   So does `zova salvage` with a set that Zova refuses to open, while another
-  process has it open. Open Zova databases never do. Read a set that prepares transactions through Zova.
+  process has it open. Open Zova databases never read such a mix. One of them can see undecided rows,
+  only on the handle that prepared: see [Holds and Busy](#holds-and-busy). Read a set that prepares transactions through Zova.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
@@ -1314,7 +1316,24 @@ files up to the busy timeout. Two cases still return `Busy`:
   (one with `RETURNING` that has rows left, or a function that writes inside
   such a statement) stays `Busy`. Repeat it once that statement has ended.
 
-Reads of a held member see its last committed state. A membership change
+Reads of a held member see its last committed state, with one exception on the
+handle that prepared. A query that was open there when it prepared, and still
+is, keeps reading the members as the transaction left them, and SQLite gives
+every other query of that handle the same view until all of them have ended.
+So a query that starts beside it also sees the transaction's rows, although
+they are not decided yet, and still after an abort by another handle. Finish or
+close those queries, then read again. No other handle sees the rows.
+
+While such a query is open, `backupTo` and `compactTo` on that handle fail with
+`Busy` and write no file: the copy would hold the undecided rows. The same call
+works once the queries have ended. Another handle can back up the set at any
+time, without the transaction. `compactTo` into one file is different: it
+reserves main for a moment, so on every handle it fails with `Busy` while a
+prepared transaction holds main, until that transaction is resolved, and while
+another handle's write transaction holds main for longer than the busy
+timeout. `backupTo`, and `compactTo` into store files, need no reservation.
+
+A membership change
 cannot remove a member a prepared transaction reads or writes, nor detach a
 store it writes (`Busy`), until the transaction is resolved.
 
