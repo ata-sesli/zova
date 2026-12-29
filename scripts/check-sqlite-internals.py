@@ -119,6 +119,11 @@ ITEMS = [
     ("function", "sqlite3BtreeTripAllCursors", "S4.22"),
     ("function", "btreeEndTransaction", "S4.22"),
     ("function", "checkActiveVdbeCnt", "S4.22"),
+    # Reads that nothing needs (#871): what keeps one, and what ends it.
+    ("function", "sqlite3BtreeCommit", "S1, S4.26"),
+    ("function", "sqlite3BtreeCommitPhaseTwo", "S1, S4.26"),
+    ("function", "rtreeEndTransaction", "S4.26"),
+    ("function", "rtreeSavepoint", "S4.26"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

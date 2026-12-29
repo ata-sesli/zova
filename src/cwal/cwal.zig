@@ -6555,12 +6555,19 @@ pub const Conn = struct {
         defer conn.endStatement();
         conn.refused = .none;
         if (c.sqlite3_exec(conn.db, sql.ptr, null, null, &message) != c.SQLITE_OK) {
+            conn.endKeptRead();
             if (message != null) {
                 if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, message });
                 c.sqlite3_free(message);
             }
             return conn.statementError();
         }
+    }
+
+    /// A statement failed: SQLite may have kept a read that nothing needs
+    /// (#871, `sqlite.zig`: `endKeptRead`).
+    fn endKeptRead(conn: *Conn) void {
+        if (!fault.mutated("read-kept")) zova_end_reads(conn.db);
     }
 
     /// Run `sql` as `exec` does, binding `params` to ?1 and ?2, through the
@@ -6584,6 +6591,7 @@ pub const Conn = struct {
         while (rc == c.SQLITE_ROW) rc = c.sqlite3_step(stmt);
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
+            conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
@@ -15013,6 +15021,7 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 /// SQLite helper (`zova_sqlite.c`).
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
+extern fn zova_end_reads(db: ?*c.sqlite3) void;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

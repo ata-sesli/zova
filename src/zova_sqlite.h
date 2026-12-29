@@ -76,4 +76,10 @@ void zova_set_changes(sqlite3 *db, sqlite3_int64 changes, sqlite3_int64 total_ch
 ** The error of the call before it stays readable. Not for a rollback hook. */
 int zova_rollback(sqlite3 *db);
 
+/* Reads that nothing needs (#871): call it after a statement or blob handle
+** failed. SQLite can leave a read transaction open then, with no statement
+** running, and the next query would read its old snapshot. This ends it, and
+** does nothing while a statement is running or a transaction is open. */
+void zova_end_reads(sqlite3 *db);
+
 #endif

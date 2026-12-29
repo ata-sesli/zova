@@ -723,6 +723,28 @@ int zova_loading_schema(sqlite3 *db){
   return db->init.busy;
 }
 
+/* Reads that nothing needs (#871): end the read transactions of `db`. It does
+** nothing while a statement or blob handle is running or a transaction is
+** open: those need them, and the end of the last one ends them.
+**
+** A statement that fails can leave them open: S4 item 26. It cannot fail,
+** allocates nothing, and keeps the error of the call before it. */
+void zova_end_reads(sqlite3 *db){
+  int i;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.autoCommit, nVdbeActive. */
+  if( db->autoCommit && db->nVdbeActive==0 ){
+    sqlite3BtreeEnterAll(db);
+    for(i=0; i<db->nDb; i++){
+      Btree *p = db->aDb[i].pBt;
+      /* S1: sqlite3BtreeCommit, which writes nothing for a read. */
+      if( p && sqlite3BtreeTxnState(p)==SQLITE_TXN_READ ) sqlite3BtreeCommit(p);
+    }
+    sqlite3BtreeLeaveAll(db);
+  }
+  sqlite3_mutex_leave(db->mutex);
+}
+
 /* Cleanup rollbacks (#837): roll back the open transaction, as ROLLBACK does,
 ** without a statement, so that neither an interrupt nor a failed allocation
 ** can stop it. SQLITE_OK if it did, SQLITE_ERROR if no transaction is open,
