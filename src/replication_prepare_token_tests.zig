@@ -90,7 +90,9 @@ const Fixture = struct {
         const main = try self.path(buffer);
         try replication.Standby.create(main, self.set.bootstrap);
         var standby = try replication.Standby.open(testing.allocator, main);
-        errdefer standby.close();
+        // `promote` closes it, also when it fails.
+        var standby_open = true;
+        errdefer if (standby_open) standby.close();
         const id = standby.positions().received.history_id;
         var at = self.from;
         while (at < k) {
@@ -100,6 +102,7 @@ const Fixture = struct {
             try standby.receive(bytes);
         }
         _ = try standby.apply(0);
+        standby_open = false;
         try testing.expectEqual(k, (try standby.promote()).k);
         return main;
     }
