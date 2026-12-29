@@ -2327,9 +2327,7 @@ pub const Database = struct {
     /// `ReplicationHistoryDiscontinuity` and of an invalidation. Read-write,
     /// outside a transaction
     /// (`ObjectTransactionActive`), and no other handle may have the set open
-    /// (`Busy`), a producer included. `Busy` too while a query is still open
-    /// that was open when this handle prepared a transaction: end the query
-    /// and call it again. `Misuse` on a set without replication.
+    /// (`Busy`), a producer included. `Misuse` on a set without replication.
     /// A crash leaves the history invalidated until it runs again
     /// (database/cwal_set.zig `remintHistory`).
     pub fn remintHistory(self: *Database) Error!void {
@@ -3017,7 +3015,15 @@ pub const Database = struct {
     }
 
     /// Prepare the open preparable transaction (`beginPreparable`) as
-    /// `xid` (#410). The transaction ends whatever the result.
+    /// `xid` (#410). The transaction ends whatever the result, with one
+    /// exception.
+    ///
+    /// `ObjectTransactionActive`: a query is open on this handle, whatever it
+    /// reads: a statement that has started and not ended, `returning` rows
+    /// that are not all read, an object reader, a BLOB handle, or the
+    /// statement whose SQL function makes this call. Nothing was prepared or
+    /// changed, and the transaction stays open: end the query and prepare
+    /// again, or roll back (#887).
     ///
     /// On success its changes are durable but invisible, and every member
     /// in its `scope`, read or written, is held until `resolvePrepared`
@@ -3030,7 +3036,7 @@ pub const Database = struct {
     /// fails the prepare: once the prepare is durable the call succeeds,
     /// also where no token covers it.
     ///
-    /// On an error it was rolled back. These errors mean that nothing was
+    /// On any other error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
     /// preparable transaction, where any other open transaction stays
@@ -3169,9 +3175,7 @@ pub const Database = struct {
     }
 
     /// The recorded outcome of `xid` read in the open transaction, holds
-    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. On the
-    /// handle that prepared `xid`, `unknown` while a query it had open then
-    /// still is: it reads what was there before the decision. If a disk error
+    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. If a disk error
     /// here ends the open transaction, every call returns `Conflict` until
     /// `rollback`.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
@@ -3586,9 +3590,7 @@ pub const Database = struct {
     /// transaction still runs on this handle, such as an `insert` whose
     /// `returning` rows are not all read. Fails with `Busy` as well inside a
     /// transaction with uncommitted changes in any file of the set; one that
-    /// only read does not stop it. And it fails with `Busy` while a query
-    /// that was open when this handle prepared a transaction still is, or
-    /// one that began beside it: they read rows that are not decided yet.
+    /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refuseUndecidedCopy();
@@ -3688,8 +3690,7 @@ pub const Database = struct {
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
     /// each into its own compacted file beside the destination. A write that
-    /// still runs on this handle fails the call as it fails `backupTo`, and
-    /// so does a query that reads what this handle prepared.
+    /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refuseUndecidedCopy();

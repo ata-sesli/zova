@@ -230,6 +230,33 @@ test "#887 a query that has ended, was reset or never started refuses nothing" {
     }
 }
 
+test "#887 an object reader counts from the start to the end of its object" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const a = &set.a;
+    var bytes: [200]u8 = undefined;
+    try set.begin();
+    var seekable = try a.objectSeekableReader(testing.allocator, set.object);
+    defer seekable.deinit();
+    try testing.expectEqual(10, try seekable.read(bytes[0..10]));
+    // This one keeps no query open between its reads.
+    _ = try a.prepareTransaction(@splat(1));
+    try testing.expect((try set.other.resolvePrepared(@splat(1), .abort)).recorded);
+    try set.begin();
+    // Its first chunk is found when it is made.
+    var reader = try a.objectReader(set.object);
+    defer reader.deinit();
+    try expectRefused(a);
+    try testing.expectEqual(10, try reader.read(bytes[0..10]));
+    try expectRefused(a);
+    try set.expectOpen();
+    while (try reader.read(&bytes) != 0) {}
+    _ = try a.prepareTransaction(@splat(2));
+    try testing.expect((try set.other.resolvePrepared(@splat(2), .abort)).recorded);
+}
+
 // SQLite's R-Tree and Geopoly keep a BLOB handle of their own open until the
 // transaction ends. No caller could close it.
 test "#887 a transaction that wrote an R-Tree, a Geopoly or an FTS5 table is prepared" {
@@ -276,6 +303,61 @@ test "#887 a transaction that wrote an R-Tree, a Geopoly or an FTS5 table is pre
     try testing.expectEqual(1, check.columnInt64(1));
     try testing.expectEqual(4, check.columnInt64(2));
     try testing.expectEqualStrings("ok", check.columnText(3));
+}
+
+// The check closes the R-Tree's own BLOB handle with a savepoint.
+test "#887 the refusal leaves nothing behind but the open transaction" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const a = &set.a;
+    try a.exec("create table k(id integer primary key, x)");
+    try a.trackTable("k", .{ .keys = 1000, .bytes = 1_000_000 });
+    _ = try a.registerTrackingConsumer("k", "c", .{});
+    var heard = try a.listen("ch");
+    defer heard.deinit();
+    try set.begin();
+    var holder: Holder = undefined;
+    try holder.init(a, .{ .blob = false }, set.object);
+    defer holder.deinit();
+    const steps = [_][:0]const u8{
+        "insert into r values (9, 5, 6); insert into k values (1, 1); select zova_notify('ch', 'one')",
+        // The name that the check uses, held by the caller.
+        "savepoint zova_prepare; insert into r values (10, 5, 6); insert into k values (2, 1); select zova_notify('ch', 'two')",
+        "rollback to zova_prepare; insert into r values (11, 5, 6); insert into k values (3, 1); select zova_notify('ch', 'three')",
+        "release zova_prepare; insert into r values (12, 5, 6); insert into k values (4, 1)",
+    };
+    for (steps) |sql| {
+        errdefer std.debug.print("^ {s}\n", .{sql});
+        try a.exec(sql);
+        const changes = c.sqlite3_total_changes64(a.sqlite_db.handle);
+        const last = c.sqlite3_last_insert_rowid(a.sqlite_db.handle);
+        try expectRefused(a);
+        try testing.expectEqual(changes, c.sqlite3_total_changes64(a.sqlite_db.handle));
+        try testing.expectEqual(last, c.sqlite3_last_insert_rowid(a.sqlite_db.handle));
+        try set.expectOpen();
+        try testing.expectEqual(null, try heard.tryReceive(testing.allocator));
+    }
+    // No savepoint is left of the check's or the caller's.
+    try testing.expectError(error.SqliteError, a.exec("release zova_prepare"));
+    try set.expectOpen();
+    holder.deinit();
+    try a.commit();
+    for ([_][]const u8{ "one", "three" }) |payload| {
+        var got = (try heard.tryReceive(testing.allocator)).?;
+        defer got.deinit(testing.allocator);
+        try testing.expectEqualStrings(payload, got.payload);
+    }
+    try testing.expectEqual(null, try heard.tryReceive(testing.allocator));
+    var page = try set.other.readTrackingPage(testing.allocator, "k", "c", null, .{});
+    defer page.deinit();
+    try testing.expectEqual(3, page.entries.len);
+    var check = try set.other.sqlite_db.prepare("select (select group_concat(id) from (select id from r order by id)), (select group_concat(id) from (select id from k order by id))");
+    defer check.deinit();
+    try testing.expect(try check.step() == .row);
+    try testing.expectEqualStrings("1,2,9,11,12", check.columnText(0));
+    try testing.expectEqualStrings("1,3,4", check.columnText(1));
 }
 
 var inner: ?*Database = null;

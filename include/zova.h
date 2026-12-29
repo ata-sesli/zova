@@ -1140,9 +1140,6 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * transaction with uncommitted changes in any file of the set; one that only
  * read does not stop it.
  *
- * Both return ZOVA_BUSY and write no file as well while a query is open that
- * was open when this handle prepared a transaction, or that began beside it:
- * it reads rows that are not decided yet. End those queries, then copy again.
  * Compact into one file also returns ZOVA_BUSY, on every handle, while a
  * prepared transaction holds the main file.
  */
@@ -1386,8 +1383,7 @@ typedef struct zova_database_checkpoint_request {
  * the new history and must bootstrap again. It is the way out of
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY and of an invalidation. It needs a
  * read-write handle outside a transaction, and no other handle or producer
- * may have the set open (ZOVA_BUSY). A statement still open from before this
- * handle prepared a transaction gives ZOVA_BUSY too: reset it and call again.
+ * may have the set open (ZOVA_BUSY).
  * Outstanding prepared transactions stay prepared and held, and resolve in the new history; one whose members no
  * longer match fails it with ZOVA_PREPARED_MEMBER_CHANGED before anything
  * changes.
@@ -1714,7 +1710,13 @@ typedef struct zova_replication_token {
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
  * coordinator, unique and never all zero. The transaction ends whatever
- * the result. On ZOVA_OK its changes are durable but invisible, and every
+ * the result, with one exception: ZOVA_OBJECT_TRANSACTION_ACTIVE means that
+ * a query is open on this handle. Nothing was prepared and nothing changed:
+ * the transaction is still open. Step the statement to its end, reset or
+ * finalize it, or destroy the object reader, and prepare again, or roll
+ * back. It does not matter what the query reads; a statement with RETURNING
+ * rows that are not all read counts too, and so does the one that runs the
+ * SQL function which makes this call. On ZOVA_OK its changes are durable but invisible, and every
  * member it declared, for reading or writing, is held until
  * zova_database_resolve_prepared commits or aborts it from any writer
  * handle, in any process, also after a crash.
@@ -1726,7 +1728,7 @@ typedef struct zova_replication_token {
  * other open transaction stays open: also one that SQL text began after SQL
  * text had ended the preparable one.
  *
- * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
+ * Any other failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
  * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE and
  * ZOVA_REPLICATION_STANDBY mean nothing was prepared: vote no. ZOVA_BUSY
  * here is a prepare-time read-hold refusal (a member it read is write-held
@@ -1832,8 +1834,8 @@ typedef struct zova_replication_token {
  * Every call but prepared_outcome and prepared_list needs a writer handle.
  * Inside an open transaction begin_preparable, resolve_prepared,
  * prepared_outcome and forget_prepared return
- * ZOVA_OBJECT_TRANSACTION_ACTIVE; prepare_transaction returns ZOVA_MISUSE
- * without an open preparable one. The calls return ZOVA_INVALID_ARGUMENT
+ * ZOVA_OBJECT_TRANSACTION_ACTIVE; prepare_transaction returns it beside an
+ * open query, and ZOVA_MISUSE without an open preparable transaction. The calls return ZOVA_INVALID_ARGUMENT
  * for a NULL or all-zero xid, ZOVA_MISUSE on a set without CWAL and
  * ZOVA_REPLICATION_STANDBY on a standby. Prepared transactions need a CWAL
  * set and are not available in the browser build. On a store view (zova_database_store_view),

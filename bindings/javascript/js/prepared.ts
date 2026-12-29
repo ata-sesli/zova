@@ -8,7 +8,13 @@
  * Any writer handle of the set, in any process and also after a crash, then
  * resolves it with `Database.resolvePrepared`.
  *
- * A failed prepare was rolled back. `ZOVA_INVALID_ARGUMENT`, `ZOVA_MISUSE`,
+ * While a query is open on the handle, a prepare throws
+ * `ZOVA_OBJECT_TRANSACTION_ACTIVE`: nothing was prepared or changed, and the
+ * transaction is still open. End the query (a statement that has not returned
+ * its last row, `returning` rows that are not all read, an object reader) and
+ * prepare again, or roll back.
+ *
+ * Any other failed prepare was rolled back. `ZOVA_INVALID_ARGUMENT`, `ZOVA_MISUSE`,
  * `ZOVA_READ_ONLY`, `ZOVA_BUSY`, `ZOVA_CONFLICT`, `ZOVA_PREPARED_ID_IN_USE`
  * and `ZOVA_REPLICATION_STANDBY` mean nothing was prepared (`isDefinitelyNotPrepared`). Any other error may follow a prepare
  * that became durable: ask `preparedOutcome(xid)` (from a new handle after
@@ -104,13 +110,16 @@ const definitelyNotPrepared = new Set([
   "ZOVA_READ_ONLY",
   "ZOVA_BUSY",
   "ZOVA_CONFLICT",
+  "ZOVA_OBJECT_TRANSACTION_ACTIVE",
   "ZOVA_PREPARED_ID_IN_USE",
   "ZOVA_REPLICATION_STANDBY",
 ]);
 
 /**
  * Whether an error thrown by `prepareTransaction` means that nothing was
- * prepared. When false, the transaction may be prepared: ask
+ * prepared. `ZOVA_OBJECT_TRANSACTION_ACTIVE` also means that the transaction
+ * is still open: end the open query and prepare again, or roll back. When
+ * false, the transaction may be prepared: ask
  * `preparedOutcome`. It speaks only about the attempt that threw `error`:
  * repeating an uncertain prepare throws `ZOVA_MISUSE`, although the first
  * attempt may be durable. Pass it no other call's error: `ZOVA_BUSY` from
