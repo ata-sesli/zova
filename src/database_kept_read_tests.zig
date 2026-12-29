@@ -190,7 +190,7 @@ const Fault = enum {
         cwal.fault.fail_seen = 0;
         cwal.fault.fail_at = at;
         cwal.fault.fail_full = fault == .full;
-        cwal.fault.fail_tag = if (fault == .read) "read-db" else "write-wal";
+        cwal.fault.fail_tag = if (fault == .read) "read-wal" else "write-wal";
     }
 
     /// How many points there were.
@@ -237,7 +237,8 @@ test "#871: a write to an R-Tree table that fails at any point keeps no read" {
             try pair.a.exec("delete from r where id < 200");
             if (at > seen) break;
         }
-        if (fault != .read) try testing.expect(failures != 0);
+        errdefer std.debug.print("^ {t} in a transaction {any} beside an open write {any}: no failure\n", .{ fault, transaction, open });
+        try testing.expect(failures != 0);
     };
 }
 
