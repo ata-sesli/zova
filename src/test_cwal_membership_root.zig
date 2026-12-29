@@ -83,3 +83,7 @@ test "database_decided_hold_tests suite" {
 test "database_prepared_schema_tests suite" {
     _ = @import("database_prepared_schema_tests.zig");
 }
+
+test "database_prepare_open_query_tests suite" {
+    _ = @import("database_prepare_open_query_tests.zig");
+}
