@@ -2327,6 +2327,7 @@ test "random sequences see each bug that was fixed" {
         .{ .mutation = "blob-open-unchecked", .place = .file, .first = 891_000_831, .count = 20 }, // #866
         .{ .mutation = "first-error-wins", .place = .stores, .mix = "fail", .first = 899_000_083, .count = 20 }, // #860
         .{ .mutation = "savepoint-in-query-allowed", .place = .file, .first = 902_000_041, .count = 20 }, // #878
+        .{ .mutation = "begin-immediate-refused-late", .place = .stores, .mix = "prep", .first = 8_938_617_700_440, .count = 20 }, // #861
     }) |bug| {
         cwal.fault.mutate = bug.mutation;
         errdefer std.debug.print("\n{s}: not seen\n", .{bug.mutation});
