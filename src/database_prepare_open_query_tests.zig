@@ -370,7 +370,7 @@ fn prepareInside(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_valu
 
 test "#887 a prepare called by a function inside a statement is refused" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_][:0]const u8{ "select prepare_now()", "insert into t select prepare_now()", "insert into temp.own values (prepare_now())" }) |sql| {
+    for ([_][:0]const u8{ "select prepare_now()", "insert into t select prepare_now()", "insert into temp.own values (prepare_now())" }, 0..) |sql, i| {
         errdefer std.debug.print("^ {s}\n", .{sql});
         var set: Set = undefined;
         try set.init();
@@ -381,7 +381,8 @@ test "#887 a prepare called by a function inside a statement is refused" {
         try set.begin();
         inner_result = null;
         try set.a.exec(sql);
-        try testing.expectEqual(error.ObjectTransactionActive, inner_result.?);
+        // In a write, no call may touch the transaction (`refuseInFunction`).
+        try testing.expectEqual(if (i == 0) error.ObjectTransactionActive else error.Misuse, inner_result.?);
         try set.expectOpen();
         _ = try set.a.prepareTransaction(xid);
         try testing.expect((try set.other.resolvePrepared(xid, .commit)).recorded);

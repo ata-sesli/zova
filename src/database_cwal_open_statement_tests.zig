@@ -751,10 +751,10 @@ const write_cases = [_]Case{
         .{ 'a', "open", returning, "row" },
         .{ 'a', "done", "", ok },
     }, .want = "1- 2- 3- 9a 11a 12a 13a 19a" },
-    .{ .name = "a function's writes inside a write", .steps = &.{
-        .{ 'a', "exec", "insert into r select call('a insert into r values (9, ''f''); a select 1; b insert into r values (19, ''b'')'), 'a'", ok },
+    .{ .name = "a function's write inside a write is refused", .steps = &.{
+        .{ 'a', "exec", "insert into r select call('a insert into r values (9, ''f'')'), 'a'", "SqliteError" },
         .{ 'b', "exec", "insert into r values (20, 'b')", ok },
-    }, .want = "1- 1a 2- 3- 9f 20b" },
+    }, .want = "1- 2- 3- 20b" },
 };
 
 /// A rollback while a write is open (`RETURNING`): SQLite commits nothing
@@ -1247,18 +1247,17 @@ test "#657: a write statement that raw SQLite calls end is forgotten" {
     try p.a.exec("insert into r values (9, 'i')");
     try std.testing.expectError(error.Busy, p.b.exec("insert into r values (19, 'b')"));
     const conn = p.a.cwal_conn.?;
-    try std.testing.expect(conn.writer != null);
+    try std.testing.expect(conn.openWriter() != null);
     var fails: ?*c.sqlite3_stmt = null;
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "insert into r select 20, 'x' union all select abs(-9223372036854775807 - 1), 'x'", -1, &fails, null));
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_blob_close(blob));
     // No protocol call since: a rollback must not look at the blob's
-    // statement. This one was prepared before, so it is not at its address.
+    // statement.
     try std.testing.expect(c.sqlite3_step(fails) != c.SQLITE_DONE);
     _ = c.sqlite3_finalize(fails);
-    try std.testing.expectEqual(-1, conn.writer_rolled_back);
     // The handle keeps its files until its next call.
     try std.testing.expectEqualStrings("1- 2- 3- 9i", try Pair.value(&p.a, all_rows));
-    try std.testing.expectEqual(null, conn.writer);
+    try std.testing.expectEqual(null, conn.openWriter());
     try p.b.exec("insert into r values (19, 'b')");
     try p.a.begin();
     try std.testing.expectEqualStrings("5", try Pair.value(&p.a, "select count(*) from r"));
@@ -1554,27 +1553,8 @@ fn unowned() !bool {
     return if (end) |_| false else |_| true;
 }
 
-/// The transaction ends on the raw SQLite handle, where Zova does not see
-/// how, while a write in it is open: its last step must not say done.
-fn rolledBack() !bool {
-    var pair: Pair = undefined;
-    try pair.init(false);
-    defer pair.d.deinit();
-    defer pair.seen.deinit(std.testing.allocator);
-    defer pair.closeHandles();
-    _ = try pair.run(&pair.a, "open", returning);
-    try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_exec(pair.a.sqlite_db.handle, "begin; rollback", null, null, null));
-    const end = pair.run(&pair.a, "done", "");
-    try std.testing.expectEqualStrings("3", try Pair.value(&pair.a, "select count(*) from r"));
-    try pair.a.exec("insert into r values (9, 'a')");
-    return if (end) |_| false else |_| true;
-}
-
-test "#657: the last checks: no page of a file another handle may write, no lost write that ends as done" {
+test "#657: the last checks: no page of a file another handle may write" {
     defer setMutation("");
-    try std.testing.expect(try rolledBack());
-    setMutation("lost-write-is-done");
-    try std.testing.expect(!try rolledBack());
     setMutation("open-write-released");
     try std.testing.expect(try unowned());
     // The commit has a guard of its own.

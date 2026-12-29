@@ -1625,6 +1625,8 @@ def enforce_live(work):
             stop.set()
             t.join()
         took = time.time() - t0
+        if case == "write":
+            touch_main(d)  # The loop may write only stores after the writer has closed.
         outcome, detail = enforce_reopen(d, acked + nacks(w.stdout)) if w.returncode == 0 else ("refused", w.stdout[-80:])
         out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.returncode} {took:.1f} s plain={dict(outs)}", outcome, detail))
         rmset(d, ignore_errors=True)

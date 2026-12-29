@@ -172,6 +172,24 @@ pub fn writeRunning() error{Busy} {
     return error.Busy;
 }
 
+/// The error of a write, or of a begin or end, in an SQL function that a
+/// running write on the same handle calls (#844, #857).
+pub const write_calls_this = "an SQL function cannot write, begin or end a transaction while a write that calls it is running";
+
+pub fn writeCallsThis() error{Misuse} {
+    setDetail(error.Misuse, write_calls_this ++ "; do it after that write has ended", .{});
+    return error.Misuse;
+}
+
+/// The error of a savepoint in an SQL function that a query on the same handle
+/// calls outside a transaction (#878).
+pub const query_calls_this = "an SQL function cannot start a savepoint while a query that calls it is running outside a transaction";
+
+pub fn queryCallsThis() error{Misuse} {
+    setDetail(error.Misuse, query_calls_this ++ "; begin the transaction before the query, or use withSavepoint", .{});
+    return error.Misuse;
+}
+
 /// Detail for this thread's last refusal here, and the error it goes with.
 threadlocal var detail: ?anyerror = null;
 threadlocal var detail_buffer: [1200]u8 = undefined;

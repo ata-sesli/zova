@@ -779,28 +779,52 @@ begins and keeps it until the transaction ends:
     fails: after an I/O error or on a full disk, usually with the same error.
     One that calls `zova_notify(...)` fails with `Conflict`
     ([below](#notifications-and-change-detection)).
+  - A write that runs out of memory or disk space after it has returned a row
+    (`RETURNING`) is undone alone only if no other write and no `BEGIN` ran
+    since that row. Otherwise its rows can no longer be told from what was
+    written later, and the whole transaction goes, also one that a `BEGIN`
+    started while the write was open.
   - `rollback()` works even while an interrupt is pending, and when it reports
-    success no transaction is open. Called by an SQL function while its own
-    statement is running, it fails with a misuse error.
+    success no transaction is open. Called by an SQL function while the
+    statement that calls it is running, it fails with `Misuse`.
   - If the call that failed was made by an SQL function, Zova rolls back when
     the statement that called the function returns. Until then, do not run a
     `COMMIT` on the raw SQLite handle, past Zova: it can save half of the call.
-  - This does not apply to `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK` and
-    `RAISE(ROLLBACK)`, which ask for the rollback, or to a statement that ends
-    the transaction itself or through an SQL function that it calls. After
-    those, SQLite's rule holds: no transaction is open, and the next statement
-    runs by itself.
+    If that statement is a write, it changes nothing more, saves nothing and
+    fails with `Conflict`, also when the function hides the error.
+  - A commit can fail and take the transaction with it, for example with `Busy`
+    while another handle holds a file that the transaction has read, after an
+    I/O error, or without memory. `commit()`, `COMMIT` in SQL text and the
+    release of the savepoint that started the transaction then return that
+    error, and everything after them fails with `Conflict` until you roll back.
+    So `begin()` right after `Busy` from `commit()` needs `rollback()` first.
+    A commit that changed nothing can be tried again: with a deferred foreign
+    key that is not satisfied, or while a write still has rows to return.
+  - Only a transaction that you started waits for your rollback. After a Zova
+    call or a single statement outside a transaction has failed, the handle is
+    ready for the next one. So it is after `prepareTransaction`, which ends its
+    transaction whatever the result
+    ([below](#when-a-prepare-fails)).
+  - This does not apply to `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK`,
+    `RAISE(ROLLBACK)` and a commit that a commit hook of your own refuses,
+    which ask for the rollback, or to a statement that ends the transaction
+    itself. After those, SQLite's rule holds: no transaction is open, and the
+    next statement runs by itself.
   - An in-memory database keeps SQLite's rule in every case: after the failed
     call no transaction is open, the next statement is saved by itself, and
     `commit()` fails because there is nothing to commit. Check the error of
-    each call there.
+    each call there. Only a write that still has rows to return differs: it
+    fails with an SQL error at its next step, or when you close it, because
+    what it wrote is gone. After `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK`
+    or `RAISE(ROLLBACK)`, which ask for the rollback, it reports success there,
+    and what it wrote is gone too.
 - **A refused release.** Releasing the savepoint that started the transaction
   commits it, and that commit can be refused, for example with `Busy`,
   `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign
   key or a statement that is still writing leaves everything in place, and the
-  release can be tried again. After any other refusal the writes are gone and
-  the transaction is still open: every commit and release fails, until you roll
-  back the transaction, or roll back to the savepoint that started it.
+  release can be tried again. After any other refusal the writes are gone, and
+  every statement, call, savepoint and commit fails with `Conflict` until you
+  roll back the transaction, as after a commit that failed.
 - **Tables another handle changed.** A transaction, and a statement outside one,
   uses the tables as they are when it starts, in every member. So a name without
   a schema means the table in main as soon as another handle has created one
@@ -809,10 +833,7 @@ begins and keeps it until the transaction ends:
   prepared before the change is prepared again when it next starts, and fails if
   its SQL no longer fits the tables.
   A single write that has to wait for another handle's commit uses the tables as
-  that commit left them, and so does a transaction from `beginPreparable`. If a
-  function of your own runs SQL inside a single write and that SQL writes another
-  member, it fails with `Conflict` when another handle has committed to a member
-  that the write has not reserved. What
+  that commit left them, and so does a transaction from `beginPreparable`. What
   the handle changes itself is different: after its own `create table main.v`, a
   statement that it prepared before still writes to the store's `v`, as in plain
   SQLite.
@@ -981,6 +1002,37 @@ transaction. Outside one, on any database:
   way. Zig's `deinit`, dropping a statement in Rust, closing the database, and
   leaving a browser `iterate()` loop early do not return that error, so step it
   to its end or reset it first there.
+- **Writes that are open together are saved together,** when the last of them
+  ends. If one of them, or another statement beside them, runs out of memory or
+  disk space, has an I/O error or is interrupted, that can undo all of them, also
+  those that have ended. Each that still has rows to return then fails at its
+  next step, or when you close it: with `Conflict` on database files and with an
+  SQL error in memory, or with `Interrupt` while the interrupt still holds. What
+  you write after the failure is saved. On database files, the same holds for
+  the open writes when an `INSERT OR ROLLBACK` or `RAISE(ROLLBACK)` beside them
+  rolls everything back.
+  A constraint can undo a write that has ended too. If an SQL function that a
+  write calls finishes another open write, and the calling write then fails with
+  a constraint error, both are undone, also the one that has reported success.
+  This happens outside a transaction, and on database files only while no query
+  is open.
+- **An SQL function that a write calls cannot write.** While an `INSERT`,
+  `UPDATE`, `DELETE` or another write runs, a function of yours that it calls,
+  also through a trigger, may read and calculate. On the same handle, every
+  write, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE` in it, and
+  every Zova call that does one of these, fails with `Misuse` and changes
+  nothing. This holds inside and outside a transaction, on database files and in
+  memory. If the function hides the error, the write goes on. Write from a
+  trigger instead, or after the statement has ended.
+  - Triggers, foreign key actions, full-text and R*Tree tables, change tracking
+    and Zova's own trigram functions still write.
+  - A function that a query calls can still write. On database files, with no
+    transaction open, it cannot start a savepoint: `SAVEPOINT` and the
+    savepoint call fail with `Misuse`, also if the function releases the
+    savepoint itself. The savepoint would be gone when the query ends. Use
+    `withSavepoint` there, or begin the transaction before the query.
+  - SQL that a function runs on the raw SQLite handle, past Zova, is not
+    checked. Do not write there.
 
 On a CWAL set, also:
 
@@ -1135,8 +1187,9 @@ These count as an open query:
   or an `insert ... returning` whose rows are not all read;
 - an object reader (`objectReader`) that has not reached the end of its object,
   and a BLOB handle opened with SQLite's C API;
-- the statement that is running when an SQL function calls
-  `prepareTransaction`. Such a call always fails.
+- the query that is running when an SQL function calls `prepareTransaction`. In
+  a function that a write calls, the prepare fails with `Misuse`, as every
+  transaction call does there. The transaction stays open in both cases.
 
 A statement that is prepared but has not started, has finished or was reset
 does not count, and neither does a query on another handle.
@@ -1151,7 +1204,6 @@ which case applies:
   `ObjectTransactionActive`, for an open query. End the query and prepare
   again, or roll back and vote no. `isDefinitelyNotPrepared` returns true for
   it as well.
-
 - **Nothing was prepared:** `InvalidArgument` (an all-zero id), `Misuse`,
   `ReadOnly`, `Busy`, `Conflict`, `ZOVA_PREPARED_ID_IN_USE` and
   `ZOVA_REPLICATION_STANDBY`. Vote no. Every binding offers this test
@@ -1166,8 +1218,9 @@ which case applies:
   durable. A writer handle does that recovery, waiting up to its busy timeout;
   a read-only handle never does. Ask again, and count `Busy` as neither vote.
 
-One more refusal leaves the transaction open: Python and JavaScript refuse an id
-that is not 16 bytes before the native call. Nothing was prepared; roll the
+Two more refusals leave the transaction open. One is the `Misuse` for a prepare
+in an SQL function that a write calls. The other is in Python and JavaScript,
+which refuse an id that is not 16 bytes before the native call. Nothing was prepared; roll the
 transaction back. In Python it is a `ValueError`, for which
 `is_definitely_not_prepared` returns False.
 

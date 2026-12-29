@@ -1715,9 +1715,12 @@ typedef struct zova_replication_token {
  * the transaction is still open. Step the statement to its end, reset or
  * finalize it, or destroy the object reader, and prepare again, or roll
  * back. It does not matter what the query reads; a statement with RETURNING
- * rows that are not all read counts too, and so does the one that runs the
- * SQL function which makes this call. On ZOVA_OK its changes are durable but invisible, and every
- * member it declared, for reading or writing, is held until
+ * rows that are not all read counts too, and so does the query that runs the
+ * SQL function which makes this call. In a function that a write runs, the
+ * call returns ZOVA_MISUSE and the transaction stays open as well.
+ *
+ * On ZOVA_OK its changes are durable but invisible, and every member it
+ * declared, for reading or writing, is held until
  * zova_database_resolve_prepared commits or aborts it from any writer
  * handle, in any process, also after a crash.
  * Its notifications are discarded: a prepared transaction's commit
