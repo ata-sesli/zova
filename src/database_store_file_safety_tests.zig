@@ -2970,7 +2970,7 @@ fn loseObjects(set: *Set, case: Case) !void {
     }
     switch (case.absent) {
         .no_rights => return objectsMode(set, 0),
-        .hard_link => return testing.expectEqual(@as(c_int, 0), std.c.link(set.objects, try set.path("second.zova"))),
+        .hard_link => return @import("database/migration_publication.zig").hardLink(set.objects, try set.path("second.zova")),
         else => {},
     }
     try set.rename("objects.zova", "newest.zova");

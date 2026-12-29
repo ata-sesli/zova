@@ -412,6 +412,14 @@ fn blobValue(db: *Db) !i64 {
     return db.count("select b = x'5859' from bl where id = 1", .{});
 }
 
+/// On database files, what follows a commit that lost its transaction waits
+/// for the caller's `rollback` (#866).
+fn afterRefusal(db: *Db) !void {
+    if (db.backing != .cwal) return;
+    try testing.expectError(error.Conflict, db.db.exec("begin"));
+    try db.zova_db.rollback();
+}
+
 fn blobVeto(backing: Backing) !void {
     var db: Db = undefined;
     try db.initOn(testing.allocator, backing);
@@ -425,6 +433,7 @@ fn blobVeto(backing: Backing) !void {
     try testing.expectEqual(@as(c_int, c.SQLITE_OK), blobWrite(&db, "bl", 1));
     try testing.expectError(error.Constraint, db.db.exec("commit"));
     try testing.expect(c.sqlite3_get_autocommit(db.db.handle) != 0);
+    try afterRefusal(&db);
     try testing.expectEqual(@as(i64, 0), try blobValue(&db));
 
     // A rolled-back savepoint does not clear the refusal.
@@ -432,6 +441,7 @@ fn blobVeto(backing: Backing) !void {
     try testing.expectEqual(@as(c_int, c.SQLITE_OK), blobWrite(&db, "bl", 1));
     try db.db.exec("rollback to s; release s");
     try testing.expectError(error.Constraint, db.db.exec("commit"));
+    try afterRefusal(&db);
 
     // Autocommit: closing the blob commits, and that commit is refused.
     try testing.expect(blobWrite(&db, "bl", 1) != c.SQLITE_OK);
@@ -764,6 +774,8 @@ test "under CWAL, a refused two-member commit publishes nothing in either member
         try testing.expectEqual(@as(c_int, c.SQLITE_CONSTRAINT_COMMITHOOK), c.sqlite3_extended_errcode(db.sqlite_db.handle));
         try testing.expect(c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0);
         try testing.expectEqual(@as(u64, 1), capture.stats.vetoed);
+        try testing.expectError(error.Conflict, db.begin());
+        try db.rollback();
 
         // Reads end read transactions, which runs the rollback callback:
         // nothing changes.

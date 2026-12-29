@@ -69,6 +69,9 @@ run([emcc, "-O2", "-I" + zigLib, "-I" + join(root, "include"), "-I" + sqlite,
   "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_GEOPOLY", "-DSQLITE_ENABLE_CARRAY", "-DSQLITE_ENABLE_MATH_FUNCTIONS",
   // Change tracking's preupdate hook (#400), as in native builds.
   "-DSQLITE_ENABLE_PREUPDATE_HOOK",
+  // The unmodified sqlite3.c, and Zova's functions that run statements and
+  // roll back (src/zova_sqlite.c, decision O2).
+  "-DSQLITE_C=zova_sqlite.c", "-DZOVA_STATEMENTS_ONLY", "-I" + join(root, "src"),
   "-DSQLITE_MAX_ATTACHED=30",
   "-DSQLITE_DEFAULT_PAGE_SIZE=4096",
   "-DZOVA_WASM_OPFS",

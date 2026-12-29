@@ -826,6 +826,48 @@ try {
     assert(await statusOf(db.extensionUpgrade("c_test")) === "ZOVA_EXTENSION_UNAVAILABLE", "bare extension upgrade");
     assert(await statusOf(db.extensionRebuild("c_test")) === "ZOVA_EXTENSION_UNAVAILABLE", "bare extension rebuild");
     await db.close();
+
+    // Statements that are undone take no rows of open writes with them (#839, #841).
+    const lost = [];
+    for (const persistent of [false, true]) for (const order of ["begin beside a write", "first write ends first", "second write ends first"]) {
+      const at = `${order}, ${persistent ? "persistent" : "in memory"}`;
+      const name = "writes-" + crypto.randomUUID();
+      db = persistent ? await Database.openPersistent(name) : await Database.createMemory();
+      await db.exec("create table a(id integer primary key); create table b(id integer primary key); insert into a values (1); insert into b values (1), (2), (3)");
+      const open = async sql => {
+        const statement = await db.prepare(sql);
+        assert(await statement.step() === "row", `${at}: a row`);
+        return statement;
+      };
+      if (order === "begin beside a write") {
+        const query = await open("select id from b");
+        const write = await open("insert into a values (30), (31) returning id");
+        await db.begin();
+        await write.finalize();
+        await query.finalize();
+        // One row each: a statement with more would close what is left behind.
+        await db.exec("insert into a values (60); insert into a values (61)");
+      } else {
+        await db.begin();
+        const writes = [await open("insert into b values (20), (21) returning id"), await open("insert into a values (30), (31) returning id")];
+        if (order === "second write ends first") writes.reverse();
+        await writes[0].finalize();
+        await db.exec("insert into a values (60), (61)");
+        await writes[1].finalize();
+      }
+      await db.exec("insert into a values (100)");
+      await rejects(db.exec("insert into a values (40), (1)"));
+      await db.exec("savepoint s; insert into a values (50); rollback to s; release s");
+      await db.commit();
+      if (persistent) {
+        await db.close();
+        db = await Database.openPersistent(name);
+      }
+      const saved = await one("select group_concat(id, ' ') from (select id from a order by id)");
+      if (saved !== "1 30 31 60 61 100") lost.push(`${at}: saved ${saved}`);
+      await db.close();
+    }
+    assert(lost.length === 0, lost.join("; "));
   }
 
   await fetch("/result", { method: "POST", body: JSON.stringify({ ok: true, packedPackage: true,
