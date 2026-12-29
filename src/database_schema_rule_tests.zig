@@ -4,7 +4,7 @@
 //! counting every member fails with `Conflict` once another handle has
 //! changed any schema, the two commits never overlap, and what a dead process
 //! left of either is settled first. Also #828: what joins an open write.
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -961,14 +961,112 @@ test "#546 a prepared schema change counts when it commits, not when it is prepa
     set.a.rollback() catch {};
 }
 
-/// Commits to main without a pause for a while.
-fn busyWriter(main: [:0]const u8) !void {
+/// Child processes that commit without a pause until they are told to stop,
+/// and send a byte for each commit. A test beside them counts commits and
+/// changes, not seconds: a slow disk makes it longer, not wrong.
+const Writers = struct {
+    const enough = 10;
+    const limit_s = 300;
+
+    stop_path: [:0]const u8,
+    child: [3]test_child.Child = undefined,
+    commits: [3]usize = @splat(0),
+    len: usize = 0,
+    /// The busy timeout of the handle that changes a schema.
+    wait_ms: u31 = 1000,
+
+    fn init(set: *Set) !Writers {
+        const self: Writers = .{ .stop_path = try set.dir.path("stop") };
+        try set.b.setBusyTimeout(self.wait_ms);
+        return self;
+    }
+
+    fn start(self: *Writers, comptime body: anytype, args: std.meta.ArgsTuple(@TypeOf(body))) !void {
+        self.child[self.len] = try cwal_child.spawn(body, args, .{});
+        self.len += 1;
+    }
+
+    /// Returns when each writer has the set open.
+    fn ready(self: *Writers) !void {
+        var byte: [1]u8 = undefined;
+        for (self.child[0..self.len]) |*child| try child.receive(&byte);
+    }
+
+    /// Whether a writer has not made `enough` commits yet.
+    fn waiting(self: *Writers) !bool {
+        _ = try self.total();
+        for (self.commits[0..self.len]) |commits| if (commits < enough) return true;
+        return false;
+    }
+
+    /// The commits of all writers so far.
+    fn total(self: *Writers) !usize {
+        var bytes: [4096]u8 = undefined;
+        var sum: usize = 0;
+        for (self.child[0..self.len], self.commits[0..self.len]) |*child, *commits| {
+            if (!child.running()) return error.WriterEnded;
+            if (try child.poll(&bytes, 1)) |got| commits.* += got.len;
+            sum += commits.*;
+        }
+        return sum;
+    }
+
+    /// Changes a schema beside the writers. False if it failed with `Busy`
+    /// although they made `enough` commits while it waited. Null if they made
+    /// fewer: then a commit takes long here, and the next change waits longer.
+    fn change(self: *Writers, db: *Database, sql: [:0]const u8) !?bool {
+        const before = try self.total();
+        if (db.exec(sql)) return true else |err| if (err != error.Busy) return err;
+        if (try self.total() - before >= enough) return false;
+        self.wait_ms *= 2;
+        try db.setBusyTimeout(self.wait_ms);
+        return null;
+    }
+
+    fn stop(self: *Writers) !void {
+        (try std.Io.Dir.cwd().createFile(testing.io, self.stop_path, .{})).close(testing.io);
+        var bytes: [4096]u8 = undefined;
+        for (self.child[0..self.len]) |*child| {
+            // Its last commits, up to its end: it waits while the pipe is full.
+            while (child.poll(&bytes, 1000)) |_| {} else |_| {}
+            try testing.expectEqual(cwal_child.Outcome.finished, try cwal_child.outcome(child));
+        }
+    }
+
+    fn deinit(self: *Writers) void {
+        for (self.child[0..self.len]) |*child| child.kill();
+    }
+
+    /// The writer's own side.
+    const Turns = struct {
+        stop_path: [:0]const u8,
+        deadline: std.Io.Clock.Timestamp,
+        commits: u32 = 0,
+
+        fn begin(stop_path: [:0]const u8) !Turns {
+            try test_child.parent.send("r");
+            return .{ .stop_path = stop_path, .deadline = .fromNow(testing.io, .{ .raw = .fromSeconds(limit_s), .clock = .awake }) };
+        }
+
+        fn next(self: *Turns) !bool {
+            if (std.Io.Dir.cwd().access(testing.io, self.stop_path, .{})) return false else |_| {}
+            if (self.deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) return error.NotStopped;
+            return true;
+        }
+
+        fn committed(self: *Turns) !void {
+            self.commits += 1;
+            try test_child.parent.send("c");
+        }
+    };
+};
+
+/// Commits to main without a pause.
+fn busyWriter(main: [:0]const u8, stop: [:0]const u8) !void {
     var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 });
     defer db.deinit();
-    try test_child.parent.send("r");
-    var commits: u32 = 0;
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(1500));
-    while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) {
+    var turns = try Writers.Turns.begin(stop);
+    while (try turns.next()) {
         try db.begin();
         db.exec("insert into r values (4)") catch |err| {
             if (err != error.Conflict and err != error.Busy) return err;
@@ -980,9 +1078,8 @@ fn busyWriter(main: [:0]const u8) !void {
             db.rollback() catch {};
             continue;
         };
-        commits += 1;
+        try turns.committed();
     }
-    if (commits < 10) return error.NoProgress;
 }
 
 /// Child: dies in the commit of a transaction on main and the graph store.
@@ -1023,30 +1120,31 @@ test "#546 schema changes and continuous transactions elsewhere both make progre
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
-    var writers: [2]test_child.Child = undefined;
-    for (&writers) |*w| w.* = try cwal_child.spawn(busyWriter, .{set.main}, .{});
-    var byte: [1]u8 = undefined;
-    for (&writers) |*w| try w.receive(&byte);
+    var writers = try Writers.init(&set);
+    defer writers.deinit();
+    for (0..2) |_| try writers.start(busyWriter, .{ set.main, writers.stop_path });
+    try writers.ready();
     var done: u32 = 0;
     var busy: u32 = 0;
-    while (writers[0].running()) {
-        if (set.b.exec("create table vector_store.t2(x); drop table vector_store.t2")) done += 1 else |err| {
-            if (err != error.Busy) return err;
+    while ((try writers.waiting() or done < 10) and busy == 0) {
+        const through = try writers.change(&set.b, "create table if not exists vector_store.t2(x); drop table vector_store.t2");
+        if (through) |yes| if (yes) {
+            done += 1;
+        } else {
             busy += 1;
-            set.b.exec("drop table if exists vector_store.t2") catch {};
-        }
+        };
         // Not without a pause: the writers must get a turn as well.
         std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
     }
-    for (&writers) |*w| try testing.expectEqual(cwal_child.Outcome.finished, try cwal_child.outcome(w));
-    std.debug.print("#546 progress: {d} schema changes, {d} Busy\n", .{ done, busy });
+    try writers.stop();
+    std.debug.print("#546 progress: {d} schema changes, {d} Busy, waits of {d} ms\n", .{ done, busy, writers.wait_ms });
     try testing.expect(done >= 10 and busy == 0);
 }
 
-/// Commits to main, the vector or the graph store without a pause for a while.
+/// Commits to main, the vector or the graph store without a pause.
 /// Each commit takes long, and those of two writers a different time, so there
 /// is hardly a moment without one.
-fn busyElsewhere(main: [:0]const u8, which: [:0]const u8) !void {
+fn busyElsewhere(main: [:0]const u8, which: [:0]const u8, stop: [:0]const u8) !void {
     const at = std.mem.indexOfScalar(u8, "rvg", which[0]).?;
     const Slow = struct {
         var ms: i64 = 0;
@@ -1058,24 +1156,22 @@ fn busyElsewhere(main: [:0]const u8, which: [:0]const u8) !void {
     cwal.test_delay.point_hook = Slow.hook;
     var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 5000 });
     defer db.deinit();
-    try test_child.parent.send("r");
-    var commits: u32 = 0;
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(2000));
-    while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) {
+    var turns = try Writers.Turns.begin(stop);
+    while (try turns.next()) {
         try db.begin();
         const insert = ([_][:0]const u8{ "insert into r values (4)", "insert into v values (4)", "insert into g values (4)" })[at];
         const done = if (db.exec(insert)) db.commit() else |err| err;
-        if (done) commits += 1 else |err| {
+        if (done) try turns.committed() else |err| {
             if (err != error.Conflict and err != error.Busy) return err;
             db.rollback() catch {};
         }
     }
-    std.debug.print("#546 {s}: {d} commits\n", .{ which, commits });
-    if (commits < 5) return error.NoProgress;
+    std.debug.print("#546 {s}: {d} commits\n", .{ which, turns.commits });
 }
 
-/// How many schema changes of one store got through, and how many failed with
-/// `Busy`, beside constant transactions in three other members.
+/// How many schema changes of one store got through before one failed with
+/// `Busy`, or ten did, beside constant transactions in three other members;
+/// and whether one failed.
 fn besideOthers() ![2]u32 {
     var set: Set = undefined;
     try set.init();
@@ -1083,26 +1179,25 @@ fn besideOthers() ![2]u32 {
     const extra = try set.dir.path("extra.zova");
     try zova.createVectorStore(extra);
     try set.b.bindNamedStore(.vector, "extra", extra);
-    try set.b.setBusyTimeout(1000);
-    var writers: [3]test_child.Child = undefined;
-    for (&writers, [_][:0]const u8{ "r", "v", "g" }) |*w, which| {
-        w.* = try cwal_child.spawn(busyElsewhere, .{ set.main, which }, .{});
-    }
-    var byte: [1]u8 = undefined;
-    for (&writers) |*w| try w.receive(&byte);
+    var writers = try Writers.init(&set);
+    defer writers.deinit();
+    for ([_][:0]const u8{ "r", "v", "g" }) |which| try writers.start(busyElsewhere, .{ set.main, which, writers.stop_path });
+    try writers.ready();
     var done: u32 = 0;
     var busy: u32 = 0;
-    while (writers[0].running()) {
-        if (set.b.exec(if (done % 2 == 0) "create table vector_store_extra.t2(x)" else "drop table vector_store_extra.t2")) done += 1 else |err| {
-            if (err != error.Busy) return err;
+    while ((try writers.waiting() or done < 10) and busy == 0) {
+        const through = try writers.change(&set.b, if (done % 2 == 0) "create table vector_store_extra.t2(x)" else "drop table vector_store_extra.t2");
+        if (through) |yes| if (yes) {
+            done += 1;
+        } else {
             busy += 1;
-        }
+        };
         // Whether it got through or gave up, nobody waits any more.
         if (set.b.cwal_conn.?.snap.?.schema_wait != 0) return error.MarkLeft;
         std.Io.sleep(testing.io, .fromMilliseconds(20), .awake) catch {};
     }
-    for (&writers) |*w| try testing.expectEqual(cwal_child.Outcome.finished, try cwal_child.outcome(w));
-    std.debug.print("#546 beside writers elsewhere: {d} schema changes, {d} Busy\n", .{ done, busy });
+    try writers.stop();
+    std.debug.print("#546 beside writers elsewhere: {d} schema changes, {d} Busy, waits of {d} ms\n", .{ done, busy, writers.wait_ms });
     return .{ done, busy };
 }
 
@@ -1236,17 +1331,15 @@ fn deadWaiterStops() !bool {
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
-    var writers: [2]test_child.Child = undefined;
-    for (&writers, [_][:0]const u8{ "r", "g" }) |*w, which| {
-        w.* = try cwal_child.spawn(busyElsewhere, .{ set.main, which }, .{});
-    }
-    var byte: [1]u8 = undefined;
-    for (&writers) |*w| try w.receive(&byte);
+    var writers = try Writers.init(&set);
+    defer writers.deinit();
+    for ([_][:0]const u8{ "r", "g" }) |which| try writers.start(busyElsewhere, .{ set.main, which, writers.stop_path });
+    try writers.ready();
     var waiter = try cwal_child.spawn(dieWaiting, .{set.main}, .{});
     try testing.expectEqual(cwal_child.Outcome.killed, try cwal_child.outcome(&waiter));
     // Without this a transaction that commits shows nothing.
     if (set.a.cwal_conn.?.snap.?.schema_wait == 0) return error.NoMark;
-    for (&writers) |*w| _ = try cwal_child.outcome(w);
+    try writers.stop();
     std.Io.sleep(testing.io, .fromMilliseconds(150), .awake) catch {};
     try set.a.begin();
     try set.a.exec("insert into r values (1)");
