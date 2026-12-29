@@ -709,6 +709,25 @@ rule zig/writes-lost-untold for zig {
   }
 }
 
+# #868: a copy of an open set, made while a query from before a prepare is
+# open on the handle, held rows of the prepared transaction.
+rule zig/copy-with-undecided-rows for zig {
+  summary "An open handle copies its set without looking for an own prepare"
+  find code(callee, path, kind) `callee(path, kind)`
+  where text(callee) matches "^\\.init$"
+  where text(kind) matches "^\\.copy$"
+  where group lacks any {
+    code(db) `db.refuseUndecidedCopy()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The copy can hold rows of a prepared transaction that is not decided; call `refuseUndecidedCopy` before it"
+    evidence "copies that ignore an own prepare"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1031,6 +1050,14 @@ test zig/writes-lost-untold "reports lost writes that nobody hears of" {
   expect findings 1
 }
 test zig/writes-lost-untold "accepts lost writes that the observer hears of" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/copy-with-undecided-rows "reports a copy that ignores an own prepare" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
   input "fixtures/good.zig"
   expect findings 0
 }

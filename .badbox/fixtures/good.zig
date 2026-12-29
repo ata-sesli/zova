@@ -264,3 +264,10 @@ fn loseTold(handle: *c.sqlite3) void {
     zova_writes_lost(handle);
     if (observerOf(handle)) |observer| observer.ended(observer.context, false);
 }
+
+fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
+    try self.refuseUndecidedCopy();
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}

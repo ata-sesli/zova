@@ -305,6 +305,10 @@ impl PyDatabase {
     /// destination, so each store file keeps every table in it. Without it,
     /// a set whose stores are all named `default` is copied into one file,
     /// and the copy fails when a store file holds a table Zova does not own.
+    ///
+    /// Fails with `ZOVA_BUSY`, and writes no file, while a query is open that
+    /// was open when this handle prepared a transaction, or that began
+    /// beside it: it reads rows that are not decided yet.
     #[pyo3(signature = (destination, *, verify = true, progress = None, store_files = false))]
     pub(crate) fn backup_to(
         &mut self,
@@ -329,7 +333,9 @@ impl PyDatabase {
         }
     }
 
-    /// `progress` and `store_files` work as in `backup_to`.
+    /// `progress` and `store_files` work as in `backup_to`, and so does
+    /// `ZOVA_BUSY`. Into one file it also fails so, on every handle, while a
+    /// prepared transaction holds the main file.
     #[pyo3(signature = (destination, *, verify = true, progress = None, store_files = false))]
     pub(crate) fn compact_to(
         &mut self,

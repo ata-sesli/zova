@@ -774,6 +774,12 @@ impl Database {
         Err(Error::from_status(status, take_message(&mut message)))
     }
 
+    /// Write a faithful snapshot copy to `destination`.
+    ///
+    /// Fails with `Busy`, and writes no file, while a query is open that was
+    /// open when this handle prepared a transaction, or that began beside it:
+    /// it reads rows that are not decided yet. [`Database::compact_to`] does the
+    /// same.
     pub fn backup_to(
         &mut self,
         destination: impl AsRef<Path>,
@@ -788,6 +794,9 @@ impl Database {
         self.status(unsafe { zova_sys::zova_database_backup(&request) })
     }
 
+    /// Write a compact copy to `destination`. Into one file it also fails
+    /// with `Busy`, on every handle, while a prepared transaction holds the
+    /// main file. See [`Database::backup_to`].
     pub fn compact_to(
         &mut self,
         destination: impl AsRef<Path>,

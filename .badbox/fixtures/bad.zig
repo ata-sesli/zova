@@ -221,3 +221,9 @@ fn flushUnseen(self: *Tracker) Error!void {
 fn loseUntold(handle: *c.sqlite3) void {
     zova_writes_lost(handle);
 }
+
+fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}
