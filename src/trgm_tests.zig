@@ -1166,20 +1166,18 @@ fn textAlloc(db: *zova.Database, sql: [:0]const u8) ![]u8 {
 
 const TrgmCall = enum { select, trigger, insert_select, values, update };
 
-/// `call` with its `at`-th write failing. True when it had fewer writes.
-/// Whatever happens, the trigram tables are as before or as after it, and
-/// the database opens.
-fn tripTrgm(call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, at: usize) !bool {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "t.zova");
-    var trip: Trip = .{ .at = at, .copy = if (kill) tmp.dir else null };
-    var before: []u8 = undefined;
-    var now: []u8 = undefined;
-    var failed = false;
-    {
-        var db = try zova.Database.create(path);
+/// A closed database that every case starts from: creating it makes most of
+/// the syncs of a case, and these tests prove nothing about syncs.
+const TripStart = struct {
+    tmp: std.testing.TmpDir,
+    /// Its `trgm_rows`.
+    rows: []u8,
+
+    fn init() !TripStart {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var db = try zova.Database.create(try testingDbPath(&path_buffer, tmp.sub_path[0..], "start.zova"));
         defer db.deinit();
         try db.installExtension("trgm");
         try db.sqlite_db.exec(
@@ -1190,8 +1188,31 @@ fn tripTrgm(call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, 
             \\insert into src values (0);
             \\create table log(n);
         );
-        before = try textAlloc(&db, trgm_rows);
-        errdefer std.testing.allocator.free(before);
+        return .{ .tmp = tmp, .rows = try textAlloc(&db, trgm_rows) };
+    }
+
+    fn deinit(self: *TripStart) void {
+        std.testing.allocator.free(self.rows);
+        self.tmp.cleanup();
+    }
+};
+
+/// `call` with its `at`-th write failing. True when it had fewer writes.
+/// Whatever happens, the trigram tables are as before or as after it, and
+/// the database opens.
+fn tripTrgm(start: *const TripStart, call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, at: usize) !bool {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "t.zova");
+    try start.tmp.dir.copyFile("start.zova", tmp.dir, "t.zova", std.testing.io, .{});
+    var trip: Trip = .{ .at = at, .copy = if (kill) tmp.dir else null };
+    const before = start.rows;
+    var now: []u8 = undefined;
+    var failed = false;
+    {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
         _ = sqlite.c.sqlite3_create_function_v2(db.sqlite_db.handle, "trip", 0, sqlite.c.SQLITE_UTF8, &trip, Trip.hit, null, null, null);
         var buf: [500]u8 = undefined;
         for ([_][]const u8{ "indexes", "documents", "postings", "terms" }) |table| for ([_][]const u8{ "insert", "delete" }) |change| {
@@ -1214,7 +1235,6 @@ fn tripTrgm(call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, 
         if (in_transaction) try db.commit();
         now = try textAlloc(&db, trgm_rows);
     }
-    defer std.testing.allocator.free(before);
     defer std.testing.allocator.free(now);
     if (failed) try std.testing.expectEqualStrings(before, now);
     try std.testing.expectEqual(!kill and trip.count >= at, failed);
@@ -1234,12 +1254,14 @@ fn tripTrgm(call: [:0]const u8, by: TrgmCall, in_transaction: bool, kill: bool, 
 
 /// `call` with each of its writes failing in turn, however it is called.
 fn tripEveryWrite(call: [:0]const u8) !void {
+    var start = try TripStart.init();
+    defer start.deinit();
     var wrong: usize = 0;
     for (std.enums.values(TrgmCall)) |by| for ([_]bool{ false, true }) |in_transaction| for ([_]bool{ false, true }) |kill| {
         var at: usize = 1;
         var bad: usize = 0;
         while (true) : (at += 1) {
-            if (tripTrgm(call, by, in_transaction, kill, at)) |over| {
+            if (tripTrgm(&start, call, by, in_transaction, kill, at)) |over| {
                 if (over) break;
             } else |err| {
                 bad += 1;
