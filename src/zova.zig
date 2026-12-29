@@ -1082,6 +1082,7 @@ pub fn migrateDatabaseInternal(
 /// copies it, into a CWAL set with every store in a file of its own when the
 /// source has store files. Nothing of the source changes, and no other handle commits
 /// to it meanwhile.
+// badbox-ignore zig/copy-with-undecided-rows: only a CWAL set has prepared transactions
 fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8, options: MigrateOptions, registry: ExtensionRegistry) Error!void {
     try filesystem.requireWritableLocal(destination_path);
     try filesystem.requireCwal(destination_path, .main);
@@ -2600,7 +2601,9 @@ pub const Database = struct {
     /// Read up to `options.limit` changes after `cursor` (null: after the
     /// consumer's acknowledged position), with the rows they name, in one
     /// snapshot: the open transaction's, or a read transaction of its own.
-    /// The caller frees the page (`deinit`).
+    /// The caller frees the page (`deinit`). In an open transaction that
+    /// changed tracked rows, a failure such as a disk error can end that
+    /// transaction: then every call returns `Conflict` until `rollback`.
     pub fn readTrackingPage(self: *Database, allocator: std.mem.Allocator, table: []const u8, consumer: []const u8, cursor: ?[]const u8, options: TrackingReadOptions) Error!TrackingPage {
         try tracking_api.checkConsumer(consumer);
         const t = try self.trackerFor();
@@ -3129,9 +3132,14 @@ pub const Database = struct {
     /// The recorded outcome of `xid` read in the open transaction, holds
     /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. On the
     /// handle that prepared `xid`, `unknown` while a query it had open then
-    /// still is: it reads what was there before the decision.
+    /// still is: it reads what was there before the decision. If a disk error
+    /// here ends the open transaction, every call returns `Conflict` until
+    /// `rollback`.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = self.cwal_conn orelse return .unknown;
+        if (self.sqlite_db.conflicted()) return error.Conflict;
+        const was_open = self.sqlite_db.beforeRaw();
+        errdefer self.sqlite_db.afterRaw(was_open);
         return cwal_set.recordedOutcome(conn, xid);
     }
 

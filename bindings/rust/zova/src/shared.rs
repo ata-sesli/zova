@@ -563,6 +563,12 @@ impl SharedDatabase {
         self.simple(zova_sys::zova_database_vacuum)
     }
 
+    /// Write a faithful snapshot copy to `destination`.
+    ///
+    /// Fails with `Busy`, and writes no file, while a query is open that was
+    /// open when this handle prepared a transaction, or that began beside it:
+    /// it reads rows that are not decided yet. [`SharedDatabase::compact_to`] does the
+    /// same.
     pub fn backup_to(&self, destination: impl AsRef<Path>, options: BackupOptions) -> Result<()> {
         let destination = path_to_cstring(destination.as_ref())?;
         let _guard = self.inner.enter()?;
@@ -575,6 +581,9 @@ impl SharedDatabase {
             .status_locked(unsafe { zova_sys::zova_database_backup(&request) })
     }
 
+    /// Write a compact copy to `destination`. Into one file it also fails
+    /// with `Busy`, on every handle, while a prepared transaction holds the
+    /// main file. See [`SharedDatabase::backup_to`].
     pub fn compact_to(&self, destination: impl AsRef<Path>, options: CompactOptions) -> Result<()> {
         let destination = path_to_cstring(destination.as_ref())?;
         let _guard = self.inner.enter()?;

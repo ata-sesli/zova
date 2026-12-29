@@ -1145,6 +1145,20 @@ pub const Database = struct {
         return co.conflicted;
     }
 
+    /// Before statements that run on SQLite itself, not as a `Statement`:
+    /// whether the caller has a transaction open, for `afterRaw`.
+    pub fn beforeRaw(self: *const Database) bool {
+        return callerTransaction(self.handle);
+    }
+
+    /// After such statements failed: if SQLite rolled back the caller's whole
+    /// transaction for it, what follows fails until the `rollback`, and the
+    /// files are released (#849). They must not ask for that rollback.
+    pub fn afterRaw(self: *const Database, was_open: bool) void {
+        if (mutated("raw-drop-unseen")) return;
+        checkDropped(self.handle, was_open, c.SQLITE_ABORT);
+    }
+
     /// Create a named SQLite savepoint.
     ///
     /// Savepoint names are validated as plain ASCII identifiers before SQL is

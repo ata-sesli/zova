@@ -1277,3 +1277,49 @@ fn conflictCase(way: Copy, set: *Set, db: *Database, other: *Database, copy: [:0
     defer made.deinit();
     try testing.expectEqual(6, try count(&made, "t"));
 }
+
+test "#849: an outcome lookup that ends the transaction fails what follows until the rollback" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var ended: usize = 0;
+    for ([_][]const u8{ "read-db", "read-wal" }) |tag| for ([_]bool{ false, true }) |sticky| {
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            errdefer std.debug.print("^ {s} sticky {} point {d}\n", .{ tag, sticky, at });
+            var set: Set = undefined;
+            try set.init();
+            defer set.d.deinit();
+            var db = try openWaiting(set.main);
+            defer db.deinit();
+            var other = try openWaiting(set.main);
+            defer other.deinit();
+            try set.prepare(one, .{ .writes = &.{vectors} });
+            try set.dieResolving(one, .commit, "resolve-before-release");
+            try db.begin();
+            try db.exec("insert into t values (1)");
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = at;
+            cwal.fault.fail_sticky = sticky;
+            cwal.fault.fail_tag = tag;
+            const result: anyerror!void = db.exec("insert into vector_store.x values (1)");
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            cwal.fault.fail_sticky = false;
+            const points_seen = cwal.fault.fail_seen;
+            if (!inTransaction(&db)) {
+                ended += 1;
+                try testing.expect(std.meta.isError(result));
+                const conn = db.cwal_conn.?;
+                try testing.expectEqual(0, conn.r_ex | conn.r_sh);
+                try testing.expectError(error.Conflict, db.exec("insert into t values (2)"));
+                try testing.expectError(error.Conflict, db.commit());
+                try other.exec("insert into t values (3)");
+                try other.exec("insert into vector_store.x values (3)");
+                try testing.expectEqual(1, try count(&other, "t"));
+            }
+            try db.rollback();
+            try db.exec("insert into vector_store.x values (4)");
+            if (at > points_seen) break;
+        }
+    };
+    try testing.expect(ended != 0);
+}
