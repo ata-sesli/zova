@@ -12044,7 +12044,10 @@ pub const Conn = struct {
         const several = conn.txn == .occ and (!conn.stmt_occ or conn.joined);
         const every = schema and several and !fault.mutated("schema-change-partial");
         const ro_txn: u32 = switch (conn.txn) {
-            .declared => conn.decl_r & ~w,
+            // A prepare also holds what was declared as a write and not
+            // written: another handle must not change it before the
+            // decision, whatever the transaction read (#884).
+            .declared => (if (conn.prep_xid != null and !fault.mutated("prep-unwritten-free")) conn.decl_r | conn.decl_w else conn.decl_r) & ~w,
             // SQLite read only the members it took a read lock on. After
             // `begin` those are all members, so it counts what was used.
             .occ => if (every) conn.present & ~w else if (!conn.stmt_occ) conn.txn_read & conn.present & ~w else if (fault.mutated("stmt-occ-no-read-set")) 0 else conn.read_touched & conn.present & ~w,

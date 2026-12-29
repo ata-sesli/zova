@@ -166,7 +166,7 @@ Every record starts with `kind` and `xid` at the same offsets.
 | 8 | 16 | `xid` | The prepared transaction's 128-bit id |
 | 24 | 8 | `number` | The marker number the prepare took, at least 1. Its images carry markers with it, and resolution commits under it, not a new number |
 | 32 | 4 | `wmask` | The slots it writes: nonzero, each a member of cut `k` |
-| 36 | 4 | `rmask` | The other slots it read: each a member of cut `k`, none in `wmask` |
+| 36 | 4 | `rmask` | The other slots it holds: those it declared as a read, or as a write and did not write. Each a member of cut `k`, none in `wmask` |
 | 40 | ... | members | `member_count` members, ascending by `slot` |
 
 A member (one per write slot) is the ZPREP v1 member record followed by its
