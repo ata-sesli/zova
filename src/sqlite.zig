@@ -1158,6 +1158,20 @@ pub fn isRollback(statement: *c.sqlite3_stmt) bool {
     return words.skip("rollback") and SavepointStatement.of(statement) == null;
 }
 
+fn isBeginImmediate(statement: *c.sqlite3_stmt) bool {
+    var words = SqlWords.of(statement);
+    return words.skip("begin") and (words.skip("immediate") or words.skip("exclusive"));
+}
+
+/// `BEGIN IMMEDIATE` or `EXCLUSIVE` while a transaction is open, as SQLite
+/// refuses it. SQLite would take every file's write lock first and keep them
+/// (#861).
+pub fn refuseBeginImmediate(handle: *c.sqlite3) Error!void {
+    if (mutated("begin-immediate-refused-late")) return;
+    _ = c.sqlite3_set_errmsg(handle, c.SQLITE_ERROR, "cannot start a transaction within a transaction");
+    return recordFailure(handle, error.SqliteError);
+}
+
 /// A COMMIT, END or RELEASE, of any savepoint.
 fn commitsOrReleases(statement: *c.sqlite3_stmt, savepoint: ?SavepointStatement) bool {
     if (savepoint) |nested| return nested == .release;
@@ -2228,6 +2242,8 @@ pub const Statement = struct {
             _ = c.sqlite3_set_errmsg(connection_handle, c.SQLITE_ERROR, "a release failed and rolled this transaction back: roll it back before you go on");
             return recordFailure(connection_handle, error.SqliteError);
         };
+        // `join_statement` does it inside a query's own read.
+        if (co != null and in_transaction and !joins and starts and isBeginImmediate(self.handle)) try refuseBeginImmediate(connection_handle);
         // SQL text commits as `Database.commit` does.
         const committing = if (co) |coord| in_transaction and !joins and starts and !coord.committing and commitsOrReleases(self.handle, savepoint) else false;
         if (committing) {

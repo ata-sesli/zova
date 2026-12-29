@@ -494,6 +494,60 @@ const query_cases = [_]Case{
         },
         .want = "1- 2- 3- 20b",
     },
+    // SQLite takes the write lock of every file before it refuses this (#861).
+    .{ .name = "a refused begin immediate beside a query keeps no file", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "begin exclusive", "SqliteError" },
+        .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 20b 21b" },
+    .{ .name = "a savepoint after a refused begin immediate", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'a', "exec", "savepoint x", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "release x", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a function's begin immediate in a query keeps no file", .steps = &.{
+        .{ 'a', "open1", "select n from r", "row" },
+        .{ 'a', "open2", "select call('a begin immediate') from r", "SqliteError" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "done1", "", ok },
+    }, .want = "1- 2- 3- 20b" },
+    .{
+        .name = "a refused begin immediate inside a transaction keeps no file",
+        .steps = &.{
+            .{ 'a', "begin", "", ok },
+            .{ 'a', "one", "select count(*) from r", "3" },
+            .{ 'a', "exec", "begin immediate", "SqliteError" },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+            .{ 'a', "exec", "; /* x */ BEGIN exclusive transaction", "SqliteError" },
+            .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+            // The transaction goes on.
+            .{ 'a', "one", "select count(*) from r", "3" },
+            .{ 'a', "commit", "", ok },
+        },
+        .want = "1- 2- 3- 20b 21b",
+    },
+    .{ .name = "a refused begin immediate inside a savepoint, beside another handle's write", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "savepoint x", ok },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'a', "one", "select count(*) from r", "3" },
+        .{ 'a', "exec", "release x", ok },
+        .{ 'b', "commit", "", ok },
+    }, .want = "1- 2- 3- 20b" },
+    .{ .name = "a refused begin immediate after a write keeps the write", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 9a 10a" },
     .{ .name = "begin immediate waits for a query's files, then gives up", .steps = &.{
         .{ 'a', "open", "select n from r", "row" },
         .{ 'a', "exec", "insert into r values (9, 'a')", ok },
@@ -1021,6 +1075,44 @@ const old_view_cases = [_]Case{
         .{ 'a', "exec", copy_store, "Conflict" },
         .{ 'a', "done2", "", ok },
     } ++ again), .want = "1- 2- 3- 103a" },
+    // A query outside a transaction runs on the older view, and a `begin`
+    // beside it would take that view over (#893).
+    .{
+        .name = "begin beside a second query",
+        .where = .set,
+        .steps = &(left_open ++ .{
+            other_commit,
+            .{ 'a', "open2", store_count, "row" },
+            .{ 'a', "begin", "", "Conflict" },
+            .{ 'a', "exec", "begin", "Conflict" },
+            .{ 'a', "done2", "", ok },
+            // Nothing has started.
+            .{ 'a', "auto", "", "closed" },
+        } ++ again),
+        .want = "1- 2- 3- 103a",
+    },
+    .{ .name = "BEGIN as SQL text beside a second query", .where = .set, .steps = &(left_open ++ .{
+        other_commit,
+        .{ 'a', "open2", store_count, "row" },
+        .{ 'a', "exec", "begin", "Conflict" },
+        .{ 'a', "done2", "", ok },
+    } ++ again), .want = "1- 2- 3- 103a" },
+    .{ .name = "SAVEPOINT as SQL text beside a second query", .where = .set, .steps = &(left_open ++ .{
+        other_commit,
+        .{ 'a', "open2", store_count, "row" },
+        .{ 'a', "exec", "savepoint x", "Conflict" },
+        .{ 'a', "exec", "release x", "SqliteError" },
+        .{ 'a', "done2", "", ok },
+    } ++ again), .want = "1- 2- 3- 103a" },
+    .{ .name = "BEGIN beside a write to TEMP that reads the files", .where = .set, .steps = &(.{
+        Pair.Step{ 'a', "exec", "create temp table seen(x)", ok },
+    } ++ left_open ++ .{
+        other_commit,
+        .{ 'a', "open2", "insert into temp.seen select a from vector_store.v returning x", "row" },
+        .{ 'a', "exec", "begin", "Conflict" },
+        .{ 'a', "done2", "", ok },
+        .{ 'a', "one", "select count(*) from temp.seen", "2" },
+    } ++ again), .want = "1- 2- 3- 103a" },
     .{ .name = "a query, while an older one has read only one of the files", .where = .set, .steps = &.{
         .{ 'a', "open", returning, "row" },
         .{ 'a', "open1", "select n from r", "row" },
@@ -1129,6 +1221,25 @@ const own_view_cases = [_]Case{
         .{ 'a', "commit", "", ok },
         .{ 'a', "done1", "", ok },
     }), .want = "1- 2- 3- 103a" },
+    // The second query's view is current when it starts (#893).
+    .{ .name = "begin beside a second query", .where = .set, .steps = &(left_open ++ .{
+        .{ 'a', "open2", store_count, "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", copy_store, ok },
+        .{ 'a', "commit", "", ok },
+        .{ 'a', "done2", "", ok },
+        .{ 'a', "done1", "", ok },
+    }), .want = "1- 2- 3- 102a" },
+    // Its transaction starts, as one before the other commit would.
+    .{ .name = "a second query from before the other commit", .where = .set, .steps = &(left_open ++ .{
+        .{ 'a', "open2", store_count, "row" },
+        other_commit,
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", copy_store, ok },
+        .{ 'a', "commit", "", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "done2", "", ok },
+    } ++ again), .want = "1- 2- 3- 103a" },
     .{ .name = "a rollback and a failed write change nothing", .where = .set, .steps = &(left_open ++ .{
         .{ 'a', "begin", "", ok },
         .{ 'a', "exec", "insert into vector_store.v values (3)", ok },
@@ -1171,6 +1282,27 @@ test "#679: nothing is based on an aborted prepare that an open query still read
     try pair.a.exec(copy);
     closed = true;
     try pair.finish(all_rows, "1- 2- 3- 103a");
+}
+
+test "#893 #861: the tests see an outdated read taken over, and a begin immediate refused too late" {
+    defer setMutation("");
+    var seen = [2]usize{ 0, 0 };
+    setMutation("old-read-adopted");
+    for (old_view_cases) |case| {
+        if (std.mem.indexOf(u8, case.name, "eside a") == null or std.mem.startsWith(u8, case.name, "a write")) continue;
+        try std.testing.expect(!try play(true, case.steps, all_rows, case.want, true));
+        seen[0] += 1;
+    }
+    setMutation("begin-immediate-refused-late");
+    for (query_cases) |case| {
+        if (std.mem.indexOf(u8, case.name, "begin immediate") == null or std.mem.indexOf(u8, case.name, "keeps no file") == null) continue;
+        if (try play(true, case.steps, all_rows, case.want, true)) {
+            std.debug.print("not caught: {s}\n", .{case.name});
+            return error.NotCaught;
+        }
+        seen[1] += 1;
+    }
+    try std.testing.expectEqual([2]usize{ 4, 3 }, seen);
 }
 
 test "#658: the files written beside two queries stay reserved until the second one ends" {

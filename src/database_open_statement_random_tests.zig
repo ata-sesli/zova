@@ -40,7 +40,7 @@ const known = struct {
     /// `or fail` says Constraint though its commit was refused (#860).
     const or_fail = false;
     /// `begin immediate` beside an open query with bound stores (#861).
-    const begin_immediate = true;
+    const begin_immediate = false;
     /// A function ends the transaction of the write that calls it (#859).
     const function_ends = false;
     /// A begin or a blob call that lost everything delivers messages of lost rows.
