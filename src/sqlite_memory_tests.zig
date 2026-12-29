@@ -740,8 +740,15 @@ test "a tracking status without memory or interrupted frees everything once (#86
 test "a write to an R-Tree table without memory or interrupted keeps no read (#871)" {
     if (!cwal_set.available) return error.SkipZigTest;
     try memory.install();
-    const write = "insert into r values (4, 0, 1), (5, 0, 1); insert into r select x + 10, x, x + 1 from t";
-    for ([_]bool{ false, true }) |transaction| for (std.enums.values(Failures)) |failures| {
+    // The last one always fails, with a key that is there twice, and SQLite
+    // keeps a read then.
+    const writes = [_][:0]const u8{ "insert into r values (4, 0, 1), (5, 0, 1)", "insert into r select x + 10, x, x + 1 from t", "insert into r values (6, 0, 1), (6, 0, 1)" };
+    const in_a_row = writes[0] ++ ";" ++ writes[1] ++ ";" ++ writes[2];
+    // Few commits, which take most of the time on some disks: another handle
+    // saves in every eighth round, and outside a transaction each write is
+    // swept alone, so that none is saved before it.
+    for (writes ++ .{in_a_row}, 0..) |write, i| for (std.enums.values(Failures)) |failures| {
+        const transaction = i == writes.len;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -754,20 +761,21 @@ test "a write to an R-Tree table without memory or interrupted keeps no read (#8
         var failed: usize = 0;
         var at: usize = 1;
         while (true) : (at += 1) {
-            errdefer std.debug.print("^ in a transaction {any}, {t} at {d}\n", .{ transaction, failures, at });
+            errdefer std.debug.print("^ {s}, {t} at {d}\n", .{ write, failures, at });
             if (transaction) try a.begin();
             Sweep.arm(&a, .{ .call = nothing, .around = .none, .at = at, .failures = failures });
             const result = a.exec(write);
             const points = if (failures == .interrupt) interrupt.count else memory.count;
             Sweep.disarm();
-            if (result) |_| {} else |_| failed += 1;
+            if (result) |_| {} else |err| failed += @intFromBool(err != error.Constraint);
             const handle = a.sqlite_db.handle;
             if (c.sqlite3_get_autocommit(handle) != 0) try std.testing.expectEqual(c.SQLITE_TXN_NONE, c.sqlite3_txn_state(handle, null));
             if (transaction) try a.rollback();
+            try std.testing.expectEqual(c.SQLITE_TXN_NONE, c.sqlite3_txn_state(handle, null));
             // The next query sees what another handle saved since.
-            try b.exec("insert into t select max(x) + 1 from t; delete from t where x = (select min(x) from t)");
+            if (at % 8 == 0) try b.exec("update t set x = x + 1");
             try std.testing.expectEqual(try test_support.testingCount(&b, "select max(x) from t"), try test_support.testingCount(&a, "select max(x) from t"));
-            try a.exec("delete from r");
+            if (try test_support.testingCount(&a, "select count(*) from r") != 0) try a.exec("delete from r");
             if (at > points) break;
         }
         try std.testing.expect(failed != 0);
