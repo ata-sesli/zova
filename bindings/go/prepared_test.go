@@ -165,3 +165,64 @@ func TestPreparedTransactionsRoundTripAndBusyPoints(t *testing.T) {
 		t.Fatalf("resolved on a replicating set: %+v", resolution)
 	}
 }
+
+func TestAPrepareBesideAnOpenQueryChangesNothing(t *testing.T) {
+	db, err := Create(tempZovaPath(t, "open-query"))
+	must(t, err)
+	defer db.Close()
+	must(t, db.Exec("create table t(x)"))
+	id, err := db.PutObject(make([]byte, 100))
+	must(t, err)
+	xid := PreparedXID{0x57}
+	refused := func() {
+		t.Helper()
+		_, err := db.PrepareTransaction(xid)
+		wantStatus(t, err, StatusObjectTransactionActive, "a prepare beside an open query")
+		if !IsDefinitelyNotPrepared(err) {
+			t.Fatalf("the refused transaction may be prepared")
+		}
+		listed, err := db.PreparedTransactions()
+		must(t, err)
+		if len(listed) != 0 {
+			t.Fatalf("listed: %+v", listed)
+		}
+	}
+	scope := PreparableScope{Writes: []PreparedMember{PreparedMain}}
+	must(t, db.BeginPreparable(scope))
+	must(t, db.Exec("insert into t values (1), (2)"))
+	for _, sql := range []string{"select x from t", "insert into t values (3), (4) returning x"} {
+		query, err := db.Prepare(sql)
+		must(t, err)
+		_, err = query.Step()
+		must(t, err)
+		refused()
+		must(t, query.Close())
+	}
+	reader, err := db.ObjectReader(id)
+	must(t, err)
+	refused()
+	must(t, reader.Close())
+	// The transaction went on, and is prepared now.
+	if got := queryInt(t, db, "select count(*) from t"); got != 4 {
+		t.Fatalf("rows after the refusals: %d", got)
+	}
+	_, err = db.PrepareTransaction(xid)
+	must(t, err)
+	_, err = db.ResolvePrepared(xid, PreparedCommit)
+	must(t, err)
+
+	// Or it is rolled back.
+	xid = PreparedXID{0x58}
+	must(t, db.BeginPreparable(scope))
+	must(t, db.Exec("delete from t"))
+	query, err := db.Prepare("select 1")
+	must(t, err)
+	_, err = query.Step()
+	must(t, err)
+	refused()
+	must(t, db.Rollback())
+	must(t, query.Close())
+	if got := queryInt(t, db, "select count(*) from t"); got != 4 {
+		t.Fatalf("rows at the end: %d", got)
+	}
+}

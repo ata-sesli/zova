@@ -231,3 +231,7 @@ fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
 fn declaredFootprint(conn: *Conn, w: u32) u32 {
     return conn.decl_r & ~w;
 }
+
+fn prepareBesideQuery(conn: *Conn, xid: Xid) !Token {
+    return cwal_set.prepare(conn, xid);
+}

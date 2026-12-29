@@ -566,8 +566,7 @@ Commits cost the same as without the protocol, and opening a database costs more
   when all read marks of the WAL are in use or the connection cannot write the
   `-shm` file, it can then also read a mix of old and new rows without an error.
   So does `zova salvage` with a set that Zova refuses to open, while another
-  process has it open. Open Zova databases never read such a mix. One of them can see undecided rows,
-  only on the handle that prepared: see [Holds and Busy](#holds-and-busy). Read a set that prepares transactions through Zova.
+  process has it open. Open Zova databases read neither. Read a set that prepares transactions through Zova.
 - **Errors.** A cross-file commit that crashed or failed after part of it had
   published fences its members until the next transaction that needs them
   recovers them, while other handles stay open; a call fails with
@@ -1142,7 +1141,10 @@ size leaves the transaction in doubt.
    schema, now means a table that another handle created in an undeclared
    member. `commit` and `rollback` end it as usual. A fresh build cannot start inside it (`InvalidArgument` in the C ABI
    and the bindings); the transaction stays open.
-2. `prepareTransaction(xid)` ends that transaction whatever the result. On
+2. `prepareTransaction(xid)` ends that transaction, with one exception: while
+   a query is open on the same handle it fails with `ObjectTransactionActive`
+   and changes nothing. End the query and call it again: see
+   [A query that is still open](#a-query-that-is-still-open). On
    success its changes are durable but invisible, and every member it
    declared, for reading or writing, is held until the transaction is
    resolved: see [Holds and Busy](#holds-and-busy). Without an open preparable
@@ -1168,12 +1170,40 @@ While one is outstanding, replication cannot be disabled (`Busy`). Enabling repl
 prepare and its hold (`docs/replication-format.md`). The browser
 package does not offer prepared transactions.
 
+### A query that is still open
+
+SQLite keeps a query's view of the database until the query ends, also across
+the prepare. The handle would then read rows that are not decided yet and,
+after a later commit, wrong ones. So `prepareTransaction` fails with
+`ObjectTransactionActive` while a query is open on its handle, whatever the
+query reads: main, a store, a `TEMP` table or no table at all. The transaction
+stays open with its changes, its reservations and its notifications. End the
+query, then prepare again with the same id, or roll back.
+
+These count as an open query:
+
+- a statement that has returned a row and has neither returned its last one nor
+  been reset or closed, such as a `select` left in the middle of an iteration
+  or an `insert ... returning` whose rows are not all read;
+- an object reader (`objectReader`) that has not reached the end of its object,
+  and a BLOB handle opened with SQLite's C API;
+- the query that is running when an SQL function calls `prepareTransaction`. In
+  a function that a write calls, the prepare fails with `Misuse`, as every
+  transaction call does there. The transaction stays open in both cases.
+
+A statement that is prepared but has not started, has finished or was reset
+does not count, and neither does a query on another handle.
+
 ### When a prepare fails
 
-A failed prepare rolls its transaction back, but ending the local
+Every other failed prepare rolls its transaction back, but ending the local
 transaction does not mean that no durable prepare exists. The status says
 which case applies:
 
+- **Nothing was prepared, and the transaction is still open:**
+  `ObjectTransactionActive`, for an open query. End the query and prepare
+  again, or roll back and vote no. `isDefinitelyNotPrepared` returns true for
+  it as well.
 - **Nothing was prepared:** `InvalidArgument` (an all-zero id), `Misuse`,
   `ReadOnly`, `Busy`, `Conflict`, `ZOVA_PREPARED_ID_IN_USE` and
   `ZOVA_REPLICATION_STANDBY`. Vote no. Every binding offers this test
@@ -1188,8 +1218,9 @@ which case applies:
   durable. A writer handle does that recovery, waiting up to its busy timeout;
   a read-only handle never does. Ask again, and count `Busy` as neither vote.
 
-One refusal leaves the transaction open: Python and JavaScript refuse an id
-that is not 16 bytes before the native call. Nothing was prepared; roll the
+Two more refusals leave the transaction open. One is the `Misuse` for a prepare
+in an SQL function that a write calls. The other is in Python and JavaScript,
+which refuse an id that is not 16 bytes before the native call. Nothing was prepared; roll the
 transaction back. In Python it is a `ValueError`, for which
 `is_definitely_not_prepared` returns False.
 
@@ -1314,9 +1345,7 @@ An id is never reused on any node of the lineage. A decided commit stays
 authoritative even when no standby can be promoted: the participant is
 unavailable, not aborted. Re-minting a history keeps every outstanding
 prepared transaction and its vote; one whose members no longer match fails the
-re-mint with `PreparedMemberChanged` before anything changes. While a query is
-still open that was open when the same handle prepared, the re-mint fails with
-`Busy`: end the query and repeat it.
+re-mint with `PreparedMemberChanged` before anything changes.
 
 ### No reuse after forget
 
@@ -1369,18 +1398,11 @@ files up to the busy timeout. Two cases still return `Busy`:
   (one with `RETURNING` that has rows left, or a function that writes inside
   such a statement) stays `Busy`. Repeat it once that statement has ended.
 
-Reads of a held member see its last committed state, with one exception on the
-handle that prepared. A query that was open there when it prepared, and still
-is, keeps reading the members as the transaction left them, and SQLite gives
-every other query of that handle the same view until all of them have ended.
-So a query that starts beside it also sees the transaction's rows, although
-they are not decided yet, and still after an abort by another handle. Finish or
-close those queries, then read again. No other handle sees the rows.
+Reads of a held member see its last committed state, on every handle, also on
+the one that prepared.
 
-While such a query is open, `backupTo` and `compactTo` on that handle fail with
-`Busy` and write no file: the copy would hold the undecided rows. The same call
-works once the queries have ended. Another handle can back up the set at any
-time, without the transaction. `compactTo` into one file is different: it
+Any handle can back up the set at any time, without the undecided transaction.
+`compactTo` into one file is different: it
 reserves main for a moment, so on every handle it fails with `Busy` while a
 prepared transaction holds main, until that transaction is resolved, and while
 another handle's write transaction holds main for longer than the busy

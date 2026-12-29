@@ -162,7 +162,9 @@ impl From<zova_rust::PreparedTransaction> for PyPreparedTransaction {
 }
 
 /// Whether a `ZovaError` raised by `Database.prepare_transaction` means
-/// that nothing was prepared. When False, the transaction may be prepared:
+/// that nothing was prepared. `ZOVA_OBJECT_TRANSACTION_ACTIVE` also means
+/// that the transaction is still open: end the open query and prepare again,
+/// or roll back. When False, the transaction may be prepared:
 /// ask `Database.prepared_outcome`. It speaks only about the attempt that
 /// raised the error: repeating an uncertain prepare raises `ZOVA_MISUSE`,
 /// although the first attempt may be durable. Pass it no other call's
@@ -179,6 +181,7 @@ pub(crate) fn is_definitely_not_prepared(error: &Bound<'_, PyAny>) -> bool {
             | zova_rust::Status::ReadOnly
             | zova_rust::Status::Busy
             | zova_rust::Status::Conflict
+            | zova_rust::Status::ObjectTransactionActive
             | zova_rust::Status::PreparedIdInUse
             | zova_rust::Status::ReplicationStandby
     )

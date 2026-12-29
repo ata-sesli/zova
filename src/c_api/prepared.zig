@@ -82,7 +82,7 @@ pub fn zova_database_prepare_transaction(db: ?*zova_database, xid: ?*const zova_
     const handle = lockParentHandle(db) orelse return lockFailure(db);
     defer handle.mutex.unlock();
     // A NULL id is an all-zero one: InvalidArgument, and the transaction
-    // ends as on any failed prepare.
+    // ends, unless a query is open.
     const bytes: zova.PreparedXid = if (xid) |id| id.bytes else @splat(0);
     const token = Token.of(handle.db.prepareTransaction(bytes) catch |err| return failDb(handle, err));
     if (out_token) |out| out.* = token.token;

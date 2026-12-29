@@ -747,6 +747,23 @@ rule zig/unwritten-member-not-held for zig {
   }
 }
 
+# #887: a query left open across a prepare went on reading the prepared pages,
+# and wrong rows once a later commit replaced them.
+rule zig/prepare-beside-query for zig {
+  summary "A transaction is prepared without looking for an open query"
+  find code(conn, xid) `cwal_set.prepare(conn, xid)`
+  where group lacks any {
+    code(db) `db.queryOpen()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A query that is open across the prepare reads undecided and then wrong rows; refuse the prepare while `queryOpen` says there is one"
+    evidence "prepares that ignore an open query"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1085,6 +1102,14 @@ test zig/unwritten-member-not-held "reports a footprint of the declared reads al
   expect findings 1
 }
 test zig/unwritten-member-not-held "accepts one that has the declared writes" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/prepare-beside-query "reports a prepare that ignores an open query" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/prepare-beside-query "accepts a prepare that looks for one" {
   input "fixtures/good.zig"
   expect findings 0
 }

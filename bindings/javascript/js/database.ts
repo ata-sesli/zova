@@ -367,19 +367,14 @@ export class Database {
    * table in it. Without it, a set whose stores are all named `default` is
    * copied into one file, and the copy fails with `ZOVA_MISUSE` when a store
    * file holds a table Zova does not own.
-   *
-   * Throws `ZOVA_BUSY`, and writes no file, while a query is open that was
-   * open when this handle prepared a transaction, or that began beside it: it
-   * reads rows that are not decided yet.
    */
   backupTo(destination: string, verify = true, storeFiles = false): void {
     callNative(() => this.#native.backupTo(destination, verify, storeFiles));
   }
 
   /**
-   * `storeFiles` works as in `backupTo`, and so does `ZOVA_BUSY`. Into one
-   * file it is also thrown, on every handle, while a prepared transaction
-   * holds the main file.
+   * `storeFiles` works as in `backupTo`. Into one file it throws `ZOVA_BUSY`,
+   * on every handle, while a prepared transaction holds the main file.
    */
   compactTo(destination: string, verify = true, storeFiles = false): void {
     callNative(() => this.#native.compactTo(destination, verify, storeFiles));
@@ -588,8 +583,6 @@ export class Database {
    * history id: the way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY` and
    * of an invalidation. Existing standbys must be created again from a
    * bootstrap. Needs no other handle or producer on the set (`ZOVA_BUSY`).
-   * A query still open from before this handle prepared a transaction gives
-   * `ZOVA_BUSY` too: end it and call again.
    * Outstanding prepared transactions stay prepared and held, and resolve in
    * the new history; one whose members no longer match fails it with
    * `ZOVA_PREPARED_MEMBER_CHANGED` before anything changes.
@@ -624,10 +617,16 @@ export class Database {
 
   /**
    * Alpha (#410): prepare the open preparable transaction as `xid` (16
-   * bytes); the transaction ends whatever the result, with one exception: an
-   * `xid` that is not 16 bytes throws `ZOVA_INVALID_ARGUMENT` before the
-   * native call. Nothing was prepared and the transaction is still open: roll
-   * it back. An error for which
+   * bytes). The transaction ends whatever the result, with two exceptions,
+   * after which nothing was prepared and the transaction is still open:
+   *
+   * - `ZOVA_OBJECT_TRANSACTION_ACTIVE`: a query is open on this handle, such as
+   *   a statement whose rows are not all read, or an object reader. End it and
+   *   prepare again, or roll back.
+   * - An `xid` that is not 16 bytes throws `ZOVA_INVALID_ARGUMENT` before the
+   *   native call. Roll back.
+   *
+   * An error for which
    * `isDefinitelyNotPrepared` is false may follow a durable prepare: ask
    * `preparedOutcome(xid)`.
    *
