@@ -452,6 +452,14 @@ fn isOpen(handle: *c.sqlite3, statement: *c.sqlite3_stmt) bool {
     return false;
 }
 
+/// Whether any statement or blob of the connection is open, also a query of a
+/// TEMP table, or one that calls the function that asks.
+pub fn runsStatement(handle: *c.sqlite3) bool {
+    var at = c.sqlite3_next_stmt(handle, null);
+    while (at) |s| : (at = c.sqlite3_next_stmt(handle, s)) if (c.sqlite3_stmt_busy(s) != 0) return true;
+    return c.sqlite3_get_autocommit(handle) == 0;
+}
+
 /// A statement of the caller's that has rows left, except `ending`. FTS5 and
 /// R-Tree keep statements open that never end, so SQLite's list does not
 /// answer that (#854).
@@ -892,6 +900,9 @@ const Running = struct {
     /// How often SQLite had prepared the statement again when it last rolled
     /// back inside this step, or -1 (`rolledBackInStep`).
     rolled_back: c_int = -1,
+    /// The error of one of Zova's functions that the statement called
+    /// (`functionFailed`), and its text.
+    failed: ?struct { err: Error, message: []const u8 } = null,
 
     /// Whether a rollback inside this step took what the statement had written
     /// so far. SQLite starts a statement that it prepares again from the
@@ -900,6 +911,36 @@ const Running = struct {
         return self.rolled_back != -1 and self.rolled_back == reprepares(self.statement.?) and !mutated("lost-write-is-done");
     }
 };
+
+/// One of Zova's SQL functions or tables fails with `message`. SQLite passes
+/// on only a result code: it has none for `Conflict`, and a step that ends
+/// with `SQLITE_BUSY` may run again. So the statement that called it is told,
+/// and its step returns these errors, which say what the caller has to do.
+/// The other errors stay `SqliteError`.
+pub fn functionFailed(handle: ?*c.sqlite3, err: anyerror, message: []const u8) void {
+    if (mutated("function-error-dropped")) return;
+    const passed: Error = switch (err) {
+        error.Busy => error.Busy,
+        error.Conflict => error.Conflict,
+        error.Interrupt => error.Interrupt,
+        else => return,
+    };
+    var at = running;
+    while (at) |r| : (at = r.outer) if (r.handle == handle and r.statement != null) {
+        r.failed = .{ .err = passed, .message = message };
+        return;
+    };
+}
+
+/// What `functionFailed` told the statement that failed with `rc`. Its text
+/// tells it from a later error: a program's function that ran its own SQL
+/// can hide the first one.
+fn functionError(frame: *const Running, rc: c_int) ?Error {
+    const noted = frame.failed orelse return null;
+    if (rc != c.SQLITE_ERROR) return null;
+    if (!std.mem.eql(u8, std.mem.span(c.sqlite3_errmsg(frame.handle)), noted.message) and !mutated("hidden-function-error-told")) return null;
+    return recordFailure(frame.handle, noted.err);
+}
 
 fn reprepares(statement: *c.sqlite3_stmt) c_int {
     return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_REPREPARE, 0);
@@ -1830,6 +1871,8 @@ pub const Blob = struct {
         if (rowid <= 0) return error.InvalidArgument;
 
         try settleOwed(db.handle);
+        // SQLite would open it outside the lost transaction, on newer data.
+        if (db.conflicted() and !mutated("blob-in-lost-transaction")) return error.Conflict;
         db.readsSchema(schema_name);
         var raw_blob: ?*c.sqlite3_blob = null;
         const before: Before = .of(db.handle);
@@ -2269,6 +2312,7 @@ pub const Statement = struct {
                 running = frame;
                 defer running = frame.outer;
                 frame.rolled_back = -1;
+                frame.failed = null;
                 break :blk stepRaw(self.handle);
             };
             if (co) |coord| coord.depth -= 1;
@@ -2333,7 +2377,7 @@ pub const Statement = struct {
         const lost = !starts and !abandoned and isLostWrite(self.handle, rc);
         if (lost) others.* = .kept;
         lost_before.* = lost;
-        var result: Error!Step = if (rc == c.SQLITE_DONE) .done else if (rc == c.SQLITE_ROW) .row else if (lost) writeLost(connection_handle) else connectionError(connection_handle, rc);
+        var result: Error!Step = if (rc == c.SQLITE_DONE) .done else if (rc == c.SQLITE_ROW) .row else if (lost) writeLost(connection_handle) else functionError(frame, rc) orelse connectionError(connection_handle, rc);
         if (abandoned) {
             // Its rows belong to what is rolled back.
             others.* = .undone;

@@ -373,8 +373,8 @@ export class Database {
   }
 
   /**
-   * `storeFiles` works as in `backupTo`. Into one file it throws `ZOVA_BUSY`,
-   * on every handle, while a prepared transaction holds the main file.
+   * `storeFiles` works as in `backupTo`. Neither a prepared transaction nor
+   * another handle's write stops it.
    */
   compactTo(destination: string, verify = true, storeFiles = false): void {
     callNative(() => this.#native.compactTo(destination, verify, storeFiles));

@@ -789,9 +789,8 @@ impl Database {
         self.status(unsafe { zova_sys::zova_database_backup(&request) })
     }
 
-    /// Write a compact copy to `destination`. Into one file it fails
-    /// with `Busy`, on every handle, while a prepared transaction holds the
-    /// main file. See [`Database::backup_to`].
+    /// Write a compact copy to `destination`. Neither a prepared transaction
+    /// nor another handle's write stops it. See [`Database::backup_to`].
     pub fn compact_to(
         &mut self,
         destination: impl AsRef<Path>,

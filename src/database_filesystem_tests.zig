@@ -474,6 +474,9 @@ test "a copy of a CWAL set on read-only media is a CWAL set of its own (#687, #7
     const files = try testingDbPath(&buffers[3], tmp.sub_path[0..], "files.zova");
     try db.backupTo(one, .{});
     try db.backupTo(files, .{ .store_files = true });
+    // One compact file is refused, as on every read-only handle (#876).
+    var compact_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.ReadOnly, db.compactTo(try testingDbPath(&compact_buffer, tmp.sub_path[0..], "compact.zova"), .{}));
     for ([_][:0]const u8{ one, files }) |out| {
         errdefer std.debug.print("copy: {s}\n", .{out});
         try std.testing.expect(!exists(out, "-cwal-lock"));

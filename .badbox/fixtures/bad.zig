@@ -236,6 +236,24 @@ fn prepareBesideQuery(conn: *Conn, xid: Xid) !Token {
     return cwal_set.prepare(conn, xid);
 }
 
+fn putEntry(context: *c.sqlite3_context, db: *Db) void {
+    put(db) catch |err| return resultError(context, errorMessage(err));
+}
+
+fn searchEntries(cursor: *Cursor, db: *Db) c_int {
+    find(db) catch |err| return setCursorError(cursor, errorMessage(err));
+    return c.SQLITE_OK;
+}
+
+fn openBlob(db: *Db, table: [*:0]const u8, row: i64) c_int {
+    var blob: ?*c.sqlite3_blob = null;
+    return c.sqlite3_blob_open(db.handle, "main", table, "x", row, 0, &blob);
+}
+
+fn compactSource(self: *Db) Error!void {
+    try self.sqlite_db.exec("pragma main.auto_vacuum = incremental");
+}
+
 fn stepOnce(self: *Statement) c_int {
     return c.sqlite3_step(self.handle);
 }

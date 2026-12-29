@@ -329,9 +329,8 @@ impl PyDatabase {
         }
     }
 
-    /// `progress` and `store_files` work as in `backup_to`. Into one file it
-    /// fails with `ZOVA_BUSY`, on every handle, while a prepared transaction
-    /// holds the main file.
+    /// `progress` and `store_files` work as in `backup_to`. Neither a prepared
+    /// transaction nor another handle's write stops it.
     #[pyo3(signature = (destination, *, verify = true, progress = None, store_files = false))]
     pub(crate) fn compact_to(
         &mut self,

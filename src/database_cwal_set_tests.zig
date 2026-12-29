@@ -1819,14 +1819,8 @@ test "a copy beside an open query of the handle has the set at the query's commi
                 try other.commit();
             }
             const result = if (compact) db.compactTo(out, .{ .store_files = files }) else db.backupTo(out, .{ .store_files = files });
-            // `VACUUM INTO` runs neither beside a query nor in a transaction,
-            // and starts nothing over an outdated view.
-            if (compact and !files) {
-                try std.testing.expectError(switch (query) {
-                    .alone => error.Conflict,
-                    .inside => error.ObjectTransactionActive,
-                    .after => error.SqliteError,
-                }, result);
+            if (compact and !files and query == .inside) {
+                try std.testing.expectError(error.ObjectTransactionActive, result);
             } else {
                 try result;
                 var copy = try Database.open(out);

@@ -281,6 +281,25 @@ fn prepareWithoutQuery(self: *Db, conn: *Conn, xid: Xid) !Token {
     return cwal_set.prepare(conn, xid);
 }
 
+fn putEntry(context: *c.sqlite3_context, db: *Db) void {
+    put(db) catch |err| {
+        sqlite.functionFailed(db.handle, err, errorMessage(err));
+        return resultError(context, errorMessage(err));
+    };
+}
+
+fn openBlob(db: *Db, table: [*:0]const u8, row: i64) Error!c_int {
+    if (db.conflicted()) return error.Conflict;
+    var blob: ?*c.sqlite3_blob = null;
+    return c.sqlite3_blob_open(db.handle, "main", table, "x", row, 0, &blob);
+}
+
+fn compactSource(self: *Db, copy: *sqlite.Database) Error!void {
+    var mode = try self.prepare("pragma main.auto_vacuum = incremental");
+    try mode.finalize();
+    try copy.exec("pragma main.auto_vacuum = incremental");
+}
+
 fn stepOnce(self: *Statement) c_int {
     return stepRaw(self.handle);
 }

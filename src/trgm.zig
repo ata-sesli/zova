@@ -683,7 +683,7 @@ fn similarityFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_v
         resultError(context, "missing second text");
         return;
     }) catch |err| {
-        resultError(context, errorMessage(err));
+        resultFailure(context, err);
         return;
     };
     c.sqlite3_result_double(context, score);
@@ -699,7 +699,7 @@ fn createIndexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_
         resultError(context, "missing index_name");
         return;
     }) catch |err| {
-        resultError(context, errorMessage(err));
+        resultFailure(context, err);
         return;
     };
     var db = sqlite.Database{ .handle = c.sqlite3_context_db_handle(context) orelse {
@@ -710,7 +710,7 @@ fn createIndexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_
     own.enter(db.handle);
     defer own.leave();
     createIndex(&db, index_name) catch |err| {
-        resultError(context, errorMessage(err));
+        resultFailure(context, err);
         return;
     };
     c.sqlite3_result_int64(context, 1);
@@ -726,7 +726,7 @@ fn dropIndexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_va
         resultError(context, "missing index_name");
         return;
     }) catch |err| {
-        resultError(context, errorMessage(err));
+        resultFailure(context, err);
         return;
     };
     var db = sqlite.Database{ .handle = c.sqlite3_context_db_handle(context) orelse {
@@ -737,7 +737,7 @@ fn dropIndexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_va
     own.enter(db.handle);
     defer own.leave();
     dropIndex(&db, index_name) catch |err| {
-        resultError(context, errorMessage(err));
+        resultFailure(context, err);
         return;
     };
     c.sqlite3_result_int64(context, 1);
@@ -750,18 +750,18 @@ fn putFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) c
         return;
     }
     const input = PutInput{
-        .index_name = valueText(argv[0] orelse return resultError(context, "missing index_name")) catch |err| return resultError(context, errorMessage(err)),
-        .document_id = valueText(argv[1] orelse return resultError(context, "missing document_id")) catch |err| return resultError(context, errorMessage(err)),
-        .target_type = valueText(argv[2] orelse return resultError(context, "missing target_type")) catch |err| return resultError(context, errorMessage(err)),
-        .target_namespace = valueNullableText(argv[3] orelse return resultError(context, "missing target_namespace")) catch |err| return resultError(context, errorMessage(err)),
-        .target_ref = valueNullableText(argv[4] orelse return resultError(context, "missing target_ref")) catch |err| return resultError(context, errorMessage(err)),
-        .text = valueText(argv[5] orelse return resultError(context, "missing text")) catch |err| return resultError(context, errorMessage(err)),
+        .index_name = valueText(argv[0] orelse return resultError(context, "missing index_name")) catch |err| return resultFailure(context, err),
+        .document_id = valueText(argv[1] orelse return resultError(context, "missing document_id")) catch |err| return resultFailure(context, err),
+        .target_type = valueText(argv[2] orelse return resultError(context, "missing target_type")) catch |err| return resultFailure(context, err),
+        .target_namespace = valueNullableText(argv[3] orelse return resultError(context, "missing target_namespace")) catch |err| return resultFailure(context, err),
+        .target_ref = valueNullableText(argv[4] orelse return resultError(context, "missing target_ref")) catch |err| return resultFailure(context, err),
+        .text = valueText(argv[5] orelse return resultError(context, "missing text")) catch |err| return resultFailure(context, err),
     };
     var db = sqlite.Database{ .handle = c.sqlite3_context_db_handle(context) orelse return resultError(context, "missing SQLite handle") };
     var own: sqlite.OwnFunction = undefined;
     own.enter(db.handle);
     defer own.leave();
-    putDocument(&db, input) catch |err| return resultError(context, errorMessage(err));
+    putDocument(&db, input) catch |err| return resultFailure(context, err);
     c.sqlite3_result_int64(context, 1);
 }
 
@@ -771,13 +771,13 @@ fn deleteFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value
         resultError(context, "zova_trgm_delete expects 2 arguments");
         return;
     }
-    const index_name = valueText(argv[0] orelse return resultError(context, "missing index_name")) catch |err| return resultError(context, errorMessage(err));
-    const document_id = valueText(argv[1] orelse return resultError(context, "missing document_id")) catch |err| return resultError(context, errorMessage(err));
+    const index_name = valueText(argv[0] orelse return resultError(context, "missing index_name")) catch |err| return resultFailure(context, err);
+    const document_id = valueText(argv[1] orelse return resultError(context, "missing document_id")) catch |err| return resultFailure(context, err);
     var db = sqlite.Database{ .handle = c.sqlite3_context_db_handle(context) orelse return resultError(context, "missing SQLite handle") };
     var own: sqlite.OwnFunction = undefined;
     own.enter(db.handle);
     defer own.leave();
-    deleteDocument(&db, index_name, document_id) catch |err| return resultError(context, errorMessage(err));
+    deleteDocument(&db, index_name, document_id) catch |err| return resultFailure(context, err);
     c.sqlite3_result_int64(context, 1);
 }
 
@@ -1242,26 +1242,26 @@ fn searchFilter(
     if (argc != expected_argc) return setCursorError(search_cursor, "invalid zova_trgm_search argument plan");
 
     var arg_index: usize = 0;
-    const index_name = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing index_name")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const index_name = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing index_name")) catch |err| return setCursorFailure(search_cursor, err);
     arg_index += 1;
-    const query = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing query")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const query = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing query")) catch |err| return setCursorFailure(search_cursor, err);
     arg_index += 1;
 
     var limit: usize = default_search_limit;
     if (bits.limit) {
-        limit = parseLimit(argv[arg_index] orelse return setCursorError(search_cursor, "missing limit")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        limit = parseLimit(argv[arg_index] orelse return setCursorError(search_cursor, "missing limit")) catch |err| return setCursorFailure(search_cursor, err);
         arg_index += 1;
     }
 
     var threshold: f64 = 0.0;
     if (bits.threshold) {
-        threshold = parseThreshold(argv[arg_index] orelse return setCursorError(search_cursor, "missing threshold")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        threshold = parseThreshold(argv[arg_index] orelse return setCursorError(search_cursor, "missing threshold")) catch |err| return setCursorFailure(search_cursor, err);
         arg_index += 1;
     }
 
     const raw_db = search_cursor.db orelse return c.SQLITE_ERROR;
     var db = sqlite.Database{ .handle = raw_db };
-    const rows = search(&db, index_name, query, limit, threshold) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const rows = search(&db, index_name, query, limit, threshold) catch |err| return setCursorFailure(search_cursor, err);
     if (rows.len == 0) {
         allocator.free(rows);
         return c.SQLITE_OK;
@@ -1674,6 +1674,17 @@ fn parseThreshold(value: *c.sqlite3_value) Error!f64 {
 
 fn resultError(ctx: *c.sqlite3_context, message: []const u8) void {
     c.sqlite3_result_error(ctx, message.ptr, @intCast(message.len));
+}
+
+/// Fail with what Zova's own call returned.
+fn resultFailure(ctx: *c.sqlite3_context, err: anyerror) void {
+    sqlite.functionFailed(c.sqlite3_context_db_handle(ctx), err, errorMessage(err));
+    resultError(ctx, errorMessage(err));
+}
+
+fn setCursorFailure(cursor: *SearchCursor, err: anyerror) c_int {
+    sqlite.functionFailed(cursor.db, err, errorMessage(err));
+    return setCursorError(cursor, errorMessage(err));
 }
 
 fn setCursorError(cursor: *SearchCursor, message: []const u8) c_int {

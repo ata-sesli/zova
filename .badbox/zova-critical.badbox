@@ -728,6 +728,57 @@ rule zig/copy-with-undecided-rows for zig {
   }
 }
 
+# #872: Zova's trigram functions gave SQLite only the text of an error, and the
+# caller got `SqliteError` for `Busy`, `Conflict` and `Interrupt`.
+rule zig/function-error-dropped for zig {
+  summary "An SQL function of Zova's reports an error of Zova's as text only"
+  find code(callee, target, err) `callee(target, errorMessage(err))`
+  where text(callee) matches "^(resultError|setCursorError)$"
+  where group lacks any {
+    code(h, e, m) `sqlite.functionFailed(h, e, m)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The caller can't tell that it only has to retry or roll back; call `sqlite.functionFailed` too"
+    evidence "errors passed on as text"
+  }
+}
+
+# #873: a blob opened in a lost transaction read newer data than the
+# transaction had, where every statement returns `Conflict`.
+rule zig/blob-opened-unchecked for zig {
+  summary "A blob is opened without looking whether the transaction is lost"
+  find code(db, s, t, column, row, flags, out) `c.sqlite3_blob_open(db, s, t, column, row, flags, out)`
+  where group lacks any {
+    code(d) `d.conflicted()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "SQLite opens it outside the lost transaction; return `Conflict` if `conflicted()`"
+    evidence "blobs opened unchecked"
+  }
+}
+
+# #876: `compactTo` ran this pragma on the source, which takes the write lock
+# of main: a prepared transaction or another handle's write refused the copy.
+rule zig/source-mode-written for zig {
+  summary "A copy writes the auto_vacuum mode of its source"
+  find code(db, sql) `db.exec(sql)`
+  where text(db) matches "^self(\\.sqlite_db)?$"
+  where text(sql) matches "(?i)^\"\\s*pragma\\s+[a-z.]*auto_vacuum\\s*="
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Running the pragma locks and writes main; prepare it only, or run it on the copy"
+    evidence "pragmas run on the source"
+  }
+}
+
 # #871: SQLite kept a read open after a failed statement rolled back a write to
 # an R-Tree table, and the next query read old rows.
 rule zig/statement-end-keeps-read for zig {
@@ -1109,6 +1160,30 @@ test zig/copy-with-undecided-rows "reports a copy that ignores an own prepare" {
   expect findings 1
 }
 test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/function-error-dropped "reports functions that pass on only a text" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/function-error-dropped "accepts a function that names the error" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/blob-opened-unchecked "reports a blob opened in any transaction" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/blob-opened-unchecked "accepts one that looks for a lost one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/source-mode-written "reports a source whose mode is written" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/source-mode-written "accepts a pragma that is prepared, or runs on the copy" {
   input "fixtures/good.zig"
   expect findings 0
 }
