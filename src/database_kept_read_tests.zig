@@ -1,5 +1,5 @@
 //! No read stays open after a statement that failed rolled back everything
-//! (#871). Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! (#871). Built with CWAL's test hooks (build.zig: test-cwal-membership-4).
 
 const std = @import("std");
 const zova = @import("zova.zig");

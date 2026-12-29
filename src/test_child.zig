@@ -144,6 +144,34 @@ pub const Child = struct {
         return false;
     }
 
+    /// Whether the child ends within `ms`. By the clock, not by a count of
+    /// sleeps: one of 1 ms takes up to 16 on Windows, and 60,000 of them a
+    /// quarter of an hour.
+    pub fn endsWithin(child: *Child, ms: i64) !bool {
+        const io = testing.io;
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(ms));
+        while (child.running()) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return false;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return true;
+    }
+
+    /// Wait until the child makes the file at `path`, as a pause does: at
+    /// most a minute, and no longer than the child runs.
+    pub fn reaches(child: *Child, path: []const u8) !void {
+        const io = testing.io;
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(60));
+        while (true) {
+            // Asked first: a child can make the file and end.
+            const alive = child.running();
+            if (std.Io.Dir.cwd().access(io, path, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+            if (!alive) return error.ChildDied;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
     pub fn wait(child: *Child) !Result {
         if (child.ended) |result| {
             child.forget();

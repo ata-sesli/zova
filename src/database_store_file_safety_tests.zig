@@ -11,6 +11,7 @@ const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const support = @import("zova_test_support.zig");
+const test_child = @import("test_child.zig");
 const Set = @import("database_moved_store_tests.zig").Set;
 const replication = @import("replication.zig");
 const standby_tests = if (cwal_set.available) @import("replication_standby_tests.zig") else struct {};
@@ -3700,23 +3701,20 @@ fn openBehind(main: [:0]const u8, read_only: bool, later: bool) !void {
     if (!read_only) _ = try db.putObject("beside");
 }
 
-fn pausedAt(set: *Set, label: []const u8, point: []const u8, go: bool) !void {
-    var buffer: [128]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buffer, "{s}.{s}.{s}", .{ label, point, if (go) "go" else "reached" });
-    if (go) return (try set.tmp.dir.createFile(testing.io, name, .{})).close(testing.io);
-    for (0..60_000) |_| {
-        if (set.tmp.dir.access(testing.io, name, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    return error.Timeout;
+/// Wait until `child` is at `point`.
+fn pausedAt(set: *Set, child: *test_child.Child, label: []const u8, point: []const u8) !void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    return child.reaches(try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/{s}.{s}.reached", .{ set.tmp.sub_path[0..], label, point }));
 }
 
-fn endsSoon(child: anytype) !cwal_child.Outcome {
-    for (0..60_000) |_| {
-        if (!child.running()) return cwal_child.outcome(child);
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    return error.WaitsForever;
+fn goOn(set: *Set, label: []const u8, point: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buffer, "{s}.{s}.go", .{ label, point });
+    (try set.tmp.dir.createFile(testing.io, name, .{})).close(testing.io);
+}
+
+fn endsSoon(child: *test_child.Child) !cwal_child.Outcome {
+    return if (try child.endsWithin(60_000)) cwal_child.outcome(child) else error.WaitsForever;
 }
 
 /// Another file in the object store's place is refused, also after a further
@@ -3753,9 +3751,9 @@ fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { 
         var opener = try cwal_child.spawn(openBehind, behind, .{ .env = &.{ .{ "CWAL_PAUSE", "open-gate" }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "o" } } });
         var open = true;
         defer if (open) opener.kill();
-        try pausedAt(&set, "o", "open-gate", false);
+        try pausedAt(&set, &opener, "o", "open-gate");
         try runOther(what, set.main, objects);
-        try pausedAt(&set, "o", "open-gate", true);
+        try goOn(&set, "o", "open-gate");
         const outcome = try endsSoon(&opener);
         open = false;
         try testing.expectEqual(.finished, outcome);
@@ -3763,7 +3761,7 @@ fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { 
         var other = try cwal_child.spawn(runOther, .{ what, set.main, objects }, .{ .env = &.{ .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "h" } } });
         var other_open = true;
         defer if (other_open) other.kill();
-        try pausedAt(&set, "h", point, false);
+        try pausedAt(&set, &other, "h", point);
         var opener = try cwal_child.spawn(openBehind, behind, .{});
         var open = true;
         defer if (open) opener.kill();
@@ -3772,7 +3770,7 @@ fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { 
             other_open = false;
             other.kill();
         } else {
-            try pausedAt(&set, "h", point, true);
+            try goOn(&set, "h", point);
             const outcome = try endsSoon(&other);
             other_open = false;
             try testing.expectEqual(.finished, outcome);
@@ -3822,11 +3820,11 @@ test "#631 #791 mutation relocation-shares-set: an open uses a changed store bef
         var other = try cwal_child.spawn(runOther, .{ what, set.main, set.objects }, .{ .env = &.{ .{ "CWAL_PAUSE", "relocate-opened" }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "h" }, .{ "CWAL_MUTATE", "relocation-shares-set" } } });
         var other_open = true;
         defer if (other_open) other.kill();
-        try pausedAt(&set, "h", "relocate-opened", false);
+        try pausedAt(&set, &other, "h", "relocate-opened");
         var db = try Database.openWithOptions(set.main, .{ .read_only = true });
         defer db.deinit();
         try testing.expect(!try db.hasObject(zova.objectId("later")));
-        try pausedAt(&set, "h", "relocate-opened", true);
+        try goOn(&set, "h", "relocate-opened");
         const outcome = try endsSoon(&other);
         other_open = false;
         try testing.expectEqual(.failed, outcome);
