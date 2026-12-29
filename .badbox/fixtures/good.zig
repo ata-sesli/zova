@@ -243,3 +243,11 @@ fn flushSeen(self: *Tracker) Error!void {
     errdefer self.db.afterRaw(was_open);
     self.acc.flushPending() catch return error.SqliteError;
 }
+
+fn stepOnce(self: *Statement) c_int {
+    return stepRaw(self.handle);
+}
+
+fn endQuietly(self: *Statement) void {
+    _ = resetRaw(self.handle);
+}

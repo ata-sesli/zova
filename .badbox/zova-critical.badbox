@@ -629,6 +629,21 @@ rule zig/raw-call-drops-transaction for zig {
   }
 }
 
+# #871: SQLite kept a read open after a failed statement rolled back a write to
+# an R-Tree table, and the next query read old rows.
+rule zig/statement-end-keeps-read for zig {
+  summary "`Statement` steps or resets SQLite's statement without ending a read that SQLite kept"
+  find code(callee) `callee(self.handle)`
+  where text(callee) matches "^c\\.sqlite3_(step|reset)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "After a failure the next query can read an old snapshot; use `stepRaw` or `resetRaw`"
+    evidence "a raw step or reset"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -911,6 +926,14 @@ test zig/raw-call-drops-transaction "reports raw calls that ignore the transacti
   expect findings 2
 }
 test zig/raw-call-drops-transaction "accepts raw calls that look at it" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/statement-end-keeps-read "reports a raw step and a raw reset" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/statement-end-keeps-read "accepts the wrappers" {
   input "fixtures/good.zig"
   expect findings 0
 }

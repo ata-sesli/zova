@@ -201,3 +201,11 @@ fn recordedOutcomeUnseen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome 
 fn flushUnseen(self: *Tracker) Error!void {
     self.acc.flushPending() catch return error.SqliteError;
 }
+
+fn stepOnce(self: *Statement) c_int {
+    return c.sqlite3_step(self.handle);
+}
+
+fn endQuietly(self: *Statement) void {
+    _ = c.sqlite3_reset(self.handle);
+}
