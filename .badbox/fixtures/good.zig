@@ -288,3 +288,9 @@ fn stepOnce(self: *Statement) c_int {
 fn endQuietly(self: *Statement) void {
     _ = resetRaw(self.handle);
 }
+
+fn beginOverCurrentRead(conn: *Conn) Error!void {
+    try refuseOldRead(conn);
+    _ = adoptStatementRead(conn);
+    conn.declare(null);
+}
