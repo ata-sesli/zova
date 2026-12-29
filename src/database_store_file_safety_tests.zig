@@ -3286,7 +3286,11 @@ test "#631 mutation live-departed-early: a torn unbind lets an older copy in" {
 
 test "#631 mutation live-leaving-passed: a torn unbind hides the older copy until a commit is lost" {
     if (!cwal_set.available) return error.SkipZigTest;
-    if (olderAfterUnbind(false, "live-leaving-passed")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
+    // Each of the two rules is enough alone: the pass that ends after the torn
+    // unbind, and that a store which main no longer lists is no member (#895).
+    _ = try olderAfterUnbind(false, "live-leaving-passed");
+    _ = try olderAfterUnbind(false, "unlisted-counted");
+    if (olderAfterUnbind(false, "live-leaving-passed,unlisted-counted")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
 }
 
 /// The older copy is accepted after an open without the store.
