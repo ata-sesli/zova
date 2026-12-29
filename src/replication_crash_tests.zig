@@ -868,7 +868,7 @@ fn sweepRecovery(fx: *Fixture, k: u64, pre: [:0]const u8, first: ?u64) !?Stats {
 /// apply record (a lagging record: redo applies k again).
 const recovery_starts = [_][:0]const u8{ "standby-before_commit", "sync-m0", "hook", "standby-after_commit" };
 
-test "a recovery killed at every event, once and twice in a row, converges" {
+test "a recovery killed at every event converges" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
@@ -883,10 +883,18 @@ test "a recovery killed at every event, once and twice in a row, converges" {
             try testing.expect(stats.killed > 0);
         }
     }
-    // Twice in a row: the second recovery is killed at every event after a
-    // first one killed a quarter, half and three quarters of the way, for
-    // the bind, the shrink, and the unbind with the slot reuse after it,
-    // each from a torn commit and from a lagging record.
+}
+
+// The second recovery is killed at every event after a first one killed a
+// quarter, half and three quarters of the way, for the bind, the shrink, and
+// the unbind with the slot reuse after it, each from a torn commit and from a
+// lagging record.
+test "a recovery killed twice in a row converges" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
     for ([_]u64{ 2, 4, 6 }) |kk| {
         for ([_][:0]const u8{ "sync-m0", "standby-after_commit" }) |pre| {
             const events = ((try sweepRecovery(&fx, kk, pre, null)) orelse return error.NotReached).runs;

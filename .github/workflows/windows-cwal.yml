@@ -60,9 +60,9 @@ jobs:
           #
           # `timeout` is the most that one test may take. A suite prints nothing
           # before it ends, so its usual time and one timeout must fit into the
-          # job's 60 minutes: then a test that hangs is named. The longest test
-          # is one of replication crash 6, which took up to 29 minutes; the
-          # others stay under ten by their local times.
+          # job's 60 minutes: then a test that hangs is named. The longest tests
+          # are those of replication crash 6 and 7, two halves of one that took
+          # up to 29 minutes; the others stay under ten by their local times.
           CRASH: |
             [
               {"name": "membership crash 1", "steps": "test-cwal-membership-1", "timeout": "15m"},
@@ -77,7 +77,8 @@ jobs:
               {"name": "replication crash 3", "steps": "test-replication-crash-3", "timeout": "15m"},
               {"name": "replication crash 4", "steps": "test-replication-crash-4", "timeout": "15m"},
               {"name": "replication crash 5", "steps": "test-replication-crash-5", "timeout": "15m"},
-              {"name": "replication crash 6", "steps": "test-replication-crash-6", "timeout": "30m"}
+              {"name": "replication crash 6", "steps": "test-replication-crash-6", "timeout": "25m"},
+              {"name": "replication crash 7", "steps": "test-replication-crash-7", "timeout": "25m"}
             ]
         run: |
           pick() { jq -c --arg only "$ONLY" '[.[] | select(.name | contains($only))]' <<< "$1"; }

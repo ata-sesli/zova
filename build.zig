@@ -1624,7 +1624,7 @@ fn cwalTestPart(b: *std.Build, part: usize) []const []const u8 {
 /// The parts of test-replication-crash: the whole suite takes about 80 minutes
 /// of a Debug run, too long for one CI job (#370). On Windows each part has a
 /// job of its own (#305); elsewhere two run beside each other.
-const replication_crash_parts = 6;
+const replication_crash_parts = 7;
 
 /// The parts that also take the tests without a pin.
 const replication_crash_shared_parts = 5;
@@ -1632,16 +1632,18 @@ const replication_crash_shared_parts = 5;
 /// Tests of test-replication-crash that run in a given part (1 to
 /// `replication_crash_parts`) whatever their name, so that no part takes much
 /// longer than the others: 11 to 15 minutes each (local Debug times per test,
-/// two parts beside each other). "a recovery killed at every event…" takes 11
-/// alone, so it is the whole of part 6; the other one would make part 5 the
-/// longest, and part 2 is the shortest without it. A Windows job takes one to
-/// three times as long, with its build. When a part gets much longer than
+/// two parts beside each other). "a recovery killed…" are two halves of what was
+/// one test of 11 minutes: it took up to 29 on Windows, so each half is a part
+/// of its own. The other one would make part 5 the longest, and part 2 is the
+/// shortest without it. A Windows job takes one to three times as long, with
+/// its build. When a part gets much longer than
 /// that, pin a heavy test elsewhere or add a part: its job must end well
 /// before the 60-minute limit, so that `--test-timeout` can name a test that
 /// hangs.
 const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
     .{ .name = "#594 unbind on an enabled set: a kill or power loss at each step of the unbind, the stream's end and the bind after it, and ENOSPC or EIO at each write, keep every returned step; the standby follows", .part = 2 },
-    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 6 },
+    .{ .name = "a recovery killed at every event converges", .part = 6 },
+    .{ .name = "a recovery killed twice in a row converges", .part = 7 },
 };
 
 /// The filters of part `part` (from 0) of test-replication-crash: the tests
