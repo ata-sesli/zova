@@ -6505,11 +6505,26 @@ test "cli read-write commands run beside an idle writer and report Busy only whe
         defer writer.deinit();
         var reader = try zova.Database.openWithOptions(main_path, .{ .read_only = true });
         defer reader.deinit();
-        try expectWriterBusy(
-            &.{ "zova", "compact", main_path, compact_path },
-            &.{ "zova", "compact", "--json", main_path, compact_path },
-            main_path,
-        );
+        // `compact` writes nothing to its source, so it is not blocked (#876).
+        // The copy has the last commit, without what the writer has not saved.
+        for ([_][]const u8{ "--no-verify", "--json" }, [_][]const u8{ "beside-text.zova", "beside-json.zova" }) |flag, name| {
+            var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const copy_path = try testingDbPath(&copy_buffer, tmp.sub_path[0..], name);
+            var result = try runCli(&.{ "zova", "compact", flag, main_path, copy_path });
+            defer result.deinit();
+            errdefer std.debug.print("compact {s}: {s}\n", .{ flag, result.stderr });
+            try expectCliCode(&result, 0);
+            var copy = try zova.Database.open(copy_path);
+            defer copy.deinit();
+            var rows = try copy.prepare("select count(*), sum(x) from t");
+            defer rows.deinit();
+            try std.testing.expect(try rows.step() == .row);
+            try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
+            try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(1));
+            try std.testing.expect(try copy.hasVector("docs", "a"));
+            try std.testing.expect(!try copy.hasVector("docs", "b"));
+            try std.testing.expect(try copy.hasGraphNode("g", "n1"));
+        }
         try expectWriterBusy(
             &.{ "zova", "object-store", "bind", main_path, objects_path },
             &.{ "zova", "object-store", "bind", "--json", main_path, objects_path },
