@@ -728,6 +728,25 @@ rule zig/copy-with-undecided-rows for zig {
   }
 }
 
+# #884: a prepare held only the members that its transaction declared as a
+# read. One declared as a write and never written was free, and another handle
+# changed it before the decision.
+rule zig/unwritten-member-not-held for zig {
+  summary "A footprint leaves out the members declared as a write and not written"
+  find code(declared, written) `declared & ~written`
+  where text(declared) matches "\\bdecl_r\\)?$"
+  where group lacks any {
+    code(conn) `conn.decl_w`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Say what holds for `decl_w & ~w`: a prepare must hold those members too"
+    evidence "footprints of the declared reads alone"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1058,6 +1077,14 @@ test zig/copy-with-undecided-rows "reports a copy that ignores an own prepare" {
   expect findings 1
 }
 test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unwritten-member-not-held "reports a footprint of the declared reads alone" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/unwritten-member-not-held "accepts one that has the declared writes" {
   input "fixtures/good.zig"
   expect findings 0
 }
