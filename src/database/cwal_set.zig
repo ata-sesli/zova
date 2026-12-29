@@ -392,24 +392,33 @@ fn standbyError(err: anyerror) Error {
     };
 }
 
-fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) []const u8 {
-    const text = sqlite.c.sqlite3_column_text(statement, index) orelse return "";
+/// The text of a column, "" for null. An error if there was no memory for it:
+/// "" would be another path, name or id than the row has (#900).
+fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) error{Sqlite}![]const u8 {
+    const text = sqlite.c.sqlite3_column_text(statement, index) orelse
+        return if (sqlite.c.sqlite3_errcode(sqlite.c.sqlite3_db_handle(statement)) & 0xff == sqlite.c.SQLITE_NOMEM) error.Sqlite else "";
     return std.mem.span(text);
 }
 
 /// `cwal.Options.store_id` (#407): the store id in the `_zova_meta` of
 /// the store attached at slot `s`, read in the open transaction. False
 /// when the table, the row or a valid 64-hex value is missing: such a
-/// store cannot take part in a prepared transaction.
-fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) bool {
+/// store cannot take part in a prepared transaction. An error when it could
+/// not be read (#890).
+// badbox-ignore zig/raw-sqlite-operation-bypass: it runs inside the engine's prepare or resolution, on its connection
+fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) cwal.Error!bool {
     var buf: [200]u8 = undefined;
-    const sql = std.fmt.bufPrintSentinel(&buf, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{conn.schemas[s]}, 0) catch return false;
+    const sql = std.fmt.bufPrintSentinel(&buf, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{conn.schemas[s]}, 0) catch return error.Io;
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
-    if (sqlite.c.sqlite3_prepare_v2(conn.db.?, sql.ptr, -1, &statement, null) != sqlite.c.SQLITE_OK) return false;
-    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_ROW) return false;
-    const text = sqlite.c.sqlite3_column_text(statement, 0) orelse return false;
-    const value = text[0..@intCast(sqlite.c.sqlite3_column_bytes(statement, 0))];
+    if (sqlite.c.sqlite3_prepare_v2(conn.db.?, sql.ptr, -1, &statement, null) != sqlite.c.SQLITE_OK)
+        return if (cwal.lacksTable(conn.db.?)) false else error.Sqlite;
+    switch (sqlite.c.sqlite3_step(statement)) {
+        sqlite.c.SQLITE_ROW => {},
+        sqlite.c.SQLITE_DONE => return false,
+        else => return error.Sqlite,
+    }
+    const value = try columnText(statement, 0);
     if (!isValidStoreId(value)) return false;
     _ = std.fmt.hexToBytes(out, value) catch return false;
     return true;
@@ -422,11 +431,13 @@ fn peekStore(path: [:0]const u8, owner: ?*sqlite.c.sqlite3, out: *cwal.Peek) cwa
     var db: sqlite.Database = if (owner) |handle| .{ .handle = handle } else openImmutable(path) catch return error.Sqlite;
     defer if (owner == null) db.deinit();
     out.marker = try cwal.markerOf(db.handle);
-    // Not a store: it has no binding.
-    var stmt = db.prepare("select value from _zova_meta where key = 'bound_set_id'") catch return;
+    var stmt = db.prepare("select value from _zova_meta where key = 'bound_set_id'") catch {
+        // Not a store: it has no binding.
+        return if (cwal.lacksTable(db.handle) or mutated("unread-binding-none")) {} else error.Sqlite;
+    };
     defer stmt.deinit();
     if ((stmt.step() catch return error.Sqlite) != .row) return;
-    const value = stmt.columnText(0);
+    const value = try columnText(stmt.handle, 0);
     if (isValidStoreId(value)) out.binding = value[0..64].*;
 }
 
@@ -455,18 +466,18 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
                 const slot = sqlite.c.sqlite3_column_int64(statement, 0);
                 if (slot < 1 or slot > max_bound_store_slot) return error.ProtocolViolation;
                 var schema_buffer: [96]u8 = undefined;
-                const schema = memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
+                const schema = memberSchemaName(&schema_buffer, try columnText(statement, 1), try columnText(statement, 2)) orelse return error.ProtocolViolation;
                 var path_buffer: [max_path_bytes]u8 = undefined;
                 const path = store_routing.resolve(routing, .{
                     .slot = @intCast(slot),
-                    .role = columnText(statement, 1),
-                    .name = columnText(statement, 2),
-                    .store_id = columnText(statement, 4),
-                    .bound_set_id = columnText(statement, 5),
-                    .path = columnText(statement, 3),
+                    .role = try columnText(statement, 1),
+                    .name = try columnText(statement, 2),
+                    .store_id = try columnText(statement, 4),
+                    .bound_set_id = try columnText(statement, 5),
+                    .path = try columnText(statement, 3),
                 }, &path_buffer) catch return error.Io;
                 try out.set(@intCast(slot), path, schema);
-                const binding = columnText(statement, 5);
+                const binding = try columnText(statement, 5);
                 if (isValidStoreId(binding)) out.bindings[@intCast(slot)] = binding[0..64].*;
             }
         } else if (!std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
@@ -480,7 +491,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     const rc = sqlite.c.sqlite3_step(statement);
     if (rc == sqlite.c.SQLITE_DONE) return;
     if (rc != sqlite.c.SQLITE_ROW) return error.Sqlite;
-    const pending = PendingBind.parse(columnText(statement, 0)) orelse return error.ProtocolViolation;
+    const pending = PendingBind.parse(try columnText(statement, 0)) orelse return error.ProtocolViolation;
     // Another node's candidate is inert here (#402).
     if (!pending.ownedBy(routing.node)) return;
     if (out.paths[pending.slot] != null) return;
@@ -1215,10 +1226,8 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .kept_statement = keptStatement,
     };
     var db = connection(conn);
-    db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
-        allocator.destroy(coordination);
-        return err;
-    };
+    // SQLite calls `destroyCoordinator` if this fails, too.
+    try db.setCoordinator(coordinator, destroyCoordinator);
     conn.on_rollback = sqlite.rolledBackInStep;
     try reconcileOpen(conn);
     return conn;
@@ -4058,6 +4067,7 @@ const OverrideRow = enum {
     its_path,
 };
 
+// badbox-ignore zig/raw-sqlite-operation-bypass: it runs inside the engine's begin, as `resolveMembers` does
 fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: *const node_state.Override) Error!OverrideRow {
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
@@ -4071,11 +4081,11 @@ fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: 
     if (rc != sqlite.c.SQLITE_ROW) return error.SqliteError;
     const row: store_routing.Row = .{
         .slot = o.slot,
-        .role = columnText(statement, 0),
-        .name = columnText(statement, 1),
-        .store_id = columnText(statement, 2),
-        .bound_set_id = columnText(statement, 3),
-        .path = columnText(statement, 4),
+        .role = columnText(statement, 0) catch return error.NoMemory,
+        .name = columnText(statement, 1) catch return error.NoMemory,
+        .store_id = columnText(statement, 2) catch return error.NoMemory,
+        .bound_set_id = columnText(statement, 3) catch return error.NoMemory,
+        .path = columnText(statement, 4) catch return error.NoMemory,
     };
     if (!store_routing.keyMatches(o, row)) return .none;
     var path_buffer: [max_path_bytes]u8 = undefined;

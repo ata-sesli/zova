@@ -115,3 +115,7 @@ test "database_prepare_open_query_tests suite" {
 test "database_open_statement_random_tests suite" {
     _ = @import("database_open_statement_random_tests.zig");
 }
+
+test "database_failed_read_tests suite" {
+    _ = @import("database_failed_read_tests.zig");
+}

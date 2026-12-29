@@ -1935,7 +1935,7 @@ test "prepare: a prepare in a directory another process left unsynced survives a
 /// The store ids a managed test set reports, per slot (`Options.store_id`);
 /// null: missing.
 var test_store_ids: [2]?[32]u8 = .{ null, null };
-fn testStoreId(conn: *cwal.Conn, s: usize, out: *[32]u8) bool {
+fn testStoreId(conn: *cwal.Conn, s: usize, out: *[32]u8) cwal.Error!bool {
     _ = conn;
     out.* = test_store_ids[s] orelse return false;
     return true;
