@@ -2,7 +2,7 @@
 //! refresh their stores before it is rolled back (#644,
 //! notes/cwal-live-membership.md 4.9): no later write is lost or reaches
 //! another table, and the mutations that must be caught. Built with CWAL's
-//! test hooks (build.zig: test-cwal-membership-2).
+//! test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

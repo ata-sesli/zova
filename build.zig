@@ -1112,8 +1112,13 @@ pub fn build(b: *std.Build) void {
         // Parts, one per CI job on Windows, where the whole suite could reach
         // a job's 60 minutes (#644).
         for ([_][]const []const u8{
-            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests", "database_drop_lost_crash_tests", "database_copy_crash_tests" },
-            &.{ "database_cwal_joined_write_tests", "database_cwal_dead_commit_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_failed_raw_call_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests", "database_cwal_begin_beside_write_tests", "database_cwal_open_writes_tests", "database_cwal_refused_writes_tests", "database_cwal_lost_writes_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_open_wait_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests" },
+            &.{ "database_cwal_membership_tests", "database_relocate_crash_tests" },
+            &.{ "database_drop_lost_crash_tests", "database_copy_crash_tests" },
+            // What runs beside other statements, in three parts of about the
+            // same time.
+            &.{ "database_cwal_dead_commit_tests", "database_cwal_lost_writes_tests" },
+            &.{ "database_failed_raw_call_tests", "database_open_wait_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests" },
+            &.{ "database_cwal_joined_write_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests" },
             // Its own part: it replaces SQLite's allocator before the first connection.
             &.{"database_open_statement_random_tests"},
             // Its own part: it syncs millions of times.
@@ -1125,11 +1130,11 @@ pub fn build(b: *std.Build) void {
                 .filters = filters,
             });
             const run = addHookedRun(b, tests);
-            // Parts 3 and 4 sync so often that a CI runner spends most of their
+            // Parts 6 and 7 sync so often that a CI runner spends most of their
             // time on it, and what they check doesn't need it: they kill a
             // process, or make a power loss themselves. In memory where there
             // is a place for it.
-            if (part >= 3 and b.graph.host.result.os.tag == .linux) run.setCwd(.{ .cwd_relative = "/dev/shm" });
+            if (part >= 6 and b.graph.host.result.os.tag == .linux) run.setCwd(.{ .cwd_relative = "/dev/shm" });
             b.step(b.fmt("test-cwal-membership-{d}", .{part}), b.fmt("Run part {d} of test-cwal-membership", .{part})).dependOn(&run.step);
             membership_step.dependOn(&run.step);
         }

@@ -1,7 +1,7 @@
 //! A process that dies after it recorded the outcome of a prepared
 //! transaction leaves that transaction's hold behind. A write of a handle
 //! that is already open releases it and goes on (#833). Built with CWAL's
-//! test hooks (build.zig: test-cwal-membership-2).
+//! test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

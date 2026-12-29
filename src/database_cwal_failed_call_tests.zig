@@ -1,7 +1,7 @@
 //! A Zova call that fails on a CWAL handle leaves the handle as it was: no
 //! transaction is open that the caller would have to roll back (#738), and
 //! what the call declared does not bind what comes after it (#739). Built
-//! with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

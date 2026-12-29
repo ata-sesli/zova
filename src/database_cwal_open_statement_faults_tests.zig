@@ -1,7 +1,7 @@
 //! Something fails while several statements are open: a disk operation, a
 //! commit, a prepare or a query of a function. Whoever reports success has its
 //! rows saved, and nobody else has. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
