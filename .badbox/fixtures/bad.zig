@@ -207,3 +207,7 @@ fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
     defer files.deinit();
     try self.copySetPages(&files, true, null);
 }
+
+fn declaredFootprint(conn: *Conn, w: u32) u32 {
+    return conn.decl_r & ~w;
+}

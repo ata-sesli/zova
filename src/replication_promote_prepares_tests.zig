@@ -22,6 +22,7 @@ const standby_module = if (cwal_set.available) @import("replication_standby.zig"
 const store_fx = @import("replication_record_store_tests.zig");
 const standby_fx = @import("replication_standby_tests.zig");
 const support = @import("zova_test_support.zig");
+const export_fx = @import("replication_export_tests.zig");
 
 const Database = zova.Database;
 const Stream = store_fx.Stream;
@@ -557,4 +558,63 @@ test "promotion: a writer finishes an interrupted promotion over the prepares' h
     if (!cwal_set.available) return error.SkipZigTest;
     try checkRepair();
     try checkAloneWrite();
+}
+
+/// A prepare that declared main as a write and wrote only the store: its
+/// record says that it holds main, and the promoted set holds it (#884).
+pub fn checkUnwritten() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: export_fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var db = try export_fx.open(set.main);
+    defer db.deinit();
+    const vec: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = "vec" } };
+    const slot: u5 = @intCast((try db.storeView(.vector, "vec")).slot);
+    var early: [std.fs.max_path_bytes]u8 = undefined;
+    const from_bootstrap = try support.testingDbPath(&early, tmp.sub_path[0..], "late.zova");
+    _ = try db.exportBootstrap(set.bootstrap, null);
+    try replication.Standby.create(set.standby, set.bootstrap);
+
+    try db.beginPreparable(.{ .writes = &.{ .main, vec } });
+    try writeVec(&db);
+    _ = try db.prepareTransaction(on_vec);
+    const k = try export_fx.cut(&db);
+    {
+        const bytes = try db.readEnvelope(a, (try db.historyPosition()).history_id, k);
+        defer a.free(bytes);
+        const view = try format.decode(bytes);
+        var it = view.records();
+        const record = it.next().?.prepared;
+        try testing.expectEqual(@as(u32, 1) << slot, record.wmask);
+        try testing.expectEqual(@as(u32, 1), record.rmask);
+        try testing.expect(it.next() == null);
+    }
+    // Through an envelope, and through a bootstrap taken while it is open.
+    {
+        var standby = try replication.Standby.open(a, set.standby);
+        errdefer standby.close();
+        try export_fx.follow(&db, &standby);
+        standby.close();
+    }
+    var second: [std.fs.max_path_bytes]u8 = undefined;
+    const bootstrap = try support.testingDbPath(&second, tmp.sub_path[0..], "bootstrap2");
+    _ = try db.exportBootstrap(bootstrap, null);
+    try replication.Standby.create(from_bootstrap, bootstrap);
+    for ([_][:0]const u8{ set.standby, from_bootstrap }, [_]zova.PreparedDecision{ .commit, .abort }) |main, decision| {
+        try promote(main);
+        var promoted = try Database.open(main);
+        defer promoted.deinit();
+        try testing.expectError(error.Busy, writeMain(&promoted));
+        try testing.expectError(error.Busy, writeVec(&promoted));
+        try testing.expect((try promoted.resolvePrepared(on_vec, decision)).recorded);
+        try writeMain(&promoted);
+        const view = try (try promoted.storeView(.vector, "vec")).vectors();
+        try testing.expectEqual(decision == .commit, try view.hasVector("vec", "after"));
+    }
+}
+
+test "promotion: a member declared as a write and not written is held on the promoted set (#884)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkUnwritten();
 }
