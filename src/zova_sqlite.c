@@ -695,19 +695,6 @@ int zova_release_ends(sqlite3 *db, const char *zName){
   return ends;
 }
 
-/* How deep the newest savepoint of that name lies: 1 for the outermost one, 0
-** if none is open. Without a name, how many savepoints are open. */
-int zova_savepoint_depth(sqlite3 *db, const char *zName){
-  const Savepoint *p;
-  int n = 0;
-  sqlite3_mutex_enter(db->mutex);
-  /* S2: sqlite3.pSavepoint; struct Savepoint. */
-  for(p=db->pSavepoint; p && zName && sqlite3StrICmp(p->zName, zName); p=p->pNext){}
-  for(; p; p=p->pNext) n++;
-  sqlite3_mutex_leave(db->mutex);
-  return n;
-}
-
 /* Commit markers (#659): what sqlite3_changes64 and sqlite3_total_changes64
 ** return from now on, so that an update which the application did not make
 ** leaves its counts alone. */
@@ -735,6 +722,19 @@ int zova_loading_schema(sqlite3 *db){
 }
 
 #endif /* ZOVA_STATEMENTS_ONLY: the browser package has the rest too. */
+
+/* How deep the newest savepoint of that name lies: 1 for the outermost one, 0
+** if none is open. Without a name, how many savepoints are open. */
+int zova_savepoint_depth(sqlite3 *db, const char *zName){
+  const Savepoint *p;
+  int n = 0;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.pSavepoint; struct Savepoint. */
+  for(p=db->pSavepoint; p && zName && sqlite3StrICmp(p->zName, zName); p=p->pNext){}
+  for(; p; p=p->pNext) n++;
+  sqlite3_mutex_leave(db->mutex);
+  return n;
+}
 
 /* Cleanup rollbacks (#837): roll back the open transaction, as ROLLBACK does,
 ** without a statement, so that neither an interrupt nor a failed allocation

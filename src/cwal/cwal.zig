@@ -4699,6 +4699,9 @@ pub const Conn = struct {
     /// which does not touch it (`awaitPartials`): recovered before the next
     /// transaction.
     peer_fence: ?u8 = null,
+    /// A member of this handle's own commit that failed and is still fenced
+    /// (`failedCommit`).
+    own_fence: ?u8 = null,
     /// Test check: the members from which a transaction that counts what it
     /// uses has read a page. The commit hook compares them with `txn_read`.
     paged: if (hooks) u32 else void = if (hooks) 0 else {},
@@ -12384,6 +12387,17 @@ pub const Conn = struct {
         conn.recoverFence(m) catch {};
     }
 
+    /// After a rollback: roll back this handle's own failed commit in the
+    /// files too. It can be whole there, and an open after this handle has
+    /// closed would keep it.
+    pub fn undoFailedCommit(conn: *Conn) void {
+        const m = conn.own_fence orelse return;
+        if (fault.mutated("failed-commit-left")) return;
+        // If it can't be done now, the next transaction does it.
+        conn.recoverFence(m) catch return;
+        conn.own_fence = null;
+    }
+
     /// `recoverPeer` for a statement that is a transaction of its own and
     /// was rolled back whole: whether it may run again.
     pub fn recoverPeerNow(conn: *Conn) bool {
@@ -12580,6 +12594,7 @@ pub const Conn = struct {
         if (published and !fault.mutated("no-fence-on-rollback")) {
             const d = conn.pageBegin();
             recordFence(d, entry, foot);
+            conn.own_fence = @intCast(lowestSlot(w));
             d.commit[conn.slot.?] = .{};
             conn.pageCommit(false);
             conn.stats.fenced_failed += 1;
@@ -12597,6 +12612,7 @@ pub const Conn = struct {
         const d = conn.pageBegin();
         if (failed and !fault.mutated("no-rollback-broken")) {
             recordFence(d, entry, foot);
+            conn.own_fence = @intCast(lowestSlot(w));
             conn.stats.fenced_failed += 1;
         } else {
             d.win &= ~w;
@@ -12640,6 +12656,7 @@ pub const Conn = struct {
         d.win |= entry.wmask;
         d.hdr[m] = conn.solo_hdr;
         recordFence(d, entry, entry.wmask);
+        conn.own_fence = @intCast(m);
         conn.pageCommit(false);
         conn.stats.fenced_failed += 1;
     }

@@ -19,25 +19,51 @@ const testing = std.testing;
 
 const Place = enum { memory, file, store };
 
-const Fixture = struct {
+/// The database of one place, which each case opens again: creating it for
+/// every allocation takes minutes on Windows.
+const Files = struct {
     tmp: testing.TmpDir,
     buffer: [std.fs.max_path_bytes]u8 = undefined,
     main: [:0]const u8 = undefined,
-    db: Database = undefined,
     place: Place,
 
-    fn init(self: *Fixture, place: Place) !void {
+    fn init(self: *Files, place: Place) !void {
         self.* = .{ .tmp = testing.tmpDir(.{}), .place = place };
         errdefer self.tmp.cleanup();
         self.main = try test_support.testingDbPath(&self.buffer, &self.tmp.sub_path, "main.zova");
-        self.db = if (place == .memory) try Database.createMemory() else try Database.create(self.main);
-        errdefer self.db.deinit();
+        if (place == .memory) return;
+        var f: Fixture = .{ .main = self.main, .place = place, .db = try Database.create(self.main) };
+        defer f.db.deinit();
         if (place == .store) {
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
             const store = try test_support.testingDbPath(&buffer, &self.tmp.sub_path, "v.zova");
             try zova.createVectorStore(store);
-            try self.db.bindVectorStore(store);
+            try f.db.bindVectorStore(store);
         }
+        try f.createTables();
+    }
+
+    fn deinit(self: *Files) void {
+        self.tmp.cleanup();
+    }
+};
+
+const Fixture = struct {
+    main: [:0]const u8,
+    db: Database,
+    place: Place,
+    /// Another handle, which sees what is in the files.
+    reader: ?Database = null,
+
+    fn init(self: *Fixture, files: *const Files) !void {
+        const memory_only = files.place == .memory;
+        self.* = .{ .main = files.main, .place = files.place, .db = if (memory_only) try Database.createMemory() else try Database.open(files.main) };
+        errdefer self.db.deinit();
+        if (memory_only) return self.createTables();
+        try self.run("delete from a; delete from @b; delete from @h; delete from @log");
+    }
+
+    fn createTables(self: *Fixture) !void {
         try self.db.exec("create table a(id integer primary key)");
         try self.db.exec("create trigger ta after insert on a begin select zova_notify('rows', new.id); end");
         try self.run("create table @b(id integer primary key); create trigger @tb after insert on b begin select zova_notify('rows', 100 + new.id); end; create table @h(id integer primary key, r); create table @log(x); create trigger @th after insert on h begin insert into log values (new.id); end");
@@ -45,8 +71,15 @@ const Fixture = struct {
     }
 
     fn deinit(self: *Fixture) void {
+        if (self.reader) |*db| db.deinit();
         self.db.deinit();
-        self.tmp.cleanup();
+    }
+
+    /// The handle that sees what is saved, once the writes have ended.
+    fn saved(self: *Fixture) !*Database {
+        if (self.place == .memory) return &self.db;
+        if (self.reader == null) self.reader = try Database.open(self.main);
+        return &self.reader.?;
     }
 
     /// `@` is the schema of the store's tables.
@@ -64,9 +97,7 @@ const Fixture = struct {
 
     /// The rows `id` in `table`, in the file as another handle reads it.
     fn has(self: *Fixture, table: []const u8, id: i64) !bool {
-        var other: ?Database = if (self.place == .memory) null else try Database.open(self.main);
-        defer if (other) |*db| db.deinit();
-        const db = if (other) |*db| db else &self.db;
+        const db = try self.saved();
         var text: [100]u8 = undefined;
         var buffer: [400]u8 = undefined;
         var statement = try db.prepare(self.sql(try std.fmt.bufPrint(&text, "select count(*) from {s} where id = {d}", .{ table, id }), &buffer));
@@ -83,9 +114,7 @@ fn messagesMatch(f: *Fixture, sub: *zova.NotificationSubscription) !bool {
         defer @constCast(&note).deinit(testing.allocator);
         sent[try std.fmt.parseInt(usize, note.payload, 10)] += 1;
     }
-    var other: ?Database = if (f.place == .memory) null else try Database.open(f.main);
-    defer if (other) |*db| db.deinit();
-    const db = if (other) |*db| db else &f.db;
+    const db = try f.saved();
     var buffer: [400]u8 = undefined;
     var saved = try db.prepare(f.sql("select id from a union all select 100 + id from @b", &buffer));
     defer saved.finalize() catch {};
@@ -160,11 +189,12 @@ fn good(result: anyerror!void) bool {
 
 const Found = struct { reached: bool, right: bool };
 
-fn besideTwoWrites(place: Place, how: Transaction, event: Event, second_first: bool, at: usize) !Found {
+fn besideTwoWrites(files: *const Files, how: Transaction, event: Event, second_first: bool, at: usize) !Found {
     var f: Fixture = undefined;
-    try f.init(place);
+    try f.init(files);
     defer f.deinit();
     const db = &f.db;
+    const place = f.place;
     var sub = try db.listen("rows");
     defer sub.deinit();
     switch (how) {
@@ -228,26 +258,48 @@ fn besideTwoWrites(place: Place, how: Transaction, event: Event, second_first: b
     return .{ .reached = reached, .right = right };
 }
 
-test "a failed allocation beside two open writes: whoever loses rows is told" {
+fn besideTwoWritesIn(place: Place, transactions: []const Transaction) !void {
+    if (place != .memory and !cwal_set.available) return error.SkipZigTest;
     try memory.install();
+    var files: Files = undefined;
+    try files.init(place);
+    defer files.deinit();
     var wrong: usize = 0;
     var all: usize = 0;
-    for (std.enums.values(Place)) |place| {
-        if (place != .memory and !cwal_set.available) continue;
-        for (std.enums.values(Transaction)) |how| for (std.enums.values(Event)) |event| for ([_]bool{ false, true }) |second_first| {
-            if (!event.fits(how)) continue;
-            var at: usize = 1;
-            while (true) : (at += 1) {
-                const found = try besideTwoWrites(place, how, event, second_first, at);
-                if (!found.reached) break;
-                all += 1;
-                if (!found.right) wrong += 1;
-            }
-            try testing.expect(at > 1);
-        };
-    }
+    for (transactions) |how| for (std.enums.values(Event)) |event| for ([_]bool{ false, true }) |second_first| {
+        if (!event.fits(how)) continue;
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            const found = try besideTwoWrites(&files, how, event, second_first, at);
+            if (!found.reached) break;
+            all += 1;
+            if (!found.right) wrong += 1;
+        }
+        try testing.expect(at > 1);
+    };
     std.debug.print("{d} of {d} are wrong\n", .{ wrong, all });
     try testing.expectEqual(0, wrong);
+}
+
+// Several tests, because CI limits the time of each.
+test "a failed allocation beside two open writes in memory: whoever loses rows is told" {
+    try besideTwoWritesIn(.memory, std.enums.values(Transaction));
+}
+
+test "a failed allocation beside two open writes in one file: whoever loses rows is told" {
+    try besideTwoWritesIn(.file, std.enums.values(Transaction));
+}
+
+test "a failed allocation beside two open writes in a file and a store: whoever loses rows is told" {
+    try besideTwoWritesIn(.store, &.{.none});
+}
+
+test "a failed allocation beside two open writes in a file and a store, after begin: whoever loses rows is told" {
+    try besideTwoWritesIn(.store, &.{.begin});
+}
+
+test "a failed allocation beside two open writes in a file and a store, after a savepoint: whoever loses rows is told" {
+    try besideTwoWritesIn(.store, &.{.savepoint});
 }
 
 const reading = struct {
@@ -270,11 +322,12 @@ const reading = struct {
 };
 
 /// The function of a write hides that its own query ran out of memory.
-fn inFunction(place: Place, transaction: bool, trigger: bool, at: usize) !Found {
+fn inFunction(files: *const Files, transaction: bool, trigger: bool, at: usize) !Found {
     var f: Fixture = undefined;
-    try f.init(place);
+    try f.init(files);
     defer f.deinit();
     const db = &f.db;
+    const place = f.place;
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, reading.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
     reading.db = db;
     reading.calls = 0;
@@ -308,10 +361,13 @@ test "#859: a write whose function hides a query without memory is saved, or say
     var all: usize = 0;
     for (std.enums.values(Place)) |place| {
         if (place != .memory and !cwal_set.available) continue;
+        var files: Files = undefined;
+        try files.init(place);
+        defer files.deinit();
         for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |trigger| {
             var at: usize = 1;
             while (true) : (at += 1) {
-                const found = try inFunction(place, transaction, trigger, at);
+                const found = try inFunction(&files, transaction, trigger, at);
                 if (!found.reached) break;
                 all += 1;
                 if (!found.right) wrong += 1;

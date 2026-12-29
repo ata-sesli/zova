@@ -521,3 +521,69 @@ test "#849: mutation raw-drop-unseen" {
         if (callFails(call, .one, .once, "write-wal", 60, "p", &seen)) |_| return error.TestUnexpectedResult else |_| {}
     }
 }
+
+/// How a commit over two files starts, fails and is given up.
+const GivenUp = enum { calls, sql, savepoint, own_call };
+
+/// Fail each operation of such a commit, close the handle and open the
+/// database again. Whether what failed is then in no file, and what
+/// succeeded in both.
+fn failedCommitGone(way: GivenUp, kind: Kind, tag: []const u8, failures: *usize) !bool {
+    var at: usize = 1;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("^ {t} {t} {s} point {d}\n", .{ way, kind, tag, at });
+        var d = membership.Dir.init();
+        defer d.deinit();
+        const main = try d.path("main.zova");
+        try membership.createSet(main, try d.path("store.zova"));
+        var seen: usize = undefined;
+        const failed = one: {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try db.exec("create table t(x, y); create table vector_store.t2(x, y)");
+            switch (way) {
+                .calls, .sql => try db.begin(),
+                .savepoint => try db.savepoint("s"),
+                .own_call => try testing.expectEqual(.call, try db.sqlite_db.startSavepoint("s")),
+            }
+            try db.exec("insert into t values (1, 0); insert into vector_store.t2 values (1, 0)");
+            Fault.arm(&db, kind, tag, at);
+            const result: anyerror!void = switch (way) {
+                .calls => db.commit(),
+                .sql => db.exec("commit"),
+                .savepoint, .own_call => db.releaseSavepoint("s"),
+            };
+            seen = Fault.disarm(&db, kind);
+            result catch {
+                switch (way) {
+                    .calls, .savepoint => try db.rollback(),
+                    .sql => try db.exec("rollback"),
+                    .own_call => db.sqlite_db.undoSavepoint("s", .call),
+                }
+                break :one true;
+            };
+            break :one false;
+        };
+        var again = try Database.open(main);
+        defer again.deinit();
+        const want: i64 = if (failed) 0 else 1;
+        if (try count(&again, "t") != want or try count(&again, "vector_store.t2") != want) return false;
+        if (at > seen) return true;
+        if (failed) failures.* += 1;
+    }
+}
+
+test "a commit over two files that failed and was rolled back does not come back at the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]GivenUp{ .calls, .sql, .savepoint, .own_call }) |way| {
+        var failures: usize = 0;
+        for ([_]Kind{ .once, .full }) |kind| for ([_][]const u8{ "write-wal", "sync-wal" }) |tag| {
+            errdefer std.debug.print("^ {t} {t} {s}\n", .{ way, kind, tag });
+            try testing.expect(try failedCommitGone(way, kind, tag, &failures));
+        };
+        try testing.expect(failures > 4);
+        cwal.fault.mutate = "failed-commit-left";
+        defer cwal.fault.mutate = "";
+        try testing.expect(!try failedCommitGone(way, .once, "sync-wal", &failures));
+    }
+}

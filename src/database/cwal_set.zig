@@ -1680,6 +1680,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
         coordination.coordinator.lost = false;
         coordination.coordinator.conflicted = false;
         coordination.preparable = false;
+        conn.undoFailedCommit();
         return true;
     }
     const kind = statementKind(statement);
@@ -2109,7 +2110,9 @@ fn rolledBack(context: *anyopaque, lost: bool) void {
     coordination.coordinator.lost = false;
     coordination.coordinator.wrote = false;
     // `prepareTransaction` still says that this one was lost.
-    if (!lost) coordination.preparable = false;
+    if (lost) return;
+    coordination.preparable = false;
+    conn.undoFailedCommit();
 }
 
 fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {

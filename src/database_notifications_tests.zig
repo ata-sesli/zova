@@ -969,7 +969,7 @@ test "#879: a write that ends in a function of another delivers if it is saved" 
 }
 
 test "#879: the test sees each of the three causes" {
-    if (!cwal_set.available) return error.SkipZigTest;
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
     defer cwal.fault.mutate = "";
     for ([_][]const u8{ "ended-write-handed-over", "failed-write-takes-all-messages", "or-fail-takes-all-messages" }) |name| {
         cwal.fault.mutate = name;
