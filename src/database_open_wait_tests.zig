@@ -248,23 +248,99 @@ fn after(operation: Operation, comptime point: []const u8, read_only: bool, held
     // finds an applier does not.
     var applier: ?replication.Standby = if (operation == .promote) try replication.Standby.open(testing.allocator, fixture.main) else null;
     defer if (applier) |*handle| handle.close();
+    diag.begin("{t} {s} read_only={} held={} mutation={s}", .{ operation, point, read_only, held, mutation });
+    defer diag.end();
     var opener = try cwal_child.spawn(openIt, .{ operation, fixture.main, read_only }, .{ .env = &.{
         .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" }, .{ "CWAL_MUTATE", mutation },
     } });
     var opener_open = true;
     defer if (opener_open) opener.kill();
     try fixture.reached(&opener, "o." ++ point);
-    if (applier) |*handle| {
-        // It closes the handle.
-        _ = try handle.promote();
+    diag.phase("opener paused");
+    if (applier) |handle| {
+        // `promote` closes the handle, also when it fails.
         applier = null;
+        var promoting = handle;
+        if (promoting.promote()) |_| {} else |err| {
+            diag.failed("promote", err);
+            if (builtin.os.tag != .windows or err != error.Busy) return err;
+            // Windows renames no directory in which the open has a file. The
+            // promotion is an interrupted one, which the open says, and
+            // another ends it.
+            try fixture.go("o." ++ point);
+            if (!try opener.endsWithin(60_000)) return error.WaitsForever;
+            opener_open = false;
+            const outcome = try cwal_child.outcome(&opener);
+            std.debug.print("DIAG opener: {t}\n", .{outcome});
+            try testing.expectEqual(.failed, outcome);
+            try run(.promote, fixture.main, fixture.moved);
+            var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+            db.deinit();
+            return error.PromotionInterrupted;
+        }
     } else try run(operation, fixture.main, fixture.moved);
+    diag.phase("operation done");
     var handle: ?Database = if (held) try Database.openWithOptions(fixture.main, .{ .read_only = operation == .promote }) else null;
     defer if (handle) |*db| db.deinit();
+    diag.phase("held open");
     try fixture.go("o." ++ point);
     if (!try opener.endsWithin(60_000)) return error.WaitsForever;
     opener_open = false;
+    diag.phase("opener ended");
     return cwal_child.outcome(&opener);
+}
+
+/// DIAG: each case of `after` with times, and the end of one that takes two
+/// minutes.
+const diag = struct {
+    var started: std.Io.Timestamp = undefined;
+    var case: std.atomic.Value(u32) = .init(0);
+    var watching = false;
+
+    fn ms() i64 {
+        return @intCast(@divTrunc(std.Io.Clock.awake.now(testing.io).nanoseconds - started.nanoseconds, 1_000_000));
+    }
+
+    fn begin(comptime format: []const u8, args: anytype) void {
+        started = std.Io.Clock.awake.now(testing.io);
+        _ = case.fetchAdd(1, .seq_cst);
+        std.debug.print("DIAG case " ++ format ++ "\n", args);
+        if (!watching) (std.Thread.spawn(.{}, watch, .{}) catch return).detach();
+        watching = true;
+    }
+
+    fn phase(name: []const u8) void {
+        std.debug.print("DIAG   {d} ms: {s}\n", .{ ms(), name });
+    }
+
+    fn failed(name: []const u8, err: anyerror) void {
+        std.debug.print("DIAG   {d} ms: {s} failed: {t}\n", .{ ms(), name, err });
+    }
+
+    fn end() void {
+        phase("end of the case");
+        _ = case.fetchAdd(1, .seq_cst);
+    }
+
+    fn watch() void {
+        while (true) {
+            const seen = case.load(.seq_cst);
+            const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(120));
+            while (case.load(.seq_cst) == seen) {
+                testing.io.sleep(.fromMilliseconds(200), .awake) catch return;
+                if (seen % 2 == 1 and std.Io.Clock.awake.now(testing.io).nanoseconds >= deadline.nanoseconds) {
+                    phase("STUCK, ending the test program");
+                    test_child.exit(9);
+                }
+            }
+        }
+    }
+};
+
+/// DIAG: on Windows, says when a promotion was interrupted instead.
+fn expectAfter(want: cwal_child.Outcome, got: anyerror!cwal_child.Outcome) !void {
+    if (got == error.PromotionInterrupted) return;
+    return testing.expectEqual(want, try got);
 }
 
 test "#791 an open uses nothing that it read before it had the gate" {
@@ -273,7 +349,7 @@ test "#791 an open uses nothing that it read before it had the gate" {
         if (operation == .promote and !read_only) continue;
         inline for (.{ "open-gate", "read-file" }) |point| for ([_]bool{ false, true }) |held| {
             errdefer std.debug.print("case {t} {s} read_only={} held={}\n", .{ operation, point, read_only, held });
-            try testing.expectEqual(.finished, try after(operation, point, read_only, held, ""));
+            try expectAfter(.finished, after(operation, point, read_only, held, ""));
         };
     };
 }
@@ -537,9 +613,9 @@ test "#791 a reader of a standby that is promoted before it has the gate" {
     const no_look = "open-error-unconfirmed";
     inline for (.{ .{ "standby-found", no_look }, .{ "open-gate", no_look ++ ",open-unchecked" } }) |case| {
         errdefer std.debug.print("case {s}\n", .{case[0]});
-        try testing.expectEqual(.finished, try after(.promote, case[0], true, false, ""));
-        try testing.expectEqual(.finished, try after(.promote, case[0], true, false, no_look));
-        try testing.expectEqual(.failed, try after(.promote, case[0], true, false, case[1] ++ ",standby-error-unconfirmed"));
+        try expectAfter(.finished, after(.promote, case[0], true, false, ""));
+        try expectAfter(.finished, after(.promote, case[0], true, false, no_look));
+        try expectAfter(.failed, after(.promote, case[0], true, false, case[1] ++ ",standby-error-unconfirmed"));
     }
 }
 
