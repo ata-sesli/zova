@@ -84,6 +84,10 @@ test "database_failed_raw_call_tests suite" {
     _ = @import("database_failed_raw_call_tests.zig");
 }
 
+test "database_kept_read_tests suite" {
+    _ = @import("database_kept_read_tests.zig");
+}
+
 test "database_store_file_safety_tests suite" {
     _ = @import("database_store_file_safety_tests.zig");
 }

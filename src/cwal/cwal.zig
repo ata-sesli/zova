@@ -6591,9 +6591,16 @@ pub const Conn = struct {
         conn.refused = .none;
         const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr, keepsSavepoints());
         if (rc != c.SQLITE_OK) {
+            conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
+    }
+
+    /// A statement failed: SQLite may have kept a read that nothing needs
+    /// (#871, `sqlite.zig`: `endKeptRead`).
+    fn endKeptRead(conn: *Conn) void {
+        if (!fault.mutated("read-kept")) zova_end_reads(conn.db);
     }
 
     /// Run `sql` as `exec` does, binding `params` to ?1 and ?2, through the
@@ -6617,6 +6624,7 @@ pub const Conn = struct {
         while (rc == c.SQLITE_ROW) rc = stepKept(stmt);
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
+            conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
@@ -15120,6 +15128,7 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 /// SQLite helper (`zova_sqlite.c`).
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
+extern fn zova_end_reads(db: ?*c.sqlite3) void;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
 /// may start beside an open write (#839).
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
