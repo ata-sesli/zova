@@ -1382,8 +1382,9 @@ test "#631 a changed store is refused after opens by a relative path, a symlink 
     const own = set.main;
     set.tmp.dir.symLink(testing.io, "main.zova", "link.zova", .{}) catch |err| if (@import("builtin").os.tag != .windows) return err;
     const relative = try std.fmt.allocPrintSentinel(set.arena.allocator(), ".zig-cache/tmp/{s}/main.zova", .{set.tmp.sub_path}, 0);
-    for ([_][:0]const u8{ relative, try set.path("link.zova"), try set.path("MAIN.ZOVA") }) |spelling| {
-        // Not every system has the last two names.
+    for ([_][:0]const u8{ relative, try set.path("link.zova"), try set.path("MAIN.zova") }) |spelling| {
+        // Not every system has the last two names. An extension in other
+        // letter cases names no database.
         std.Io.Dir.cwd().access(testing.io, spelling, .{}) catch continue;
         errdefer std.debug.print("#631 opened as {s}\n", .{spelling});
         // The other spelling last, then main's own, and the other way round.
@@ -2804,20 +2805,12 @@ test "#631 a replication source that accepts a changed store after a kill has it
     try testing.expect(try historyInvalidated(&set));
 }
 
-/// Child: a standby applies `envelope`, and dies.
-fn applyAndDie(main: [:0]const u8, envelope: []const u8) !void {
+/// Child: a standby applies the envelopes in these files, and dies. (An
+/// envelope is longer than a command line of Windows can be.)
+fn applyAndDie(main: [:0]const u8, envelopes: []const []const u8) !void {
     var handle = try replication.Standby.open(a, main);
     defer handle.close();
-    try handle.receive(envelope);
-    try testing.expectEqual(@as(usize, 1), try handle.apply(0));
-    return die();
-}
-
-/// Child: a standby applies the envelopes in two files, and dies.
-fn applyTwoAndDie(main: [:0]const u8, first: []const u8, second: []const u8) !void {
-    var handle = try replication.Standby.open(a, main);
-    defer handle.close();
-    for ([_][]const u8{ first, second }) |path| {
+    for (envelopes) |path| {
         const envelope = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .unlimited);
         defer a.free(envelope);
         try handle.receive(envelope);
@@ -2847,7 +2840,7 @@ test "#631 mutation live-incarnation-kept: a standby's slot got another store, a
             file.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.fs.path.dirname(fixture.main).?, name });
         }
         defer for (files) |f| a.free(f);
-        try killed(applyTwoAndDie, .{ fixture.main, files[0], files[1] }, &.{.{ "CWAL_MUTATE", mutation }});
+        try killed(applyAndDie, .{ fixture.main, &.{ files[0], files[1] } }, &.{.{ "CWAL_MUTATE", mutation }});
         if (mutation.len != 0) {
             try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
             continue;
@@ -2879,7 +2872,10 @@ test "#631 a standby whose store file was replaced after a kill is refused, and 
     try standby_tests.sourcePut(&fixture, "one", "b");
     const envelope = try fixture.source.cut();
     defer a.free(envelope);
-    try killed(applyAndDie, .{ fixture.main, envelope }, &.{});
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "envelope", .data = envelope });
+    const envelope_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(fixture.main).?, "envelope" });
+    defer a.free(envelope_path);
+    try killed(applyAndDie, .{ fixture.main, &.{envelope_path} }, &.{});
     try swapStandbyStore(&fixture, file, "older", "newest");
     try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
     try expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(file), "create this standby again" });
@@ -3579,8 +3575,10 @@ test "#788 relocating stores and changing replication wait for every other handl
 }
 
 /// A standby applies an unbind and a bind into the same slot, or a bind into
-/// an empty one, beside a reader that closes last.
-fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
+/// an empty one, beside a reader that closes last. With `keep`, the file of the
+/// store that it takes out stays, as it does on Windows while the reader has it
+/// open; without, the apply deletes it where the system lets it.
+fn staleStandbyReader(reuse: bool, keep: bool, mutation: []const u8) !void {
     var fixture: standby_tests.ZovaStandby = undefined;
     try fixture.init(true);
     defer fixture.deinit();
@@ -3588,6 +3586,8 @@ fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
     var idle_open = true;
     defer if (idle_open) idle.deinit();
     {
+        setMutation(if (keep) "standby-keeps-departed" else "");
+        defer setMutation("");
         var handle = try replication.Standby.open(a, fixture.main);
         defer handle.close();
         for ([_]bool{ true, false }) |unbind| {
@@ -3616,13 +3616,15 @@ fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
 
 test "#788 a standby's reader that saw no change of the stores and closes last" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ true, false }) |reuse| for ([_][]const u8{ "", "close-list-fails" }) |mutation| {
-        errdefer std.debug.print("case reuse={} \"{s}\"\n", .{ reuse, mutation });
-        try staleStandbyReader(reuse, mutation);
+    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, false } }) |case| for ([_][]const u8{ "", "close-list-fails" }) |mutation| {
+        errdefer std.debug.print("case reuse={} keep={} \"{s}\"\n", .{ case[0], case[1], mutation });
+        try staleStandbyReader(case[0], case[1], mutation);
     };
-    // The apply deletes the file of the store that it takes out, so the reader
-    // had no stamp for the slot before the fix either.
-    try staleStandbyReader(true, "stale-list-stamped");
+    // The reader records the file of the store that is gone for the slot's new
+    // one.
+    try testing.expectError(error.CommitSetNeedsRepair, staleStandbyReader(true, true, "stale-list-stamped"));
+    // Once the file is deleted, the reader has no stamp for the slot.
+    if (builtin.os.tag != .windows) try staleStandbyReader(true, false, "stale-list-stamped");
 }
 
 /// What another handle does while an open of the set waits for it (#791).
