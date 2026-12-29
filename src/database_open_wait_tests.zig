@@ -254,10 +254,15 @@ fn after(operation: Operation, comptime point: []const u8, read_only: bool, held
     var opener_open = true;
     defer if (opener_open) opener.kill();
     try fixture.reached(&opener, "o." ++ point);
-    if (applier) |*handle| {
-        // It closes the handle.
-        _ = try handle.promote();
+    if (applier) |handle| {
+        // `promote` closes the handle, also when it fails.
         applier = null;
+        var standby = handle;
+        if (blocksPromotion(operation, point)) {
+            try promotionBlocked(&fixture, &opener, &opener_open, &standby, point);
+            return error.PromotionBlocked;
+        }
+        _ = try standby.promote();
     } else try run(operation, fixture.main, fixture.moved);
     var handle: ?Database = if (held) try Database.openWithOptions(fixture.main, .{ .read_only = operation == .promote }) else null;
     defer if (handle) |*db| db.deinit();
@@ -267,13 +272,36 @@ fn after(operation: Operation, comptime point: []const u8, read_only: bool, held
     return cwal_child.outcome(&opener);
 }
 
+/// Windows renames no directory in which another handle has a file open, and
+/// an open at "open-gate" has the stores' `-cwal-own` files in the standby's.
+fn blocksPromotion(operation: Operation, point: []const u8) bool {
+    return builtin.os.tag == .windows and operation == .promote and std.mem.eql(u8, point, "open-gate");
+}
+
+/// A promotion that `blocksPromotion` is `Busy` once its busy timeout has
+/// passed, and an interrupted one: the open fails with that, and another
+/// promotion ends it.
+fn promotionBlocked(fixture: *Fixture, opener: *test_child.Child, opener_open: *bool, standby: *replication.Standby, comptime point: []const u8) !void {
+    try testing.expectError(error.Busy, standby.promote());
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+    try fixture.go("o." ++ point);
+    if (!try opener.endsWithin(60_000)) return error.WaitsForever;
+    opener_open.* = false;
+    try testing.expectEqual(.failed, try cwal_child.outcome(opener));
+    try run(.promote, fixture.main, fixture.moved);
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    db.deinit();
+}
+
 test "#791 an open uses nothing that it read before it had the gate" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (std.enums.values(Operation)) |operation| for ([_]bool{ true, false }) |read_only| {
         if (operation == .promote and !read_only) continue;
         inline for (.{ "open-gate", "read-file" }) |point| for ([_]bool{ false, true }) |held| {
+            if (held and blocksPromotion(operation, point)) continue;
             errdefer std.debug.print("case {t} {s} read_only={} held={}\n", .{ operation, point, read_only, held });
-            try testing.expectEqual(.finished, try after(operation, point, read_only, held, ""));
+            const outcome = after(operation, point, read_only, held, "");
+            if (blocksPromotion(operation, point)) try testing.expectError(error.PromotionBlocked, outcome) else try testing.expectEqual(.finished, try outcome);
         };
     };
 }
@@ -537,9 +565,12 @@ test "#791 a reader of a standby that is promoted before it has the gate" {
     const no_look = "open-error-unconfirmed";
     inline for (.{ .{ "standby-found", no_look }, .{ "open-gate", no_look ++ ",open-unchecked" } }) |case| {
         errdefer std.debug.print("case {s}\n", .{case[0]});
-        try testing.expectEqual(.finished, try after(.promote, case[0], true, false, ""));
-        try testing.expectEqual(.finished, try after(.promote, case[0], true, false, no_look));
-        try testing.expectEqual(.failed, try after(.promote, case[0], true, false, case[1] ++ ",standby-error-unconfirmed"));
+        // The test before this one has this case.
+        if (!blocksPromotion(.promote, case[0])) {
+            try testing.expectEqual(.finished, try after(.promote, case[0], true, false, ""));
+            try testing.expectEqual(.finished, try after(.promote, case[0], true, false, no_look));
+            try testing.expectEqual(.failed, try after(.promote, case[0], true, false, case[1] ++ ",standby-error-unconfirmed"));
+        }
     }
 }
 
