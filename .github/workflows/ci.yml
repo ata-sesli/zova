@@ -189,9 +189,9 @@ jobs:
         suite:
           - { part: 1, steps: test-replication-crash-1 test-replication-crash-5 }
           - { part: 2, steps: test-replication-crash-2 test-replication-crash-4 test-online-index-crash }
-          - { part: 3, steps: test-replication-crash-3 test-replication-crash-6 }
+          - { part: 3, steps: test-replication-crash-3 test-replication-crash-6 test-replication-crash-7 }
           - { part: 4, steps: test-cwal-membership-1 test-cwal-membership-2 }
-          - { part: 5, steps: test-cwal-membership-3 test-cwal-membership-4 }
+          - { part: 5, steps: test-cwal-membership-3 test-cwal-membership-4 test-cwal-membership-8 }
           - { part: 6, steps: test-cwal-membership-5 test-cwal-membership-6 }
           - { part: 7, steps: test-cwal-membership-7 }
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]

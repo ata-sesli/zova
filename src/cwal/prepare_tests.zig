@@ -2569,6 +2569,12 @@ test "#555 a WAL emptied or shortened from outside beside a dead prepare is refu
 /// an aborted prepare, as before #555: with its commit in the WAL the open
 /// takes its row; once that is in the database file, the open refuses the
 /// store (#466). Neither shows a row of the prepare.
+///
+/// A file's time can stand still for 15.6 ms on Windows, and a change of the
+/// same size in that time goes unseen (`cwal.FileStamp`), so the commit comes
+/// later than that. SQLite leaves out the checkpoint of its last close without
+/// a word if something still holds a lock on the file; the commit is then in
+/// the WAL and the open rightly takes it, so the test makes the checkpoint.
 fn scenarioLeftPlain() anyerror!void {
     for ([_]bool{ true, false }) |checkpointed| {
         errdefer std.debug.print("plain over leftovers, checkpointed={}\n", .{checkpointed});
@@ -2577,15 +2583,29 @@ fn scenarioLeftPlain() anyerror!void {
         defer set.deinit();
         var child = try cwal_child.spawn(leaveFrames, .{ set.slice(), Left{} }, .{});
         try child.finish();
+        const left = [2]?cwal.FileStamp{ os.fileStamp(set.paths[0]), os.fileStamp(set.paths[1]) };
+        os.sleepUs(50 * std.time.us_per_ms);
         {
             var db: ?*c.sqlite3 = null;
             defer _ = c.sqlite3_close(db);
             try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(set.paths[1].ptr, &db, c.SQLITE_OPEN_READWRITE, null));
             if (!checkpointed) try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null)));
             try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "insert into t(v) values (1)", null, null, null));
+            if (checkpointed) {
+                _ = c.sqlite3_busy_timeout(db, 10_000);
+                try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_wal_checkpoint_v2(db, null, c.SQLITE_CHECKPOINT_TRUNCATE, null, null));
+            }
         }
         if (checkpointed) {
-            try std.testing.expectError(error.ProtocolViolation, cwal.Conn.open(set.slice(), writer));
+            // Main and the store: as the dead process left them, and now.
+            const now = [2]?cwal.FileStamp{ os.fileStamp(set.paths[0]), os.fileStamp(set.paths[1]) };
+            errdefer std.debug.print("left {any}\nnow {any}\nthe store's WAL: {any} bytes\n", .{ left, now, walSize(&set, 1) });
+            // Not `expectError`, which panics as it prints a connection.
+            if (cwal.Conn.open(set.slice(), writer)) |w| {
+                std.debug.print("the open took the store with {any} rows\n", .{rows(w)});
+                w.close();
+                return error.TestExpectedError;
+            } else |err| try std.testing.expectEqual(error.ProtocolViolation, err);
             // Taken, so that no later refusal on this thread names this file.
             const named = cwal.store_changed.take() orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(std.fs.path.basename(set.paths[1]), std.fs.path.basename(named));

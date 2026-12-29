@@ -2,7 +2,7 @@
 //! query, and every other one beside it, read pages of the prepared
 //! transaction that a later commit replaces, with no error (#887). So it is
 //! refused, whatever the query reads, and changes nothing.
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership-5).
 
 const std = @import("std");
 const zova = @import("zova.zig");

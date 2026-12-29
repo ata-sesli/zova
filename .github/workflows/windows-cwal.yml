@@ -4,42 +4,104 @@ name: Windows CWAL
 # suites on 2022 and 2025 (#305). Part of the full run of ci.yml, whose own
 # Windows jobs run all but the process-kill suites on Server 2025. Alone:
 # gh workflow run windows-cwal.yml --ref <branch>
+# and only the jobs whose name contains a text:
+# gh workflow run windows-cwal.yml --ref <branch> -f only="membership crash 4"
 on:
   workflow_call:
     inputs:
       suites-on:
         type: string
         required: true
+      only:
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       suites-on:
         description: "Systems for the suites without process kills"
         type: string
         default: '["windows-2022", "windows-2025"]'
+      only:
+        description: "Only the jobs whose name contains this (empty: all)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-cwal-${{ github.sha }}
+  group: windows-cwal-${{ github.sha }}-${{ inputs.only }}
   cancel-in-progress: true
 
 jobs:
+  # The suites of the two jobs below, without those that `only` leaves out.
+  suites:
+    name: Windows CWAL suites
+    runs-on: ubuntu-latest
+    outputs:
+      test: ${{ steps.pick.outputs.test }}
+      crash: ${{ steps.pick.outputs.crash }}
+    steps:
+      - id: pick
+        env:
+          ONLY: ${{ inputs.only }}
+          # The long suites have a job each: side by side on one Windows runner
+          # they took up to five times as long.
+          TEST: |
+            [
+              {"name": "engine 1", "steps": "test-cwal-1"},
+              {"name": "engine 2 and 3", "steps": "test-cwal-2 test-cwal-3"},
+              {"name": "core", "steps": "test-core test-c-api test-online-index"},
+              {"name": "migration and tools", "steps": "test-migration c-abi-test check-storage-compat e2e test-cli"},
+              {"name": "replication", "steps": "test-replication"}
+            ]
+          # One test of these sweeps every crash point in turn. The online index
+          # suite is short.
+          #
+          # `timeout` is the most that one test may take. A suite prints nothing
+          # before it ends, so its usual time and one timeout must fit into the
+          # job's 60 minutes: then a test that hangs is named. The longest tests
+          # are those of replication crash 6 and 7, two halves of one that took
+          # up to 29 minutes; the others stay under ten by their local times.
+          CRASH: |
+            [
+              {"name": "membership crash 1", "steps": "test-cwal-membership-1", "timeout": "15m"},
+              {"name": "membership crash 2", "steps": "test-cwal-membership-2", "timeout": "15m"},
+              {"name": "membership crash 3 and 6", "steps": "test-cwal-membership-3 test-cwal-membership-6", "timeout": "15m"},
+              {"name": "membership crash 4", "steps": "test-cwal-membership-4", "timeout": "15m"},
+              {"name": "membership crash 5", "steps": "test-cwal-membership-5", "timeout": "15m"},
+              {"name": "membership crash 7", "steps": "test-cwal-membership-7", "timeout": "15m"},
+              {"name": "membership crash 8", "steps": "test-cwal-membership-8", "timeout": "15m"},
+              {"name": "replication crash 1", "steps": "test-replication-crash-1", "timeout": "15m"},
+              {"name": "replication crash 2 and online index crash", "steps": "test-replication-crash-2 test-online-index-crash", "timeout": "15m"},
+              {"name": "replication crash 3", "steps": "test-replication-crash-3", "timeout": "15m"},
+              {"name": "replication crash 4", "steps": "test-replication-crash-4", "timeout": "15m"},
+              {"name": "replication crash 5", "steps": "test-replication-crash-5", "timeout": "15m"},
+              {"name": "replication crash 6", "steps": "test-replication-crash-6", "timeout": "25m"},
+              {"name": "replication crash 7", "steps": "test-replication-crash-7", "timeout": "25m"}
+            ]
+        run: |
+          pick() { jq -c --arg only "$ONLY" '[.[] | select(.name | contains($only))]' <<< "$1"; }
+          test=$(pick "$TEST")
+          crash=$(pick "$CRASH")
+          if [[ $test == '[]' && $crash == '[]' && harness != *"$ONLY"* ]]; then
+            echo "No job's name contains \"$ONLY\"."
+            exit 1
+          fi
+          echo "test=$test" | tee -a "$GITHUB_OUTPUT"
+          echo "crash=$crash" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
+    needs: suites
+    if: needs.suites.outputs.test != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.suites-on) }}
-        # The long suites have a job each: side by side on one Windows runner
-        # they took up to five times as long.
-        suite:
-          - { name: engine 1, steps: test-cwal-1 }
-          - { name: engine 2 and 3, steps: test-cwal-2 test-cwal-3 }
-          - { name: core and tools, steps: test-core test-c-api test-migration test-online-index c-abi-test check-storage-compat e2e test-cli }
-          - { name: replication, steps: test-replication }
+        suite: ${{ fromJSON(needs.suites.outputs.test) }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -50,40 +112,29 @@ jobs:
 
   crash:
     name: Windows CWAL ${{ matrix.suite.name }} (${{ matrix.os }})
+    needs: suites
+    if: needs.suites.outputs.crash != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        # One test of these sweeps every crash point in turn. The online index
-        # suite is short.
-        suite:
-          - { name: membership crash 1, steps: test-cwal-membership-1 }
-          - { name: membership crash 2, steps: test-cwal-membership-2 }
-          - { name: membership crash 3 and 6, steps: test-cwal-membership-3 test-cwal-membership-6 }
-          - { name: membership crash 4, steps: test-cwal-membership-4 }
-          - { name: membership crash 5, steps: test-cwal-membership-5 }
-          - { name: membership crash 7, steps: test-cwal-membership-7 }
-          - { name: replication crash 1, steps: test-replication-crash-1 }
-          - { name: replication crash 2 and online index crash, steps: test-replication-crash-2 test-online-index-crash }
-          - { name: replication crash 3, steps: test-replication-crash-3 }
-          - { name: replication crash 4, steps: test-replication-crash-4 }
-          - { name: replication crash 5, steps: test-replication-crash-5 }
-          - { name: replication crash 6, steps: test-replication-crash-6 }
+        suite: ${{ fromJSON(needs.suites.outputs.crash) }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
       # A test that hangs is named instead of the job being cancelled.
-      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout 30m
+      - run: zig build ${{ matrix.suite.steps }} -Dcrash-suites=false --summary all --test-timeout ${{ matrix.suite.timeout }}
 
   # The programs of the crash and power-loss harness (prototypes/cwal, #305):
   # that each kind of command works on Windows. The qualification runs
   # themselves are too long for this workflow.
   harness:
     name: Windows CWAL harness (${{ matrix.os }})
+    if: contains('harness', inputs.only)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:

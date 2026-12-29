@@ -464,6 +464,10 @@ An open does **not** detect:
   open followed;
 - a store file deleted or replaced while a program has the set open;
 - an older copy that was given the recorded size and modification time;
+- a replacement or a change that keeps the file's size and comes within one step
+  of the file system's clock, up to 15.6 ms on some Windows versions, after
+  Zova's last write to it: the file then has the recorded size and modification
+  time;
 - a replacement made while the main file had another name, or before the first
   open after a change of its path, except on a replication source: Zova may have
   written the store under the other name. A relative path, a symbolic link and

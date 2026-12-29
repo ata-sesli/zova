@@ -1114,15 +1114,18 @@ pub fn build(b: *std.Build) void {
         for ([_][]const []const u8{
             &.{ "database_cwal_membership_tests", "database_relocate_crash_tests" },
             &.{ "database_drop_lost_crash_tests", "database_copy_crash_tests" },
-            // What runs beside other statements, in three parts of about the
-            // same time.
+            // What runs beside other statements, in four parts: this and the
+            // next two, and part 8.
             &.{ "database_cwal_dead_commit_tests", "database_cwal_lost_writes_tests" },
-            &.{ "database_failed_raw_call_tests", "database_kept_read_tests", "database_open_wait_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests" },
+            &.{ "database_kept_read_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests" },
             &.{ "database_cwal_joined_write_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests", "database_prepare_open_query_tests", "database_cwal_rebound_store_tests" },
             // Its own part: it replaces SQLite's allocator before the first connection.
             &.{"database_open_statement_random_tests"},
             // Its own part: it syncs millions of times.
             &.{"database_store_file_safety_tests"},
+            // The other half of part 4, which reached the 60 minutes on
+            // Windows as one part.
+            &.{ "database_failed_raw_call_tests", "database_open_wait_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{
                 .name = b.fmt("test-cwal-membership-{d}", .{part}),
@@ -1134,7 +1137,7 @@ pub fn build(b: *std.Build) void {
             // time on it, and what they check doesn't need it: they kill a
             // process, or make a power loss themselves. In memory where there
             // is a place for it.
-            if (part >= 6 and b.graph.host.result.os.tag == .linux) run.setCwd(.{ .cwd_relative = "/dev/shm" });
+            if ((part == 6 or part == 7) and b.graph.host.result.os.tag == .linux) run.setCwd(.{ .cwd_relative = "/dev/shm" });
             b.step(b.fmt("test-cwal-membership-{d}", .{part}), b.fmt("Run part {d} of test-cwal-membership", .{part})).dependOn(&run.step);
             membership_step.dependOn(&run.step);
         }
@@ -1621,7 +1624,7 @@ fn cwalTestPart(b: *std.Build, part: usize) []const []const u8 {
 /// The parts of test-replication-crash: the whole suite takes about 80 minutes
 /// of a Debug run, too long for one CI job (#370). On Windows each part has a
 /// job of its own (#305); elsewhere two run beside each other.
-const replication_crash_parts = 6;
+const replication_crash_parts = 7;
 
 /// The parts that also take the tests without a pin.
 const replication_crash_shared_parts = 5;
@@ -1629,16 +1632,18 @@ const replication_crash_shared_parts = 5;
 /// Tests of test-replication-crash that run in a given part (1 to
 /// `replication_crash_parts`) whatever their name, so that no part takes much
 /// longer than the others: 11 to 15 minutes each (local Debug times per test,
-/// two parts beside each other). "a recovery killed at every event…" takes 11
-/// alone, so it is the whole of part 6; the other one would make part 5 the
-/// longest, and part 2 is the shortest without it. A Windows job takes one to
-/// three times as long, with its build. When a part gets much longer than
+/// two parts beside each other). "a recovery killed…" are two halves of what was
+/// one test of 11 minutes: it took up to 29 on Windows, so each half is a part
+/// of its own. The other one would make part 5 the longest, and part 2 is the
+/// shortest without it. A Windows job takes one to three times as long, with
+/// its build. When a part gets much longer than
 /// that, pin a heavy test elsewhere or add a part: its job must end well
 /// before the 60-minute limit, so that `--test-timeout` can name a test that
 /// hangs.
 const replication_crash_pinned = [_]struct { name: []const u8, part: usize }{
     .{ .name = "#594 unbind on an enabled set: a kill or power loss at each step of the unbind, the stream's end and the bind after it, and ENOSPC or EIO at each write, keep every returned step; the standby follows", .part = 2 },
-    .{ .name = "a recovery killed at every event, once and twice in a row, converges", .part = 6 },
+    .{ .name = "a recovery killed at every event converges", .part = 6 },
+    .{ .name = "a recovery killed twice in a row converges", .part = 7 },
 };
 
 /// The filters of part `part` (from 0) of test-replication-crash: the tests

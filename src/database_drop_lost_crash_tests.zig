@@ -339,12 +339,8 @@ fn openBesideRemoval(point: [:0]const u8, read_only: bool, mutation: [:0]const u
     const dir = try std.fmt.bufPrintSentinel(&dir_buffer, ".zig-cache/tmp/{s}", .{set.tmp.sub_path[0..]}, 0);
     var removal = try test_child.spawn(expectRefused, .{set.main}, .{ .env = &.{ .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "r" }, .{ "CWAL_MUTATE", mutation } } });
     defer removal.kill();
-    var name_buffer: [64]u8 = undefined;
-    const reached = try std.fmt.bufPrint(&name_buffer, "r.{s}.reached", .{point});
-    for (0..60_000) |_| {
-        if (set.tmp.dir.access(testing.io, reached, .{})) |_| break else |err| if (err != error.FileNotFound) return err;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try removal.reaches(try std.fmt.bufPrint(&path_buffer, "{s}/r.{s}.reached", .{ dir, point }));
     try moveImages(&set, false);
     var other = try test_child.spawn(openOnce, .{ set.main, read_only }, .{});
     defer other.kill();
@@ -353,6 +349,7 @@ fn openBesideRemoval(point: [:0]const u8, read_only: bool, mutation: [:0]const u
         if (!other.running()) return error.OpenedBesideRemoval;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
+    var name_buffer: [64]u8 = undefined;
     const go = try std.fmt.bufPrint(&name_buffer, "r.{s}.go", .{point});
     (try set.tmp.dir.createFile(testing.io, go, .{})).close(testing.io);
     try testing.expectEqual(test_child.Result{ .exited = 0 }, try removal.wait());
@@ -1143,9 +1140,11 @@ fn unbindOlder(set: *Set, after: After, known: bool) !void {
     const links = try set.path("links.zova");
     try zova.createGraphStore(links);
     try commitGraph(set.main, links);
-    // Only its time shows that the copy is another file (#631).
+    // Only its time shows that the copy is another file than the one before
+    // the commit, and than the one after it (#631).
     try @import("zova_test_support.zig").testingNextFileTime();
     try set.tmp.dir.copyFile("stores/images.zova", set.tmp.dir, "older.zova", testing.io, .{});
+    try @import("zova_test_support.zig").testingNextFileTime();
     var child = try test_child.spawn(commitOver, .{ set.main, after }, .{});
     try testing.expectEqual(test_child.Result{ .exited = if (after == .close) 0 else 7 }, try child.wait());
     try killedAt(set, only_main, "", unbindImages);
