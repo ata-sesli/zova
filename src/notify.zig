@@ -384,9 +384,8 @@ pub const Subscriptions = struct {
 /// A notification from inside a statement that writes outside a transaction.
 const Held = struct {
     notification: Notification,
-    /// The statement, or the one that it ran inside once it has ended. Null:
-    /// they have ended, but what they wrote is part of another open write or
-    /// of a transaction.
+    /// The statement. Null once it has ended without an error: only what
+    /// undoes everything still takes this back (#879).
     write: ?*c.sqlite3_stmt,
 };
 
@@ -531,7 +530,7 @@ pub const Hub = struct {
         switch (after.own) {
             .open => {},
             .ended => for (self.held.items) |*held| {
-                if (held.write == statement) held.write = sqlite.runningWrite(c.sqlite3_db_handle(statement).?);
+                if (held.write == statement) held.write = if (@import("database/cwal_set.zig").mutated("ended-write-handed-over")) sqlite.runningWrite(c.sqlite3_db_handle(statement).?) else null;
             },
             .undone => self.dropHeld(statement),
         }

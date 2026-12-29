@@ -208,3 +208,16 @@ fn commitPlain(co: *Coordinator) Error!void {
 fn keepRead(conn: *Conn) void {
     conn.statement_read = conn.openStatement();
 }
+
+fn recordedOutcomeUnseen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome {
+    if (db.sqlite_db.conflicted()) return error.Conflict;
+    return cwal_set.recordedOutcome(conn, xid);
+}
+
+fn flushUnseen(self: *Tracker) Error!void {
+    self.acc.flushPending() catch return error.SqliteError;
+}
+
+fn loseUntold(handle: *c.sqlite3) void {
+    zova_writes_lost(handle);
+}

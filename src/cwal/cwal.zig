@@ -13792,7 +13792,10 @@ pub const Conn = struct {
     pub fn prepare(conn: *Conn, xid: Xid) PrepareError!void {
         conn.prep_token = null;
         if (c.sqlite3_get_autocommit(conn.db) != 0) return error.Misuse;
-        errdefer if (c.sqlite3_get_autocommit(conn.db) == 0) {
+        // Also if SQLite has already ended the transaction, as it does when a
+        // statement below meets an I/O error or a full disk: the members stay
+        // reserved until this handle's next statement otherwise (#849).
+        errdefer if (c.sqlite3_get_autocommit(conn.db) == 0 or !fault.mutated("prepare-keeps-reservation")) {
             conn.rollbackOpen();
             conn.endCommit();
         };

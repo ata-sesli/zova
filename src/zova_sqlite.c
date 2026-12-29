@@ -872,11 +872,13 @@ static void zovaSkipChanges(VdbeOp *aOp, int nOp){
 }
 
 /* 1 if `pStmt` failed and kept what it had changed before, as OR FAIL and
-** RAISE(FAIL) do (#860). Before the statement is reset or runs again. */
+** RAISE(FAIL) do (#860). 0 if its commit failed. Before the statement is reset
+** or runs again. */
 int zova_failed_keeping(sqlite3_stmt *pStmt){
   Vdbe *p = (Vdbe*)pStmt;
   /* S2: Vdbe.rc, errorAction; S4 item 28. */
-  return p->rc!=SQLITE_OK && p->errorAction==OE_Fail;
+  return (p->rc&0xff)==SQLITE_CONSTRAINT && p->rc!=SQLITE_CONSTRAINT_COMMITHOOK
+      && p->errorAction==OE_Fail;
 }
 
 /* Everything was rolled back while a write waits for a function that it calls
@@ -938,6 +940,18 @@ int zova_savepoint_writes(sqlite3 *db){
   return rc;
 }
 
+/* 1 if something is written that is not saved yet: `sqlite3_txn_state` of all
+** files, without its mutex, as `sqlite3_get_autocommit`. Every step asks. */
+int zova_is_writing(sqlite3 *db){
+  int i;
+  /* S2: sqlite3.aDb, nDb; Db.pBt. S1: sqlite3BtreeTxnState. */
+  for(i=0; i<db->nDb; i++){
+    Btree *pBt = db->aDb[i].pBt;
+    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ) return 1;
+  }
+  return 0;
+}
+
 /* `sqlite3_step`, except that
 **
 ** - an open write gives its savepoint up before another write starts, and when
@@ -971,6 +985,8 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   int i;
   if( p==0 || p->db==0 ) return sqlite3_step(pStmt);
   db = p->db;
+  /* The next row of a query: nothing below concerns it. */
+  if( p->eVdbeState==VDBE_RUN_STATE && p->readOnly && db->nVdbeWrite==0 ) return sqlite3_step(pStmt);
   sqlite3_mutex_enter(db->mutex);
   if( p->eVdbeState==VDBE_RUN_STATE && p->pResultRow && p->rc==SQLITE_ABORT_ROLLBACK ){
     int interrupted = sqlite3_is_interrupted(db);
@@ -988,7 +1004,7 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   ** calls can start a transaction as well, by a step of its own. */
   autoCommit = db->autoCommit;
   nStatement = db->nStatement;
-  writing = db->nVdbeWrite>0 && sqlite3_txn_state(db, 0)==SQLITE_TXN_WRITE;
+  writing = db->nVdbeWrite>0 && zova_is_writing(db);
   if( rc==SQLITE_OK ) rc = sqlite3_step(pStmt);
   if( autoCommit && !db->autoCommit && db->nVdbeWrite>0 ){
     for(i=0; i<p->nOp; i++){
@@ -1005,7 +1021,7 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   }
   primary = rc & 0xff;
   if( writing && keep!=3 && primary!=SQLITE_ROW && primary!=SQLITE_DONE && primary!=SQLITE_CONSTRAINT
-   && sqlite3_txn_state(db, 0)!=SQLITE_TXN_WRITE ) zova_writes_lost(db);
+   && !zova_is_writing(db) ) zova_writes_lost(db);
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }

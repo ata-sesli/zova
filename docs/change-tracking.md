@@ -129,6 +129,13 @@ Two pages read outside a transaction may come from different snapshots. A
 change committed between them appears in a later page, at its new revision.
 To read several pages from one snapshot, read them inside one transaction.
 
+A page read inside a transaction that changed tracked rows first writes those
+changes to the log, so it can fail as a write does. After a disk error or a
+full disk, or when it is interrupted, the failure can end the whole
+transaction: every later call on the handle then fails with `Conflict` until
+you roll back
+([concurrency.md](concurrency.md#several-writers-on-a-cwal-set)).
+
 ### Safe acknowledgement
 
 `acknowledgeTracking(table, consumer, revision)` records that the consumer

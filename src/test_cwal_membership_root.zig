@@ -72,6 +72,14 @@ test "database_cwal_failed_cleanup_tests suite" {
     _ = @import("database_cwal_failed_cleanup_tests.zig");
 }
 
+test "database_cwal_open_statement_faults_tests suite" {
+    _ = @import("database_cwal_open_statement_faults_tests.zig");
+}
+
+test "database_failed_raw_call_tests suite" {
+    _ = @import("database_failed_raw_call_tests.zig");
+}
+
 test "database_store_file_safety_tests suite" {
     _ = @import("database_store_file_safety_tests.zig");
 }

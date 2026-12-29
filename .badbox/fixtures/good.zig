@@ -247,3 +247,20 @@ fn commitLooked(db: *c.sqlite3, co: *Coordinator, before: Before) Error!void {
 fn keepOwnRead(conn: *Conn, statement: *c.sqlite3_stmt) void {
     conn.statement_read = sqlite.openStatement(conn.db, statement);
 }
+
+fn recordedOutcomeSeen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome {
+    const was_open = db.sqlite_db.beforeRaw();
+    errdefer db.sqlite_db.afterRaw(was_open);
+    return cwal_set.recordedOutcome(conn, xid);
+}
+
+fn flushSeen(self: *Tracker) Error!void {
+    const was_open = self.db.beforeRaw();
+    errdefer self.db.afterRaw(was_open);
+    self.acc.flushPending() catch return error.SqliteError;
+}
+
+fn loseTold(handle: *c.sqlite3) void {
+    zova_writes_lost(handle);
+    if (observerOf(handle)) |observer| observer.ended(observer.context, false);
+}

@@ -1,7 +1,8 @@
 //! While a write runs on a handle, an SQL function that it calls can neither
 //! write nor begin or end a transaction on that handle (#844, #857, #859): the
 //! call fails with `Misuse` and changes nothing. What only reads goes on, and
-//! so do the functions of a query. On files, in a bound store and in memory.
+//! so do the functions of a query, except that they cannot start a savepoint on
+//! files outside a transaction (#878). On files, in a bound store and in memory.
 //! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
 
 const std = @import("std");
@@ -360,23 +361,145 @@ fn queryWrites() !void {
         try case.db.exec("create table copy(id integer primary key)");
         if (c.sqlite3_create_function_v2(case.db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, callF, null, null, null) != c.SQLITE_OK) return error.SqliteError;
         act = one;
-        hides = false;
+        hides = true;
         calls = 0;
         if (transaction) try case.db.begin();
         // It reads a table: on files, the function's savepoint is inside that read.
         try case.db.exec("select f() from other where id = 1");
         try testing.expectEqual(1, calls);
-        try acted;
+        const refused = place != .memory and !transaction and std.mem.startsWith(u8, one.name, "a savepoint");
+        if (refused) try testing.expectError(error.Misuse, acted) else try acted;
         if (transaction) try case.db.commit();
         var statement = try case.db.prepare("select (select count(*) from other) + (select count(*) from copy)");
         defer statement.finalize() catch {};
         _ = try statement.step();
-        try testing.expectEqual(@as(i64, if (std.mem.endsWith(u8, one.name, "left open")) 5 else 4), statement.columnInt64(0));
+        try testing.expectEqual(@as(i64, if (refused) 3 else if (std.mem.endsWith(u8, one.name, "left open")) 5 else 4), statement.columnInt64(0));
     };
 }
 
 test "a function of a query may write, also through a write that it leaves open" {
     try queryWrites();
+}
+
+fn in(comptime statements: fn (*zova.Database) anyerror!void) *const fn (*zova.Database) anyerror!void {
+    return struct {
+        fn callback(db: *zova.Database) zova.Error!void {
+            statements(db) catch return error.SqliteError;
+        }
+        fn run(db: *zova.Database) !void {
+            try db.withSavepoint("outside", db, callback);
+        }
+    }.run;
+}
+
+/// What a query's function does with savepoints. Each writes row 50, but for
+/// the first three.
+const savepoint_acts = [_]Act{
+    .{ .name = "sql savepoint", .run = text("savepoint s") },
+    .{ .name = "sql savepoint, stepped", .run = stepped("/* x */ savepoint s") },
+    .{ .name = "savepoint", .run = struct {
+        fn run(db: *zova.Database) !void {
+            try db.savepoint("s");
+        }
+    }.run },
+    .{ .name = "sql savepoint and release", .run = text("savepoint s; insert into other values (50); release s") },
+    .{ .name = "savepoint and releaseSavepoint", .run = struct {
+        fn run(db: *zova.Database) !void {
+            try db.savepoint("s");
+            try db.exec("insert into other values (50)");
+            try db.releaseSavepoint("s");
+        }
+    }.run },
+    .{ .name = "withSavepoint", .run = in(struct {
+        fn run(db: *zova.Database) !void {
+            try db.exec("insert into other values (50)");
+        }
+    }.run), .refused = false },
+    .{ .name = "withSavepoint, with savepoints inside", .run = in(struct {
+        fn run(db: *zova.Database) !void {
+            try db.exec("savepoint a; insert into other values (50)");
+            try db.savepoint("b");
+            try db.exec("insert into other values (51)");
+            try db.rollbackToSavepoint("b");
+        }
+    }.run), .refused = false },
+    .{ .name = "Zova's calls", .run = struct {
+        fn run(db: *zova.Database) !void {
+            try db.kvPut("n", "new", "v");
+            _ = try db.putObject("an object");
+            try db.createGraph("g");
+            try db.createVectorCollection("c", .{ .dimensions = 2, .metric = .l2 });
+            try db.exec("insert into other values (50)");
+        }
+    }.run, .refused = false },
+};
+
+const savepoints = struct {
+    var one: *const Act = undefined;
+    var called = false;
+    var result: anyerror!void = {};
+    var says_why = false;
+
+    fn call(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+        if (!called) {
+            called = true;
+            filesystem.clearDetail();
+            result = one.run(&case.db);
+            if (result) |_| {} else |err| {
+                if (filesystem.takeDetail(err)) |detail| says_why = std.mem.indexOf(u8, detail, filesystem.query_calls_this) != null;
+            }
+            // The function's other writes are saved each on its own.
+            case.db.exec("insert into other values (60)") catch {
+                result = error.TestUnexpectedResult;
+            };
+        }
+        c.sqlite3_result_int(context, 1);
+    }
+};
+
+/// Whoever reads the rows afterwards, on another handle on files.
+fn querySavepoints() !void {
+    var wrong: usize = 0;
+    for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |transaction| for (&savepoint_acts) |*one| {
+        querySavepoint(place, transaction, one) catch |err| {
+            wrong += 1;
+            std.debug.print("{t}, in a transaction {}, {s}: {t}\n", .{ place, transaction, one.name, err });
+        };
+    };
+    try testing.expectEqual(0, wrong);
+}
+
+fn querySavepoint(place: Place, transaction: bool, one: *const Act) !void {
+    var here: Case = undefined;
+    case = &here;
+    try case.init(place);
+    defer case.deinit();
+    const db = &case.db;
+    if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, savepoints.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+    savepoints.one = one;
+    savepoints.called = false;
+    savepoints.result = {};
+    savepoints.says_why = false;
+    if (transaction) try db.begin();
+    try db.exec("select f() from other");
+    try testing.expect(savepoints.called);
+    const refused = place != .memory and !transaction and one.refused;
+    if (refused) {
+        try testing.expectError(error.Misuse, savepoints.result);
+        try testing.expect(savepoints.says_why);
+    } else try savepoints.result;
+    // In memory the function's savepoint can still be open.
+    try testing.expectEqual(!transaction and !(place == .memory and one.refused and !std.mem.containsAtLeast(u8, one.name, 1, "elease")), autocommit(db));
+    if (!autocommit(db)) try db.commit();
+    try db.exec("insert into other values (70)");
+    var buffer: [40]u8 = undefined;
+    const writes = !refused and !std.mem.eql(u8, one.name, "savepoint") and !std.mem.startsWith(u8, one.name, "sql savepoint,") and !std.mem.eql(u8, one.name, "sql savepoint");
+    case.table = "other";
+    try testing.expect(try case.holds(try std.fmt.bufPrint(&buffer, "1 2 3 {s}60 70", .{if (writes) "50 " else ""})));
+}
+
+test "#878: a query's function cannot start a savepoint on files outside a transaction, only withSavepoint" {
+    try querySavepoints();
 }
 
 fn trigramInWrite() !void {
@@ -512,7 +635,7 @@ test "each part of the refusal is needed" {
         .{ "function-write-innermost", nestedWrites },
         .{ "function-write-in-transaction", insertsInTransaction },
         .{ "function-call-unchecked", begins },
-        .{ "release-without-name", queryWrites },
+        .{ "savepoint-in-query-allowed", querySavepoints },
         .{ "trigram-no-savepoint", trigramInWrite },
         .{ "trigram-under-a-query-exempt", trigramInFunction },
         .{ "trigram-covers-functions", trigramTrigger },

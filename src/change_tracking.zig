@@ -171,6 +171,9 @@ pub const Mutation = enum {
     /// `window-allows-orphaned`: the online index builder's window reads
     /// the history of a dropped table.
     window_allows_orphaned,
+    /// `name-freed-twice`: a status that fails after it copied the table's
+    /// name frees the original again (#867).
+    name_freed_twice,
 };
 
 pub const Id = i64;
@@ -419,6 +422,8 @@ pub const Tracker = struct {
     /// Write the open transaction's buffered keys to the log, so reads in
     /// it see them. Same revision, same allowances.
     fn flushPending(self: *Tracker) Error!void {
+        const before = self.db.beforeRaw();
+        errdefer self.db.afterRaw(before);
         self.acc.flushPending() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt => error.Corrupt,
@@ -1391,7 +1396,7 @@ pub const Tracker = struct {
         var tag_buf: [24]u8 = undefined;
         st.refused = self.capture.refused("main", tagOf(&tag_buf, id));
         const name = try self.currentName(id);
-        errdefer if (name) |n| self.allocator.free(n);
+        errdefer if (self.mutation == .name_freed_twice) if (name) |n| self.allocator.free(n);
         st.name = if (name) |n| blk: {
             defer self.allocator.free(n);
             break :blk try allocator.dupe(u8, n);

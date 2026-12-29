@@ -1,9 +1,10 @@
 //! A failed allocation in SQLite while writes are open or running (#841,
 //! #859): each allocation of a call fails once, beside two open writes or in a
 //! query of a running write's function. Whoever says that its rows are saved
-//! has them saved, and a transaction that is gone is `Conflict` for everything
-//! until `rollback()`. On one file, with a bound store and in memory. The
-//! allocator is sqlite_memory_tests.zig's (build.zig: test-sqlite-memory).
+//! has them saved, the messages that arrive are those of the saved rows, and a
+//! transaction that is gone is `Conflict` for everything until `rollback()`. On
+//! one file, with a bound store and in memory. The allocator is
+//! sqlite_memory_tests.zig's (build.zig: test-sqlite-memory).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -38,7 +39,8 @@ const Fixture = struct {
             try self.db.bindVectorStore(store);
         }
         try self.db.exec("create table a(id integer primary key)");
-        try self.run("create table @b(id integer primary key); create table @h(id integer primary key, r); create table @log(x); create trigger @th after insert on h begin insert into log values (new.id); end");
+        try self.db.exec("create trigger ta after insert on a begin select zova_notify('rows', new.id); end");
+        try self.run("create table @b(id integer primary key); create trigger @tb after insert on b begin select zova_notify('rows', 100 + new.id); end; create table @h(id integer primary key, r); create table @log(x); create trigger @th after insert on h begin insert into log values (new.id); end");
         try self.db.exec("create table big(x); with recursive n(i) as (values(1) union all select i + 1 from n where i < 50) insert into big select zeroblob(3000) from n");
     }
 
@@ -74,6 +76,23 @@ const Fixture = struct {
     }
 };
 
+/// Whether each saved row of `a` and `@b` sent one message, and no other row.
+fn messagesMatch(f: *Fixture, sub: *zova.NotificationSubscription) !bool {
+    var sent: [200]u8 = @splat(0);
+    while (try sub.tryReceive(testing.allocator)) |note| {
+        defer @constCast(&note).deinit(testing.allocator);
+        sent[try std.fmt.parseInt(usize, note.payload, 10)] += 1;
+    }
+    var other: ?Database = if (f.place == .memory) null else try Database.open(f.main);
+    defer if (other) |*db| db.deinit();
+    const db = if (other) |*db| db else &f.db;
+    var buffer: [400]u8 = undefined;
+    var saved = try db.prepare(f.sql("select id from a union all select 100 + id from @b", &buffer));
+    defer saved.finalize() catch {};
+    while (try saved.step() == .row) sent[@intCast(saved.columnInt64(0))] ^= 1;
+    return std.mem.allEqual(u8, &sent, 0);
+}
+
 const Transaction = enum { none, begin, savepoint };
 
 /// What fails beside the two open writes.
@@ -87,6 +106,10 @@ const Event = enum {
     release_unknown,
     sql_release_unknown,
     commit,
+    begin,
+    begin_immediate,
+    sql_begin,
+    blob_open,
 
     fn run(self: Event, f: *Fixture) !void {
         switch (self) {
@@ -99,11 +122,29 @@ const Event = enum {
             .release_unknown => try f.db.releaseSavepoint("nosuch"),
             .sql_release_unknown => try f.db.exec("release nosuch"),
             .commit => try f.db.commit(),
+            .begin => try f.db.begin(),
+            .begin_immediate => try f.db.beginImmediate(),
+            .sql_begin => try f.db.exec("begin"),
+            .blob_open => {
+                var blob = try sqlite.Blob.open(&f.db.sqlite_db, "main", "big", "x", 1);
+                try blob.close();
+            },
         }
     }
 
+    fn begins(self: Event) bool {
+        return self == .begin or self == .begin_immediate or self == .sql_begin;
+    }
+
+    fn fits(self: Event, how: Transaction) bool {
+        return if (how == .none) !self.endsSomething() else !self.begins();
+    }
+
     fn endsSomething(self: Event) bool {
-        return self != .insert_main and self != .insert_store;
+        return switch (self) {
+            .insert_main, .insert_store, .begin, .begin_immediate, .sql_begin, .blob_open => false,
+            else => true,
+        };
     }
 };
 
@@ -124,6 +165,8 @@ fn besideTwoWrites(place: Place, how: Transaction, event: Event, second_first: b
     try f.init(place);
     defer f.deinit();
     const db = &f.db;
+    var sub = try db.listen("rows");
+    defer sub.deinit();
     switch (how) {
         .none => {},
         .begin => try db.begin(),
@@ -149,7 +192,7 @@ fn besideTwoWrites(place: Place, how: Transaction, event: Event, second_first: b
     var ends: [2]anyerror!void = undefined;
     for ([_]usize{ @intFromBool(second_first), @intFromBool(!second_first) }) |i| ends[i] = end(&writes[i]);
     const next: anyerror!void = db.exec("insert into a values (40)");
-    const committed: anyerror!void = if (how == .none) {} else db.commit();
+    const committed: anyerror!void = if (how == .none and !(event.begins() and good(result))) {} else db.commit();
     if (!good(committed)) db.rollback() catch {};
     try db.exec("insert into a values (41)");
 
@@ -163,8 +206,12 @@ fn besideTwoWrites(place: Place, how: Transaction, event: Event, second_first: b
         right = false;
     };
     if (how != .none and try f.has("a", 5) != all) right = false;
-    if (try f.has(if (event == .insert_store) "@b" else "a", 30) != (all and !event.endsSomething() and good(result))) right = false;
+    if (try f.has(if (event == .insert_store) "@b" else "a", 30) != (all and (event == .insert_main or event == .insert_store) and good(result))) right = false;
     if (!try f.has("a", 41)) right = false;
+    if (!try messagesMatch(&f, &sub)) {
+        right = false;
+        std.debug.print("the messages are not those of the saved rows\n", .{});
+    }
     if (lost and place != .memory) {
         for ([_]anyerror!void{ ends[0], ends[1], next, committed }) |one| {
             if (one) |_| right = false else |err| if (err != error.Conflict) {
@@ -188,7 +235,7 @@ test "a failed allocation beside two open writes: whoever loses rows is told" {
     for (std.enums.values(Place)) |place| {
         if (place != .memory and !cwal_set.available) continue;
         for (std.enums.values(Transaction)) |how| for (std.enums.values(Event)) |event| for ([_]bool{ false, true }) |second_first| {
-            if (how == .none and event.endsSomething()) continue;
+            if (!event.fits(how)) continue;
             var at: usize = 1;
             while (true) : (at += 1) {
                 const found = try besideTwoWrites(place, how, event, second_first, at);

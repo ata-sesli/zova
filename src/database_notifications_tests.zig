@@ -893,6 +893,90 @@ test "a write that succeeds beside one that was rolled back delivers" {
     };
 }
 
+/// `ends()` ends the write in `ending` as `how` says.
+const Ender = struct {
+    const How = enum { rows, reset, finalize };
+    var write: ?*sqlite.Statement = null;
+    var how: How = .rows;
+    var failed: ?anyerror = null;
+
+    fn call(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+        if (write) |statement| {
+            write = null;
+            run(statement) catch |err| {
+                failed = err;
+            };
+        }
+        sqlite.c.sqlite3_result_int(context, 1);
+    }
+
+    fn run(statement: *sqlite.Statement) !void {
+        switch (how) {
+            .rows => while (try statement.step() == .row) {},
+            .reset => try statement.reset(),
+            .finalize => try statement.finalize(),
+        }
+    }
+};
+
+/// Of a write that ends well in a function of another, and of that one, which
+/// may fail: what is delivered is what is saved (#879).
+fn endsInsideAnother() !void {
+    var wrong: usize = 0;
+    for ([_]bool{ false, true }) |in_memory| for ([_]bool{ false, true }) |query_open| for (std.enums.values(Ender.How)) |how| for ([_][:0]const u8{
+        "insert into t select x + ends() - 1 from (select 200 x union all select 201)",
+        "insert into t select x + ends() - 1 from (select 200 x union all select 1)",
+        "insert or fail into t select x + ends() - 1 from (select 200 x union all select 1)",
+        "insert or rollback into t select x + ends() - 1 from (select 200 x union all select 1)",
+    }) |second| {
+        var s: Single = undefined;
+        try s.init(in_memory);
+        defer s.deinit();
+        if (sqlite.c.sqlite3_create_function_v2(s.db.sqlite_db.handle, "ends", 0, sqlite.c.SQLITE_UTF8, null, Ender.call, null, null, null) != sqlite.c.SQLITE_OK) return error.SqliteError;
+        var query = try s.db.prepare("select x from u");
+        defer query.deinit();
+        if (query_open) try std.testing.expectEqual(.row, try query.step());
+        var first = try s.db.prepare("insert into t values (100), (101) returning id");
+        defer if (how != .finalize) first.deinit();
+        try std.testing.expectEqual(.row, try first.step());
+        Ender.write = &first;
+        Ender.how = how;
+        Ender.failed = null;
+        s.db.exec(second) catch {};
+        try std.testing.expectEqual(null, Ender.failed);
+        try std.testing.expectEqual(null, Ender.write);
+        if (query_open) try query.reset();
+        var right = true;
+        var delivered: i64 = 0;
+        while (try s.sub.tryReceive(std.testing.allocator)) |note| : (delivered += 1) {
+            defer @constCast(&note).deinit(std.testing.allocator);
+            var buffer: [100]u8 = undefined;
+            const id = note.payload["trigger ".len..];
+            if (try count(&s.db, try std.fmt.bufPrintSentinel(&buffer, "select count(*) from t where id = {s}", .{id}, 0)) != 1) right = false;
+        }
+        const saved = try count(&s.db, "select count(*) from t where id >= 100");
+        // `or fail` keeps its row 200, without its message.
+        const without = @intFromBool(std.mem.startsWith(u8, second, "insert or fail"));
+        if (right and delivered == saved - without) continue;
+        wrong += 1;
+        std.debug.print("in memory {}, a query is open {}, {t}, [{s}]: {d} delivered, {d} saved\n", .{ in_memory, query_open, how, second, delivered, saved });
+    };
+    try std.testing.expectEqual(0, wrong);
+}
+
+test "#879: a write that ends in a function of another delivers if it is saved" {
+    try endsInsideAnother();
+}
+
+test "#879: the test sees each of the three causes" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    for ([_][]const u8{ "ended-write-handed-over", "failed-write-takes-all-messages", "or-fail-takes-all-messages" }) |name| {
+        cwal.fault.mutate = name;
+        try std.testing.expectError(error.TestExpectedEqual, endsInsideAnother());
+    }
+}
+
 test "a statement that fails in a transaction does not take back its notifications" {
     for ([_]bool{ false, true }) |in_memory| {
         var s: Single = undefined;

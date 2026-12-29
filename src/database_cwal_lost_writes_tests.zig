@@ -222,6 +222,57 @@ test "a failed read in a function of a query takes the open writes and the trans
     try queryReadFails();
 }
 
+/// Two writes are open, and opening a blob rolls everything back: no statement
+/// of the caller fails there, so nothing else says that both are lost.
+fn blobFailsBesideWrites() !void {
+    var at: usize = 1;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("read {d}\n", .{at});
+        var dir = membership.Dir.init();
+        defer dir.deinit();
+        {
+            var db = try Database.create(try dir.path("main.zova"));
+            defer db.deinit();
+            try db.exec("create table t(id integer primary key); create table b(id integer primary key, x blob)");
+            try db.exec("with recursive n(i) as (values (1) union all select i + 1 from n where i < 50) insert into b select i, zeroblob(3000) from n");
+        }
+        var db = try Database.open(try dir.path("main.zova"));
+        defer db.deinit();
+        try db.sqlite_db.exec("pragma cache_size = 1");
+        var writes: [2]sqlite.Statement = undefined;
+        for (&writes, [_][:0]const u8{ "insert into t values (1), (2) returning id", "insert into t values (3), (4) returning id" }) |*write, sql| {
+            write.* = try db.prepare(sql);
+            try testing.expectEqual(.row, try write.step());
+        }
+        cwal.fault.fail_tag = "read-db,read-wal";
+        cwal.fault.fail_seen = 0;
+        cwal.fault.fail_at = at;
+        const opened: anyerror!sqlite.Blob = sqlite.Blob.open(&db.sqlite_db, "main", "b", "x", 40);
+        const reached = cwal.fault.fail_seen >= at;
+        cwal.fault.fail_tag = null;
+        cwal.fault.fail_at = 0;
+        if (opened) |blob| {
+            var open = blob;
+            open.deinit();
+        } else |_| {}
+        var ends: [2]anyerror!void = undefined;
+        for (&writes, &ends) |*write, *one| one.* = end(write);
+        for (ends) |one| try expectResult(if (reached) error.Conflict else null, one);
+        var other = try Database.open(try dir.path("main.zova"));
+        defer other.deinit();
+        var seen: [60]u8 = undefined;
+        try testing.expectEqualStrings(if (reached) "0" else "4", try textOf(&other, "select count(*) from t", &seen));
+        if (!reached) return testing.expect(at > 1);
+        try testing.expect(std.meta.isError(opened));
+        // Nobody had a transaction open: the handle goes on.
+        try db.exec("insert into t values (5)");
+    }
+}
+
+test "a blob that cannot be opened for a failed read takes both open writes with it, and they say so" {
+    try blobFailsBesideWrites();
+}
+
 fn prepareFails() !void {
     var wrong: usize = 0;
     for ([_]bool{ false, true }) |blob| {
@@ -687,7 +738,7 @@ test "each of these checks is needed: without it, a loss is not reported" {
         .{ "hidden-read-counts-as-transaction", endsNothing },
         .{ "prepare-unchecked", prepareFails },
         .{ "blob-open-unchecked", prepareFails },
-        .{ "one-lost-write-marked", queryReadFails },
+        .{ "one-lost-write-marked", blobFailsBesideWrites },
         .{ "rollback-by-sql-unnoticed", rolledBackByAnother },
         .{ "markers-cleared-without-transaction", endsNothing },
         .{ "refused-commit-asked", refusedCommit },

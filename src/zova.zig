@@ -2601,7 +2601,9 @@ pub const Database = struct {
     /// Read up to `options.limit` changes after `cursor` (null: after the
     /// consumer's acknowledged position), with the rows they name, in one
     /// snapshot: the open transaction's, or a read transaction of its own.
-    /// The caller frees the page (`deinit`).
+    /// The caller frees the page (`deinit`). In an open transaction that
+    /// changed tracked rows, a failure such as a disk error can end that
+    /// transaction: then every call returns `Conflict` until `rollback`.
     pub fn readTrackingPage(self: *Database, allocator: std.mem.Allocator, table: []const u8, consumer: []const u8, cursor: ?[]const u8, options: TrackingReadOptions) Error!TrackingPage {
         try tracking_api.checkConsumer(consumer);
         const t = try self.trackerFor();
@@ -3135,9 +3137,14 @@ pub const Database = struct {
     /// The recorded outcome of `xid` read in the open transaction, holds
     /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. On the
     /// handle that prepared `xid`, `unknown` while a query it had open then
-    /// still is: it reads what was there before the decision.
+    /// still is: it reads what was there before the decision. If a disk error
+    /// here ends the open transaction, every call returns `Conflict` until
+    /// `rollback`.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = self.cwal_conn orelse return .unknown;
+        if (self.sqlite_db.conflicted()) return error.Conflict;
+        const before = self.sqlite_db.beforeRaw();
+        errdefer self.sqlite_db.afterRaw(before);
         return cwal_set.recordedOutcome(conn, xid);
     }
 
@@ -3174,7 +3181,15 @@ pub const Database = struct {
     /// Names use Zova's strict savepoint identifier rule: ASCII, 1-64 bytes,
     /// first byte `[A-Za-z_]`, remaining bytes `[A-Za-z0-9_]`, and no
     /// case-insensitive `_zova_` prefix.
+    ///
+    /// `Misuse` on database files in an SQL function that a query calls
+    /// outside a transaction: use `withSavepoint` there.
     pub fn savepoint(self: *Database, name: []const u8) Error!void {
+        try self.sqlite_db.refuseSavepoint();
+        try self.openSavepoint(name);
+    }
+
+    fn openSavepoint(self: *Database, name: []const u8) Error!void {
         const followed = self.notifications.following() and hasActiveTransaction(&self.sqlite_db);
         const owner = try self.sqlite_db.startSavepoint(name);
         if (followed) return;
@@ -3223,7 +3238,7 @@ pub const Database = struct {
     ) Error!void {
         const owned = !inCallerTransaction(&self.sqlite_db);
         const owner: sqlite.TransactionOwner = if (owned) .call else .caller;
-        try self.savepoint(name);
+        try self.openSavepoint(name);
         // A write the callback left running blocks every release, so only a
         // rollback ends the transaction then. After a `Conflict` on a CWAL
         // set, only a rollback makes the handle usable again.

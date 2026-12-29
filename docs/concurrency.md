@@ -814,7 +814,9 @@ begins and keeps it until the transaction ends:
     `commit()` fails because there is nothing to commit. Check the error of
     each call there. Only a write that still has rows to return differs: it
     fails with an SQL error at its next step, or when you close it, because
-    what it wrote is gone.
+    what it wrote is gone. After `ON CONFLICT ROLLBACK`, `INSERT OR ROLLBACK`
+    or `RAISE(ROLLBACK)` it reports success there, as in SQLite, although what
+    it wrote is gone too.
 - **A refused release.** Releasing the savepoint that started the transaction
   commits it, and that commit can be refused, for example with `Busy`,
   `Constraint` or `ReplicationBackpressure`. As in SQLite, a deferred foreign
@@ -1008,6 +1010,11 @@ transaction. Outside one, on any database:
   you write after the failure is saved. On database files, the same holds for
   the open writes when an `INSERT OR ROLLBACK` or `RAISE(ROLLBACK)` beside them
   rolls everything back.
+  A constraint can undo a write that has ended too. If an SQL function that a
+  write calls finishes another open write, and the calling write then fails with
+  a constraint error, SQLite undoes both, although the first one reported
+  success. This happens outside a transaction, and on database files only while
+  no query is open.
 - **An SQL function that a write calls cannot write.** While an `INSERT`,
   `UPDATE`, `DELETE` or another write runs, a function of yours that it calls,
   also through a trigger, may read and calculate. On the same handle, every
@@ -1018,7 +1025,11 @@ transaction. Outside one, on any database:
   trigger instead, or after the statement has ended.
   - Triggers, foreign key actions, full-text and R*Tree tables, change tracking
     and Zova's own trigram functions still write.
-  - A function that a query calls can still write.
+  - A function that a query calls can still write. On database files, with no
+    transaction open, it cannot start a savepoint: `SAVEPOINT` and the
+    savepoint call fail with `Misuse`, also if the function releases the
+    savepoint itself. The savepoint would be gone when the query ends. Use
+    `withSavepoint` there, or begin the transaction before the query.
   - SQL that a function runs on the raw SQLite handle, past Zova, is not
     checked. Do not write there.
 
