@@ -250,3 +250,7 @@ fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
     defer files.deinit();
     try self.copySetPages(&files, true, null);
 }
+
+fn heldFootprint(conn: *Conn, w: u32) u32 {
+    return (if (conn.prep_xid != null) conn.decl_r | conn.decl_w else conn.decl_r) & ~w;
+}

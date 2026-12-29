@@ -1253,6 +1253,43 @@ test "prepare: a write finds the outcome of a resolver that died in its commit, 
     try scenarioDeadDecision();
 }
 
+/// A member declared as a write and not written is held, also by a set that
+/// opens again with only the sidecar to tell it (#884).
+fn scenarioUnwritten() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    for ([_]bool{ false, true }) |commit| {
+        {
+            const w = try cwal.Conn.open(set.slice(), writer);
+            defer w.close();
+            try w.beginDeclared(0b11, 0b11);
+            try w.exec("insert into m1.t(v) values (1)");
+            try w.prepare(xidOf(7));
+            try std.testing.expectError(error.Busy, w.autocommit("insert into main.t(v) values (1)"));
+        }
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try std.testing.expectError(error.Busy, w.autocommit("insert into main.t(v) values (1)"));
+        var sc = try cwal.Conn.readSidecar(set.paths[0], &xidOf(7)) orelse return error.TestUnexpectedResult;
+        defer sc.deinit();
+        try std.testing.expectEqual([2]u32{ 0b10, 0b01 }, [2]u32{ sc.wmask, sc.rmask });
+        try std.testing.expect((try w.resolveOutcome(xidOf(7), commit)).recorded);
+        try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+        try w.autocommit("insert into main.t(v) values (1)");
+        try std.testing.expect(try w.forgetOutcome(xidOf(7)));
+        try std.testing.expect(try integrityOk(w));
+    }
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual([2]i64{ base_rows + 2, base_rows + 1 }, try rows(w));
+}
+
+test "prepare: a member declared as a write and not written is held (#884)" {
+    registerOnce();
+    try scenarioUnwritten();
+}
+
 /// A handle prepares with a query open: what it reads has the row of its own
 /// commit. No lookup of it may take that for the outcome (#858).
 fn scenarioOwnPrepare(commit: bool, by_other: bool) !void {
@@ -2737,6 +2774,7 @@ test "#555 a power loss at each event of a prepare after a restart of the WAL, i
 /// Each mutation breaks one rule; a scenario that checks the rule must fail.
 const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!void }{
     .{ .name = "prep-valid-commit-frame", .scenario = prepareKills },
+    .{ .name = "prep-unwritten-free", .scenario = scenarioUnwritten },
     .{ .name = "prep-no-flag", .scenario = prepareKills },
     .{ .name = "prep-no-rollback", .scenario = scenarioCommit },
     .{ .name = "prep-no-ctr", .scenario = scenarioReopen },
