@@ -4892,6 +4892,8 @@ pub const Conn = struct {
     held_members: u32 = 0,
     held_later: u32 = 0,
     page_apply_registered: bool = false,
+    /// Called when SQLite has rolled back, whoever asked for it.
+    on_rollback: ?*const fn (db: *c.sqlite3) void = null,
     /// The caller's hooks (`setTrackingHooks`, #404).
     tracking: ?*const TrackingHooks = null,
 
@@ -12542,6 +12544,7 @@ pub const Conn = struct {
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         conn.rolled_back = true;
+        if (conn.on_rollback) |told| told(conn.db.?);
         // What follows is not the transaction that declared it (#739).
         conn.declared = null;
         if (conn.tracking) |t| t.rollback(t.ctx);

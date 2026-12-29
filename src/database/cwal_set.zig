@@ -1219,6 +1219,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         allocator.destroy(coordination);
         return err;
     };
+    conn.on_rollback = sqlite.rolledBackInStep;
     try reconcileOpen(conn);
     return conn;
 }

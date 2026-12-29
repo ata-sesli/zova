@@ -725,6 +725,97 @@ test "withSavepoint leaves the caller's savepoint of the same name alone" {
     try sameSavepointName();
 }
 
+const Part = enum { insert, returning, trigger, beside_open_write };
+
+/// R-Tree goes on after a read of its own that failed and rolled everything
+/// back: the rows from before it are gone, the ones after it are saved.
+fn partIsLost(part: Part) !void {
+    var partly: usize = 0;
+    for ([_][:0]const u8{ "read-db", "read-wal" }) |tag| {
+        var at: usize = 4;
+        while (true) : (at += 5) {
+            errdefer std.debug.print("{t}, {s} {d}\n", .{ part, tag, at });
+            var dir = membership.Dir.init();
+            defer dir.deinit();
+            const main = try dir.path("main.zova");
+            try membership.createSet(main, try dir.path("store.zova"));
+            var db = try Database.open(main);
+            defer db.deinit();
+            try db.exec("create virtual table r using rtree(id, x0, x1); create table log(x); create table k(i); create trigger tk after insert on k begin insert into r values (new.i, new.i, new.i + 1); end");
+            try db.sqlite_db.exec("pragma main.cache_size = 5");
+            try db.exec("with recursive n(i) as (values(200) union all select i + 1 from n where i < 900) insert into r select i, i, i + 1 from n");
+            if (std.mem.eql(u8, tag, "read-db")) _ = try db.checkpoint(.truncate);
+            _ = c.sqlite3_db_release_memory(db.sqlite_db.handle);
+
+            var open: ?sqlite.Statement = null;
+            if (part == .beside_open_write) {
+                open = try db.prepare("insert into log values ('open'), ('open') returning x");
+                try testing.expectEqual(.row, try open.?.step());
+            }
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = at;
+            cwal.fault.fail_tag = tag;
+            const rows = "with recursive n(i) as (values(100) union all select i + 1 from n where i < 180) insert into ";
+            const result: anyerror!void = one: {
+                var write = db.prepare(switch (part) {
+                    .insert, .beside_open_write => rows ++ "r select i, i, i + 1 from n",
+                    .returning => rows ++ "r select i, i, i + 1 from n returning id",
+                    .trigger => rows ++ "k select i from n",
+                }) catch |err| break :one err;
+                break :one end(&write);
+            };
+            const reached = cwal.fault.fail_seen >= at;
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            const opened: anyerror!void = if (open) |*statement| end(statement) else {};
+            if (!reached) {
+                try result;
+                try opened;
+                break;
+            }
+
+            var other = try Database.open(main);
+            defer other.deinit();
+            var seen: [40]u8 = undefined;
+            const saved = try std.fmt.parseInt(usize, try textOf(&other, "select count(*) from r where id < 200", &seen), 10);
+            if (saved != 81) try testing.expect(std.meta.isError(result));
+            if (saved != 0 and saved != 81) {
+                partly += 1;
+                try expectResult(error.Conflict, result);
+            }
+            if (open != null) {
+                const kept = std.mem.eql(u8, try textOf(&other, "select count(*) from log", &seen), "2");
+                try testing.expectEqual(kept, !std.meta.isError(opened));
+            }
+            // The handle goes on.
+            try testing.expect(autocommit(&db));
+            try db.exec("insert into log values ('next')");
+            try testing.expectEqualStrings("1", try textOf(&other, "select count(*) from log where x = 'next'", &seen));
+        }
+    }
+    try testing.expect(partly > 0);
+}
+
+test "an insert that lost its first rows to a failed read of R-Tree's says so" {
+    try partIsLost(.insert);
+}
+
+test "an insert with RETURNING that lost its first rows to a failed read of R-Tree's says so" {
+    try partIsLost(.returning);
+}
+
+test "an insert whose trigger lost its first rows to a failed read of R-Tree's says so" {
+    try partIsLost(.trigger);
+}
+
+test "a failed read of R-Tree's that takes the open write with it: both say so" {
+    try partIsLost(.beside_open_write);
+}
+
+fn insertLosesPart() !void {
+    try partIsLost(.insert);
+}
+
 fn singleWriteReadFails() !void {
     try readFails(false, false, .insert, true);
 }
@@ -745,6 +836,7 @@ test "each of these checks is needed: without it, a loss is not reported" {
         .{ "call-transaction-is-callers", ownCallFails },
         .{ "read-kept-by-any-statement", blobStaysOpen },
         .{ "first-error-wins", keepsRows },
+        .{ "lost-write-is-done", insertLosesPart },
         .{ "savepoint-by-name-only", sameSavepointName },
         .{ "savepoint-depth-only-after-callback", sameSavepointName },
     }) |one| {

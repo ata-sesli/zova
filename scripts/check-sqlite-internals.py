@@ -49,7 +49,7 @@ ITEMS = [
     ("typedef", "Pgno", "S2"),
     ("struct", "Db", "S2: sqlite3.aDb[].pBt"),
     ("struct", "sqlite3", "S2: sqlite3.aDb, nDb"),
-    ("struct", "Btree", "S2: Btree.pBt"),
+    ("struct", "Btree", "S2: Btree.pBt, inTrans"),
     ("struct", "BtShared", "S2: BtShared.pageSize, pPage1, nPage"),
     ("struct", "MemPage", "S4.7: decoded page state"),
     ("macro", "PENDING_BYTE_PAGE", "S2"),

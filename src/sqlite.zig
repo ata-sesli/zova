@@ -755,6 +755,13 @@ pub const Before = struct {
     }
 };
 
+/// The error of a write that went on after a rollback inside it
+/// (`Running.lostPart`).
+fn partLost(handle: *c.sqlite3) Error {
+    _ = c.sqlite3_set_errmsg(handle, c.SQLITE_ABORT, "a read inside this write failed, and what the write had changed before is not saved");
+    return recordFailure(handle, error.Conflict);
+}
+
 /// Whether a statement that was running ended with `rc` because an earlier
 /// failure had rolled back what it wrote (`zova_writes_lost`). What was written
 /// since is saved.
@@ -854,7 +861,32 @@ const Running = struct {
     /// A release that began to commit the caller's transaction failed, and
     /// what was written is gone.
     release_failed: bool = false,
+    /// How often SQLite had prepared the statement again when it last rolled
+    /// back inside this step, or -1 (`rolledBackInStep`).
+    rolled_back: c_int = -1,
+
+    /// Whether a rollback inside this step took what the statement had written
+    /// so far. SQLite starts a statement that it prepares again from the
+    /// beginning, after a rollback.
+    fn lostPart(self: *const Running) bool {
+        return self.rolled_back != -1 and self.rolled_back == reprepares(self.statement.?) and !mutated("lost-write-is-done");
+    }
 };
+
+fn reprepares(statement: *c.sqlite3_stmt) c_int {
+    return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_REPREPARE, 0);
+}
+
+/// SQLite rolls back on `handle`. A write that is being stepped may not hear
+/// of it: the statements of SQLite's own modules run inside it, and R-Tree
+/// goes on after one that failed and rolled everything back.
+pub fn rolledBackInStep(handle: *c.sqlite3) void {
+    var at = running;
+    while (at) |r| : (at = r.outer) {
+        if (r.handle == handle and r.writes) r.rolled_back = reprepares(r.statement.?);
+    }
+}
+
 threadlocal var running: ?*Running = null;
 
 /// Whether a write of `handle` waits for a function that it calls.
@@ -2119,11 +2151,19 @@ pub const Statement = struct {
         // Whether the caller knows that its transaction ended.
         var asked = false;
         var lost_before = false;
-        const result = self.stepChecked(co, others, &frame, &asked, &lost_before);
+        var result = self.stepChecked(co, others, &frame, &asked, &lost_before);
         noteDepth(handle);
         const has_rows = if (result) |step_result| step_result == .row else |_| false;
         if (starts == has_rows) if (co) |coord| noteOpen(coord, self.handle, has_rows);
-        if (before.gone(handle)) {
+        // In the caller's transaction, nobody hears of it yet (#883).
+        const lost_part = if (result) |_| !before.callers and frame.lostPart() else |_| false;
+        if (lost_part) {
+            // It went on, and what it wrote since is saved. With rows left to
+            // return, it says so when it ends.
+            others.* = .undone;
+            before.lost(handle);
+            if (!has_rows) result = partLost(handle);
+        } else if (before.gone(handle)) {
             if (result) |_| asked = true else |_| {}
             if (!asked and !frame.ended) {
                 if (!lost_before) before.lost(handle);
@@ -2199,6 +2239,7 @@ pub const Statement = struct {
                 frame.outer = running;
                 running = frame;
                 defer running = frame.outer;
+                frame.rolled_back = -1;
                 break :blk stepRaw(self.handle);
             };
             if (co) |coord| coord.depth -= 1;

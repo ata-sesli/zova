@@ -944,10 +944,10 @@ int zova_savepoint_writes(sqlite3 *db){
 ** files, without its mutex, as `sqlite3_get_autocommit`. Every step asks. */
 int zova_is_writing(sqlite3 *db){
   int i;
-  /* S2: sqlite3.aDb, nDb; Db.pBt. S1: sqlite3BtreeTxnState. */
+  /* S2: sqlite3.aDb, nDb; Db.pBt; Btree.inTrans. */
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
-    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ) return 1;
+    if( pBt && pBt->inTrans==TRANS_WRITE ) return 1;
   }
   return 0;
 }
