@@ -4,7 +4,7 @@
 //! cleared. And what must not happen on the way: a handle that keeps a read
 //! nobody has open (#854), and `withSavepoint` that ends a savepoint of its
 //! caller. Failed allocations are in sqlite_memory_open_writes_tests.zig.
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -23,7 +23,11 @@ const testing = std.testing;
 /// `error.TestUnexpectedResult` with both sides printed.
 fn expectResult(want: ?anyerror, got: anyerror!void) !void {
     const has: ?anyerror = if (got) |_| null else |err| err;
-    if (want == has) return;
+    // Not `want == has`: Zig 0.17.0 compares two optional errors wrongly in a
+    // Debug build for x86-64, and finds equal ones different.
+    if (want) |one| {
+        if (has) |other| if (one == other) return;
+    } else if (has == null) return;
     std.debug.print("got {any}, not {any}\n", .{ has, want });
     return error.TestUnexpectedResult;
 }
