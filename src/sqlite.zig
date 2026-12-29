@@ -827,7 +827,13 @@ pub fn inStatementRead(handle: *c.sqlite3) bool {
 /// `statement` ended: its connection's commit protocol commits what it wrote
 /// and ends the read transaction it opened for it, if any.
 fn endStatementRead(handle: *c.sqlite3, statement: *c.sqlite3_stmt) Error!void {
-    if (coordinatorOf(handle)) |co| try co.end_statement_read(co.context, statement);
+    const co = coordinatorOf(handle) orelse return;
+    co.end_statement_read(co.context, statement) catch |err| {
+        // A single write that is lost although SQLite reported no error: the
+        // R-Tree goes on after a read error that rolled back everything.
+        endKeptRead(handle, c.SQLITE_ABORT);
+        return err;
+    };
 }
 
 /// Map a failed exec or step on `handle`. A commit the connection's commit
@@ -1924,6 +1930,8 @@ pub const Statement = struct {
             };
             if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
         }
+        // The same as in `endStatementRead`, inside a transaction.
+        if (in_transaction and !ends and rc == c.SQLITE_DONE and c.sqlite3_get_autocommit(connection_handle) != 0) endKeptRead(connection_handle, c.SQLITE_ABORT);
         return result;
     }
 

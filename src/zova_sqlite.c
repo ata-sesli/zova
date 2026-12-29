@@ -723,24 +723,62 @@ int zova_loading_schema(sqlite3 *db){
   return db->init.busy;
 }
 
+#ifdef SQLITE_ENABLE_RTREE
+/* Close the blob handle that an r-tree of `db` opened after its rollback, S4
+** item 26, under the condition that rtreeClose() has. */
+static void endRtreeReads(sqlite3 *db){
+  int i;
+  for(i=0; i<db->nDb; i++){
+    HashElem *k;
+    /* S2: sqlite3.aDb, nDb; Schema.tblHash; struct Hash. */
+    for(k=sqliteHashFirst(&db->aDb[i].pSchema->tblHash); k; k=sqliteHashNext(k)){
+      Table *pTab = (Table*)sqliteHashData(k);
+      VTable *pVtab = IsVirtual(pTab) ? sqlite3GetVTable(db, pTab) : 0;
+      Rtree *p;
+      /* geopoly has the same method. S2: struct VTable, Module, Rtree. */
+      if( pVtab==0 || pVtab->pMod->pModule->xRollback!=rtreeRollback ) continue;
+      p = (Rtree*)pVtab->pVtab;
+      if( p->pNodeBlob && p->nCursor==0 && p->inWrTrans==0 ) nodeBlobReset(p);
+    }
+  }
+}
+#endif
+
 /* Reads that nothing needs (#871): end the read transactions of `db`. It does
-** nothing while a statement or blob handle is running or a transaction is
-** open: those need them, and the end of the last one ends them.
+** nothing while a transaction is open or a statement is being stepped. An
+** open statement or blob handle keeps the reads, and its end ends them.
 **
 ** A statement that fails can leave them open: S4 item 26. It cannot fail,
 ** allocates nothing, and keeps the error of the call before it. */
 void zova_end_reads(sqlite3 *db){
   int i;
   sqlite3_mutex_enter(db->mutex);
-  /* S2: sqlite3.autoCommit, nVdbeActive. */
-  if( db->autoCommit && db->nVdbeActive==0 ){
-    sqlite3BtreeEnterAll(db);
-    for(i=0; i<db->nDb; i++){
-      Btree *p = db->aDb[i].pBt;
-      /* S1: sqlite3BtreeCommit, which writes nothing for a read. */
-      if( p && sqlite3BtreeTxnState(p)==SQLITE_TXN_READ ) sqlite3BtreeCommit(p);
+  /* S2: sqlite3.autoCommit, nVdbeActive, nVdbeExec. */
+  if( db->autoCommit && db->nVdbeExec==0 ){
+#ifdef SQLITE_ENABLE_RTREE
+    if( db->nVdbeActive>0 ){
+      /* Closing a blob handle sets the connection's error. Without pErr it
+      ** sets only errCode. S2: sqlite3.errCode, errByteOffset, pErr. */
+      sqlite3_value *pErr = db->pErr;
+      int errCode = db->errCode;
+      int errByteOffset = db->errByteOffset;
+      db->pErr = 0;
+      endRtreeReads(db);
+      sqlite3ValueFree(db->pErr);
+      db->pErr = pErr;
+      db->errCode = errCode;
+      db->errByteOffset = errByteOffset;
     }
-    sqlite3BtreeLeaveAll(db);
+#endif
+    if( db->nVdbeActive==0 ){
+      sqlite3BtreeEnterAll(db);
+      for(i=0; i<db->nDb; i++){
+        Btree *p = db->aDb[i].pBt;
+        /* S1: sqlite3BtreeCommit, which writes nothing for a read. */
+        if( p && sqlite3BtreeTxnState(p)==SQLITE_TXN_READ ) sqlite3BtreeCommit(p);
+      }
+      sqlite3BtreeLeaveAll(db);
+    }
   }
   sqlite3_mutex_leave(db->mutex);
 }

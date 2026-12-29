@@ -124,6 +124,12 @@ ITEMS = [
     ("function", "sqlite3BtreeCommitPhaseTwo", "S1, S4.26"),
     ("function", "rtreeEndTransaction", "S4.26"),
     ("function", "rtreeSavepoint", "S4.26"),
+    ("function", "nodeAcquire", "S4.26"),
+    ("function", "nodeBlobReset", "S1, S4.26"),
+    ("function", "rtreeClose", "S4.26"),
+    ("struct", "Rtree", "S2: pNodeBlob, nCursor, inWrTrans"),
+    ("struct", "VTable", "S2: pMod, pVtab"),
+    ("function", "sqlite3VdbeReset", "S4.26: the error a closed handle sets"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

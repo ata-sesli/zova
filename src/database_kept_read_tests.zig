@@ -7,6 +7,7 @@ const sqlite = @import("sqlite.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const membership = @import("database_cwal_membership_tests.zig");
+const test_support = @import("zova_test_support.zig");
 
 const testing = std.testing;
 const c = sqlite.c;
@@ -86,8 +87,6 @@ fn rowsOf(db: *Database) !i64 {
 /// No statement runs, no transaction is open, and SQLite still reads.
 fn readKept(db: *Database) bool {
     const handle = db.sqlite_db.handle;
-    var stmt = c.sqlite3_next_stmt(handle, null);
-    while (stmt) |s| : (stmt = c.sqlite3_next_stmt(handle, s)) if (c.sqlite3_stmt_busy(s) != 0) return false;
     return c.sqlite3_get_autocommit(handle) != 0 and c.sqlite3_txn_state(handle, null) != c.SQLITE_TXN_NONE;
 }
 
@@ -213,8 +212,9 @@ test "#871: a write to an R-Tree table that fails at any point keeps no read" {
         var pair: Pair = undefined;
         try pair.init(true);
         defer pair.deinit();
-        try pair.a.exec(rtree ++ "create table u(x); pragma main.cache_size = 5");
-        try pair.a.exec("with recursive n(i) as (values(200) union all select i + 1 from n where i < 900) insert into r select i, i, i + 1 from n");
+        const fill = rtree ++ "with recursive n(i) as (values(200) union all select i + 1 from n where i < 900) insert into r select i, i, i + 1 from n";
+        try pair.a.exec("create table u(x); pragma main.cache_size = 5");
+        try pair.a.exec(fill);
         var failures: usize = 0;
         var at: usize = 1;
         while (true) : (at += if (fault == .interrupt) 37 else 1) {
@@ -230,11 +230,13 @@ test "#871: a write to an R-Tree table that fails at any point keeps no read" {
             const seen = fault.disarm(&pair.a);
             if (result) |_| {} else |_| failures += 1;
             if (other) |*stmt| stmt.reset() catch {};
-            if (transaction) try pair.a.rollback() else if (pair.a.sqlite_db.conflicted()) try pair.a.rollback();
+            if (c.sqlite3_get_autocommit(pair.a.sqlite_db.handle) == 0 or pair.a.sqlite_db.conflicted()) try pair.a.rollback();
             try testing.expect(!readKept(&pair.a));
             try pair.b.exec("insert into t select 100 + count(*) from t");
             try testing.expectEqual(try rowsOf(&pair.b), try rowsOf(&pair.a));
-            try pair.a.exec("delete from r where id < 200");
+            // After a read error, a part of the write can be saved (#883).
+            const saved = try test_support.testingCount(&pair.b, "select count(*) from r where id < 200");
+            try pair.a.exec(if (saved == 0 or saved == 81) "delete from r where id < 200" else "drop table r; " ++ fill);
             if (at > seen) break;
         }
         errdefer std.debug.print("^ {t} in a transaction {any} beside an open write {any}: no failure\n", .{ fault, transaction, open });

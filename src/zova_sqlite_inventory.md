@@ -56,6 +56,9 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3CloseSavepoints` | 188558 | `zova_rollback`: forget the open savepoints |
 | `sqlite3OomClear` | 32331 | `zova_rollback`: clear a failed allocation, as the end of an API call does, but keep the error that the application can read |
 | `sqlite3BtreeCommit` | 77659 | `zova_end_reads` (#871, S4 item 26): end a b-tree's read transaction |
+| `sqlite3GetVTable` | 162084 | `zova_end_reads`: a virtual table's object on this connection |
+| `nodeBlobReset`, `rtreeRollback` | 219188, 221751 | `zova_end_reads`: close an r-tree's blob handle; tell r-trees from other modules |
+| `sqlite3ValueFree` | 87839 | `zova_end_reads`: drop the error that closing the handle sets |
 | `sqlite3BtreeEnterAll`, `sqlite3BtreeLeaveAll` | 73113, 73125 | `zova_end_reads`: hold every b-tree's mutex |
 
 `sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
@@ -89,6 +92,8 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3` fields `pSavepoint`, `isTransactionSavepoint`; `struct Savepoint` fields `zName`, `pNext` | 18678, 19206 | the open savepoints (#732, S4 item 19; #837) |
 | `struct sqlite3` fields `nChange`, `nTotalChange` | 18712 | the change counts (#659, S4 item 20) |
 | `struct sqlite3` fields `autoCommit`, `pVdbe`, `nVdbeActive`, `nVdbeRead`, `nVdbeExec` | 18678 | `zova_rollback` (#837): whether a transaction is open, and the statement counts (S4 item 25); `zova_end_reads` (#871): whether anything needs the read |
+| `struct sqlite3` fields `errCode`, `errByteOffset`, `pErr` | 18678 | `zova_end_reads`: keep the error that the application can read |
+| `IsVirtual`; `struct VTable` fields `pMod`, `pVtab`; `struct Module` field `pModule`; `struct Rtree` fields `pNodeBlob`, `nCursor`, `inWrTrans` | 19419, 218638 | `zova_end_reads`: r-trees and their blob handles |
 | `struct Vdbe` fields `db`, `ppVPrev`, `pVNext`, `eVdbeState`, `readOnly`, `bIsReader`; `VDBE_RUN_STATE` | 24730, 24808 | `zova_rollback`: the statement that stands in for `ROLLBACK`; all other fields are 0 |
 
 `SQLITE_NOMEM_BKPT` (21656) is not used directly; SQLITE_NOMEM comes back from
@@ -263,6 +268,12 @@ S1 functions.
     nothing else running. `sqlite3BtreeCommit` of a read transaction writes
     nothing and cannot fail; with `nVdbeRead` 0 it ends the transaction.
     `nVdbeActive` counts blob handles too.
+    R-tree can also open its handle after the rollback: if a read error inside
+    `sqlite3_blob_reopen` rolls back everything, `nodeAcquire` (219197) opens a
+    new handle and goes on, and `xRollback` has been called already. That
+    handle stays until the next use of the table. `rtreeClose` shows when it
+    may go: no cursor is open and no write runs. Closing it runs no SQL.
+    FTS5 (`fts5DataRead`) opens no handle after such an error.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
@@ -289,7 +300,7 @@ The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
   `OP_AutoCommit`, `sqlite3BtreeRollback`, `btreeEndTransaction`,
   `sqlite3BtreeTripAllCursors`, `checkActiveVdbeCnt`,
   `sqlite3BtreeCommit`, `sqlite3BtreeCommitPhaseTwo`, `rtreeEndTransaction`,
-  `rtreeSavepoint`,
+  `rtreeSavepoint`, `nodeAcquire`, `nodeBlobReset`, `rtreeClose`,
   and the `sqlite_dbpage` write path) and compares them
   with `src/zova_sqlite_fingerprints.txt`. CI runs it in the repository job.
   Run it with `--sqlite <new sqlite3.c>` to list what changed.
