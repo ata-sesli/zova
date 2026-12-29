@@ -48,7 +48,7 @@ const known = struct {
     /// A savepoint in a function of a query says ok, and is gone with the query's step (#878).
     const query_savepoint = false;
     /// A read stays open after SQLite's own rollback (#871).
-    const read_left = true;
+    const read_left = false;
     /// A write beside open queries gives its file up too early (#875).
     const gives_up = true;
 };
