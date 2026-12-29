@@ -1117,7 +1117,7 @@ pub fn build(b: *std.Build) void {
             // What runs beside other statements, in three parts of about the
             // same time.
             &.{ "database_cwal_dead_commit_tests", "database_cwal_lost_writes_tests" },
-            &.{ "database_failed_raw_call_tests", "database_open_wait_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests" },
+            &.{ "database_failed_raw_call_tests", "database_kept_read_tests", "database_open_wait_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests" },
             &.{ "database_cwal_joined_write_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests", "database_prepare_open_query_tests" },
             // Its own part: it replaces SQLite's allocator before the first connection.
             &.{"database_open_statement_random_tests"},

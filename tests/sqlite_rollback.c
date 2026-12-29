@@ -15,6 +15,10 @@
 **   interrupt ROLLBACK fails while a query is open; the function does not
 **   memory    each allocation fails once, and all of them from each one on:
 **             the transaction is always gone and the connection usable
+**   reads     zova_end_reads (#871): the read that SQLite keeps after a
+**             failure rolled back an r-tree write ends, also with every
+**             allocation failing, and the error before it stays readable;
+**             a transaction, a query or a blob handle keeps its read
 */
 #include <stdio.h>
 #include <stdlib.h>
@@ -394,6 +398,58 @@ static void memory(void) {
   CHECK(total > 0, "a rollback made no allocation, so nothing was tested");
 }
 
+static void reads(void) {
+  static const char *const fail[] = {
+      "BEGIN; INSERT INTO r VALUES(2, 0, 1); INSERT OR ROLLBACK INTO t VALUES(5,'a'),(5,'b')",
+      "INSERT INTO r VALUES(2, 0, 1), (2, 0, 1)",
+  };
+  for (int i = 0; i < 2; i++) {
+    sqlite3 *db, *other;
+    sqlite3_stmt *s;
+    sqlite3_blob *b;
+    snprintf(g_case, sizeof g_case, "reads: way %d", i);
+    rmdb();
+    db = openDb();
+    schema(db);
+    other = openDb();
+    CHECK(exrc(db, fail[i]) == SQLITE_CONSTRAINT && sqlite3_get_autocommit(db), "it does not fail");
+    CHECK(sqlite3_txn_state(db, 0) == SQLITE_TXN_READ, "SQLite keeps no read, so this case shows nothing");
+    arm(1, 1);
+    zova_end_reads(db);
+    CHECK(g_count == 0, "%ld allocations", g_count);
+    arm(0, 0);
+    CHECK(sqlite3_txn_state(db, 0) == SQLITE_TXN_NONE, "the read is still open");
+    CHECK(sqlite3_errcode(db) == SQLITE_CONSTRAINT, "the error is now %d", sqlite3_errcode(db));
+    ex(other, "INSERT INTO t VALUES(9,'z')");
+    CHECK(q1(db, "SELECT count(*) FROM t") == 1, "the next query reads old rows");
+    zova_end_reads(db); /* nothing to do */
+
+    ex(db, "BEGIN; INSERT INTO t VALUES(10,'y')");
+    zova_end_reads(db);
+    CHECK(sqlite3_txn_state(db, 0) == SQLITE_TXN_WRITE, "it ended a transaction");
+    ex(db, "ROLLBACK; BEGIN; SELECT count(*) FROM t");
+    zova_end_reads(db);
+    CHECK(sqlite3_txn_state(db, 0) == SQLITE_TXN_READ, "it ended a transaction's read");
+    ex(db, "COMMIT");
+
+    if (sqlite3_prepare_v2(db, "SELECT id, x FROM q ORDER BY id", -1, &s, 0) || sqlite3_step(s) != SQLITE_ROW) die(db, "query");
+    exrc(db, fail[i]);
+    zova_end_reads(db);
+    ex(other, "UPDATE q SET x='changed'");
+    CHECK(finish(s, 1) == ROWS, "the open query lost its snapshot");
+    sqlite3_finalize(s);
+    CHECK(sqlite3_txn_state(db, 0) == SQLITE_TXN_NONE, "the query's end leaves a read");
+
+    if (sqlite3_blob_open(db, "main", "q", "x", 1, 0, &b)) die(db, "blob");
+    zova_end_reads(db);
+    CHECK(sqlite3_txn_state(db, 0) == SQLITE_TXN_READ, "it ended a blob handle's read");
+    sqlite3_blob_close(b);
+    CHECK(q1(other, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1, "integrity");
+    sqlite3_close(db);
+    sqlite3_close(other);
+  }
+}
+
 int main(int argc, char **argv) {
   sqlite3_mem_methods m;
   if (sqlite3_config(SQLITE_CONFIG_GETMALLOC, &g_mem)) return 2;
@@ -405,7 +461,7 @@ int main(int argc, char **argv) {
   if (sqlite3_config(SQLITE_CONFIG_LOOKASIDE, 0, 0)) return 2;
   snprintf(g_path, sizeof g_path, "%s/zova-rollback-%d.db", argc > 1 ? argv[1] : ".", (int)zova_getpid());
   static const struct { const char *name; void (*run)(void); } tests[] = {
-      {"same", same}, {"writer", writer}, {"refused", refused}, {"hook", hook}, {"interrupt", interrupted}, {"memory", memory},
+      {"same", same}, {"writer", writer}, {"refused", refused}, {"hook", hook}, {"interrupt", interrupted}, {"memory", memory}, {"reads", reads},
   };
   for (int i = 0; i < (int)(sizeof tests / sizeof tests[0]); i++) {
     int before = g_fail;
