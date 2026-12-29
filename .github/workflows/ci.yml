@@ -171,11 +171,11 @@ jobs:
 
   # Full run only: the process-kill suites that the zig job leaves out, on
   # the same systems except Windows, where windows-cwal.yml runs them
-  # (#305). Six jobs per system: the replication suite alone
+  # (#305). Seven jobs per system: the replication suite alone
   # takes about 90 minutes of a Debug step on an ARM64 runner, against a
   # 60-minute limit, so three jobs run a third of it each (build.zig's
   # `replicationCrashPart`). The second job also runs the short online index
-  # suite. The membership suite has the last three jobs: with real disk syncs
+  # suite. The membership suite has the last four jobs: with real disk syncs
   # it did not fit in one job's limit there.
   zig-crash:
     name: Zig crash suites ${{ matrix.suite.part }} (${{ matrix.os }})
@@ -190,9 +190,10 @@ jobs:
           - { part: 1, steps: test-replication-crash-1 test-replication-crash-5 }
           - { part: 2, steps: test-replication-crash-2 test-replication-crash-4 test-online-index-crash }
           - { part: 3, steps: test-replication-crash-3 test-replication-crash-6 }
-          - { part: 4, steps: test-cwal-membership-1 }
-          - { part: 5, steps: test-cwal-membership-2 test-cwal-membership-3 }
-          - { part: 6, steps: test-cwal-membership-4 }
+          - { part: 4, steps: test-cwal-membership-1 test-cwal-membership-2 }
+          - { part: 5, steps: test-cwal-membership-3 test-cwal-membership-4 }
+          - { part: 6, steps: test-cwal-membership-5 test-cwal-membership-6 }
+          - { part: 7, steps: test-cwal-membership-7 }
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     # On ARM64 the suites run through a script that saves the state of a test
     # that stops making progress: one hung there once without a trace (#694).

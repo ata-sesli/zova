@@ -2,7 +2,7 @@
 //! stops SQLite's own `ROLLBACK` (#837); and if a transaction stayed open
 //! all the same, it could not harm what other handles commit. The failed
 //! allocations are in sqlite_memory_tests.zig. Built with CWAL's test hooks
-//! (build.zig: test-cwal-membership-2).
+//! (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const sqlite = @import("sqlite.zig");

@@ -707,10 +707,6 @@ func (db *DB) Vacuum() error {
 }
 
 // BackupTo creates a faithful snapshot copy at destination.
-//
-// It fails with StatusBusy, and writes no file, while a query is open that was
-// open when this handle prepared a transaction, or that began beside it: it
-// reads rows that are not decided yet. CompactTo does the same.
 func (db *DB) BackupTo(destination string, options ...BackupOptions) error {
 	option, err := singleBackupOptions(options)
 	if err != nil {
@@ -733,7 +729,7 @@ func (db *DB) BackupTo(destination string, options ...BackupOptions) error {
 }
 
 // CompactTo creates a compact, space-reclaiming copy at destination. Into one
-// file it also fails with StatusBusy, on every handle, while a prepared
+// file it fails with StatusBusy, on every handle, while a prepared
 // transaction holds the main file. See BackupTo.
 func (db *DB) CompactTo(destination string, options ...CompactOptions) error {
 	option, err := singleCompactOptions(options)

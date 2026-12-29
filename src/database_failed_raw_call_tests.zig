@@ -2,7 +2,7 @@
 //! fails, so another handle can write at once (#849). So do the other calls
 //! that read or write through SQLite inside a caller's transaction and make
 //! SQLite end it. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

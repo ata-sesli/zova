@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use zova::{
     is_definitely_not_prepared, Database, OpenOptions, PreparableScope, PreparedDecision,
     PreparedMember, PreparedOutcome, PreparedToken, Producer, ProducerOptions, ReplicationOptions,
-    Standby, StandbyPosition, Status,
+    SharedDatabase, Standby, StandbyPosition, Status, Step,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -345,4 +345,56 @@ fn a_remint_keeps_an_outstanding_prepare() {
     assert!(resolved.recorded);
     assert_eq!(resolved.outcome, PreparedOutcome::Committed);
     assert_eq!(count(&mut db), 1);
+}
+
+#[test]
+fn a_prepare_beside_an_open_query_changes_nothing() {
+    let path = temp_path("open-query");
+    let mut db = Database::create(&path).unwrap();
+    db.exec("create table t(x)").unwrap();
+    let id = db.put_object(&[7; 100]).unwrap();
+    let refused = |db: &mut Database| {
+        let err = db.prepare_transaction(&[0x57; 16]).unwrap_err();
+        assert_eq!(err.status(), Some(Status::ObjectTransactionActive));
+        assert!(is_definitely_not_prepared(&err));
+        assert!(db.prepared_transactions().unwrap().is_empty());
+    };
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("insert into t values (1), (2)").unwrap();
+    let mut query = db.prepare_owned("select x from t").unwrap();
+    assert_eq!(query.step().unwrap(), Step::Row);
+    refused(&mut db);
+    query.reset().unwrap();
+    let mut returning = db
+        .prepare_owned("insert into t values (3), (4) returning x")
+        .unwrap();
+    assert_eq!(returning.step().unwrap(), Step::Row);
+    refused(&mut db);
+    drop(returning);
+    let reader = db.object_reader_owned(id).unwrap();
+    refused(&mut db);
+    drop(reader);
+    // The transaction went on, and is prepared now.
+    assert_eq!(count(&mut db), 4);
+    db.prepare_transaction(&[0x57; 16]).unwrap();
+    assert_eq!(count(&mut db), 0);
+    db.resolve_prepared(&[0x57; 16], PreparedDecision::Commit)
+        .unwrap();
+    assert_eq!(count(&mut db), 4);
+
+    // Or it is rolled back, on a shared handle too.
+    drop(query);
+    drop(db);
+    let db = SharedDatabase::open(&path).unwrap();
+    db.begin_preparable(&main_scope()).unwrap();
+    db.exec("delete from t").unwrap();
+    let mut query = db.prepare("select 1").unwrap();
+    assert_eq!(query.step().unwrap(), Step::Row);
+    let err = db.prepare_transaction(&[0x58; 16]).unwrap_err();
+    assert_eq!(err.status(), Some(Status::ObjectTransactionActive));
+    db.rollback().unwrap();
+    drop(query);
+    let mut rows = db.prepare("select count(*) from t").unwrap();
+    rows.step().unwrap();
+    assert_eq!(rows.column_i64(0).unwrap(), 4);
 }

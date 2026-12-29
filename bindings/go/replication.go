@@ -223,8 +223,7 @@ func (db *DB) ReplicationStatus() (ReplicationStatus, error) {
 // InvalidationReasonManual). Existing standbys cannot continue against the new
 // history and must be created again from a bootstrap. It needs a read-write
 // handle outside a transaction and no other handle or producer on the set
-// (StatusBusy). A query still open from before this handle prepared a
-// transaction gives StatusBusy too: close it and call again. Outstanding
+// (StatusBusy). Outstanding
 // prepared transactions stay prepared and held, and resolve in the new
 // history; one whose members no longer match fails it with
 // StatusPreparedMemberChanged before anything changes.

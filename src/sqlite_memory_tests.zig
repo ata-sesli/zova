@@ -571,6 +571,13 @@ const RawCall = enum {
     page,
     outcome,
     prepare,
+    /// SQLite's R-Tree keeps a BLOB handle open, which the prepare closes
+    /// with a savepoint (#887).
+    prepare_rtree,
+
+    fn prepares(call: RawCall) bool {
+        return call == .prepare or call == .prepare_rtree;
+    }
 
     fn run(call: RawCall, db: *Database) !void {
         switch (call) {
@@ -579,7 +586,7 @@ const RawCall = enum {
                 page.deinit();
             },
             .outcome => _ = try db.recordedPreparedOutcome(@splat(1)),
-            .prepare => _ = try db.prepareTransaction(@splat(1)),
+            .prepare, .prepare_rtree => _ = try db.prepareTransaction(@splat(1)),
         }
     }
 };
@@ -597,6 +604,9 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
     var a = try Database.create(main);
     defer a.deinit();
     try a.exec("create table t(id integer primary key, x); create table p(id integer primary key, x)");
+    if (call == .prepare_rtree) try a.exec("create virtual table r using rtree(id, x0, x1)");
+    var heard: ?zova.NotificationSubscription = if (call == .prepare_rtree) try a.listen("ch") else null;
+    defer if (heard) |*h| h.deinit();
     try a.trackTable("t", .{ .keys = 1_000_000, .bytes = 1_000_000_000 });
     _ = try a.registerTrackingConsumer("t", "c", .{});
     if (place == .with_store) _ = try a.splitObjectStore(try test_support.testingDbPath(&buffers[1], &tmp.sub_path, "store.zova"));
@@ -611,8 +621,9 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
         errdefer std.debug.print("^ {t} {t} {t} at {d}, then {s}\n", .{ call, place, failures, at, table });
         var buffer: [64]u8 = undefined;
         const next = try std.fmt.bufPrintSentinel(&buffer, "insert into {s} values (9, 1)", .{table}, 0);
-        if (call == .prepare) try a.beginPreparable(.{ .writes = &.{.main} }) else try a.begin();
+        if (call.prepares()) try a.beginPreparable(.{ .writes = &.{.main} }) else try a.begin();
         try a.exec("insert into t values (1, 1), (2, 1), (3, 1)");
+        if (call == .prepare_rtree) try a.exec("insert into r values (1, 1, 2); select zova_notify('ch', 'x')");
         const case: Case = .{ .call = nothing, .around = .none, .at = at, .failures = failures };
         Sweep.arm(&a, case);
         const result: anyerror!void = call.run(&a);
@@ -621,7 +632,7 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
         const failed = std.meta.isError(result);
         const gone = c.sqlite3_get_autocommit(a.sqlite_db.handle) != 0;
         if (gone and failed) ended += 1;
-        if (call == .prepare) {
+        if (call.prepares()) {
             // It ends the transaction whatever its result: nothing is
             // refused after it, and no file stays reserved.
             try std.testing.expect(gone);
@@ -633,6 +644,7 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
             try a.exec(next);
             try std.testing.expectEqual(0, try test_support.testingCount(b, "select count(*) from t where id < 5"));
             _ = try b.forgetPrepared(@splat(1));
+            if (heard) |*h| try std.testing.expectEqual(null, try h.tryReceive(allocator));
         } else if (gone and place == .in_memory) {
             // SQLite's rule: the next write is saved by itself.
             try a.exec(next);
@@ -658,7 +670,7 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
         // Nothing of the failure is left in the next transaction.
         try a.begin();
         try a.exec("delete from t; delete from p; insert into t values (7, 1)");
-        if (call != .prepare) try call.run(&a);
+        if (!call.prepares()) try call.run(&a);
         try a.exec("delete from t");
         try a.commit();
         if (at > points) return ended;
@@ -667,11 +679,11 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
 
 test "a call that runs its own statements leaves no half of a transaction without memory (#849)" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]RawCall{ .page, .prepare }) |call| {
+    for ([_]RawCall{ .page, .prepare, .prepare_rtree }) |call| {
         var ended: usize = 0;
         for (std.enums.values(Place)) |place| {
             // An in-memory database has no prepared transactions.
-            if (call == .prepare and place == .in_memory) continue;
+            if (call.prepares() and place == .in_memory) continue;
             for (std.enums.values(Failures)) |failures| {
                 ended += try sweepRawCall(call, place, failures);
             }

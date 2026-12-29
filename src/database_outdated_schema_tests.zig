@@ -3,7 +3,7 @@
 //! SQLite compares a schema only with the databases that a statement uses, so
 //! it misses a new table of main that takes a name from a store, and answers
 //! a question about a new table with "no row".
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

@@ -1,7 +1,7 @@
 //! Commits over several files of a CWAL set that don't go through `commit`
 //! (#659): SQLite's own, when the last of the open statements that write
 //! ends, and those of SQL text. They need commit markers too. Built with
-//! CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
