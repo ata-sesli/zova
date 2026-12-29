@@ -7,7 +7,13 @@
 //! and ends it. Any writer handle of the set, in any process and also after
 //! a crash, then resolves it with [`Database::resolve_prepared`].
 //!
-//! A failed prepare was rolled back. [`Status::InvalidArgument`],
+//! While a query is open on the handle, a prepare fails with
+//! [`Status::ObjectTransactionActive`]: nothing was prepared or changed, and
+//! the transaction is still open. End the query (a statement that has not
+//! returned its last row, `returning` rows that are not all read, an object
+//! reader) and prepare again, or roll back.
+//!
+//! Any other failed prepare was rolled back. [`Status::InvalidArgument`],
 //! [`Status::Misuse`], [`Status::ReadOnly`], [`Status::Busy`],
 //! [`Status::Conflict`], [`Status::PreparedIdInUse`] and
 //! [`Status::ReplicationStandby`] mean nothing was prepared
@@ -142,7 +148,9 @@ pub struct PreparedTransaction {
 }
 
 /// Whether a failed [`Database::prepare_transaction`] means that nothing
-/// was prepared. When false, the transaction may be prepared: ask
+/// was prepared. [`Status::ObjectTransactionActive`] also means that the
+/// transaction is still open: end the open query and prepare again, or roll
+/// back. When false, the transaction may be prepared: ask
 /// [`Database::prepared_outcome`]. It speaks only about the attempt that
 /// returned `error`: repeating an uncertain prepare returns
 /// [`Status::Misuse`], although the first attempt may be durable. Pass it
@@ -157,6 +165,7 @@ pub fn is_definitely_not_prepared(error: &Error) -> bool {
                 | Status::ReadOnly
                 | Status::Busy
                 | Status::Conflict
+                | Status::ObjectTransactionActive
                 | Status::PreparedIdInUse
                 | Status::ReplicationStandby
         )
@@ -268,9 +277,12 @@ impl Database {
         raw_begin_preparable(db, scope, |status| self.status(status))
     }
 
-    /// Prepare the open preparable transaction as `xid`; the transaction
-    /// ends whatever the result. See the module documentation for which
-    /// errors mean that nothing was prepared.
+    /// Prepare the open preparable transaction as `xid`. The transaction
+    /// ends whatever the result, except for
+    /// [`Status::ObjectTransactionActive`]: a query is open on this handle,
+    /// nothing changed, and the call can be repeated once the query has
+    /// ended. See the module documentation for which errors mean that
+    /// nothing was prepared.
     ///
     /// It returns the prepare's replication token. A prepare never fails
     /// because of its token. [`Error::UnknownCode`] means that a newer

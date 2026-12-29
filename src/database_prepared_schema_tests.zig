@@ -40,14 +40,9 @@ const Case = struct {
     backwards: bool = false,
     /// The handle writes to a table it knows before it reads any.
     writes: bool = false,
-    /// A query of the handle that prepares, open across the prepare. It ends
-    /// then, after the decision, or after the later change. Until it ends the
-    /// handle reads what was prepared, and loads its tables again.
-    query: enum { none, prepare, decision, change } = .none,
-    /// The transaction, and so the query, reads every file of the set. Else a
-    /// new query beside this one ends in `Conflict`, as after any transaction:
-    /// it would see two moments.
-    all: bool = false,
+    /// A query of the handle is open at the first prepare, which is refused
+    /// (#887). The second follows once it has ended.
+    query: bool = false,
     /// A write of the prepare fails (`cwal.fault`).
     fail: [:0]const u8 = "",
 
@@ -139,17 +134,6 @@ const Case = struct {
         return intact;
     }
 
-    fn expectPrepared(case: Case, db: *Database) !void {
-        const rows_of = if (case.prepared == .create) "mine" else "t";
-        for (0..2) |_| {
-            const found = number(db, "select count(*) from {s}.{s} where x in (7, 50)", .{ case.schema(), rows_of });
-            if (case.all or case.place == .one_file) try testing.expectEqual(@as(i64, 1), try found) else try testing.expectError(error.Conflict, found);
-        }
-        // So no write of the handle can be running when the query ends.
-        try testing.expectError(error.Conflict, exec(db, "insert into {s}.t(x) values (60)", .{case.schema()}));
-        try testing.expectError(error.Conflict, exec(db, "insert into temp.own values (60)", .{}));
-    }
-
     fn run(case: Case) !bool {
         var d = Dir.init();
         defer d.deinit();
@@ -174,26 +158,21 @@ const Case = struct {
 
         var a = try membership.openWaiting(main);
         defer a.deinit();
-        if (case.query != .none) try exec(&a, "create table temp.own(x)", .{});
         var buf: [128]u8 = undefined;
-        var wide: [256]u8 = undefined;
         const ask = try std.fmt.bufPrintSentinel(&buf, "select x from {s}.t order by rowid", .{s}, 0);
         var kept = try a.sqlite_db.prepare(ask);
         defer kept.deinit();
         try testing.expect(try kept.step() == .row);
         try kept.reset();
-        var open: ?sqlite.Statement = null;
-        defer close(&open);
-
-        const beside_it: []const zova.PreparedMember = if (!case.all) &.{} else if (case.place == .main) &.{vectors} else &.{.main};
-        try a.beginPreparable(.{ .writes = &.{case.member()}, .reads = beside_it });
+        try a.beginPreparable(.{ .writes = &.{case.member()} });
         {
             errdefer if (a.sqlite_db.coordinator() != null) a.rollback() catch {};
             try case.change(&a, case.prepared, "mine");
-            if (case.query != .none) open = try started(&a, if (case.all)
-                try std.fmt.bufPrintSentinel(&wide, "select x, (select count(*) from main.sqlite_schema), (select count(*) from vector_store.sqlite_schema) from {s}.t order by rowid", .{s}, 0)
-            else
-                ask);
+            if (case.query) {
+                var open = try started(&a, ask);
+                defer open.deinit();
+                try testing.expectError(error.ObjectTransactionActive, a.prepareTransaction(xid));
+            }
         }
         if (case.fail.len != 0) membership.setFault(case.fail, "1");
         const vote = a.prepareTransaction(xid);
@@ -201,26 +180,11 @@ const Case = struct {
         if (case.fail.len != 0) membership.setFault("", "");
         if (vote) |_| try testing.expect(case.fail.len == 0) else |err| if (case.fail.len == 0) return err;
 
-        if (case.query == .prepare) close(&open);
         if (case.end != .undecided) {
-            if (case.own and case.query == .decision) {
-                // Refused while the query is open, whatever it decides.
-                for ([_]zova.PreparedDecision{ .abort, .commit }) |decision| try testing.expectError(error.ObjectTransactionActive, a.resolvePrepared(xid, decision));
-                try case.expectPrepared(&a);
-                close(&open);
-            }
             _ = try (if (case.own) &a else &b).resolvePrepared(xid, if (case.end == .commit) .commit else .abort);
-            if (open != null and case.query == .decision) {
-                try case.expectPrepared(&a);
-                close(&open);
-            }
             // A commit has dropped it already.
             const again = case.later == case.prepared and (case.later == .drop or case.later == .drop_index);
             if (case.end != .commit or !again) try case.change(&b, case.later, "other");
-        }
-        if (case.query == .change) {
-            try case.expectPrepared(&a);
-            close(&open);
         }
         return case.right(main, &a, &kept, ask);
     }
@@ -340,32 +304,12 @@ test "#840 the same in a graph store" {
     try sweep(.graph);
 }
 
-/// SQLite changes no table that a query reads, so these prepare a new table.
-fn beside(place: Place, all: bool) [3]Case {
-    return .{
-        .{ .place = place, .prepared = .create, .query = .prepare, .all = all },
-        .{ .place = place, .prepared = .create, .query = .decision, .all = all },
-        .{ .place = place, .prepared = .create, .query = .change, .all = all },
-    };
-}
-
-test "#840 the same with a query open across the prepare" {
+// SQLite changes no table that a query reads, so these prepare a new table.
+test "#840 the same after a prepare that an open query refused" {
     if (!cwal_set.available) return error.SkipZigTest;
     var wrong: usize = 0;
-    for ([_]Place{ .one_file, .main, .vector }) |place| for (beside(place, false)) |case| {
-        for ([_]Change{ .create, .none }) |prepared| for ([_]End{ .abort, .commit }) |end| {
-            var each = case;
-            each.prepared = prepared;
-            each.end = end;
-            for ([_]bool{ false, true }) |own| for ([_]bool{ false, true }) |all| {
-                // Its own decision ends the query first, or there is no other
-                // file.
-                if (own and case.query != .decision or all and place == .one_file) continue;
-                each.own = own;
-                each.all = all;
-                wrong += try count(&.{each});
-            };
-        };
+    for ([_]Place{ .one_file, .main, .vector, .graph }) |place| for ([_]Change{ .create, .none }) |prepared| for ([_]End{ .abort, .commit }) |end| for ([_]bool{ false, true }) |own| {
+        wrong += try count(&.{.{ .place = place, .prepared = prepared, .end = end, .own = own, .query = true }});
     };
     try testing.expectEqual(@as(usize, 0), wrong);
 }
@@ -450,13 +394,5 @@ test "#840 mutations: each part of the fix is needed" {
         // The handle drops the tables only at its next begin.
         cwal.fault.mutate = "prepare-drops-late";
         try testing.expectEqual(@as(usize, 1), try count(&.{.{ .place = place, .prepared = .create }}));
-        if (place == .graph) continue;
-        // What it loads again beside the open query counts as final, or is
-        // kept when that query ends.
-        cwal.fault.mutate = "query-keeps-schema";
-        try testing.expect(try count(&beside(place, place != .one_file)) != 0);
-        cwal.fault.mutate = "reload-ends-raw,query-keeps-schema";
-        const cases = beside(place, place != .one_file);
-        try testing.expect(try count(&cases) != 0);
     }
 }

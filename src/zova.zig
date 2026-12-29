@@ -285,6 +285,7 @@ const runMigrationsToCurrentReporting = @import("database/migration.zig").runMig
 
 const validateForeignKeys = @import("database/migration.zig").validateForeignKeys;
 
+const prepare_savepoint = "zova_prepare";
 const batch_mutation_savepoint = @import("database/types.zig").batch_mutation_savepoint;
 
 const BatchMutationScope = @import("database/types.zig").BatchMutationScope;
@@ -2326,9 +2327,7 @@ pub const Database = struct {
     /// `ReplicationHistoryDiscontinuity` and of an invalidation. Read-write,
     /// outside a transaction
     /// (`ObjectTransactionActive`), and no other handle may have the set open
-    /// (`Busy`), a producer included. `Busy` too while a query is still open
-    /// that was open when this handle prepared a transaction: end the query
-    /// and call it again. `Misuse` on a set without replication.
+    /// (`Busy`), a producer included. `Misuse` on a set without replication.
     /// A crash leaves the history invalidated until it runs again
     /// (database/cwal_set.zig `remintHistory`).
     pub fn remintHistory(self: *Database) Error!void {
@@ -3020,7 +3019,17 @@ pub const Database = struct {
     }
 
     /// Prepare the open preparable transaction (`beginPreparable`) as
-    /// `xid` (#410). The transaction ends whatever the result.
+    /// `xid` (#410). The transaction ends whatever the result, with two
+    /// exceptions.
+    ///
+    /// `ObjectTransactionActive`: a query is open on this handle, whatever it
+    /// reads: a statement that has started and not ended, `returning` rows
+    /// that are not all read, an object reader, a BLOB handle, or the
+    /// query whose SQL function makes this call. Nothing was prepared or
+    /// changed, and the transaction stays open: end the query and prepare
+    /// again, or roll back (#887).
+    ///
+    /// `Misuse` in an SQL function of a write: the same holds.
     ///
     /// On success its changes are durable but invisible, and every member
     /// in its `scope`, read or written, is held until `resolvePrepared`
@@ -3033,7 +3042,7 @@ pub const Database = struct {
     /// fails the prepare: once the prepare is durable the call succeeds,
     /// also where no token covers it.
     ///
-    /// On an error it was rolled back. These errors mean that nothing was
+    /// On any other error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
     /// preparable transaction, where any other open transaction stays
@@ -3053,6 +3062,16 @@ pub const Database = struct {
         const still_open = self.preparableOpen();
         // A conflict rolled it back, and no other transaction began since.
         const conflicted = self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and self.sqlite_db.conflicted();
+        // Before anything changes: the transaction stays open.
+        const open_query = still_open and self.queryOpen() catch |err| {
+            self.preparable = false;
+            self.endPreparable();
+            return err;
+        };
+        if (open_query) {
+            filesystem.setDetail(error.ObjectTransactionActive, "a transaction cannot be prepared while a query is open on this handle; finish, reset or close it and prepare again: the transaction is still open", .{});
+            return error.ObjectTransactionActive;
+        }
         self.preparable = false;
         const conn = self.cwal_conn orelse return error.Misuse;
         if (!still_open and !conflicted) return error.Misuse;
@@ -3062,6 +3081,40 @@ pub const Database = struct {
         const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();
         return token;
+    }
+
+    /// Whether a query is open on this handle: a statement that has started
+    /// and not ended, or a BLOB handle, whatever file it reads. After the
+    /// prepare SQLite would go on reading the prepared pages, for every query
+    /// beside it too, and a later commit replaces them (#887).
+    fn queryOpen(self: *Database) Error!bool {
+        if (cwal_set.mutated("prepare-beside-query")) return false;
+        const db = self.sqlite_db.handle;
+        var handles = false;
+        var statement = sqlite.c.sqlite3_next_stmt(db, null);
+        while (statement) |s| : (statement = sqlite.c.sqlite3_next_stmt(db, s)) {
+            if (sqlite.c.sqlite3_stmt_busy(s) == 0) continue;
+            // A BLOB handle is a statement without SQL. No savepoint starts
+            // beside one that writes.
+            if (sqlite.c.sqlite3_sql(s) != null or sqlite.c.sqlite3_stmt_readonly(s) == 0) return true;
+            handles = true;
+        }
+        if (!handles) return false;
+        // The caller's stay open.
+        try self.closeHiddenHandles();
+        statement = sqlite.c.sqlite3_next_stmt(db, null);
+        while (statement) |s| : (statement = sqlite.c.sqlite3_next_stmt(db, s)) {
+            if (sqlite.c.sqlite3_stmt_busy(s) != 0) return true;
+        }
+        return false;
+    }
+
+    /// SQLite's R-Tree and Geopoly keep a BLOB handle of their own open from a
+    /// write to the end of the transaction, or to a savepoint.
+    // badbox-ignore zig/own-savepoint-start-unseen: a preparable transaction is open, and after an error the prepare ends it
+    fn closeHiddenHandles(self: *Database) Error!void {
+        try self.sqlite_db.savepoint(prepare_savepoint);
+        try self.sqlite_db.releaseSavepoint(prepare_savepoint);
     }
 
     fn endPreparable(self: *Database) void {
@@ -3136,9 +3189,7 @@ pub const Database = struct {
     }
 
     /// The recorded outcome of `xid` read in the open transaction, holds
-    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. On the
-    /// handle that prepared `xid`, `unknown` while a query it had open then
-    /// still is: it reads what was there before the decision. If a disk error
+    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. If a disk error
     /// here ends the open transaction, every call returns `Conflict` until
     /// `rollback`.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
@@ -3599,9 +3650,7 @@ pub const Database = struct {
     /// transaction still runs on this handle, such as an `insert` whose
     /// `returning` rows are not all read. Fails with `Busy` as well inside a
     /// transaction with uncommitted changes in any file of the set; one that
-    /// only read does not stop it. And it fails with `Busy` while a query
-    /// that was open when this handle prepared a transaction still is, or
-    /// one that began beside it: they read rows that are not decided yet.
+    /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refuseUndecidedCopy();
@@ -3701,8 +3750,7 @@ pub const Database = struct {
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
     /// each into its own compacted file beside the destination. A write that
-    /// still runs on this handle fails the call as it fails `backupTo`, and
-    /// so does a query that reads what this handle prepared.
+    /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refuseUndecidedCopy();

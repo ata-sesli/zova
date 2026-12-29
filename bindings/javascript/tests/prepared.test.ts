@@ -244,3 +244,49 @@ test("an unknown token state is an error after the call completed, never a no vo
     db.close();
   }
 });
+
+test("a prepare beside an open query changes nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zova-javascript-prepared-"));
+  temporaryDirectories.push(dir);
+  const db = Database.create(join(dir, "open-query.zova"));
+  try {
+    db.exec("create table t(x)");
+    const id = db.putObject(new Uint8Array(100).fill(7));
+    const xid = new Uint8Array(16).fill(0x57);
+    const refused = () => {
+      const error = caught(() => db.prepareTransaction(xid));
+      expect(error.code).toBe("ZOVA_OBJECT_TRANSACTION_ACTIVE");
+      expect(isDefinitelyNotPrepared(error)).toBe(true);
+      expect(db.preparedTransactions()).toEqual([]);
+    };
+    db.beginPreparable({ writes: ["main"] });
+    db.exec("insert into t values (1), (2)");
+    for (const sql of ["select x from t", "insert into t values (3), (4) returning x"]) {
+      const query = db.prepare(sql);
+      query.step();
+      refused();
+      query.close();
+    }
+    const reader = db.objectReader(id);
+    refused();
+    reader.close();
+    // The transaction went on, and is prepared now.
+    expect(count(db)).toBe(4);
+    db.prepareTransaction(xid);
+    expect(count(db)).toBe(0);
+    db.resolvePrepared(xid, "commit");
+    expect(count(db)).toBe(4);
+
+    // Or it is rolled back.
+    db.beginPreparable({ writes: ["main"] });
+    db.exec("delete from t");
+    const query = db.prepare("select 1");
+    query.step();
+    refused();
+    db.rollback();
+    query.close();
+    expect(count(db)).toBe(4);
+  } finally {
+    db.close();
+  }
+});

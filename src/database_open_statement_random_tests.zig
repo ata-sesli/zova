@@ -1400,6 +1400,14 @@ fn run(op: Op) void {
                 xid = @splat(7);
                 std.mem.writeInt(u64, xid[0..8], xid_n, .little);
                 var e = errOf(a.prepareTransaction(xid));
+                // Beside an open statement it is refused and changes nothing (#887).
+                if (e != null and e.? == error.ObjectTransactionActive) {
+                    armed = armed and disarmNow();
+                    note(" (prepare): {s}\n", .{nm(e)});
+                    if (!anyOpen()) return fails("a prepare is refused with no statement open");
+                    for (cands.items) |x| emit(x);
+                    return swap("refused prepare");
+                }
                 // A refused prepare drops the notifications of a write that is still open.
                 if (e != null) for (cands.items) |x| may_lose.setUnion(x.cur.rows.differenceWith(x.com.rows));
                 armed = armed and disarmNow();
@@ -1407,6 +1415,7 @@ fn run(op: Op) void {
                 const list = env.r.?.preparedTransactions(gpa) catch &.{};
                 defer gpa.free(list);
                 if (e == null and list.len == 0) return fails("a prepared transaction is not listed");
+                if (e == null and anyOpen()) return fails("a prepare beside an open statement");
                 if (list.len != 0) {
                     if (e != null) note("  it is prepared all the same\n", .{});
                     e = null;
@@ -1450,7 +1459,6 @@ fn run(op: Op) void {
                     emit(o);
                 };
                 swap("prepare");
-                if (e == null and anyOpen()) stale = true;
                 if (e == null) preparable = false else {
                     const y = errOf(a.rollback());
                     note("  rollback: {s}\n", .{nm(y)});
@@ -2315,7 +2323,7 @@ test "random sequences see each bug that was fixed" {
         .{ .mutation = "hidden-read-counts-as-transaction", .place = .file, .first = 700_100_000, .count = 80 }, // open statements
         .{ .mutation = "call-transaction-is-callers", .place = .file, .first = 700_100_309, .count = 20 }, // open statements
         .{ .mutation = "refused-commit-asked", .place = .file, .first = 700_100_405, .count = 20 }, // #860
-        .{ .mutation = "own-prepare-trusted", .place = .file, .first = 891_001_595, .count = 20 }, // #858
+        .{ .mutation = "prepare-beside-query", .place = .file, .first = 891_001_595, .count = 20 }, // #858, #887
         .{ .mutation = "blob-open-unchecked", .place = .file, .first = 891_000_831, .count = 20 }, // #866
         .{ .mutation = "first-error-wins", .place = .stores, .mix = "fail", .first = 899_000_083, .count = 20 }, // #860
         .{ .mutation = "savepoint-in-query-allowed", .place = .file, .first = 902_000_041, .count = 20 }, // #878

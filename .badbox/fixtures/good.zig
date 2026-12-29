@@ -275,3 +275,8 @@ fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
 fn heldFootprint(conn: *Conn, w: u32) u32 {
     return (if (conn.prep_xid != null) conn.decl_r | conn.decl_w else conn.decl_r) & ~w;
 }
+
+fn prepareWithoutQuery(self: *Db, conn: *Conn, xid: Xid) !Token {
+    if (try self.queryOpen()) return error.ObjectTransactionActive;
+    return cwal_set.prepare(conn, xid);
+}
