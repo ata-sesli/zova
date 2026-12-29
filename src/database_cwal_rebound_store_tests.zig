@@ -104,6 +104,7 @@ fn onPoint(name: []const u8) void {
 /// A process: its steps, then its death. The first step that needs one opens
 /// the set.
 ///   r e  open a second handle with a query that stays open; end both
+///   l    close the second handle, and leave its query open
 ///   B U  bind `p` as the default vector store; unbind that store
 ///   Y    bind `q` as the default vector store
 ///   N M  bind `p` as the vector store "nn"; unbind that store
@@ -148,6 +149,7 @@ fn process(files: Files, steps: []const u8, first_id: u16, timeout: u32) !void {
                     query = b.sqlite_db.prepare("select id from t") catch |err| break :run err;
                     _ = query.step() catch |err| break :run err;
                 },
+                'l' => b.deinit(),
                 'e' => {
                     query.deinit();
                     b.deinit();
@@ -893,7 +895,7 @@ test "#895 mutation unlisted-attached: two stores of one name are attached" {
 test "#908 a store unbound or bound beside an open query, after the first bind was" {
     const first = [_][]const u8{ "W r B W", "W r B" };
     const second = [_][]const u8{ "r U", "r U C", "r U W", "r Q W", "r A W" };
-    var cases: [2 * second.len + 10]Case = undefined;
+    var cases: [2 * second.len + 12]Case = undefined;
     var processes: [2 * second.len][2][]const u8 = undefined;
     for (0..2 * second.len) |i| {
         processes[i] = .{ first[i / second.len], second[i % second.len] };
@@ -903,7 +905,10 @@ test "#908 a store unbound or bound beside an open query, after the first bind w
         // An open beside the handle that unbound the store.
         .{ .processes = &.{ "W r B W", "r U r" }, .bare = true },
         .{ .processes = &.{ "W r B W", "r U" }, .bare = true, .look = .live },
-        .{ .processes = &.{ "W r B C e", "r U C e" }, .bare = true },
+        // Closed, with the query ended and with it left open.
+        .{ .processes = &.{ "W r Q e C", "r X e C" }, .bare = true },
+        .{ .processes = &.{ "W r Q l C", "r X l C" }, .bare = true },
+        .{ .processes = &.{ "W r Q C l", "r X C l" }, .bare = true, .look = .reader },
         .{ .processes = &.{ "W r B W", "r U W", "r B W" }, .bare = true },
         .{ .processes = &.{ "W r B W", "r U W", "r N W", "r M W" }, .bare = true },
         .{ .processes = &.{ "W r B W", "r U W", "r A Y W" }, .bare = true },
