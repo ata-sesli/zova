@@ -5510,6 +5510,7 @@ test "#710 a torn unbind, its store bound to another database since: the first o
         const kept = s.checkB(end, if (live) |*db| db else null);
         if (live) |*db| db.deinit();
         const back = if (moveDatabase(s.store, s.spare, false)) |_| blk: {
+            try @import("zova_test_support.zig").testingNextFileTime();
             try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = s.store, .data = own });
             // The set died, and the copy has another modification time: it
             // counts as a replaced store until a relocation accepts it.

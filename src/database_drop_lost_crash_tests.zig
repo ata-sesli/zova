@@ -1143,9 +1143,11 @@ fn unbindOlder(set: *Set, after: After, known: bool) !void {
     const links = try set.path("links.zova");
     try zova.createGraphStore(links);
     try commitGraph(set.main, links);
-    // Only its time shows that the copy is another file (#631).
+    // Only its time shows that the copy is another file than the one before
+    // the commit, and than the one after it (#631).
     try @import("zova_test_support.zig").testingNextFileTime();
     try set.tmp.dir.copyFile("stores/images.zova", set.tmp.dir, "older.zova", testing.io, .{});
+    try @import("zova_test_support.zig").testingNextFileTime();
     var child = try test_child.spawn(commitOver, .{ set.main, after }, .{});
     try testing.expectEqual(test_child.Result{ .exited = if (after == .close) 0 else 7 }, try child.wait());
     try killedAt(set, only_main, "", unbindImages);
