@@ -2377,6 +2377,9 @@ pub const Statement = struct {
                 else => false,
             };
             if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
+            // The R-Tree goes on after a read error that rolled back
+            // everything, and the write says that it is done (#883).
+            if (!ends and rc == c.SQLITE_DONE and c.sqlite3_get_autocommit(connection_handle) != 0) endKeptRead(connection_handle);
         }
         return result;
     }
