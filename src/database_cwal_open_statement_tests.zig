@@ -4,7 +4,7 @@
 //! open query is saved when the write itself ends. A write that reported
 //! success is there on a fresh handle, after a reopen without the `-shm`,
 //! and in a copy of the files made at any moment, as a kill would leave
-//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

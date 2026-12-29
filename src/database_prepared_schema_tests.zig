@@ -3,7 +3,7 @@
 //! tables: the next change by another handle gets the same schema cookie, and
 //! SQLite would read one table as another (#840).
 //! Each case ends with a comparison of that handle with one opened afterwards.
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

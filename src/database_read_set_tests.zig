@@ -3,7 +3,7 @@
 //! counts when a statement that names it starts, a blob handle is opened on
 //! it, or a backup copies it; and every member counts when a statement was
 //! still open at the `begin`, or when SQLite does not report its statements.
-//! Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");

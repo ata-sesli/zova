@@ -2,7 +2,7 @@
 //! autocommit mode (#839): what the transaction writes later must not be
 //! undone with a statement or a savepoint of its own that fails. On files, in
 //! a bound store and in memory. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
