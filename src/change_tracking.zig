@@ -422,8 +422,8 @@ pub const Tracker = struct {
     /// Write the open transaction's buffered keys to the log, so reads in
     /// it see them. Same revision, same allowances.
     fn flushPending(self: *Tracker) Error!void {
-        const was_open = self.db.beforeRaw();
-        errdefer self.db.afterRaw(was_open);
+        const before = self.db.beforeRaw();
+        errdefer self.db.afterRaw(before);
         self.acc.flushPending() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt => error.Corrupt,

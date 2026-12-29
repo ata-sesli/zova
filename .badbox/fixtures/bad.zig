@@ -193,6 +193,22 @@ fn undoLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
     acc.rollbackTo(allocator, @intCast(level));
 }
 
+fn startRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "begin", null, null, null) == c.SQLITE_OK;
+}
+
+fn endRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "rollback", null, null, null) == c.SQLITE_OK;
+}
+
+fn commitPlain(co: *Coordinator) Error!void {
+    try co.prepare_commit(co.context, null);
+}
+
+fn keepRead(conn: *Conn) void {
+    conn.statement_read = conn.openStatement();
+}
+
 fn recordedOutcomeUnseen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome {
     if (db.sqlite_db.conflicted()) return error.Conflict;
     return cwal_set.recordedOutcome(conn, xid);
@@ -202,10 +218,18 @@ fn flushUnseen(self: *Tracker) Error!void {
     self.acc.flushPending() catch return error.SqliteError;
 }
 
+fn loseUntold(handle: *c.sqlite3) void {
+    zova_writes_lost(handle);
+}
+
 fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
     var files: CopyFiles = try .init(path, .copy);
     defer files.deinit();
     try self.copySetPages(&files, true, null);
+}
+
+fn declaredFootprint(conn: *Conn, w: u32) u32 {
+    return conn.decl_r & ~w;
 }
 
 fn stepOnce(self: *Statement) c_int {

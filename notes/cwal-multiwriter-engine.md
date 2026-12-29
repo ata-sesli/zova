@@ -327,12 +327,12 @@ next write after a full backfill.
   can be one, as the R-Tree's is after a write, and it closes too late. The read
   stayed open with no statement running, and the next query joined that old
   snapshot; on a set with stores its snapshots did not match, and every
-  statement got `Conflict`. After each failed statement or blob handle,
-  `sqlite.endKeptRead` calls `zova_end_reads` (`zova_sqlite.c`), which ends the
-  read if no statement runs and no transaction is open.
+  statement got `Conflict`. After each rollback and each failed statement or
+  blob handle, `sqlite.endKeptRead` calls `zova_end_reads` (`zova_sqlite.c`),
+  which ends the read if no statement runs and no transaction is open.
   The R-Tree can also open a new handle after the rollback, if a read error
-  caused it, and go on. SQLite then reports no error, but `endStatementRead`
-  finds the write lost, and `zova_end_reads` closes that handle first.
+  caused it, and go on. SQLite then reports no error, but the write is found
+  lost (`Running.lostPart`), and `zova_end_reads` closes that handle first.
 
 ### Strategies
 

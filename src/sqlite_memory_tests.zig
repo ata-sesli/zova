@@ -20,15 +20,15 @@ const Database = zova.Database;
 const allocator = std.testing.allocator;
 
 /// SQLite's allocator, with allocations that fail on demand.
-const memory = struct {
+pub const memory = struct {
     var real: c.sqlite3_mem_methods = undefined;
     var installed = false;
-    var count: usize = 0;
+    pub var count: usize = 0;
     var from: usize = 0;
     var span: usize = 0;
 
     /// Before any connection opens: SQLite takes its allocator when it starts.
-    fn install() !void {
+    pub fn install() !void {
         if (installed) return;
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_shutdown());
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_GETMALLOC, &real));
@@ -43,7 +43,7 @@ const memory = struct {
 
     /// Allocation `at` from now on fails, and with it the ones after it,
     /// `failures` in all. 0: none.
-    fn fail(at: usize, failures: Failures) void {
+    pub fn fail(at: usize, failures: Failures) void {
         count = 0;
         from = at;
         span = switch (failures) {
@@ -93,7 +93,7 @@ const interrupt = struct {
     }
 };
 
-const Failures = enum { one, two, all, interrupt };
+pub const Failures = enum { one, two, all, interrupt };
 
 /// How often something could fail.
 const Points = struct { allocations: usize, interrupts: usize };
@@ -651,7 +651,9 @@ fn sweepRawCall(call: RawCall, place: Place, failures: Failures) !usize {
             if (!failed) try end;
             const saved: i64 = if (std.meta.isError(end)) 0 else 4;
             try std.testing.expectEqual(saved, try test_support.testingCount(b, "select (select count(*) from t) + (select count(*) from p)"));
-            if (c.sqlite3_get_autocommit(a.sqlite_db.handle) == 0) try a.rollback();
+            // On files a commit that lost the transaction is followed by the
+            // caller's rollback (#866).
+            if (c.sqlite3_get_autocommit(a.sqlite_db.handle) == 0 or (std.meta.isError(end) and place != .in_memory)) try a.rollback();
         }
         // Nothing of the failure is left in the next transaction.
         try a.begin();

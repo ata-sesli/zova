@@ -4699,6 +4699,9 @@ pub const Conn = struct {
     /// which does not touch it (`awaitPartials`): recovered before the next
     /// transaction.
     peer_fence: ?u8 = null,
+    /// A member of this handle's own commit that failed and is still fenced
+    /// (`failedCommit`).
+    own_fence: ?u8 = null,
     /// Test check: the members from which a transaction that counts what it
     /// uses has read a page. The commit hook compares them with `txn_read`.
     paged: if (hooks) u32 else void = if (hooks) 0 else {},
@@ -4860,6 +4863,9 @@ pub const Conn = struct {
     /// The commit hook refused a cross-file commit that carried no markers.
     violation: bool = false,
     refused: Refusal = .none,
+    /// The last commit was refused by this module's hook or by the caller's
+    /// (`tracking`), and not by a hook that replaced it.
+    commit_vetoed: bool = false,
     /// The member this handle checkpoints now (`checkpointMember`).
     ckpt_member: ?u8 = null,
     /// Prepared transactions (#401). `prep_xid`: set while `prepare`
@@ -4889,6 +4895,8 @@ pub const Conn = struct {
     held_members: u32 = 0,
     held_later: u32 = 0,
     page_apply_registered: bool = false,
+    /// Called when SQLite has rolled back, whoever asked for it.
+    on_rollback: ?*const fn (db: *c.sqlite3) void = null,
     /// The caller's hooks (`setTrackingHooks`, #404).
     tracking: ?*const TrackingHooks = null,
 
@@ -4916,11 +4924,6 @@ pub const Conn = struct {
     joined: bool = false,
     /// `commitInRead` is committing: the transaction goes on.
     keep_read: bool = false,
-    /// The outermost statement that writes in autocommit mode, and how often
-    /// SQLite had prepared it again when it last rolled back, or -1. It
-    /// starts such a statement again from the beginning, after a rollback.
-    writer: ?*c.sqlite3_stmt = null,
-    writer_rolled_back: c_int = -1,
     /// SQLite rolled back since the last statement ended (`endStatement`).
     rolled_back: bool = false,
     /// Snapshot opens in progress (`ckptLockShared`).
@@ -6547,19 +6550,21 @@ pub const Conn = struct {
         return @intCast(c.sqlite3_column_int64(stmt, 0));
     }
 
+    /// The mutations that `zova_step` has.
+    fn keepsSavepoints() c_int {
+        return if (fault.mutated("open-write-savepoint-kept")) 1 else if (fault.mutated("open-write-fails-alone")) 2 else if (fault.mutated("begin-failure-dropped")) 4 else 0;
+    }
+
     /// Run `sql`. A failure the gate or the commit hook caused returns its
     /// reason (`Busy`, `Conflict`, `Fenced`, `ProtocolViolation`,
     /// `Rebuild`); any other failure returns `Sqlite`.
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
-        var message: [*c]u8 = null;
         defer conn.endStatement();
         conn.refused = .none;
-        if (c.sqlite3_exec(conn.db, sql.ptr, null, null, &message) != c.SQLITE_OK) {
+        const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr, keepsSavepoints());
+        if (rc != c.SQLITE_OK) {
             conn.endKeptRead();
-            if (message != null) {
-                if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, message });
-                c.sqlite3_free(message);
-            }
+            if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
     }
@@ -6587,14 +6592,18 @@ pub const Conn = struct {
             _ = c.sqlite3_bind_int64(stmt, 1, p[0]);
             _ = c.sqlite3_bind_int64(stmt, 2, p[1]);
         }
-        var rc = c.sqlite3_step(stmt);
-        while (rc == c.SQLITE_ROW) rc = c.sqlite3_step(stmt);
+        var rc = stepKept(stmt);
+        while (rc == c.SQLITE_ROW) rc = stepKept(stmt);
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
             conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
+    }
+
+    fn stepKept(stmt: *c.sqlite3_stmt) c_int {
+        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt, keepsSavepoints());
     }
 
     /// Finalize the statements `stepCached` keeps (before the connection
@@ -11219,6 +11228,7 @@ pub const Conn = struct {
 
     /// `beginOcc`, with `start` as the statement that opens the transaction
     /// (`begin`, or a `savepoint` in autocommit mode).
+    // badbox-ignore zig/read-kept-for-any-statement: only asks whether one is open
     pub fn beginOccAs(conn: *Conn, start: [:0]const u8) Error!void {
         if (conn.mode != .cwal or conn.role != .writer) return error.ProtocolViolation;
         conn.autoCheckpoint();
@@ -11889,21 +11899,24 @@ pub const Conn = struct {
     /// that ends while another is open, and after the first row of one that
     /// writes several members itself (#659). A statement that fails can undo
     /// markers written since it started, so they are always written again. If
-    /// that fails, everything is rolled back, as SQLite itself does after an
-    /// I/O error or on a full disk.
+    /// that fails, the caller rolls everything back, as SQLite itself does
+    /// after an I/O error or on a full disk.
     pub fn markOpenWrite(conn: *Conn) Error!void {
         if (!conn.writeRunning() or conn.openWriter() == null) return;
         if (@popCount(conn.write_locked & ~conn.temp_r & conn.present) < 2) return;
         conn.marker_num = 0;
         conn.marker_mask = 0;
         if (fault.mutated("open-write-unmarked")) return;
-        conn.writeMarkers() catch |err| {
-            if (c.sqlite3_txn_state(conn.db, null) == c.SQLITE_TXN_WRITE) {
-                conn.exec("begin") catch return err;
-                conn.rollBack();
-            }
-            return err;
-        };
+        try conn.writeMarkers();
+    }
+
+    /// Whether an open write in autocommit mode that several members wait for
+    /// has its markers, as `markOpenWrite` leaves it. A commit that did not
+    /// end it must not clear them (#855).
+    pub fn openWriteMarked(conn: *Conn) bool {
+        if (!conn.writeRunning() or conn.openWriter() == null) return true;
+        if (@popCount(conn.write_locked & ~conn.temp_r & conn.present) < 2) return true;
+        return conn.marker_num != 0;
     }
 
     /// A write statement in autocommit mode, alone on the connection, is at
@@ -11919,6 +11932,7 @@ pub const Conn = struct {
             if (read & slotBit(m) == 0 or !conn.deathCheckNeeded(m, false)) continue;
             _ = conn.settleDead(m) catch |err| {
                 if (err != error.Fenced) continue;
+                // Not a loss: the statement has shown nothing, and runs again.
                 conn.exec("begin") catch return false;
                 conn.rollBack();
                 conn.refused = .fenced;
@@ -12019,6 +12033,13 @@ pub const Conn = struct {
 
     fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
+        const rc = conn.mayCommit();
+        conn.commit_vetoed = rc != 0;
+        return rc;
+    }
+
+    /// 0, or 1 to refuse the commit.
+    fn mayCommit(conn: *Conn) c_int {
         // The caller's veto comes before any work of this module's: a
         // refused commit published nothing, and `failedCommit` has nothing
         // to undo (#404).
@@ -12052,7 +12073,10 @@ pub const Conn = struct {
         const several = conn.txn == .occ and (!conn.stmt_occ or conn.joined);
         const every = schema and several and !fault.mutated("schema-change-partial");
         const ro_txn: u32 = switch (conn.txn) {
-            .declared => conn.decl_r & ~w,
+            // A prepare also holds what was declared as a write and not
+            // written: another handle must not change it before the
+            // decision, whatever the transaction read (#884).
+            .declared => (if (conn.prep_xid != null and !fault.mutated("prep-unwritten-free")) conn.decl_r | conn.decl_w else conn.decl_r) & ~w,
             // SQLite read only the members it took a read lock on. After
             // `begin` those are all members, so it counts what was used.
             .occ => if (every) conn.present & ~w else if (!conn.stmt_occ) conn.txn_read & conn.present & ~w else if (fault.mutated("stmt-occ-no-read-set")) 0 else conn.read_touched & conn.present & ~w,
@@ -12374,6 +12398,17 @@ pub const Conn = struct {
         conn.recoverFence(m) catch {};
     }
 
+    /// After a rollback: roll back this handle's own failed commit in the
+    /// files too. It can be whole there, and an open after this handle has
+    /// closed would keep it.
+    pub fn undoFailedCommit(conn: *Conn) void {
+        const m = conn.own_fence orelse return;
+        if (fault.mutated("failed-commit-left")) return;
+        // If it can't be done now, the next transaction does it.
+        conn.recoverFence(m) catch return;
+        conn.own_fence = null;
+    }
+
     /// `recoverPeer` for a statement that is a transaction of its own and
     /// was rolled back whole: whether it may run again.
     pub fn recoverPeerNow(conn: *Conn) bool {
@@ -12534,14 +12569,9 @@ pub const Conn = struct {
     fn rollbackHook(arg: ?*anyopaque) callconv(.c) void {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
         conn.rolled_back = true;
+        if (conn.on_rollback) |told| told(conn.db.?);
         // What follows is not the transaction that declared it (#739).
         conn.declared = null;
-        if (conn.writer) |stmt| {
-            // Raw SQLite calls can finalize a statement unseen.
-            var listed = c.sqlite3_next_stmt(conn.db, null);
-            while (listed != null and listed != stmt) listed = c.sqlite3_next_stmt(conn.db, listed);
-            if (listed != null) conn.writer_rolled_back = c.sqlite3_stmt_status(stmt, c.SQLITE_STMTSTATUS_REPREPARE, 0);
-        }
         if (conn.tracking) |t| t.rollback(t.ctx);
         conn.failedCommit();
     }
@@ -12575,6 +12605,7 @@ pub const Conn = struct {
         if (published and !fault.mutated("no-fence-on-rollback")) {
             const d = conn.pageBegin();
             recordFence(d, entry, foot);
+            conn.own_fence = @intCast(lowestSlot(w));
             d.commit[conn.slot.?] = .{};
             conn.pageCommit(false);
             conn.stats.fenced_failed += 1;
@@ -12592,6 +12623,7 @@ pub const Conn = struct {
         const d = conn.pageBegin();
         if (failed and !fault.mutated("no-rollback-broken")) {
             recordFence(d, entry, foot);
+            conn.own_fence = @intCast(lowestSlot(w));
             conn.stats.fenced_failed += 1;
         } else {
             d.win &= ~w;
@@ -12635,6 +12667,7 @@ pub const Conn = struct {
         d.win |= entry.wmask;
         d.hdr[m] = conn.solo_hdr;
         recordFence(d, entry, entry.wmask);
+        conn.own_fence = @intCast(m);
         conn.pageCommit(false);
         conn.stats.fenced_failed += 1;
     }
@@ -15022,6 +15055,10 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
+/// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
+/// may start beside an open write (#839).
+extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

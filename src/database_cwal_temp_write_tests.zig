@@ -268,7 +268,7 @@ test "#654: what runs beside a TEMP write that still has rows to return" {
         .{ "a reset ends it", &.{ .{ 'a', "reset", "", ok }, three }, "1- 2- 3-" },
         .{ "it holds no file", &.{ .{ 'b', "exec", "insert into r values (4, 'b')", ok }, .{ 'a', "done", "", ok }, three }, "1- 2- 3- 4b" },
         .{ "a write is saved with it", &.{ .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, three, .{ 'b', "one", "select count(*) from r", "4" } }, "1- 2- 3- 4a" },
-        .{ "a function's write is saved with it", &.{ .{ 'a', "exec", "insert into temp.t select call('a insert into r values (4, ''a'')') is null", ok }, .{ 'a', "done", "", ok }, .{ 'a', "one", "select count(*) from temp.t", "4" }, .{ 'b', "one", "select count(*) from r", "4" } }, "1- 2- 3- 4a" },
+        .{ "a function's write in a write is refused", &.{ .{ 'a', "exec", "insert into temp.t select call('a insert into r values (4, ''a'')') is null", "SqliteError" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "begin", &.{ .{ 'a', "exec", "begin", ok }, .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, .{ 'a', "exec", "rollback", ok }, none }, "1- 2- 3-" },
         .{ "begin, by a call", &.{ .{ 'a', "begin", "", ok }, .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, .{ 'a', "commit", "", ok }, three }, "1- 2- 3- 4a" },
         .{ "begin immediate", &.{ .{ 'a', "exec", "begin immediate", ok }, .{ 'b', "exec", "insert into r values (4, 'b')", "Busy" }, .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, .{ 'a', "commit", "", ok }, three }, "1- 2- 3- 4a" },

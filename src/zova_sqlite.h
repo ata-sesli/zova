@@ -61,8 +61,9 @@ int zova_prepare_again(sqlite3_stmt *statement);
 ** savepoint. */
 int zova_release_ends(sqlite3 *db, const char *name);
 
-/* 1 if a savepoint of that name is open (#837). */
-int zova_has_savepoint(sqlite3 *db, const char *name);
+/* How many savepoints are open from the outermost to the newest one of that
+** name, itself included: 0 if none has it. All of them for NULL. */
+int zova_savepoint_depth(sqlite3 *db, const char *name);
 
 /* Commit markers (#659): set what sqlite3_changes64 and
 ** sqlite3_total_changes64 return. */
@@ -81,5 +82,30 @@ int zova_rollback(sqlite3 *db);
 ** running, and the next query would read its old snapshot. This ends it, and
 ** does nothing while a statement is running or a transaction is open. */
 void zova_end_reads(sqlite3 *db);
+
+/* sqlite3_step, and sqlite3_exec without a callback, except that an open write
+** gives its savepoint up before another write starts, and fails once a failure
+** has rolled back what it wrote (#841), and a BEGIN keeps the count of the
+** savepoints that are open (#839). `keep` is 0; a test sets it to leave a part
+** out. */
+int zova_step(sqlite3_stmt *pStmt, int keep);
+int zova_exec(sqlite3 *db, const char *sql, int keep);
+
+/* After everything was rolled back without the caller asking for it: the writes
+** that still have rows to return fail from now on (#841). */
+void zova_writes_lost(sqlite3 *db);
+
+/* The same for a write that waits for an SQL function that it calls (#859): it
+** goes no further and commits nothing. Autocommit is off afterwards. Roll back
+** (zova_rollback) as soon as no statement of `db` is being stepped. */
+void zova_stop_writes(sqlite3 *db);
+
+/* 1 if a statement that failed kept what it had changed before, as OR FAIL
+** does (#860). */
+int zova_failed_keeping(sqlite3_stmt *pStmt);
+
+/* Before one of Zova's SQL functions writes: the write that calls it gets a
+** savepoint, so that a failure undoes what the function wrote as well. */
+int zova_savepoint_writes(sqlite3 *db);
 
 #endif

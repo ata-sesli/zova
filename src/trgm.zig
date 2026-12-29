@@ -706,6 +706,9 @@ fn createIndexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_
         resultError(context, "missing SQLite handle");
         return;
     } };
+    var own: sqlite.OwnFunction = undefined;
+    own.enter(db.handle);
+    defer own.leave();
     createIndex(&db, index_name) catch |err| {
         resultError(context, errorMessage(err));
         return;
@@ -730,6 +733,9 @@ fn dropIndexFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_va
         resultError(context, "missing SQLite handle");
         return;
     } };
+    var own: sqlite.OwnFunction = undefined;
+    own.enter(db.handle);
+    defer own.leave();
     dropIndex(&db, index_name) catch |err| {
         resultError(context, errorMessage(err));
         return;
@@ -752,6 +758,9 @@ fn putFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) c
         .text = valueText(argv[5] orelse return resultError(context, "missing text")) catch |err| return resultError(context, errorMessage(err)),
     };
     var db = sqlite.Database{ .handle = c.sqlite3_context_db_handle(context) orelse return resultError(context, "missing SQLite handle") };
+    var own: sqlite.OwnFunction = undefined;
+    own.enter(db.handle);
+    defer own.leave();
     putDocument(&db, input) catch |err| return resultError(context, errorMessage(err));
     c.sqlite3_result_int64(context, 1);
 }
@@ -765,6 +774,9 @@ fn deleteFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value
     const index_name = valueText(argv[0] orelse return resultError(context, "missing index_name")) catch |err| return resultError(context, errorMessage(err));
     const document_id = valueText(argv[1] orelse return resultError(context, "missing document_id")) catch |err| return resultError(context, errorMessage(err));
     var db = sqlite.Database{ .handle = c.sqlite3_context_db_handle(context) orelse return resultError(context, "missing SQLite handle") };
+    var own: sqlite.OwnFunction = undefined;
+    own.enter(db.handle);
+    defer own.leave();
     deleteDocument(&db, index_name, document_id) catch |err| return resultError(context, errorMessage(err));
     c.sqlite3_result_int64(context, 1);
 }
@@ -776,7 +788,9 @@ fn deleteFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value
 /// what a failed statement changed, also what its functions changed, if the
 /// statement may write several rows. A savepoint cannot do that everywhere:
 /// SQLite refuses one while a statement writes, and `insert into t values
-/// (zova_trgm_put(...))` undoes nothing of a function that failed.
+/// (zova_trgm_put(...))` undoes nothing of a function that failed. Nor does
+/// it undo what a function wrote when it fails itself, so it gets a savepoint
+/// first.
 fn completely(db: *sqlite.Database, comptime write: anytype, args: anytype) Error!void {
     const Call = struct {
         db: *sqlite.Database,
@@ -795,6 +809,7 @@ fn completely(db: *sqlite.Database, comptime write: anytype, args: anytype) Erro
     defer stmt.deinit();
     const rc = c.sqlite3_bind_pointer(stmt.handle, 1, &nested, write_function, null);
     if (rc != c.SQLITE_OK) return mapResultCode(rc);
+    try sqlite.savepointWaitingWrites(db);
     const step = stmt.step();
     try call.result;
     _ = try step;
@@ -812,6 +827,10 @@ fn writeFunc(ctx: ?*c.sqlite3_context, _: c_int, argv: [*c]?*c.sqlite3_value) ca
     const context = ctx orelse return;
     const pointer = c.sqlite3_value_pointer(argv[0], write_function) orelse return resultError(context, "internal function");
     const nested: *const Nested = @ptrCast(@alignCast(pointer));
+    // Its statements are a part of the one that `completely` runs.
+    var own: sqlite.OwnFunction = undefined;
+    own.enter(c.sqlite3_context_db_handle(context).?);
+    defer own.leave();
     if (!nested.run(nested.context)) return resultError(context, "write failed");
     c.sqlite3_result_int64(context, 1);
 }
@@ -828,17 +847,20 @@ const PutInput = struct {
 fn createIndex(db: *sqlite.Database, index_name: []const u8) Error!void {
     try ensureWritable(db);
     try validateIndexName(index_name);
+    completely(db, createIndexRow, .{index_name}) catch |err| switch (err) {
+        error.Constraint => return error.TrgmInvalid,
+        else => return err,
+    };
+}
 
+fn createIndexRow(db: *sqlite.Database, index_name: []const u8) Error!void {
     var stmt = try db.prepare(
         \\insert into _zova_ext_trgm_indexes (name, created_order)
         \\values (?, coalesce((select max(created_order) + 1 from _zova_ext_trgm_indexes), 1))
     );
     defer stmt.deinit();
     try stmt.bindText(1, index_name);
-    _ = stmt.step() catch |err| switch (err) {
-        error.Constraint => return error.TrgmInvalid,
-        else => return err,
-    };
+    _ = try stmt.step();
 }
 
 fn dropIndex(db: *sqlite.Database, index_name: []const u8) Error!void {

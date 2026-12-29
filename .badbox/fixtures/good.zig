@@ -232,6 +232,22 @@ fn undoSignedLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
     acc.rollbackTo(allocator, level);
 }
 
+fn startKept(db: *c.sqlite3) bool {
+    return zova_exec(db, "begin") == c.SQLITE_OK;
+}
+
+fn endAll(db: *c.sqlite3) void {
+    loseAll(db, .caller);
+}
+
+fn commitLooked(db: *c.sqlite3, co: *Coordinator, before: Before) Error!void {
+    co.prepare_commit(co.context, null) catch |err| return before.commitFailed(db, err);
+}
+
+fn keepOwnRead(conn: *Conn, statement: *c.sqlite3_stmt) void {
+    conn.statement_read = sqlite.openStatement(conn.db, statement);
+}
+
 fn recordedOutcomeSeen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome {
     const was_open = db.sqlite_db.beforeRaw();
     errdefer db.sqlite_db.afterRaw(was_open);
@@ -244,11 +260,20 @@ fn flushSeen(self: *Tracker) Error!void {
     self.acc.flushPending() catch return error.SqliteError;
 }
 
+fn loseTold(handle: *c.sqlite3) void {
+    zova_writes_lost(handle);
+    if (observerOf(handle)) |observer| observer.ended(observer.context, false);
+}
+
 fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
     try self.refuseUndecidedCopy();
     var files: CopyFiles = try .init(path, .copy);
     defer files.deinit();
     try self.copySetPages(&files, true, null);
+}
+
+fn heldFootprint(conn: *Conn, w: u32) u32 {
+    return (if (conn.prep_xid != null) conn.decl_r | conn.decl_w else conn.decl_r) & ~w;
 }
 
 fn stepOnce(self: *Statement) c_int {

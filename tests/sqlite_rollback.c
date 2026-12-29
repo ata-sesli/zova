@@ -1,7 +1,7 @@
 /*
 ** zova_rollback (src/zova_sqlite.c, #837): the ROLLBACK that Zova's cleanup
 ** uses. Every case runs twice, once with the SQL statement and once with the
-** function, and both must leave the same behind: S4 item 22 in
+** function, and both must leave the same behind: S4 item 25 in
 ** src/zova_sqlite_inventory.md. With -Dsqlite-invariants, SQLite's own
 ** assertions check the statement counts.
 **

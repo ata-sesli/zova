@@ -2,10 +2,11 @@
 # ci-hang-capture.sh COMMAND...: run COMMAND and, when a test in it stops
 # making progress, save what its processes are doing in ./hang.txt (#694).
 #
-# Progress is a change in the test programs' temp folder, .zig-cache/tmp. A
-# capture is made after 5 minutes without one, at most three times, and once
-# after 55 minutes, shortly before the CI step's limit. COMMAND is never
-# stopped here, so a slow test can still pass; the exit code is COMMAND's.
+# Progress is a change in the test programs' temp folders, .zig-cache/tmp here
+# and in /dev/shm, where build.zig runs some of them. A capture is made
+# after 5 minutes without one, at most three times, and once after 55 minutes,
+# shortly before the CI step's limit. COMMAND is never stopped here, so a slow
+# test can still pass; the exit code is COMMAND's.
 #
 # A capture holds each process's command line, threads, system calls, stacks
 # and open files, the machine's file locks and a listing of the temp folder.
@@ -13,7 +14,7 @@
 set -u
 stall=${HANG_STALL_SECONDS:-300}
 late=${HANG_LATE_SECONDS:-3300}
-tmp=.zig-cache/tmp
+tmp=(.zig-cache/tmp /dev/shm/.zig-cache/tmp)
 sudo=$(sudo -n true 2>/dev/null && echo "sudo -n")
 
 # A session of its own, so that every process of COMMAND can be found.
@@ -36,8 +37,10 @@ capture() {
   done
   echo "== file locks"
   cat /proc/locks
-  echo "== $tmp"
-  ls -laR "$tmp" | head -200
+  for folder in "${tmp[@]}"; do
+    echo "== $folder"
+    ls -laR "$folder" | head -200
+  done
 }
 
 save() {
@@ -55,7 +58,7 @@ seen=
 stalls=0
 while kill -0 "$command" 2>/dev/null; do
   sleep 2
-  now=$(ls "$tmp" 2>/dev/null)
+  now=$(ls "${tmp[@]}" 2>/dev/null | grep -v ':$')
   # Nothing to watch while the tests are still being built.
   if [ "$now" != "$seen" ] || [ -z "$now" ]; then
     seen=$now

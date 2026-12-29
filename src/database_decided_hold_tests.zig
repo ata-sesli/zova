@@ -207,7 +207,8 @@ const Way = enum {
             },
             .bind => {
                 const path = try set.d.path("graph.zova");
-                try zova.createGraphStore(path);
+                // Left by a bind that was refused.
+                zova.createGraphStore(path) catch |err| if (err != error.DestinationExists) return err;
                 try db.bindGraphStore(path);
             },
             .unbind => try db.unbindVectorStore(),
@@ -763,31 +764,24 @@ test "#833: a read-only handle leaves the hold of a decided transaction" {
 
 test "#833: a write inside another write releases the hold for the next one" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |function| {
-        var set: Set = undefined;
-        try set.init();
-        defer set.d.deinit();
-        var db = try openWaiting(set.main);
-        defer db.deinit();
-        try addWriter(&db);
-        try set.prepare(one, .{ .writes = &.{.main} });
-        try set.dieResolving(one, .commit, "resolve-before-release");
-        if (function) {
-            // The function runs once per statement, never twice.
-            try testing.expectError(error.SqliteError, db.exec("insert into vector_store.x values (write_t(1))"));
-            try db.exec("insert into vector_store.x values (write_t(1))");
-        } else {
-            var open = try db.sqlite_db.prepare("insert into vector_store.x values (1), (2) returning a");
-            defer open.deinit();
-            try testing.expect(try open.step() == .row);
-            try testing.expectError(error.Busy, db.exec("insert into t values (1)"));
-            try open.reset();
-            try db.exec("insert into t values (1)");
-        }
-        try testing.expectEqual(@as(i64, 2), try count(&db, "t"));
-        try testing.expectEqual(@as(usize, 0), holds(&db));
-        try membership.expectHealthy(&db);
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    try set.prepare(one, .{ .writes = &.{.main} });
+    try set.dieResolving(one, .commit, "resolve-before-release");
+    {
+        var open = try db.sqlite_db.prepare("insert into vector_store.x values (1), (2) returning a");
+        defer open.deinit();
+        try testing.expect(try open.step() == .row);
+        try testing.expectError(error.Busy, db.exec("insert into t values (1)"));
+        try open.reset();
+        try db.exec("insert into t values (1)");
     }
+    try testing.expectEqual(@as(i64, 2), try count(&db, "t"));
+    try testing.expectEqual(@as(usize, 0), holds(&db));
+    try membership.expectHealthy(&db);
 }
 
 /// Child: resolve `one`, and wait at `point` until the parent has written.
@@ -1322,4 +1316,394 @@ test "#849: an outcome lookup that ends the transaction fails what follows until
         }
     };
     try testing.expect(ended != 0);
+}
+
+// -- A member declared as a write and never written (#884) --------------------
+
+/// How `one` declared the member that it did not write.
+const Declared = enum { write, read };
+
+/// `one`, undecided: it wrote the vector store, or main if `held` is the
+/// vector store, and read `held`.
+fn prepareUnwritten(db: *Database, held: zova.PreparedMember, declared: Declared) !void {
+    const written: zova.PreparedMember = if (held == .main) vectors else .main;
+    try db.beginPreparable(switch (declared) {
+        .write => .{ .writes = &.{ held, written } },
+        .read => .{ .reads = &.{held}, .writes = &.{written} },
+    });
+    try testing.expectEqual(@as(i64, 0), if (held == .main) try count(db, "t") else try count(db, "vector_store.x"));
+    try db.exec(if (held == .main) "insert into vector_store.x values (100)" else "insert into t values (100)");
+    _ = try db.prepareTransaction(one);
+}
+
+/// The ways to write `held` that the issue names. Each reads the member that
+/// `one` wrote, which goes on.
+const Skew = enum { begin, sql_begin, statement, returning, begin_immediate, preparable };
+
+fn skew(db: *Database, held: zova.PreparedMember, way: Skew) !void {
+    const read = if (held == .main) "select count(*) from vector_store.x" else "select count(*) from t";
+    const write = if (held == .main) "insert into t select count(*) from vector_store.x" else "insert into vector_store.x select count(*) from t";
+    switch (way) {
+        .statement => return db.exec(write),
+        .returning => {
+            var stmt = try db.sqlite_db.prepare(if (held == .main) "insert into t values (1) returning x" else "insert into vector_store.x values (1) returning a");
+            defer stmt.deinit();
+            while (try stmt.step() == .row) {}
+            return;
+        },
+        .begin => try db.begin(),
+        .sql_begin => try db.exec("begin"),
+        .begin_immediate => try db.beginImmediate(),
+        .preparable => try db.beginPreparable(.{ .writes = &.{held} }),
+    }
+    errdefer db.rollback() catch {};
+    if (way != .preparable) try db.exec(read);
+    try db.exec(if (held == .main) "insert into t values (1)" else "insert into vector_store.x values (1)");
+    try db.commit();
+}
+
+const Where = enum { other_handle, own_handle, reopened, without_page };
+
+fn skewCase(held: zova.PreparedMember, declared: Declared, where: Where, way: Skew, decision: zova.PreparedDecision) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var a: ?Database = try openWaiting(set.main);
+    defer if (a) |*db| db.deinit();
+    var b: ?Database = if (where == .other_handle) try openWaiting(set.main) else null;
+    defer if (b) |*db| db.deinit();
+    try prepareUnwritten(&a.?, held, declared);
+    if (where == .reopened or where == .without_page) {
+        a.?.deinit();
+        a = null;
+        if (where == .without_page) {
+            // Only the prepare's file is left to say what it holds.
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            try cwal.os.unlink(try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-snap", .{set.main}, 0));
+        }
+        b = try openWaiting(set.main);
+    }
+    const db = if (b) |*handle| handle else &a.?;
+    try testing.expectError(error.Busy, skew(db, held, way));
+    try testing.expect(!inTransaction(db));
+    try testing.expectEqual(@as(i64, 0), try count(db, "t"));
+    try testing.expectEqual(@as(i64, 0), try count(db, "vector_store.x"));
+    try testing.expectEqual(@as(usize, 1), holds(db));
+    try testing.expect((try db.resolvePrepared(one, decision)).recorded);
+    try testing.expectEqual(@as(usize, 0), holds(db));
+    // The hold went with the decision.
+    try skew(db, held, way);
+    const applied: i64 = @intFromBool(decision == .commit);
+    try testing.expectEqual(if (held == .main) 1 else applied, try count(db, "t"));
+    try testing.expectEqual(if (held == .main) applied else 1, try count(db, "vector_store.x"));
+    try membership.expectHealthy(db);
+}
+
+/// How many of the cases of a member declared as `declared` end otherwise.
+fn skewCases(declared: Declared, loud: bool) !usize {
+    var wrong: usize = 0;
+    for ([_]zova.PreparedMember{ .main, vectors }) |held| for (std.enums.values(Skew)) |way| for (std.enums.values(Where)) |where| for (decisions) |decision| {
+        // A handle opened later resolves as the others do.
+        if (where != .other_handle and decision == .abort and way != .begin) continue;
+        skewCase(held, declared, where, way, decision) catch |err| {
+            if (loud) std.debug.print("#884: {s} unwritten, declared as a {t}, {t}, {t}, {t}: {t}\n", .{ @tagName(held), declared, way, where, decision, err });
+            wrong += 1;
+        };
+    };
+    return wrong;
+}
+
+test "#884: a member that a prepared transaction declared as a write and did not write is held" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 0), try skewCases(.write, true));
+    try testing.expectEqual(@as(usize, 0), try skewCases(.read, true));
+    // `begin_immediate` reserves the written member too, so it was refused.
+    membership.setMutation("prep-unwritten-free");
+    defer membership.setMutation("");
+    try testing.expectEqual(@as(usize, 56), try skewCases(.write, false));
+}
+
+/// Child: writes main, which a transaction prepared in another process holds.
+fn writeHeld(main: [:0]const u8) !void {
+    var db = try openWaiting(main);
+    defer db.deinit();
+    for (std.enums.values(Skew)) |way| try testing.expectError(error.Busy, skew(&db, .main, way));
+}
+
+test "#884: another process gets Busy for the unwritten member" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    try prepareUnwritten(&db, .main, .write);
+    var child = try test_child.spawn(writeHeld, .{set.main}, .{});
+    try testing.expectEqual(test_child.Result{ .exited = 0 }, try child.wait());
+}
+
+/// Child: dies at a point of its prepare.
+fn dieUnwritten(main: [:0]const u8, declared: Declared) !void {
+    var db = try openWaiting(main);
+    try prepareUnwritten(&db, .main, declared);
+}
+
+/// A process died at `point` of its prepare, after its vote or not.
+fn deadPrepare(declared: Declared, alone: bool, point: []const u8, voted: bool) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db: ?Database = if (alone) null else try openWaiting(set.main);
+    defer if (db) |*handle| handle.deinit();
+    var child = try test_child.spawn(dieUnwritten, .{ set.main, declared }, .{ .env = &.{.{ "CWAL_KILL", point }} });
+    try testing.expectEqual(test_child.Result.killed, try child.wait());
+    if (alone) db = try openWaiting(set.main);
+    // Before anything else looks at the dead prepare.
+    if (db.?.exec("insert into t values (1)")) |_| try testing.expect(!voted) else |err| {
+        try testing.expect(voted);
+        try testing.expectEqual(error.Busy, err);
+        try testing.expectEqual(@as(i64, 0), try count(&db.?, "t"));
+        try testing.expectError(error.Busy, skew(&db.?, .main, .begin));
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try db.?.preparedOutcome(one));
+        try testing.expect((try db.?.resolvePrepared(one, .commit)).recorded);
+    }
+    try skew(&db.?, .main, .begin);
+    try testing.expectEqual(@as(i64, if (voted) 1 else 2), try count(&db.?, "t"));
+    try testing.expectEqual(@as(i64, @intFromBool(voted)), try count(&db.?, "vector_store.x"));
+    try testing.expectEqual(@as(zova.PreparedOutcome, if (voted) .committed else .unknown), try db.?.preparedOutcome(one));
+    try testing.expectEqual(@as(usize, 0), holds(&db.?));
+    try membership.expectHealthy(&db.?);
+}
+
+test "#884: a prepare that died holds its unwritten member exactly if its vote stands" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for ([_]Declared{ .write, .read }) |declared| for ([_]bool{ false, true }) |alone| for ([_][]const u8{ "hook", "phase2", "prep-before-rename", "prep-sidecar-durable", "prep-before-rollback", "prep-before-install" }, 0..) |point, i| {
+        deadPrepare(declared, alone, point, i >= 3) catch |err| {
+            std.debug.print("#884: declared as a {t}, killed at {s}, no other handle: {}: {t}\n", .{ declared, point, alone, err });
+            wrong += 1;
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "#884: two prepared transactions that share an unwritten member" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Declared{ .write, .read }) |declared| {
+        var set: Set = undefined;
+        try initGraph(&set);
+        defer set.d.deinit();
+        var a = try openWaiting(set.main);
+        defer a.deinit();
+        var b = try openWaiting(set.main);
+        defer b.deinit();
+        try prepareUnwritten(&a, .main, declared);
+        // As a write: the second one is refused as it begins.
+        try testing.expectError(error.Busy, b.beginPreparable(.{ .writes = &.{ .main, graph } }));
+        try testing.expect(!inTransaction(&b));
+        // As a read: both hold it, and either is decided first.
+        try b.beginPreparable(.{ .reads = &.{.main}, .writes = &.{graph} });
+        try b.exec("insert into graph_store.x select count(*) from t");
+        _ = try b.prepareTransaction(two);
+        try testing.expectEqual(@as(usize, 2), holds(&a));
+        try testing.expectError(error.Busy, b.beginPreparable(.{ .writes = &.{vectors} }));
+        try testing.expect((try b.resolvePrepared(if (declared == .write) one else two, .commit)).recorded);
+        try testing.expectError(error.Busy, skew(&b, .main, .begin));
+        try testing.expect((try a.resolvePrepared(if (declared == .write) two else one, .commit)).recorded);
+        try skew(&b, .main, .begin);
+        try testing.expectEqual(@as(usize, 0), holds(&a));
+        try membership.expectHealthy(&a);
+    }
+}
+
+test "#884: a prepare whose unwritten member another prepared transaction holds" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try initGraph(&set);
+    defer set.d.deinit();
+    var a = try openWaiting(set.main);
+    defer a.deinit();
+    var b = try openWaiting(set.main);
+    defer b.deinit();
+    // `a` wrote main: as a read `b`'s prepare is a no vote, as a write its
+    // begin is refused, before it reads what may change.
+    try prepareOn(&a, one, .{ .writes = &.{.main} });
+    try b.beginPreparable(.{ .reads = &.{.main}, .writes = &.{graph} });
+    try b.exec("insert into graph_store.x values (1)");
+    try testing.expectError(error.Busy, b.prepareTransaction(two));
+    try testing.expect(!inTransaction(&b));
+    try testing.expectError(error.Busy, b.beginPreparable(.{ .writes = &.{ .main, graph } }));
+    try testing.expectEqual(@as(usize, 1), holds(&b));
+}
+
+/// What a call that writes main says beside `one`, which did not write it.
+fn undecidedWay(way: Way, declared: Declared, answer: *anyerror) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.d.deinit();
+    var db = try openWaiting(set.main);
+    defer db.deinit();
+    if (way == .replication_off) try db.enableReplication(.{});
+    try prepareUnwritten(&db, .main, declared);
+    answer.* = if (way.run(&set, &db)) error.WentOn else |err| err;
+    try testing.expect(!inTransaction(&db));
+    if (answer.* != error.WentOn) try testing.expectEqual(@as(usize, 1), holds(&db));
+    // Nothing of it stays: the transaction commits, and the call goes on.
+    try testing.expect((try db.resolvePrepared(one, .commit)).recorded);
+    if (way != .forget and answer.* != error.WentOn) try way.run(&set, &db);
+    try testing.expectEqual(@as(usize, 0), holds(&db));
+    try membership.expectHealthy(&db);
+}
+
+test "#884: every call that writes main answers as beside a declared read" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for (std.enums.values(Way)) |way| {
+        var answers: [2]anyerror = undefined;
+        for (&answers, [_]Declared{ .write, .read }) |*answer, declared| undecidedWay(way, declared, answer) catch |err| {
+            std.debug.print("#884: {t}, declared as a {t}: {t}\n", .{ way, declared, err });
+            return err;
+        };
+        const want: anyerror = if (way == .from_function) error.SqliteError else error.Busy;
+        if (answers[0] == want and answers[1] == want) continue;
+        std.debug.print("#884: {t}: {t}, and beside a declared read {t}\n", .{ way, answers[0], answers[1] });
+        wrong += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Calls on the whole set, beside `one`.
+const SetCall = enum { backup, compact, checkpoint, unbind_held, history_on, history_remint, history_off, relocate_held, drop_held };
+
+/// What `call` says beside `one`, which wrote the vector store. It declared
+/// `held` as `declared` and did not write it.
+fn setCall(call: SetCall, held: zova.PreparedMember, declared: Declared, answer: *anyerror) !void {
+    var set: Set = undefined;
+    try initGraph(&set);
+    defer set.d.deinit();
+    var db: ?Database = try openWaiting(set.main);
+    defer if (db) |*handle| handle.deinit();
+    if (call == .history_remint or call == .history_off) try db.?.enableReplication(.{});
+    try db.?.beginPreparable(switch (declared) {
+        .write => .{ .writes = &.{ held, vectors } },
+        .read => .{ .reads = &.{held}, .writes = &.{vectors} },
+    });
+    try db.?.exec("insert into vector_store.x values (100)");
+    _ = try db.?.prepareTransaction(one);
+    const result: anyerror!void = switch (call) {
+        .backup => db.?.backupTo(try set.d.path("copy.zova"), .{ .store_files = true }),
+        .compact => db.?.compactTo(try set.d.path("copy.zova"), .{ .store_files = true }),
+        .checkpoint => if (db.?.checkpoint(.truncate)) |_| {} else |err| err,
+        .unbind_held => db.?.unbindGraphStore(),
+        .history_on => db.?.enableReplication(.{}),
+        .history_remint => db.?.remintHistory(),
+        .history_off => db.?.disableReplication(),
+        .relocate_held, .drop_held => gone: {
+            db.?.deinit();
+            db = null;
+            const io = testing.io;
+            const from = try set.d.path("graph.zova");
+            const to = try set.d.path("moved.zova");
+            for ([_][]const u8{ "", "-wal", "-zwal" }) |ending| {
+                var buffers: [2][std.fs.max_path_bytes]u8 = undefined;
+                std.Io.Dir.cwd().rename(try std.fmt.bufPrint(&buffers[0], "{s}{s}", .{ from, ending }), std.Io.Dir.cwd(), try std.fmt.bufPrint(&buffers[1], "{s}{s}", .{ to, ending }), io) catch |err| if (err != error.FileNotFound) return err;
+            }
+            if (call == .relocate_held) {
+                break :gone if (Database.relocateStores(set.main, &.{.{ .kind = .graph, .path = to }}, .{})) |_| {} else |err| err;
+            }
+            var dropped = Database.dropLostStores(gpa, set.main, &.{.{ .kind = .graph }}, .{ .confirm_data_loss = true }) catch |err| break :gone err;
+            dropped.deinit(gpa);
+        },
+    };
+    answer.* = if (result) |_| error.WentOn else |err| err;
+}
+
+test "#884: every call on the set answers as beside a declared read" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var wrong: usize = 0;
+    for ([_]zova.PreparedMember{ .main, graph }) |held| for (std.enums.values(SetCall)) |call| {
+        var answers: [3]anyerror = undefined;
+        for (&answers, [_]Declared{ .write, .read, .write }, 0..) |*answer, declared, i| {
+            if (i == 2) membership.setMutation("prep-unwritten-free");
+            defer membership.setMutation("");
+            setCall(call, held, declared, answer) catch |err| {
+                std.debug.print("#884: {t}, {t} unwritten, declared as a {t}: {t}\n", .{ call, held, declared, err });
+                return err;
+            };
+        }
+        // Only a write to main changed, by a call that needs the set alone.
+        const changed = held == .main and (call == .relocate_held or call == .drop_held);
+        const want: anyerror = if (changed) error.Busy else answers[2];
+        if (answers[0] == want and answers[1] == want and (answers[2] == error.WentOn or !changed)) continue;
+        std.debug.print("#884: {t}, {t} unwritten: {t}; as a declared read {t}; before {t}\n", .{ call, held, answers[0], answers[1], answers[2] });
+        wrong += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Child: a declared transaction that commits as any other, and dies there.
+fn commitUnwritten(main: [:0]const u8) !void {
+    var db = try openWaiting(main);
+    try db.beginPreparable(.{ .writes = &.{ .main, vectors } });
+    try testing.expectEqual(@as(i64, 0), try count(&db, "t"));
+    try db.exec("insert into vector_store.x values (100)");
+    try db.commit();
+}
+
+test "#884: a declared transaction that died in an ordinary commit holds nothing, and shows whole" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "hook", "phase2", "closed" }, [_]i64{ 0, 1, 1 }) |point, committed| {
+        errdefer std.debug.print("#884: killed at {s}\n", .{point});
+        var set: Set = undefined;
+        try set.init();
+        defer set.d.deinit();
+        var db = try openWaiting(set.main);
+        defer db.deinit();
+        var reader = try openWaiting(set.main);
+        defer reader.deinit();
+        var child = try test_child.spawn(commitUnwritten, .{set.main}, .{ .env = &.{.{ "CWAL_KILL", point }} });
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+        try db.exec("insert into t values (1)");
+        // Whoever sees this row sees the dead transaction, which did not.
+        try reader.begin();
+        try testing.expectEqual(@as(i64, 1), try count(&reader, "t"));
+        try testing.expectEqual(committed, try count(&reader, "vector_store.x"));
+        try reader.commit();
+        try db.exec("insert into vector_store.x values (2)");
+        try testing.expectEqual(committed + 1, try count(&reader, "vector_store.x"));
+        try membership.expectHealthy(&db);
+    }
+}
+
+test "#884: a prepare from before the fix opens and resolves as it did, and its unwritten member stays free" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]zova.PreparedMember{ .main, vectors }) |held| for (decisions) |decision| {
+        errdefer std.debug.print("#884: old record, {t} unwritten, {t}\n", .{ held, decision });
+        var set: Set = undefined;
+        try set.init();
+        defer set.d.deinit();
+        {
+            // The record that such a version leaves.
+            membership.setMutation("prep-unwritten-free");
+            defer membership.setMutation("");
+            var old = try openWaiting(set.main);
+            defer old.deinit();
+            try prepareUnwritten(&old, held, .write);
+        }
+        var db = try openWaiting(set.main);
+        defer db.deinit();
+        var sc = (try cwal.Conn.readSidecar(set.main, &one)).?;
+        defer sc.deinit();
+        try testing.expectEqual(@as(u32, 0), sc.rmask);
+        try testing.expectEqual(@as(usize, 1), holds(&db));
+        try testing.expectError(error.Busy, db.exec(if (held == .main) "insert into vector_store.x values (1)" else "insert into t values (1)"));
+        try skew(&db, held, .begin);
+        try testing.expectEqual(zova.PreparedOutcome.prepared, try db.preparedOutcome(one));
+        try testing.expect((try db.resolvePrepared(one, decision)).recorded);
+        const applied: i64 = @intFromBool(decision == .commit);
+        try testing.expectEqual(if (held == .main) 1 else applied, try count(&db, "t"));
+        try testing.expectEqual(if (held == .main) applied else 1, try count(&db, "vector_store.x"));
+        try testing.expectEqual(@as(usize, 0), holds(&db));
+        try membership.expectHealthy(&db);
+    };
 }

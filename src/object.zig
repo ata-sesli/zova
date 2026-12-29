@@ -2225,6 +2225,7 @@ fn hasActiveTransaction(db: *sqlite.Database) bool {
 }
 
 fn rejectActiveTransaction(db: *sqlite.Database, allow_active_transactions: bool) Error!void {
+    try db.refuseInFunction();
     if (!allow_active_transactions and hasActiveTransaction(db)) return error.ObjectTransactionActive;
 }
 

@@ -530,6 +530,7 @@ test "online index: ENOSPC or EIO at each WAL write and sync of a batch or a can
 test "online index: a batch or a cancellation that ignores its failed commit stops at its next step" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]Job{ .build, .cancel }) |job| {
-        try testing.expectError(error.IndexChanged, failedCommitResumes(.{ .job = job, .fault = .eio, .at = 1, .resume_by = .retry, .mutation = .commit_failure_ignored }));
+        // The set waits for the rollback of what the commit lost (#866).
+        try testing.expectError(error.Conflict, failedCommitResumes(.{ .job = job, .fault = .eio, .at = 1, .resume_by = .retry, .mutation = .commit_failure_ignored }));
     }
 }

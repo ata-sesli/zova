@@ -111,10 +111,9 @@ fn endingWith(comptime end: []const u8, quiet: bool) !bool {
             .{ 'a', "exec", "insert into r values (7, 'a')", ok },
             .{ 'a', end, "", ok },
         } },
-        // Writes from a function, in the same step as the open write's.
-        .{ .want = "1- 1a 2- 3- | 1 2 9", .steps = &.{
-            .{ 'a', "open", "insert into r select call('a insert into vector_store.v values (9)'), 'a' returning n", "row" },
-            .{ 'a', end, "", ok },
+        // A function that a write calls cannot write (#844).
+        .{ .want = "1- 2- 3- | 1 2", .steps = &.{
+            .{ 'a', "open", "insert into r select call('a insert into vector_store.v values (9)'), 'a' returning n", "SqliteError" },
         } },
         .{ .want = "1- 2- 3- 11a 12a 13a | 1 2 9", .steps = &.{
             .{ 'a', "open", in_main, "row" },
@@ -238,23 +237,24 @@ test "#659: COMMIT, END and RELEASE in SQL text save writes on several files" {
     }
 }
 
-test "#659: a statement that calls a function which writes another file" {
+test "#659: a query that calls a function which writes another file" {
     if (!cwal_set.available) return error.SkipZigTest;
-    const outer = "insert into r select n + 10, 'a' from r where call('a insert into vector_store.v values (' || (n + 10) || ')') ";
+    const store_only = "select n from r where n < 4 and call('a insert into vector_store.v values (' || (n + 10) || ')')";
+    const both_files = "select n from r where n < 4 and call('a insert into r values (' || (n + 10) || ', ''a'')')";
     for ([_]Case{
-        // The function's write ends before the statement has reached its
+        // Each write of the function ends before the query has reached its
         // later rows.
+        .{ .want = "1- 2- 3- | 1 2 11 12 13", .steps = &.{
+            .{ 'a', "exec", store_only, ok },
+        } },
+        // The function's writes also write the store, through the trigger.
         .{ .want = "1- 2- 3- 11a 12a 13a | 1 2 11 12 13", .steps = &.{
-            .{ 'a', "exec", outer, ok },
-        } },
-        // The later rows also write the store, through the trigger.
-        .{ .want = "1- 2- 3- 11a 12a 13a | 1 2 11 11 12 12 13 13", .steps = &.{
             .{ 'a', "exec", trigger, ok },
-            .{ 'a', "exec", outer, ok },
+            .{ 'a', "exec", both_files, ok },
         } },
-        .{ .want = "1- 2- 3- 11a 12a 13a | 1 2 11 11 12 12 13 13", .steps = &.{
+        .{ .want = "1- 2- 3- 11a 12a 13a | 1 2 11 12 13", .steps = &.{
             .{ 'a', "exec", trigger, ok },
-            .{ 'a', "open", outer ++ "returning n", "row" },
+            .{ 'a', "open", both_files, "row" },
             .{ 'a', "done", "", ok },
         } },
     }, 0..) |case, i| {

@@ -140,6 +140,12 @@ pub fn testingPathStartsWith(path: []const u8, prefix: []const u8) bool {
     return true;
 }
 
+/// Whether `text` names the path `path`; Windows writes a separator either way.
+pub fn testingNamesPath(text: []const u8, path: []const u8) bool {
+    for (0..text.len) |at| if (testingPathStartsWith(text[at..], path)) return true;
+    return false;
+}
+
 /// Make `link` lead to the directory `target`: a junction on Windows, where
 /// a symbolic link needs a privilege. Both are absolute paths.
 pub fn testingLinkDirectory(target: []const u8, link: []const u8) !void {
