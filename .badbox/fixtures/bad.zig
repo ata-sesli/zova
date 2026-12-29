@@ -243,3 +243,8 @@ fn stepOnce(self: *Statement) c_int {
 fn endQuietly(self: *Statement) void {
     _ = c.sqlite3_reset(self.handle);
 }
+
+fn beginOverRead(conn: *Conn) void {
+    _ = adoptStatementRead(conn);
+    conn.declare(null);
+}
