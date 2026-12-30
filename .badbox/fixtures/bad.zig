@@ -245,6 +245,11 @@ fn searchEntries(cursor: *Cursor, db: *Db) c_int {
     return c.SQLITE_OK;
 }
 
+fn walkFrom(cursor: *Cursor, db: *Db) c_int {
+    walk(db) catch |err| return setWalkCursorError(cursor, errorMessage(err));
+    return c.SQLITE_OK;
+}
+
 fn openBlob(db: *Db, table: [*:0]const u8, row: i64) c_int {
     var blob: ?*c.sqlite3_blob = null;
     return c.sqlite3_blob_open(db.handle, "main", table, "x", row, 0, &blob);

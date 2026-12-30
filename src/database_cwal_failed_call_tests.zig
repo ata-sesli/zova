@@ -230,6 +230,86 @@ test "#872: an interrupted trigram search says so" {
     try testing.expect(at > 50);
 }
 
+/// Reads by Zova's vector and graph functions and tables (#905).
+const readers = [_][:0]const u8{
+    "select zova_vector_distance('v', 'a', x'0000803f00000040')",
+    "select zova_vector_distance_by_id('v', 'a', 'b')",
+    "select count(*) from zova_vector_search where collection = 'v' and source_vector_id = 'a' and top_k = 2",
+    "select count(*) from zova_vector_search where collection = 'v' and query_vector = x'0000803f00000040' and top_k = 2",
+    "select count(*) from zova_graph_neighbors where graph_name = 'default' and source_node_id = 'x'",
+    "select count(*) from zova_graph_walk where graph_name = 'default' and start_node_id = 'x' and max_depth = 2",
+};
+
+fn fillForReaders(db: *zova.Database) !void {
+    try db.createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    try db.putVectors("v", &.{ .{ .id = "a", .values = .{ .f32 = &.{ 1, 2 } } }, .{ .id = "b", .values = .{ .f32 = &.{ 3, 4 } } } });
+    try db.createGraph("default");
+    try db.putGraphNodes(&.{ .{ .node_id = "x", .kind = "k" }, .{ .node_id = "y", .kind = "k" } });
+    try db.putGraphEdges(&.{.{ .from_node_id = "x", .edge_type = "e", .to_node_id = "y" }});
+}
+
+/// Stops the running statement once, and not the one that called it.
+fn stopOnce(_: ?*anyopaque) callconv(.c) c_int {
+    if (steps_left == 0) return 0;
+    steps_left -= 1;
+    return @intFromBool(steps_left == 0);
+}
+
+/// Interrupts each reader at every step. Returns how many of them hid it.
+fn interruptedReaders() !usize {
+    var a = try zova.Database.createMemory();
+    defer a.deinit();
+    try fillForReaders(&a);
+    var hidden: usize = 0;
+    for (readers) |sql| {
+        var wrong: usize = 0;
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            errdefer std.debug.print("^ {s} stopped at {d}\n", .{ sql, at });
+            steps_left = at;
+            c.sqlite3_progress_handler(a.sqlite_db.handle, 1, stopOnce, null);
+            const result: anyerror!void = a.exec(sql);
+            c.sqlite3_progress_handler(a.sqlite_db.handle, 0, null, null);
+            if (steps_left != 0) break try result;
+            try testing.expect(std.meta.isError(result));
+            result catch |err| if (err != error.Interrupt) {
+                wrong += 1;
+                if (cwal.fault.mutate.len == 0) std.debug.print("{s} stopped at {d}: {t}, {s}\n", .{ sql, at, err, a.sqlite_db.errorMessage() });
+            };
+        }
+        try testing.expect(at > 20);
+        hidden += @intFromBool(wrong != 0);
+    }
+    return hidden;
+}
+
+test "#905: an interrupted vector or graph function says so" {
+    try testing.expectEqual(0, try interruptedReaders());
+}
+
+test "#905: a vector or graph function in a lost transaction says Conflict" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var d = membership.Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    var a = try zova.Database.create(main);
+    defer a.deinit();
+    try fillForReaders(&a);
+    try a.exec("create table t(x)");
+    var b = try zova.Database.open(main);
+    defer b.deinit();
+    try a.begin();
+    try a.exec("select * from t");
+    try b.exec("insert into t values (1)");
+    try testing.expectError(error.Conflict, a.exec("insert into t values (2)"));
+    for (readers) |sql| {
+        errdefer std.debug.print("^ {s}\n", .{sql});
+        try testing.expectError(error.Conflict, a.exec(sql));
+    }
+    try a.rollback();
+    for (readers) |sql| try a.exec(sql);
+}
+
 fn hiddenError() !void {
     var a = try zova.Database.createMemory();
     defer a.deinit();
@@ -425,11 +505,12 @@ test "#876: an in-memory database compacts beside a query of its own" {
     try testing.expectEqual(@as(i64, 6), try number(&copied, "select sum(x) from t"));
 }
 
-test "#872 #873 #876: the tests see each check switched off" {
+test "#872 #873 #876 #905: the tests see each check switched off" {
     if (!cwal_set.available) return error.SkipZigTest;
     defer cwal.fault.mutate = "";
     cwal.fault.mutate = "function-error-dropped";
     try testing.expectEqual(20, try trigramErrors());
+    try testing.expectEqual(readers.len, try interruptedReaders());
     cwal.fault.mutate = "hidden-function-error-told";
     try testing.expectError(error.TestUnexpectedError, hiddenError());
     cwal.fault.mutate = "blob-in-lost-transaction";

@@ -728,12 +728,12 @@ rule zig/copy-with-undecided-rows for zig {
   }
 }
 
-# #872: Zova's trigram functions gave SQLite only the text of an error, and the
-# caller got `SqliteError` for `Busy`, `Conflict` and `Interrupt`.
+# #872, #905: Zova's trigram, vector and graph functions gave SQLite only the
+# text of an error, and the caller got `SqliteError` for `Busy`, `Conflict` and `Interrupt`.
 rule zig/function-error-dropped for zig {
   summary "An SQL function of Zova's reports an error of Zova's as text only"
   find code(callee, target, err) `callee(target, errorMessage(err))`
-  where text(callee) matches "^(resultError|setCursorError)$"
+  where text(callee) matches "^(resultError|set[A-Za-z]*CursorError)$"
   where group lacks any {
     code(h, e, m) `sqlite.functionFailed(h, e, m)`
   }
@@ -1252,7 +1252,7 @@ test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
 }
 test zig/function-error-dropped "reports functions that pass on only a text" {
   input "fixtures/bad.zig"
-  expect findings 2
+  expect findings 3
 }
 test zig/function-error-dropped "accepts a function that names the error" {
   input "fixtures/good.zig"

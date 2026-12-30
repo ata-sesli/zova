@@ -302,33 +302,33 @@ fn neighborsFilter(
     if (argc != expected_argc) return setNeighborCursorError(neighbor_cursor, "invalid zova_graph_neighbors argument plan");
 
     var arg_index: usize = 0;
-    const graph_name = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing graph_name")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+    const graph_name = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing graph_name")) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
     arg_index += 1;
-    const source_node_id = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing source_node_id")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+    const source_node_id = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing source_node_id")) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
     arg_index += 1;
 
     var direction: graph.GraphNeighborDirection = .outgoing;
     if (bits.direction) {
-        const direction_text = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing direction")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
-        direction = parseDirection(direction_text) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+        const direction_text = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing direction")) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
+        direction = parseDirection(direction_text) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
         arg_index += 1;
     }
 
     var edge_type_filter: ?[]const u8 = null;
     if (bits.edge_type_filter) {
-        edge_type_filter = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing edge_type_filter")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+        edge_type_filter = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing edge_type_filter")) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
         arg_index += 1;
     }
 
     var limit: usize = default_sql_limit;
     if (bits.limit) {
-        limit = parseLimit(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing limit")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+        limit = parseLimit(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing limit")) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
         arg_index += 1;
     }
 
     var store: ?[]const u8 = null;
     if (bits.store) {
-        store = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing store")) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+        store = valueText(argv[arg_index] orelse return setNeighborCursorError(neighbor_cursor, "missing store")) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
         arg_index += 1;
     }
 
@@ -336,7 +336,7 @@ fn neighborsFilter(
     var wrapper = sqlite.Database{ .handle = db };
     var graph_db = graph.Database{
         .sqlite_db = &wrapper,
-        .storage_schema = graphStorageSchema(&wrapper, store) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err)),
+        .storage_schema = graphStorageSchema(&wrapper, store) catch |err| return setNeighborCursorFailure(neighbor_cursor, err),
     };
     const rows = graph_db.graphNeighbors(allocator, .{
         .graph_name = graph_name,
@@ -344,7 +344,7 @@ fn neighborsFilter(
         .direction = direction,
         .edge_type = edge_type_filter,
         .limit = limit,
-    }) catch |err| return setNeighborCursorError(neighbor_cursor, errorMessage(err));
+    }) catch |err| return setNeighborCursorFailure(neighbor_cursor, err);
 
     if (rows.items.len == 0) {
         var empty_rows = rows;
@@ -523,29 +523,29 @@ fn walkFilter(
     if (argc != expected_argc) return setWalkCursorError(walk_cursor, "invalid zova_graph_walk argument plan");
 
     var arg_index: usize = 0;
-    const graph_name = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing graph_name")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+    const graph_name = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing graph_name")) catch |err| return setWalkCursorFailure(walk_cursor, err);
     arg_index += 1;
-    const start_node_id = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing start_node_id")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+    const start_node_id = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing start_node_id")) catch |err| return setWalkCursorFailure(walk_cursor, err);
     arg_index += 1;
 
     var edge_type_filter: ?[]const u8 = null;
     if (bits.edge_type_filter) {
-        edge_type_filter = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing edge_type_filter")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+        edge_type_filter = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing edge_type_filter")) catch |err| return setWalkCursorFailure(walk_cursor, err);
         arg_index += 1;
     }
 
-    const max_depth = parseMaxDepth(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing max_depth")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+    const max_depth = parseMaxDepth(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing max_depth")) catch |err| return setWalkCursorFailure(walk_cursor, err);
     arg_index += 1;
 
     var limit: usize = default_sql_limit;
     if (bits.limit) {
-        limit = parseLimit(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing limit")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+        limit = parseLimit(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing limit")) catch |err| return setWalkCursorFailure(walk_cursor, err);
         arg_index += 1;
     }
 
     var store: ?[]const u8 = null;
     if (bits.store) {
-        store = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing store")) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+        store = valueText(argv[arg_index] orelse return setWalkCursorError(walk_cursor, "missing store")) catch |err| return setWalkCursorFailure(walk_cursor, err);
         arg_index += 1;
     }
 
@@ -553,7 +553,7 @@ fn walkFilter(
     var wrapper = sqlite.Database{ .handle = db };
     var graph_db = graph.Database{
         .sqlite_db = &wrapper,
-        .storage_schema = graphStorageSchema(&wrapper, store) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err)),
+        .storage_schema = graphStorageSchema(&wrapper, store) catch |err| return setWalkCursorFailure(walk_cursor, err),
     };
     const rows = graph_db.graphWalk(allocator, .{
         .graph_name = graph_name,
@@ -561,7 +561,7 @@ fn walkFilter(
         .edge_type = edge_type_filter,
         .max_depth = max_depth,
         .limit = limit,
-    }) catch |err| return setWalkCursorError(walk_cursor, errorMessage(err));
+    }) catch |err| return setWalkCursorFailure(walk_cursor, err);
 
     if (rows.items.len == 0) {
         var empty_rows = rows;
@@ -673,11 +673,22 @@ fn freeWalkRows(rows_ptr: ?[*]graph.GraphWalkItem, rows_len: usize) void {
     }
 }
 
+/// Fail with what Zova's own call returned.
+fn setNeighborCursorFailure(cursor: *NeighborCursor, err: anyerror) c_int {
+    sqlite.functionFailed(cursor.db, err, errorMessage(err));
+    return setNeighborCursorError(cursor, errorMessage(err));
+}
+
 fn setNeighborCursorError(cursor: *NeighborCursor, message: []const u8) c_int {
     const vtab: *c.sqlite3_vtab = @ptrCast(cursor.base.pVtab);
     const table: *NeighborTable = @fieldParentPtr("base", vtab);
     setVtabError(&table.base, message);
     return c.SQLITE_ERROR;
+}
+
+fn setWalkCursorFailure(cursor: *WalkCursor, err: anyerror) c_int {
+    sqlite.functionFailed(cursor.db, err, errorMessage(err));
+    return setWalkCursorError(cursor, errorMessage(err));
 }
 
 fn setWalkCursorError(cursor: *WalkCursor, message: []const u8) c_int {

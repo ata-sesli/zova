@@ -210,7 +210,7 @@ fn vectorDistanceFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlit
     }
 
     const result = computeScalarDistance(ctx.?, argc, argv, false) catch |err| {
-        resultError(ctx.?, errorMessage(err));
+        resultFailure(ctx.?, err);
         return;
     };
     c.sqlite3_result_double(ctx.?, result);
@@ -224,7 +224,7 @@ fn vectorDistanceByIdFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.s
     }
 
     const result = computeScalarDistance(ctx.?, argc, argv, true) catch |err| {
-        resultError(ctx.?, errorMessage(err));
+        resultFailure(ctx.?, err);
         return;
     };
     c.sqlite3_result_double(ctx.?, result);
@@ -237,21 +237,21 @@ fn vectorEncodeF16Func(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqli
         return;
     }
     const blob = valueBlob(argv[0] orelse {
-        resultError(ctx.?, errorMessage(error.InvalidArgument));
+        resultFailure(ctx.?, error.InvalidArgument);
         return;
     }) catch |err| {
-        resultError(ctx.?, errorMessage(err));
+        resultFailure(ctx.?, err);
         return;
     };
     if (blob.len % @sizeOf(u16) != 0) {
-        resultError(ctx.?, errorMessage(error.VectorDimensionMismatch));
+        resultFailure(ctx.?, error.VectorDimensionMismatch);
         return;
     }
     var index: usize = 0;
     while (index < blob.len) : (index += @sizeOf(u16)) {
         const bits = std.mem.readInt(u16, blob[index..][0..2], .little);
         if (!f16BitsFinite(bits)) {
-            resultError(ctx.?, errorMessage(error.VectorInvalid));
+            resultFailure(ctx.?, error.VectorInvalid);
             return;
         }
     }
@@ -265,10 +265,10 @@ fn vectorEncodeI8Func(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlit
         return;
     }
     const blob = valueBlob(argv[0] orelse {
-        resultError(ctx.?, errorMessage(error.InvalidArgument));
+        resultFailure(ctx.?, error.InvalidArgument);
         return;
     }) catch |err| {
-        resultError(ctx.?, errorMessage(err));
+        resultFailure(ctx.?, err);
         return;
     };
     resultBlob(ctx.?, blob);
@@ -473,43 +473,43 @@ fn searchFilter(
     if (argc != expected_argc) return setCursorError(search_cursor, "invalid zova_vector_search argument plan");
 
     var arg_index: usize = 0;
-    const collection_name = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing collection")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const collection_name = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing collection")) catch |err| return setCursorFailure(search_cursor, err);
     arg_index += 1;
 
     const db = search_cursor.db orelse return c.SQLITE_ERROR;
     var wrapper = sqlite.Database{ .handle = db };
     // The store argument, when given, is the last one.
-    const store_name = if (bits.store) valueText(argv[@intCast(argc - 1)] orelse return setCursorError(search_cursor, "missing store")) catch |err| return setCursorError(search_cursor, errorMessage(err)) else null;
-    const schema = store_sql.resolve(&wrapper, "vector_store", store_name) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const store_name = if (bits.store) valueText(argv[@intCast(argc - 1)] orelse return setCursorError(search_cursor, "missing store")) catch |err| return setCursorFailure(search_cursor, err) else null;
+    const schema = store_sql.resolve(&wrapper, "vector_store", store_name) catch |err| return setCursorFailure(search_cursor, err);
     const prefix = schema.prefix();
-    const collection = loadCollection(&wrapper, prefix, collection_name) catch |err| return setCursorError(search_cursor, errorMessage(err));
+    const collection = loadCollection(&wrapper, prefix, collection_name) catch |err| return setCursorFailure(search_cursor, err);
 
     var query: VectorValuesOwned = undefined;
     if (bits.query_vector) {
-        const query_blob = valueBlob(argv[arg_index] orelse return setCursorError(search_cursor, "missing query_vector")) catch |err| return setCursorError(search_cursor, errorMessage(err));
-        query = decodeQueryBlob(query_blob, collection) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        const query_blob = valueBlob(argv[arg_index] orelse return setCursorError(search_cursor, "missing query_vector")) catch |err| return setCursorFailure(search_cursor, err);
+        query = decodeQueryBlob(query_blob, collection) catch |err| return setCursorFailure(search_cursor, err);
         arg_index += 1;
     } else {
-        const source_vector_id = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing source_vector_id")) catch |err| return setCursorError(search_cursor, errorMessage(err));
-        query = loadVectorValues(&wrapper, prefix, collection_name, source_vector_id, collection) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        const source_vector_id = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing source_vector_id")) catch |err| return setCursorFailure(search_cursor, err);
+        query = loadVectorValues(&wrapper, prefix, collection_name, source_vector_id, collection) catch |err| return setCursorFailure(search_cursor, err);
         arg_index += 1;
     }
     defer query.deinit();
 
     var top_k: ?usize = null;
     if (bits.top_k) {
-        top_k = parseTopK(argv[arg_index] orelse return setCursorError(search_cursor, "missing top_k")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        top_k = parseTopK(argv[arg_index] orelse return setCursorError(search_cursor, "missing top_k")) catch |err| return setCursorFailure(search_cursor, err);
         arg_index += 1;
     }
 
     var max_distance: ?f64 = null;
     if (bits.max_distance) {
-        max_distance = parseMaxDistance(argv[arg_index] orelse return setCursorError(search_cursor, "missing max_distance")) catch |err| return setCursorError(search_cursor, errorMessage(err));
+        max_distance = parseMaxDistance(argv[arg_index] orelse return setCursorError(search_cursor, "missing max_distance")) catch |err| return setCursorFailure(search_cursor, err);
         arg_index += 1;
     }
 
     const rows = searchAll(&wrapper, prefix, collection_name, collection, query.asConst(), top_k, max_distance, if (bits.source_vector_id) querySourceId(argv, bits) else null) catch |err| {
-        return setCursorError(search_cursor, errorMessage(err));
+        return setCursorFailure(search_cursor, err);
     };
     search_cursor.rows = rows.ptr;
     search_cursor.rows_len = rows.len;
@@ -1044,6 +1044,17 @@ fn resultBlob(ctx: *c.sqlite3_context, blob: []const u8) void {
 
 fn resultError(ctx: *c.sqlite3_context, message: []const u8) void {
     c.sqlite3_result_error(ctx, message.ptr, @intCast(message.len));
+}
+
+/// Fail with what Zova's own call returned.
+fn resultFailure(ctx: *c.sqlite3_context, err: anyerror) void {
+    sqlite.functionFailed(c.sqlite3_context_db_handle(ctx), err, errorMessage(err));
+    resultError(ctx, errorMessage(err));
+}
+
+fn setCursorFailure(cursor: *SearchCursor, err: anyerror) c_int {
+    sqlite.functionFailed(cursor.db, err, errorMessage(err));
+    return setCursorError(cursor, errorMessage(err));
 }
 
 fn setCursorError(cursor: *SearchCursor, message: []const u8) c_int {
